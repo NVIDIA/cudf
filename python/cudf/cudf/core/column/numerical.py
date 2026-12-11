@@ -388,22 +388,17 @@ class NumericalColumn(NumericalBaseColumn):
         if cudf.get_option("mode.pandas_compatible") and isinstance(
             other, cudf.core.column.CategoricalColumn
         ):
-            if (
-                op in {"__eq__", "__ne__"}
-                and other._has_nan_string_categories
-                and isinstance(self.dtype, np.dtype)
-            ):
-                # NumPy numbers and strings are disjoint. Categorical
-                # comparisons return non-nullable booleans, even at nulls.
-                return as_column(
-                    op == "__ne__", dtype=np.dtype(np.bool_), length=len(self)
-                )
-            if op not in {"NULL_EQUALS", "NULL_NOT_EQUALS"} and (
-                op not in {"__eq__", "__ne__"}
-                or is_pandas_nullable_extension_dtype(
-                    other.dtype.categories.dtype
-                )
-            ):
+            if op in {
+                "__eq__",
+                "__ne__",
+            } and is_pandas_nullable_extension_dtype(other.categories.dtype):
+                return other._compare_numeric(self, op, categorical_left=False)
+            if op not in {
+                "NULL_EQUALS",
+                "NULL_NOT_EQUALS",
+                "__eq__",
+                "__ne__",
+            }:
                 raise NotImplementedError(
                     "Categorical operations require pandas dispatch"
                 )

@@ -2618,7 +2618,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 for col in lhs.columns:
                     if col.dtype.kind != "b" and other.dtype.kind != "b":
                         continue
-                    if fn in {"__and__", "__or__", "__xor__"}:
+                    if fn in {"__and__", "__or__", "__xor__"} and (
+                        col.dtype.kind != other.dtype.kind
+                        or isinstance(col.dtype, pd.ArrowDtype)
+                        or isinstance(other.dtype, pd.ArrowDtype)
+                    ):
                         # Boolean extension arrays use Kleene null logic and
                         # dtype-dependent dispatch for mixed boolean/integer
                         # operands, which the numeric broadcast cannot retain.
@@ -2656,12 +2660,15 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 def _nullable_operand(col: ColumnBase) -> ColumnBase:
                     if col.dtype.kind not in "biuf":
                         return col
-                    dtype = find_common_type(
-                        [
-                            getattr(col.dtype, "numpy_dtype", col.dtype),
-                            other.dtype.numpy_dtype,
-                        ]
-                    )
+                    left_dtype = getattr(col.dtype, "numpy_dtype", col.dtype)
+                    right_dtype = other.dtype.numpy_dtype
+                    # Arithmetic promotes bool to its numeric partner.
+                    if left_dtype.kind == "b":
+                        dtype = right_dtype
+                    elif right_dtype.kind == "b":
+                        dtype = left_dtype
+                    else:
+                        dtype = find_common_type([left_dtype, right_dtype])
                     source_dtype = (
                         col.dtype
                         if isinstance(col.dtype, pd.ArrowDtype)
@@ -2689,24 +2696,30 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 lhs = lhs._from_columns_like_self(
                     _nullable_operand(col) for col in lhs.columns
                 )
-                missing_dtype = np.dtype(np.float64)
-                frame_dtypes = [dtype for _, dtype in self._dtypes]
-                if frame_dtypes and all(
-                    not isinstance(dtype, pd.ArrowDtype)
-                    and dtype.kind in "iuf"
-                    for dtype in frame_dtypes
-                ):
-                    common_dtype = find_common_type(
-                        [
-                            getattr(dtype, "numpy_dtype", dtype)
-                            for dtype in frame_dtypes
-                        ]
+                if not other_pd_index.isin(self_pd_columns).all():
+                    missing_dtype = (
+                        np.dtype("bool")
+                        if fn in {"__and__", "__or__", "__xor__"}
+                        and other.dtype.kind == "b"
+                        else np.dtype(np.float64)
                     )
-                    if common_dtype.kind == "f":
-                        missing_dtype = common_dtype
-                left_default = _nullable_operand(
-                    column_empty(len(self), dtype=missing_dtype)
-                )
+                    frame_dtypes = [dtype for _, dtype in self._dtypes]
+                    if frame_dtypes and all(
+                        not isinstance(dtype, pd.ArrowDtype)
+                        and dtype.kind in "iuf"
+                        for dtype in frame_dtypes
+                    ):
+                        common_dtype = find_common_type(
+                            [
+                                getattr(dtype, "numpy_dtype", dtype)
+                                for dtype in frame_dtypes
+                            ]
+                        )
+                        if common_dtype.kind == "f":
+                            missing_dtype = common_dtype
+                    left_default = _nullable_operand(
+                        column_empty(len(self), dtype=missing_dtype)
+                    )
                 # Preserve extension dtype and nulls while broadcasting each
                 # value, matching pandas' extension-array operands.
                 rhs_values = (
@@ -2746,7 +2759,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     )
                 left_default = as_column(np.nan, length=len(self))
             rhs = dict(zip(other_pd_index, rhs_values, strict=True))
-            if PANDAS_GE_31 and fill_value is not None:
+            if PANDAS_GE_31 and (
+                fill_value is not None
+                or (nullable_series and fn in {"__and__", "__or__", "__xor__"})
+            ):
                 for name in lhs:
                     if name not in rhs:
                         rhs[name] = column_empty(len(self), dtype=other.dtype)

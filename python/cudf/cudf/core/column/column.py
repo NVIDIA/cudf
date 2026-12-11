@@ -3519,6 +3519,15 @@ def as_column(
                 arbitrary = arbitrary.array
             if dtype is None:
                 dtype = arbitrary.dtype
+            if (
+                nan_as_null is False
+                and isinstance(arbitrary, pd.arrays.FloatingArray)
+                and dtype == arbitrary.dtype
+            ):
+                # The pandas array already defines which NaNs are masked.
+                return ColumnBase.create(
+                    plc.Column.from_arrow(arbitrary.__arrow_array__()), dtype
+                )
             return as_column(
                 pa.array(arbitrary, from_pandas=True),
                 nan_as_null=nan_as_null,

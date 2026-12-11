@@ -110,3 +110,39 @@ def test_categorical_extension_categories_equals(dtype, values):
         numbers = pd.Series([1, 0, 1])
         assert_eq(cudf.from_pandas(numbers) == actual, numbers == first)
         assert_eq(actual == cudf.from_pandas(numbers), first == numbers)
+
+
+@pytest.mark.parametrize("op", [operator.eq, operator.ne])
+def test_disjoint_categories_preserve_nullable_float_validity(op):
+    numbers = pd.Series(
+        pd.arrays.FloatingArray(
+            np.array([np.nan, np.nan, 1.0]), np.array([False, True, False])
+        )
+    )
+    categories = pd.Series(
+        pd.Categorical.from_codes([0, 0, -1], pd.Index(["x"], dtype="str"))
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = op(
+            cudf.from_pandas(numbers, nan_as_null=False),
+            cudf.from_pandas(categories),
+        )
+    assert_eq(actual, op(numbers, categories))
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="nullable Series broadcast")
+@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("op", [operator.eq, operator.ne])
+def test_frame_comparison_with_arrow_boolean_series(compatible, op):
+    frame = pd.DataFrame({"a": [True, False], "b": [False, True]})
+    series = pd.Series(
+        [True, False], index=frame.columns, dtype="bool[pyarrow]"
+    )
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        actual = op(
+            cudf.DataFrame(frame),
+            cudf.Series(
+                [True, False], index=frame.columns, dtype=series.dtype
+            ),
+        )
+    assert_eq(actual, op(frame, series), check_dtype=compatible)

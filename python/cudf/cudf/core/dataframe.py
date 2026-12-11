@@ -2629,6 +2629,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         raise NotImplementedError(
                             "Nullable boolean bitwise broadcasting is not supported"
                         )
+                    if (
+                        fn in _EQUALITY_OPS
+                        and col.dtype.kind == other.dtype.kind == "b"
+                        and not is_pandas_nullable_extension_dtype(col.dtype)
+                        and not other._column.has_nulls()
+                    ):
+                        continue
                     if isinstance(col.dtype, pd.ArrowDtype) or isinstance(
                         other.dtype, pd.ArrowDtype
                     ):
@@ -2717,8 +2724,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         )
                         if common_dtype.kind == "f":
                             missing_dtype = common_dtype
+                    # pandas aligns missing DataFrame columns using NaN,
+                    # whose NumPy boolean value is True for bitwise ops.
                     left_default = _nullable_operand(
-                        column_empty(len(self), dtype=missing_dtype)
+                        as_column(True, dtype=missing_dtype, length=len(self))
+                        if missing_dtype.kind == "b"
+                        else column_empty(len(self), dtype=missing_dtype)
                     )
                 # Preserve extension dtype and nulls while broadcasting each
                 # value, matching pandas' extension-array operands.

@@ -7762,91 +7762,117 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         """
 
         if PANDAS_GE_31:
-            if is_list_like(include):
-                include = tuple(include)
-            if is_list_like(exclude):
-                exclude = tuple(exclude)
-            specs = [
-                spec
-                for selection in (include, exclude)
-                for spec in (
-                    selection
-                    if isinstance(selection, (list, tuple))
-                    else (selection,)
-                )
-                if spec is not None
-            ]
-            if not any(
-                spec is Decimal32Dtype
-                or spec is Decimal64Dtype
-                or spec is Decimal128Dtype
-                or is_decimal32_dtype(spec)
-                or is_decimal64_dtype(spec)
-                or is_decimal128_dtype(spec)
+            decimal_types = (Decimal32Dtype, Decimal64Dtype, Decimal128Dtype)
+
+            def split_selectors(selection):
+                if not is_list_like(selection):
+                    selection = () if selection is None else (selection,)
+                regular = []
+                decimals = set()
+                for spec in selection:
+                    if isinstance(spec, type) and spec in decimal_types:
+                        decimals.add(spec)
+                    elif isinstance(spec, decimal_types):
+                        decimals.add(type(spec))
+                    else:
+                        regular.append(spec)
+                return regular, decimals
+
+            include, include_decimals = split_selectors(include)
+            exclude, exclude_decimals = split_selectors(exclude)
+            overlap = include_decimals & exclude_decimals
+            if overlap:
+                raise ValueError(f"include and exclude overlap on {overlap}")
+            specs = [*include, *exclude]
+            exact_categories = any(
+                isinstance(spec, (CategoricalDtype, pd.CategoricalDtype))
+                and spec.categories is not None
                 for spec in specs
-            ):
-                exact_categories = any(
-                    isinstance(spec, (CategoricalDtype, pd.CategoricalDtype))
-                    and spec.categories is not None
-                    for spec in specs
-                )
+            )
 
-                def pandas_spec(spec):
-                    if spec is CategoricalDtype:
-                        return pd.CategoricalDtype
-                    if spec is IntervalDtype:
-                        return pd.IntervalDtype
-                    if isinstance(spec, (CategoricalDtype, IntervalDtype)):
-                        return spec.to_pandas()
-                    return spec
+            def pandas_spec(spec):
+                if spec is CategoricalDtype:
+                    return pd.CategoricalDtype
+                if spec is IntervalDtype:
+                    return pd.IntervalDtype
+                if isinstance(spec, (CategoricalDtype, IntervalDtype)):
+                    return spec.to_pandas()
+                return spec
 
-                include = (
-                    tuple(pandas_spec(spec) for spec in include)
-                    if isinstance(include, tuple)
-                    else pandas_spec(include)
-                )
-                exclude = (
-                    tuple(pandas_spec(spec) for spec in exclude)
-                    if isinstance(exclude, tuple)
-                    else pandas_spec(exclude)
-                )
-                # pandas 3.1 matches dtype instances exactly. Use its public
-                # matcher on empty columns containing only dtype metadata;
-                # the actual column values stay on the device.
-                metadata = {}
-                for position, (_, dtype) in enumerate(self._dtypes):
-                    if (
-                        isinstance(dtype, CategoricalDtype)
-                        and not exact_categories
-                    ):
-                        dtype = pd.CategoricalDtype(ordered=dtype.ordered)
-                    elif isinstance(dtype, (CategoricalDtype, IntervalDtype)):
-                        dtype = dtype.to_pandas()
-                    elif isinstance(
-                        dtype,
-                        (
-                            Decimal32Dtype,
-                            Decimal64Dtype,
-                            Decimal128Dtype,
-                            ListDtype,
-                            StructDtype,
-                        ),
-                    ):
-                        dtype = (
-                            np.dtype("object")
-                            if cudf.get_option("mode.pandas_compatible")
-                            else pd.ArrowDtype(cudf_dtype_to_pa_type(dtype))
+            # pandas 3.1 matches dtype instances exactly. Use its public
+            # matcher on empty columns containing only dtype metadata;
+            # the actual column values stay on the device.
+            metadata = {}
+            for position, (_, dtype) in enumerate(self._dtypes):
+                if (
+                    isinstance(dtype, CategoricalDtype)
+                    and not exact_categories
+                ):
+                    dtype = pd.CategoricalDtype(ordered=dtype.ordered)
+                elif isinstance(dtype, (CategoricalDtype, IntervalDtype)):
+                    dtype = dtype.to_pandas()
+                elif isinstance(
+                    dtype,
+                    (
+                        Decimal32Dtype,
+                        Decimal64Dtype,
+                        Decimal128Dtype,
+                        ListDtype,
+                        StructDtype,
+                    ),
+                ):
+                    dtype = (
+                        np.dtype("object")
+                        if cudf.get_option("mode.pandas_compatible")
+                        else pd.ArrowDtype(cudf_dtype_to_pa_type(dtype))
+                    )
+                metadata[position] = pd.Series([], dtype=dtype)
+            meta_frame = pd.DataFrame(metadata)
+            include = [pandas_spec(spec) for spec in include]
+            exclude = [pandas_spec(spec) for spec in exclude]
+            if not include and include_decimals:
+                # With only native decimal families in include, apply any
+                # pandas exclusions just to the selected decimal columns.
+                positions = [
+                    i
+                    for i, (_, dt) in enumerate(self._dtypes)
+                    if type(dt) in include_decimals
+                ]
+                if exclude:
+                    positions = (
+                        meta_frame[positions]
+                        .select_dtypes(exclude=exclude)
+                        .columns
+                    )
+            elif include or exclude or not exclude_decimals:
+                positions = meta_frame.select_dtypes(
+                    include=include, exclude=exclude
+                ).columns
+                if include_decimals:
+                    extra = [
+                        i
+                        for i, (_, dt) in enumerate(self._dtypes)
+                        if type(dt) in include_decimals
+                    ]
+                    if exclude:
+                        extra = (
+                            meta_frame[extra]
+                            .select_dtypes(exclude=exclude)
+                            .columns
                         )
-                    metadata[position] = pd.Series([], dtype=dtype)
-                positions = (
-                    pd.DataFrame(metadata)
-                    .select_dtypes(include=include, exclude=exclude)
-                    .columns.tolist()
-                )
-                result = self.iloc[:, positions]
-                if not positions and self._data.rangeindex:
-                    result._data.rangeindex = True
-                return result
+                    positions = positions.union(extra, sort=False)
+            else:
+                positions = meta_frame.columns
+            selected = set(positions)
+            positions = [
+                i
+                for i, (_, dt) in enumerate(self._dtypes)
+                if i in selected and type(dt) not in exclude_decimals
+            ]
+            result = self.iloc[:, positions]
+            if not positions and self._data.rangeindex:
+                result._data.rangeindex = True
+            return result
 
         # Mirrors pandas.DataFrame.select_dtypes:
         # https://github.com/pandas-dev/pandas/blob/main/pandas/core/frame.py

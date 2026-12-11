@@ -16,6 +16,7 @@ import pytest
 
 import cudf
 from cudf import read_csv
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 from cudf.testing._utils import assert_exceptions_equal
 
@@ -2487,3 +2488,27 @@ def test_csv_category_numeric_separators(dtype, options):
     )
     classic = cudf.read_csv(StringIO(data), dtype=dtype)
     assert classic["a"].cat.categories.to_arrow().to_pylist() == ["001", "1"]
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("names", [None, ["a", "b", "c"]])
+@pytest.mark.parametrize("usecols", [None, ["b", "c"]])
+def test_csv_positional_category_inference(names, usecols):
+    data = "a;b;c\n001;001;01\n1;01;02\n"
+    options = {"sep": ";", "header": 0, "names": names, "usecols": usecols}
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(
+            StringIO(data), dtype=["category", str, "category"], **options
+        )
+        expected = cudf.read_csv(
+            StringIO(data),
+            dtype={"a": "category", "b": str, "c": "category"},
+            **options,
+        )
+        assert_eq(expected, actual)
+        assert actual["b"].to_arrow().to_pylist() == ["001", "01"]
+        assert actual["c"].cat.categories.to_arrow().to_pylist() == [1, 2]
+        single = cudf.read_csv(StringIO("a\n001\n1\n"), dtype=["category"])
+        assert single["a"].cat.categories.to_arrow().to_pylist() == [1]

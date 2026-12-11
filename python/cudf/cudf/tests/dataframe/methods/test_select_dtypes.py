@@ -348,3 +348,32 @@ def test_category_family_selection_stays_on_device(monkeypatch):
     )
     assert list(frame.select_dtypes("number").columns) == ["n"]
     assert list(frame.select_dtypes("category").columns) == ["c"]
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 exact dtype matching")
+@pytest.mark.parametrize("compatible", [False, True])
+def test_select_dtypes_mixed_decimal_and_datetime(compatible):
+    frame = cudf.DataFrame(
+        {
+            "ms": np.array([1], dtype="datetime64[ms]"),
+            "dec": cudf.Series([1], dtype=cudf.Decimal128Dtype(10, 0)),
+            "us": np.array([1], dtype="datetime64[us]"),
+            "ns": np.array([1], dtype="datetime64[ns]"),
+            "small": cudf.Series([1], dtype=cudf.Decimal32Dtype(3, 0)),
+        }
+    )
+    ns = np.dtype("datetime64[ns]")
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        assert list(
+            frame.select_dtypes([ns, cudf.Decimal128Dtype]).columns
+        ) == ["dec", "ns"]
+        assert list(
+            frame.select_dtypes(exclude=[ns, cudf.Decimal128Dtype]).columns
+        ) == ["ms", "us", "small"]
+        assert list(
+            frame.select_dtypes(cudf.Decimal128Dtype, exclude=[ns]).columns
+        ) == ["dec"]
+        with pytest.raises(ValueError, match="overlap"):
+            frame.select_dtypes(
+                cudf.Decimal128Dtype, exclude=cudf.Decimal128Dtype
+            )

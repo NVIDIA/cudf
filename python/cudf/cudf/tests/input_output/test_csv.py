@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 from io import BytesIO, StringIO
+from itertools import pairwise
 
 import cupy as cp
 import numpy as np
@@ -2574,11 +2575,16 @@ def test_csv_category_detects_changed_file(
 
     monkeypatch.setattr(plc.io.csv, "read_csv", read_and_change)
     dtype = [int, "category"] if stage == "header" else {"cat": "category"}
-    with (
-        cudf.option_context("mode.pandas_compatible", True),
-        pytest.raises(OSError, match="CSV source changed"),
-    ):
-        cudf.read_csv(path, dtype=dtype)
+    with cudf.option_context("mode.pandas_compatible", True):
+        if change == "rewrite":
+            with pytest.raises(OSError, match="CSV source changed"):
+                cudf.read_csv(path, dtype=dtype)
+        else:
+            actual = cudf.read_csv(path, dtype=dtype)
+            assert_eq(
+                pd.read_csv(StringIO(original), dtype={"cat": "category"}),
+                actual,
+            )
 
 
 @pytest.mark.skipif(
@@ -2667,6 +2673,57 @@ def test_csv_category_uses_one_s3_object(
         parses
         == {"header": 3, "recovery": 3, "new-schema": 2, "one-pass": 1}[phase]
     )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("positional", [False, True])
+@pytest.mark.parametrize("values", ["1.2-\n001", "1\n2"])
+def test_csv_compressed_category_row_limit_one_get(
+    tmp_path, monkeypatch, positional, values
+):
+    import pylibcudf as plc
+
+    s3fs = pytest.importorskip("s3fs")
+    fs = s3fs.S3FileSystem(anon=True, skip_instance_cache=True)
+    data = ("id,cat\n1," + values.replace("\n", "\n2,") + "\n3,3\n").encode()
+    compressed = gzip.compress(data)
+    path = tmp_path / "input.csv.gz"
+    path.write_bytes(compressed)
+    uri = "s3://bucket/input.csv.gz"
+    info = plc.io.SourceInfo
+    monkeypatch.setattr(
+        plc.io, "SourceInfo", lambda src: info([path] if src == [uri] else src)
+    )
+    monkeypatch.setattr("cudf.io.csv._kvikio_s3_filesystem", lambda _: fs)
+    events = []
+
+    def cat_file(key):
+        events.append("download")
+        return compressed
+
+    reader = plc.io.csv.read_csv
+
+    def read(options):
+        events.append("parse")
+        return reader(options)
+
+    monkeypatch.setattr(fs, "cat_file", cat_file)
+    monkeypatch.setattr(plc.io.csv, "read_csv", read)
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        actual = cudf.read_csv(
+            uri,
+            nrows=2,
+            filesystem=fs,
+            dtype=[int, "category"] if positional else {"cat": "category"},
+        )
+    assert_eq(
+        pd.read_csv(BytesIO(data), nrows=2, dtype={"cat": "category"}), actual
+    )
+    assert events[0] == "download" and events.count("download") == 1
 
 
 @pytest.mark.skipif(
@@ -2805,6 +2862,12 @@ def test_csv_s3_category_bounded_reads(
             < sum(last - first + 1 for first, last in requests)
             < len(data) // 4
         )
+        if selection == "rows":
+            assert len(requests) > 1
+            assert all(
+                first == previous + 1
+                for (_, previous), (first, _) in pairwise(requests)
+            )
         if selection in {"blank-tail", "comment-tail"}:
             padding = (
                 plc.io.csv.CsvReaderOptions.builder(info([b""]))
@@ -3082,3 +3145,62 @@ def test_csv_duplicate_header_positional_dtype(usecols):
     if usecols is None or 2 in usecols:
         expected["c"] = np.array([1, 2], dtype="int32")
     assert_eq(pd.DataFrame(expected), result)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize(
+    "separators", [{}, {"decimal": ","}, {"thousands": "_"}]
+)
+@pytest.mark.parametrize(
+    "rows,tokens",
+    [
+        ("True\nFaLsE\nNA", {}),
+        ("T\nF\nNA", {"true_values": ["T"], "false_values": ["F"]}),
+        ("01\n02", {}),
+        ("nonboolean\n1_000", {}),
+    ],
+)
+def test_csv_category_booleans_with_numeric_separators(
+    separators, rows, tokens
+):
+    data = f"flag\n{rows}\n"
+    kwargs = {"sep": ";", "dtype": "category", **separators, **tokens}
+    expected = pd.read_csv(StringIO(data), **kwargs)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(StringIO(data), **kwargs)
+    assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("rows", ["1\n2", "1.5\n2.5\nNA", "T\nF", "T\n2"])
+def test_csv_category_numeric_precedence_over_boolean_tokens(rows):
+    data = f"flag\n{rows}\n"
+    kwargs = {
+        "dtype": {"flag": "category"},
+        "true_values": ["1", "1.5", "T"],
+        "false_values": ["2", "2.5", "F"],
+    }
+    expected = pd.read_csv(StringIO(data), **kwargs)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(StringIO(data), **kwargs)
+    assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize(
+    "dtype", [["category", int], {"0": "category", "1": int}]
+)
+def test_csv_category_byte_range_preserves_dtype_width(dtype):
+    value = "x" * 1200
+    contents = f"{value},7\n" + "next,8\n" * 40
+    kwargs = {"header": None, "byte_range": (0, 100)}
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.read_csv(StringIO(contents), dtype=dtype, **kwargs)
+    assert result.iloc[0, 0] == value
+    assert result.iloc[0, 1] == 7

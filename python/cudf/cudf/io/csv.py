@@ -17,7 +17,7 @@ import pylibcudf as plc
 
 from cudf.api.types import is_scalar
 from cudf.core._compat import PANDAS_GE_31
-from cudf.core.column import access_columns
+from cudf.core.column import StringColumn, access_columns
 from cudf.core.dataframe import DataFrame
 from cudf.core.dtypes import (
     CategoricalDtype,
@@ -114,7 +114,14 @@ def _kvikio_s3_filesystem(path):
 
 
 def _snapshot_csv_windows(
-    read, source_size, byte_range, nrows, reader_options, padding
+    read,
+    source_size,
+    byte_range,
+    nrows,
+    reader_options,
+    padding,
+    *,
+    versioned=False,
 ):
     offset, size = byte_range
     # libcudf checks the preceding byte at a nonzero offset.
@@ -131,17 +138,21 @@ def _snapshot_csv_windows(
         return read(start, available), local_range
 
     length = min(64 * 1024, available)
+    data = read(start, length)
     while True:
-        # Each candidate is self-contained, including on a rerouted file
-        # whose backend may serve a newer object between requests.
-        data = read(start, length)
         if length == available:
             return data, local_range
         buf = plc.io.SourceInfo([data])
         opts = reader_options(nrows + 1, 0, (0, 0), buf)
         if plc.io.csv.read_csv(opts).tbl.num_rows() > nrows:
             return data, local_range
-        length = min(length * 2, available)
+        next_length = min(length * 2, available)
+        if versioned:
+            data += read(start + length, next_length - length)
+        else:
+            # Unversioned rerouted sources need a self-contained candidate.
+            data = read(start, next_length)
+        length = next_length
 
 
 def _snapshot_s3_csv(
@@ -172,6 +183,7 @@ def _snapshot_s3_csv(
                 nrows,
                 reader_options,
                 padding,
+                versioned=True,
             )
 
     # s3fs versions with concurrent range requests must use one GET.
@@ -181,17 +193,6 @@ def _snapshot_s3_csv(
         else {}
     )
     return fs.cat_file(key, **kwargs), byte_range
-
-
-def _csv_path_version(path):
-    stat = os.stat(path)
-    return (
-        stat.st_dev,
-        stat.st_ino,
-        stat.st_size,
-        stat.st_mtime_ns,
-        stat.st_ctime_ns,
-    )
 
 
 def _unsupported_compression_error(fmt: str) -> NotImplementedError:
@@ -325,6 +326,11 @@ def read_csv(
             and dtype._categories is None
         )
 
+    def parse_type(dtype):
+        if infer_categorical(dtype):
+            return plc.DataType(plc.TypeId.EMPTY)
+        return _get_plc_data_type_from_dtype(dtype)
+
     if dtype is not None:
         if isinstance(dtype, Mapping):
             plc_dtypes = {}
@@ -337,8 +343,7 @@ def read_csv(
 
                 typ = cudf_dtype(col_type)
                 cudf_dtypes[k_str] = typ
-                if not infer_categorical(typ):
-                    plc_dtypes[k_str] = _get_plc_data_type_from_dtype(typ)
+                plc_dtypes[k_str] = parse_type(typ)
         elif isinstance(
             dtype,
             (
@@ -355,10 +360,7 @@ def read_csv(
             else:
                 dtype = cudf_dtype(dtype)
             cudf_dtypes = dtype
-            if not infer_categorical(dtype):
-                cast("list", plc_dtypes).append(
-                    _get_plc_data_type_from_dtype(dtype)
-                )
+            cast("list", plc_dtypes).append(parse_type(dtype))
         elif isinstance(dtype, Collection):
             for index, col_dtype in enumerate(dtype):
                 if (
@@ -370,7 +372,7 @@ def read_csv(
                 else:
                     col_dtype = cudf_dtype(col_dtype)
                 cudf_dtypes.append(col_dtype)  # type: ignore[union-attr]  # (collection branch keeps dtype accumulators as lists)
-                plc_dtypes.append(_get_plc_data_type_from_dtype(col_dtype))  # type: ignore[union-attr]  # (collection branch keeps dtype accumulators as lists)
+                plc_dtypes.append(parse_type(col_dtype))  # type: ignore[union-attr]  # (collection branch keeps dtype accumulators as lists)
         else:
             raise ValueError(
                 "dtype should be a scalar/str/list-like/dict-like"
@@ -436,7 +438,6 @@ def read_csv(
             s3_path = filepath_or_buffer
         else:
             local_path = filepath_or_buffer
-            source_version = _csv_path_version(local_path)
             # With native rerouting a local filename can refer to a remote
             # object whose version cannot be verified with a local stat.
             rerouting_enabled = (
@@ -449,7 +450,10 @@ def read_csv(
     source_info = plc.io.SourceInfo([filepath_or_buffer])
     if local_path is not None:
         # Keep one native handle through header discovery and raw recovery.
-        opened_file = source_info._open_file()
+        opened_file = source_info._open_file(
+            track_changes=not rerouting_enabled
+        )
+        source_version = opened_file.version
         source_info = opened_file
 
     def reader_options(
@@ -525,7 +529,16 @@ def read_csv(
             padding,
         )
 
-    if (s3_path is not None or rerouting_enabled) and discover_schema:
+    # A row limit still requires the entire compressed stream. Reuse its
+    # first download for inference and recovery instead of fetching it twice.
+    row_limited_compressed = (
+        nrows is not None
+        and nrows >= 0
+        and c_compression != plc.io.types.CompressionType.NONE
+    )
+    if (s3_path is not None or rerouting_enabled) and (
+        discover_schema or row_limited_compressed
+    ):
         if (
             any(byte_range)
             and c_compression != plc.io.types.CompressionType.NONE
@@ -549,10 +562,9 @@ def read_csv(
         rerouting_enabled = False
 
     if isinstance(cudf_dtypes, list) and has_inferred_categories:
-        # libcudf accepts inferred columns in a name-to-dtype mapping. A
-        # positional vector would force a parse type for every column.
+        # Keep positional types for the native parser. Map category metadata
+        # to the labels of the columns it returns after projection.
         if len(cudf_dtypes) == 1:
-            plc_dtypes = []
             cudf_dtypes = cudf_dtypes[0]
             dtype = cudf_dtypes
         else:
@@ -593,11 +605,6 @@ def read_csv(
             if len(column_names) < width:
                 cudf_dtypes = [cudf_dtypes[i] for i in selected_positions]
             cudf_dtypes = dict(zip(column_names, cudf_dtypes, strict=True))
-            plc_dtypes = {
-                name: _get_plc_data_type_from_dtype(typ)
-                for name, typ in cudf_dtypes.items()
-                if not infer_categorical(typ)
-            }
 
     if parse_dates is not None:
         parse_dates = list(parse_dates)
@@ -608,7 +615,7 @@ def read_csv(
     if na_values is not None:
         na_values = [str(val) for val in na_values]
 
-    def data_options():
+    def data_options(*, custom_booleans=True):
         options = reader_options(
             nrows if nrows is not None else -1, skipfooter, byte_range
         )
@@ -626,10 +633,10 @@ def read_csv(
 
         options.set_dtypes(plc_dtypes)
 
-        if true_values is not None:
+        if custom_booleans and true_values is not None:
             options.set_true_values(true_values)
 
-        if false_values is not None:
+        if custom_booleans and false_values is not None:
             options.set_false_values(false_values)
 
         if na_values is not None:
@@ -663,8 +670,16 @@ def read_csv(
             for name, typ in categorical_columns.items()
             if infer_categorical(typ)
             and name in df._data
-            and df._data[name].dtype.kind in "iuf"
-            and df._data[name].null_count
+            and (
+                (
+                    df._data[name].dtype.kind in "iuf"
+                    and df._data[name].null_count
+                )
+                or (
+                    df._data[name].dtype.kind == "b"
+                    and (true_values or false_values)
+                )
+            )
         ]
         return df, categorical_columns, ambiguous
 
@@ -677,27 +692,73 @@ def read_csv(
         source_info = plc.io.SourceInfo([filepath_or_buffer])
         options = data_options()
         df, categorical_columns, ambiguous = read_data()
-    if ambiguous:
-        # With positional usecols, a short list of names labels the selected
-        # fields. Switching to name selection would read the leading fields.
+    raw_columns = [n for n in ambiguous if df._data[n].dtype.kind != "b"]
+    bool_columns = [n for n in ambiguous if df._data[n].dtype.kind == "b"]
+    if bool_columns:
+        # pandas tries numbers before custom boolean tokens, including when
+        # the caller assigns boolean meanings to numeric strings.
+        numeric_options = data_options(custom_booleans=False)
         if not positional_usecols:
-            options.set_use_cols_names(ambiguous)
+            numeric_options.set_use_cols_names(bool_columns)
+        numeric = DataFrame.from_pylibcudf(
+            plc.io.csv.read_csv(numeric_options)
+        )
+        for name in bool_columns:
+            candidate = numeric._data[name]
+            if (
+                candidate.dtype.kind in "iuf"
+                and candidate.null_count == df._data[name].null_count
+            ):
+                df._data[name] = candidate
+    if raw_columns:
+        # Preserve positional selection and the full schema width on retries.
+        if not positional_usecols:
+            options.set_use_cols_names(raw_columns)
+
+        def raw_type(typ):
+            return (
+                plc.DataType(plc.TypeId.STRING)
+                if typ.id() == plc.TypeId.EMPTY
+                else typ
+            )
+
         options.set_dtypes(
-            dict.fromkeys(ambiguous, plc.DataType(plc.TypeId.STRING))
+            {name: raw_type(typ) for name, typ in plc_dtypes.items()}
+            if isinstance(plc_dtypes, dict)
+            else [raw_type(typ) for typ in plc_dtypes]
         )
         raw = DataFrame.from_pylibcudf(plc.io.csv.read_csv(options))
     if (
         source_version is not None
         and (discover_schema or ambiguous)
-        and _csv_path_version(local_path) != source_version
+        and opened_file is not None
+        and opened_file.version != source_version
     ):
         raise OSError("CSV source changed between reads")
-    for name in ambiguous:
+    for name in raw_columns:
         if raw._data[name].null_count < df._data[name].null_count:
             df._data[name] = raw._data[name]
     for name, typ in categorical_columns.items():
         if isinstance(typ, CategoricalDtype) and name in df._data:
             col = df._data[name]
+            if (
+                PANDAS_GE_31
+                and get_option("mode.pandas_compatible")
+                and typ._categories is None
+                and isinstance(col, StringColumn)
+                and not col.is_all_null
+            ):
+                # pandas recognizes built-in boolean tokens irrespective of
+                # case; custom tokens are case sensitive.
+                lower = col.to_lower()
+                yes = lower == "true"
+                no = lower == "false"
+                if true_values:
+                    yes = yes | col.isin(true_values)
+                if false_values:
+                    no = no | col.isin(false_values)
+                if (yes | no).set_mask(col.mask, col.null_count).all():
+                    col = yes.set_mask(col.mask, col.null_count)
             if infer_categorical(typ):
                 if col.is_all_null:
                     typ = CategoricalDtype(

@@ -294,7 +294,9 @@ index : bool, default None
     own ranges. PyArrow dataset readers can return positional labels when
     combining these ranges. Start the dataset with ``index=True`` to preserve
     the labels for those readers. To switch to a partitioned or physical
-    index layout, write a new dataset.
+    index layout, write a new dataset. Coordinate the index layout across
+    concurrent PyArrow writers. Each writer can inspect only the fragments
+    already present when it checks the destination.
 partition_cols : list, optional, default None
     Column names by which to partition the dataset
     Columns are partitioned in the order they are given.

@@ -62,6 +62,8 @@ struct fused_for_options {
  *
  * Each partition's device buffer begins with its segment descriptors, followed
  * by the encoded segments, so decoding needs no host copy of the descriptors.
+ * The buffer keeps the allocation sized for the unencoded partition, so its
+ * `capacity()`, the memory it holds, can exceed its `size()`.
  * Its metadata records the segment count and the decoded size, followed by the
  * packed metadata of the decoded table, under a format version that readers of
  * packed metadata such as `cudf::unpack` reject. Fused payloads are valid only

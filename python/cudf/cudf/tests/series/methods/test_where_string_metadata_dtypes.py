@@ -214,3 +214,55 @@ def test_where_broadcast_preserves_arrow_validity(value, inplace):
     np.testing.assert_equal(
         result_array.to_pylist(), expected_array.to_pylist()
     )
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 labeled replacements")
+@pytest.mark.parametrize(
+    "dtype", ["Float32", "Float64", "float32[pyarrow]", "float64[pyarrow]"]
+)
+@pytest.mark.parametrize("inplace", [False, True])
+def test_where_pandas_nullable_float_replacement_validity(dtype, inplace):
+    with pd.option_context("future.distinguish_nan_and_na", True):
+        other = pd.Series(
+            [np.nan, pd.NA, 3.0], dtype=dtype, index=["b", "c", "a"]
+        )
+        expected = pd.Series(
+            [1.0, 2.0, 3.0], dtype=dtype, index=["a", "b", "c"]
+        )
+        actual = cudf.from_pandas(expected)
+        result = actual.where([False] * 3, other, inplace=inplace)
+        expected_result = expected.where([False] * 3, other, inplace=inplace)
+        if inplace:
+            assert result is None
+            result, expected_result = actual, expected
+        assert result.to_arrow().is_valid().to_pylist() == [True, True, False]
+        assert result.iloc[0] == expected_result.iloc[0] == 3.0
+        assert np.isnan(result.iloc[1]) and np.isnan(expected_result.iloc[1])
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 labeled replacements")
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize(
+    "source_labels,replacement_labels,error",
+    [
+        (
+            pd.DatetimeIndex(["2500-01-01"], dtype="datetime64[s]"),
+            pd.DatetimeIndex(["2000-01-01"], dtype="datetime64[ns]"),
+            "exceed the common resolution",
+        ),
+        (
+            pd.DatetimeIndex(["2000-01-01"], tz="UTC"),
+            pd.DatetimeIndex(["2000-01-01"]),
+            "timezone-aware and naive",
+        ),
+    ],
+)
+def test_where_rejects_unsupported_temporal_alignment(
+    source_labels, replacement_labels, error, inplace
+):
+    source = cudf.Series([1], index=source_labels)
+    other = cudf.Series([2], index=replacement_labels)
+    original = source.copy(deep=True)
+    with pytest.raises(NotImplementedError, match=error):
+        source.where([False], other, inplace=inplace)
+    assert_eq(source, original)

@@ -3965,8 +3965,20 @@ class Series(SingleColumnFrame, IndexedFrame):
                 raise NotImplementedError(
                     "Tuple or mapping replacements in string columns are not supported"
                 )
+        # Nullable floating replacements carry a validity bitmap independent
+        # of the NaN payload, including when they have pandas row labels.
+        keep_validity = (
+            PANDAS_GE_31
+            and isinstance(
+                other, (pd.Series, pd.api.extensions.ExtensionArray)
+            )
+            and is_pandas_nullable_extension_dtype(other.dtype)
+            and other.dtype.kind == "f"
+        )
         if PANDAS_GE_31 and isinstance(other, pd.Series):
-            other = Series(other)
+            other = Series(
+                other, nan_as_null=False if keep_validity else no_default
+            )
         if PANDAS_GE_31 and isinstance(other, Series):
             target = self.index
             labels = other.index
@@ -4002,13 +4014,6 @@ class Series(SingleColumnFrame, IndexedFrame):
             if not other.index.equals(target):
                 other = other.reindex(target)
         if not is_scalar(other):
-            # Nullable floating arrays store validity independently of NaNs.
-            keep_validity = (
-                PANDAS_GE_31
-                and isinstance(other, pd.api.extensions.ExtensionArray)
-                and is_pandas_nullable_extension_dtype(other.dtype)
-                and other.dtype.kind == "f"
-            )
             other = as_column(
                 other, nan_as_null=False if keep_validity else None
             )

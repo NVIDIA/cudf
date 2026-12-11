@@ -1831,6 +1831,13 @@ class Index(SingleColumnFrame):
         if not isinstance(other, Index) or len(self) != len(other):
             return False
 
+        if (
+            isinstance(self, DatetimeIndex)
+            and isinstance(other, DatetimeIndex)
+            and self.dtype != other.dtype
+        ):
+            return False
+
         check_dtypes = False
 
         self_is_categorical = isinstance(self, CategoricalIndex)

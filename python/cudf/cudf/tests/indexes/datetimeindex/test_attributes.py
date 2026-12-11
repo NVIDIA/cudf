@@ -298,3 +298,13 @@ def test_datetimeindex_inferred_type(dates):
     gidx = cudf.DatetimeIndex(dates)
     pidx = pd.DatetimeIndex(dates)
     assert_eq(gidx.inferred_type, pidx.inferred_type)
+
+
+@pytest.mark.parametrize("zone", ["UTC", "US/Eastern", "Europe/Berlin"])
+def test_datetime_equals_requires_matching_timezone(zone):
+    source = pd.date_range("2024-10-30", periods=3, tz="US/Eastern")
+    other = source.tz_convert(zone)
+    with cudf.option_context("mode.pandas_compatible", True):
+        left, right = cudf.from_pandas(source), cudf.from_pandas(other)
+        assert left.equals(right) == source.equals(other)
+        assert right.equals(left) == other.equals(source)

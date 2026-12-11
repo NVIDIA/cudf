@@ -373,6 +373,26 @@ def test_serialize_seriesresampler():
     assert_eq(actual, expected)
 
 
+@pytest.mark.parametrize(
+    "selection,legacy", [("x", False), ("x", True), (["x"], False)]
+)
+def test_serialize_selected_resampler(selection, legacy):
+    frame = cudf.DataFrame(
+        {"x": [1, 3]}, index=cudf.to_datetime(["2025-01-01", "2025-01-03"])
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        child = frame.resample("D")[selection]
+        header, frames = child.device_serialize()
+        if legacy:
+            header.pop("has_selection", None)
+        header = msgpack.loads(msgpack.dumps(header), use_list=False)
+        restored = type(child).device_deserialize(header, frames)
+        assert restored.sum().equals(child.sum())
+        assert restored.size().equals(child.size())
+        assert restored._selection == child._selection
+        assert restored.sum().index.freq == child.sum().index.freq
+
+
 def test_serialize_string_check_buffer_sizes():
     df = cudf.DataFrame({"a": ["a", "b", "cd", None]})
     expect = df.memory_usage(deep=True).loc["a"]

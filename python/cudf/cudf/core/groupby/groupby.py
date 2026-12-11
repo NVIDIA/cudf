@@ -2312,6 +2312,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             "sort": self._sort,
             "dropna": self._dropna,
             "as_index": self._as_index,
+            "group_keys": self._group_keys,
         }
 
         obj_header, obj_frames = self.obj.serialize()
@@ -2322,6 +2323,7 @@ class GroupBy(Serializable, Reducible, Scannable):
 
         grouping_header, grouping_frames = self.grouping.serialize()
         header["grouping"] = grouping_header
+        header["has_selection"] = self._selection is not None
         header["num_grouping_frames"] = len(grouping_frames)
         frames.extend(grouping_frames)
 
@@ -2335,10 +2337,24 @@ class GroupBy(Serializable, Reducible, Scannable):
         obj = obj_type.deserialize(
             header["obj"], frames[: header["num_obj_frames"]]
         )
-        grouping = _Grouping.deserialize(
-            header["grouping"], frames[header["num_obj_frames"] :]
+        grouping_header = header["grouping"]
+        # Bin labels identify the resample grouping in older headers too.
+        has_bins = "__bin_labels" in grouping_header
+        if has_bins:
+            from cudf.core.resample import _ResampleGrouping
+
+            grouping_type = _ResampleGrouping
+        else:
+            grouping_type = _Grouping
+        grouping = grouping_type.deserialize(
+            grouping_header, frames[header["num_obj_frames"] :]
         )
-        return cls(obj, grouping, **kwargs)
+        result = cls(obj, grouping, **kwargs)
+        if header.get("has_selection", has_bins):
+            # The serialized child already contains the selected labels,
+            # including their original types and order.
+            result._selection = tuple(obj._column_names)
+        return result
 
     def _grouped(
         self, *, include_groups: bool = True, order_groups: bool | None = None

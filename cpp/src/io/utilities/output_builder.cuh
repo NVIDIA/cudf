@@ -6,13 +6,13 @@
 #pragma once
 
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
 #include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda/buffer>
@@ -285,6 +285,19 @@ class output_builder {
   }
 
   /**
+   * @brief Sets the stream used for subsequent destruction of the internal buffers.
+   *
+   * @param stream The new stream. All previous work on the internal buffers must be ordered before
+   *               work on this stream.
+   */
+  void set_stream(cuda::stream_ref stream)
+  {
+    for (auto& chunk : _chunks) {
+      chunk.storage.set_stream(stream);
+    }
+  }
+
+  /**
    * @brief Returns the first element that was written to the output.
    *        Requires a previous call to `next_output` and `advance_output` and `size() > 0`.
    * @param stream The stream used to access the element.
@@ -338,11 +351,10 @@ class output_builder {
     }();
     auto output_it = output.begin();
     for (auto const& chunk : _chunks) {
-      output_it =
-        thrust::copy(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                     chunk.storage.begin(),
-                     chunk.storage.begin() + chunk.size,
-                     output_it);
+      output_it = thrust::copy(cudf::detail::exec_policy_nosync(stream, mr),
+                               chunk.storage.begin(),
+                               chunk.storage.begin() + chunk.size,
+                               output_it);
     }
     return output;
   }

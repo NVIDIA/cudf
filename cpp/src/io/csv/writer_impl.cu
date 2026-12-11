@@ -20,6 +20,7 @@
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/batched_memcpy.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/io/data_sink.hpp>
@@ -38,8 +39,6 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cuda/buffer>
 #include <cuda/cmath>
@@ -155,7 +154,7 @@ void write_compressed_to_sink(data_sink* out_sink,
 
   cuda::device_buffer<io::detail::codec_exec_result> d_results(
     stream, temp_mr, num_blocks, cuda::no_init);
-  thrust::fill(rmm::exec_policy_nosync(stream, temp_mr),
+  thrust::fill(cudf::detail::exec_policy_nosync(stream, mr),
                d_results.begin(),
                d_results.end(),
                io::detail::codec_exec_result{0, io::detail::codec_status::FAILURE});
@@ -461,7 +460,7 @@ void write_chunked_begin(data_sink* out_sink,
     if (compression != compression_type::NONE) {
       // the compressor operates on device memory, so the header needs to be copied to the device
       auto const d_header = cudf::detail::make_device_buffer_async(
-        host_span<char const>{header}, stream, mr.get_temporary_mr());
+        host_span<char const>{header}, stream, mr.as_temporary());
       write_compressed_to_sink(
         out_sink, d_header, {}, compression, options.get_compression_block_size(), stream, mr);
     } else {
@@ -498,7 +497,8 @@ void write_chunked(data_sink* out_sink,
     auto const empty_str = string_scalar("", true, stream, mr.as_temporary());
     // use join_strings when the output will be less than 2GB
     if (total_size < static_cast<int64_t>(std::numeric_limits<size_type>::max())) {
-      return cudf::strings::detail::join_strings(str_column_view, newline, empty_str, stream, mr)
+      return cudf::strings::detail::join_strings(
+               str_column_view, newline, empty_str, stream, mr.as_temporary())
         ->release();
     }
     auto nl_col =
@@ -506,14 +506,19 @@ void write_chunked(data_sink* out_sink,
     // convert the last element into an empty string by resetting the last offset value
     auto& offsets     = nl_col->child(strings_column_view::offsets_column_index);
     auto offsets_view = offsets.mutable_view();
-    cudf::fill_in_place(offsets_view,
-                        offsets.size() - 1,  // set the last element with
-                        offsets.size(),      // the value from 2nd to last element
-                        *cudf::detail::get_element(offsets.view(), offsets.size() - 2, stream, mr),
-                        stream);
+    cudf::fill_in_place(
+      offsets_view,
+      offsets.size() - 1,  // set the last element with
+      offsets.size(),      // the value from 2nd to last element
+      *cudf::detail::get_element(offsets.view(), offsets.size() - 2, stream, mr.as_temporary()),
+      stream);
     auto const nl_tbl = cudf::table_view({str_column_view.parent(), nl_col->view()});
-    return cudf::strings::detail::concatenate(
-             nl_tbl, empty_str, empty_str, strings::separator_on_nulls::NO, stream, mr)
+    return cudf::strings::detail::concatenate(nl_tbl,
+                                              empty_str,
+                                              empty_str,
+                                              strings::separator_on_nulls::NO,
+                                              stream,
+                                              mr.as_temporary())
       ->release();
   }();
   auto const total_num_bytes = contents_w_nl.data->size();

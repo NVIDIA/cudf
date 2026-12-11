@@ -27,7 +27,6 @@
 #include <cuco/extent.cuh>
 #include <cuda/buffer>
 #include <cuda/iterator>
-#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <thrust/copy.h>
 #include <thrust/sequence.h>

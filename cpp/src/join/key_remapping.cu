@@ -33,7 +33,6 @@
 #include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
-#include <cuda/memory_resource>
 #include <cuda/std/atomic>
 #include <cuda/stream>
 #include <thrust/fill.h>

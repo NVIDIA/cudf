@@ -17,7 +17,6 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
-#include <cuda/memory_resource>
 #include <cuda/std/cstdint>
 #include <cuda/stream>
 

@@ -734,9 +734,15 @@ NODEIDS_THAT_FAIL = {
     "tests/copy_view/test_methods.py::test_methods_copy_keyword[tz_convert-False]": "AssertionError: assert False",
     "tests/copy_view/test_methods.py::test_methods_copy_keyword[tz_convert-None]": "AssertionError: assert False",
     "tests/copy_view/test_methods.py::test_methods_copy_keyword[tz_convert-True]": "AssertionError: assert False",
-    "tests/copy_view/test_methods.py::test_methods_copy_keyword[tz_localize-False]": "NumPy host arrays materialized from GPU data do not share memory",
-    "tests/copy_view/test_methods.py::test_methods_copy_keyword[tz_localize-None]": "NumPy host arrays materialized from GPU data do not share memory",
-    "tests/copy_view/test_methods.py::test_methods_copy_keyword[tz_localize-True]": "NumPy host arrays materialized from GPU data do not share memory",
+    "tests/copy_view/test_methods.py::test_methods_copy_keyword[tz_localize-False]": "NumPy host arrays materialized from GPU data do not share memory"
+    if not PANDAS_GE_31
+    else None,
+    "tests/copy_view/test_methods.py::test_methods_copy_keyword[tz_localize-None]": "NumPy host arrays materialized from GPU data do not share memory"
+    if not PANDAS_GE_31
+    else None,
+    "tests/copy_view/test_methods.py::test_methods_copy_keyword[tz_localize-True]": "NumPy host arrays materialized from GPU data do not share memory"
+    if not PANDAS_GE_31
+    else None,
     "tests/copy_view/test_methods.py::test_methods_series_copy_keyword[astype-False]": "TODO: Add a reason for failure",
     "tests/copy_view/test_methods.py::test_methods_series_copy_keyword[astype-None]": "TODO: Add a reason for failure",
     "tests/copy_view/test_methods.py::test_methods_series_copy_keyword[astype-True]": "TODO: Add a reason for failure",
@@ -2665,8 +2671,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexing/test_loc.py::TestLocSetitemWithExpansion::test_loc_setitem_with_expansion_nonunique_index[string-python-True]": 'AssertionError: Column name="0" are different'
     if not PANDAS_GE_31
     else None,
-    "tests/indexing/test_loc.py::TestLocSetitemWithExpansion::test_loc_setitem_with_expansion_series_cannot_hold[Int64-item1]": "TODO: Fails starting with pandas version 3.1.1 (existing loc indexing, tuple representation, or expansion dtype limitation, also in 3.0.6)",
-    "tests/indexing/test_loc.py::TestLocSetitemWithExpansion::test_loc_setitem_with_expansion_series_cannot_hold[boolean-item2]": "TODO: Fails starting with pandas version 3.1.1 (existing loc indexing, tuple representation, or expansion dtype limitation, also in 3.0.6)",
     "tests/indexing/test_loc.py::test_loc_getitem_multiindex_tuple_level": "AssertionError: DataFrame Expected type <class 'pandas.DataFrame'>, found <class 'pandas.Series'> instead"
     if not PANDAS_GE_31
     else None,
@@ -2682,7 +2686,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexing/test_partial.py::TestEmptyFrameSetitemExpansion::test_partial_set_empty_frame_empty_consistencies": "AssertionError: Attributes of DataFrame.iloc[:, 1] (column name='y') are different",
     "tests/indexing/test_partial.py::TestEmptyFrameSetitemExpansion::test_partial_set_empty_frame_no_index": "object vs str dtype mismatch: cudf constructs zero-row columns as object to match pandas, but cudf operations produce the default string dtype for empty columns",
     "tests/indexing/test_partial.py::TestPartialSetting::test_loc_with_list_of_strings_representing_datetimes[DataFrame-idx1-labels1-expected_idx1]": "AssertionError: (None, <4 * Days>)",
-    "tests/indexing/test_partial.py::TestPartialSetting::test_partial_setting2": "TypeError: unsupported operand type(s) for +: 'Timestamp' and 'DateOffset'",
     "tests/indexing/test_scalar.py::TestMultiIndexScalar::test_multiindex_at_get_one_level": "TODO: Add a reason for failure",
     "tests/io/excel/test_odswriter.py::test_cell_value_type[1-float-value-1]": "TODO: Add a reason for failure",
     "tests/io/excel/test_odswriter.py::test_cell_value_type[1.5-float-value-1.5]": "TODO: Add a reason for failure",
@@ -3723,8 +3726,9 @@ NODEIDS_THAT_FAIL = {
     "tests/strings/test_extract.py::test_extract_expand_capture_groups[string=object]": "AssertionError: DataFrame.iloc[:, 0] (column name='0') are different",
     "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[bool-dtype-string=object]": "AssertionError: DataFrame.iloc[:, 1] (column name='number') are different",
     "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[categorical-string=object]": "AssertionError: DataFrame.iloc[:, 1] (column name='number') are different",
-    "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[datetime-string=object]": "AssertionError: DataFrame.iloc[:, 1] (column name='number') are different",
-    "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[datetime-tz-string=object]": "AssertionError: DataFrame.iloc[:, 1] (column name='number') are different",
+    "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[datetime-tz-string=object]": "AssertionError: DataFrame.iloc[:, 1] (column name='number') are different"
+    if not PANDAS_GE_31
+    else None,
     "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[float32-string=object]": "AssertionError: DataFrame.iloc[:, 1] (column name='number') are different",
     "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[float64-string=object]": "AssertionError: DataFrame.iloc[:, 1] (column name='number') are different",
     "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[int16-string=object]": "AssertionError: DataFrame.iloc[:, 1] (column name='number') are different",

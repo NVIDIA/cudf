@@ -6247,11 +6247,12 @@ def test_pyarrow_index_only_preserves_file_on_invalid_setup(
 
 
 @pytest.mark.parametrize("name", ["data", "__index_level_0__"])
+@pytest.mark.parametrize("compatible", [False, True])
 def test_pyarrow_ordinary_dataset_keeps_range_index_in_metadata(
-    tmp_path, name
+    tmp_path, name, compatible
 ):
     frame = pd.DataFrame({name: [12, 13]}, index=pd.RangeIndex(5, 9, 2))
-    with cudf.option_context("mode.pandas_compatible", True):
+    with cudf.option_context("mode.pandas_compatible", compatible):
         cudf.from_pandas(frame).to_parquet(tmp_path, engine="pyarrow")
     table = pq.read_table(tmp_path)
     assert table.column_names == [name]
@@ -6297,3 +6298,72 @@ def test_pyarrow_dataset_partitions_by_generated_index_field(
     assert sorted(
         pq.ParquetFile(part).read()["value"][0].as_py() for part in parts
     ) == [42, 43]
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize(
+    "writer_options", [{}, {"basename_template": "new-{i}.parquet"}]
+)
+@pytest.mark.parametrize("backend", ["local", "fsspec"])
+def test_pyarrow_append_named_range_index_keeps_physical_field(
+    tmp_path, legacy, writer_options, backend
+):
+    import fsspec
+
+    path = str(tmp_path / "append")
+    fs = fsspec.filesystem("memory" if backend == "fsspec" else "file")
+    old = pd.DataFrame(index=pd.RangeIndex(1, 4, name="rows"))
+    new = pd.DataFrame(index=pd.RangeIndex(4, 7, name="rows"))
+    # Recreate either layout previously emitted by cuDF and pandas.
+    old_table = (
+        cudf.from_pandas(old).to_arrow(preserve_index=True)
+        if legacy
+        else pa.Table.from_pandas(old, preserve_index=True)
+    )
+    pq.write_to_dataset(old_table, path, filesystem=fs)
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(new).to_parquet(
+            path, engine="pyarrow", filesystem=fs, **writer_options
+        )
+    (field,) = old_table.column_names
+    for name in fs.glob(path + "/*.parquet"):
+        assert pq.read_schema(name, filesystem=fs).names == [field]
+    table = pq.read_table(path, columns=[field], filesystem=fs)
+    assert sorted(table.column(field).to_pylist()) == list(range(1, 7))
+    assert table.to_pandas().index.name == "rows"
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_pyarrow_explicit_range_index_physical_projection(
+    tmp_path, compatible
+):
+    frame = cudf.DataFrame(
+        {"value": [10, 11]}, index=cudf.RangeIndex(2, 6, 2, name="rows")
+    )
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        frame.to_parquet(tmp_path, engine="pyarrow", index=True)
+    field = "__index_level_0__"
+    assert pq.read_table(tmp_path, columns=[field]).column(
+        field
+    ).to_pylist() == [2, 4]
+
+
+def test_pyarrow_named_range_index_append_with_explicit_schema(tmp_path):
+    field = "__index_level_0__"
+    first = cudf.DataFrame(index=cudf.RangeIndex(3, name="rows"))
+    pq.write_to_dataset(first.to_arrow(preserve_index=True), tmp_path)
+    second = cudf.DataFrame(index=cudf.RangeIndex(3, 6, name="rows"))
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pytest.raises(ValueError, match="existing RangeIndex field"):
+            second.to_parquet(
+                tmp_path,
+                engine="pyarrow",
+                schema=pa.schema([("rows", pa.int64())]),
+            )
+        assert len(list(tmp_path.glob("*.parquet"))) == 1
+        second.to_parquet(
+            tmp_path, engine="pyarrow", schema=pa.schema([(field, pa.int64())])
+        )
+    table = pq.read_table(tmp_path)
+    assert sorted(table.column(field).to_pylist()) == list(range(6))
+    assert table.to_pandas().index.name == "rows"

@@ -2782,6 +2782,85 @@ def test_csv_compressed_s3_range_rejected_before_category_discovery(
 @pytest.mark.skipif(
     not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
 )
+@pytest.mark.parametrize("header", ["infer", 0, 2])
+@pytest.mark.parametrize(
+    "offset,error,message",
+    [
+        (1, RuntimeError, "byte_range offset with header not supported"),
+        (100, ValueError, "Invalid byte range offset"),
+    ],
+)
+@pytest.mark.parametrize("size", [0, 20])
+def test_csv_s3_header_offset_rejected_before_snapshot(
+    tmp_path, monkeypatch, header, offset, error, message, size
+):
+    import pylibcudf as plc
+
+    source = tmp_path / "data.csv"
+    source.write_bytes(b"i,c\n1,x\n")
+    info = plc.io.SourceInfo
+    monkeypatch.setattr(plc.io, "SourceInfo", lambda sources: info([source]))
+    s3fs = pytest.importorskip("s3fs")
+    fs = s3fs.S3FileSystem(anon=True)
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail(
+            "invalid header and offset must be rejected before snapshot"
+        )
+
+    monkeypatch.setattr("cudf.io.csv._kvikio_s3_filesystem", unexpected_read)
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        with pytest.raises(error, match=message):
+            cudf.read_csv(
+                "s3://bucket/data.csv",
+                filesystem=fs,
+                dtype=[int, "category"],
+                byte_range=(offset, size),
+                header=header,
+            )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+def test_csv_s3_discovery_requires_native_remote_io(monkeypatch):
+    import pylibcudf as plc
+
+    s3fs = pytest.importorskip("s3fs")
+    fs = s3fs.S3FileSystem(anon=True)
+    calls = []
+
+    class NativeUnavailable:
+        def _get_source_sizes(self):
+            calls.append("native")
+            raise RuntimeError("native remote I/O unavailable")
+
+    def unexpected_snapshot(*args, **kwargs):
+        pytest.fail("snapshot attempted before native source validation")
+
+    monkeypatch.setattr(
+        plc.io, "SourceInfo", lambda sources: NativeUnavailable()
+    )
+    monkeypatch.setattr(
+        "cudf.io.csv._kvikio_s3_filesystem", unexpected_snapshot
+    )
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        with pytest.raises(
+            RuntimeError, match="native remote I/O unavailable"
+        ):
+            cudf.read_csv(
+                "s3://bucket/data.csv", filesystem=fs, dtype=[int, "category"]
+            )
+    assert calls == ["native"]
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
 def test_csv_category_uses_buffer_snapshot(monkeypatch):
     import pylibcudf as plc
 

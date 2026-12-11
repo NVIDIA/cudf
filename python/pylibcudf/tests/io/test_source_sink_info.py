@@ -64,6 +64,14 @@ def test_source_info_ctor_multiple(io_class, sources, tmp_path):
     io_class(sources)
 
 
+def test_source_sizes_from_native_files(tmp_path):
+    empty = tmp_path / "empty"
+    empty.write_bytes(b"")
+    data = tmp_path / "data"
+    data.write_bytes(b"abc")
+    assert plc.io.SourceInfo([empty, data])._get_source_sizes() == [0, 3]
+
+
 @pytest.mark.parametrize(
     "sources",
     [

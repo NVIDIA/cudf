@@ -16,7 +16,7 @@ from libcpp.vector cimport vector
 from pylibcudf.io.datasource cimport Datasource
 
 from pylibcudf.libcudf.io.data_sink cimport data_sink
-from pylibcudf.libcudf.io.datasource cimport datasource
+from pylibcudf.libcudf.io.datasource cimport datasource, make_datasources
 from pylibcudf.libcudf.io.types cimport (
     const_byte,
     column_encoding,
@@ -623,6 +623,17 @@ cdef class SourceInfo:
                              "bytes, io.BytesIO, io.StringIO, or a Datasource")
 
         self.c_obj = source_info(host_span[host_span[const_byte]](self._hspans))
+
+    def _get_source_sizes(self) -> list[int]:
+        """Open the native datasources and return their sizes without reading payload."""
+        cdef vector[unique_ptr[datasource]] sources
+        cdef vector[size_t] sizes
+        cdef size_t i
+        with nogil:
+            sources = make_datasources(self.c_obj)
+            for i in range(sources.size()):
+                sizes.push_back(sources[i].get().size())
+        return sizes
 
     @staticmethod
     def _is_remote_uri(path: str | os.PathLike) -> bool:

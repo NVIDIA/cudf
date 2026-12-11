@@ -3589,7 +3589,7 @@ TEST_F(JoinTest, HashJoinPartitionedRetrieveMemoryResources)
     harness,
     [&](cudf::memory_resources mr) { return join.partitioned_inner_join(context, stream, mr); },
     [](auto const& result) {
-      return sizeof(cudf::size_type) * (result.first->capacity() + result.second->capacity());
+      return sizeof(cudf::size_type) * (result.first->size() + result.second->size());
     },
     [&](auto const& result) {
       auto const left_indices =

@@ -10545,7 +10545,10 @@ def _align_duplicate_datetime_rows(lhs, rhs):
         }
     )
     pairs = left.merge(right, how="outer", on="time").sort_values(
-        ["time", "left", "right"]
+        ["time", "left", "right"],
+        # A non-unique join sorts NaT first. An empty side instead sorts
+        # the surviving index, which puts NaT last.
+        na_position="first" if len(lhs) and len(rhs) else "last",
     )
     index = DatetimeIndex._from_column(
         pairs._data["time"],

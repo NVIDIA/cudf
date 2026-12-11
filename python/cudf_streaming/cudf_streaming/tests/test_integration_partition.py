@@ -16,9 +16,10 @@ from cudf_streaming.partition_utils import (
     unpack_and_concat,
     unpack_and_concat_cost,
 )
-from cudf_streaming.testing import assert_eq
+from cudf_streaming.testing import assert_eq, record_reservation_events
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.buffer_resource import BufferResource
+from rapidsmpf.memory.reservation_events import ReservationContextCreator
 from rapidsmpf.memory.spill import spill_partitions, unspill_partitions
 from rmm.pylibrmm.stream import DEFAULT_STREAM
 
@@ -209,3 +210,85 @@ def test_round_trip_with_reservations(
         got = unpack_and_concat(parts, stream, br, reservation=concat_res)
         assert concat_res.size == 0
         assert_eq(expect, got, sort_rows=0)
+
+
+@pytest.mark.parametrize(
+    "operation", ["partition_and_pack", "split_and_pack", "unpack_and_concat"]
+)
+@pytest.mark.parametrize("with_context", [True, False])
+def test_reservation_context(
+    device_mr: rmm.mr.CudaMemoryResource,
+    operation: str,
+    *,
+    with_context: bool,
+) -> None:
+    """A caller-provided reservation carries its reservation context."""
+    br = BufferResource(device_mr)
+    stream = DEFAULT_STREAM
+    expect = _make_table([[1, 2, 3, 4], [5, 6, 7, 8]])
+    reservation_context = ReservationContextCreator().create()
+    passed_context = reservation_context if with_context else None
+    # Packed up front, so that unpack_and_concat has something to consume.
+    packed = list(
+        partition_and_pack(
+            expect,
+            columns_to_hash=(0,),
+            num_partitions=2,
+            stream=stream,
+            br=br,
+        ).values()
+    )
+
+    with record_reservation_events(br) as events:
+        if operation == "partition_and_pack":
+            reservation = br.reserve_device_memory_and_spill(
+                partition_and_pack_cost(expect, stream, br),
+                allow_overbooking=True,
+                reservation_context=passed_context,
+            )
+            partition_and_pack(
+                expect,
+                columns_to_hash=(0,),
+                num_partitions=2,
+                stream=stream,
+                br=br,
+                reservation=reservation,
+            )
+        elif operation == "split_and_pack":
+            reservation = br.reserve_device_memory_and_spill(
+                split_and_pack_cost(expect, stream, br),
+                allow_overbooking=True,
+                reservation_context=passed_context,
+            )
+            split_and_pack(
+                expect,
+                splits=[2],
+                stream=stream,
+                br=br,
+                reservation=reservation,
+            )
+        else:
+            reservation = br.reserve_device_memory_and_spill(
+                unpack_and_concat_cost(packed),
+                allow_overbooking=True,
+                reservation_context=passed_context,
+            )
+            got = unpack_and_concat(
+                packed,
+                stream=stream,
+                br=br,
+                reservation=reservation,
+            )
+            assert_eq(expect, got, sort_rows=0)
+
+    assert events
+    if with_context:
+        assert any(
+            event.reservation_context == reservation_context
+            and event.byte_delta > 0
+            for event in events
+        )
+    else:
+        assert not any(
+            event.reservation_context.is_attributed for event in events
+        )

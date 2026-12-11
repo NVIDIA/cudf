@@ -20,8 +20,11 @@
 #endif
 
 #include <cuda/std/algorithm.max.h>
-#include <cuda/std/functional>
-#include <cuda/std/utility>
+#include <cuda/std/algorithm.min.h>
+#include <cuda/std/bit>
+#include <cuda/std/cstdint>
+#include <cuda/std/cstring>
+#include <cuda/std/memory>
 
 // This file should only include device code logic.
 // Host-only or host/device code should be defined in the string_view.hpp header file.
@@ -55,6 +58,14 @@ __device__ inline size_type characters_in_string(char const* str, size_type byte
 }
 
 /**
+ * @brief Byte offset reached while locating a UTF-8 character position and the remaining count.
+ */
+struct character_position_result {
+  size_type byte_offset          = 0;  ///< Byte offset reached in the string.
+  size_type remaining_characters = 0;  ///< Characters still needed to reach the requested position.
+};
+
+/**
  * @brief Count the bytes to a specified character position
  *
  * Returns the number of bytes and any left over position value.
@@ -65,8 +76,8 @@ __device__ inline size_type characters_in_string(char const* str, size_type byte
  * @param pos Character position to count to
  * @return The number of bytes and the left over non-counted position value
  */
-__device__ inline cuda::std::pair<size_type, size_type> bytes_to_character_position(
-  string_view d_str, size_type pos)
+__device__ inline character_position_result bytes_to_character_position(string_view d_str,
+                                                                        size_type pos)
 {
   size_type bytes    = 0;
   auto ptr           = d_str.data();
@@ -296,7 +307,7 @@ __device__ inline char_utf8 string_view::operator[](size_type pos) const
 __device__ inline size_type string_view::byte_offset(size_type pos) const
 {
   if (length() == size_bytes()) return pos;
-  return cuda::std::get<0>(strings::detail::bytes_to_character_position(*this, pos));
+  return strings::detail::bytes_to_character_position(*this, pos).byte_offset;
 }
 
 __device__ inline int string_view::compare(string_view const& in) const
@@ -311,6 +322,56 @@ __device__ inline int string_view::compare(char const* data, size_type bytes) co
   auto const* ptr2     = reinterpret_cast<unsigned char const*>(data);
   if ((ptr1 == ptr2) && (bytes == len1)) return 0;
   size_type idx = 0;
+#if defined(__CUDACC__)
+  // Compare 4 bytes at a time using aligned word loads, realigning misaligned strings with a
+  // funnel shift. Loads never extend past the last byte of either string.
+  constexpr size_type word_size      = sizeof(cuda::std::uint32_t);
+  constexpr size_type min_word_bytes = 2 * word_size;      // shorter strings use the byte loop
+  constexpr size_type tail_bytes     = 2 * word_size - 2;  // most bytes left after the word loop
+
+  auto const n = cuda::std::min(len1, bytes);
+  if (n >= min_word_bytes) {
+    // <cuda/memory> (cuda::align_down, cuda::ptr_rebind) cannot be used here: this header is also
+    // compiled with NVRTC
+    auto const offset1 = reinterpret_cast<cuda::std::uintptr_t>(ptr1) % word_size;
+    auto const offset2 = reinterpret_cast<cuda::std::uintptr_t>(ptr2) % word_size;
+    auto const sh1     = static_cast<cuda::std::uint32_t>(offset1) * 8u;
+    auto const sh2     = static_cast<cuda::std::uint32_t>(offset2) * 8u;
+    auto const* w1     = reinterpret_cast<cuda::std::uint32_t const*>(ptr1 - offset1);
+    auto const* w2     = reinterpret_cast<cuda::std::uint32_t const*>(ptr2 - offset2);
+    // memcpy keeps the word loads alias-safe; it compiles to a single aligned load
+    auto const load = [](cuda::std::uint32_t const* w) {
+      cuda::std::uint32_t v;
+      cuda::std::memcpy(&v, cuda::std::assume_aligned<word_size>(w), sizeof(v));
+      return v;
+    };
+    // a misaligned string also reads the next word, so it must stop one word earlier
+    auto const load_limit = [](size_type size, cuda::std::uint32_t shift) {
+      return shift ? size - word_size + static_cast<size_type>(shift / 8u) : size;
+    };
+    auto const limit = cuda::std::min(load_limit(len1, sh1), load_limit(bytes, sh2));
+    // limit >= word_size + 1 here since n >= min_word_bytes, so the subtraction cannot underflow
+    for (; idx <= limit - word_size; idx += word_size, ++w1, ++w2) {
+      auto const v1 = sh1 ? __funnelshift_r(load(w1), load(w1 + 1), sh1) : load(w1);
+      auto const v2 = sh2 ? __funnelshift_r(load(w2), load(w2 + 1), sh2) : load(w2);
+      if (v1 != v2) {
+        // byte-swap the little-endian words so the unsigned compare is lexicographic
+        return cuda::std::byteswap(v1) < cuda::std::byteswap(v2) ? -1 : 1;
+      }
+    }
+    // Compare the last tail_bytes before n with fixed-offset loads instead of a divergent loop.
+    // Any bytes overlapping the word loop are already known to be equal.
+    auto const tail = [n](unsigned char const* p) {
+      cuda::std::uint64_t v = 0;
+      cuda::std::memcpy(&v, p + n - tail_bytes, tail_bytes);
+      return cuda::std::byteswap(v);  // first byte most significant
+    };
+    auto const t1 = tail(ptr1);
+    auto const t2 = tail(ptr2);
+    if (t1 != t2) { return t1 < t2 ? -1 : 1; }
+    idx = n;
+  }
+#endif
   for (; (idx < len1) && (idx < bytes); ++idx) {
     if (*ptr1 != *ptr2) return static_cast<int32_t>(*ptr1) - static_cast<int32_t>(*ptr2);
     ++ptr1;
@@ -366,7 +427,9 @@ __device__ inline size_type string_view::find_impl(char const* str,
                                                    size_type pos,
                                                    size_type count) const
 {
-  if (!str || pos < 0) { return npos; }
+  // An empty target may have a null data pointer, for example when it comes from
+  // a strings column with no character data; it is still found at pos.
+  if ((!str && bytes > 0) || pos < 0) { return npos; }
   if (pos > 0 && pos > length()) { return npos; }
 
   // use iterator to help reduce character/byte counting

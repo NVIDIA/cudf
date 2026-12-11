@@ -568,6 +568,7 @@ _ROUNDING_FREQUENCIES = (
     (_NANOSECONDS_PER_UNIT["ns"], plc.datetime.RoundingFrequency.NANOSECOND, False),
 )
 _INT64 = plc.DataType(plc.TypeId.INT64)
+_INT64_DTYPE = DataType(pl.Int64())
 _UINT64 = plc.DataType(plc.TypeId.UINT64)
 _AST = plc.expressions.ASTOperator
 
@@ -793,6 +794,56 @@ def _plan_unit_truncate(
     if every_ticks > _MAX_TRUNCATE_TICKS:
         raise NotImplementedError(f"dt.truncate with every={every!r}")
     return _TruncatePlan(method, every_ticks, day, on_date)
+
+
+def _plan_offset_by(dtype: DataType, by: str) -> int:
+    """
+    Translate ``dt.offset_by(by)`` into a number of ticks to add.
+
+    Parameters
+    ----------
+    dtype
+        Dtype of the column being offset.
+    by
+        Duration string such as ``"40m"`` or ``"-1d1h"``.
+
+    Returns
+    -------
+    The signed tick count in the column's time unit, or in microseconds for
+    Dates. Durations finer than the time unit are rounded toward zero, as in
+    Polars.
+
+    Raises
+    ------
+    NotImplementedError
+        If the dtype or offset is unsupported, including calendar months,
+        quarters, and years, or days and weeks on a time zone aware column.
+    """
+    polars_type = dtype.polars_type
+    if isinstance(polars_type, pl.Date):
+        time_unit, time_zone = "us", None
+    elif isinstance(polars_type, pl.Datetime):
+        time_unit, time_zone = polars_type.time_unit, polars_type.time_zone
+    else:
+        raise NotImplementedError(f"dt.offset_by on {polars_type}")
+    negative = by.startswith("-")
+    parsed = _parse_duration_string(by.removeprefix("-"))
+    if parsed is None:
+        raise NotImplementedError(f"Unsupported offset: {by!r}")
+    months, weeks, days, nanoseconds = parsed
+    if months > 0:
+        raise NotImplementedError(f"dt.offset_by with calendar units: {by!r}")
+    if time_zone is not None and (weeks > 0 or days > 0):
+        raise NotImplementedError(
+            f"dt.offset_by with days or weeks on a time zone aware column: {by!r}"
+        )
+    total_nanoseconds = (7 * weeks + days) * _NANOSECONDS_PER_DAY + nanoseconds
+    # polars holds the duration in INT64 nanoseconds, where a longer one wraps
+    # before it is converted to the column's time unit.
+    if total_nanoseconds >= 2**63:
+        raise NotImplementedError(f"Offset too large to evaluate: {by!r}")
+    ticks = total_nanoseconds // _NANOSECONDS_PER_UNIT[time_unit]
+    return -ticks if negative else ticks
 
 
 def _int64_literal(value: int, stream: Stream) -> plc.expressions.Literal:
@@ -1167,6 +1218,7 @@ class TemporalFunction(Expr):
     _valid_ops: ClassVar[set[Name]] = {
         *_COMPONENT_MAP.keys(),
         Name.Combine,
+        Name.OffsetBy,
         Name.Round,
         Name.IsLeapYear,
         Name.OrdinalDay,
@@ -1195,6 +1247,30 @@ class TemporalFunction(Expr):
         options: tuple[Any, ...],
         *children: Expr,
     ) -> None:
+        """
+        Create a temporal function expression.
+
+        Parameters
+        ----------
+        dtype
+            Result dtype.
+        name
+            Temporal function to apply.
+        options
+            Options from the polars plan. For ``Round``, ``Truncate`` and
+            ``OffsetBy`` they are replaced by the plan for the device.
+        *children
+            Expressions the function applies to.
+
+        Raises
+        ------
+        NotImplementedError
+            If the function or its arguments are not supported.
+        SchemaError
+            If an argument has the wrong dtype.
+        InvalidOperationError
+            If an argument has an invalid value.
+        """
         self.dtype = dtype
         self.options = options
         self.name = name
@@ -1258,6 +1334,13 @@ class TemporalFunction(Expr):
                 raise NotImplementedError(f"dt.combine with {time_dtype} time input")
             if isinstance(date_dtype, pl.Datetime):
                 self.tz_descs = (_get_tz_desc(date_dtype.time_zone), None)
+        elif self.name is TemporalFunction.Name.OffsetBy:
+            from cudf_polars.dsl.expressions.literal import Literal
+
+            by_expr = self.children[1]
+            if not isinstance(by_expr, Literal) or not isinstance(by_expr.value, str):
+                raise NotImplementedError("dt.offset_by with a non-literal offset")
+            self.options = (_plan_offset_by(self.children[0].dtype, by_expr.value),)
         elif self.name in {
             TemporalFunction.Name.Truncate,
             TemporalFunction.Name.Round,
@@ -1507,6 +1590,25 @@ class TemporalFunction(Expr):
                 ),
                 dtype=self.dtype,
             )
+        elif self.name is TemporalFunction.Name.OffsetBy:
+            (column, _) = columns
+            stream = df.stream
+            values = column.astype(_INT64_DTYPE, stream=stream).obj
+            on_date = self.dtype.id() == plc.TypeId.TIMESTAMP_DAYS
+            if on_date:
+                # Polars widens Date to Datetime("us") and nulls on overflow.
+                values = _scale_ticks(
+                    values, _NANOSECONDS_PER_DAY // _NANOSECONDS_PER_UNIT["us"], stream
+                )
+            # polars adds the ticks with INT64 arithmetic, wrapping on overflow.
+            (ticks,) = self.options
+            shifted = _wrapping(plc.binaryop.BinaryOperator.ADD, values, ticks, stream)
+            shifted_column = Column(shifted, dtype=_INT64_DTYPE)
+            if on_date:
+                shifted_column = shifted_column.astype(
+                    DataType(pl.Datetime("us")), stream=stream
+                )
+            return shifted_column.astype(self.dtype, stream=stream)
         elif self.name is TemporalFunction.Name.Truncate:
             (column, _) = columns
             return Column(

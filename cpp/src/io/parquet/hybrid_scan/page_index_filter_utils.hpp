@@ -47,7 +47,7 @@ struct page_statistics_input {
  */
 [[nodiscard]] std::pair<cudf::detail::host_vector<size_type>, cudf::detail::host_vector<size_type>>
 compute_page_row_offsets_and_colchunk_page_offsets(
-  std::span<metadata_base const> per_file_metadata,
+  std::span<std::shared_ptr<metadata_base> const> per_file_metadata,
   std::span<std::vector<size_type> const> row_group_indices,
   std::span<size_type const> schema_indices_per_source,
   cuda::stream_ref stream);
@@ -62,7 +62,7 @@ compute_page_row_offsets_and_colchunk_page_offsets(
  * @return A pair of page row offsets and the size of the largest page in this column
  */
 [[nodiscard]] std::pair<std::vector<size_type>, size_type> compute_page_row_offsets(
-  std::span<metadata_base const> per_file_metadata,
+  std::span<std::shared_ptr<metadata_base> const> per_file_metadata,
   std::span<std::vector<size_type> const> row_group_indices,
   std::span<size_type const> schema_indices_per_source);
 
@@ -73,10 +73,12 @@ compute_page_row_offsets_and_colchunk_page_offsets(
  *
  * @param retention_mask Boolean column indicating retained rows
  * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Memory resources used for temporary allocations
  * @return Boolean indicating whether every row is retained
  */
 [[nodiscard]] bool are_all_rows_retained(cudf::column_view const& retention_mask,
-                                         cuda::stream_ref stream);
+                                         cuda::stream_ref stream,
+                                         cudf::memory_resources mr);
 
 /**
  * @brief Computes a mask indicating which row ranges contain at least one selected row
@@ -87,13 +89,15 @@ compute_page_row_offsets_and_colchunk_page_offsets(
  * @param page_row_offsets Page row offsets defining the row ranges
  * @param max_page_size Size of the largest page row range
  * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Memory resources used for temporary allocations
  * @return Boolean vector with one entry for each consecutive row range
  */
 [[nodiscard]] thrust::host_vector<bool> compute_row_range_selection_mask(
   cudf::column_view const& row_mask,
   std::span<cudf::size_type const> page_row_offsets,
   cudf::size_type max_page_size,
-  cuda::stream_ref stream);
+  cuda::stream_ref stream,
+  cudf::memory_resources mr);
 
 /**
  * @brief Builds a row mask by evaluating page statistics on compact common page segments and

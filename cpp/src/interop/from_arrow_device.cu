@@ -16,13 +16,14 @@
 #include <cudf/detail/unary.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/cuda.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/interop.hpp>
 #include <cudf/strings/detail/strings_column_factories.cuh>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
-#include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/cuda_device.hpp>
@@ -49,14 +50,16 @@ namespace {
 using dispatch_tuple_t = std::tuple<column_view, owned_columns_t>;
 
 struct dispatch_from_arrow_device {
-  template <typename T, CUDF_ENABLE_IF(not is_rep_layout_compatible<T>() && !is_fixed_point<T>())>
+  template <typename T>
+    requires(not cudf::concepts::rep_layout_compatible<T> and not cudf::concepts::fixed_point<T>)
   dispatch_tuple_t operator()(
     ArrowSchemaView*, ArrowArray const*, data_type, bool, cuda::stream_ref, cudf::memory_resources)
   {
     CUDF_FAIL("Unsupported type in from_arrow_device", cudf::data_type_error);
   }
 
-  template <typename T, CUDF_ENABLE_IF(is_rep_layout_compatible<T>() || is_fixed_point<T>())>
+  template <typename T>
+    requires(cudf::concepts::rep_layout_compatible<T> or cudf::concepts::fixed_point<T>)
   dispatch_tuple_t operator()(ArrowSchemaView* schema,
                               ArrowArray const* input,
                               data_type type,
@@ -172,20 +175,19 @@ dispatch_tuple_t dispatch_from_arrow_device::operator()<cudf::string_view>(
     NANOARROW_THROW_NOT_OK(ArrowArrayViewInitFromSchema(&view, schema->schema, nullptr));
     NANOARROW_THROW_NOT_OK(ArrowArrayViewSetArray(&view, input, nullptr));
 
-    constexpr int binary_view_vector_idx = 1;
-    auto const d_items = view.buffer_views[binary_view_vector_idx].data.as_binary_view;
+    auto const d_items = view.buffer_views[stringview_vector_idx].data.as_binary_view;
     auto variadic_ptrs = std::vector<char const*>();
     for (auto i = 0L; i < view.n_variadic_buffers; ++i) {
       variadic_ptrs.push_back(reinterpret_cast<char const*>(view.variadic_buffers[i]));
     }
-    auto d_variadic_ptrs = cudf::detail::make_device_buffer_async(
-      variadic_ptrs, stream, cudf::get_current_device_resource_ref());
+    auto d_variadic_ptrs =
+      cudf::detail::make_device_buffer_async(variadic_ptrs, stream, mr.get_temporary_mr());
     auto d_ptrs       = d_variadic_ptrs.data();
     auto const d_mask = static_cast<bitmask_type const*>(input->buffers[validity_buffer_idx]);
     // build strings into gather input form
     auto d_indices = cuda::device_buffer<cudf::strings::detail::string_index_pair>(
-      stream, cudf::get_current_device_resource_ref(), size, cuda::no_init);
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      stream, mr.get_temporary_mr(), size, cuda::no_init);
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       cuda::counting_iterator<cudf::size_type>{offset},
                       cuda::counting_iterator<cudf::size_type>{offset + size},
                       d_indices.begin(),
@@ -208,7 +210,7 @@ dispatch_tuple_t dispatch_from_arrow_device::operator()<cudf::string_view>(
                                   0};
 
   return std::make_tuple<column_view, owned_columns_t>(
-    {type, size, input->buffers[2], null_mask, null_count, offset, {offsets_view}},
+    {type, size, input->buffers[chars_buffer_idx], null_mask, null_count, offset, {offsets_view}},
     std::move(owned));
 }
 

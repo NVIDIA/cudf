@@ -18,6 +18,7 @@
 #include <cudf/strings/detail/copy_range.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -42,7 +43,7 @@ void in_place_copy_range(cudf::column_view const& source,
 {
   auto const temp_mr        = mr.get_temporary_mr();
   auto const temp_mrs       = cudf::memory_resources{temp_mr, temp_mr};
-  auto p_source_device_view = cudf::column_device_view::create(source, stream, temp_mr);
+  auto p_source_device_view = cudf::column_device_view::create(source, stream, mr.as_temporary());
   if (source.has_nulls()) {
     cudf::detail::copy_range(
       cudf::detail::make_null_replacement_iterator<T>(*p_source_device_view, T()) + source_begin,
@@ -67,7 +68,7 @@ struct in_place_copy_range_dispatch {
   cudf::column_view const& source;
   cudf::mutable_column_view& target;
 
-  template <typename T, CUDF_ENABLE_IF(cudf::is_rep_layout_compatible<T>())>
+  template <cudf::concepts::rep_layout_compatible T>
   void operator()(cudf::size_type source_begin,
                   cudf::size_type source_end,
                   cudf::size_type target_begin,
@@ -88,7 +89,7 @@ struct out_of_place_copy_range_dispatch {
   cudf::column_view const& source;
   cudf::column_view const& target;
 
-  template <typename T, CUDF_ENABLE_IF(cudf::is_rep_layout_compatible<T>())>
+  template <cudf::concepts::rep_layout_compatible T>
   std::unique_ptr<cudf::column> operator()(
     cudf::size_type source_begin,
     cudf::size_type source_end,
@@ -104,15 +105,8 @@ struct out_of_place_copy_range_dispatch {
 
     if (source_end != source_begin) {  // otherwise no-op
       auto ret_view = p_ret->mutable_view();
-      // TODO: route through the caller's memory resources once copy_range is migrated
-      auto const temp_mr = cudf::get_current_device_resource_ref();
-      in_place_copy_range<T>(source,
-                             ret_view,
-                             source_begin,
-                             source_end,
-                             target_begin,
-                             stream,
-                             cudf::memory_resources{temp_mr, temp_mr});
+      in_place_copy_range<T>(
+        source, ret_view, source_begin, source_end, target_begin, stream, mr.as_temporary());
       p_ret->set_null_count(ret_view.null_count());
     }
 
@@ -120,8 +114,8 @@ struct out_of_place_copy_range_dispatch {
   }
 
   template <typename T, typename... Args>
-  std::enable_if_t<not cudf::is_rep_layout_compatible<T>(), std::unique_ptr<cudf::column>>
-  operator()(Args...)
+    requires(not cudf::concepts::rep_layout_compatible<T>)
+  std::unique_ptr<cudf::column> operator()(Args...)
   {
     CUDF_FAIL("Unsupported type for out of place copy.", cudf::data_type_error);
   }
@@ -158,8 +152,8 @@ std::unique_ptr<cudf::column> out_of_place_copy_range_dispatch::operator()<cudf:
   auto target_matched =
     cudf::dictionary::detail::add_keys(dict_target, dict_source.keys(), stream, mr);
   auto const target_view = cudf::dictionary_column_view(target_matched->view());
-  auto source_matched    = cudf::dictionary::detail::set_keys(
-    dict_source, target_view.keys(), stream, cudf::get_current_device_resource_ref());
+  auto source_matched =
+    cudf::dictionary::detail::set_keys(dict_source, target_view.keys(), stream, mr.as_temporary());
   auto const source_view = cudf::dictionary_column_view(source_matched->view());
 
   // build the new indices by calling in_place_copy_range on just the indices
@@ -171,15 +165,13 @@ std::unique_ptr<cudf::column> out_of_place_copy_range_dispatch::operator()<cudf:
                                         target_indices->mutable_view().head(),
                                         target_contents.null_mask->data(),
                                         dict_target.null_count());
-  // TODO: route through the caller's memory resources once copy_range is migrated
-  auto const temp_mr = cudf::get_current_device_resource_ref();
   cudf::type_dispatcher(new_indices.type(),
                         in_place_copy_range_dispatch{source_indices, new_indices},
                         source_begin,
                         source_end,
                         target_begin,
                         stream,
-                        cudf::memory_resources{temp_mr, temp_mr});
+                        mr.as_temporary());
   auto null_count     = new_indices.null_count();
   auto indices_column = std::make_unique<cudf::column>(
     new_indices.type(),

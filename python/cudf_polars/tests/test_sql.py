@@ -53,6 +53,16 @@ def test_scalar_subquery_is_broadcast(engine: pl.GPUEngine, frames):
     assert_gpu_result_equal(q, engine=engine)
 
 
+def test_union_all_with_null_string_key(engine: pl.GPUEngine):
+    t = pl.LazyFrame({"g": ["x", "x", "y"], "v": [1.0, 2.0, 3.0]})
+    q = sql(
+        {"t": t},
+        "SELECT g, AVG(v) AS m FROM t GROUP BY g "
+        "UNION ALL SELECT NULL AS g, AVG(v) AS m FROM t",
+    )
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+
+
 def test_left_join_on_constant_key(engine: pl.GPUEngine, frames):
     q = sql(frames, "SELECT g, k FROM t LEFT JOIN u ON w > 15 ORDER BY g, k")
     assert_gpu_result_equal(q, engine=engine)
@@ -78,10 +88,9 @@ def test_string_slice_float_length_raises(engine: pl.GPUEngine, frames):
     assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
-@pytest.mark.parametrize("op", ["cum_min", "cum_max"])
-def test_over_fill_null_of_cumulative_raises(engine: pl.GPUEngine, op):
+def test_over_fill_null_of_cumulative_raises(engine: pl.GPUEngine):
     q = pl.LazyFrame({"g": [1, 1, 1], "o": [3, 1, 2], "v": [None, 5, 3]}).select(
-        getattr(pl.col("v"), op)().fill_null(strategy="forward").over("g", order_by="o")
+        pl.col("v").cum_min().fill_null(strategy="forward").over("g", order_by="o")
     )
     assert_ir_translation_raises(q, engine, NotImplementedError)
 

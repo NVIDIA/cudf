@@ -16,6 +16,7 @@
 #include <cudf/lists/lists_column_view.hpp>
 #include <cudf/scalar/scalar_device_view.cuh>
 #include <cudf/scalar/scalar_factories.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -29,7 +30,8 @@ namespace detail {
 namespace {
 
 struct get_element_functor {
-  template <typename T, std::enable_if_t<is_fixed_width<T>() && !is_fixed_point<T>()>* p = nullptr>
+  template <cudf::concepts::fixed_width T>
+    requires(not cudf::concepts::fixed_point<T>)
   std::unique_ptr<scalar> operator()(column_view const& input,
                                      size_type index,
                                      cuda::stream_ref stream,
@@ -52,17 +54,16 @@ struct get_element_functor {
     return s;
   }
 
-  template <typename T, std::enable_if_t<std::is_same_v<T, string_view>>* p = nullptr>
+  template <cudf::concepts::string_view T>
   std::unique_ptr<scalar> operator()(column_view const& input,
                                      size_type index,
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr)
   {
-    auto device_col = column_device_view::create(input, stream);
+    auto device_col = column_device_view::create(input, stream, mr.as_temporary());
 
-    auto const temp_mr = cudf::get_current_device_resource_ref();
-    cudf::detail::device_scalar<string_view> temp_data(stream, temp_mr);
-    cudf::detail::device_scalar<bool> temp_valid(stream, temp_mr);
+    cudf::detail::device_scalar<string_view> temp_data(stream, mr.get_temporary_mr());
+    cudf::detail::device_scalar<bool> temp_valid(stream, mr.get_temporary_mr());
 
     device_single_thread(
       [buffer   = temp_data.data(),
@@ -78,7 +79,7 @@ struct get_element_functor {
       temp_data.value(stream), temp_valid.value(stream), stream, mr);
   }
 
-  template <typename T, std::enable_if_t<std::is_same_v<T, dictionary32>>* p = nullptr>
+  template <cudf::concepts::dictionary T>
   std::unique_ptr<scalar> operator()(column_view const& input,
                                      size_type index,
                                      cuda::stream_ref stream,
@@ -86,10 +87,9 @@ struct get_element_functor {
   {
     auto dict_view    = dictionary_column_view(input);
     auto indices_iter = detail::indexalator_factory::make_input_iterator(dict_view.indices());
-    numeric_scalar<size_type> key_index_scalar{
-      index, true, stream, cudf::get_current_device_resource_ref()};
+    numeric_scalar<size_type> key_index_scalar{index, true, stream, mr.as_temporary()};
     auto d_key_index = get_scalar_device_view(key_index_scalar);
-    auto d_col       = column_device_view::create(input, stream);
+    auto d_col       = column_device_view::create(input, stream, mr.as_temporary());
 
     // retrieve the indices value at index
     device_single_thread(
@@ -112,7 +112,7 @@ struct get_element_functor {
                            mr);
   }
 
-  template <typename T, std::enable_if_t<std::is_same_v<T, list_view>>* p = nullptr>
+  template <cudf::concepts::list_view T>
   std::unique_ptr<scalar> operator()(column_view const& input,
                                      size_type index,
                                      cuda::stream_ref stream,
@@ -136,7 +136,7 @@ struct get_element_functor {
     }
   }
 
-  template <typename T, std::enable_if_t<cudf::is_fixed_point<T>()>* p = nullptr>
+  template <cudf::concepts::fixed_point T>
   std::unique_ptr<scalar> operator()(column_view const& input,
                                      size_type index,
                                      cuda::stream_ref stream,
@@ -162,7 +162,7 @@ struct get_element_functor {
     return result;
   }
 
-  template <typename T, std::enable_if_t<std::is_same_v<T, struct_view>>* p = nullptr>
+  template <cudf::concepts::struct_view T>
   std::unique_ptr<scalar> operator()(column_view const& input,
                                      size_type index,
                                      cuda::stream_ref stream,

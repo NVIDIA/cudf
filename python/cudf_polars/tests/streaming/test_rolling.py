@@ -46,7 +46,7 @@ def test_multirank_overlap_input_requires_preparation() -> None:
             Mock(),
             Mock(nranks=2),
             Mock(),
-            RowCountOverlapPolicy(1, 1),
+            RowCountOverlapPolicy(1, 1, reservation_context=None),
             duplicated=False,
             collective_id=0,
         )
@@ -102,7 +102,6 @@ def test_rolling_preserves_index_ordering_metadata(spmd_engine_factory) -> None:
     engine = spmd_engine_factory(
         StreamingOptions(
             max_rows_per_partition=2,
-            dynamic_planning=None,
             fallback_mode="raise",
             raise_on_fail=True,
         )
@@ -140,7 +139,6 @@ def test_fixed_size_rolling_with_ordered_passthrough_metadata(
     engine = spmd_engine_factory(
         StreamingOptions(
             max_rows_per_partition=2,
-            dynamic_planning=None,
             fallback_mode="raise",
             raise_on_fail=True,
         )
@@ -553,25 +551,6 @@ def test_over_select(engine, expr):
         }
     )
     assert_gpu_result_equal(df.select(expr), engine=engine, check_row_order=True)
-
-
-def test_over_select_static_planning_falls_back(spmd_engine_factory) -> None:
-    engine = spmd_engine_factory(
-        StreamingOptions(
-            max_rows_per_partition=2,
-            dynamic_planning=None,
-            fallback_mode="warn",
-        )
-    )
-    df = pl.LazyFrame({"g": [1, 1, 2, 2, 2, 1], "x": [1, 2, 3, 4, 5, 6]})
-    q = df.select(pl.col("x").sum().over("g"))
-
-    with warns_on_spmd(
-        engine,
-        UserWarning,
-        match="This selection is not supported for multiple partitions.",
-    ):
-        assert_gpu_result_equal(q, engine=engine, check_row_order=True)
 
 
 def test_rolling_sum_over(engine):

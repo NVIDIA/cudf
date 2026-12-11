@@ -103,11 +103,12 @@ JNIEXPORT void JNICALL Java_ai_rapids_cudf_HybridScanReader_setFilter(JNIEnv* en
   {
     cudf::jni::auto_set_device(env);
     auto* wrapper    = reinterpret_cast<hybrid_scan_reader_wrapper*>(handle);
-    wrapper->options = wrapper->base_options;
+    auto new_options = wrapper->base_options;
     if (filter_handle != 0) {
       auto const* expr = reinterpret_cast<cudf::jni::ast::compiled_expr const*>(filter_handle);
-      wrapper->options.set_filter(expr->get_top_expression());
+      new_options.set_filter(expr->get_top_expression());
     }
+    wrapper->options = std::move(new_options);
     wrapper->reader->reset_column_selection();
   }
   JNI_CATCH(env, );

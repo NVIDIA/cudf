@@ -118,6 +118,21 @@ import pandas as xpd
 print(xpd.Series._fsproxy_fast)  # output is cudf.core.series.Series
 ```
 
+## Upstream pandas tests in CI
+
+CI runs the upstream pandas test suite with the `cudf.pandas` accelerator.
+The shard layout determines which tests each CI job runs.
+
+- **Node-ID sharding (nightly CI)** collects the suite on every shard and assigns
+  each test to a shard by hashing its pytest node ID.
+- **Hybrid sharding (PR CI)** uses a snapshot of measured file runtimes to
+  assign most files whole to one shard. The other shards skip collecting those
+  files, which cuts repeated collection. Six heavy files are still collected
+  on every shard and split by node ID to balance the work.
+
+Both layouts are intended to run the same tests with the same skip and xfail
+markers across their shards.
+
 ## debugging `cudf.pandas`
 Several environment variables are available for debugging purposes.
 

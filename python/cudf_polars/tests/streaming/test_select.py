@@ -168,7 +168,6 @@ def test_select_fused_reductions_keep_unaligned_hconcat_unsafe(
     engine = spmd_engine_factory(
         StreamingOptions(
             max_rows_per_partition=2,
-            dynamic_planning=None,
             fallback_mode="silent",
             raise_on_fail=True,
         )

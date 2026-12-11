@@ -1602,6 +1602,26 @@ def test_csv_writer_numeric_data(numeric_types_as_str, tmp_path):
     assert_eq(expect, got)
 
 
+@pytest.mark.parametrize("chunksize", [None, 1, 2])
+@pytest.mark.parametrize("placement", ["column", "index", "multiindex"])
+def test_csv_writer_naive_datetime_pandas_format(chunksize, placement):
+    times = pd.DatetimeIndex(
+        ["2025-01-01", "2025-01-02 12:34:56.123456789", None],
+        dtype="datetime64[ns]",
+        name="when",
+    )
+    frame = pd.DataFrame({"when": times, "x": [0, 1, 2]})
+    if placement == "index":
+        frame = frame.set_index("when")
+    elif placement == "multiindex":
+        frame = frame.set_index(["when", "x"])
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame).to_csv(
+            chunksize=chunksize, na_rep="missing"
+        )
+    assert actual == frame.to_csv(chunksize=chunksize, na_rep="missing")
+
+
 def test_csv_writer_datetime_data(tmp_path):
     pdf_df_fname = tmp_path / "pdf_df_2.csv"
     gdf_df_fname = tmp_path / "gdf_df_2.csv"

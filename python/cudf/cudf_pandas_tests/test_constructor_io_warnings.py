@@ -66,3 +66,20 @@ def test_categorical_timezone_csv_includes_offset(zone):
             source.to_csv(na_rep="missing")
         with pytest.raises(TypeError, match="Timestamp"):
             xpd.DataFrame(source).to_csv(na_rep="missing")
+
+
+@pytest.mark.parametrize("as_index", [False, True])
+@pytest.mark.parametrize("zone", [None, "UTC", "US/Pacific"])
+def test_datetime_csv_column_and_index_format(as_index, zone, monkeypatch):
+    with disable_module_accelerator():
+        times = pd.DatetimeIndex(
+            ["2025-01-01", "2025-07-02 12:34:56.123456", None], tz=zone
+        )
+        frame = pd.DataFrame({"when": times, "x": [0, 1, 2]})
+        if as_index:
+            frame = frame.set_index("when")
+        expected = frame.to_csv(na_rep="missing")
+    actual = xpd.DataFrame(frame)
+    if zone is None:
+        monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    assert actual.to_csv(na_rep="missing") == expected

@@ -289,7 +289,7 @@ index : bool, default None
     The writer chooses the first unused name in the sequence
     ``__index_level_0__``, ``__index_level_1__``, and so on.
     To retain the existing layout, the append identity needs permission to
-    discover a fragment and read its Parquet schema (stored in the footer).
+    discover surviving fragments and read their Parquet schemas from the footers.
     When appending to a metadata-only dataset, size-split fragments store their
     own ranges. PyArrow dataset readers can return positional labels when
     combining these ranges. Start the dataset with ``index=True`` to preserve

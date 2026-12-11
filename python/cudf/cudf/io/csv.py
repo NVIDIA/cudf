@@ -794,10 +794,27 @@ def read_csv(
                 lower = col.to_lower()
                 yes = lower == "true"
                 no = lower == "false"
-                if true_values:
-                    yes = yes | col.isin(true_values)
-                if false_values:
-                    no = no | col.isin(false_values)
+                if true_values or false_values:
+                    true_tokens = [
+                        "true",
+                        "True",
+                        "TRUE",
+                        *(true_values or ()),
+                    ]
+                    false_tokens = [
+                        "false",
+                        "False",
+                        "FALSE",
+                        *(false_values or ()),
+                    ]
+                    # Exact tokens are tried first, with true winning an
+                    # overlap. Only otherwise-unmatched built-ins are folded.
+                    exact = col.isin(true_tokens + false_tokens)
+                    tokens = col.where(
+                        exact | ~(yes | no), lower, inplace=False
+                    )
+                    yes = tokens.isin(true_tokens)
+                    no = tokens.isin(false_tokens)
                 if (yes | no).set_mask(col.mask, col.null_count).all():
                     col = yes.set_mask(col.mask, col.null_count)
             if infer_categorical(typ):

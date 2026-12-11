@@ -3324,6 +3324,13 @@ def test_csv_duplicate_header_positional_dtype(usecols):
     "rows,tokens",
     [
         ("True\nFaLsE\nNA", {}),
+        ("TrUe\nFalse\nNA", {"false_values": ["TrUe"]}),
+        ("True\nTrUe\nTRUE", {"false_values": ["True", "TrUe"]}),
+        ("False\nFaLsE\nfalse", {"true_values": ["false"]}),
+        (
+            "shared\nTrUe\nFaLsE",
+            {"true_values": ["shared"], "false_values": ["shared"]},
+        ),
         ("T\nF\nNA", {"true_values": ["T"], "false_values": ["F"]}),
         ("01\n02", {}),
         ("nonboolean\n1_000", {}),

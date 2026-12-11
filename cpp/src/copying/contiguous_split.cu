@@ -886,13 +886,9 @@ __device__ void copy_raw_tile(std::uint8_t* wire_buffer,
                                                         0,
                                                         detail::fused_for_layout::raw};
   }
-  __syncthreads();
-
   zero_segment_padding(wire_buffer + wire_offset, bytes);
-  auto copy = *destination;
-  copy_one_buffer<block_size>(wire_buffer + wire_offset, source, copy);
-  __syncthreads();
-  if (threadIdx.x == 0) { destination->valid_count = copy.valid_count; }
+  // As `copy_partitions` does, the copy records the valid count of a validity buffer in place.
+  copy_one_buffer<block_size>(wire_buffer + wire_offset, source, *destination);
 }
 
 /**

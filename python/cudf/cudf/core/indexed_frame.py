@@ -1879,6 +1879,11 @@ class IndexedFrame(Frame):
         -------
         Series or scalar
 
+        Notes
+        -----
+        A DataFrame reduction with ``axis=None`` combines the selected
+        numeric columns into one column with at most 2,147,483,647 values.
+
         Examples
         --------
         **Series**
@@ -1924,6 +1929,9 @@ class IndexedFrame(Frame):
 
         Parameters
         ----------
+        axis : {0, None}, default 0
+            For a DataFrame, 0 reduces each column and None reduces all
+            selected values. Row-wise skew (axis=1) is unsupported.
         skipna: bool, default True
             Exclude NA/null values when computing the result.
         numeric_only : bool, default False
@@ -1933,7 +1941,12 @@ class IndexedFrame(Frame):
 
         Returns
         -------
-        Series
+        Series or scalar
+
+        Notes
+        -----
+        A DataFrame reduction with ``axis=None`` combines the selected
+        numeric columns into one column with at most 2,147,483,647 values.
 
         Examples
         --------

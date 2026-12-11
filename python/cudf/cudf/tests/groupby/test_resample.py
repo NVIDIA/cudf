@@ -1,11 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import warnings
+from contextlib import nullcontext
+
 import numpy as np
 import pandas as pd
 import pytest
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 
 
@@ -279,3 +283,386 @@ def test_resample_size_matches_pandas_with_empty_buckets():
         check_dtype=False,
         check_index_type=False,
     )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31,
+    reason="pandas 3.1 supports empty dict resampling aggregation",
+)
+def test_series_resample_empty_aggregation_column_metadata():
+    index = pd.date_range("2000", periods=3)
+    source = pd.Series([1, 2, 3], index=index, name="a")
+    with pd.option_context("future.infer_freq_returns_offset", True):
+        assert_eq(
+            source.resample("D").agg({}),
+            cudf.from_pandas(source).resample("D").agg({}),
+        )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 resampler tuple selection"
+)
+@pytest.mark.parametrize("warning_filter", ["always", "error"])
+@pytest.mark.parametrize("key", [("a", "b"), (True, True)])
+def test_resampler_tuple_warning_precedes_validation(key, warning_filter):
+    columns = {"a": [1, 2]}
+    if key == ("a", "b"):
+        columns["b"] = [3, 4]
+    pdf = pd.DataFrame(
+        columns, index=pd.date_range("2024-01-01", periods=2).to_numpy()
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        gdf = cudf.from_pandas(pdf)
+        results = []
+        for frame in (pdf, gdf):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter(warning_filter, pd.errors.Pandas4Warning)
+                try:
+                    selected = frame.resample("2D")[key].sum()
+                except (KeyError, pd.errors.Pandas4Warning) as error:
+                    outcome = type(error), str(error)
+                else:
+                    outcome = selected
+            results.append(
+                (outcome, [(w.category, str(w.message)) for w in caught])
+            )
+    (expected, expected_warnings), (actual, actual_warnings) = results
+    assert actual_warnings == expected_warnings
+    if isinstance(expected, tuple):
+        assert actual == expected
+    else:
+        assert_eq(expected, actual, check_freq=False)
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_resampler_select_grouping_column(compatible):
+    pdf = pd.DataFrame(
+        {"t": pd.DatetimeIndex(["2024-01-01", "2024-01-03"]), "a": [4, 2]}
+    )
+    with (
+        cudf.option_context("mode.pandas_compatible", compatible),
+        pd.option_context("future.infer_freq_returns_offset", False)
+        if PANDAS_GE_31
+        else nullcontext(),
+    ):
+        expected = pdf.resample("D", on="t")
+        actual = cudf.from_pandas(pdf).resample("D", on="t")
+        for keys in (["t", "a"], ["a"]):
+            for op in ("min", "count"):
+                assert_eq(expected[keys].agg(op), actual[keys].agg(op))
+        assert_eq(expected.agg("min"), actual.agg("min"))
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize("on", [None, "t"])
+def test_resampler_all_true_tuple_mask(on):
+    pdf = pd.DataFrame(
+        {
+            (True, True): [2, 3],
+            True: [5, 6],
+            "a": [7, 8],
+            "t": pd.date_range("2024-01-01", periods=2),
+        }
+    )
+    if on is None:
+        pdf = pdf.set_index("t")
+    with cudf.option_context("mode.pandas_compatible", True):
+        results = []
+        for frame in (pdf, cudf.from_pandas(pdf)):
+            with pytest.warns(pd.errors.Pandas4Warning, match="tuple"):
+                results.append(frame.resample("2D", on=on)[(True, True)].min())
+        assert_eq(*results)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize("use_on", [True, False])
+def test_resampler_selection_scan_preserves_rows(use_on):
+    dates = pd.to_datetime(["2020-01-01", "2020-01-01", "2020-01-03"])
+    frame = pd.DataFrame({"x": [1, 2, 4], "when": dates}, index=[8, 4, 2])
+    if not use_on:
+        frame = frame.set_index("when")
+    kwargs = {"on": "when"} if use_on else {}
+    with (
+        pd.option_context("future.infer_freq_returns_offset", False),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        actual = cudf.from_pandas(frame).resample("D", **kwargs)[["x"]]
+        expected = frame.resample("D", **kwargs)[["x"]]
+        for method in [
+            "cumsum",
+            "cummax",
+            "cumcount",
+            "sum",
+            "min",
+            "size",
+            "all",
+            "any",
+        ]:
+            assert_eq(getattr(actual, method)(), getattr(expected, method)())
+        assert_eq(
+            actual.agg(["sum", "min", "count", "prod"]),
+            expected.agg(["sum", "min", "count", "prod"]),
+        )
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize(
+    "operation", ["count", "nunique", "numeric", "named", "tuple_label"]
+)
+def test_selected_resampler_empty_bins_use_aggregation(operation):
+    index = pd.DatetimeIndex(["2020-01-01", "2020-01-03"])
+    frame = pd.DataFrame({"x": [1, 4]}, index=index)
+    if operation == "tuple_label":
+        frame.columns = pd.MultiIndex.from_tuples(
+            [("a", "sum")], names=["first", "second"]
+        )
+
+    def reduce(obj):
+        selected = obj.resample("D")[list(frame.columns)]
+        if operation == "numeric":
+            return selected.sum(numeric_only=True)
+        if operation == "named":
+            return selected.agg(total=("x", "sum"), lowest=("x", "min"))
+        if operation == "tuple_label":
+            return selected.agg({("a", "sum"): "min"})
+        return getattr(selected, operation)()
+
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pd.option_context("future.infer_freq_returns_offset", False),
+    ):
+        pd.testing.assert_frame_equal(
+            reduce(cudf.from_pandas(frame)).to_pandas(), reduce(frame)
+        )
+
+
+@pytest.mark.parametrize("selection", ["x", ["x"]])
+@pytest.mark.parametrize("min_count", [0, 1])
+def test_selected_resampler_string_sum_empty_bin(selection, min_count):
+    frame = pd.DataFrame(
+        {"x": pd.array(["abc", None], dtype="string")},
+        index=pd.DatetimeIndex(["2020-01-01", "2020-01-03"]),
+    )
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pd.option_context("future.infer_freq_returns_offset", False)
+        if PANDAS_GE_31
+        else nullcontext(),
+    ):
+        got = (
+            cudf.from_pandas(frame)
+            .resample("D")[selection]
+            .sum(min_count=min_count)
+        )
+        expected = frame.resample("D")[selection].sum(min_count=min_count)
+        assert_eq(got, expected)
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_resampler_aggregate_named_outputs_without_func(compatible):
+    frame = pd.DataFrame(
+        {"x": [1, 3], "y": [2, 4]},
+        index=pd.DatetimeIndex(["2024-01-01", "2024-01-03"]),
+    )
+    frame.columns.name = "metric"
+    kwargs = {"x": ("x", "sum"), "lowest": ("y", "min")}
+    with (
+        cudf.option_context("mode.pandas_compatible", compatible),
+        pd.option_context("future.infer_freq_returns_offset", False)
+        if PANDAS_GE_31
+        else nullcontext(),
+    ):
+        actual = cudf.from_pandas(frame).resample("D").aggregate(**kwargs)
+        expected = frame.resample("D").aggregate(**kwargs)
+        pd.testing.assert_frame_equal(actual.to_pandas(), expected)
+
+
+def test_resampler_duplicate_aggregation_keeps_output_identity():
+    frame = pd.DataFrame(
+        {"x": [1, 3], "y": [2, 4]},
+        index=pd.DatetimeIndex(["2024-01-01", "2024-01-03"]),
+    )
+    funcs = {"x": ["sum", "sum"], "y": ["min", "sum"]}
+    with (
+        cudf.option_context("mode.pandas_compatible", False),
+        pd.option_context("future.infer_freq_returns_offset", False)
+        if PANDAS_GE_31
+        else nullcontext(),
+    ):
+        selected = cudf.from_pandas(frame).resample("D")[["x", "y"]]
+        with pytest.warns(
+            UserWarning, match="duplicate columns will be dropped"
+        ):
+            actual = selected.agg(funcs)
+        expected = frame.resample("D")[["x", "y"]].agg(funcs)
+        expected = expected.loc[:, ~expected.columns.duplicated(keep="last")]
+        pd.testing.assert_frame_equal(actual.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("selection", ["x", ["x"]])
+@pytest.mark.parametrize("reduction", ["any", "all"])
+@pytest.mark.parametrize("min_count", [0, 1, 3])
+def test_selected_resampler_bool_min_count(selection, reduction, min_count):
+    dates = pd.DatetimeIndex(["2024-01-01", "2024-01-01", "2024-01-03"])
+    frame = cudf.DataFrame({"x": [True, False, None]}, index=dates)
+    selected = frame.resample("D")[selection]
+    result = getattr(selected, reduction)(min_count=min_count)
+    if isinstance(selection, list):
+        result = result["x"]
+    empty = reduction == "all" if min_count == 0 else None
+    observed = reduction == "any" if min_count <= 2 else None
+    assert result.to_arrow().to_pylist() == [observed, empty, empty]
+
+
+@pytest.mark.parametrize("selection", ["scalar", "list", "named"])
+@pytest.mark.parametrize("with_empty_bin", [False, True])
+@pytest.mark.parametrize("dtype", ["float64", "Float64"])
+def test_selected_resample_undefined_sum(selection, with_empty_bin, dtype):
+    dates = [
+        "2024-01-01",
+        "2024-01-01",
+        "2024-01-03" if with_empty_bin else "2024-01-02",
+    ]
+    frame = pd.DataFrame(
+        {"x": pd.array([np.inf, -np.inf, 5], dtype=dtype)},
+        index=pd.DatetimeIndex(dates),
+    )
+
+    def reduce(obj):
+        grouped = obj.resample("D")
+        if selection == "named":
+            return grouped.agg(total=("x", "sum"), lowest=("x", "min"))
+        return grouped["x" if selection == "scalar" else ["x"]].sum()
+
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pd.option_context(
+            "future.distinguish_nan_and_na",
+            False,
+            "future.infer_freq_returns_offset",
+            False,
+        )
+        if PANDAS_GE_31
+        else nullcontext(),
+    ):
+        with np.errstate(invalid="ignore"):
+            expected = reduce(frame)
+        assert_eq(reduce(cudf.from_pandas(frame)), expected)
+
+
+@pytest.mark.parametrize(
+    "operation, second_value", [("sum", -np.inf), ("prod", 0.0)]
+)
+@pytest.mark.parametrize("with_empty_bin", [False, True])
+def test_resample_all_null_and_undefined_arithmetic(
+    operation, second_value, with_empty_bin
+):
+    final_day = "2024-01-04" if with_empty_bin else "2024-01-03"
+    pdf = pd.DataFrame(
+        {"v": pd.array([np.inf, second_value, None, 5.0], dtype="Float64")},
+        index=pd.DatetimeIndex(
+            ["2024-01-01", "2024-01-01", "2024-01-02", final_day]
+        ),
+    )
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pd.option_context(
+            "future.distinguish_nan_and_na",
+            False,
+            "future.infer_freq_returns_offset",
+            False,
+        )
+        if PANDAS_GE_31
+        else nullcontext(),
+        np.errstate(invalid="ignore"),
+    ):
+        expected = pdf.resample("D")
+        got = cudf.from_pandas(pdf).resample("D")
+        assert_eq(
+            got.agg(result=("v", operation)),
+            expected.agg(result=("v", operation)),
+        )
+        for min_count in (0, 1, 2):
+            assert_eq(
+                getattr(got["v"], operation)(min_count=min_count),
+                getattr(expected["v"], operation)(min_count=min_count),
+            )
+
+
+def test_resample_duration_sum_observed_null_and_empty_bin():
+    pdf = pd.DataFrame(
+        {"v": pd.array([None, pd.Timedelta(days=3)], dtype="timedelta64[us]")},
+        index=pd.DatetimeIndex(["2024-01-01", "2024-01-03"]),
+    )
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pd.option_context("future.infer_freq_returns_offset", False)
+        if PANDAS_GE_31
+        else nullcontext(),
+    ):
+        assert_eq(
+            cudf.from_pandas(pdf).resample("D").agg(total=("v", "sum")),
+            pdf.resample("D").agg(total=("v", "sum")),
+        )
+
+
+@pytest.mark.parametrize("operation", ["cumsum", "cumprod"])
+@pytest.mark.parametrize("dtype", ["Int64", "Float64"])
+@pytest.mark.parametrize("selection", ["x", ["x"]])
+def test_resample_scan_retains_null_rows(operation, dtype, selection):
+    frame = pd.DataFrame(
+        {"x": pd.array([2, None, 3, None], dtype=dtype)},
+        index=pd.DatetimeIndex(
+            ["2024-01-01", "2024-01-01", "2024-01-01", "2024-01-03"]
+        ),
+    )
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pd.option_context("future.infer_freq_returns_offset", False)
+        if PANDAS_GE_31
+        else nullcontext(),
+    ):
+        expected = frame.resample("D")[selection].agg(operation)
+        result = (
+            cudf.from_pandas(frame).resample("D")[selection].agg(operation)
+        )
+        assert_eq(result, expected)
+
+
+@pytest.mark.parametrize("operation,other", [("sum", -np.inf), ("prod", 0.0)])
+@pytest.mark.parametrize(
+    "distinguish", [False, True] if PANDAS_GE_31 else [False]
+)
+@pytest.mark.parametrize("compatible", [False, True])
+def test_resample_arrow_undefined_result_mask(
+    operation, other, distinguish, compatible
+):
+    pdf = pd.DataFrame(
+        {"v": pd.array([np.inf, other, None, 4.0], dtype="float64[pyarrow]")},
+        index=pd.DatetimeIndex(
+            ["2024-01-01", "2024-01-01", "2024-01-02", "2024-01-04"]
+        ),
+    )
+    with (
+        cudf.option_context("mode.pandas_compatible", compatible),
+        pd.option_context(
+            "future.infer_freq_returns_offset",
+            False,
+            "future.distinguish_nan_and_na",
+            distinguish,
+        )
+        if PANDAS_GE_31
+        else nullcontext(),
+        np.errstate(invalid="ignore"),
+    ):
+        expected = pdf.resample("D").agg(total=("v", operation))
+        actual = (
+            cudf.from_pandas(pdf).resample("D").agg(total=("v", operation))
+        )
+        assert_eq(actual, expected)
+        assert actual["total"].to_arrow().is_valid().to_pylist() == [
+            distinguish,
+            True,
+            True,
+            True,
+        ]

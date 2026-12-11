@@ -1038,3 +1038,36 @@ def test_rowwise_ops_datetime_dtypes_pdbug():
     got = gdf.max(axis=1, skipna=False)
 
     assert_eq(got, expected)
+
+
+@pytest.mark.parametrize("method", ["skew", "kurtosis"])
+@pytest.mark.parametrize("mixed", [True, False])
+@pytest.mark.parametrize("skipna", [True, False])
+def test_moments_axis_none_uses_original_values(method, mixed, skipna):
+    frame = pd.DataFrame(
+        {
+            "a": pd.Series(
+                [0, 0, 0, 0], dtype="int32" if mixed else "float64"
+            ),
+            "b": [1.0, 1.0, 1.0, np.nan],
+            "c": [2.0, 2.0, 2.0, 2.0],
+        }
+    )
+    actual = getattr(cudf.from_pandas(frame), method)(axis=None, skipna=skipna)
+    expected = getattr(frame, method)(axis=None, skipna=skipna)
+    np.testing.assert_allclose(actual, expected)
+
+
+@pytest.mark.parametrize("method", ["skew", "kurtosis"])
+@pytest.mark.parametrize("skipna", [True, False])
+def test_whole_frame_moments_mixed_bool_numeric(method, skipna):
+    frame = pd.DataFrame(
+        {"flag": [True, True, False, True], "value": [0.1, np.nan, 4.0, 7.0]}
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = getattr(cudf.from_pandas(frame, nan_as_null=True), method)(
+            axis=None, skipna=skipna
+        )
+    np.testing.assert_allclose(
+        result, getattr(frame, method)(axis=None, skipna=skipna)
+    )

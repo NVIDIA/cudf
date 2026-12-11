@@ -1384,10 +1384,25 @@ Resampler = make_intermediate_proxy_type(
     "Resampler", cudf.core.resample._Resampler, pd.api.typing.Resampler
 )
 
+
+_resampler_getitem = _FunctionProxy(
+    cudf.core.resample.DataFrameResampler.__getitem__,
+    pd.api.typing.Resampler.__getitem__,
+)
+
+
+def _DataFrameResampler_getitem(self, key):
+    if PANDAS_GE_31 and cudf.get_option("mode.pandas_compatible"):
+        # Normalize once so both backends see the same list when a call replays.
+        key = cudf.core.resample._resampler_selection_key(key)
+    return _resampler_getitem(self, key)
+
+
 DataFrameResampler = make_intermediate_proxy_type(
     "DataFrameResampler",
     cudf.core.resample.DataFrameResampler,
     pd.api.typing.Resampler,
+    additional_attributes={"__getitem__": _DataFrameResampler_getitem},
 )
 
 SeriesResampler = make_intermediate_proxy_type(

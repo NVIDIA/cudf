@@ -18,7 +18,8 @@ import pyarrow as pa
 
 import pylibcudf as plc
 
-from cudf.api.types import is_list_like, is_scalar
+from cudf.api.types import infer_dtype, is_list_like, is_scalar
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import aggregation, copying, sorting
 from cudf.core.abc import Serializable
 from cudf.core.column import access_columns
@@ -53,6 +54,7 @@ from cudf.core.udf.mlir_backend.groupby_function import (
     jit_groupby_apply,
 )
 from cudf.options import get_option
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.dtypes import (
     SIZE_TYPE_DTYPE,
     cudf_dtype_to_pa_type,
@@ -538,7 +540,14 @@ class GroupByNthSelector:
         return self.groupby_object._nth(n, dropna)
 
     def __getitem__(self, n) -> Series | DataFrame:
-        return self.groupby_object._nth(n)
+        result = self.groupby_object._nth(n)
+        # A failed GPU operation falls back to pandas, which emits its own
+        # warning. Emit ours only when the GPU operation succeeds.
+        _warn_pandas_31_deprecation(
+            "GroupBy.nth[...] is deprecated and will be removed in a future "
+            "version of pandas. Use GroupBy.nth(...) instead."
+        )
+        return result
 
 
 class GroupBy(Serializable, Reducible, Scannable):
@@ -860,6 +869,8 @@ class GroupBy(Serializable, Reducible, Scannable):
                 )
         if not self._as_index:
             result = result.rename("size").reset_index()
+        if self._selection is not None:
+            return self.grouping._complete_reduction(result, "size")
         return result
 
     @_performance_tracking
@@ -1264,6 +1275,7 @@ class GroupBy(Serializable, Reducible, Scannable):
                 "Passing args to func is currently not supported."
             )
         from cudf.core.dataframe import DataFrame
+        from cudf.core.resample import _ResampleGrouping
 
         column_names, columns, normalized_aggs = self._normalize_aggs(
             func, **kwargs
@@ -1284,8 +1296,12 @@ class GroupBy(Serializable, Reducible, Scannable):
             grouped_key_cols,
         )
 
+        is_scan = _is_all_scan_aggregate(normalized_aggs)
         multilevel = _is_multi_agg(func)
         data = {}
+        output_kinds = (
+            {} if self._selection is not None or func is None else None
+        )
         for col_name, aggs, cols, orig_dtype in zip(
             column_names,
             included_aggregations,
@@ -1300,6 +1316,8 @@ class GroupBy(Serializable, Reducible, Scannable):
                     key = (col_name, agg_name)
                 else:
                     key = col_name
+                if output_kinds is not None:
+                    output_kinds[key] = agg_kind
 
                 create_dtype = dtype_from_pylibcudf_column(plc_result)
                 cast_dtype = None
@@ -1394,6 +1412,27 @@ class GroupBy(Serializable, Reducible, Scannable):
                         )
 
                 result_col = ColumnBase.create(plc_result, create_dtype)
+                if (
+                    isinstance(self.grouping, _ResampleGrouping)
+                    and not is_scan
+                    and agg_kind in {"SUM", "PRODUCT"}
+                ):
+                    # libcudf marks an all-null reduction null but leaves
+                    # arithmetic NaNs valid. Apply the identity before pandas
+                    # dtype conversion can turn those NaNs into missing values.
+                    if result_col.null_count:
+                        result_col = self.grouping._fill_reduction_identity(
+                            result_col, agg_kind, result_col.is_valid()
+                        )
+                    if (
+                        isinstance(orig_dtype, pd.ArrowDtype)
+                        and orig_dtype.kind == "f"
+                        and (
+                            not PANDAS_GE_31
+                            or not pd.options.future.distinguish_nan_and_na
+                        )
+                    ):
+                        result_col = result_col.nans_to_nulls()
                 if agg == "cumcount":
                     # pandas 0-indexes cumulative count, see
                     # https://github.com/NVIDIA/cudf/issues/10237
@@ -1421,6 +1460,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             )
         elif (
             not multilevel
+            and func is not None
             and self.obj.ndim == 2
             and self.obj._data.level_names != (None,)
         ):
@@ -1455,7 +1495,6 @@ class GroupBy(Serializable, Reducible, Scannable):
 
         result = DataFrame._from_data(data, index=result_index)
 
-        is_scan = _is_all_scan_aggregate(normalized_aggs)
         if self._sort and not is_scan:
             result = result.sort_index()
         else:
@@ -1536,6 +1575,10 @@ class GroupBy(Serializable, Reducible, Scannable):
             # the output, regardless of ``as_index``.
             return self._mimic_pandas_order(result)
 
+        if output_kinds is not None:
+            return self.grouping._complete_reduction(
+                result, output_kinds.values()
+            )
         return result
 
     def _reduce_numeric_only(self, op: str):
@@ -1578,9 +1621,14 @@ class GroupBy(Serializable, Reducible, Scannable):
             return self._reduce_numeric_only(op)
 
         if op == "sum" and self._has_string_value_column():
-            return self._string_sum(
+            result = self._string_sum(
                 skipna=kwargs.get("skipna", True), min_count=min_count
             )
+            if self._selection is not None:
+                return self.grouping._complete_reduction(
+                    result, "string_sum", min_count=min_count
+                )
+            return result
 
         skipna = kwargs.get("skipna", True)
         agg_op: str | _FirstLastAggSpec = op
@@ -1627,7 +1675,16 @@ class GroupBy(Serializable, Reducible, Scannable):
 
     def _scan(self, op: str, *args, **kwargs):
         """{op_name} for each group."""
-        return self.agg(op)
+        result = self.agg(op)
+        if op in {"cummin", "cummax"} and kwargs.keys() - {
+            "numeric_only",
+            "skipna",
+        }:
+            _warn_pandas_31_deprecation(
+                f"Passing additional arguments to GroupBy.{op} is deprecated "
+                "and will be removed in a future version of pandas."
+            )
+        return result
 
     def _has_string_value_column(self) -> bool:
         from cudf.core.series import Series
@@ -1729,7 +1786,8 @@ class GroupBy(Serializable, Reducible, Scannable):
             )
         return DataFrame._from_data(out_data, index=index)
 
-    aggregate = agg
+    def aggregate(self, *args, **kwargs):
+        return self.agg(*args, **kwargs)
 
     def _head_tail(self, n, *, take_head: bool, preserve_order: bool):
         """Return the head or tail of each group
@@ -1950,7 +2008,7 @@ class GroupBy(Serializable, Reducible, Scannable):
            A  B
         3  1  4
         4  2  5
-        >>> gb.nth[:2]
+        >>> gb.nth(slice(None, 2))
            A     B
         0  1  <NA>
         1  1     2
@@ -2294,6 +2352,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             "sort": self._sort,
             "dropna": self._dropna,
             "as_index": self._as_index,
+            "group_keys": self._group_keys,
         }
 
         obj_header, obj_frames = self.obj.serialize()
@@ -2304,6 +2363,16 @@ class GroupBy(Serializable, Reducible, Scannable):
 
         grouping_header, grouping_frames = self.grouping.serialize()
         header["grouping"] = grouping_header
+        header["has_selection"] = self._selection is not None
+        if self._selection is not None:
+            # Store positions so typed column labels use the frame's own
+            # serialization and a row mask does not enter the header.
+            selected = set(self._selection)
+            header["selected_columns"] = [
+                i
+                for i, name in enumerate(self.obj._column_names)
+                if name in selected
+            ]
         header["num_grouping_frames"] = len(grouping_frames)
         frames.extend(grouping_frames)
 
@@ -2317,10 +2386,28 @@ class GroupBy(Serializable, Reducible, Scannable):
         obj = obj_type.deserialize(
             header["obj"], frames[: header["num_obj_frames"]]
         )
-        grouping = _Grouping.deserialize(
-            header["grouping"], frames[header["num_obj_frames"] :]
+        grouping_header = header["grouping"]
+        # Bin labels identify the resample grouping in older headers too.
+        has_bins = "__bin_labels" in grouping_header
+        if has_bins:
+            from cudf.core.resample import _ResampleGrouping
+
+            grouping_type = _ResampleGrouping
+        else:
+            grouping_type = _Grouping
+        grouping = grouping_type.deserialize(
+            grouping_header, frames[header["num_obj_frames"] :]
         )
-        return cls(obj, grouping, **kwargs)
+        result = cls(obj, grouping, **kwargs)
+        if "selected_columns" in header:
+            names = obj._column_names
+            result._selection = tuple(
+                names[i] for i in header["selected_columns"]
+            )
+        elif header.get("has_selection", has_bins):
+            # Older headers only recorded that the child had a selection.
+            result._selection = tuple(obj._column_names)
+        return result
 
     def _grouped(
         self, *, include_groups: bool = True, order_groups: bool | None = None
@@ -3033,14 +3120,13 @@ class GroupBy(Serializable, Reducible, Scannable):
                 "max",
             ]
         )
-        res.rename(
+        res = res.rename(
             columns={
                 "_quantile_25": "25%",
                 "_quantile_50": "50%",
                 "_quantile_75": "75%",
             },
             level=1,
-            inplace=True,
         )
         return res
 
@@ -3915,6 +4001,8 @@ class GroupBy(Serializable, Reducible, Scannable):
                     result[col_name].fillna(fill_value).astype(target)
                 )
 
+        if self._selection is not None:
+            result = self.grouping._complete_reduction(result, op)
         if min_count and min_count > 0:
             counts = self.agg("count")
             result = result.where(counts >= min_count, None)
@@ -3938,7 +4026,7 @@ class DataFrameGroupBy(GroupBy, GetAttrGetItemMixin):
 
     def __getitem__(self, key):
         new = self.obj[key].groupby(
-            by=self.grouping.keys,
+            by=self.grouping._selection_keys,
             dropna=self._dropna,
             sort=self._sort,
             group_keys=self._group_keys,
@@ -3947,9 +4035,14 @@ class DataFrameGroupBy(GroupBy, GetAttrGetItemMixin):
         # Track explicit column selection so include_groups=False does not
         # strip columns the user explicitly asked for (matches pandas
         # behavior of returning group-key columns when reselected).
-        new._selection = (
-            tuple(key) if isinstance(key, (list, tuple)) else (key,)
+        row_selection = (
+            isinstance(key, slice)
+            or getattr(key, "ndim", 0) == 1
+            and getattr(getattr(key, "dtype", None), "kind", None) == "b"
+            or isinstance(key, list)
+            and infer_dtype(key, skipna=False) == "boolean"
         )
+        new._selection = () if row_selection else new.obj._column_names
         return new
 
     def idxmin(
@@ -4372,8 +4465,6 @@ class SeriesGroupBy(GroupBy):
 
         return result
 
-    aggregate = agg
-
     def apply(self, func, *args, **kwargs):
         result = super().apply(func, *args, **kwargs)
 
@@ -4498,6 +4589,13 @@ class Grouper:
 
 
 class _Grouping(Serializable):
+    @property
+    def _selection_keys(self):
+        return self.keys
+
+    def _complete_reduction(self, result, func, *, min_count=0):
+        return result
+
     def __init__(
         self,
         obj,
@@ -4648,7 +4746,22 @@ class _Grouping(Serializable):
         except KeyError as e:
             # `by` can be index name(label) too.
             if by in self._obj.index.names:
-                self._key_columns.append(self._obj.index._data[by])
+                if (
+                    PANDAS_GE_31
+                    and isinstance(self._obj.index, MultiIndex)
+                    and self._obj.index.names.count(by) > 1
+                ):
+                    _warn_pandas_31_deprecation(
+                        f"Grouping by index level '{by}' which matches "
+                        "multiple index levels is ambiguous. Currently the "
+                        "first matching level is used. In a future version "
+                        "of pandas, this will raise a ValueError. Use the "
+                        "level number instead."
+                    )
+                    level = self._obj.index.names.index(by)
+                    self._key_columns.append(self._obj.index._columns[level])
+                else:
+                    self._key_columns.append(self._obj.index._data[by])
             else:
                 raise e
         self.names.append(by)

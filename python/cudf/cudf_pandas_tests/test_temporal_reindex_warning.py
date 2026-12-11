@@ -27,25 +27,33 @@ pd = xpd._fsproxy_slow
     [
         ("datetime64[ns]", "2001-01-01"),
         ("datetime64[us]", "2001-01-01"),
+        ("datetime64[ms]", "2001-09-09 01:46:40.123456789"),
+        ("datetime64[s]", "NaT"),
         ("datetime64[us]", "3000-01-01"),
         ("timedelta64[us]", "1 day"),
     ],
 )
 @pytest.mark.parametrize("frame", [False, True])
-def test_temporal_string_reindex_warning_and_dtype(dtype, value, frame):
+def test_temporal_string_reindex_warning_and_dtype(
+    dtype, value, frame, monkeypatch
+):
     results = []
     recorded = []
+    gpu_supported = dtype.startswith("datetime") and value != "3000-01-01"
     for module in (pd, xpd):
         source = module.Series([None], dtype=dtype)
         if frame:
             source = source.to_frame()
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            result = source.reindex([0, 1], fill_value=value)
+            with monkeypatch.context() as context:
+                if module is xpd and gpu_supported:
+                    context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+                result = source.reindex([0, 1], fill_value=value)
         results.append(result)
         recorded.append([(type(w.message), str(w.message)) for w in caught])
     assert recorded[0] == recorded[1]
-    if dtype == "datetime64[ns]":
+    if gpu_supported:
         assert results[1]._fsproxy_state is _State.FAST
         assert_eq(results[0], results[1]._fsproxy_slow)
         return
@@ -95,3 +103,44 @@ def test_explicit_arrow_timezone_cast_preserves_offsets(box, populated):
             assert result._fsproxy_state is expected_state
         output.append(result.astype(str))
     assert_eq(output[0], output[1]._fsproxy_slow)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 reindex promotion")
+@pytest.mark.parametrize("fill", ["NaT", "2001-01-01 00:00:00.123456789"])
+def test_reindex_temporal_string_fill_mixed_columns(fill, monkeypatch):
+    frame = pd.DataFrame(
+        {
+            "time": pd.Series(["2000-01-01", None], dtype="datetime64[us]"),
+            "text": pd.Series(["original", None], dtype="str"),
+        }
+    )
+    accelerated = xpd.DataFrame(frame)
+    with warnings.catch_warnings(record=True) as expected_warnings:
+        warnings.simplefilter("always")
+        expected = frame.reindex([1, 2, 0], fill_value=fill)
+    with warnings.catch_warnings(record=True) as actual_warnings:
+        warnings.simplefilter("always")
+        monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual = accelerated.reindex([1, 2, 0], fill_value=fill)
+    assert [(type(w.message), str(w.message)) for w in actual_warnings] == [
+        (type(w.message), str(w.message)) for w in expected_warnings
+    ]
+    assert actual._fsproxy_state is _State.FAST
+    assert_eq(expected, actual._fsproxy_slow)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 reindex promotion")
+def test_reindex_temporal_string_checks_source_before_dropping_rows():
+    expected = pd.Series(["3000-01-01", None], dtype="datetime64[us]")
+    native = cudf.from_pandas(expected)
+    for source in (expected, xpd.Series(expected)):
+        with (
+            pytest.warns(Warning, match="reindexing with a fill_value"),
+            pytest.raises(pd.errors.OutOfBoundsDatetime),
+        ):
+            source.reindex([1, 2], fill_value="2001-01-01")
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(pd.errors.OutOfBoundsDatetime),
+    ):
+        native.reindex([1, 2], fill_value="2001-01-01")

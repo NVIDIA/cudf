@@ -8,6 +8,7 @@ import functools
 import inspect
 import os
 import pickle
+from collections import deque
 
 import pandas as pd
 
@@ -1631,6 +1632,18 @@ def _find_user_frame(level=0):
             skip += 1
         frame = frame.f_back
     raise RuntimeError("Could not find the user's frame.")
+
+
+class _ConcatProxy(_FunctionProxy):
+    def __call__(self, objs, *args, **kwargs):
+        # Unwrap deque elements only for concat. A deque captured by a user
+        # callback must retain its identity, elements and mutations.
+        if type(objs) is deque:
+            objs = list(objs)
+        return super().__call__(objs, *args, **kwargs)
+
+
+register_proxy_func(pd.concat)(_ConcatProxy(cudf.concat, pd.concat))
 
 
 _eval_func = _FunctionProxy(_Unusable(), pd.eval)

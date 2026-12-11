@@ -10,7 +10,6 @@ import operator
 import pickle
 import types
 import warnings
-from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from enum import IntEnum
 from typing import Any, Literal
@@ -1617,7 +1616,7 @@ def _transform_arg(
         return typ
     elif isinstance(arg, types.ModuleType) and attribute_name in arg.__dict__:
         return arg.__dict__[attribute_name]
-    elif isinstance(arg, list) or type(arg) is deque:
+    elif isinstance(arg, list):
         transformed_list = [
             _transform_arg(a, attribute_name, seen) for a in arg
         ]
@@ -1634,8 +1633,6 @@ def _transform_arg(
             # _replace_closurevars' unchanged-check so the original
             # function object is never passed through.
             return arg
-        if type(arg) is deque:
-            return deque(transformed_list, maxlen=arg.maxlen)
         # Pass an iterator rather than the materialized list so list
         # subclasses see the same non-list iterable constructor argument
         # they always received here.

@@ -746,25 +746,35 @@ def melt(
             else "variable"
         )
 
-    if PANDAS_GE_31:
-        output_names = [*id_vars, var_name, value_name]
-        # Equal NumPy temporal scalars can hash differently across units.
-        # Count those by equality and use hash counts for other labels.
-        counts = Counter(output_names)
-        duplicate_names = [
-            name
-            for name, count in counts.items()
-            if count > 1
-            or (
-                isinstance(name, (np.datetime64, np.timedelta64))
-                and output_names.count(name) > 1
-            )
-        ]
-        if duplicate_names:
-            raise ValueError(
-                "melt output columns cannot contain duplicate names: "
-                f"{duplicate_names}"
-            )
+        if (
+            not PANDAS_GE_31
+            and not cudf.get_option("mode.pandas_compatible")
+            and var_name in [*id_vars, value_name]
+        ):
+            # Keep the original distinct variable column in native cuDF.
+            var_name = "variable"
+
+    output_names = [*id_vars, var_name, value_name]
+    # Equal NumPy temporal scalars can hash differently across units.
+    # Count those by equality and use hash counts for other labels.
+    counts = Counter(output_names)
+    duplicate_names = [
+        name
+        for name, count in counts.items()
+        if count > 1
+        or (
+            isinstance(name, (np.datetime64, np.timedelta64))
+            and output_names.count(name) > 1
+        )
+    ]
+    if duplicate_names:
+        if not PANDAS_GE_31:
+            # pandas 3.0 can return duplicate labels, which cuDF cannot store.
+            raise NotImplementedError("melt output columns must be unique")
+        raise ValueError(
+            "melt output columns cannot contain duplicate names: "
+            f"{duplicate_names}"
+        )
 
     N = len(frame)
     K = len(value_vars)
@@ -803,7 +813,6 @@ def melt(
     if not ignore_index:
         taker = np.tile(np.arange(len(frame)), frame.shape[1] - len(id_vars))
         result.index = frame.index.take(taker)
-    result.flags.allows_duplicate_labels = frame.flags.allows_duplicate_labels
     return result
 
 

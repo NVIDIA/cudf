@@ -4954,7 +4954,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         out : DataFrame
             Melted result
         """
-        return reshape.melt(
+        result = reshape.melt(
             self,
             id_vars=id_vars,
             value_vars=value_vars,
@@ -4963,6 +4963,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             col_level=col_level,
             ignore_index=ignore_index,
         )
+        result.flags.allows_duplicate_labels = (
+            self.flags.allows_duplicate_labels
+        )
+        return result
 
     @_performance_tracking
     def merge(

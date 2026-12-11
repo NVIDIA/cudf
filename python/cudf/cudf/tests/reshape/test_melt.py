@@ -172,17 +172,22 @@ def test_melt_falsy_var_name():
     assert_eq(result, expected)
 
 
+@pytest.mark.parametrize("method", [True, False])
 @pytest.mark.parametrize("var_name", [None, "explicit"])
 @pytest.mark.parametrize("allow_duplicates", [False, True])
-def test_melt_named_columns(var_name, allow_duplicates):
+def test_melt_named_columns(var_name, allow_duplicates, method):
     expected = pd.DataFrame({"x": [1], "y": [2]})
     expected.columns.name = "measurement"
     actual = cudf.from_pandas(expected)
     expected.flags.allows_duplicate_labels = (
         actual.flags.allows_duplicate_labels
     ) = allow_duplicates
-    result = actual.melt(var_name=var_name)
-    reference = expected.melt(var_name=var_name)
+    if method:
+        result = actual.melt(var_name=var_name)
+        reference = expected.melt(var_name=var_name)
+    else:
+        result = cudf.melt(actual, var_name=var_name)
+        reference = pd.melt(expected, var_name=var_name)
     assert (
         result.flags.allows_duplicate_labels
         == reference.flags.allows_duplicate_labels
@@ -203,7 +208,20 @@ def test_melt_equal_datetime_labels_at_different_resolutions():
 
 def test_melt_preserved_index_rejects_duplicate_labels():
     expected = pd.DataFrame({"x": [1], "y": [2]})
-    for frame in (expected, cudf.from_pandas(expected)):
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
         frame.flags.allows_duplicate_labels = False
         with pytest.raises(pd.errors.DuplicateLabelError):
             frame.melt(ignore_index=False)
+    assert_eq(
+        cudf.melt(actual, ignore_index=False),
+        pd.melt(expected, ignore_index=False),
+    )
+
+
+@pytest.mark.skipif(PANDAS_GE_31, reason="pandas 3.0 duplicate melt labels")
+def test_melt_named_value_axis_keeps_native_source_labels():
+    pdf = pd.DataFrame({"a": [1], "b": [2]})
+    pdf.columns.name = "value"
+    result = cudf.from_pandas(pdf).melt()
+    assert_eq(result, pdf.melt(var_name="variable"))

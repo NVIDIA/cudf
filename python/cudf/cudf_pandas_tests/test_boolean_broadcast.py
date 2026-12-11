@@ -8,6 +8,7 @@ import pyarrow as pa
 import pytest
 
 from cudf.pandas import LOADED
+from cudf.pandas.fast_slow_proxy import _State
 from cudf.testing import assert_eq
 
 if not LOADED:
@@ -55,8 +56,21 @@ def test_nullable_boolean_dataframe_series_broadcast(
     try:
         expected = op(pdf, psr)
     except (TypeError, ValueError, NotImplementedError) as error:
+        with pytest.raises((TypeError, ValueError, NotImplementedError)):
+            op(actual_frame._fsproxy_fast, actual_series._fsproxy_fast)
         with pytest.raises(type(error)):
             op(actual_frame, actual_series)
     else:
         actual = op(actual_frame, actual_series)
+        # The nullable boolean operand and its missing scalar require pandas
+        # for these combinations, including bitwise and mixed Arrow comparisons.
+        assert actual._fsproxy_state is _State.SLOW
         assert_eq(expected, actual._fsproxy_slow)
+
+
+def test_nonnullable_boolean_equality_broadcast_stays_on_gpu():
+    frame = pd.DataFrame({"a": [True, False], "b": [False, True]})
+    series = pd.Series([True, False], index=["a", "b"])
+    actual = xpd.DataFrame(frame) == xpd.Series(series)
+    assert actual._fsproxy_state is _State.FAST
+    assert_eq(actual._fsproxy_slow, frame == series)

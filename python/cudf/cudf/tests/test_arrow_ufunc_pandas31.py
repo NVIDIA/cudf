@@ -66,3 +66,46 @@ def test_arrow_fillna_and_missing_mask_distinguish_nan(fill_value):
         assert_eq(expected.isna(), actual.isna())
         assert_eq(expected.notna(), actual.notna())
         assert_eq(expected.fillna(fill_value), actual.fillna(fill_value))
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow NaN/NA semantics"
+)
+@pytest.mark.parametrize("distinguish", [True, False])
+def test_arrow_dropna_and_sum(distinguish):
+    with (
+        pd.option_context("future.distinguish_nan_and_na", distinguish),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        actual = cudf.Series([np.nan, 1.0, None], nan_as_null=False).astype(
+            "double[pyarrow]"
+        )
+        expected = pd.Series([np.nan, 1.0, None], dtype="double[pyarrow]")
+        assert_eq(actual.dropna(), expected.dropna())
+        np.testing.assert_equal(actual.sum(), expected.sum())
+        actual = actual.to_frame("a")
+        expected = expected.to_frame("a")
+        assert_eq(actual.dropna(), expected.dropna())
+        assert_eq(
+            actual.dropna(axis=1, thresh=2), expected.dropna(axis=1, thresh=2)
+        )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow NaN/NA semantics"
+)
+@pytest.mark.parametrize("distinguish", [True, False])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_mixed_arrow_comparison_preserves_valid_nan(distinguish, reverse):
+    with (
+        pd.option_context("future.distinguish_nan_and_na", distinguish),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        left = pd.Series([np.nan, 1.0, 1.0])
+        right = pd.Series([1.0, 1.0, None], dtype="double[pyarrow]")
+        actual_left = cudf.from_pandas(left, nan_as_null=False)
+        actual_right = cudf.from_pandas(right, nan_as_null=False)
+        if reverse:
+            left, right = right, left
+            actual_left, actual_right = actual_right, actual_left
+        assert_eq(actual_left == actual_right, left == right)

@@ -15,7 +15,7 @@ import pylibcudf as plc
 
 import cudf
 from cudf.api.types import is_scalar
-from cudf.core._compat import PANDAS_GE_31
+from cudf.core._compat import distinguish_arrow_nan
 from cudf.core._internals import binaryop
 from cudf.core.column.column import (
     ColumnBase,
@@ -129,13 +129,14 @@ class NumericalColumn(NumericalBaseColumn):
         ).any()
 
     def dropna(self) -> Self:
-        if self.has_nulls(include_nan=True):
+        drop_nan = self._nan_is_null
+        if self.has_nulls(include_nan=drop_nan):
             with self.access(mode="read", scope="internal") as accessed:
                 plc_table = plc.Table([accessed.plc_column])
                 plc_result = plc.stream_compaction.drop_nulls(
                     plc_table, [0], 1
                 )
-                if self.dtype.kind == "f":
+                if drop_nan:
                     plc_result = plc.stream_compaction.drop_nans(
                         plc_result, [0], 1
                     )
@@ -219,11 +220,7 @@ class NumericalColumn(NumericalBaseColumn):
 
     @property
     def _nan_is_null(self) -> bool:
-        return self.dtype.kind == "f" and not (
-            PANDAS_GE_31
-            and isinstance(self.dtype, pd.ArrowDtype)
-            and pd.get_option("future.distinguish_nan_and_na")
-        )
+        return self.dtype.kind == "f" and not distinguish_arrow_nan(self.dtype)
 
     def isnull(self) -> ColumnBase:
         """Identify missing values in a Column.
@@ -388,20 +385,24 @@ class NumericalColumn(NumericalBaseColumn):
         other_is_categorical = isinstance(
             other, cudf.core.column.CategoricalColumn
         )
-        if (
-            cudf.get_option("mode.pandas_compatible")
-            and isinstance(other, cudf.core.column.CategoricalColumn)
-            and (
-                op
-                not in {"__eq__", "__ne__", "NULL_EQUALS", "NULL_NOT_EQUALS"}
+        if cudf.get_option("mode.pandas_compatible") and isinstance(
+            other, cudf.core.column.CategoricalColumn
+        ):
+            if (
+                op in {"__eq__", "__ne__"}
+                and other._has_nan_string_categories
+                and isinstance(self.dtype, np.dtype)
+            ):
+                return other._binaryop(self, op)
+            if op not in {"NULL_EQUALS", "NULL_NOT_EQUALS"} and (
+                op not in {"__eq__", "__ne__"}
                 or is_pandas_nullable_extension_dtype(
                     other.dtype.categories.dtype
                 )
-            )
-        ):
-            raise NotImplementedError(
-                "Categorical operations require pandas dispatch"
-            )
+            ):
+                raise NotImplementedError(
+                    "Categorical operations require pandas dispatch"
+                )
         out_dtype = None
         if op in {"__truediv__", "__rtruediv__"}:
             # Division with integer types results in a suitable float.
@@ -649,7 +650,11 @@ class NumericalColumn(NumericalBaseColumn):
                 and isinstance(rhs, NumericalColumn)
             ):
                 rhs = rhs.nans_to_nulls()
-        if op in cmp_ops and is_pandas_nullable_extension_dtype(out_dtype):
+        if (
+            op in cmp_ops
+            and is_pandas_nullable_extension_dtype(out_dtype)
+            and not distinguish_arrow_nan(out_dtype)
+        ):
             if lhs_dtype.kind == "f" and isinstance(lhs, NumericalColumn):
                 lhs = lhs.nans_to_nulls()
             if rhs_dtype.kind == "f" and isinstance(rhs, NumericalColumn):
@@ -936,11 +941,7 @@ class NumericalColumn(NumericalBaseColumn):
             return self
 
         if cudf.get_option("mode.pandas_compatible"):
-            preserve_arrow_nan = (
-                PANDAS_GE_31
-                and isinstance(dtype, pd.ArrowDtype)
-                and pd.get_option("future.distinguish_nan_and_na")
-            )
+            preserve_arrow_nan = distinguish_arrow_nan(dtype)
             if (
                 is_pandas_nullable_extension_dtype(self.dtype)
                 and isinstance(dtype, np.dtype)

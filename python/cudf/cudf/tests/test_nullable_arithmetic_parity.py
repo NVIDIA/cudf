@@ -93,3 +93,21 @@ def test_frame_series_fill_value_preserves_both_missing(op, mismatched):
             cudf.from_pandas(other), fill_value=5
         )
     assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "dtype,values", [("Int64", [1, 2]), ("str", ["a", "b"])]
+)
+def test_categorical_extension_categories_equals(dtype, values):
+    categories = pd.Index(values, dtype=dtype)
+    first = pd.Series(pd.Categorical.from_codes([0, -1, 1], categories))
+    second = pd.Series(pd.Categorical.from_codes([1, -1, 0], categories))
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(first)
+        assert actual.equals(cudf.from_pandas(first))
+        assert not actual.equals(cudf.from_pandas(second))
+        if dtype == "str":
+            assert_eq(actual == values[0], first == values[0])
+            numbers = pd.Series([1, 0, 1])
+            assert_eq(cudf.from_pandas(numbers) == actual, numbers == first)
+            assert_eq(actual == cudf.from_pandas(numbers), first == numbers)

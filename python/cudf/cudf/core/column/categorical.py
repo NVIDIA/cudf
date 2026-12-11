@@ -231,10 +231,22 @@ class CategoricalColumn(ColumnBase):
             f"does not support reduction 'any'"
         )
 
+    @property
+    def _has_nan_string_categories(self) -> bool:
+        dtype = self.dtype.categories.dtype
+        return (
+            isinstance(dtype, pd.StringDtype) and dtype.na_value is not pd.NA
+        )
+
     def _binaryop(self, other: ColumnBinaryOperand, op: str) -> ColumnBase:
-        if cudf.get_option(
-            "mode.pandas_compatible"
-        ) and is_pandas_nullable_extension_dtype(self.dtype.categories.dtype):
+        if (
+            isinstance(other, ColumnBase)
+            and not isinstance(other, CategoricalColumn)
+            and op not in {"NULL_EQUALS", "NULL_NOT_EQUALS"}
+            and cudf.get_option("mode.pandas_compatible")
+            and is_pandas_nullable_extension_dtype(self.dtype.categories.dtype)
+            and not self._has_nan_string_categories
+        ):
             raise NotImplementedError(
                 "Categorical comparisons with extension categories require pandas dispatch"
             )

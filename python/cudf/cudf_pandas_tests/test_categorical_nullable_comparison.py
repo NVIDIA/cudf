@@ -44,6 +44,10 @@ def test_categorical_nullable_categories_numpy_comparison(
     try:
         expected = operation(left, right)
     except Exception as error:
+        with pytest.raises(
+            NotImplementedError, match="require pandas dispatch"
+        ):
+            operation(actual_left._fsproxy_fast, actual_right._fsproxy_fast)
         with pytest.raises(type(error), match=re.escape(str(error))):
             operation(actual_left, actual_right)
     else:

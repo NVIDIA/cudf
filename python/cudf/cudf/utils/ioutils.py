@@ -276,6 +276,10 @@ index : bool, default None
     ``RangeIndex`` will be stored as a range in the metadata so it
     doesn't require much space and is faster. Other indexes will
     be included as columns in the file output.
+    For PyArrow datasets with data columns, this metadata-only default
+    applies in both native and pandas-compatible modes unless a partition
+    key requires the physical index. Use ``index=True`` when readers project
+    the physical RangeIndex field ``__index_level_0__``.
 partition_cols : list, optional, default None
     Column names by which to partition the dataset
     Columns are partitioned in the order they are given.

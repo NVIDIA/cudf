@@ -14,6 +14,7 @@ from statistics import median
 
 import pytest
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas.fast_slow_proxy import (
     _fast_function_call,
     _slow_function_call,
@@ -2033,7 +2034,9 @@ NODEIDS_THAT_FAIL = {
     "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_date_format": "TODO: Add a reason for failure",
     "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_different_datetime_formats": "TODO: Add a reason for failure",
     "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_float_ea_nan_distinguish[False]": "AssertionError: assert 'a,b\\n,c\\n,c\\n3.0,c\\n' == 'a,b\\nnan,c\\n,c\\n3.0,c\\n'",
-    "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_float_ea_nan_distinguish_series[False]": "AssertionError: assert ',x\\na,1.0\\nb,\\nc,\\n' == ',x\\na,1.0\\nb,\\nc,nan\\n'",
+    "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_float_ea_nan_distinguish_series[False]": "AssertionError: assert ',x\\na,1.0\\nb,\\nc,\\n' == ',x\\na,1.0\\nb,\\nc,nan\\n'"
+    if not PANDAS_GE_31
+    else None,
     "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_multi_index": "TODO: Add a reason for failure",
     "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_na_rep": "TODO: Add a reason for failure",
     "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_with_single_column": "TODO: Add a reason for failure",

@@ -128,10 +128,14 @@ TYPED_TEST(TypedScatterListsTest, SlicedInputListsOfStructs)
                                                  std::move(src_mask));
   auto src_sliced      = cudf::slice(src_list_column->view(), {1, 3}).front();
 
-  auto tgt_numerics       = numerics_column{0, 1, 2, 3, 4};
-  auto tgt_structs        = cudf::test::structs_column_wrapper{{tgt_numerics}};
-  auto target_list_column = cudf::make_lists_column(
-    5, offsets_column{0, 1, 2, 3, 4, 5}.release(), tgt_structs.release(), 0, {});
+  auto tgt_numerics = numerics_column{0, 1, 2, 3, 4};
+  auto tgt_structs  = cudf::test::structs_column_wrapper{{tgt_numerics}};
+  auto target_list_column =
+    cudf::make_lists_column(5,
+                            offsets_column{0, 1, 2, 3, 4, 5}.release(),
+                            tgt_structs.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   auto scatter_map = cudf::test::fixed_width_column_wrapper<cudf::size_type>{2, 0};
 

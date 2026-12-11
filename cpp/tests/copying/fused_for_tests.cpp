@@ -453,6 +453,22 @@ TEST_F(FusedForTest, NarrowsEachTileToItsRange)
   }
 }
 
+TEST_F(FusedForTest, SkipsTheValuesOfAllNullColumns)
+{
+  // Null rows hold unspecified values, here a different one in each row. The values of a column
+  // whose rows are all null take no wire bytes.
+  auto const column = sequence_column<std::int64_t>(10'000, -4'000'000, 4'000, 1);
+  cudf::table_view const input{{column->view()}};
+  auto packed = cudf::experimental::pack_fused_for(input, {}, stream(), mr());
+  for (auto const& segment : descriptors_of(packed, stream())) {
+    if (segment.logical_width == sizeof(std::int64_t)) {
+      EXPECT_EQ(segment.layout, fused_for_layout::bitpacked);
+      EXPECT_EQ(segment.bit_width, 0);
+    }
+  }
+  expect_decodes_to(cudf::pack(input, stream()), std::move(packed), stream());
+}
+
 template <typename T>
 struct FusedForTypedTest : public cudf::test::BaseFixture {};
 

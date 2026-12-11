@@ -485,7 +485,8 @@ enum class storage_type : std::uint8_t {
   uint32,
   int64,
   uint64,
-  string_chars  ///< Characters of a top-level strings column, encoded as lanes where rows allow
+  string_chars,  ///< Characters of a top-level strings column, encoded as lanes where rows allow
+  null_values    ///< Integral values of a column whose rows are all null, which are not read
 };
 
 /// Single-pass scan state that orders segments by tile, one entry per tile.
@@ -806,6 +807,29 @@ __device__ void encode_tile(std::uint8_t* wire_buffer,
 }
 
 /**
+ * @brief Describes a tile of a column whose rows are all null: it takes no wire bytes, and its
+ * values decode as zeros.
+ */
+__device__ void encode_null_tile(segment_placement const& placement,
+                                 detail::fused_for_segment* segments,
+                                 int segment_index,
+                                 dst_buf_info const& destination)
+{
+  auto const wire_offset =
+    place_segment(placement, destination.dst_buf_index, segment_index == 0, 0);
+  if (threadIdx.x == 0) {
+    segments[segment_index] =
+      detail::fused_for_segment{wire_offset,
+                                destination.dst_offset,
+                                0,
+                                static_cast<std::uint32_t>(destination.num_elements),
+                                static_cast<std::uint8_t>(destination.element_size),
+                                0,
+                                detail::fused_for_layout::bitpacked};
+  }
+}
+
+/**
  * @brief Encodes one numeric tile as the integral type of its source buffer's storage.
  */
 template <int block_size>
@@ -832,6 +856,8 @@ __device__ void encode_numeric_tile(storage_type storage,
     case storage_type::uint32: return encode(std::uint32_t{});
     case storage_type::int64: return encode(std::int64_t{});
     case storage_type::uint64: return encode(std::uint64_t{});
+    case storage_type::null_values:
+      return encode_null_tile(placement, segments, segment_index, destination);
     default: CUDF_UNREACHABLE("Raw source passed to fused FOR encoder");
   }
 }
@@ -3467,7 +3493,7 @@ storage_type storage_for(type_id id)
  *
  * Only the data buffers of eligible top-level columns are encoded, and of a top-level strings
  * column, its characters and offsets. Validity buffers, other nested children, and unsupported
- * columns remain raw.
+ * columns remain raw. The values of an all-null column are not read.
  *
  * @throw cudf::logic_error if `sources` does not list the buffers of `input` in that order
  */
@@ -3487,7 +3513,11 @@ std::vector<storage_type> make_storages(table_view const& input,
     if (column.nullable()) { take(type_id::INT32, true); }
     auto const data_source = take(column.type().id());
     if (column.num_children() == 0) {
-      storages[data_source] = storage_for(column.type().id());
+      auto const storage = storage_for(column.type().id());
+      // Null rows hold unspecified values, so those of an all-null column are not read.
+      storages[data_source] = storage != storage_type::raw && column.null_count() == column.size()
+                                ? storage_type::null_values
+                                : storage;
     } else if (column.type().id() == type_id::STRING) {
       // The offsets child directly follows the characters, as `setup_source_buf_info` lists them.
       auto const offsets      = strings_column_view{column}.offsets().type().id();

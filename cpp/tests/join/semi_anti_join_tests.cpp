@@ -4,17 +4,14 @@
  */
 
 #include <cudf_test/base_fixture.hpp>
-#include <cudf_test/byte_literals.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
-#include <cudf_test/large_memory.hpp>
 #include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
-#include <cudf/filling.hpp>
 #include <cudf/join/filtered_join.hpp>
 #include <cudf/join/mark_join.hpp>
 #include <cudf/sorting.hpp>
@@ -30,7 +27,6 @@
 #include <cuda/iterator>
 #include <cuda/stream>
 
-#include <limits>
 #include <memory>
 #include <stdexcept>
 
@@ -478,40 +474,6 @@ TEST_P(SemiAntiJoinTest, SemiJoinEmptyTables)
     auto expected             = cudf::gather(empty_left_table, expected_indices_col);
     CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*expected, *result);
   }
-}
-
-TEST_P(SemiAntiJoinTest, AntiSemiJoinLargeExtentOverflowPrevention)
-{
-  using namespace cudf::test::literals;
-  CUDF_TEST_REQUIRE_DEVICE_MEMORY_OR_SKIP(24_GiB);
-  auto const implementation = GetParam();
-  if (use_mark_join(implementation)) { GTEST_SKIP(); }
-  // Test validates size_t extent can handle bucket storage sizes that would
-  // overflow int32_t extent when compute_bucket_storage_size() uses low load factors
-  constexpr cudf::size_type table_size = 10000000;  // 10M rows
-  constexpr double load_factor         = 0.004;     // Hash table extent would be ~2.5B
-
-  // Compile-time validation
-  constexpr auto expected_bucket_size = static_cast<size_t>(table_size / load_factor);
-  static_assert(expected_bucket_size > std::numeric_limits<cudf::size_type>::max(),
-                "Bucket storage size should be significant");
-
-  // Create test tables and validate semi join operations succeed
-  auto const init = cudf::numeric_scalar<cudf::size_type>{0};
-  auto right_col  = cudf::sequence(table_size, init, cudf::numeric_scalar<cudf::size_type>{1});
-
-  auto right_table = cudf::table_view{{right_col->view()}};
-  cudf::table empty_left_table{};
-
-  // Test with load factors that would cause overflow in int32_t extent
-  EXPECT_NO_THROW({
-    cudf::filtered_join obj(
-      right_table, cudf::null_equality::EQUAL, load_factor, cudf::get_default_stream());
-    auto result = obj.semi_join(
-      empty_left_table, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
-    result = obj.anti_join(
-      empty_left_table, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
-  });
 }
 
 TEST_F(SemiAntiJoinTest, PrefilterNullableColumnsNullsEqual)

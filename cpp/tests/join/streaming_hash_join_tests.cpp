@@ -12,12 +12,12 @@
 // batch, concurrent inserts from multiple threads, batch ID capacity limits, schema validation
 // across partitions, and constructor argument validation.
 
+#include <tests/join/streaming_hash_join_test_utils.hpp>
+
 #include <cudf_test/base_fixture.hpp>
-#include <cudf_test/byte_literals.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/cudf_gtest.hpp>
 #include <cudf_test/default_stream.hpp>
-#include <cudf_test/large_memory.hpp>
 
 #include <cudf/copying.hpp>
 #include <cudf/detail/iterator.cuh>
@@ -41,40 +41,17 @@
 #include <numeric>
 #include <stdexcept>
 #include <thread>
-#include <tuple>
 #include <vector>
 
 namespace {
 
 using cudf::size_type;
+using streaming_hash_join_test::join_match;
+using streaming_hash_join_test::max_rows_at_default_load_factor;
+using streaming_hash_join_test::to_sorted_host_matches;
+
 template <typename T>
 using column_wrapper = cudf::test::fixed_width_column_wrapper<T>;
-
-using join_match = std::tuple<size_type, size_type, size_type>;
-
-// The slot table holds at most 2^32 slots in a prime number of 8-slot buckets, so it has at most
-// 2^29 - 3 buckets, the largest prime below 2^29. At the default load factor of 0.5, half of the 8
-// slots of each bucket can hold a row.
-constexpr size_type max_buckets                     = (size_type{1} << 29) - 3;
-constexpr size_type max_rows_at_default_load_factor = max_buckets * (8 / 2);
-
-std::vector<join_match> to_sorted_host_matches(cudf::device_span<size_type const> left_indices,
-                                               cudf::device_span<size_type const> batch_indices,
-                                               cudf::device_span<size_type const> row_indices,
-                                               cuda::stream_ref stream)
-{
-  auto const h_left  = cudf::detail::make_host_vector(left_indices, stream);
-  auto const h_batch = cudf::detail::make_host_vector(batch_indices, stream);
-  auto const h_row   = cudf::detail::make_host_vector(row_indices, stream);
-
-  std::vector<join_match> matches;
-  matches.reserve(h_left.size());
-  for (std::size_t i = 0; i < h_left.size(); ++i) {
-    matches.emplace_back(h_left[i], h_batch[i], h_row[i]);
-  }
-  std::sort(matches.begin(), matches.end());
-  return matches;
-}
 
 }  // namespace
 
@@ -667,33 +644,4 @@ TEST_F(StreamingHashJoinTest, ConstructorValidatesArguments)
                                          cudf::nullable_join::NO,
                                          cudf::null_equality::EQUAL),
                std::overflow_error);
-}
-
-TEST_F(StreamingHashJoinTest, LargestSlotTable)
-{
-  using namespace cudf::test::literals;
-  CUDF_TEST_REQUIRE_DEVICE_MEMORY_OR_SKIP(20_GiB);
-
-  auto const stream = cudf::test::get_default_stream();
-  std::vector<int32_t> keys(1000);
-  std::iota(keys.begin(), keys.end(), 0);
-  column_wrapper<int32_t> right(keys.begin(), keys.end());
-  cudf::table_view const right_view{{right}};
-
-  cudf::streaming_hash_join joiner{right_view,
-                                   std::vector<size_type>{0},
-                                   max_rows_at_default_load_factor,
-                                   /*max_num_batches=*/1,
-                                   cudf::nullable_join::NO,
-                                   cudf::null_equality::EQUAL};
-  joiner.insert(right_view, stream);
-
-  auto [left_indices, right_indices] = joiner.inner_join(right_view, {}, stream);
-  auto& [batch_indices, row_indices] = right_indices;
-  auto const actual = to_sorted_host_matches(*left_indices, *batch_indices, *row_indices, stream);
-  std::vector<join_match> expected;
-  for (size_type row = 0; row < right_view.num_rows(); ++row) {
-    expected.emplace_back(row, 0, row);
-  }
-  EXPECT_EQ(actual, expected);
 }

@@ -374,8 +374,9 @@ ConfigureTest(ROW_SELECTION_TEST io/row_selection_test.cpp)
 ConfigureTest(FILEPATH_SOURCE_TEST io/filepath_source_test.cpp)
 
 ConfigureTest(CSV_TEST io/csv_test.cpp)
+ConfigureTest(ORC_TEST io/orc_chunked_reader_test.cu io/orc_test.cpp)
 ConfigureTest(
-  ORC_TEST io/orc_chunked_reader_test.cu io/orc_test.cpp
+  LARGE_ORC_TEST io/large_orc_tests.cu
   GPUS 1
   PERCENT 100
 )
@@ -391,6 +392,9 @@ ConfigureTest(
   io/parquet_test.cpp
   io/parquet_v2_test.cpp
   io/parquet_writer_test.cpp
+)
+ConfigureTest(
+  LARGE_PARQUET_TEST io/large_parquet_tests.cu io/parquet_common.cpp io/parquet_test.cpp
   GPUS 1
   PERCENT 100
 )

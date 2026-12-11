@@ -3,6 +3,7 @@
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import cudf
@@ -26,3 +27,22 @@ def test_datetime_axis1_std_returns_timedelta(unit, skipna, ddof, tz):
         actual.std(axis=1, skipna=skipna, ddof=ddof),
         expected.std(axis=1, skipna=skipna, ddof=ddof),
     )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow datetime std dtype"
+)
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize("skipna", [False, True])
+def test_arrow_timestamp_rowwise_std(unit, skipna):
+    dtype = pd.ArrowDtype(pa.timestamp(unit))
+    expected = pd.DataFrame(
+        {
+            "a": pd.array([0, None, 3], dtype=dtype),
+            "b": pd.array([2, 1, 3], dtype=dtype),
+        }
+    )
+    result = cudf.from_pandas(expected).std(axis=1, skipna=skipna)
+    reference = expected.std(axis=1, skipna=skipna)
+    assert result.dtype == reference.dtype
+    assert_eq(reference, result)

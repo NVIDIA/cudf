@@ -6,6 +6,7 @@ import warnings
 import pandas as xpd
 import pytest
 
+import cudf
 from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED
 from cudf.testing import assert_eq
@@ -137,3 +138,21 @@ def test_series_resampler_tuple_is_not_column_selection():
             module.Series([1, 2], index=index).resample("1D")[
                 (index[1], index[0])
             ]
+
+
+def test_resampler_literal_tuple_with_compatibility_disabled(monkeypatch):
+    key = ("a", "b")
+    data = {"a": [1, 2], "b": [3, 4], "c": [10, 20]}
+    columns = pd.Index(["a", "b", key], tupleize_cols=False)
+    dates = pd.DatetimeIndex(["2024-01-01", "2024-01-02"])
+    with cudf.option_context("mode.pandas_compatible", False):
+        source = xpd.DataFrame(data, index=dates)
+        native = cudf.DataFrame(data, index=dates)
+        native.columns = columns
+        source.columns = columns
+        expected = native.resample("2D")[key].sum()
+        monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            result = source.resample("2D")[key].sum()
+        assert_eq(result.as_gpu_object(), expected)

@@ -1392,7 +1392,7 @@ _resampler_getitem = _FunctionProxy(
 
 
 def _DataFrameResampler_getitem(self, key):
-    if PANDAS_GE_31:
+    if PANDAS_GE_31 and cudf.get_option("mode.pandas_compatible"):
         # Normalize once so both backends see the same list when a call replays.
         key = cudf.core.resample._resampler_selection_key(key)
     return _resampler_getitem(self, key)

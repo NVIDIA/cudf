@@ -6256,3 +6256,13 @@ def test_pyarrow_ordinary_dataset_keeps_range_index_in_metadata(
     table = pq.read_table(tmp_path)
     assert table.column_names == [name]
     pd.testing.assert_frame_equal(table.to_pandas(), frame)
+
+
+@pytest.mark.parametrize("index_name", [None, "rows"])
+def test_pyarrow_native_index_only_dataset(tmp_path, index_name):
+    expected = pd.DataFrame(index=pd.RangeIndex(3, name=index_name))
+    with cudf.option_context("mode.pandas_compatible", False):
+        cudf.from_pandas(expected).to_parquet(tmp_path, engine="pyarrow")
+    table = pq.read_table(tmp_path)
+    assert table.num_rows == 3
+    pd.testing.assert_frame_equal(table.to_pandas(), expected)

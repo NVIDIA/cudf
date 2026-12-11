@@ -1888,6 +1888,9 @@ def to_parquet(
                 preserve_index=True if index is None else index,
             )
         else:
+            # A zero-column dataset needs a physical index field to store rows.
+            if df._num_columns == 0 and index is None:
+                index = True
             pa_table = df.to_arrow(preserve_index=index)
         # Type ignore: mypy complains about potential duplicate arguments from *args
         # but our API design allows passing additional args/kwargs to pyarrow

@@ -1135,6 +1135,12 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cummin-object-True]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumprod-float-False]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumprod-float-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumsum-complex-False]": "Series.cumsum accepts complex extension arrays instead of raising"
+    if PANDAS_GE_31
+    else None,
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumsum-complex-True]": "Series.cumsum accepts complex extension arrays instead of raising"
+    if PANDAS_GE_31
+    else None,
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumsum-float-False]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumsum-float-True]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumsum-object-False]": "TODO: Add a reason for failure",
@@ -4160,7 +4166,6 @@ NODEIDS_PATHS_TO_SKIP: dict[str, str] = {
     "tests/frame/methods/test_is_homogeneous_dtype.py": "Tests private pandas APIs, for example the _is_homogeneous_type attribute",
     "tests/frame/methods/test_to_dict_of_blocks.py": "Tests private pandas APIs",
     "tests/frame/test_block_internals.py": "Tests private pandas APIs",
-    "tests/frame/test_reductions.py::TestDataFrameReductions::test_reduce_axis1_multiblock_exhaustive": "Tests private pandas APIs, for example the _mgr.blocks attribute and multiblock layout",
     "tests/generic/test_label_or_level_utils.py": "Tests private pandas APIs, for example the _check_label_or_level_ambiguity attribute",
     "tests/groupby/test_bin_groupby.py": "Tests private pandas APIs, for example pandas._libs.lib.generate_bins_dt64",
     "tests/groupby/test_libgroupby.py": "Tests private pandas APIs, for example pandas._libs.groupby.group_var",
@@ -6734,8 +6739,6 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cummin-complex-True]": "Tests private pandas APIs, for example monkeypatching NumpyExtensionArray._typ on the actual pandas class",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumprod-complex-False]": "Tests private pandas APIs, for example monkeypatching NumpyExtensionArray._typ on the actual pandas class",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumprod-complex-True]": "Tests private pandas APIs, for example monkeypatching NumpyExtensionArray._typ on the actual pandas class",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumsum-complex-False]": "Tests private pandas APIs, for example monkeypatching NumpyExtensionArray._typ on the actual pandas class",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumsum-complex-True]": "Tests private pandas APIs, for example monkeypatching NumpyExtensionArray._typ on the actual pandas class",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_cast_pointwise_result_robust_any_input[complex]": "Tests private pandas APIs, for example the _cast_pointwise_result method",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_cast_pointwise_result_robust_any_input[float]": "Tests private pandas APIs, for example the _cast_pointwise_result method",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_cast_pointwise_result_robust_any_input[object]": "Tests private pandas APIs, for example the _cast_pointwise_result method",
@@ -7486,6 +7489,7 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/frame/test_reductions.py::TestDataFrameAnalytics::test_any_all_object_bool_only": "Tests private pandas APIs, for example the _get_bool_data attribute",
     "tests/frame/test_reductions.py::TestDataFrameAnalytics::test_sem": "Tests private pandas APIs, for example pandas.core.nanops.nansem",
     "tests/frame/test_reductions.py::TestDataFrameAnalytics::test_var_std": "Tests private pandas APIs, for example pandas.core.nanops.nanvar",
+    "tests/frame/test_reductions.py::TestDataFrameReductions::test_reduce_axis1_multiblock_exhaustive[*]": "Tests private pandas APIs, for example the _mgr.blocks attribute and multiblock layout",
     "tests/frame/test_stack_unstack.py::TestDataFrameReshape::test_unstack_not_consolidated": "Tests private pandas APIs, for example the _mgr attribute",
     "tests/frame/test_stack_unstack.py::TestStackUnstackMultiLevel::test_unstack_number_of_levels_larger_than_int32_warns[False]": "Tests private pandas APIs, for example monkeypatching pandas.core.reshape.reshape._Unstacker and its _make_selectors method",
     "tests/frame/test_stack_unstack.py::TestStackUnstackMultiLevel::test_unstack_number_of_levels_larger_than_int32_warns[True]": "Tests private pandas APIs, for example monkeypatching pandas.core.reshape.reshape._Unstacker and its _make_selectors method",
@@ -14411,13 +14415,21 @@ def _is_skipped_path(collection_path: Path, config: pytest.Config) -> bool:
     )
 
 
+def _nodeid_skip_reason(nodeid: str) -> str | None:
+    if reason := NODEIDS_TO_SKIP.get(nodeid):
+        return reason
+    # [*] matches every parametrization of one test function.
+    test, separator, _ = nodeid.partition("[")
+    return NODEIDS_TO_SKIP.get(f"{test}[*]") if separator else None
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(session, config, items):
     collect_skipped = config.getoption("collect_skipped")
     if not collect_skipped:
         kept, skipped_deselected = [], []
         for item in items:
-            if item.nodeid in NODEIDS_TO_SKIP:
+            if _nodeid_skip_reason(item.nodeid) is not None:
                 skipped_deselected.append(item)
             else:
                 kept.append(item)
@@ -14440,7 +14452,7 @@ def pytest_collection_modifyitems(session, config, items):
             substr in item.nodeid for substr in NODEIDS_TOLERANT_INDEX_COMPARE
         ):
             item.add_marker(pytest.mark.tolerant_index_compare)
-        if (reason := NODEIDS_TO_SKIP.get(item.nodeid, None)) is not None:
+        if (reason := _nodeid_skip_reason(item.nodeid)) is not None:
             item.add_marker(pytest.mark.skip(reason=reason))
         elif (
             sharded

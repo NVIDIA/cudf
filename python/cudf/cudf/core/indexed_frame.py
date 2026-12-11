@@ -7665,8 +7665,27 @@ def _drop_rows_by_labels(
         isinstance(obj.index, cudf.DatetimeIndex)
         and obj.index.freq is not None
         and obj.index.is_unique
+        and (not len(labels) or labels.dtype.kind in "biufmM")
     ):
-        locations = obj.index.get_indexer(labels)
+        if not len(labels):
+            return obj.copy(deep=False)
+
+        index = obj.index
+        target = cudf.Index._from_column(as_column(labels))
+        # Numeric and duration labels cannot match timestamps. A naive
+        # timestamp cannot match a timezone-aware label either.
+        if not isinstance(target, cudf.DatetimeIndex) or (
+            (index.tz is None) != (target.tz is None)
+        ):
+            if errors == "raise":
+                raise KeyError("One or more values not found in axis")
+            return obj.copy(deep=False)
+
+        if index.tz is not None and index.tz != target.tz:
+            # Compare instants across zones without changing either resolution.
+            index = index.tz_convert(None)
+            target = target.tz_convert(None)
+        locations = index.get_indexer(target)
         if errors == "raise" and (locations < 0).any():
             raise KeyError("One or more values not found in axis")
         if errors == "ignore":

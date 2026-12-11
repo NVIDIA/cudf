@@ -20,6 +20,7 @@ from cudf.pandas.module_accelerator import disable_module_accelerator
     [
         "42",
         "-7",
+        "2 days 01:02:03",
         "1 day",
         "1.5",
         "1_000",
@@ -46,7 +47,7 @@ def test_arrow_duration_parser_boundaries_match_pandas(unit, value):
         return
 
     actual = convert()
-    if PANDAS_GE_31 and value in {"42", "-7"}:
+    if value == "2 days 01:02:03" or (PANDAS_GE_31 and value in {"42", "-7"}):
         assert actual._fsproxy_state is _State.FAST
     with disable_module_accelerator():
         pd.testing.assert_series_equal(_slow_arg(actual), expected)
@@ -161,14 +162,11 @@ def test_legacy_duration_clock_boundaries(
             pd.testing.assert_series_equal(result._fsproxy_slow, expected)
 
 
-@pytest.mark.skipif(PANDAS_GE_31, reason="legacy Arrow duration parser")
 @pytest.mark.parametrize(
     "source_dtype", [object, "string[python]", "string[pyarrow]"]
 )
 @pytest.mark.parametrize("value", ["1 days 00:00:00", "-1 days 23:59:59"])
-def test_legacy_duration_clock_uses_source_dtype(
-    monkeypatch, source_dtype, value
-):
+def test_duration_clock_uses_source_dtype(monkeypatch, source_dtype, value):
     with disable_module_accelerator():
         dtype = pd.ArrowDtype(pa.duration("s"))
         expected = pd.Series([value], dtype=source_dtype).astype(

@@ -223,19 +223,6 @@ _CategoricalAccessor = make_intermediate_proxy_type(
 )
 
 
-def _can_parse_legacy_duration_clock(col, target):
-    dtype = col.dtype
-    if isinstance(dtype, pd.StringDtype):
-        if dtype.storage != "pyarrow" and target.pyarrow_dtype.unit != "ns":
-            return False
-    elif not isinstance(dtype, pd.ArrowDtype):
-        return False
-    # Five day digits fit in nanoseconds. Negative day-and-clock strings
-    # use different sign rules in the legacy GPU and pandas parsers.
-    pattern = r"[0-9]{1,5} days ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\Z"
-    return col.matches_re(pattern, 0).all()
-
-
 def _fast_astype(frame, dtype, copy=no_default, errors="raise"):
     if not PANDAS_GE_31:
         # The older native parser accepts a restricted strptime format and
@@ -248,7 +235,7 @@ def _fast_astype(frame, dtype, copy=no_default, errors="raise"):
                 columns = (frame._data[name],) if mapping else frame._columns
                 if any(
                     isinstance(col, cudf.core.column.StringColumn)
-                    and not _can_parse_legacy_duration_clock(col, target)
+                    and not col._can_parse_arrow_duration_clock(target)
                     for col in columns
                 ):
                     raise NotImplementedError(

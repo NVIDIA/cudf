@@ -913,6 +913,9 @@ async def callback_sink_actor(
             if parallel or comm.rank == 0
             else None
         )
+        exchange_context = ir_context.maybe_reservation_context(
+            ReservationSite.CALLBACK_EXCHANGE
+        )
 
         # Ordered callbacks and the default mode process all chunks on rank 0.
         async with (
@@ -922,6 +925,7 @@ async def callback_sink_actor(
                 collective_id,
                 srcs=range(1, comm.nranks) if comm.rank == 0 else (),
                 dsts=(0,) if comm.rank != 0 else (),
+                reservation_context=exchange_context,
             )
             if comm.nranks > 1 and not parallel
             else nullcontext()
@@ -941,9 +945,7 @@ async def callback_sink_actor(
                         chunk,
                         reserve_extra=chunk.into_packed_data_cost(),
                         net_memory_delta=0,
-                        reservation_context=ir_context.maybe_reservation_context(
-                            ReservationSite.CALLBACK_EXCHANGE
-                        ),
+                        reservation_context=exchange_context,
                     )
                     assert exchange is not None
                     exchange.insert(0, chunk.into_packed_data(extra))

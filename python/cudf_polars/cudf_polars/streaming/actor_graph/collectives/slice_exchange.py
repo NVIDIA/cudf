@@ -69,6 +69,7 @@ class SparseExchange:
                 collective_id,
                 srcs=sources,
                 dsts=destinations,
+                reservation_context=reservation_context,
             )
             if sources or destinations
             else None

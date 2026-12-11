@@ -708,7 +708,7 @@ async def _unpack_remote_partition(
     packed: PackedData,
     stream: Stream,
     *,
-    reservation_context: ReservationContext,
+    reservation_context: ReservationContext | None,
 ) -> AvailableTableChunk:
     """Unpack one remote output-partition payload."""
     br = context.br()
@@ -1017,6 +1017,9 @@ async def _adjust_ordering_impl(
     pieces_by_source: dict[int, dict[int, ChunkStore]] = {comm.rank: {}}
     local_pieces = pieces_by_source[comm.rank]
     owed_remote_pid_set = set(plan.owed_remote_pids)
+    remote_context = ir_context.maybe_reservation_context(
+        ReservationSite.PARTITION_REMOTE
+    )
     async with (
         SparseAlltoall(
             context,
@@ -1024,6 +1027,7 @@ async def _adjust_ordering_impl(
             collective_id,
             srcs=plan.remote_sources,
             dsts=plan.remote_destinations,
+            reservation_context=remote_context,
         )
         if plan.remote_sources or plan.remote_destinations
         else nullcontext()
@@ -1070,9 +1074,7 @@ async def _adjust_ordering_impl(
                         context,
                         packed,
                         stream,
-                        reservation_context=ir_context.maybe_reservation_context(
-                            ReservationSite.PARTITION_REMOTE
-                        ),
+                        reservation_context=remote_context,
                     )
                     if chunk.table_view().num_rows() > 0:
                         _store_chunk(context, remote_pieces, pid, chunk)

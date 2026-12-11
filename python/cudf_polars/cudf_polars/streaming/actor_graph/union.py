@@ -274,7 +274,12 @@ async def _exchange_child(
     # which keeps the set of peers independent of the routing plan.
     peers = [r for r in range(comm.nranks) if r != rank]
     async with SparseAlltoall(
-        context, comm, collective_id, srcs=peers, dsts=peers
+        context,
+        comm,
+        collective_id,
+        srcs=peers,
+        dsts=peers,
+        reservation_context=reservation_context,
     ) as exchange:
         index = 0
         while (msg := await ch_in.recv(context)) is not None:

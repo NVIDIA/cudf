@@ -6308,14 +6308,17 @@ def test_pyarrow_dataset_partitions_by_generated_index_field(
         }
     storage = tmp_path / "actual"
     cudf.from_pandas(frame).to_parquet(storage, engine="pyarrow", **kwargs)
-    parts = sorted(storage.glob(f"{key}=*/*.parquet"))
+    values_by_partition = {}
+    for part in storage.glob(f"{key}=*/*.parquet"):
+        values = pq.ParquetFile(part).read(columns=["value"])["value"]
+        values_by_partition.setdefault(part.parent.name, []).extend(
+            values.to_pylist()
+        )
     expected_keys = frame[key] if data_key else frame.index
-    assert {part.parent.name for part in parts} == {
-        f"{key}={i}" for i in expected_keys
+    assert values_by_partition == {
+        f"{key}={label}": [value]
+        for label, value in zip(expected_keys, frame["value"], strict=True)
     }
-    assert sorted(
-        pq.ParquetFile(part).read()["value"][0].as_py() for part in parts
-    ) == [42, 43]
 
 
 @pytest.mark.parametrize("legacy", [True, False])
@@ -6339,12 +6342,16 @@ def test_pyarrow_append_named_range_index_keeps_physical_field(
         else pa.Table.from_pandas(old, preserve_index=True)
     )
     pq.write_to_dataset(old_table, path, filesystem=fs)
+    files_before = set(fs.glob(path + "/*.parquet"))
     with cudf.option_context("mode.pandas_compatible", True):
         cudf.from_pandas(new).to_parquet(
             path, engine="pyarrow", filesystem=fs, **writer_options
         )
+    files_after = set(fs.glob(path + "/*.parquet"))
+    if "basename_template" in writer_options:
+        assert files_after - files_before == {path + "/new-0.parquet"}
     (field,) = old_table.column_names
-    for name in fs.glob(path + "/*.parquet"):
+    for name in files_after:
         assert pq.read_schema(name, filesystem=fs).names == [field]
     table = pq.read_table(path, columns=[field], filesystem=fs)
     assert sorted(table.column(field).to_pylist()) == list(range(1, 7))

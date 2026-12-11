@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import io
+import os
 
 import pytest
 
@@ -72,6 +73,28 @@ def test_open_file_survives_rename(tmp_path):
     path.write_bytes(b"new file")
     assert opened.size == 3
     assert opened.read(1, 2) == b"bc"
+
+
+@pytest.mark.parametrize("initial", [b"", b"abcdef"])
+def test_tracked_file_without_procfs(tmp_path, monkeypatch, initial):
+    path = tmp_path / "data"
+    path.write_bytes(initial)
+    isfile = os.path.isfile
+
+    def without_procfs(name):
+        return not os.fspath(name).startswith("/proc/") and isfile(name)
+
+    monkeypatch.setattr(os.path, "isfile", without_procfs)
+    opened = plc.io.SourceInfo([path])._open_file(track_changes=True)
+    version = opened.version
+    archive = path.rename(tmp_path / "archive")
+    path.write_bytes(b"replacement")
+    assert opened.version == version
+    assert opened.read(0, 2) == initial[:2]
+    assert opened.read(len(initial), 3) == b""
+    with archive.open("ab") as file:
+        file.write(b"x")
+    assert opened.version != version
 
 
 @pytest.mark.parametrize("sources", [[], [b"abc"], [b"a", b"b"]])

@@ -5438,10 +5438,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             and self_pd_cols.dtype == other_pd_cols.dtype
         ):
             combined = self_pd_cols.append(other_pd_cols)
-            if combined.astype(object).equals(df.columns.astype(object)):
+            result_cols = df._data.to_pandas_index
+            if combined.astype(object).equals(result_cols.astype(object)):
                 df.columns = combined
             else:
-                df.columns = df.columns.rename(combined.name)
+                df.columns = result_cols.rename(combined.name)
         return df
 
     @_performance_tracking

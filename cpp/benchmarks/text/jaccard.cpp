@@ -22,6 +22,9 @@ static void bench_jaccard(nvbench::state& state)
   auto const min_width       = static_cast<cudf::size_type>(state.get_int64("min_width"));
   auto const max_width       = static_cast<cudf::size_type>(state.get_int64("max_width"));
   auto const substring_width = static_cast<cudf::size_type>(state.get_int64("substring_width"));
+  auto const distribution    = state.get_string("distribution") == "geometric"
+                                 ? distribution_id::GEOMETRIC
+                                 : distribution_id::NORMAL;
 
   if (static_cast<int64_t>(num_rows) * max_width > (1L << 30)) {
     state.skip("Skip benchmarks larger than 1GB");
@@ -32,7 +35,7 @@ static void bench_jaccard(nvbench::state& state)
   //   input1 = A + B and input2 = A + C
   data_profile const strings_profile =
     data_profile_builder()
-      .distribution(cudf::type_id::STRING, distribution_id::NORMAL, min_width / 2, max_width / 2)
+      .distribution(cudf::type_id::STRING, distribution, min_width / 2, max_width / 2)
       .no_validity();
   auto const parts =
     create_random_table({cudf::type_id::STRING, cudf::type_id::STRING, cudf::type_id::STRING},
@@ -67,4 +70,5 @@ NVBENCH_BENCH(bench_jaccard)
   .add_int64_axis("min_width", {0})
   .add_int64_axis("max_width", {128, 512, 2048, 8192, 32768})
   .add_int64_axis("num_rows", {32768, 131072, 262144})
-  .add_int64_axis("substring_width", {5, 10});
+  .add_int64_axis("substring_width", {5, 10})
+  .add_string_axis("distribution", {"normal", "geometric"});

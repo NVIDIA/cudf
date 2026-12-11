@@ -450,3 +450,44 @@ def test_selected_resampler_string_sum_empty_bin(selection, min_count):
         )
         expected = frame.resample("D")[selection].sum(min_count=min_count)
         assert_eq(got, expected)
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_resampler_aggregate_named_outputs_without_func(compatible):
+    frame = pd.DataFrame(
+        {"x": [1, 3], "y": [2, 4]},
+        index=pd.DatetimeIndex(["2024-01-01", "2024-01-03"]),
+    )
+    frame.columns.name = "metric"
+    kwargs = {"x": ("x", "sum"), "lowest": ("y", "min")}
+    with (
+        cudf.option_context("mode.pandas_compatible", compatible),
+        pd.option_context("future.infer_freq_returns_offset", False)
+        if PANDAS_GE_31
+        else nullcontext(),
+    ):
+        actual = cudf.from_pandas(frame).resample("D").aggregate(**kwargs)
+        expected = frame.resample("D").aggregate(**kwargs)
+        pd.testing.assert_frame_equal(actual.to_pandas(), expected)
+
+
+def test_resampler_duplicate_aggregation_keeps_output_identity():
+    frame = pd.DataFrame(
+        {"x": [1, 3], "y": [2, 4]},
+        index=pd.DatetimeIndex(["2024-01-01", "2024-01-03"]),
+    )
+    funcs = {"x": ["sum", "sum"], "y": ["min", "sum"]}
+    with (
+        cudf.option_context("mode.pandas_compatible", False),
+        pd.option_context("future.infer_freq_returns_offset", False)
+        if PANDAS_GE_31
+        else nullcontext(),
+    ):
+        selected = cudf.from_pandas(frame).resample("D")[["x", "y"]]
+        with pytest.warns(
+            UserWarning, match="duplicate columns will be dropped"
+        ):
+            actual = selected.agg(funcs)
+        expected = frame.resample("D")[["x", "y"]].agg(funcs)
+        expected = expected.loc[:, ~expected.columns.duplicated(keep="last")]
+        pd.testing.assert_frame_equal(actual.to_pandas(), expected)

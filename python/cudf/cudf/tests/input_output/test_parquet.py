@@ -5897,6 +5897,51 @@ def test_pyarrow_empty_columns_write_existing_dataset(
     pd.testing.assert_frame_equal(table.to_pandas(), expected)
 
 
+@pytest.mark.parametrize("existing", [True, False])
+@pytest.mark.parametrize("index_name", [None, "row"])
+def test_pyarrow_empty_columns_write_unpartitioned_rangeindex(
+    tmp_path, existing, index_name
+):
+    path = tmp_path / "dataset"
+    if existing:
+        path.mkdir()
+    frame = pd.DataFrame(
+        index=pd.RangeIndex(10, 25, 5, name=index_name),
+        columns=pd.Index([], dtype=object),
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(frame).to_parquet(
+            path, engine="pyarrow", partition_cols=[]
+        )
+    table = pq.read_table(path)
+    assert table.num_rows == len(frame)
+    assert table.column(0).to_pylist() == frame.index.tolist()
+    pd.testing.assert_frame_equal(table.to_pandas(), frame)
+
+
+def test_pyarrow_empty_columns_write_named_partition(tmp_path):
+    path = tmp_path / "dataset"
+    rows = pd.MultiIndex.from_arrays(
+        [["a", "b"], [1, 2]], names=["group", "row"]
+    )
+    frame = pd.DataFrame(index=rows, columns=pd.Index([], dtype=object))
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(frame).to_parquet(
+            path, engine="pyarrow", partition_cols=["group"]
+        )
+    table = pq.read_table(path)
+    assert (
+        sorted(
+            zip(
+                table["group"].to_pylist(),
+                table["row"].to_pylist(),
+                strict=True,
+            )
+        )
+        == rows.tolist()
+    )
+
+
 def test_parquet_pyarrow_engine_native_filesystem(tmp_path):
     from pyarrow import fs as pa_fs
 

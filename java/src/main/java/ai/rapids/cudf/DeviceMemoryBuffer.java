@@ -1,6 +1,6 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2019-2023, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
@@ -9,6 +9,8 @@ package ai.rapids.cudf;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.util.function.LongConsumer;
 
 /**
  * This class represents data in some form on the GPU. Closing this object will effectively release
@@ -60,19 +62,21 @@ public class DeviceMemoryBuffer extends BaseDeviceMemoryBuffer {
     }
   }
 
-  private static final class RmmDeviceBufferCleaner extends MemoryBufferCleaner {
-    private long rmmBufferAddress;
+  private static final class NativeDeviceBufferCleaner extends MemoryBufferCleaner {
+    private final LongConsumer freeBuffer;
+    private long bufferAddress;
 
-    RmmDeviceBufferCleaner(long rmmBufferAddress) {
-      this.rmmBufferAddress = rmmBufferAddress;
+    NativeDeviceBufferCleaner(long bufferAddress, LongConsumer freeBuffer) {
+      this.bufferAddress = bufferAddress;
+      this.freeBuffer = freeBuffer;
     }
 
     @Override
     protected synchronized boolean cleanImpl(boolean logErrorIfNotClean) {
       boolean neededCleanup = false;
-      if (rmmBufferAddress != 0) {
-        Rmm.freeDeviceBuffer(rmmBufferAddress);
-        rmmBufferAddress = 0;
+      if (bufferAddress != 0) {
+        freeBuffer.accept(bufferAddress);
+        bufferAddress = 0;
         neededCleanup = true;
       }
       if (neededCleanup && logErrorIfNotClean) {
@@ -84,7 +88,7 @@ public class DeviceMemoryBuffer extends BaseDeviceMemoryBuffer {
 
     @Override
     public boolean isClean() {
-      return rmmBufferAddress == 0;
+      return bufferAddress == 0;
     }
   }
 
@@ -98,15 +102,27 @@ public class DeviceMemoryBuffer extends BaseDeviceMemoryBuffer {
    * @return new device memory buffer instance that wraps the existing RMM allocation
    */
   public static DeviceMemoryBuffer fromRmm(long address, long lengthInBytes, long rmmBufferAddress) {
-    return new DeviceMemoryBuffer(address, lengthInBytes, rmmBufferAddress);
+    return new DeviceMemoryBuffer(address, lengthInBytes,
+        new NativeDeviceBufferCleaner(rmmBufferAddress, Rmm::freeDeviceBuffer));
+  }
+
+  /**
+   * Wrap an existing CUDA allocation in a device memory buffer. This takes ownership of the
+   * native buffer and deletes it when the resulting device memory buffer's reference count
+   * goes to zero.
+   * @param address device address of the CUDA allocation
+   * @param lengthInBytes length of the CUDA allocation in bytes
+   * @param cudaBufferAddress host address of the {@code cuda::device_buffer<std::byte>}
+   *                          that owns the device memory
+   * @return new device memory buffer instance that wraps the existing CUDA allocation
+   */
+  public static DeviceMemoryBuffer fromCuda(long address, long lengthInBytes, long cudaBufferAddress) {
+    return new DeviceMemoryBuffer(address, lengthInBytes,
+        new NativeDeviceBufferCleaner(cudaBufferAddress, Cuda::freeDeviceBuffer));
   }
 
   DeviceMemoryBuffer(long address, long lengthInBytes, MemoryBufferCleaner cleaner) {
     super(address, lengthInBytes, cleaner);
-  }
-
-  DeviceMemoryBuffer(long address, long lengthInBytes, long rmmBufferAddress) {
-    super(address, lengthInBytes, new RmmDeviceBufferCleaner(rmmBufferAddress));
   }
 
   DeviceMemoryBuffer(long address, long lengthInBytes, Cuda.Stream stream) {

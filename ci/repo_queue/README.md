@@ -76,7 +76,7 @@ The initial policy uses these thresholds:
 | --- | --- |
 | Needs triage | More than 3 business days with the triage label |
 | Needs reviewer assignment | Immediately after becoming ready |
-| Waiting for first or another review | More than 3 business days |
+| Waiting for first or another review | More than 7 calendar days |
 | Waiting for author | More than 14 calendar days without author activity; remind component lead |
 | Has approvals; inspect blockers | More than 2 business days since the earliest surviving approval |
 
@@ -413,15 +413,43 @@ issue. Run it with a GitHub login that can read the codeowner team rosters:
 python3 ci/repo_queue/triage.py --numbers 20188 --output /tmp/cudf-queue/issue-triage.json
 ```
 
-Existing component labels take precedence. Otherwise the script checks the
-title and issue body for component-specific identifiers, such as import paths
-or C++ namespaces. Weak or conflicting evidence leaves the issue for manual
-triage. The output includes the matched signals. For a single known component,
-the script selects a team member consistently per issue, excluding the author
-and bots. Existing assignees suppress a contact suggestion.
+Existing component labels take precedence. When the only two component labels
+are `Python` and one Python specialty, the specialty determines routing.
+Otherwise the script checks the title, problem or requested behavior, and
+supporting details in that order. Conflicting inferred signals ordinarily
+stay in manual triage. Multiple existing component labels and explicit
+tracking issues that name multiple components get a cross-component preview.
+For those issues, the script suggests a coordinator only if one eligible
+person owns at least two linked cuDF issues and has more linked assignments
+than any other eligible candidate. Otherwise triage duty owns the routing
+decision. An explicit same-repo parent can supply a clear component and a
+single eligible parent assignee. For an unclassified issue, at least two
+matching recent PRs with complete changed-path evidence must agree on the
+component before the script infers it.
+
+For a single known component, the script prefers an eligible author of a
+cited inline review comment, followed by linked PR authors and reviewers.
+Without linked evidence it looks for matching API identifiers in recent
+merged PR titles, descriptions, and changed paths. It considers PR authors
+and reviewers who approved or requested changes, with stronger matches in
+titles and paths. The lookup is bounded to two search terms, four PRs, and
+work merged within 180 days before issue creation. The preview cites the
+matching PR and terms. If no strong match is found or the lookup is
+unavailable, the script explains the stable rotation fallback.
+
+Expert suggestions must belong to a relevant codeowner team. Configure
+volunteers under `triage_duty` in [policy.json](policy.json) as component-to-login
+lists (for example `{"Java": ["maintainer"], "repository": ["triager"]}`).
+The issue author is excluded. Without a configured roster the DM pilot keeps
+the codeowner rotation where available and uses the primary contact as the
+temporary fallback for unresolved cases. Existing assignees suppress a contact suggestion.
+An existing component label together with an assignee suppresses the DM.
 
 Local previews use read-only GitHub calls and write the proposal to a private
-JSON file. The separate `issue-triage.yml` workflow reads the
+JSON file. Add `--review-report /tmp/cudf-queue/triage-review.md` to the
+local command above for a private Markdown table with one row per issue and a
+column for your verdict and alternate contact. This is a replay using current
+GitHub data, including decisions that would be skipped in Slack. The separate `issue-triage.yml` workflow reads the
 `issues.opened` event, fetches the current issue, and sends one preview to the
 configured primary contact's bot DM. Suggested contacts appear as plain text.
 The workflow does not label or assign the issue. A manual rerun can send
@@ -429,8 +457,82 @@ another preview.
 
 The workflow reuses the tracking bot token and the Project GitHub token.
 The latter needs to be able to read the component codeowner rosters. If a
-roster lookup fails, the DM still shows the component and explains why there
-is no suggested contact.
+roster lookup fails, the DM explains the lookup failure and uses triage duty.
+
+When an evidence lookup fails in an issue-open run, the workflow logs the
+lookup stage and a fixed failure category, plus the GitHub core and search
+quota counters. It does not log queries, responses, or credentials. For a
+read-only check using the same Actions credential, manually run the issue
+triage workflow from the default branch. Leave the optional issue number blank
+for quotas only, or use an open issue number to check its lookups too. The
+manual check does not load the Slack token or send a DM. Quota reset times
+are Unix timestamps.
+
+## Repository-wide PR trial
+
+The full trial discovers all open `NVIDIA/cudf` PRs, including drafts, PRs
+with no current action, and PRs without a recognized component label. It
+also revisits prior active tracked items so their actions can close out.
+New issue triage still uses its separate issue-open workflow.
+
+1. Preview first from the repository root with your authenticated GitHub CLI.
+
+   ```sh
+   python3 ci/repo_queue/project.py --output /tmp/cudf-queue/project-plan.json
+   python3 ci/repo_queue/scheduled.py --scope all-open-prs --mode preview \
+     --output-dir /tmp/cudf-queue/full-preview
+   ```
+
+   The private `result.json` reports total open PRs, deferred action cards,
+   due previews, and the number the next DM pass can admit under its cap.
+   `dm-plan.json` contains the proposed actions and message text.
+2. Make sure the Project has the **Updated** field. If it is missing, add it
+   from the Project table's **+** menu. Apply the Project migration with
+   `python3 ci/repo_queue/project.py --apply`.
+   This adds **Late reviews**, **All PRs**, and the select options they need
+   while preserving existing option IDs. Confirm the views on the private
+   board. Full refresh refuses to write before this migration is in place.
+3. In the workflow, choose `all-open-prs` and `refresh`. This links open PRs
+   as native Project items for **All PRs**, then synchronizes draft action
+   cards for **Late reviews** and the other action views. The PRs keep their
+   existing assignments, labels, and reviews. Open native items archived
+   on this board are restored so the inventory can remain complete.
+   Closed PR rows are filtered out of **All PRs**. Periodically remove old
+   closed native rows if they are no longer useful. Keep managed action cards
+   when their delivery and handoff history is still needed.
+4. After inspecting the board, choose `all-open-prs` and `dm` to send the
+   first capped batch to the primary contact's bot DM. The scheduled run
+   continues to use the explicit selection until the repository Actions
+   variable `CUDF_WORK_TRACKING_SCOPE` is set to `all-open-prs`. Remove that
+   variable to return the schedule to the explicit selection. This only
+   changes future collection. Trial-only action cards can remain visible with
+   their last recorded status. Run a final full refresh to reconcile current
+   evidence, then archive any trial-only cards you no longer want in the views
+   once their pending deliveries, if any, are resolved.
+
+The first full collection and refresh can take several minutes. A large
+inventory import (more than 100 native rows to add or restore) admits at most
+12 new draft action cards. Other refreshes admit up to 30, prioritizing overdue
+reviews and updating existing cards. **Late reviews** fills in over successive
+refreshes while the local preview shows all proposed reviews immediately. The refresh paces
+Project mutations and stops after 425 mutations per run, keeping completed
+writes. Allow at least an hour between manual full refreshes so GitHub's
+shared hourly content creation budget can recover. For a large initial
+backlog, let the scheduled run drain it after checking a preview and refresh.
+If the refresh reaches its write limit, it stops before Slack delivery. The
+next successful refresh skips native PRs already linked. If any PR's evidence
+cannot be collected, the full run stops before reconciliation so it cannot
+resolve actions or send reminders from a partial snapshot. Retry after the
+API recovers, or use the explicit selection for a narrower run.
+
+A full DM run sends at most 10 due previews, ordered by initial handoff or
+scheduled follow-up time. The board can fill faster than the DM backlog
+drains. The tracker keeps existing DM threads and delivery receipts. Active named first reviews and
+re-reviews enter **Late reviews** and become eligible for initial previews
+only after strictly more than seven calendar days. Earlier DM history is
+retained, but any reminder for such an episode waits until its review is
+late. Other action clocks keep their own thresholds. Other owners are shown
+as GitHub links in full-trial DMs, with no Slack mapping required.
 
 ## Scheduled DM delivery
 
@@ -543,3 +645,52 @@ and delivery live in scripts that run from a terminal.
 
 The release-sync pagination issue and existing Project status automation
 remain separate follow-up changes; this prototype does not alter them.
+
+## Incremental board refresh from a persistent host
+
+Reuse the same private output directory across runs:
+
+```sh
+python3 ci/repo_queue/scheduled.py --scope all-open-prs --mode refresh \
+  --reuse-evidence --output-dir /tmp/cudf-queue/incremental
+```
+
+The first run collects all evidence. Later runs always fetch the open PR
+inventory, revisit tracked sources absent from that inventory for closeout,
+and recalculate review age for every PR. Ready PRs with matching inventory and
+recent, complete evidence may skip the detailed API calls. The next run after
+evidence reaches 24 hours fetches it again, so base-branch changes and CI
+updates that do not alter the inventory can take up to 24 hours to appear.
+Known or undetermined merge conflicts are always checked fresh. The private
+checkpoint is replaced only after a successful run.
+
+Use `--mode preview` for read-only runs. Evidence reuse is unavailable in DM
+mode. This is an option for a persistent host; the hosted Actions schedule
+uses a fresh temporary directory and still collects full evidence. Do not
+upload the local checkpoint to a public workflow cache.
+
+### Schedule on a persistent host
+
+Once the board backlog is caught up, run the incremental entry point on a
+host with an authenticated GitHub CLI and Project write access. Use an
+absolute path to a dedicated checkout of merged `main` and a persistent,
+owner-only state directory. The legacy Actions schedule sends DMs and should
+remain disabled while this board-only schedule is in use.
+
+Test the exact command once in the intended scheduler environment, then
+install it in the owner's crontab. For example, with the paths replaced:
+
+```cron
+PATH=/path/to/gh/bin:/usr/bin:/bin
+GH_CONFIG_DIR=/path/to/authorized/gh/config
+17 */6 * * * /bin/bash /path/to/cudf/ci/repo_queue/refresh_board.sh /path/to/private/state
+```
+
+The entry point skips an overlapping run using the same state directory,
+disables interactive GitHub prompts, and removes the Slack bot token from
+the environment. It always runs in board-only mode. Check `progress.json`,
+`result.json`, and `diagnostics.log` in the private directory when
+troubleshooting. The checkpoint survives a restart on the same host.
+Remove the cron entry to pause, or update the dedicated checkout to install
+a newer merged revision. Avoid running a second scheduler against the same
+Project from a different host or directory.

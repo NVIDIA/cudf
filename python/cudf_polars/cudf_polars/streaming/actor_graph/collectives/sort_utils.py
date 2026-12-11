@@ -22,6 +22,7 @@ from cudf_polars.streaming.actor_graph.utils import (
     concat_batch,
     empty_table_chunk,
 )
+from cudf_polars.utils.dtypes import make_empty_column
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -174,16 +175,12 @@ def select_local_split_candidates(
             [
                 *df.columns,
                 Column(
-                    plc.column_factories.make_empty_column(
-                        part_id_dtype.plc_type, stream=df.stream
-                    ),
+                    make_empty_column(part_id_dtype, df.stream),
                     dtype=part_id_dtype,
                     name=next(name_gen),
                 ),
                 Column(
-                    plc.column_factories.make_empty_column(
-                        part_id_dtype.plc_type, stream=df.stream
-                    ),
+                    make_empty_column(part_id_dtype, df.stream),
                     dtype=part_id_dtype,
                     name=next(name_gen),
                 ),
@@ -356,12 +353,12 @@ async def compute_sort_boundaries(
             exclusive_view=True,
             br=context.br(),
         )
-        allgather = AllGatherManager(context, comm, allgather_id)
-        with allgather.inserting() as inserter:
-            await inserter.insert(comm.rank, chunk)
-        concat_table = await allgather.extract_concatenated(
-            stream, ordered=True, ir_context=ir_context
-        )
+        async with AllGatherManager(context, comm, allgather_id) as allgather:
+            with allgather.inserting() as inserter:
+                await inserter.insert(comm.rank, chunk)
+            concat_table = await allgather.extract_concatenated(
+                stream, ordered=True, ir_context=ir_context
+            )
         return get_final_sort_boundaries(
             DataFrame.from_table(
                 concat_table,

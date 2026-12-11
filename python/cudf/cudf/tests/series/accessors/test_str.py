@@ -66,6 +66,116 @@ def test_getitem_out_of_bounds():
     assert_eq(result, expected)
 
 
+def test_standalone_object_string_fillna_with_pandas_na():
+    with cudf.option_context("mode.pandas_compatible", False):
+        obj = cudf.Series(["1", None], dtype=object)
+        assert obj.fillna(pd.NA).to_arrow().to_pylist() == ["1", None]
+
+
+def test_standalone_empty_index_split_expand():
+    result = cudf.Index([], dtype="str").str.split("_", expand=True)
+    assert isinstance(result, cudf.MultiIndex)
+    assert len(result) == 0
+    assert result.nlevels == 1
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pd.StringDtype(storage="python"),
+        pd.StringDtype(storage="pyarrow"),
+        pd.StringDtype(storage="pyarrow", na_value=np.nan),
+        pd.ArrowDtype(pa.string()),
+    ],
+)
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("contains", ("a",)),
+        ("startswith", ("a",)),
+        ("endswith", ("a",)),
+        ("isdigit", ()),
+        ("isnumeric", ()),
+        ("isalnum", ()),
+    ],
+)
+@pytest.mark.parametrize("data", [[], [None, None], ["12"], ["a", None, "12"]])
+def test_string_predicate_extension_dtype(dtype, method, args, data):
+    ps = pd.Series(data, dtype=dtype)
+    gs = cudf.from_pandas(ps)
+
+    expected = getattr(ps.str, method)(*args)
+    result = getattr(gs.str, method)(*args)
+
+    assert result.dtype == expected.dtype
+    assert_eq(result, expected)
+
+
+@pytest.mark.parametrize("storage", ["python", "pyarrow"])
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("match", ("a",)),
+        ("isalpha", ()),
+        ("isdecimal", ()),
+        ("islower", ()),
+        ("isupper", ()),
+        ("istitle", ()),
+        ("isspace", ()),
+    ],
+)
+@pytest.mark.parametrize(
+    "data",
+    [[], [None, None], ["Abc"], ["a", None, "12", "", " ", "ABC", "Abc"]],
+)
+def test_string_additional_predicate_nullable_dtype(
+    storage, method, args, data
+):
+    ps = pd.Series(data, dtype=pd.StringDtype(storage=storage))
+    gs = cudf.from_pandas(ps)
+
+    expected = getattr(ps.str, method)(*args)
+    result = getattr(gs.str, method)(*args)
+
+    assert result.dtype == expected.dtype
+    assert_eq(result, expected)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pd.StringDtype(storage="python"),
+        pd.StringDtype(storage="pyarrow"),
+        pd.StringDtype(storage="python", na_value=np.nan),
+        pd.StringDtype(storage="pyarrow", na_value=np.nan),
+        pd.ArrowDtype(pa.string()),
+    ],
+)
+@pytest.mark.parametrize(
+    "data", [["aba", None, "abc"], [], [None, None], ["aba"]]
+)
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("len", ()),
+        ("count", ("a",)),
+        ("find", ("a",)),
+        ("rfind", ("a",)),
+        ("index", ("a",)),
+        ("rindex", ("a",)),
+    ],
+)
+def test_string_numeric_nullable_dtype(dtype, data, method, args):
+    ps = pd.Series(data, dtype=dtype)
+    gs = cudf.from_pandas(ps)
+
+    expected = getattr(ps.str, method)(*args)
+    result = getattr(gs.str, method)(*args)
+
+    assert result.dtype == expected.dtype
+    assert_eq(result, expected)
+
+
 @pytest.mark.parametrize("method", ["startswith", "endswith"])
 @pytest.mark.parametrize("pat", [None, (1, 2), pd.Series([1])])
 def test_startsendwith_invalid_pat(method, pat):
@@ -87,6 +197,25 @@ def test_replace_invalid_scalar_repl():
     ser = cudf.Series(["1"])
     with pytest.raises(TypeError):
         ser.str.replace("1", 2)
+
+
+@pytest.mark.parametrize("storage", ["python", "pyarrow"])
+@pytest.mark.parametrize("na", [no_default, None, pd.NA, np.nan, True, False])
+def test_string_contains_nan_dtype_na(storage, na):
+    dtype = pd.StringDtype(storage=storage, na_value=np.nan)
+    ps = pd.Series(["abc", None, "a"], dtype=dtype)
+    gs = cudf.from_pandas(ps)
+    kwargs = {} if na is no_default else {"na": na}
+
+    assert_eq(gs.str.contains("a", **kwargs), ps.str.contains("a", **kwargs))
+
+
+@pytest.mark.parametrize("method", ["contains", "startswith", "endswith"])
+def test_string_object_predicate_preserves_nulls(method):
+    ps = pd.Series(["abc", None, "a"], dtype=object)
+    gs = cudf.from_pandas(ps)
+
+    assert_eq(getattr(gs.str, method)("a"), getattr(ps.str, method)("a"))
 
 
 @pytest.mark.parametrize("flags", [re.IGNORECASE, re.MULTILINE, re.DOTALL])
@@ -1764,6 +1893,11 @@ def test_string_rsplit_re(n, expand):
     got = gs.str.rsplit(pat="\\s", n=n, expand=expand, regex=True)
     assert_eq(expect, got)
 
+    # no pattern splits on whitespace even when regex=True
+    expect = ps.str.rsplit(n=n, expand=expand)
+    got = gs.str.rsplit(n=n, expand=expand, regex=True)
+    assert_eq(expect, got)
+
 
 @pytest.mark.parametrize(
     "data, delimiter, index, expected",
@@ -2416,7 +2550,7 @@ def test_string_replace(
         assert_eq(expect, got)
 
 
-@pytest.mark.parametrize("pat", ["A*", "F?H?"])
+@pytest.mark.parametrize("pat", ["A*", "F?H?", "", "(?:)"])
 def test_string_replace_zero_length(ps_gs, pat):
     _, gs = ps_gs
     # https://github.com/pandas-dev/pandas/issues/64872
@@ -2426,6 +2560,31 @@ def test_string_replace_zero_length(ps_gs, pat):
 
     expect = ps.str.replace(pat, "_", regex=True)
     got = gs.str.replace(pat, "_", regex=True)
+
+    assert_eq(expect, got)
+
+
+@pytest.mark.parametrize(
+    "n,regex",
+    [
+        (-1, True),
+        (0, True),
+        (1, True),
+        (2, True),
+        (-1, False),
+        (0, False),
+        (1, False),
+        (2, False),
+    ],
+)
+def test_string_replace_empty_pattern(n, regex):
+    data = ["bab", "", "日a", "x y", None]
+    # pandas<3.0.3 passes an empty pattern to pyarrow for the default dtype
+    gs = cudf.Series(data).astype(pd.StringDtype("python"))
+    ps = gs.to_pandas()
+
+    expect = ps.str.replace("", "-", n=n, regex=regex)
+    got = gs.str.replace("", "-", n=n, regex=regex)
 
     assert_eq(expect, got)
 

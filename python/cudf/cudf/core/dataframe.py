@@ -1265,6 +1265,16 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             second_columns = columns
         elif isinstance(data, (Series, pd.Series)):
             if isinstance(data, pd.Series):
+                if (
+                    data.name is None
+                    and index is not None
+                    and dtype is not None
+                    and get_option("mode.pandas_compatible")
+                ):
+                    # pandas selects rows before casting an unnamed Series.
+                    # Named Series use its dict-of-columns constructor instead.
+                    data = data.reindex(index=index.to_pandas())
+                    index = None
                 data = Series(data, dtype=dtype, nan_as_null=nan_as_null)
             index, second_index = data.index, index
             # Series.name is not None and Series.name in columns

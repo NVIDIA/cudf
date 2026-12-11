@@ -18,7 +18,9 @@ from pylibcudf.io._file_descriptor_source cimport file_descriptor_source
 from pylibcudf.io.datasource cimport Datasource
 
 from pylibcudf.libcudf.io.data_sink cimport data_sink
-from pylibcudf.libcudf.io.datasource cimport datasource, make_datasources
+from pylibcudf.libcudf.io.datasource cimport (
+    datasource, make_datasources, make_file_source_with_descriptor,
+)
 from pylibcudf.libcudf.io.types cimport (
     const_byte,
     column_encoding,
@@ -630,33 +632,44 @@ cdef class SourceInfo:
         cdef _OpenedFile result = _OpenedFile.__new__(_OpenedFile)
         cdef vector[unique_ptr[datasource]] sources
         cdef SourceInfo source = self
-        cdef vector[string] paths
-        cdef int fd
-        if self.c_obj.filepath_sources().size() != 1:
+        cdef vector[filepath_source] files = self.c_obj.filepath_sources()
+        cdef int fd = -1
+        if files.size() != 1:
             raise ValueError("Expected one file source")
         try:
             if track_changes:
-                paths = self.c_obj.filepaths()
-                result.local_file = open(paths[0].decode(), "rb")
-                fd = result.local_file.fileno()
-                result.initial_stat = os.fstat(fd)
-                descriptor_path = f"/proc/self/fd/{fd}"
-                try:
-                    source = SourceInfo([descriptor_path])
+                result.tracked_path = files[0].path.decode()
+                if os.environ.get("LIBCUDF_MMAP_ENABLED", "OFF") != "ON":
+                    # The native factory knows whether this particular local
+                    # path was rerouted. Its descriptor tracks the same inode
+                    # as the reader without reopening the pathname.
                     with nogil:
-                        sources = make_datasources(source.c_obj)
-                except (OSError, RuntimeError):
-                    # Only bypass native I/O when the descriptor path itself
-                    # cannot be opened. Preserve other native read errors.
-                    if os.path.isfile(descriptor_path):
-                        try:
-                            with open(descriptor_path, "rb"):
+                        result.file = make_file_source_with_descriptor(
+                            files[0], fd
+                        )
+                else:
+                    result.local_file = open(result.tracked_path, "rb")
+                    fd = result.local_file.fileno()
+                    descriptor_path = f"/proc/self/fd/{fd}"
+                    try:
+                        source = SourceInfo([descriptor_path])
+                        with nogil:
+                            sources = make_datasources(source.c_obj)
+                    except (OSError, RuntimeError):
+                        # Only bypass native I/O when the descriptor path itself
+                        # cannot be opened. Preserve other native read errors.
+                        if os.path.isfile(descriptor_path):
+                            try:
+                                with open(descriptor_path, "rb"):
+                                    pass
+                            except OSError:
                                 pass
-                        except OSError:
-                            pass
-                        else:
-                            raise
-                    result.file.reset(new file_descriptor_source(fd))
+                            else:
+                                raise
+                        result.file.reset(new file_descriptor_source(fd))
+                if fd >= 0:
+                    result.tracked_fd = fd
+                    result.initial_stat = os.fstat(fd)
             else:
                 with nogil:
                     sources = make_datasources(source.c_obj)
@@ -727,6 +740,8 @@ cdef class _OpenedFile(SourceInfo):
     cdef unique_ptr[datasource] file
     cdef object local_file
     cdef object initial_stat
+    cdef object tracked_path
+    cdef int tracked_fd
 
     def close(self):
         """Release the native datasource and its local file, if any."""
@@ -738,10 +753,14 @@ cdef class _OpenedFile(SourceInfo):
         self.initial_stat = None
 
     @property
+    def tracks_changes(self):
+        return self.initial_stat is not None
+
+    @property
     def changed(self):
         if self.initial_stat is None:
             return False
-        stat = os.fstat(self.local_file.fileno())
+        stat = os.fstat(self.tracked_fd)
         if (stat.st_size != self.initial_stat.st_size
                 or stat.st_mtime_ns != self.initial_stat.st_mtime_ns):
             return True
@@ -749,7 +768,7 @@ cdef class _OpenedFile(SourceInfo):
             return False
         # Renaming or unlinking the open inode changes its ctime, too.
         try:
-            return os.path.samestat(stat, os.stat(self.local_file.name))
+            return os.path.samestat(stat, os.stat(self.tracked_path))
         except FileNotFoundError:
             return False
 

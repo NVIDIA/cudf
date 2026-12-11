@@ -2659,6 +2659,36 @@ def test_csv_category_from_local_symlink(tmp_path, name):
 @pytest.mark.skipif(
     not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
 )
+@pytest.mark.parametrize("rule", ["nonmatching", "identity"])
+@pytest.mark.parametrize("nrows", [None, 2])
+def test_csv_category_keeps_local_source(tmp_path, monkeypatch, rule, nrows):
+    data = b"key,cat\n100,1.2-\n200,001\n300,002\n"
+    path = tmp_path / "data.csv"
+    path.write_bytes(data)
+    pattern, replacement = (
+        ("unmatched-directory", "s3://unused")
+        if rule == "nonmatching"
+        else (str(tmp_path), "$&")
+    )
+    monkeypatch.setenv("LIBCUDF_MMAP_ENABLED", "OFF")
+    monkeypatch.setenv("LIBCUDF_IO_REROUTE_LOCAL_DIR_PATTERN", pattern)
+    monkeypatch.setenv("LIBCUDF_IO_REROUTE_REMOTE_DIR_PATTERN", replacement)
+
+    def fail_if_buffered(*args):
+        pytest.fail("Reading a local CSV should not buffer a remote snapshot")
+
+    monkeypatch.setattr("cudf.io.csv._snapshot_csv_windows", fail_if_buffered)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(path, dtype=[int, "category"], nrows=nrows)
+    expected = pd.read_csv(
+        BytesIO(data), dtype={"cat": "category"}, nrows=nrows
+    )
+    assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
 @pytest.mark.parametrize("stage", ["header", "category"])
 @pytest.mark.parametrize("change", ["replace", "rewrite", "preserve-mtime"])
 def test_csv_category_detects_changed_file(
@@ -2671,6 +2701,8 @@ def test_csv_category_detects_changed_file(
     updated = "key,cat\n300,2.1-\n400,002\n"
     path.write_text(original)
     reader = plc.io.csv.read_csv
+    monkeypatch.setenv("LIBCUDF_IO_REROUTE_LOCAL_DIR_PATTERN", "unmatched")
+    monkeypatch.setenv("LIBCUDF_IO_REROUTE_REMOTE_DIR_PATTERN", "s3://unused")
 
     def read_and_change(options):
         result = reader(options)

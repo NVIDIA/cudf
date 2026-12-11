@@ -108,10 +108,9 @@ cuda::device_buffer<size_type> mark_right_matches(
   cuda::stream_ref stream,
   cudf::memory_resources mr)
 {
-  auto flags =
-    cudf::detail::make_zeroed_device_buffer_async<size_type>(right_rows, stream, mr.as_temporary());
+  auto flags = cudf::detail::make_zeroed_device_buffer_async<size_type>(right_rows, stream, mr);
   for (auto const indices : right_partials) {
-    thrust::scatter_if(cudf::detail::exec_policy_nosync(stream, mr),
+    thrust::scatter_if(cudf::detail::exec_policy_nosync(stream, mr.as_temporary()),
                        cuda::make_constant_iterator(size_type{1}),
                        cuda::make_constant_iterator(size_type{1}) + indices.size(),
                        indices.begin(),
@@ -126,8 +125,10 @@ std::size_t count_unmatched(device_span<size_type const> flags,
                             cuda::stream_ref stream,
                             cudf::memory_resources mr)
 {
-  return thrust::count(
-    cudf::detail::exec_policy_nosync(stream, mr), flags.begin(), flags.end(), size_type{0});
+  return thrust::count(cudf::detail::exec_policy_nosync(stream, mr.as_temporary()),
+                       flags.begin(),
+                       flags.end(),
+                       size_type{0});
 }
 
 void emit_unmatched(VectorPair const& output,
@@ -140,7 +141,7 @@ void emit_unmatched(VectorPair const& output,
   if (match_total == output.first->size()) { return; }
 
   if (flags.empty()) {
-    auto const policy = cudf::detail::exec_policy_nosync(stream, mr);
+    auto const policy = cudf::detail::exec_policy_nosync(stream, mr.as_temporary());
     thrust::sequence(
       policy, output.second->begin() + match_total, output.second->end(), size_type{0});
     thrust::uninitialized_fill(
@@ -210,9 +211,10 @@ VectorPair finalize_full_join(VectorPair&& indices,
   std::array const right{device_span<size_type const>{*indices.second}};
   auto const temp_mr       = mr.get_temporary_mr();
   auto const all_unmatched = left_table_num_rows == 0 || match_total == 0;
-  auto flags               = all_unmatched ? cuda::device_buffer<size_type>{stream, temp_mr}
-                                           : mark_right_matches(
-                                 {right.data(), right.size()}, right_table_num_rows, stream, mr);
+  auto flags               = all_unmatched
+                               ? cuda::device_buffer<size_type>{stream, temp_mr}
+                               : mark_right_matches(
+                     {right.data(), right.size()}, right_table_num_rows, stream, mr.as_temporary());
   auto const unmatched     = all_unmatched ? static_cast<std::size_t>(right_table_num_rows)
                                            : count_unmatched(flags, stream, mr);
   if (unmatched == 0) { return std::move(indices); }
@@ -236,9 +238,10 @@ void append_full_join_complement(VectorPair const& output,
 
   auto const temp_mr = mr.get_temporary_mr();
   std::array const right{device_span<size_type const>{output.second->data(), match_total}};
-  auto flags = match_total == 0
-                 ? cuda::device_buffer<size_type>{stream, temp_mr}
-                 : mark_right_matches({right.data(), right.size()}, right_rows, stream, mr);
+  auto flags =
+    match_total == 0
+      ? cuda::device_buffer<size_type>{stream, temp_mr}
+      : mark_right_matches({right.data(), right.size()}, right_rows, stream, mr.as_temporary());
   emit_unmatched(output, match_total, right_rows, flags, stream, mr);
 }
 
@@ -264,11 +267,12 @@ VectorPair finalize_full_join(
 
   // TODO(https://github.com/NVIDIA/cccl/issues/12051): Revisit appending the complement in place
   // when device_buffer can grow and shrink. Count first to allocate the exact final size.
-  auto const temp_mr                = mr.get_temporary_mr();
-  auto const all_unmatched          = left_table_num_rows == 0 || match_total == 0;
-  auto flags                        = all_unmatched || right_table_num_rows == 0
-                                        ? cuda::device_buffer<size_type>{stream, temp_mr}
-                                        : mark_right_matches(right_partials, right_table_num_rows, stream, mr);
+  auto const temp_mr       = mr.get_temporary_mr();
+  auto const all_unmatched = left_table_num_rows == 0 || match_total == 0;
+  auto flags =
+    all_unmatched || right_table_num_rows == 0
+      ? cuda::device_buffer<size_type>{stream, temp_mr}
+      : mark_right_matches(right_partials, right_table_num_rows, stream, mr.as_temporary());
   auto const unmatched              = all_unmatched || right_table_num_rows == 0
                                         ? static_cast<std::size_t>(right_table_num_rows)
                                         : count_unmatched(flags, stream, mr);

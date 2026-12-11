@@ -26,6 +26,7 @@
 #include <array>
 #include <ranges>
 #include <span>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -1305,6 +1306,37 @@ TEST_F(StringsContainsTests, ExtraLargeRegex)
     auto results = cudf::strings::count_re(strings_view, *prog);
     cudf::test::fixed_width_column_wrapper<int32_t> expected({1, 1, 1, 1, 1, 0});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+  }
+}
+
+TEST_F(StringsContainsTests, InstructionCountBoundaries)
+{
+  cudf::test::strings_column_wrapper strings({"é", "a", "", "éé", ""}, {1, 1, 1, 1, 0});
+  auto const strings_view = cudf::strings_column_view(strings);
+  cudf::test::fixed_width_column_wrapper<bool> expected_matches({1, 0, 0, 1, 0}, {1, 1, 1, 1, 0});
+  cudf::test::fixed_width_column_wrapper<int32_t> expected_counts({1, 0, 0, 2, 0}, {1, 1, 1, 1, 0});
+
+  auto make_pattern = [](int instructions) {
+    auto const length = instructions - 3;
+    return "(?:.{999}){" + std::to_string(length / 999) + "}.{" + std::to_string(length % 999) +
+           "}|é";
+  };
+
+  // largest supported program
+  {
+    auto const prog = cudf::strings::regex_program::create(make_pattern(32767));
+    ASSERT_EQ(prog->instructions_count(), 32767);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::contains_re(strings_view, *prog),
+                                   expected_matches);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::matches_re(strings_view, *prog),
+                                   expected_matches);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::count_re(strings_view, *prog), expected_counts);
+  }
+  // anything larger is rejected at compile time instead of faulting on the device
+  for (auto const instructions : {32768, 65535, 65536, 65537}) {
+    SCOPED_TRACE(instructions);
+    EXPECT_THROW(cudf::strings::regex_program::create(make_pattern(instructions)),
+                 cudf::logic_error);
   }
 }
 

@@ -11,6 +11,7 @@ import os
 import pickle
 from functools import cached_property
 
+import numpy as np
 import pandas as pd
 
 # cuGraph third party integration test, test_cugraph_from_pandas_adjacency,
@@ -685,6 +686,29 @@ CategoricalDtype = make_final_proxy_type(
 )
 
 
+def _is_consecutive_month_end(index, offset):
+    if not isinstance(offset, pd.offsets.MonthEnd) or abs(offset.n) != 1:
+        return False
+    col = index._column
+    if not col.is_month_end.all() or not (
+        col.is_monotonic_increasing
+        if offset.n > 0
+        else col.is_monotonic_decreasing
+    ):
+        return False
+    # Adjacent calendar month ends at the same time are 28 to 31 whole
+    # days apart, including around a leap day.
+    ticks = col.astype(np.dtype("int64"))
+    step = ticks.slice(1, len(col)) - ticks.slice(0, len(col) - 1)
+    day = (
+        int(np.timedelta64(1, "D") // np.timedelta64(1, col.time_unit))
+        * offset.n
+    )
+    return (
+        (step % day == 0) & (step // day >= 28) & (step // day <= 31)
+    ).all()
+
+
 def _inferred_freq(self):
     index = self._fsproxy_wrapped
     if self._fsproxy_state is _State.FAST:
@@ -698,8 +722,10 @@ def _inferred_freq(self):
                 raise NotImplementedError(
                     "Frequency inference requires pandas"
                 )
-            if not isinstance(
-                index.inferred_freq, (pd.offsets.Tick, pd.offsets.Day)
+            inferred = index.inferred_freq
+            month_end = _is_consecutive_month_end(index, inferred)
+            if not month_end and not isinstance(
+                inferred, (pd.offsets.Tick, pd.offsets.Day)
             ):
                 raise NotImplementedError("Cannot infer a fixed interval")
             sample = pd.DatetimeIndex(
@@ -707,8 +733,13 @@ def _inferred_freq(self):
             )
             # Uniform ticks determine daily and weekly aliases. A calendar
             # alias in the prefix can change (e.g. month starts versus 31D).
-            if len(index) > len(sample) and not isinstance(
-                sample.freq, (pd.offsets.Tick, pd.offsets.Day, pd.offsets.Week)
+            if (
+                len(index) > len(sample)
+                and not month_end
+                and not isinstance(
+                    sample.freq,
+                    (pd.offsets.Tick, pd.offsets.Day, pd.offsets.Week),
+                )
             ):
                 raise NotImplementedError(
                     "Calendar frequency requires the complete index"

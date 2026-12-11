@@ -72,15 +72,6 @@ std::unique_ptr<cuda::device_buffer<size_type>> gather_join_matches(device_span<
                                                                     memory_resources mr);
 
 /**
- * @brief Return a gather map containing the first `size` entries.
- */
-std::unique_ptr<cuda::device_buffer<size_type>> truncate_join_indices(
-  std::unique_ptr<cuda::device_buffer<size_type>> indices,
-  std::size_t size,
-  cuda::stream_ref stream,
-  cudf::memory_resources mr);
-
-/**
  * @brief Append unmatched right rows to a full-join result with a preallocated tail.
  *
  * The first `match_total` entries contain the left-join output. The remaining entries

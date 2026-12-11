@@ -200,24 +200,6 @@ std::unique_ptr<cuda::device_buffer<size_type>> gather_join_matches(device_span<
   return result;
 }
 
-std::unique_ptr<cuda::device_buffer<size_type>> truncate_join_indices(
-  std::unique_ptr<cuda::device_buffer<size_type>> indices,
-  std::size_t size,
-  cuda::stream_ref stream,
-  cudf::memory_resources mr)
-{
-  if (size == indices->size()) { return indices; }
-
-  // TODO(https://github.com/NVIDIA/cccl/issues/12051): Resize the buffer in place when supported.
-  auto output = std::make_unique<cuda::device_buffer<size_type>>(
-    stream, mr.get_output_mr(), size, cuda::no_init);
-  thrust::copy_n(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
-                 indices->begin(),
-                 size,
-                 output->begin());
-  return output;
-}
-
 VectorPair finalize_full_join(VectorPair&& indices,
                               size_type left_table_num_rows,
                               size_type right_table_num_rows,

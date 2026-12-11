@@ -3,8 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "join_common_utils.hpp"
-
 #include <cudf/column/column_view.hpp>
 #include <cudf/detail/algorithms/copy_if.cuh>
 #include <cudf/detail/device_scalar.hpp>
@@ -20,7 +18,6 @@
 #include <cub/device/device_transform.cuh>
 #include <cuda/buffer>
 #include <cuda/iterator>
-#include <cuda/std/iterator>
 #include <cuda/std/tuple>
 #include <cuda/stream>
 
@@ -30,7 +27,6 @@
 #include <utility>
 
 namespace cudf {
-namespace detail {
 namespace {
 
 // Scatters each right row index to the lookup slot addressed by its key value
@@ -55,17 +51,6 @@ struct emit_match_pair {
   {
     left_out[out_idx]  = left_idx;
     right_out[out_idx] = lookup[left_keys[left_idx]];
-  }
-};
-
-// Returns true if the left row's key hits a right row in the lookup table
-struct is_match {
-  size_type const* lookup;
-  std::uint32_t const* left_keys;
-
-  __device__ bool operator()(size_type left_idx) const
-  {
-    return lookup[left_keys[left_idx]] != JoinNoMatch;
   }
 };
 
@@ -129,7 +114,6 @@ CUDF_KERNEL void probe_and_count(size_type num_rows,
 
 }  // namespace
 
-template <bool Reallocate>
 std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
           std::unique_ptr<cuda::device_buffer<size_type>>>
 direct_inner_join(column_view const& left_keys,
@@ -138,51 +122,7 @@ direct_inner_join(column_view const& left_keys,
                   cuda::stream_ref stream,
                   cudf::memory_resources mr)
 {
-  validate_keys(left_keys, right_keys, capacity);
-
-  if (left_keys.is_empty() or right_keys.is_empty()) {
-    return std::pair(std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()),
-                     std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()));
-  }
-
-  // Build: scatter each right row index to the slot addressed by its key value
-  auto lookup =
-    build_lookup(right_keys, capacity, true, stream, cudf::get_current_device_resource_ref());
-
-  // Probe: a single pass emitting the (left index, matched right index) pairs
-  auto left_indices = std::make_unique<cuda::device_buffer<size_type>>(
-    stream, mr.get_output_mr(), left_keys.size(), cuda::no_init);
-  auto right_indices = std::make_unique<cuda::device_buffer<size_type>>(
-    stream, mr.get_output_mr(), left_keys.size(), cuda::no_init);
-
-  auto const d_left_keys = left_keys.begin<std::uint32_t>();
-  auto const out_iter    = cuda::tabulate_output_iterator{
-    emit_match_pair{left_indices->data(), right_indices->data(), lookup.data(), d_left_keys}};
-
-  cudf::memory_resources mrs{mr};
-  auto const out_end = cudf::detail::copy_if(cuda::counting_iterator<size_type>{0},
-                                             cuda::counting_iterator<size_type>{left_keys.size()},
-                                             out_iter,
-                                             is_match{lookup.data(), d_left_keys},
-                                             stream,
-                                             mrs.as_temporary());
-
-  if constexpr (Reallocate) {
-    auto const num_matches = cuda::std::distance(out_iter, out_end);
-    left_indices  = truncate_join_indices(std::move(left_indices), num_matches, stream, mr);
-    right_indices = truncate_join_indices(std::move(right_indices), num_matches, stream, mr);
-  }
-  return std::pair(std::move(left_indices), std::move(right_indices));
-}
-
-std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
-          std::unique_ptr<cuda::device_buffer<size_type>>>
-direct_inner_join_cached(column_view const& left_keys,
-                         column_view const& right_keys,
-                         std::size_t capacity,
-                         cuda::stream_ref stream,
-                         cudf::memory_resources mr)
-{
+  CUDF_FUNC_RANGE();
   validate_keys(left_keys, right_keys, capacity);
   auto const output_mr        = mr.get_output_mr();
   auto const temp_mr          = mr.get_temporary_mr();
@@ -240,36 +180,6 @@ direct_inner_join_cached(column_view const& left_keys,
       mr);
   }
   return indices;
-}
-
-}  // namespace detail
-
-template <bool Reallocate>
-std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
-          std::unique_ptr<cuda::device_buffer<size_type>>>
-direct_inner_join(column_view const& left_keys,
-                  column_view const& right_keys,
-                  std::size_t capacity,
-                  cuda::stream_ref stream,
-                  cudf::memory_resources mr)
-{
-  CUDF_FUNC_RANGE();
-  return detail::direct_inner_join<Reallocate>(left_keys, right_keys, capacity, stream, mr);
-}
-
-template decltype(direct_inner_join<true>) direct_inner_join<true>;
-template decltype(direct_inner_join<false>) direct_inner_join<false>;
-
-std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
-          std::unique_ptr<cuda::device_buffer<size_type>>>
-direct_inner_join_cached(column_view const& left_keys,
-                         column_view const& right_keys,
-                         std::size_t capacity,
-                         cuda::stream_ref stream,
-                         cudf::memory_resources mr)
-{
-  CUDF_FUNC_RANGE();
-  return detail::direct_inner_join_cached(left_keys, right_keys, capacity, stream, mr);
 }
 
 }  // namespace cudf

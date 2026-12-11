@@ -51,14 +51,9 @@ struct DirectJoinTest : public cudf::test::BaseFixture {
       }
     }
 
-    // The probe is a single stable pass over the left keys, so output order is deterministic
+    // The gather maps preserve left-row order.
     EXPECT_EQ(h_left_indices, expected_left);
     EXPECT_EQ(h_right_indices, expected_right);
-
-    auto const [cached_left, cached_right] =
-      cudf::direct_inner_join_cached(left, right, capacity, stream);
-    EXPECT_EQ(cudf::detail::make_std_vector(*cached_left, stream), expected_left);
-    EXPECT_EQ(cudf::detail::make_std_vector(*cached_right, stream), expected_right);
   }
 };
 

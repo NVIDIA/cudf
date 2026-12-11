@@ -21,9 +21,15 @@ def distinguish_arrow_nan(dtype: object) -> bool:
     )
 
 
+def uses_masked_float_validity(dtype: object) -> bool:
+    """Whether stored pandas floating values use the physical null bitmap."""
+    return PANDAS_GE_31 and isinstance(
+        dtype, (pd.Float32Dtype, pd.Float64Dtype)
+    )
+
+
 def distinguish_masked_float_nan(dtype: object) -> bool:
     return (
-        PANDAS_GE_31
-        and isinstance(dtype, (pd.Float32Dtype, pd.Float64Dtype))
+        uses_masked_float_validity(dtype)
         and pd.options.future.distinguish_nan_and_na
     )

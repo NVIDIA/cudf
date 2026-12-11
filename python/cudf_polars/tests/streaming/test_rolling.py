@@ -46,7 +46,7 @@ def test_multirank_overlap_input_requires_preparation() -> None:
             Mock(),
             Mock(nranks=2),
             Mock(),
-            RowCountOverlapPolicy(1, 1),
+            RowCountOverlapPolicy(1, 1, reservation_context=None),
             duplicated=False,
             collective_id=0,
         )

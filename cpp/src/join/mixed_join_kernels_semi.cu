@@ -77,14 +77,11 @@ namespace {
 template <typename Kernel>
 int resident_grid_size(Kernel kernel, detail::grid_1d const& config, int64_t shmem_size_per_block)
 {
-  int max_blocks_per_sm = 0;
-  CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-    &max_blocks_per_sm, kernel, config.num_threads_per_block, shmem_size_per_block));
-  CUDF_EXPECTS(max_blocks_per_sm > 0,
+  auto const max_blocks =
+    max_resident_blocks(kernel, config.num_threads_per_block, shmem_size_per_block);
+  CUDF_EXPECTS(max_blocks > 0,
                "Insufficient shared memory for the mixed join expression intermediates");
-  auto const max_resident_blocks =
-    static_cast<thread_index_type>(max_blocks_per_sm) * num_multiprocessors();
-  return static_cast<int>(std::min(config.num_blocks, max_resident_blocks));
+  return static_cast<int>(std::min(config.num_blocks, max_blocks));
 }
 
 }  // namespace

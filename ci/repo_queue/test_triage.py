@@ -3,10 +3,11 @@
 
 """Exercise the issue event entry point without sending Slack messages."""
 
+import io
 import json
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from subprocess import TimeoutExpired
 from unittest.mock import Mock, call, patch
@@ -19,7 +20,7 @@ from triage import (
     propose,
     review_report,
 )
-from triage_activity import RoutingEvidence
+from triage_activity import RoutingEvidence, log_quota
 
 REPOSITORY = "NVIDIA/cudf"
 
@@ -452,3 +453,80 @@ class RoutingEvidenceTests(unittest.TestCase):
         )
         self.assertIn("current", report)
         self.assertIn("DM skipped", report)
+
+
+class DiagnosticsTests(unittest.TestCase):
+    def test_lookup_logs_only_fixed_categories(self):
+        github = Mock()
+        github.get.side_effect = [
+            TimeoutExpired(["gh", "private-query"], 6),
+            RuntimeError(
+                "API rate limit exceeded (HTTP 403): private-response"
+            ),
+            RuntimeError(
+                "You have exceeded a secondary rate limit (HTTP 403)"
+            ),
+            RuntimeError("Forbidden (HTTP 403): private-response"),
+            {"incomplete_results": True},
+        ]
+        evidence = RoutingEvidence(github, REPOSITORY)
+        for stage in (
+            "search",
+            "pr_details",
+            "changed_files",
+            "reviews",
+            "search",
+        ):
+            evidence.get(f"private-query-{github.get.call_count}", stage)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            evidence.log_diagnostics()
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(
+            {row["category"] for row in rows[1:]},
+            {
+                "timeout",
+                "primary_rate_limit",
+                "secondary_rate_limit",
+                "http_403",
+                "incomplete_results",
+            },
+        )
+        self.assertNotIn("private-", output.getvalue())
+
+    def test_diagnostic_mode_only_reads_quota_and_never_posts(self):
+        quota = {"limit": 30, "remaining": 15, "used": 15, "reset": 1797000000}
+        output = io.StringIO()
+        with ExitStack() as stack:
+            github = stack.enter_context(patch("triage.GitHub")).return_value
+            github.get.return_value = {
+                "resources": {
+                    "core": quota,
+                    "search": quota,
+                    "private": "hidden",
+                }
+            }
+            stack.enter_context(
+                patch("sys.argv", ["triage.py", "--diagnostics"])
+            )
+            post = stack.enter_context(patch("triage.post"))
+            token = stack.enter_context(patch("triage.slack_token"))
+            stack.enter_context(redirect_stdout(output))
+            main()
+        post.assert_not_called()
+        token.assert_not_called()
+        github.get.assert_called_once_with("rate_limit", timeout=10)
+        self.assertEqual(
+            json.loads(output.getvalue()),
+            {"triage_quota": {"core": quota, "search": quota}},
+        )
+
+    def test_quota_failure_redacts_raw_error(self):
+        github = Mock()
+        github.get.side_effect = RuntimeError("private response (HTTP 403)")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertFalse(log_quota(github))
+        self.assertEqual(
+            json.loads(output.getvalue()), {"triage_quota_error": "http_403"}
+        )

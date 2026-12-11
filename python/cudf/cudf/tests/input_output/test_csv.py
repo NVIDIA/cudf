@@ -1749,6 +1749,76 @@ def test_csv_datetime_chunks_reuse_native_file_sink(tmp_path, chunksize, rows):
     assert path.read_text() == frame.to_csv(chunksize=chunksize, index=False)
 
 
+@pytest.mark.parametrize("chunksize", [None, 1])
+@pytest.mark.parametrize("placement", ["column", "index", "multiindex"])
+@pytest.mark.parametrize("arrow", [False, True])
+@pytest.mark.parametrize("tz", ["America/New_York", "Asia/Kathmandu"])
+def test_csv_writer_timezone_offsets(
+    tz, arrow, placement, chunksize, monkeypatch
+):
+    from cudf.core.column.datetime import DatetimeTZColumn
+
+    times = (
+        pd.to_datetime(
+            [
+                "2024-11-03 04:00:00",
+                "2024-11-03 05:30:00.123",
+                "2024-11-03 06:30:00.123456",
+                "2024-11-03 07:00:00.123456789",
+                None,
+            ],
+            utc=True,
+            format="mixed",
+        )
+        .as_unit("ns")
+        .tz_convert(tz)
+    )
+    values = pd.Series(
+        times,
+        dtype=pd.ArrowDtype(pa.timestamp("ns", tz)) if arrow else times.dtype,
+    )
+    frame = pd.DataFrame({"when": values, "value": range(len(times))})
+    with cudf.option_context("mode.pandas_compatible", True):
+        ticks = pa.array(times).cast(pa.int64())
+        actual = cudf.DataFrame(
+            {
+                "when": cudf.Series(ticks).astype(values.dtype),
+                "value": range(len(times)),
+            }
+        )
+        if placement != "column":
+            keys = ["when", "value"] if placement == "multiindex" else ["when"]
+            actual = actual.set_index(keys)
+            frame = frame.set_index(keys)
+        expected = frame.to_csv(chunksize=chunksize, na_rep="missing")
+
+        def unexpected_host_conversion(*args, **kwargs):
+            pytest.fail("the CSV writer materialized timezone data in pandas")
+
+        monkeypatch.setattr(
+            DatetimeTZColumn, "to_pandas", unexpected_host_conversion
+        )
+        assert actual.to_csv(chunksize=chunksize, na_rep="missing") == expected
+
+
+@pytest.mark.parametrize("tz", ["UTC", "Africa/Monrovia", "Asia/Colombo"])
+@pytest.mark.parametrize("quoting", [csv.QUOTE_MINIMAL, csv.QUOTE_NONE])
+def test_csv_writer_timezone_single_field(tz, quoting):
+    times = pd.DatetimeIndex(["1890-01-01", None], tz="UTC").tz_convert(tz)
+    expected = pd.Series(times, name="time").to_frame()
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.from_pandas(expected)
+        if quoting == csv.QUOTE_NONE:
+            with pytest.raises(csv.Error, match="single empty field"):
+                expected.to_csv(index=False, quoting=quoting)
+            with pytest.raises(csv.Error, match="single empty field"):
+                frame.to_csv(index=False, quoting=quoting)
+        else:
+            assert frame.to_csv(
+                index=False, quoting=quoting
+            ) == expected.to_csv(index=False, quoting=quoting)
+
+
 def test_csv_writer_datetime_data(tmp_path):
     pdf_df_fname = tmp_path / "pdf_df_2.csv"
     gdf_df_fname = tmp_path / "gdf_df_2.csv"

@@ -80,6 +80,5 @@ def test_datetime_csv_column_and_index_format(as_index, zone, monkeypatch):
             frame = frame.set_index("when")
         expected = frame.to_csv(na_rep="missing")
     actual = xpd.DataFrame(frame)
-    if zone is None:
-        monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     assert actual.to_csv(na_rep="missing") == expected

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from libc.stddef cimport size_t
-from libc.stdint cimport int32_t, uint32_t, int8_t
+from libc.stdint cimport int32_t, uint32_t, int8_t, uint8_t
 from libcpp cimport bool
 from pylibcudf.exception_handler cimport libcudf_exception_handler
 

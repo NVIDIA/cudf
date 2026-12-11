@@ -742,14 +742,23 @@ def melt(
     if var_name is None:
         var_name = (
             frame._data.level_names[0]
-            if PANDAS_GE_31 and frame._data.level_names[0] is not None
+            if frame._data.level_names[0] is not None
             else "variable"
         )
 
     if PANDAS_GE_31:
         output_names = [*id_vars, var_name, value_name]
+        # Equal NumPy temporal scalars can hash differently across units.
+        # Count those by equality and use hash counts for other labels.
+        counts = Counter(output_names)
         duplicate_names = [
-            name for name, count in Counter(output_names).items() if count > 1
+            name
+            for name, count in counts.items()
+            if count > 1
+            or (
+                isinstance(name, (np.datetime64, np.timedelta64))
+                and output_names.count(name) > 1
+            )
         ]
         if duplicate_names:
             raise ValueError(
@@ -790,7 +799,11 @@ def melt(
         [frame[val]._column for val in value_vars]
     )
 
-    result = cudf.DataFrame._from_data(mdata, attrs=frame.attrs)
+    result = cudf.DataFrame._from_data(
+        mdata,
+        attrs=frame.attrs,
+        allows_duplicate_labels=frame.flags.allows_duplicate_labels,
+    )
     if not ignore_index:
         taker = np.tile(np.arange(len(frame)), frame.shape[1] - len(id_vars))
         result.index = frame.index.take(taker)

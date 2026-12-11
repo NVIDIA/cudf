@@ -5,6 +5,7 @@ from collections import deque
 
 import pandas as xpd
 import pandas._testing as tm
+import pytest
 
 pd = xpd._fsproxy_slow
 
@@ -19,8 +20,20 @@ def test_str_cat_iterator_flags():
     tm.assert_series_equal(result, expected)
 
 
-def test_concat_opaque_iterable_flags():
-    frames = deque([xpd.DataFrame({"a": [1]}), xpd.DataFrame({"a": [2]})])
-    result = xpd.concat(frames, ignore_index=True)
-    assert result.to_dict("list") == {"a": [1, 2]}
-    assert result.flags.allows_duplicate_labels
+@pytest.mark.parametrize("allow_duplicates", [True, False])
+def test_concat_opaque_iterable_flags(allow_duplicates):
+    def make_frames(module):
+        return deque(
+            module.DataFrame({"a": [value]}).set_flags(
+                allows_duplicate_labels=allow_duplicates
+            )
+            for value in (1, 2)
+        )
+
+    expected = pd.concat(make_frames(pd), ignore_index=True)
+    result = xpd.concat(make_frames(xpd), ignore_index=True)
+    assert (
+        result.flags.allows_duplicate_labels
+        == expected.flags.allows_duplicate_labels
+    )
+    assert result.to_dict("list") == expected.to_dict("list")

@@ -318,3 +318,25 @@ def test_frequency_bearing_pandas_proxy_explicit_gpu_transfer(kind):
     assert (direct if kind == "Index" else direct.index).freq == index.freq
     assert_eq(cudf.from_pandas(proxy), source)
     assert proxy._fsproxy_state is _State.SLOW
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("offset", ["ME", "custom"])
+def test_pandas_backed_reduction_preserves_frequency(axis, offset):
+    if offset == "custom":
+        offset = pd.offsets.CustomBusinessDay(holidays=["2024-03-11"])
+    labels = pd.date_range(
+        "2024-03-08", periods=4, freq=offset, tz="US/Eastern", name="when"
+    )
+    values = np.arange(16).reshape(4, 4)
+    source = pd.DataFrame(
+        values,
+        columns=labels if axis == 0 else None,
+        index=labels if axis == 1 else None,
+    )
+    proxy = xpd.DataFrame._fsproxy_wrap(source, None)
+    actual = proxy.sum(axis=axis)._fsproxy_slow
+    with disable_module_accelerator():
+        pd.testing.assert_series_equal(actual, source.sum(axis=axis))
+    assert actual.index.freq == labels.freq
+    assert proxy._fsproxy_state is _State.SLOW

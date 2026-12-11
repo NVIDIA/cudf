@@ -436,6 +436,8 @@ def _check_pandas_datetime_axis(axis):
         for level in axis.levels:
             _check_pandas_datetime_axis(level)
     elif isinstance(axis, pd.DatetimeIndex) and axis.freq is not None:
+        # A reduction can return this axis, e.g. DataFrame.sum returns the
+        # columns as a Series index. Keep its pandas offset on implicit calls.
         raise NotImplementedError(
             "Pandas-backed index operations must retain frequency"
         )

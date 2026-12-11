@@ -234,7 +234,7 @@ The severity lists above state most rules. These conventions are not stated ther
 - Use `CUDF_CUDA_TRY` for CUDA API calls. Destructors must not throw.
 
 **Spans**:
-- Use `host_span`/`device_span` for non-owning views of host and device memory
+- Use `std::span`/`device_span` for non-owning views of host and device memory
 - Prefer `span` versions of constructors for `make_pinned_vector{,_async}` and `make_host_vector{,_async}`
 - Prefer span parameters over pointer + size/length pairs (e.g. `T const* data, size_t size`)
 - Prefer `std::span` over `host_span<T>` whenever no host-device communication is required
@@ -246,7 +246,7 @@ The severity lists above state most rules. These conventions are not stated ther
 - Prefer modern CUDA C++ primitives: `cuda::std::popcount` over `__popc`, `cg::thread_block::thread_rank()` over `threadIdx.x`
 
 **C++ Style**:
-- Use modern C++20 features, such as `std::ranges` and standard algorithms like `std::transform`, over manual implementations
+- Use modern C++20 features, such as `std::ranges` and standard algorithms like `std::ranges::transform`, over manual implementations
 
 ---
 

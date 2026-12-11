@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import pickle
 import sys
 
 import numpy as np
@@ -59,3 +60,14 @@ def test_scalar_iloc_with_no_columns_keeps_row_range_compact(monkeypatch):
         context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
         actual.iloc[range(sys.maxsize + 1), []] = 0
     assert_eq(pd.DataFrame({"a": [1, 2]}), actual._fsproxy_slow)
+
+
+def test_iloc_assignment_method_pickle_roundtrip():
+    frame = xpd.DataFrame({"a": [1, 2]})
+    assign = pickle.loads(pickle.dumps(type(frame.iloc).__setitem__))
+    assign(frame.iloc, (0, 0), 10)
+    assert_eq(frame, pd.DataFrame({"a": [10, 2]}))
+
+    bound = pickle.loads(pickle.dumps(frame.iloc.__setitem__))
+    bound((1, 0), 20)
+    assert bound.__self__[1, 0] == 20

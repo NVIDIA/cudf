@@ -14,6 +14,7 @@ from statistics import median
 
 import pytest
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas.fast_slow_proxy import (
     _fast_function_call,
     _slow_function_call,
@@ -546,8 +547,12 @@ NODEIDS_THAT_FAIL = {
     "tests/copy_view/test_methods.py::test_align_with_series_copy_false": "TODO: Add a reason for failure",
     "tests/copy_view/test_methods.py::test_assign_drop_duplicates[assign]": "TODO: Add a reason for failure",
     "tests/copy_view/test_methods.py::test_assign_drop_duplicates[drop_duplicates]": "TODO: Add a reason for failure",
-    "tests/copy_view/test_methods.py::test_between_time[obj0]": "TODO: Add a reason for failure",
-    "tests/copy_view/test_methods.py::test_between_time[obj1]": "TODO: Add a reason for failure",
+    "tests/copy_view/test_methods.py::test_between_time[obj0]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/copy_view/test_methods.py::test_between_time[obj1]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
     "tests/copy_view/test_methods.py::test_chained_methods[reset_index]": "TODO: Add a reason for failure",
     "tests/copy_view/test_methods.py::test_chained_where_mask[mask]": "TODO: Add a reason for failure",
     "tests/copy_view/test_methods.py::test_chained_where_mask[where]": "TODO: Add a reason for failure",
@@ -705,7 +710,9 @@ NODEIDS_THAT_FAIL = {
     "tests/dtypes/test_dtypes.py::TestCategoricalDtypeParametrized::test_nan_invalid": "TODO: Add a reason for failure",
     "tests/dtypes/test_dtypes.py::TestCategoricalDtypeParametrized::test_non_unique_invalid": "TODO: Add a reason for failure",
     "tests/dtypes/test_inference.py::TestTypeInference::test_categorical": "AssertionError: assert 'string' == 'categorical'",
-    "tests/dtypes/test_inference.py::TestTypeInference::test_date": "TODO: Add a reason for failure",
+    "tests/dtypes/test_inference.py::TestTypeInference::test_date": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
     "tests/extension/decimal/test_decimal.py::TestDecimalArray::test_direct_arith_with_ndframe_returns_not_implemented[__eq__-Index]": "TODO: Add a reason for failure",
     "tests/extension/decimal/test_decimal.py::TestDecimalArray::test_direct_arith_with_ndframe_returns_not_implemented[__ge__-Index]": "TODO: Add a reason for failure",
     "tests/extension/decimal/test_decimal.py::TestDecimalArray::test_direct_arith_with_ndframe_returns_not_implemented[__gt__-Index]": "TODO: Add a reason for failure",
@@ -1467,8 +1474,12 @@ NODEIDS_THAT_FAIL = {
     "tests/groupby/test_timegrouper.py::TestGroupBy::test_groupby_with_timegrouper": "TODO: Add a reason for failure",
     "tests/groupby/test_timegrouper.py::TestGroupBy::test_scalar_call_versus_list_call": "TODO: Add a reason for failure",
     "tests/indexes/base_class/test_reshape.py::TestReshape::test_insert_missing[Decimal]": "TODO: Add a reason for failure",
-    "tests/indexes/categorical/test_astype.py::TestAstype::test_categorical_date_roundtrip[False]": "TODO: Add a reason for failure",
-    "tests/indexes/categorical/test_astype.py::TestAstype::test_categorical_date_roundtrip[True]": "TODO: Add a reason for failure",
+    "tests/indexes/categorical/test_astype.py::TestAstype::test_categorical_date_roundtrip[False]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/indexes/categorical/test_astype.py::TestAstype::test_categorical_date_roundtrip[True]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
     "tests/indexes/categorical/test_category.py::TestCategoricalIndex2::test_remove_maintains_order": "TODO: Add a reason for failure",
     "tests/indexes/categorical/test_category.py::TestCategoricalIndex::test_is_monotonic[data0-non_lexsorted_data0]": "TODO: Add a reason for failure",
     "tests/indexes/categorical/test_category.py::TestCategoricalIndex::test_is_monotonic[data1-non_lexsorted_data1]": "TODO: Add a reason for failure",
@@ -1498,7 +1509,9 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/datetimes/methods/test_factorize.py::TestDatetimeIndexFactorize::test_factorize_dst[series]": "AssertionError: numpy array are different",
     "tests/indexes/datetimes/methods/test_factorize.py::TestDatetimeIndexFactorize::test_factorize_tz['US/Eastern'-index]": "AssertionError: numpy array are different",
     "tests/indexes/datetimes/methods/test_factorize.py::TestDatetimeIndexFactorize::test_factorize_tz['US/Eastern'-series]": "AssertionError: numpy array are different",
-    "tests/indexes/datetimes/methods/test_insert.py::TestInsert::test_insert_empty_preserves_freq[None]": "AssertionError: assert <Week: weekday=None> is None",
+    "tests/indexes/datetimes/methods/test_insert.py::TestInsert::test_insert_empty_preserves_freq[None]": "AssertionError: assert <Week: weekday=None> is None"
+    if not PANDAS_GE_31
+    else None,
     "tests/indexes/datetimes/methods/test_isocalendar.py::test_dti_timestamp_isocalendar_fields": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/methods/test_shift.py::TestDatetimeIndexShift::test_dti_shift_across_dst[ms]": "AssertionError: Series.index are different",
     "tests/indexes/datetimes/methods/test_shift.py::TestDatetimeIndexShift::test_dti_shift_across_dst[ns]": "AssertionError: Series.index are different",
@@ -1550,8 +1563,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation_to_series[ns]": "AssertionError: assert '0    2011-01..., US/Eastern]' == '0   2011-01-..., US/Eastern]'",
     "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation_to_series[s]": "AssertionError: assert '0    2011-01..., US/Eastern]' == '0   2011-01-..., US/Eastern]'",
     "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation_to_series[us]": "AssertionError: assert '0    2011-01..., US/Eastern]' == '0   2011-01-..., US/Eastern]'",
-    "tests/indexes/datetimes/test_indexing.py::TestGetItem::test_getitem[Asia/Tokyo]": "AssertionError: assert None == <DateOffset: days=1>",
-    "tests/indexes/datetimes/test_indexing.py::TestGetItem::test_getitem[None]": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_indexing.py::TestTake::test_dti_take_dont_lose_meta[US/Eastern]": "AssertionError: assert None == <DateOffset: days=1>",
     "tests/indexes/datetimes/test_indexing.py::TestTake::test_take[Asia/Tokyo]": "AssertionError: assert <DateOffset: days=1> == <DateOffset: days=2>",
     "tests/indexes/datetimes/test_indexing.py::TestTake::test_take[None]": "TODO: Add a reason for failure",
@@ -1704,7 +1715,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/period/test_join.py::TestJoin::test_join_self[left]": "TODO: Add a reason for failure",
     "tests/indexes/period/test_join.py::TestJoin::test_join_self[outer]": "TODO: Add a reason for failure",
     "tests/indexes/period/test_join.py::TestJoin::test_join_self[right]": "TODO: Add a reason for failure",
-    "tests/indexes/period/test_partial_slicing.py::TestPeriodIndex::test_range_slice_outofbounds[date_range]": "AssertionError: (<Day>, None)",
     "tests/indexes/ranges/test_indexing.py::TestGetIndexer::test_get_indexer_limit": "AssertionError: numpy array are different",
     "tests/indexes/ranges/test_indexing.py::TestGetIndexer::test_get_indexer_missing_value_casting_string_dtype": "AssertionError: numpy array are different",
     "tests/indexes/ranges/test_join.py::TestJoin::test_join_self[inner]": "TODO: Add a reason for failure",
@@ -1912,7 +1922,9 @@ NODEIDS_THAT_FAIL = {
     "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series[object-datetime64[ns]-series]": "AssertionError: Series are different",
     "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series[object-timedelta64[us]-series]": "AssertionError: Series are different",
     "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series[timedelta64-datetime64[ns]-series]": "AssertionError: Series are different",
-    "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series_datetime_datetime[series-datetime64[ns]-datetime64[ns, US/Eastern]]": "AssertionError: Series are different",
+    "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series_datetime_datetime[series-datetime64[ns]-datetime64[ns, US/Eastern]]": "AssertionError: Series are different"
+    if not PANDAS_GE_31
+    else None,
     "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series_datetime_tz[series-datetime64[ns, US/Eastern]-float64]": "AssertionError: Series are different",
     "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series_datetime_tz[series-datetime64[ns, US/Eastern]-int64]": "AssertionError: Series are different",
     "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series_datetime_tz[series-datetime64[ns, US/Eastern]-object]": "AssertionError: Series are different",
@@ -1924,7 +1936,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexing/test_iloc.py::TestiLocBaseIndependent::test_iloc_assign_series_to_df_cell": "ValueError: Must have equal len keys and value when setting with an iterable",
     "tests/indexing/test_iloc.py::TestiLocBaseIndependent::test_iloc_getitem_array": "TODO: Add a reason for failure",
     "tests/indexing/test_iloc.py::TestiLocBaseIndependent::test_iloc_getitem_bool": "TODO: Add a reason for failure",
-    "tests/indexing/test_iloc.py::TestiLocBaseIndependent::test_iloc_getitem_doc_issue": "TODO: Add a reason for failure",
     "tests/indexing/test_iloc.py::TestiLocBaseIndependent::test_iloc_getitem_int_single_ea_block_view": "TODO: Add a reason for failure",
     "tests/indexing/test_iloc.py::TestiLocBaseIndependent::test_iloc_getitem_slice": "TODO: Add a reason for failure",
     "tests/indexing/test_iloc.py::TestiLocBaseIndependent::test_iloc_getitem_slice_negative_step_ea_block": "TODO: Add a reason for failure",
@@ -1988,7 +1999,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexing/test_partial.py::TestEmptyFrameSetitemExpansion::test_partial_set_empty_frame_empty_consistencies": "AssertionError: Attributes of DataFrame.iloc[:, 1] (column name='y') are different",
     "tests/indexing/test_partial.py::TestEmptyFrameSetitemExpansion::test_partial_set_empty_frame_no_index": "object vs str dtype mismatch: cudf constructs zero-row columns as object to match pandas, but cudf operations produce the default string dtype for empty columns",
     "tests/indexing/test_partial.py::TestPartialSetting::test_loc_with_list_of_strings_representing_datetimes[DataFrame-idx1-labels1-expected_idx1]": "AssertionError: (None, <4 * Days>)",
-    "tests/indexing/test_partial.py::TestPartialSetting::test_partial_setting2": "TypeError: unsupported operand type(s) for +: 'Timestamp' and 'DateOffset'",
     "tests/indexing/test_scalar.py::TestMultiIndexScalar::test_multiindex_at_get_one_level": "TODO: Add a reason for failure",
     "tests/io/excel/test_odswriter.py::test_cell_value_type[1-float-value-1]": "TODO: Add a reason for failure",
     "tests/io/excel/test_odswriter.py::test_cell_value_type[1.5-float-value-1.5]": "TODO: Add a reason for failure",
@@ -2940,8 +2950,6 @@ NODEIDS_THAT_FAIL = {
     "tests/strings/test_extract.py::test_extract_expand_capture_groups[string=object]": "AssertionError: DataFrame.iloc[:, 0] (column name='0') are different",
     "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[bool-dtype-string=object]": "AssertionError: DataFrame.iloc[:, 1] (column name='number') are different",
     "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[categorical-string=object]": "AssertionError: DataFrame.iloc[:, 1] (column name='number') are different",
-    "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[datetime-string=object]": "AssertionError: DataFrame.iloc[:, 1] (column name='number') are different",
-    "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[datetime-tz-string=object]": "AssertionError: DataFrame.iloc[:, 1] (column name='number') are different",
     "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[float32-string=object]": "AssertionError: DataFrame.iloc[:, 1] (column name='number') are different",
     "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[float64-string=object]": "AssertionError: DataFrame.iloc[:, 1] (column name='number') are different",
     "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[int16-string=object]": "AssertionError: DataFrame.iloc[:, 1] (column name='number') are different",
@@ -3016,7 +3024,9 @@ NODEIDS_THAT_FAIL = {
     "tests/tools/test_to_datetime.py::TestToDatetimeUnit::test_to_datetime_unit_fractional_seconds": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetimeUnit::test_unit_rounding[False]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetimeUnit::test_unit_rounding[True]": "TODO: Add a reason for failure",
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition_custom": "AssertionError: assert <DateOffset: hours=3> is None",
+    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition_custom": "AssertionError: assert <DateOffset: hours=3> is None"
+    if not PANDAS_GE_31
+    else None,
     "tests/tseries/holiday/test_calendar.py::test_calendar_2031": "TODO: Add a reason for failure",
     "tests/tseries/holiday/test_federal.py::test_memorial_day": "TODO: Add a reason for failure",
     "tests/tseries/holiday/test_federal.py::test_no_mlk_before_1986": "TODO: Add a reason for failure",

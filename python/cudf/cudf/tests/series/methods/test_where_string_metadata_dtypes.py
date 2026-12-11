@@ -246,6 +246,14 @@ def test_where_pandas_nullable_float_replacement_validity(dtype, inplace):
     "source_labels,replacement_labels,error",
     [
         (
+            pd.Index(
+                [pd.Timestamp("2500-01-01")],
+                dtype=pd.ArrowDtype(pa.timestamp("s")),
+            ),
+            pd.DatetimeIndex(["2000-01-01"], dtype="datetime64[ns]"),
+            "common resolution",
+        ),
+        (
             pd.DatetimeIndex(["2500-01-01"], dtype="datetime64[s]"),
             pd.DatetimeIndex(["2000-01-01"], dtype="datetime64[ns]"),
             "exceed the common resolution",
@@ -289,3 +297,33 @@ def test_where_aligns_compact_condition(labels, condition):
     source.where(mask, [10, 30], inplace=True)
     actual.where(cond, [10, 30], inplace=True)
     assert_eq(source, actual)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 labeled operands")
+@pytest.mark.parametrize("arrow_target", [True, False])
+@pytest.mark.parametrize("operand", ["condition", "replacement"])
+@pytest.mark.parametrize("kind", ["timestamp", "duration"])
+def test_where_aligns_arrow_and_numpy_temporal_indexes(
+    arrow_target, operand, kind
+):
+    unit = "M8" if kind == "timestamp" else "m8"
+    values = np.arange(3).astype(f"{unit}[s]")
+    arrow_dtype = pd.ArrowDtype(getattr(pa, kind)("us"))
+    dtypes = (arrow_dtype, f"{unit}[ns]")
+    target_dtype, label_dtype = dtypes if arrow_target else dtypes[::-1]
+    source = pd.Series([2, 3, 4], index=pd.Index(values, dtype=target_dtype))
+    labels = pd.Index(values[[2, 0]], dtype=label_dtype)
+    cond = (
+        pd.Series([True, False], index=labels)
+        if operand == "condition"
+        else [False] * 3
+    )
+    other = (
+        pd.Series([-3, -4], index=labels) if operand == "replacement" else -3
+    )
+    actual = cudf.from_pandas(source).where(
+        cudf.from_pandas(cond) if isinstance(cond, pd.Series) else cond,
+        cudf.from_pandas(other) if isinstance(other, pd.Series) else other,
+    )
+    expected = source.where(cond, other)
+    pd.testing.assert_series_equal(actual.to_pandas(), expected)

@@ -3946,6 +3946,10 @@ class Series(SingleColumnFrame, IndexedFrame):
                     target = target.tz_convert(None)
             # Compare instants at the finest common resolution only
             # when every label fits without loss.
+            if isinstance(labels.dtype, pd.ArrowDtype):
+                labels = labels.astype(labels.dtype.numpy_dtype, copy=False)
+            if isinstance(target.dtype, pd.ArrowDtype):
+                target = target.astype(target.dtype.numpy_dtype, copy=False)
             dtype = np.promote_types(labels.dtype, target.dtype)
             for idx in (labels, target):
                 if (

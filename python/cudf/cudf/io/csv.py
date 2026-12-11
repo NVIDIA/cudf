@@ -113,7 +113,6 @@ def _snapshot_s3_csv(
     path,
     byte_range,
     nrows,
-    read_header,
     compression,
     reader_options,
 ):
@@ -163,15 +162,11 @@ def _snapshot_s3_csv(
                     data += source.read(chunk)
                 return data, local_range
 
-            header_bytes = None
-            if read_header and byte_range[0]:
-                header_bytes, _ = window(0, 0, 0)
-            data, local_range = window(*byte_range, nrows)
-            return data, local_range, header_bytes
+            return window(*byte_range, nrows)
 
     # s3fs versions with concurrent range requests must use one GET.
     kwargs = {"max_concurrency": 1} if hasattr(fs, "max_concurrency") else {}
-    return fs.cat_file(key, **kwargs), byte_range, None
+    return fs.cat_file(key, **kwargs), byte_range
 
 
 def _csv_path_version(path):
@@ -385,11 +380,25 @@ def read_csv(
     else:
         category_candidates = (cudf_dtypes,)
     has_inferred_categories = any(map(infer_categorical, category_candidates))
-    read_header = (
+    positional_usecols = False
+    if usecols is not None:
+        usecols = list(usecols)
+        positional_usecols = all(isinstance(col, int) for col in usecols)
+
+    # libcudf accepts names for just the selected positions. Its positional
+    # dtype vector, however, always spans the actual source columns.
+    selected_positions = sorted(set(usecols)) if positional_usecols else []
+    discover_schema = (
         has_inferred_categories
         and isinstance(cudf_dtypes, list)
         and len(cudf_dtypes) > 1
-        and names is None
+        and (
+            names is None
+            or (
+                bool(selected_positions)
+                and len(names) == len(selected_positions)
+            )
+        )
     )
     s3_path = None
     source_version = None
@@ -463,13 +472,11 @@ def read_csv(
             s3_path,
             byte_range,
             nrows,
-            read_header,
             c_compression,
             reader_options,
         )
 
-    header_bytes = None
-    if s3_path is not None and read_header:
+    if s3_path is not None and discover_schema:
         if (
             any(byte_range)
             and c_compression != plc.io.types.CompressionType.NONE
@@ -484,7 +491,7 @@ def read_csv(
             raise ValueError("Invalid byte range offset")
         if byte_range[0] and header >= 0:
             raise RuntimeError("byte_range offset with header not supported")
-        filepath_or_buffer, byte_range, header_bytes = snapshot_s3()
+        filepath_or_buffer, byte_range = snapshot_s3()
         source_info = plc.io.SourceInfo([filepath_or_buffer])
         s3_path = None
 
@@ -496,33 +503,39 @@ def read_csv(
             cudf_dtypes = cudf_dtypes[0]
             dtype = cudf_dtypes
         else:
-            header_source = (
-                None
-                if header_bytes is None
-                else plc.io.SourceInfo([header_bytes])
-            )
             column_names = (
-                [str(name) for name in names]
-                if names is not None
-                else plc.io.csv.read_csv(
-                    reader_options(0, 0, (0, 0), header_source)
-                ).column_names()
+                [] if names is None else [str(name) for name in names]
             )
-            if len(cudf_dtypes) != len(column_names):
+            if discover_schema:
+                # A nonzero byte range can have a different field count from
+                # the first record in the file. Discover from that same range.
+                options = reader_options(
+                    -1 if any(byte_range) else 0, 0, byte_range
+                )
+                options.set_names([])
+                detected = plc.io.csv.read_csv(options).column_names()
+                width = len(detected) or len(column_names)
+                if names is None:
+                    column_names = cast("list[str]", detected)
+            else:
+                width = len(column_names)
+            if len(cudf_dtypes) != width:
                 raise ValueError(
                     "Specify data types for all columns in file, or use a dictionary/map"
                 )
+            if len(column_names) < width:
+                if (
+                    selected_positions[0] < 0
+                    or selected_positions[-1] >= width
+                ):
+                    raise ValueError("Usecols do not match columns")
+                cudf_dtypes = [cudf_dtypes[i] for i in selected_positions]
             cudf_dtypes = dict(zip(column_names, cudf_dtypes, strict=True))
             plc_dtypes = {
                 name: _get_plc_data_type_from_dtype(typ)
                 for name, typ in cudf_dtypes.items()
                 if not infer_categorical(typ)
             }
-
-    positional_usecols = False
-    if usecols is not None:
-        usecols = list(usecols)
-        positional_usecols = all(isinstance(col, int) for col in usecols)
 
     if parse_dates is not None:
         parse_dates = list(parse_dates)
@@ -598,7 +611,7 @@ def read_csv(
         # Discard the speculative KvikIO read. Column names, inferred types,
         # and null counts may all differ in the object fetched for recovery.
         del df
-        filepath_or_buffer, byte_range, _ = snapshot_s3()
+        filepath_or_buffer, byte_range = snapshot_s3()
         source_info = plc.io.SourceInfo([filepath_or_buffer])
         options = data_options()
         df, categorical_columns, ambiguous = read_data()
@@ -613,7 +626,7 @@ def read_csv(
         raw = DataFrame.from_pylibcudf(plc.io.csv.read_csv(options))
     if (
         source_version is not None
-        and (read_header or ambiguous)
+        and (discover_schema or ambiguous)
         and _csv_path_version(filepath_or_buffer) != source_version
     ):
         raise OSError("CSV source changed between reads")

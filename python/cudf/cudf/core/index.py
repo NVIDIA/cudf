@@ -2998,22 +2998,26 @@ class RangeIndex(Index):
             limits = np.iinfo(target_array.dtype)
             if start > limits.max or stop <= limits.min:
                 return locs
-            if len(self) == 1:
-                if start >= limits.min:
-                    locs[target_array == start] = 0
+            # Intersect the range with the target dtype before subtracting so
+            # even a range spanning more than 2**64 has exact unsigned offsets.
+            skipped = max(0, (limits.min - start + step - 1) // step)
+            start += skipped * step
+            if start >= stop or start > limits.max:
                 return locs
-            valid = cupy.ones(len(target_array), dtype=bool)
-            if start > limits.min:
-                valid &= target_array >= start
+            if start + step >= stop or start + step > limits.max:
+                position = (
+                    skipped if step == self.step else len(self) - 1 - skipped
+                )
+                locs[target_array == start] = position
+                return locs
+            valid = target_array >= start
             if stop <= limits.max:
                 valid &= target_array < stop
-
-            # Exact membership bounds precede subtraction: signed offsets
-            # can overflow even for valid members of a widely spaced range.
-            # Their differences fit in uint64 modulo arithmetic instead.
             offsets = target_array.astype(np.uint64) - np.uint64(start % 2**64)
             valid &= offsets % np.uint64(step) == 0
-            locs[valid] = (offsets[valid] // np.uint64(step)).astype(np.int64)
+            locs[valid] = skipped + (offsets[valid] // np.uint64(step)).astype(
+                np.int64
+            )
             if step != self.step:
                 locs[valid] = len(self) - 1 - locs[valid]
             return locs

@@ -28,7 +28,6 @@ from cudf_polars.testing.fallback import (
     gpu_executed,
 )
 from cudf_polars.testing.fallback_report import COLLECTION, FallbackReport
-from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 from cudf_polars.testing.observation import (
     Observation,
     begin_observation,
@@ -36,6 +35,7 @@ from cudf_polars.testing.observation import (
     end_observation,
 )
 from cudf_polars.utils.config import StreamingFallbackMode
+from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping

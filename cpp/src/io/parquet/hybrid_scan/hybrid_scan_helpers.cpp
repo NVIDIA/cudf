@@ -145,9 +145,7 @@ std::vector<text::byte_range_info> aggregate_reader_metadata::page_index_byte_ra
   std::vector<text::byte_range_info> page_index_byte_ranges;
   std::ranges::transform(per_file_metadata,
                          std::back_inserter(page_index_byte_ranges),
-                         [](auto const& file_metadata) -> text::byte_range_info {
-                           return file_metadata->page_index_byte_range();
-                         });
+                         &parquet::detail::metadata::page_index_byte_range);
 
   return page_index_byte_ranges;
 }
@@ -537,7 +535,7 @@ aggregate_reader_metadata::dictionary_pages_byte_ranges(
       // Get all row group indices in the data source
       auto const& rg_indices = row_group_indices[src_index];
       // For all row groups
-      std::for_each(rg_indices.cbegin(), rg_indices.cend(), [&](auto const rg_index) {
+      std::ranges::for_each(rg_indices, [&](auto const rg_index) {
         auto const& row_group = per_file_metadata[src_index]->row_groups[rg_index];
         // For all dictionary column chunks
         std::for_each(

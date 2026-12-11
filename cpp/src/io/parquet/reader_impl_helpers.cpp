@@ -80,8 +80,8 @@ size_type find_colchunk_iter_offset(RowGroup const& row_group,
       row_group.columns[cached_offset.value()].schema_idx == schema_idx) {
     return cached_offset.value();
   }
-  auto const& colchunk_iter = std::ranges::find_if(
-    row_group.columns, [schema_idx](auto const& col) { return col.schema_idx == schema_idx; });
+  auto const& colchunk_iter =
+    std::ranges::find(row_group.columns, schema_idx, &ColumnChunk::schema_idx);
   CUDF_EXPECTS(colchunk_iter != row_group.columns.end(),
                std::format("Column chunk with schema index {} not found in row group", schema_idx),
                std::invalid_argument);
@@ -662,7 +662,7 @@ metadata::metadata(FileMetaData&& other) : FileMetaData(std::move(other))
   // Since page index is set up for all or no row groups, just check if any column chunk has it set.
   // Update this check if this behavior changes in the future.
   is_page_index_setup_ = std::ranges::any_of(row_groups, [](auto const& row_group) {
-    return std::any_of(row_group.columns.cbegin(), row_group.columns.cend(), [](auto const& col) {
+    return std::ranges::any_of(row_group.columns, [](auto const& col) {
       return col.column_index.has_value() or col.offset_index.has_value();
     });
   });
@@ -859,10 +859,9 @@ aggregate_reader_metadata::collect_keyval_metadata() const
   std::vector<std::unordered_map<std::string, std::string>> kv_maps;
   std::ranges::transform(per_file_metadata, std::back_inserter(kv_maps), [](auto const& pfm) {
     std::unordered_map<std::string, std::string> kv_map;
-    std::transform(pfm->key_value_metadata.cbegin(),
-                   pfm->key_value_metadata.cend(),
-                   std::inserter(kv_map, kv_map.end()),
-                   [](auto const& kv) { return std::pair{kv.key, kv.value.value_or("")}; });
+    std::ranges::transform(pfm->key_value_metadata,
+                           std::inserter(kv_map, kv_map.end()),
+                           [](auto const& kv) { return std::pair{kv.key, kv.value.value_or("")}; });
     return kv_map;
   });
 
@@ -1603,15 +1602,12 @@ aggregate_reader_metadata::get_rowgroup_metadata() const
   std::vector<std::unordered_map<std::string, int64_t>> rg_metadata;
 
   std::ranges::for_each(per_file_metadata, [&rg_metadata](auto const& pfm) {
-    std::transform(pfm->row_groups.cbegin(),
-                   pfm->row_groups.cend(),
-                   std::back_inserter(rg_metadata),
-                   [](auto const& rg) {
-                     std::unordered_map<std::string, int64_t> rg_meta_map;
-                     rg_meta_map["num_rows"]        = rg.num_rows;
-                     rg_meta_map["total_byte_size"] = rg.total_byte_size;
-                     return rg_meta_map;
-                   });
+    std::ranges::transform(pfm->row_groups, std::back_inserter(rg_metadata), [](auto const& rg) {
+      std::unordered_map<std::string, int64_t> rg_meta_map;
+      rg_meta_map["num_rows"]        = rg.num_rows;
+      rg_meta_map["total_byte_size"] = rg.total_byte_size;
+      return rg_meta_map;
+    });
   });
   return rg_metadata;
 }
@@ -2676,9 +2672,8 @@ aggregate_reader_metadata::select_columns(
       auto array_to_find_in = &selected_columns;
       for (auto const& name_to_find : path) {
         // Check if the path exists in our selected_columns and if not, add it.
-        auto found_col = std::ranges::find_if(
-          *array_to_find_in,
-          [&name_to_find](column_name_info const& col) { return col.name == name_to_find; });
+        auto found_col =
+          std::ranges::find(*array_to_find_in, name_to_find, &column_name_info::name);
         if (found_col == array_to_find_in->end()) {
           auto& col        = array_to_find_in->emplace_back(name_to_find);
           array_to_find_in = &col.children;

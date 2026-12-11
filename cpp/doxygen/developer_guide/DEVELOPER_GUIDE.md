@@ -151,6 +151,16 @@ recommend watching Sean Parent's [C++ Seasoning talk](https://www.youtube.com/wa
 and we try to follow his rules: "No raw loops. No raw pointers. No raw synchronization primitives."
 
  * Prefer algorithms from STL and Thrust to raw loops.
+ * In host code, prefer `std::ranges` algorithms to the iterator-pair forms, e.g.
+   `std::ranges::sort(v)` over `std::sort(v.begin(), v.end())`. Pass a pointer to member instead
+   of a lambda that only accesses a member, either as a projection,
+   `std::ranges::find(columns, idx, &ColumnChunk::schema_idx)`, or as the callable,
+   `std::ranges::any_of(cols, &column_view::nullable)`. Keep the classic form where ranges do not
+   apply: an output of `std::vector<bool>`, whose proxy iterators do not model C++20 output
+   iterators; algorithms without a C++20 ranges version, such as `std::iota`, `std::accumulate`,
+   `std::transform_reduce`, and the scans; and Thrust or device code. Keep the lambda when the
+   member function is overloaded, like `column_view::has_nulls`, or belongs to the standard
+   library, whose member addresses are not portable.
  * Prefer libcudf and RMM [owning data structures and views](#libcudf-data-structures) to raw
    pointers and raw memory allocation.
  * libcudf doesn't have a lot of CPU-thread concurrency, but there is some. And currently libcudf

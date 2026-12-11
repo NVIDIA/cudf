@@ -113,9 +113,8 @@ auto dispatch_tasks(std::size_t num_tasks, Task task)
                     futures.emplace_back(cudf::detail::host_worker_pool().submit_task(
                       [&task, task_idx]() { return task(task_idx); }));
                   });
-    std::transform(futures.begin(), futures.end(), std::back_inserter(results), [](auto& fut) {
-      return fut.get();
-    });
+    std::ranges::transform(
+      futures, std::back_inserter(results), [](auto& fut) { return fut.get(); });
   }
   return results;
 }
@@ -523,7 +522,7 @@ fetch_bloom_filters_to_device_impl(
                   [&](auto const source_idx) {
                     auto const& bloom_ranges = bloom_filter_byte_ranges_per_source[source_idx];
                     bitset_spans_per_source[source_idx].resize(bloom_ranges.size());
-                    std::for_each(bloom_ranges.begin(), bloom_ranges.end(), [&](auto const& range) {
+                    std::ranges::for_each(bloom_ranges, [&](auto const& range) {
                       initial_source_indices[filter_idx] = source_idx;
                       initial_offsets[filter_idx]        = static_cast<std::size_t>(range.offset());
                       initial_sizes[filter_idx]          = static_cast<std::size_t>(range.size());

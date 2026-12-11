@@ -400,10 +400,7 @@ intermediate_statistics::intermediate_statistics(orc_table_view const& table,
                                                  cuda::stream_ref stream)
   : stripe_stat_chunks(stream, cudf::get_current_device_resource_ref(), 0, cuda::no_init)
 {
-  std::transform(
-    table.columns.begin(), table.columns.end(), std::back_inserter(col_types), [](auto const& col) {
-      return col.type();
-    });
+  std::ranges::transform(table.columns, std::back_inserter(col_types), &orc_column_view::type);
 }
 
 void persisted_statistics::persist(uint64_t num_table_rows,
@@ -508,10 +505,7 @@ file_segmentation calculate_segmentation(host_span<orc_column_view const> column
       });
 
     auto const rowgroup_rows_max =
-      std::max_element(rowgroup_bounds[rg_idx].begin(),
-                       rowgroup_bounds[rg_idx].end(),
-                       [](auto& l, auto& r) { return l.size() < r.size(); })
-        ->size();
+      std::ranges::max(rowgroup_bounds[rg_idx], {}, &rowgroup_rows::size).size();
     // Check if adding the current rowgroup to the stripe will make the stripe too large or long
     if ((rg_idx > stripe_start) && (stripe_bytes + rowgroup_total_bytes > max_stripe_size.bytes ||
                                     stripe_rows + rowgroup_rows_max > max_stripe_size.rows)) {
@@ -2078,10 +2072,7 @@ orc_table_view make_orc_table_view(table_view const& table,
   }
 
   auto type_kinds = cudf::detail::make_empty_host_vector<TypeKind>(orc_columns.size(), stream);
-  std::transform(
-    orc_columns.cbegin(), orc_columns.cend(), std::back_inserter(type_kinds), [](auto& orc_column) {
-      return orc_column.orc_kind();
-    });
+  std::ranges::transform(orc_columns, std::back_inserter(type_kinds), &orc_column_view::orc_kind);
   auto const d_type_kinds = cudf::detail::make_device_buffer_async(
     type_kinds, stream, cudf::get_current_device_resource_ref());
 

@@ -382,10 +382,8 @@ thrust::host_vector<bool> aggregate_reader_metadata::compute_data_page_mask(
 
   // Collect column schema indices from the input columns.
   auto column_schema_indices = std::vector<size_type>(input_columns.size());
-  std::transform(
-    input_columns.begin(), input_columns.end(), column_schema_indices.begin(), [](auto const& col) {
-      return col.schema_idx;
-    });
+  std::ranges::transform(
+    input_columns, column_schema_indices.begin(), &input_column_info::schema_idx);
 
   // Mapping a row mask to data pages only requires page row locations from the offset index.
   auto const has_offset_index =

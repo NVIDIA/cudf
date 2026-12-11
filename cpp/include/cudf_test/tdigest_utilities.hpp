@@ -93,7 +93,7 @@ inline std::unique_ptr<column> generate_typed_percentile_distribution(
     }
   }
 
-  if (sorted) { std::sort(values.begin(), values.end()); }
+  if (sorted) { std::ranges::sort(values); }
 
   fixed_width_column_wrapper<double> src(values.begin(), values.end(), stream, temporary_resources);
   return cudf::cast(src, t, stream, mr.get_output_mr());
@@ -331,10 +331,7 @@ void tdigest_merge_simple(Func op,
                    std::back_inserter(parts),
                    [&split_values, delta, op](int i) { return op(split_values[i], delta); });
     std::vector<column_view> part_views;
-    std::transform(parts.begin(),
-                   parts.end(),
-                   std::back_inserter(part_views),
-                   [](std::unique_ptr<column> const& col) { return col->view(); });
+    std::ranges::transform(parts, std::back_inserter(part_views), &column::view);
 
     // merge delta = 1000
     {

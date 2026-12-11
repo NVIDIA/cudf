@@ -84,9 +84,8 @@ std::vector<byte_range_info> hybrid_scan_multifile_metadata::page_index_byte_ran
 {
   std::vector<byte_range_info> byte_ranges;
   byte_ranges.reserve(_sources.size());
-  std::ranges::transform(_sources, std::back_inserter(byte_ranges), [](auto const& source) {
-    return source->page_index_byte_range();
-  });
+  std::ranges::transform(
+    _sources, std::back_inserter(byte_ranges), &parquet::detail::metadata::page_index_byte_range);
   return byte_ranges;
 }
 

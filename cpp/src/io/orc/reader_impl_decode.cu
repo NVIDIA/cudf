@@ -476,11 +476,8 @@ void scan_null_counts(cudf::detail::hostdevice_2dvector<column_desc> const& chun
   auto const num_stripes = chunks.size().first;
   if (num_stripes == 0) return;
 
-  auto const num_columns = chunks.size().second;
-  auto const num_struct_cols =
-    std::count_if(chunks[0].begin(), chunks[0].end(), [](auto const& chunk) {
-      return chunk.type_kind == STRUCT;
-    });
+  auto const num_columns     = chunks.size().second;
+  auto const num_struct_cols = std::ranges::count(chunks[0], STRUCT, &column_desc::type_kind);
   auto prefix_sums_to_update =
     cudf::detail::make_empty_host_vector<cuda::std::pair<size_type, uint32_t*>>(num_struct_cols,
                                                                                 stream);

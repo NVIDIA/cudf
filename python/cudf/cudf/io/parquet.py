@@ -1971,8 +1971,11 @@ def to_parquet(
         metadata_range = False
         partitioning = kwargs.get("partitioning")
         existing_behavior = kwargs.get("existing_data_behavior")
-        replaces_root = existing_behavior == "delete_matching" and not (
-            partition_cols or partitioning
+        # Arrow performs directory deletion during its create-directory step.
+        replaces_root = (
+            existing_behavior == "delete_matching"
+            and not (partition_cols or partitioning)
+            and kwargs.get("create_dir", True)
         )
         check_range_layout = (
             engine == "pyarrow"

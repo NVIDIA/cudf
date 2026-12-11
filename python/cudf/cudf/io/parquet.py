@@ -1766,6 +1766,16 @@ def to_parquet(
                 "partition_offsets will be ignored when engine is not cudf"
             )
 
+        # Check for conflicting arguments in kwargs
+        if "root_path" in kwargs:
+            raise ValueError(
+                "'root_path' should be passed as 'path' argument to to_parquet(), not in kwargs"
+            )
+        if "partition_cols" in kwargs:
+            raise ValueError(
+                "'partition_cols' should be passed directly to to_parquet(), not in kwargs"
+            )
+
         empty_column_frame = (
             engine == "pyarrow"
             and get_option("mode.pandas_compatible")
@@ -1783,9 +1793,35 @@ def to_parquet(
                 inspect.signature(write_dataset).parameters.keys()
                 - {"data", "base_dir", "format", "file_options", "schema"}
             )
+        if empty_column_frame:
+            import pyarrow as pa
+            from pyarrow.fs import FileSystem, FileType, SubTreeFileSystem
+
+            path = ioutils.stringify_pathlike(path)
+            if isinstance(filesystem, str):
+                filesystem, prefix = FileSystem.from_uri(filesystem)
+                if prefix:
+                    if (
+                        filesystem.get_file_info(prefix).type
+                        != FileType.Directory
+                    ):
+                        raise ValueError(
+                            "The filesystem URI must refer to a directory"
+                        )
+                    filesystem = SubTreeFileSystem(prefix, filesystem)
+            elif (
+                filesystem is None
+                and not storage_options
+                and isinstance(path, str)
+            ):
+                try:
+                    filesystem, path = FileSystem.from_uri(path)
+                except pa.ArrowInvalid:
+                    # Other protocols (e.g. memory://) are handled by fsspec.
+                    pass
+
         if empty_column_frame and not dataset_options:
             from fsspec.implementations.arrow import ArrowFSWrapper
-            from pyarrow.fs import FileSystem
 
             # Keep existing dataset directories as unpartitioned datasets.
             # For new files and buffers, the single-file writer emits a footer
@@ -1804,7 +1840,25 @@ def to_parquet(
                 # Dataset output needs physical index fields for the row count
                 # and for any partition key supplied by the index.
                 index = True
-            return _empty_frame_to_pandas_for_parquet(df).to_parquet(
+            frame = _empty_frame_to_pandas_for_parquet(df)
+            if partition_cols is None and (
+                args or kwargs or compression != "snappy"
+            ):
+                # pandas may open an existing file before Arrow validates
+                # writer settings. Exercise them on the same empty schema first.
+                probe_options = dict(kwargs)
+                if "metadata_collector" in probe_options:
+                    probe_options["metadata_collector"] = []
+                with warnings.catch_warnings(record=True):
+                    frame.iloc[:0].to_parquet(
+                        pa.MockOutputStream(),
+                        *args,
+                        engine=engine,
+                        compression=compression,
+                        index=index,
+                        **probe_options,
+                    )
+            return frame.to_parquet(
                 path,
                 engine=engine,
                 compression=compression,
@@ -1817,9 +1871,7 @@ def to_parquet(
             )
 
         if dataset_options:
-            import pyarrow as pa
             from fsspec.core import url_to_fs
-            from pyarrow.fs import FileSystem
 
             path = ioutils.stringify_pathlike(path)
             if not isinstance(path, str):
@@ -1827,15 +1879,7 @@ def to_parquet(
                     "PyArrow dataset options require a directory path"
                 )
             if filesystem is None:
-                if storage_options is None:
-                    try:
-                        filesystem, path = FileSystem.from_uri(path)
-                    except pa.ArrowInvalid:
-                        pass
-                if filesystem is None:
-                    filesystem, path = url_to_fs(
-                        path, **(storage_options or {})
-                    )
+                filesystem, path = url_to_fs(path, **(storage_options or {}))
             # pandas uses partition_cols to select a dataset writer, but
             # Arrow also allows its own partitioning object instead.
             pa_table = pa.Table.from_pandas(
@@ -1844,18 +1888,7 @@ def to_parquet(
                 preserve_index=True if index is None else index,
             )
         else:
-            pa_table = df.to_arrow(
-                preserve_index=True if index is None else index
-            )
-        # Check for conflicting arguments in kwargs
-        if "root_path" in kwargs:
-            raise ValueError(
-                "'root_path' should be passed as 'path' argument to to_parquet(), not in kwargs"
-            )
-        if "partition_cols" in kwargs:
-            raise ValueError(
-                "'partition_cols' should be passed directly to to_parquet(), not in kwargs"
-            )
+            pa_table = df.to_arrow(preserve_index=index)
         # Type ignore: mypy complains about potential duplicate arguments from *args
         # but our API design allows passing additional args/kwargs to pyarrow
         # pyarrow accepts both native pyarrow and fsspec filesystems.

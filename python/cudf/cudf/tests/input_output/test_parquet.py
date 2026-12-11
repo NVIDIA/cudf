@@ -6020,13 +6020,16 @@ def test_pyarrow_empty_columns_dataset_options_on_remote_filesystem(tmp_path):
 def test_pyarrow_empty_columns_shared_schema_writes_file(tmp_path):
     path = tmp_path / "empty.parquet"
     frame = pd.DataFrame(index=pd.RangeIndex(3, name="row"))
+    metadata = []
     with cudf.option_context("mode.pandas_compatible", True):
         cudf.from_pandas(frame).to_parquet(
             path,
             engine="pyarrow",
             index=True,
+            metadata_collector=metadata,
             schema=pa.schema([("row", pa.int64())]),
         )
+    assert len(metadata) == 1
     assert path.is_file()
     pd.testing.assert_frame_equal(pq.read_table(path).to_pandas(), frame)
 
@@ -6203,3 +6206,53 @@ def test_dataset_writer_stale_partition(tmp_path):
     got = cudf.read_parquet(path).sort_values("x").reset_index(drop=True)
     got["centroid"] = got["centroid"].astype(df["centroid"].dtype)
     assert_eq(expect, got)
+
+
+@pytest.mark.parametrize("existing_directory", [True, False])
+def test_pyarrow_index_only_subtree_filesystem_uri(
+    tmp_path, existing_directory
+):
+    child = tmp_path / "output"
+    if existing_directory:
+        child.mkdir()
+    expected = pd.DataFrame(index=pd.Index([3, 8], name="label"))
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(expected).to_parquet(
+            "output", filesystem=tmp_path.as_uri(), engine="pyarrow"
+        )
+    assert child.is_dir() == existing_directory
+    pd.testing.assert_frame_equal(pq.read_table(child).to_pandas(), expected)
+
+
+@pytest.mark.parametrize(
+    "options,exception",
+    [
+        ({"root_path": "unused"}, ValueError),
+        ({"invalid_writer_option": 7}, TypeError),
+        ({"compression": "not_a_codec"}, pa.ArrowException),
+    ],
+)
+def test_pyarrow_index_only_preserves_file_on_invalid_setup(
+    tmp_path, options, exception
+):
+    destination = tmp_path / "data.parquet"
+    destination.write_bytes(b"existing file")
+    frame = cudf.DataFrame(index=cudf.Index([10, 20], name="row"))
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(exception),
+    ):
+        frame.to_parquet(destination, engine="pyarrow", **options)
+    assert destination.read_bytes() == b"existing file"
+
+
+@pytest.mark.parametrize("name", ["data", "__index_level_0__"])
+def test_pyarrow_ordinary_dataset_keeps_range_index_in_metadata(
+    tmp_path, name
+):
+    frame = pd.DataFrame({name: [12, 13]}, index=pd.RangeIndex(5, 9, 2))
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(frame).to_parquet(tmp_path, engine="pyarrow")
+    table = pq.read_table(tmp_path)
+    assert table.column_names == [name]
+    pd.testing.assert_frame_equal(table.to_pandas(), frame)

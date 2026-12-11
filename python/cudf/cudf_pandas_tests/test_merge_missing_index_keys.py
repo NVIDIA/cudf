@@ -19,7 +19,7 @@ pd = xpd._fsproxy_slow
     not PANDAS_GE_31, reason="pandas 3.1 missing MultiIndex merge keys"
 )
 @pytest.mark.parametrize("index_side", ["left", "right"])
-def test_merge_matches_missing_multiindex_keys(index_side):
+def test_merge_matches_missing_multiindex_keys(index_side, monkeypatch):
     def frames(module):
         data = {
             "key1": [1.0, np.nan, 3.0],
@@ -35,6 +35,7 @@ def test_merge_matches_missing_multiindex_keys(index_side):
 
     expected_columns, expected_index = frames(pd)
     actual_columns, actual_index = frames(xpd)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     if index_side == "right":
         args = {"left_on": ["key1", "key2"], "right_index": True}
         expected = expected_columns.merge(expected_index, **args)

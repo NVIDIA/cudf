@@ -328,6 +328,25 @@ void write_csv(csv_writer_options const& options,
 {
   using namespace cudf::io::detail;
 
+  if (options.is_enabled_include_header() && options.get_quoting() == quote_style::NONE) {
+    auto const& terminator = options.get_line_terminator();
+    auto const check_name  = [&](std::string const& name) {
+      CUDF_EXPECTS(name.find(options.get_inter_column_delimiter()) == std::string::npos &&
+                     name.find_first_of("\r\n") == std::string::npos &&
+                     (terminator.empty() || name.find(terminator) == std::string::npos),
+                   "Unquoted CSV header contains a field or record delimiter",
+                   std::invalid_argument);
+    };
+    auto const& names = options.get_names();
+    if (names.empty()) {
+      for (size_type i = 0; i < options.get_table().num_columns(); ++i) {
+        check_name(std::to_string(i));
+      }
+    } else {
+      std::for_each(names.begin(), names.end(), check_name);
+    }
+  }
+
   auto sinks = make_datasinks(options.get_sink());
   CUDF_EXPECTS(sinks.size() == 1, "Multiple sinks not supported for CSV writing");
 

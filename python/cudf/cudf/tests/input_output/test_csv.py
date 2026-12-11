@@ -1904,6 +1904,37 @@ def test_csv_writer_custom_terminator_header_quote_style(quoting, header):
     )
 
 
+@pytest.mark.parametrize(
+    "label", ["left,right", "first<>second", "line\nbreak"]
+)
+@pytest.mark.parametrize("chunksize", [None, 1])
+@pytest.mark.parametrize("remote", [False, True])
+def test_csv_writer_rejects_ambiguous_unquoted_header(
+    tmp_path, label, chunksize, remote
+):
+    import fsspec
+
+    fs = fsspec.filesystem("memory" if remote else "file")
+    path = str(tmp_path / "existing.csv")
+    fs.pipe(path, b"original")
+    destination = f"memory://{path}" if remote else path
+    pdf = pd.DataFrame({label: pd.date_range("2024-01-01", periods=2)})
+    with cudf.option_context("mode.pandas_compatible", True):
+        df = cudf.from_pandas(pdf)
+        kwargs = {
+            "index": False,
+            "quoting": csv.QUOTE_NONE,
+            "lineterminator": "<>",
+            "chunksize": chunksize,
+        }
+        with pytest.raises(csv.Error, match="need to escape"):
+            df.to_csv(destination, **kwargs)
+        assert fs.cat(path) == b"original"
+        assert df.to_csv(header=False, **kwargs) == pdf.to_csv(
+            header=False, **kwargs
+        )
+
+
 def test_csv_writer_datetime_data(tmp_path):
     pdf_df_fname = tmp_path / "pdf_df_2.csv"
     gdf_df_fname = tmp_path / "gdf_df_2.csv"

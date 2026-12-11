@@ -547,6 +547,9 @@ def _process_col(
                 "cannot convert input with unit 'ns'"
             )
         if format is None and col.dtype == np.dtype("int64"):
+            if col.offset:
+                # set_mask interprets bits from the column's physical offset.
+                col = col.copy()
             valid = (col != np.iinfo(np.int64).min).fillna(False)
             col = col.set_mask(*valid.as_mask())
         if unit in ("W", "D", "h", "m"):
@@ -584,8 +587,8 @@ def _process_col(
             # regardless of `unit`/`format`; mirror that here without
             # routing through the int/float path (which would land on
             # the [ns]/[us] defaults).
-            return col.astype(np.dtype("datetime64[s]"))
-        if unit not in (None, "ns"):
+            col = col.astype(np.dtype("datetime64[s]"))
+        elif unit not in (None, "ns"):
             try:
                 col = col.astype(np.dtype(np.int64))
             except ValueError:

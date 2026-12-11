@@ -1412,9 +1412,12 @@ class DatetimeTZColumn(DatetimeColumn):
                 pa.timestamp(self.time_unit, tz)  # type: ignore[call-overload]
             )
         else:
-            target_dtype = get_compatible_timezone(
-                pd.DatetimeTZDtype(self.time_unit, tz)
-            )
+            target_dtype = pd.DatetimeTZDtype(self.time_unit, tz)
+            if (
+                target_dtype.tz is not datetime.timezone.utc
+                or not cudf.get_option("mode.pandas_compatible")
+            ):
+                target_dtype = get_compatible_timezone(target_dtype)
         return cast(
             "DatetimeTZColumn",
             ColumnBase.create(self.plc_column, target_dtype),

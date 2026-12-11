@@ -6,6 +6,7 @@ import pytest
 
 import cudf
 from cudf.pandas import LOADED
+from cudf.pandas.fast_slow_proxy import NotImplementedFallbackError
 from cudf.testing import assert_eq
 
 if not LOADED:
@@ -88,3 +89,12 @@ def test_categories_from_named_series_can_rename_inplace():
     pd.testing.assert_series_equal(
         pd.Series(expected_cat), pd.Series(actual_cat._fsproxy_slow)
     )
+
+
+def test_strict_rename_preserves_shared_owner(monkeypatch):
+    cat = xpd.Categorical.from_codes([0, 1], categories=_index("base"))
+    index = cat.categories
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    with pytest.raises(NotImplementedFallbackError, match="rename"):
+        index.rename("after", inplace=True)
+    assert cat._fsproxy_wrapped.categories.name == "before"

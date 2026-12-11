@@ -1958,16 +1958,18 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         self,
         fill_value: ScalarLike | ColumnLike,
         method: plc.replace.ReplacePolicy | None = None,
+        *,
+        include_nan: bool = True,
     ) -> Self:
         """
         Fill null values with ``value``. Supports .fillna, .bfill, .ffill.
 
-        Returns a copy with null filled.
+        Set include_nan=False to fill only masked values.
         """
-        preserve_nan = self.dtype.kind == "f" and distinguish_arrow_nan(
-            self.dtype
+        include_nan = include_nan and not (
+            self.dtype.kind == "f" and distinguish_arrow_nan(self.dtype)
         )
-        if not self.has_nulls(include_nan=not preserve_nan):
+        if not self.has_nulls(include_nan=include_nan):
             return self.copy()
         elif method is None:
             if (
@@ -1999,7 +2001,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         if fill_value and method:
             raise ValueError("Cannot specify both 'value' and 'method'.")
 
-        input_col = self if preserve_nan else self.nans_to_nulls()
+        input_col = self.nans_to_nulls() if include_nan else self
 
         with self.access(mode="read", scope="internal"):
             plc_replace: plc.replace.ReplacePolicy | plc.Scalar | plc.Column

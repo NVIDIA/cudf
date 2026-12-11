@@ -1104,9 +1104,9 @@ class DatetimeColumn(TemporalBaseColumn):
         )
         is_arrow = isinstance(self.dtype, pd.ArrowDtype)
         if str(tz) == "UTC":
-            dtype = pd.DatetimeTZDtype(
-                self.time_unit, zoneinfo.ZoneInfo("UTC")
-            )
+            dtype = pd.DatetimeTZDtype(self.time_unit, tz)
+            if not cudf.get_option("mode.pandas_compatible"):
+                dtype = get_compatible_timezone(dtype)
             if is_arrow:
                 dtype = pd.ArrowDtype(pa.timestamp(self.time_unit, tz))  # type: ignore[call-overload]
             return cast(

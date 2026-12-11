@@ -1072,7 +1072,12 @@ class Index(SingleColumnFrame):
             if not len(other):
                 lhs, rhs = rhs, lhs
 
-            return lhs._get_reconciled_name_object(rhs).astype(common_dtype)
+            result = lhs._get_reconciled_name_object(rhs)
+            return (
+                result
+                if result.dtype == common_dtype
+                else result.astype(common_dtype)
+            )
 
         res_name = _get_result_name(self.name, other.name)
 
@@ -3745,6 +3750,8 @@ class DatetimeIndex(Index):
 
     def __getitem__(self, index):
         value = super().__getitem__(index)
+        if isinstance(index, slice) and self._freq is not None:
+            value._freq = self._freq * (index.step or 1)
         if isinstance(value, np.datetime64):
             return pd.Timestamp(value)
         return value

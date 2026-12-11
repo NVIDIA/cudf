@@ -64,7 +64,7 @@ def test_utc_boundary_round_trip(ticks, zone, unit):
     values = np.array([ticks], dtype="int64").view(f"M8[{unit}]")
     with cudf.option_context("mode.pandas_compatible", True):
         localized = cudf.DatetimeIndex(values).tz_localize(zone)
-        assert str(localized.tz) == zone
+        assert localized.tz == pd.DatetimeTZDtype(unit, zone).tz
         actual = localized.tz_localize(None)
     np.testing.assert_array_equal(actual._column.to_numpy(), values)
 
@@ -93,3 +93,20 @@ def test_datetimeindex_explicit_timezone_none():
     pd.testing.assert_index_equal(
         cudf.DatetimeIndex(source).to_pandas(), source
     )
+
+
+@pytest.mark.parametrize("empty_first", [False, True])
+def test_empty_intersection_retains_empty_frequency(empty_first):
+    index = pd.date_range("2024-01-01", periods=4, freq="min", tz="UTC")
+    empty = index[::2][:0]
+    left, right = (empty, index) if empty_first else (index, empty)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.date_range("2024-01-01", periods=4, freq="min", tz="UTC")
+        empty_actual = actual[::2][:0]
+        result = (
+            empty_actual.intersection(actual)
+            if empty_first
+            else actual.intersection(empty_actual)
+        )
+    assert_eq(left.intersection(right), result)
+    assert result.freq == empty.freq

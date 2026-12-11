@@ -4566,7 +4566,11 @@ class MapFunction(IR):
             index = df.column_names.index(to_explode)
             subset = df.column_names_set - {to_explode}
             # libcudf's outer explode emits one row for every empty or null
-            # list. Filter only the parent lists Polars wants to drop.
+            # list, and its explode drops null lists but keeps empty ones.
+            # Neither can drop empty lists and keep null lists, as Polars does
+            # by default, so filter the parent lists Polars wants to drop first.
+            # https://github.com/NVIDIA/cudf/issues/26036 asks for options in
+            # libcudf that would avoid this copy.
             if not empty_as_null or not keep_nulls:
                 lists = df.column_map[to_explode].obj
                 bool_dtype = DataType(pl.Boolean())

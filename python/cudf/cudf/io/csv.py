@@ -18,6 +18,8 @@ import pylibcudf as plc
 from cudf.api.types import is_scalar
 from cudf.core._compat import PANDAS_GE_31
 from cudf.core.column import access_columns
+from cudf.core.column.categorical import CategoricalColumn
+from cudf.core.column.datetime import DatetimeTZColumn
 from cudf.core.dataframe import DataFrame
 from cudf.core.dtypes import (
     CategoricalDtype,
@@ -861,6 +863,18 @@ def to_csv(
     if any(
         isinstance(dtype, CategoricalDtype) for _, dtype in df._dtypes
     ) or isinstance(df.index, CategoricalIndex):
+        if get_option("mode.pandas_compatible"):
+            output_columns = df._columns
+            if index and isinstance(df.index, CategoricalIndex):
+                output_columns = (*output_columns, df.index._column)
+            if any(
+                isinstance(col, CategoricalColumn)
+                and isinstance(col.categories, DatetimeTZColumn)
+                for col in output_columns
+            ):
+                raise NotImplementedError(
+                    "Timezone-aware categorical CSV formatting requires pandas"
+                )
         df = df.copy(deep=False)
         for col_name, col in df._column_labels_and_values:
             if isinstance(col.dtype, CategoricalDtype):

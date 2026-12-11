@@ -5948,6 +5948,32 @@ def test_pyarrow_empty_columns_create_dataset_from_writer_option(
     )
 
 
+@pytest.mark.parametrize("dataset", [False, True])
+@pytest.mark.parametrize("multi", [False, True])
+@pytest.mark.parametrize(
+    "dtype, label", [("int64", 2**53 + 1), ("uint64", 2**64 - 1)]
+)
+def test_pyarrow_empty_columns_preserve_nullable_integer_index(
+    tmp_path, dataset, multi, dtype, label
+):
+    integer_index = cudf.Index([label, None], dtype=dtype, name="row")
+    rows = (
+        cudf.MultiIndex.from_arrays(
+            [integer_index, ["a", "b"]], names=["row", "key"]
+        )
+        if multi
+        else integer_index
+    )
+    frame = cudf.DataFrame(index=rows)
+    path = tmp_path / "output"
+    options = {"basename_template": "part-{i}.parquet"} if dataset else {}
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame.to_parquet(path, engine="pyarrow", **options)
+    stored = pq.read_table(path).column("row")
+    assert stored.type == pa.from_numpy_dtype(dtype)
+    assert stored.to_pylist() == [label, None]
+
+
 def test_pyarrow_empty_columns_dataset_options_on_remote_filesystem(tmp_path):
     import fsspec
 

@@ -45,6 +45,7 @@ from cudf.core.multiindex import MultiIndex
 from cudf.core.reshape import concat
 from cudf.options import get_option
 from cudf.utils import ioutils
+from cudf.utils.dtypes import np_dtypes_to_pandas_dtypes
 from cudf.utils.performance_tracking import _performance_tracking
 
 if TYPE_CHECKING:
@@ -1599,6 +1600,26 @@ def _read_parquet(
         )
 
 
+def _empty_frame_to_pandas_for_parquet(df: DataFrame) -> pd.DataFrame:
+    row_index = df.index
+    if not isinstance(row_index, RangeIndex):
+        # NumPy integers with nulls pass through float64 on conversion to
+        # pandas, which can round index labels before Arrow sees them.
+        nullable_levels = {
+            name: col.astype(np_dtypes_to_pandas_dtypes[col.dtype])
+            for name, col in row_index._data.items()
+            if isinstance(col.dtype, np.dtype)
+            and col.dtype.kind in "iu"
+            and col.null_count
+        }
+        if nullable_levels:
+            df = df.copy(deep=False)
+            df.index = row_index._from_data_like_self(
+                dict(row_index._data) | nullable_levels
+            )
+    return df.to_pandas()
+
+
 @ioutils.doc_to_parquet()
 @_performance_tracking
 def to_parquet(
@@ -1781,7 +1802,7 @@ def to_parquet(
                 # Dataset output needs physical index fields for the row count
                 # and for any partition key supplied by the index.
                 index = True
-            return df.to_pandas().to_parquet(
+            return _empty_frame_to_pandas_for_parquet(df).to_parquet(
                 path,
                 engine=engine,
                 compression=compression,
@@ -1820,7 +1841,7 @@ def to_parquet(
             # pandas uses partition_cols to select a dataset writer, but
             # Arrow also allows its own partitioning object instead.
             pa_table = pa.Table.from_pandas(
-                df.to_pandas(),
+                _empty_frame_to_pandas_for_parquet(df),
                 schema=kwargs.pop("schema", None),
                 preserve_index=True if index is None else index,
             )

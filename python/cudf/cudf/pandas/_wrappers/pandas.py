@@ -1735,10 +1735,13 @@ RollingGroupBy = make_intermediate_proxy_type(
 )
 
 
+_PandasIlocIndexer = type(pd.DataFrame().iloc)
+
+
 def _set_dataframe_iloc_item(method, indexer, key, value):
     if (
         PANDAS_GE_31
-        and isinstance(indexer, pd.core.indexing._iLocIndexer)
+        and isinstance(indexer, _PandasIlocIndexer)
         and isinstance(key, tuple)
     ):
         # pandas needs explicit sequences to select a rectangle when falling
@@ -1750,7 +1753,7 @@ def _set_dataframe_iloc_item(method, indexer, key, value):
 
 
 @functools.wraps(
-    pd.core.indexing._iLocIndexer.__setitem__, assigned=("__name__", "__doc__")
+    _PandasIlocIndexer.__setitem__, assigned=("__name__", "__doc__")
 )
 def _DataFrameIlocIndexer__setitem__(self, key, value):
     method = _FastSlowAttribute("__setitem__").__get__(None, type(self))
@@ -1762,13 +1765,13 @@ def _DataFrameIlocIndexer__setitem__(self, key, value):
 _SeriesIlocIndexer = make_intermediate_proxy_type(
     "_SeriesIlocIndexer",
     cudf.core.series._SeriesIlocIndexer,
-    pd.core.indexing._iLocIndexer,
+    _PandasIlocIndexer,
 )
 
 _DataFrameIlocIndexer = make_intermediate_proxy_type(
     "_SeriesIlocIndexer",
     cudf.core.dataframe._DataFrameIlocIndexer,
-    pd.core.indexing._iLocIndexer,
+    _PandasIlocIndexer,
     additional_attributes={"__setitem__": _DataFrameIlocIndexer__setitem__},
 )
 

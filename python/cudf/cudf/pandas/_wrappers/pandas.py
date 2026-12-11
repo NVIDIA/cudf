@@ -315,10 +315,66 @@ def _slow_to_fast_dataframe(slow):
     return cudf.from_pandas(slow)
 
 
-def _dataframe_from_arrow(data):
+def _frame_as_gpu_object(self):
+    if self._fsproxy_state is _State.SLOW:
+        source = self._fsproxy_wrapped
+        if isinstance(source, pd.Series):
+            dtype = source.dtype
+            native = (
+                dtype.newbyteorder("=")
+                if isinstance(dtype, np.dtype) and not dtype.isnative
+                else None
+            )
+        else:
+            native = {
+                name: dtype.newbyteorder("=")
+                for name, dtype in source.dtypes.items()
+                if isinstance(dtype, np.dtype) and not dtype.isnative
+            }
+        if native:
+            # An explicit handoff may normalize storage. Keep the pandas
+            # proxy's original dtypes for subsequent pandas operations.
+            return cudf.from_pandas(source.astype(native))
+    return self._fsproxy_slow_to_fast()
+
+
+def _supports_arrow_index_metadata(data, metadata):
+    axes = metadata.get("column_indexes", [])
+    columns = metadata.get("columns", [])
+    index = metadata.get("index_columns", [])
     if (
-        not isinstance(data, pa.Table)
-        or data.schema.pandas_metadata is not None
+        metadata.get("attributes")
+        or len(axes) != 1
+        or axes[0].get("pandas_type") != "unicode"
+        or len(columns) != data.num_columns
+        or len(index) > 1
+    ):
+        return False
+    for col, field, info in zip(
+        data.columns, data.schema, columns, strict=True
+    ):
+        # cuDF can restore a native numeric frame with a range or numeric
+        # index. Other metadata can request extension dtypes or rename axes.
+        if (
+            not (
+                pa.types.is_integer(col.type) or pa.types.is_floating(col.type)
+            )
+            or info.get("numpy_type")
+            != np.dtype(col.type.to_pandas_dtype()).name
+            or info.get("field_name") != field.name
+            or info.get("name") != field.name
+            and not (info.get("name") is None and index == [field.name])
+            or index == [field.name]
+            and col.null_count
+        ):
+            return False
+    return True
+
+
+def _dataframe_from_arrow(data):
+    if not isinstance(data, pa.Table) or (
+        (metadata := data.schema.pandas_metadata) is not None
+        and not _supports_arrow_index_metadata(data, metadata)
     ):
         raise NotImplementedError(
             "Arrow conversion requires pandas schema handling"
@@ -359,6 +415,7 @@ DataFrame = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=_slow_to_fast_dataframe,
     additional_attributes={
+        "as_gpu_object": _frame_as_gpu_object,
         "__array__": array_method,
         "__dir__": _DataFrame__dir__,
         "__arrow_c_stream__": _FastSlowAttribute("__arrow_c_stream__"),
@@ -458,6 +515,7 @@ Series = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=_slow_to_fast_series,
     additional_attributes={
+        "as_gpu_object": _frame_as_gpu_object,
         "__array__": array_method,
         "__array_function__": array_function_method,
         "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),

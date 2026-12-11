@@ -35,8 +35,10 @@ def test_non_native_byteorder_constructor(dtype, box):
     expected = construct(pd)
     actual = construct(xpd)
     assert_eq(actual._fsproxy_slow, expected)
-    with pytest.raises(AttributeError, match="Non-native byte-order"):
-        actual.as_gpu_object()
+    assert_eq(
+        actual.as_gpu_object(),
+        expected.astype(np.dtype(dtype).newbyteorder("=")),
+    )
     selected = actual if box == "series" else actual["a"]
     expected_selected = expected if box == "series" else expected["a"]
     assert selected.dtype == expected_selected.dtype
@@ -181,3 +183,73 @@ def test_frame_projection_skips_non_native_series(
         actual = xpd.DataFrame(source, index=index, columns=columns)
         assert actual._fsproxy_state is _State.FAST
     assert_eq(actual._fsproxy_slow, expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
+@pytest.mark.parametrize(
+    "index",
+    [
+        pd.RangeIndex(6, 10, 2, name="rows"),
+        pd.Index([9, 3], name="rows"),
+        pd.Index([9, 3]),
+    ],
+)
+def test_from_arrow_numeric_index_metadata(index, monkeypatch):
+    with disable_module_accelerator():
+        source = pd.DataFrame({"value": [1.5, 2.5]}, index=index)
+        source.columns.name = "columns"
+        table = pa.Table.from_pandas(source)
+        expected = pd.DataFrame.from_arrow(data=table)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    actual = xpd.DataFrame.from_arrow(data=table)
+    assert actual._fsproxy_state is _State.FAST
+    with disable_module_accelerator():
+        pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
+@pytest.mark.parametrize(
+    "source",
+    [
+        pd.DataFrame({"a": pd.array([1, None], dtype="Int64")}),
+        pd.DataFrame({4: [1, 2]}),
+    ],
+)
+def test_from_arrow_requires_metadata_conversion(source, monkeypatch):
+    with disable_module_accelerator():
+        table = pa.Table.from_pandas(source)
+        expected = pd.DataFrame.from_arrow(table)
+    actual = xpd.DataFrame.from_arrow(table)
+    assert actual._fsproxy_state is _State.SLOW
+    with disable_module_accelerator():
+        pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    with pytest.raises(NotImplementedFallbackError, match="schema handling"):
+        xpd.DataFrame.from_arrow(table)
+
+
+@pytest.mark.parametrize("convert", ["as_gpu_object", "from_pandas"])
+def test_non_native_frame_explicit_gpu_handoff(convert):
+    import cudf
+
+    source = pd.DataFrame(
+        {
+            "foreign": np.array([1, 256], dtype=">i4"),
+            "native": [5, 8],
+        },
+        index=[8, 2],
+    )
+    frame = xpd.DataFrame(source)
+    assert frame._fsproxy_state is _State.SLOW
+    actual = (
+        frame.as_gpu_object()
+        if convert == "as_gpu_object"
+        else cudf.from_pandas(frame)
+    )
+    assert isinstance(actual, cudf.DataFrame)
+    with disable_module_accelerator():
+        pd.testing.assert_frame_equal(
+            actual.to_pandas(), source.astype({"foreign": "=i4"})
+        )
+        pd.testing.assert_frame_equal(frame._fsproxy_slow, source)
+    assert frame._fsproxy_state is _State.SLOW

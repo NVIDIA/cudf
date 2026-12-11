@@ -39,3 +39,16 @@ def test_tz_convert_frequency(target, periods, freq):
 def test_tz_convert_naive_typeerror():
     with pytest.raises(TypeError, match="Cannot convert tz-naive timestamps"):
         cudf.date_range("2020", periods=2, freq="D").tz_convert(None)
+
+
+def test_fall_back_range_keeps_both_instants_after_accessing_hour():
+    kwargs = {
+        "start": "2024-11-03 00:30",
+        "periods": 5,
+        "freq": "h",
+        "tz": "US/Eastern",
+    }
+    expected = pd.date_range(**kwargs)
+    actual = cudf.date_range(**kwargs)
+    assert actual.hour.to_numpy().tolist() == [0, 1, 1, 2, 3]
+    pd.testing.assert_index_equal(actual.to_pandas(), expected)

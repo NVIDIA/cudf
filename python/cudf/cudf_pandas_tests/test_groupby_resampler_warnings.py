@@ -98,3 +98,29 @@ def test_resampler_tuple_boolean_labels(rows, freq, error):
         for module in (pd, xpd):
             with pytest.raises(error):
                 select(module)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="tuple selection on a resampler")
+def test_resampler_tuple_missing_column_labels():
+    for module in (pd, xpd):
+        source = module.DataFrame(
+            {"a": [1, 2]}, index=module.date_range("2024-01-01", periods=2)
+        )
+        with (
+            pytest.warns(pd.errors.Pandas4Warning, match="tuple"),
+            pytest.raises(KeyError, match="Columns not found"),
+        ):
+            source.resample("2D")[(True, True)]
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="tuple selection on a resampler")
+def test_series_resampler_tuple_is_not_column_selection():
+    for module in (pd, xpd):
+        index = module.date_range("2024-01-01", periods=2)
+        with (
+            pytest.warns(pd.errors.Pandas4Warning, match="tuple"),
+            pytest.raises(AttributeError, match="columns"),
+        ):
+            module.Series([1, 2], index=index).resample("1D")[
+                (index[1], index[0])
+            ]

@@ -1059,10 +1059,15 @@ def test_moments_axis_none_uses_original_values(method, mixed, skipna):
 
 
 @pytest.mark.parametrize("method", ["skew", "kurtosis"])
-def test_whole_frame_moments_mixed_bool_numeric(method):
+@pytest.mark.parametrize("skipna", [True, False])
+def test_whole_frame_moments_mixed_bool_numeric(method, skipna):
     frame = pd.DataFrame(
-        {"flag": [True, True, False, True], "value": [0.1, 2.0, 4.0, 7.0]}
+        {"flag": [True, True, False, True], "value": [0.1, np.nan, 4.0, 7.0]}
     )
     with cudf.option_context("mode.pandas_compatible", True):
-        result = getattr(cudf.from_pandas(frame), method)(axis=None)
-    np.testing.assert_allclose(result, getattr(frame, method)(axis=None))
+        result = getattr(cudf.from_pandas(frame, nan_as_null=True), method)(
+            axis=None, skipna=skipna
+        )
+    np.testing.assert_allclose(
+        result, getattr(frame, method)(axis=None, skipna=skipna)
+    )

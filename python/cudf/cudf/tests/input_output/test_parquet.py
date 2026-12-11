@@ -6017,6 +6017,36 @@ def test_pyarrow_empty_columns_dataset_options_on_remote_filesystem(tmp_path):
     )
 
 
+@pytest.mark.parametrize("chained", [False, True])
+@pytest.mark.parametrize(
+    "storage_options", [None, {"skip_instance_cache": True}]
+)
+def test_pyarrow_literal_dataset_root(tmp_path, chained, storage_options):
+    import fsspec
+
+    root = f"/{tmp_path.name}/batch-*"
+    url = f"memory://{root}"
+    if chained:
+        url = f"simplecache::{url}"
+    fs = fsspec.filesystem("memory")
+    for value in [0, 1]:
+        frame = cudf.DataFrame(
+            {"value": [value]}, index=cudf.RangeIndex(10 + value, 11 + value)
+        )
+        frame.to_parquet(
+            url,
+            engine="pyarrow",
+            basename_template=f"batch{value}-{{i}}.parquet",
+            storage_options=storage_options,
+        )
+    assert not fs.exists(root.replace("*", "0"))
+    for value in [0, 1]:
+        with fs.open(f"{root}/batch{value}-0.parquet", "rb") as f:
+            fragment = pq.ParquetFile(f).read().to_pandas()
+        assert fragment.index.tolist() == [10 + value]
+        assert fragment["value"].tolist() == [value]
+
+
 def test_pyarrow_empty_columns_shared_schema_writes_file(tmp_path):
     path = tmp_path / "empty.parquet"
     frame = pd.DataFrame(index=pd.RangeIndex(3, name="row"))

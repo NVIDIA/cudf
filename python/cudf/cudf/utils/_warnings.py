@@ -22,6 +22,20 @@ _pending_deprecations: ContextVar[list[str] | None] = ContextVar(
 )
 
 
+_delivered_deprecations: ContextVar[list[str] | None] = ContextVar(
+    "_delivered_deprecations", default=None
+)
+
+
+@contextmanager
+def _skip_delivered_deprecations(messages: list[str]):
+    token = _delivered_deprecations.set(messages.copy())
+    try:
+        yield
+    finally:
+        _delivered_deprecations.reset(token)
+
+
 @contextmanager
 def _defer_pandas_31_deprecations():
     messages: list[str] = []
@@ -34,6 +48,10 @@ def _defer_pandas_31_deprecations():
 
 def _warn_pandas_31_deprecation(message: str) -> None:
     if PANDAS_GE_31:
+        delivered = _delivered_deprecations.get()
+        if delivered is not None and message in delivered:
+            delivered.remove(message)
+            return
         if (pending := _pending_deprecations.get()) is not None:
             pending.append(message)
             return

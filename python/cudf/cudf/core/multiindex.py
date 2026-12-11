@@ -2333,7 +2333,6 @@ class MultiIndex(Index):
         is_sorted = (
             self.is_monotonic_increasing or self.is_monotonic_decreasing
         )
-        is_unique = self.is_unique
         key = (key,) if not isinstance(key, tuple) else key
 
         # Handle partial key search. If length of `key` is less than `nlevels`,
@@ -2354,7 +2353,9 @@ class MultiIndex(Index):
         if lower_bound == upper_bound:
             raise KeyError(key)
 
-        scalar_key = len(key) == self.nlevels if PANDAS_GE_31 else is_unique
+        scalar_key = (
+            len(key) == self.nlevels if PANDAS_GE_31 else self.is_unique
+        )
         if scalar_key and lower_bound + 1 == upper_bound:
             # Indices are unique (Pandas constraint), search result is unique,
             # return int.

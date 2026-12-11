@@ -290,9 +290,19 @@ class _FrameIndexer:
     def _index_with_new_label(self, label):
         idx = self._frame.index
         if isinstance(idx, RangeIndex):
+            if isinstance(label, bool):
+                raise KeyError(
+                    "cannot use a single bool to index into setitem"
+                )
+            if isinstance(label, np.bool_):
+                if not len(idx):
+                    return cudf.Index([label], name=idx.name)
+                raise MixedTypeError(
+                    "Boolean and integer index labels require object storage"
+                )
             if (
                 len(idx) > 0
-                and isinstance(label, int)
+                and is_integer(label)
                 and label == idx[-1] + idx.step
             ):
                 return cudf.RangeIndex(

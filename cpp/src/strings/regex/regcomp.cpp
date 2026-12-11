@@ -195,32 +195,62 @@ class regex_parser {
    * in `in_chr`.
    *
    * @param in_chr The first character of the octal pattern
-   * @return The resulting character
+   * @return The resulting character encoded as UTF-8
    */
   char32_t handle_octal(char32_t in_chr)
   {
-    auto out_chr = in_chr - '0';
-    auto c       = *_expr_ptr;
-    auto digits  = 1;
+    uint32_t out_chr = in_chr - '0';
+    auto c           = *_expr_ptr;
+    auto digits      = 1;
     while ((c >= '0') && (c <= '7') && (digits < 3)) {
       out_chr = (out_chr * 8) | (c - '0');
       c       = *(++_expr_ptr);
       ++digits;
     }
-    return out_chr;
+    return codepoint_to_utf8(out_chr);
   }
 
   /**
    * @brief Parses 2 hex characters at the current expression position
    * to return the represented character
    *
-   * @return The resulting character
+   * @return The resulting character encoded as UTF-8
    */
   char32_t handle_hex()
   {
+    auto const is_hex_digit = [](char32_t c) {
+      return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    };
+    // checking each digit in order also stops at the pattern's null terminator
+    CUDF_EXPECTS(is_hex_digit(_expr_ptr[0]) && is_hex_digit(_expr_ptr[1]),
+                 "invalid regex pattern: incomplete hex escape at position " +
+                   std::to_string(_expr_ptr - _pattern_begin - 2));
     std::string hex(1, static_cast<char>(*_expr_ptr++));
     hex.append(1, static_cast<char>(*_expr_ptr++));
-    return static_cast<char32_t>(std::stol(hex, nullptr, 16));  // 16 = hex
+    return codepoint_to_utf8(static_cast<uint32_t>(std::stoul(hex, nullptr, 16)));  // 16 = hex
+  }
+
+  /**
+   * @brief Returns the character for an escaped single character inside a class `[...]`
+   *
+   * The class escapes `\w`, `\s`, `\d` and their negations are handled by the caller.
+   *
+   * @param chr The character after the backslash
+   * @return The resulting character
+   */
+  char32_t cclass_escape(char32_t chr)
+  {
+    switch (chr) {
+      case 'n': return '\n';
+      case 'r': return '\r';
+      case 't': return '\t';
+      case 'a': return 0x07;
+      case 'b': return 0x08;
+      case 'f': return 0x0C;
+      case '0' ... '7': return handle_octal(chr);
+      case 'x': return handle_hex();
+      default: return chr;
+    }
   }
 
   /**
@@ -236,7 +266,13 @@ class regex_parser {
 
     auto c = *_expr_ptr++;
     if (c == '\\') {
-      c = *_expr_ptr++;
+      c = *_expr_ptr;
+      // a trailing backslash must not move past the null terminator
+      if (c == 0) {
+        _lex_done = true;
+      } else {
+        ++_expr_ptr;
+      }
       return {true, c};
     }
 
@@ -348,23 +384,9 @@ class regex_parser {
     auto count_char = 0;
     while (true) {
       count_char++;
-      if (chr == 0) { return 0; }  // malformed '[]'
+      CUDF_EXPECTS(chr != 0, "invalid regex pattern: unterminated character class");
       if (is_quoted) {
         switch (chr) {
-          case 'n': chr = '\n'; break;
-          case 'r': chr = '\r'; break;
-          case 't': chr = '\t'; break;
-          case 'a': chr = 0x07; break;
-          case 'b': chr = 0x08; break;
-          case 'f': chr = 0x0C; break;
-          case '0' ... '7': {
-            chr = handle_octal(chr);
-            break;
-          }
-          case 'x': {
-            chr = handle_hex();
-            break;
-          }
           case 'w':
           case 'W':
             if (is_ascii(_flags)) {
@@ -392,6 +414,7 @@ class regex_parser {
             }
             std::tie(is_quoted, chr) = next_char();
             continue;
+          default: chr = cclass_escape(chr); break;
         }
       }
       if (!is_quoted && chr == ']' && count_char > 1) { break; }  // done
@@ -402,12 +425,14 @@ class regex_parser {
       // and treats the '-' as a literal value in this cclass in this case.
       if (!is_quoted && chr == '-' && !literals.empty()) {
         auto [q, n_chr] = next_char();
-        if (n_chr == 0) { return 0; }  // malformed: '[x-'
-        if (!q && n_chr == ']') {      // handles: '[x-]'
+        CUDF_EXPECTS(n_chr != 0, "invalid regex pattern: unterminated character class");
+        if (!q && n_chr == ']') {  // handles: '[x-]'
           literals.push_back(chr);
           literals.push_back(0);
           break;
         }
+        // an escaped range end such as in `[\x00-\x1f]` is a single character
+        if (q) { n_chr = cclass_escape(n_chr); }
         if (0 == literals.back()) {
           literals.back() = n_chr;  // normal case: '[a-z]' update end-range character
         } else {
@@ -521,6 +546,25 @@ class regex_parser {
     if (pending || (*ptr != ')' && *ptr != ':')) { return {}; }
     _expr_ptr = ptr + 1;
     return {static_cast<regex_flags>(on), static_cast<regex_flags>(off), *ptr};
+  }
+
+  /**
+   * @brief Returns the item type for the literal character `chr`
+   *
+   * With IGNORECASE, a character with an opposite case becomes a class of both cases.
+   */
+  int32_t literal_char(char32_t chr)
+  {
+    if (is_ignorecase(_flags)) {
+      auto const swap_chr = swap_case(chr);
+      if (swap_chr != chr) {
+        _cclass_id =
+          _prog.add_class(reclass{0, {reclass_range{chr, chr}, reclass_range{swap_chr, swap_chr}}});
+        return CCLASS;
+      }
+    }
+    _chr = chr;
+    return CHAR;
   }
 
   int32_t lex()
@@ -656,8 +700,7 @@ class regex_parser {
                     std::to_string(_expr_ptr - _pattern_begin - 1));
         }
       }  // end-switch
-      _chr = chr;
-      return CHAR;
+      return literal_char(chr);
     }
 
     // handle regex characters
@@ -682,10 +725,12 @@ class regex_parser {
                                                          : static_cast<int32_t>(LBRA);
       }
       case ')':
-        if (!_flags_stack.empty()) {
-          _flags = _flags_stack.top();
-          _flags_stack.pop();
-        }
+        // every '(' that opens a group pushes onto _flags_stack
+        CUDF_EXPECTS(!_flags_stack.empty(),
+                     "invalid regex pattern: unmatched right parenthesis at position " +
+                       std::to_string(_expr_ptr - _pattern_begin - 1));
+        _flags = _flags_stack.top();
+        _flags_stack.pop();
         return RBRA;
       case '^': {
         if (is_ext_newline(_flags)) {
@@ -711,14 +756,7 @@ class regex_parser {
     }
 
     if (std::ranges::find(quantifiers, static_cast<char>(chr)) == quantifiers.end()) {
-      if (is_ignorecase(_flags)) {
-        auto const swap_chr = swap_case(chr);
-        _cclass_id =
-          _prog.add_class(reclass{0, {reclass_range{chr, chr}, reclass_range{swap_chr, swap_chr}}});
-        return CCLASS;
-      }
-      _chr = chr;
-      return CHAR;
+      return literal_char(chr);
     }
 
     // handle alternation instruction; an alternative may be empty (e.g. `|a`)
@@ -787,21 +825,17 @@ class regex_parser {
         return PLUS;
       case '{':  // counted repetition: {n,m}
       {
-        if (!std::isdigit(*_expr_ptr)) { break; }
+        // std::isdigit is undefined for values outside of unsigned char (e.g. UTF-8 characters)
+        auto const is_digit = [](char32_t c) { return c >= '0' && c <= '9'; };
+        if (!is_digit(*_expr_ptr)) { break; }
 
-        // transform char32 to char until null, delimiter, non-digit or end is reached;
+        // transform char32 digits to char until a non-digit (including null) or end is reached;
         // returns the number of chars read/transformed
-        auto transform_until = [](char32_t const* input,
-                                  char32_t const* end,
-                                  char* output,
-                                  std::string_view const delimiters) -> int32_t {
+        auto transform_digits =
+          [is_digit](char32_t const* input, char32_t const* end, char* output) -> int32_t {
           int32_t count = 0;
-          while (*input != 0 && input < end) {
-            auto const ch = static_cast<char>(*input++);
-            // if ch not a digit or ch is a delimiter, we are done
-            if (!std::isdigit(ch) || delimiters.find(ch) != delimiters.npos) { break; }
-            output[count] = ch;
-            ++count;
+          while (input < end && is_digit(*input)) {
+            output[count++] = static_cast<char>(*input++);
           }
           output[count] = 0;  // null-terminate (for the atoi call)
           return count;
@@ -812,7 +846,7 @@ class regex_parser {
         std::array<char, max_read + 1> buffer = {0};  //(max_read + 1);
 
         // get left-side (n) value => min_count
-        auto bytes_read = transform_until(_expr_ptr, _expr_ptr + max_read, buffer.data(), "},");
+        auto bytes_read = transform_digits(_expr_ptr, _expr_ptr + max_read, buffer.data());
         if (_expr_ptr[bytes_read] != '}' && _expr_ptr[bytes_read] != ',') {
           break;  // re-interpret as CHAR
         }
@@ -828,7 +862,7 @@ class regex_parser {
         // get optional right-side (m) value => max_count
         _max_count = _min_count;
         if (*_expr_ptr++ == ',') {
-          bytes_read = transform_until(_expr_ptr, _expr_ptr + max_read, buffer.data(), "}");
+          bytes_read = transform_digits(_expr_ptr, _expr_ptr + max_read, buffer.data());
           if (_expr_ptr[bytes_read] != '}') {
             _expr_ptr = expr_ptr_save;  // abort, rollback and
             break;                      // re-interpret as CHAR
@@ -871,6 +905,7 @@ class regex_parser {
           lbra_stack.push(out.size() - 1);
           repeat_start_index = -1;
         } else if (item.type == RBRA) {
+          CUDF_EXPECTS(!lbra_stack.empty(), "invalid regex pattern: unmatched right parenthesis");
           repeat_start_index = lbra_stack.top();
           lbra_stack.pop();
         } else if ((item.type & ITEM_MASK) != OPERATOR_MASK) {
@@ -1108,9 +1143,8 @@ class regex_compiler {
 
   void handle_operator(int token, int subid = 0)
   {
-    if (token == RBRA && --_bracket_count < 0) {
-      // unmatched right paren
-      return;
+    if (token == RBRA) {
+      CUDF_EXPECTS(--_bracket_count >= 0, "invalid regex pattern: unmatched right parenthesis");
     }
     if (token == LBRA) {
       _bracket_count++;

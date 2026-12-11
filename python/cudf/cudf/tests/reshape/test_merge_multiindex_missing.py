@@ -94,5 +94,4 @@ def test_mixed_merge_with_empty_column_keys(index_side, how, size):
     actual = cudf.from_pandas(left).merge(
         cudf.from_pandas(right), how=how, **kwargs
     )
-    assert_eq(expected.index, actual.index)
-    assert actual.index.names == expected.index.names
+    assert_eq(expected, actual)

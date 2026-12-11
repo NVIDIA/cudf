@@ -309,6 +309,13 @@ def _groupby_fast_rejection(*args, **kwargs):
     return None
 
 
+def _categorical_setitem_fast_rejection(*args, **kwargs):
+    # The categorical value cannot transfer, so uploading the receiver is wasted.
+    if len(args) == 3 and type(args[2]) is Categorical:
+        return "Fast implementation not available. Falling back to the slow implementation"
+    return None
+
+
 DataFrame = make_final_proxy_type(
     "DataFrame",
     cudf.DataFrame,
@@ -316,6 +323,9 @@ DataFrame = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=cudf.from_pandas,
     additional_attributes={
+        "__setitem__": _FastSlowAttribute(
+            "__setitem__", fast_rejection=_categorical_setitem_fast_rejection
+        ),
         "groupby": _FastSlowAttribute(
             "groupby", fast_rejection=_groupby_fast_rejection
         ),

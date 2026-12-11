@@ -1335,8 +1335,10 @@ class GroupBy(Serializable, Reducible, Scannable):
             grouped_key_cols,
         )
 
+        is_scan = _is_all_scan_aggregate(normalized_aggs)
         has_empty_bins = (
-            isinstance(self.grouping, _ResampleGrouping)
+            not is_scan
+            and isinstance(self.grouping, _ResampleGrouping)
             and get_option("mode.pandas_compatible")
             and len(self.grouping.bin_labels) > len(result_index)
         )
@@ -1544,7 +1546,6 @@ class GroupBy(Serializable, Reducible, Scannable):
 
         result = DataFrame._from_data(data, index=result_index)
 
-        is_scan = _is_all_scan_aggregate(normalized_aggs)
         if self._sort and not is_scan:
             result = result.sort_index()
         else:

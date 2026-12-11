@@ -12,8 +12,6 @@
 #include <cudf/strings/utilities.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
-#include <rmm/device_uvector.hpp>
-
 #include <nvbench/nvbench.cuh>
 
 #include <limits>

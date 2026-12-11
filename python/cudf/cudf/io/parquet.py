@@ -1620,6 +1620,23 @@ def _empty_frame_to_pandas_for_parquet(df: DataFrame) -> pd.DataFrame:
     return df.to_pandas()
 
 
+def _existing_parquet_range_field(path, filesystem, df):
+    import pyarrow.parquet as pq
+
+    schema = pq.ParquetDataset(path, filesystem=filesystem).schema
+    metadata = schema.pandas_metadata
+    legacy = "__index_level_0__"
+    fields = metadata.get("index_columns", []) if metadata else [legacy]
+    if len(fields) == 1 and isinstance(field := fields[0], str):
+        if (
+            field in schema.names
+            and field not in df._data
+            and (field == legacy or field == str(df.index.name))
+        ):
+            return field
+    return None
+
+
 @ioutils.doc_to_parquet()
 @_performance_tracking
 def to_parquet(
@@ -1793,7 +1810,21 @@ def to_parquet(
                 inspect.signature(write_dataset).parameters.keys()
                 - {"data", "base_dir", "format", "file_options", "schema"}
             )
-        if empty_column_frame:
+        physical_range_field = None
+        check_range_layout = (
+            engine == "pyarrow"
+            and isinstance(df.index, RangeIndex)
+            and index is not False
+            and (
+                df._num_columns > 0
+                or (
+                    df.index.name is not None
+                    and not partition_cols
+                    and "partitioning" not in kwargs
+                )
+            )
+        )
+        if empty_column_frame or check_range_layout:
             import pyarrow as pa
             from fsspec.implementations.arrow import ArrowFSWrapper
             from pyarrow.fs import FileSystem, FileType, SubTreeFileSystem
@@ -1821,16 +1852,13 @@ def to_parquet(
                     # Other protocols (e.g. memory://) are handled by fsspec.
                     pass
 
-            named_range = (
-                isinstance(df.index, RangeIndex)
-                and df.index.name is not None
-                and index is not False
-                and not partition_cols
-                and "partitioning" not in kwargs
-            )
             existing_directory = (
-                (partition_cols is None and not use_dataset_writer)
-                or named_range
+                (
+                    empty_column_frame
+                    and partition_cols is None
+                    and not use_dataset_writer
+                )
+                or check_range_layout
             ) and ioutils.is_directory(
                 path,
                 storage_options=storage_options,
@@ -1840,6 +1868,19 @@ def to_parquet(
                     else filesystem
                 ),
             )
+            if check_range_layout and existing_directory:
+                if filesystem is None:
+                    from fsspec.core import url_to_fs
+
+                    filesystem, path = url_to_fs(
+                        path, **(storage_options or {})
+                    )
+                    storage_options = None
+                physical_range_field = _existing_parquet_range_field(
+                    path, filesystem, df
+                )
+
+        if empty_column_frame:
             # A bare existing directory selects an unpartitioned dataset.
             if (
                 existing_directory
@@ -1893,25 +1934,13 @@ def to_parquet(
             # pandas uses partition_cols to select a dataset writer, but
             # Arrow also allows its own partitioning object instead.
             schema = kwargs.pop("schema", None)
-            legacy_index = False
-            if named_range and existing_directory:
-                # Earlier cuDF datasets materialized named RangeIndexes under
-                # a generated field. Appends must project through the same key.
-                existing_schema = pq.ParquetDataset(
-                    path, filesystem=filesystem
-                ).schema
-                index_field = "__index_level_0__"
-                meta = existing_schema.pandas_metadata
-                legacy_index = existing_schema.names == [index_field] and (
-                    meta is None or meta.get("index_columns") == [index_field]
-                )
-            if legacy_index:
+            if physical_range_field == "__index_level_0__":
                 pa_table = df.to_arrow(preserve_index=True)
                 if schema is not None:
                     if schema.names != pa_table.column_names:
                         raise ValueError(
                             "The supplied schema must preserve the existing "
-                            f"RangeIndex field {index_field!r}"
+                            f"RangeIndex field {physical_range_field!r}"
                         )
                     pa_table = pa_table.cast(
                         schema.with_metadata(
@@ -1925,7 +1954,13 @@ def to_parquet(
                     preserve_index=True if index is None else index,
                 )
         else:
-            if index is None and df._num_columns == 0:
+            if physical_range_field is not None:
+                index = True
+                if physical_range_field != "__index_level_0__":
+                    # A materialized integer index uses its logical name.
+                    df = df.copy(deep=False)
+                    df.index = df.index._as_int_index()
+            elif index is None and df._num_columns == 0:
                 # A zero-column dataset needs a physical field to store rows.
                 index = True
             elif index is None and isinstance(df.index, RangeIndex):

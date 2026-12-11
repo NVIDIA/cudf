@@ -3665,27 +3665,22 @@ def as_column(
                 dtype = arbitrary.dtype
             if (
                 nan_as_null is not True
-                and uses_arrow_validity(arbitrary.dtype)
-                and arbitrary.dtype.kind == "f"
                 and dtype.kind == "f"
+                and (
+                    isinstance(arbitrary, pd.arrays.FloatingArray)
+                    or (
+                        uses_arrow_validity(arbitrary.dtype)
+                        and arbitrary.dtype.kind == "f"
+                    )
+                )
             ):
-                # Import the Arrow mask even if the construction option
-                # changed after pandas created the array.
+                # Import the physical mask before converting floating widths.
                 storage = as_column(
                     arbitrary.__arrow_array__(), nan_as_null=False
                 )
                 return ColumnBase.create(
                     storage.plc_column, arbitrary.dtype
                 ).astype(dtype)
-            if (
-                nan_as_null is not True
-                and isinstance(arbitrary, pd.arrays.FloatingArray)
-                and dtype == arbitrary.dtype
-            ):
-                # The pandas array already defines which NaNs are masked.
-                return ColumnBase.create(
-                    plc.Column.from_arrow(arbitrary.__arrow_array__()), dtype
-                )
             pa_array = pa.array(arbitrary, from_pandas=True)
             if (
                 cudf.get_option("mode.pandas_compatible")

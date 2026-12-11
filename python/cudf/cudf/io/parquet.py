@@ -3244,7 +3244,7 @@ def _process_metadata(
             else:
                 # An empty projection has no data column to verify the range
                 # against. Use the fragment footer before applying the window.
-                if meta["columns"]:
+                if meta is not None and meta["columns"]:
                     num_rows = _num_rows(filepaths_or_buffers, None, 0, -1)
                 else:
                     # Older zero-field files store their row count only here.

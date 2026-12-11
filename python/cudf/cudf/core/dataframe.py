@@ -101,6 +101,7 @@ from cudf.core.indexed_frame import (
     _can_promote_expanding_integer,
     _check_duplicate_level_names,
     _FrameIndexer,
+    _gather_map_from_positions,
     _indices_from_labels,
     _warn_incompatible_expansion_dtype,
     doc_reset_index_template,
@@ -10528,6 +10529,32 @@ if merge_doc is not None:
     )
 
 
+def _align_duplicate_datetime_rows(lhs, rhs):
+    # A repeated instant has one result per matching pair, in original
+    # left-row then right-row order. Sorting only by timestamp loses ties.
+    left = DataFrame._from_data(
+        {"time": lhs.index._column, "left": ColumnBase.from_range(range(len(lhs)))}
+    )
+    right = DataFrame._from_data(
+        {"time": rhs.index._column, "right": ColumnBase.from_range(range(len(rhs)))}
+    )
+    pairs = left.merge(right, how="outer", on="time").sort_values(
+        ["time", "left", "right"]
+    )
+    index = DatetimeIndex._from_column(
+        pairs._data["time"], name=lhs.index.name if len(lhs) else rhs.index.name
+    )
+    aligned = []
+    for frame, name in ((lhs, "left"), (rhs, "right")):
+        result = frame._gather(
+            _gather_map_from_positions(pairs._data[name], len(frame)),
+            keep_index=False,
+        )
+        result.index = index
+        aligned.append(result)
+    return tuple(aligned)
+
+
 def _align_indices(lhs, rhs):
     """
     Internal util to align the indices of two DataFrames. Returns a tuple of
@@ -10555,12 +10582,22 @@ def _align_indices(lhs, rhs):
     lhs_out, rhs_out = lhs, rhs
     same = lhs.index.equals(rhs.index)
     if mixed_zones:
-        if same and lhs.index.is_unique and lhs.index.is_monotonic_increasing:
-            return lhs, rhs
+        if not lhs.index.is_unique or not rhs.index.is_unique:
+            return _align_duplicate_datetime_rows(lhs, rhs)
+        if same:
+            if lhs.index.is_monotonic_increasing:
+                return lhs, rhs
+            aligned_left, aligned_right = lhs.sort_index(), rhs.sort_index()
+            # Reversing a regular sequence preserves its offset alias (e.g. 24h).
+            freq = lhs.index.freq
+            aligned_left.index._freq = -freq if freq is not None else None
+            aligned_right.index = aligned_left.index
+            return aligned_left, aligned_right
         if cudf.get_option("mode.pandas_compatible"):
-            # pandas can infer different offset aliases during an outer join.
+            # Joining unequal unique axes may retain or infer calendar offsets,
+            # including anchored weeks and custom business calendars.
             raise NotImplementedError(
-                "Irregular mixed-timezone alignment requires pandas"
+                "Joining unequal mixed-timezone indexes requires pandas frequency inference"
             )
     if not same or mixed_zones:
         df = lhs.merge(

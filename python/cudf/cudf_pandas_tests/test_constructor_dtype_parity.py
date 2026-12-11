@@ -285,16 +285,37 @@ def test_datetime_index_default_localization_errors(wall, policy, monkeypatch):
     assert_eq(expected, actual._fsproxy_slow)
 
 
-@pytest.mark.parametrize("order", [[0, 1, 1, 2], [1, 3, 0, 2], [3, 2, 1, 0]])
-def test_irregular_mixed_timezone_arithmetic(order):
+@pytest.mark.parametrize(
+    "left_order,right_order",
+    [
+        ([0, 1, 1, 2], [0, 1, 1, 2]),
+        ([0, 1, 1, 2], [2, 1, 3, 1]),
+        ([], [2, 1, 1]),
+        ([1, 3, 0, 2], [1, 3, 0, 2]),
+        ([3, 2, 1, 0], [3, 2, 1, 0]),
+    ],
+)
+def test_irregular_mixed_timezone_arithmetic(left_order, right_order, monkeypatch):
+    import cudf
+
     with disable_module_accelerator():
         idx = pd.date_range(
             "2024-03-09", periods=4, freq="24h", tz="US/Eastern"
-        ).take(order)
-        left = pd.DataFrame({"a": range(4)}, index=idx)
-        right = left.tz_convert("Europe/Moscow")
+        )
+        left = pd.DataFrame(
+            {"a": range(len(left_order))}, index=idx.take(left_order).rename("left")
+        )
+        right = pd.DataFrame(
+            {"a": np.arange(len(right_order)) * 10},
+            index=idx.take(right_order).tz_convert("Europe/Moscow").rename("right"),
+        )
         expected = left + right
-    result = xpd.DataFrame(left) + xpd.DataFrame(right)
+    left_gpu = xpd.DataFrame._fsproxy_wrap(cudf.from_pandas(left), None)
+    right_gpu = xpd.DataFrame._fsproxy_wrap(cudf.from_pandas(right), None)
+    with monkeypatch.context() as patch:
+        patch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        result = left_gpu + right_gpu
+    assert result._fsproxy_state is _State.FAST
     pd.testing.assert_frame_equal(result._fsproxy_slow, expected)
 
 

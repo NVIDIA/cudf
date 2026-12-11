@@ -382,13 +382,14 @@ def _supports_arrow_index_metadata(data, metadata):
     for col, field, info in zip(
         data.columns, data.schema, columns, strict=True
     ):
-        # cuDF can restore plain numeric and boolean fields. Other metadata
-        # can request extension dtypes or rename axes.
+        # Check that pandas requested the native field dtype and axis names.
         if (
             not (
                 pa.types.is_integer(col.type)
                 or pa.types.is_floating(col.type)
                 or pa.types.is_boolean(col.type)
+                or pa.types.is_timestamp(col.type)
+                and col.type.tz is None
             )
             or info.get("numpy_type")
             != np.dtype(col.type.to_pandas_dtype()).name

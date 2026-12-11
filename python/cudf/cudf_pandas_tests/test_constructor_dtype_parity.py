@@ -193,12 +193,22 @@ def test_frame_projection_skips_non_native_series(
         pd.Index([9, 3], name="rows"),
         pd.Index([9, 3]),
         pd.Index([True, False], name="rows"),
+        pd.DatetimeIndex(["2001-01-01", "2024-01-01"], name="rows"),
     ],
 )
-def test_from_arrow_numeric_index_metadata(index, monkeypatch):
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_from_arrow_index_metadata(index, unit, monkeypatch):
     with disable_module_accelerator():
         source = pd.DataFrame(
-            {"value": [1.5, 2.5], "flag": [True, False]}, index=index
+            {
+                "value": [1.5, 2.5],
+                "flag": [True, False],
+                "time": np.array(
+                    ["2024-01-01T12:00:12.987654321", "NaT"],
+                    dtype=f"M8[{unit}]",
+                ),
+            },
+            index=index,
         )
         source.columns.name = "columns"
         table = pa.Table.from_pandas(source)

@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import functools
 import re
+import unicodedata
 from datetime import datetime
 from enum import IntEnum, auto
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+import polars as pl
 from polars import Struct as pl_Struct  # noqa: TC002 (used in runtime cast())
 from polars.exceptions import InvalidOperationError
 
@@ -50,6 +52,118 @@ def _dtypes_for_json_decode(dtype: DataType) -> JsonDecodeType:
         ]
     else:
         return []
+
+
+@functools.cache
+def _get_unicode_data() -> pl.DataFrame:
+    """Build and cache the UnicodeData table matching Polars' Unicode version."""
+    chars = pl.Series(
+        "c",
+        [
+            chr(cp)
+            for start, stop in ((0x0080, 0xAC00), (0xE000, 0x110000))
+            for cp in range(start, stop)
+        ],
+        dtype=pl.String(),
+    )
+    probe = pl.DataFrame({"c": chars}).select(
+        pl.col("c"),
+        nfd=pl.col("c").str.normalize("NFD"),
+        nfkd=pl.col("c").str.normalize("NFKD"),
+    )
+    canon_mask = pl.col("c") != pl.col("nfd")
+    canon = (
+        probe.filter(canon_mask)
+        .with_columns(
+            nfc=pl.col("c").str.normalize("NFC"),
+            head_nfc=pl.col("nfd")
+            .str.slice(0, pl.col("nfd").str.len_chars() - 1)
+            .str.normalize("NFC"),
+        )
+        .select("c", "nfd", "nfc", "head_nfc")
+    )
+    compat = probe.filter(~canon_mask & (pl.col("c") != pl.col("nfkd"))).select(
+        "c", "nfkd"
+    )
+
+    # Identify non-decomposing combining marks (CCC > 0) in Polars via
+    # canonical reordering against U+0345 (CCC 240) and U+0334 (CCC 1).
+    prefix = pl.concat_str(pl.lit("\u0345"), pl.col("c"))
+    suffix = pl.concat_str(pl.col("c"), pl.lit("\u0334"))
+    ccc_marks = (
+        probe.filter(
+            ~canon_mask
+            & (
+                (prefix.str.normalize("NFD") != prefix)
+                | (suffix.str.normalize("NFD") != suffix)
+            )
+        )
+        .get_column("c")
+        .to_list()
+    )
+    ccc_reps: dict[int, str] = {}
+    for ch in ccc_marks:
+        ccc = unicodedata.combining(ch)
+        if ccc and ccc not in ccc_reps:
+            ccc_reps[ccc] = ch
+    sorted_cccs = sorted(ccc_reps)
+    rep_list = [ccc_reps[k] for k in sorted_cccs]
+    lo = [0] * len(ccc_marks)
+    hi = [len(sorted_cccs)] * len(ccc_marks)
+    while any(a < b for a, b in zip(lo, hi, strict=True)):
+        mids = [(a + b) // 2 for a, b in zip(lo, hi, strict=True)]
+        pairs = pl.Series(
+            [
+                rep_list[m] + c if a < b else ""
+                for c, a, b, m in zip(ccc_marks, lo, hi, mids, strict=True)
+            ],
+            dtype=pl.String(),
+        )
+        swapped = (pairs.str.normalize("NFD") != pairs).to_list()
+        for idx, (a, b, m, did_swap) in enumerate(
+            zip(lo, hi, mids, swapped, strict=True)
+        ):
+            if a < b:
+                if did_swap:
+                    hi[idx] = m
+                else:
+                    lo[idx] = m + 1
+    ccc_map = {c: sorted_cccs[i - 1] for c, i in zip(ccc_marks, lo, strict=True)}
+
+    cp_hex: list[str] = []
+    ccc_list: list[int] = []
+    decomp_list: list[str] = []
+    for c, nfd_val, nfc_val, head_nfc in canon.iter_rows():
+        if nfc_val != c and len(nfc_val) == 1:
+            decomp = f"{ord(nfc_val):04X}"
+        elif nfc_val == c:
+            if len(nfd_val) == 2:
+                decomp = f"{ord(nfd_val[0]):04X} {ord(nfd_val[1]):04X}"
+            else:
+                decomp = f"{ord(head_nfc):04X} {ord(nfd_val[-1]):04X}"
+        else:
+            decomp = unicodedata.decomposition(c) or " ".join(
+                f"{ord(ch):04X}" for ch in nfc_val
+            )
+        cp_hex.append(f"{ord(c):04X}")
+        ccc_list.append(unicodedata.combining(c))
+        decomp_list.append(decomp)
+    for c, nfkd_val in compat.iter_rows():
+        cp_hex.append(f"{ord(c):04X}")
+        ccc_list.append(ccc_map.pop(c, 0))
+        decomp_list.append("<compat> " + " ".join(f"{ord(ch):04X}" for ch in nfkd_val))
+    for c, ccc in ccc_map.items():
+        cp_hex.append(f"{ord(c):04X}")
+        ccc_list.append(ccc)
+        decomp_list.append("")
+    return pl.DataFrame(
+        {"cp_hex": cp_hex, "ccc": ccc_list, "decomp": decomp_list},
+        schema={
+            "cp_hex": pl.String(),
+            "ccc": pl.Int32(),
+            "decomp": pl.String(),
+        },
+    )
 
 
 class StringFunction(Expr):
@@ -134,6 +248,7 @@ class StringFunction(Expr):
         Name.LenBytes,
         Name.LenChars,
         Name.Lowercase,
+        Name.Normalize,
         Name.PadEnd,
         Name.PadStart,
         Name.Replace,
@@ -162,6 +277,14 @@ class StringFunction(Expr):
     # backslash via a back-reference replacement template.
     _ESCAPE_REGEX_PATTERN: ClassVar[str] = r"([#$&()*+\-.?\[\\\]\^{|}~])"
     _ESCAPE_REGEX_REPLACEMENT: ClassVar[str] = r"\\1"
+    _NORMALIZE_FORMS: ClassVar[
+        dict[str, plc.nvtext.unicode_normalize.UnicodeNormalizationForm]
+    ] = {
+        "nfc": plc.nvtext.unicode_normalize.UnicodeNormalizationForm.NFC,
+        "nfd": plc.nvtext.unicode_normalize.UnicodeNormalizationForm.NFD,
+        "nfkc": plc.nvtext.unicode_normalize.UnicodeNormalizationForm.NFKC,
+        "nfkd": plc.nvtext.unicode_normalize.UnicodeNormalizationForm.NFKD,
+    }
     __slots__ = ("_empty_regex", "_invalid_regex", "_regex_program", "name", "options")
     _non_child = ("dtype", "name", "options")
 
@@ -1215,6 +1338,22 @@ class StringFunction(Expr):
                     self._regex_program,
                     self._ESCAPE_REGEX_REPLACEMENT,
                     stream=df.stream,
+                ),
+                dtype=self.dtype,
+            )
+        elif self.name is StringFunction.Name.Normalize:
+            (column,) = columns
+            if column.size == 0 or column.null_count == column.size:
+                return column
+            (form,) = self.options
+            normalizer = plc.nvtext.unicode_normalize.UnicodeNormalizer(
+                plc.Table.from_arrow(_get_unicode_data(), stream=df.stream),
+                self._NORMALIZE_FORMS[form.lower()],
+                stream=df.stream,
+            )
+            return Column(
+                plc.nvtext.unicode_normalize.normalize_unicode(
+                    column.obj, normalizer, stream=df.stream
                 ),
                 dtype=self.dtype,
             )

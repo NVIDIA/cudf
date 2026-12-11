@@ -102,23 +102,27 @@ public class DeviceMemoryBuffer extends BaseDeviceMemoryBuffer {
    * @return new device memory buffer instance that wraps the existing RMM allocation
    */
   public static DeviceMemoryBuffer fromRmm(long address, long lengthInBytes, long rmmBufferAddress) {
-    return new DeviceMemoryBuffer(address, lengthInBytes, rmmBufferAddress);
-  }
-
-  // Wrap the allocation while the native buffer continues to own it.
-  static DeviceMemoryBuffer fromGatherMap(long address, long lengthInBytes, long bufferAddress) {
     return new DeviceMemoryBuffer(address, lengthInBytes,
-        new NativeDeviceBufferCleaner(bufferAddress, DeviceMemoryBuffer::freeGatherMap));
+        new NativeDeviceBufferCleaner(rmmBufferAddress, Rmm::freeDeviceBuffer));
   }
 
-  private static native void freeGatherMap(long bufferAddress);
+  /**
+   * Wrap an existing CUDA allocation in a device memory buffer. This takes ownership of the
+   * native buffer and deletes it when the resulting device memory buffer's reference count
+   * goes to zero.
+   * @param address device address of the CUDA allocation
+   * @param lengthInBytes length of the CUDA allocation in bytes
+   * @param cudaBufferAddress host address of the {@code cuda::device_buffer<std::byte>}
+   *                          that owns the device memory
+   * @return new device memory buffer instance that wraps the existing CUDA allocation
+   */
+  public static DeviceMemoryBuffer fromCuda(long address, long lengthInBytes, long cudaBufferAddress) {
+    return new DeviceMemoryBuffer(address, lengthInBytes,
+        new NativeDeviceBufferCleaner(cudaBufferAddress, Cuda::freeDeviceBuffer));
+  }
 
   DeviceMemoryBuffer(long address, long lengthInBytes, MemoryBufferCleaner cleaner) {
     super(address, lengthInBytes, cleaner);
-  }
-
-  DeviceMemoryBuffer(long address, long lengthInBytes, long rmmBufferAddress) {
-    super(address, lengthInBytes, new NativeDeviceBufferCleaner(rmmBufferAddress, Rmm::freeDeviceBuffer));
   }
 
   DeviceMemoryBuffer(long address, long lengthInBytes, Cuda.Stream stream) {

@@ -3026,8 +3026,8 @@ public final class Table implements AutoCloseable {
     long rightAddr = gatherMapData[3];
     long rightHandle = gatherMapData[4];
     GatherMap[] maps = new GatherMap[2];
-    maps[0] = new GatherMap(DeviceMemoryBuffer.fromGatherMap(leftAddr, bufferSize, leftHandle));
-    maps[1] = new GatherMap(DeviceMemoryBuffer.fromGatherMap(rightAddr, bufferSize, rightHandle));
+    maps[0] = new GatherMap(DeviceMemoryBuffer.fromCuda(leftAddr, bufferSize, leftHandle));
+    maps[1] = new GatherMap(DeviceMemoryBuffer.fromCuda(rightAddr, bufferSize, rightHandle));
     return maps;
   }
 
@@ -4083,7 +4083,7 @@ public final class Table implements AutoCloseable {
     long bufferSize = gatherMapData[0];
     long leftAddr = gatherMapData[1];
     long leftHandle = gatherMapData[2];
-    return new GatherMap(DeviceMemoryBuffer.fromGatherMap(leftAddr, bufferSize, leftHandle));
+    return new GatherMap(DeviceMemoryBuffer.fromCuda(leftAddr, bufferSize, leftHandle));
   }
 
   /**

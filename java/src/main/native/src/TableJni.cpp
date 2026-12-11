@@ -52,12 +52,15 @@
 
 #include <rmm/resource_ref.hpp>
 
+#include <cuda/buffer>
+
 #include <arrow/api.h>
 #include <arrow/c/bridge.h>
 #include <arrow/io/api.h>
 #include <arrow/ipc/api.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <span>
 
 namespace cudf {
@@ -628,18 +631,25 @@ std::vector<cudf::null_order> resolve_null_precedence(JNIEnv* env,
   return null_precedence;
 }
 
+static std::unique_ptr<cuda::device_buffer<std::byte>> to_bytes(
+  cuda::device_buffer<cudf::size_type>&& buffer)
+{
+  return std::make_unique<cuda::device_buffer<std::byte>>(std::move(buffer).as_bytes<std::byte>());
+}
+
 jlongArray gather_maps_to_java(
   JNIEnv* env,
   std::pair<std::unique_ptr<cuda::device_buffer<cudf::size_type>>,
             std::unique_ptr<cuda::device_buffer<cudf::size_type>>> maps)
 {
-  auto& [left_map, right_map] = maps;
+  auto left_bytes  = to_bytes(std::move(*maps.first));
+  auto right_bytes = to_bytes(std::move(*maps.second));
   cudf::jni::native_jlongArray result(env, 5);
-  result[0] = static_cast<jlong>(left_map->size() * sizeof(cudf::size_type));
-  result[1] = ptr_as_jlong(left_map->data());
-  result[2] = release_as_jlong(left_map);
-  result[3] = ptr_as_jlong(right_map->data());
-  result[4] = release_as_jlong(right_map);
+  result[0] = static_cast<jlong>(left_bytes->size());
+  result[1] = ptr_as_jlong(left_bytes->data());
+  result[2] = release_as_jlong(left_bytes);
+  result[3] = ptr_as_jlong(right_bytes->data());
+  result[4] = release_as_jlong(right_bytes);
   return result.get_jArray();
 }
 
@@ -780,14 +790,15 @@ bool valid_window_parameters(native_jintArray const& values,
 // The resulting Java long array contains the following at each index:
 //   0: Size of the gather map in bytes
 //   1: Device address of the gather map
-//   2: Host address of the cuda::device_buffer that owns the gather map data
+//   2: Host address of the cuda::device_buffer<std::byte> that owns the gather map data
 jlongArray gather_map_to_java(JNIEnv* env,
                               std::unique_ptr<cuda::device_buffer<cudf::size_type>> map)
 {
+  auto bytes = to_bytes(std::move(*map));
   cudf::jni::native_jlongArray result(env, 3);
-  result[0] = static_cast<jlong>(map->size() * sizeof(cudf::size_type));
-  result[1] = ptr_as_jlong(map->data());
-  result[2] = release_as_jlong(map);
+  result[0] = static_cast<jlong>(bytes->size());
+  result[1] = ptr_as_jlong(bytes->data());
+  result[2] = release_as_jlong(bytes);
   return result.get_jArray();
 }
 
@@ -1138,18 +1149,6 @@ using cudf::jni::ptr_as_jlong;
 using cudf::jni::release_as_jlong;
 
 extern "C" {
-
-JNIEXPORT void JNICALL Java_ai_rapids_cudf_DeviceMemoryBuffer_freeGatherMap(JNIEnv* env,
-                                                                            jclass,
-                                                                            jlong ptr)
-{
-  JNI_TRY
-  {
-    cudf::jni::auto_set_device(env);
-    cudf::jni::safe_delete<cuda::device_buffer<cudf::size_type>>(ptr);
-  }
-  JNI_CATCH(env, );
-}
 
 // This is a method purely added for testing remove_validity_if_needed method
 JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_removeNullMasksIfNeeded(JNIEnv* env,

@@ -5872,6 +5872,31 @@ def test_pyarrow_empty_column_multiindex_writes_parquet(
     )
 
 
+@pytest.mark.parametrize("backend", ["default", "arrow", "fsspec"])
+@pytest.mark.parametrize("index", [None, True])
+def test_pyarrow_empty_columns_write_existing_dataset(
+    tmp_path, backend, index
+):
+    import fsspec
+    from pyarrow import fs as pa_fs
+
+    path = tmp_path / "dataset"
+    if backend == "fsspec":
+        filesystem = fsspec.filesystem("memory")
+        filesystem.makedirs(str(path))
+    else:
+        filesystem = pa_fs.LocalFileSystem() if backend == "arrow" else None
+        path.mkdir()
+    expected = pd.DataFrame(index=pd.Index([10, 20], name="row"))
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(expected).to_parquet(
+            path, engine="pyarrow", filesystem=filesystem, index=index
+        )
+    table = pq.read_table(str(path), filesystem=filesystem)
+    assert table.column("row").to_pylist() == [10, 20]
+    pd.testing.assert_frame_equal(table.to_pandas(), expected)
+
+
 def test_parquet_pyarrow_engine_native_filesystem(tmp_path):
     from pyarrow import fs as pa_fs
 

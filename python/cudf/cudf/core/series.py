@@ -3928,6 +3928,42 @@ class Series(SingleColumnFrame, IndexedFrame):
         """
         return super()._explode(self.name, ignore_index)
 
+    def _align_where_operand(self, operand: Series) -> Series:
+        target = self.index
+        labels = operand.index
+        if (
+            isinstance(labels, (DatetimeIndex, TimedeltaIndex))
+            and isinstance(target, type(labels))
+            and labels.dtype != target.dtype
+        ):
+            if isinstance(labels, DatetimeIndex):
+                if (labels.tz is None) != (target.tz is None):
+                    raise NotImplementedError(
+                        "Cannot align timezone-aware and naive labels"
+                    )
+                if labels.tz is not None:
+                    labels = labels.tz_convert(None)
+                    target = target.tz_convert(None)
+            # Compare instants at the finest common resolution only
+            # when every label fits without loss.
+            dtype = np.promote_types(labels.dtype, target.dtype)
+            for idx in (labels, target):
+                if (
+                    idx.dtype != dtype
+                    and len(idx) > idx._column.null_count
+                    and not idx._column.can_cast_safely(dtype)
+                ):
+                    raise NotImplementedError(
+                        "Temporal labels exceed the common resolution"
+                    )
+            operand = operand._from_column(
+                operand._column, index=labels.astype(dtype), name=operand.name
+            )
+            target = target.astype(dtype)
+        if not operand.index.equals(target):
+            return operand.reindex(target)
+        return operand
+
     @_performance_tracking
     def where(
         self, cond, other=None, inplace: bool = False, axis=None, level=None
@@ -3940,6 +3976,10 @@ class Series(SingleColumnFrame, IndexedFrame):
             raise NotImplementedError(
                 "Only 1 dimensional other is currently supported"
             )
+        if PANDAS_GE_31 and isinstance(cond, (Series, pd.Series)):
+            if isinstance(cond, pd.Series):
+                cond = Series(cond)
+            cond = self._align_where_operand(cond)._column.fillna(inplace)
         cond = as_column(cond)
         if len(cond) != len(self):
             raise ValueError(
@@ -3980,39 +4020,7 @@ class Series(SingleColumnFrame, IndexedFrame):
                 other, nan_as_null=False if keep_validity else no_default
             )
         if PANDAS_GE_31 and isinstance(other, Series):
-            target = self.index
-            labels = other.index
-            if (
-                isinstance(labels, (DatetimeIndex, TimedeltaIndex))
-                and isinstance(target, type(labels))
-                and labels.dtype != target.dtype
-            ):
-                if isinstance(labels, DatetimeIndex):
-                    if (labels.tz is None) != (target.tz is None):
-                        raise NotImplementedError(
-                            "Cannot align timezone-aware and naive replacements"
-                        )
-                    if labels.tz is not None:
-                        labels = labels.tz_convert(None)
-                        target = target.tz_convert(None)
-                # Compare instants at the finest common resolution only
-                # when every label fits without loss.
-                dtype = np.promote_types(labels.dtype, target.dtype)
-                for idx in (labels, target):
-                    if (
-                        idx.dtype != dtype
-                        and len(idx) > idx._column.null_count
-                        and not idx._column.can_cast_safely(dtype)
-                    ):
-                        raise NotImplementedError(
-                            "Temporal labels exceed the common resolution"
-                        )
-                other = other._from_column(
-                    other._column, index=labels.astype(dtype), name=other.name
-                )
-                target = target.astype(dtype)
-            if not other.index.equals(target):
-                other = other.reindex(target)
+            other = self._align_where_operand(other)
         if not is_scalar(other):
             other = as_column(
                 other, nan_as_null=False if keep_validity else None

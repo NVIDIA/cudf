@@ -87,6 +87,43 @@ def test_open_file_survives_rename(tmp_path):
     assert opened.read(1, 2) == b"bc"
 
 
+@pytest.mark.parametrize("replace_source", [False, True])
+def test_csv_options_follow_open_file_lifetime(tmp_path, replace_source):
+    path = tmp_path / "data.csv"
+    path.write_bytes(b"v\n1\n2\n")
+    opened = plc.io.SourceInfo([path])._open_file()
+    assert not isinstance(opened, plc.io.SourceInfo)
+    source = plc.io.SourceInfo([b"v\n0\n"]) if replace_source else opened
+    options = plc.io.csv.CsvReaderOptions.builder(source).build()
+    if replace_source:
+        options.set_source(opened)
+    assert plc.io.csv.read_csv(options).tbl.num_rows() == 2
+    opened.close()
+    with pytest.raises(ValueError, match="closed file"):
+        plc.io.csv.read_csv(options)
+
+    # Replacing a closed file must retain the replacement buffer.
+    data = io.BytesIO(b"v\n3\n")
+    reference = weakref.ref(data)
+    options.set_source(plc.io.SourceInfo([data]))
+    del data
+    assert reference() is not None
+    assert plc.io.csv.read_csv(options).tbl.num_rows() == 1
+    del options
+    assert reference() is None
+
+
+def test_csv_options_use_owned_descriptor(tmp_path):
+    path = tmp_path / "data.csv"
+    path.write_bytes(b"v\n1\n2\n")
+    with path.open("rb") as owner:
+        opened = plc.io.types._OpenedFile._from_file(owner)
+        assert not isinstance(opened, plc.io.SourceInfo)
+        options = plc.io.csv.CsvReaderOptions.builder(opened).build()
+    assert plc.io.csv.read_csv(options).tbl.num_rows() == 2
+    opened.close()
+
+
 def test_open_file_readinto(tmp_path):
     path = tmp_path / "data"
     path.write_bytes(b"abc")

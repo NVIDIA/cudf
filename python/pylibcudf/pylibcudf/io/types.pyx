@@ -676,7 +676,6 @@ cdef class SourceInfo:
                     sources = make_datasources(source.c_obj)
             if not sources.empty():
                 result.file = move(sources[0])
-            result.c_obj = move(source_info(result.file.get()))
             return result
         except BaseException:
             result.close()
@@ -737,22 +736,14 @@ cdef cppclass iobase_data_sink(data_sink):
         return buf.tell()
 
 
-cdef class _OpenedFile(SourceInfo):
-    cdef unique_ptr[datasource] file
-    cdef object local_file
-    cdef object initial_stat
-    cdef object tracked_path
-    cdef int tracked_fd
-
-    cdef object io_lock
-
+cdef class _OpenedFile:
+    """A closeable file whose native datasource is borrowed during a CSV read."""
     def __cinit__(self):
         self.io_lock = Lock()
 
     def close(self):
         """Release the native datasource and its local file, if any."""
         with self.io_lock:
-            self.c_obj = move(source_info())
             self.file.reset()
             if self.local_file is not None:
                 self.local_file.close()
@@ -786,7 +777,6 @@ cdef class _OpenedFile(SourceInfo):
         cdef _OpenedFile result = _OpenedFile.__new__(_OpenedFile)
         result.local_file = file
         result.file.reset(new file_descriptor_source(file.fileno()))
-        result.c_obj = move(source_info(result.file.get()))
         return result
 
     def __init__(self, *args, **kwargs):

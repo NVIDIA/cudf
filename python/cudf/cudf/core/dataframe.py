@@ -53,6 +53,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils, reshape
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
@@ -107,6 +108,9 @@ from cudf.core.udf.mlir_backend.row_function import DataFrameApplyKernel
 from cudf.errors import MixedTypeError
 from cudf.options import get_option
 from cudf.utils import docutils, ioutils, queryutils
+from cudf.utils._warnings import (
+    _warn_pandas_31_deprecation,
+)
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     SIZE_TYPE_DTYPE,
@@ -153,6 +157,32 @@ _cupy_nan_methods_map = {
     "var": "nanvar",
     "median": "nanmedian",
 }
+
+
+def _resolve_join_suffixes(lsuffix, rsuffix, suffixes):
+    legacy_suffixes = lsuffix is not no_default or rsuffix is not no_default
+    if suffixes is not no_default:
+        if not PANDAS_GE_31:
+            raise TypeError(
+                "DataFrame.join() got an unexpected keyword argument 'suffixes'"
+            )
+        if legacy_suffixes:
+            raise ValueError(
+                "Cannot specify both 'suffixes' and 'lsuffix'/'rsuffix'."
+            )
+        resolved_suffixes = suffixes
+    else:
+        resolved_suffixes = (
+            lsuffix if lsuffix is not no_default else "",
+            rsuffix if rsuffix is not no_default else "",
+        )
+    if legacy_suffixes:
+        _warn_pandas_31_deprecation(
+            "The 'lsuffix' and 'rsuffix' keywords in DataFrame.join are "
+            "deprecated and will be removed in a future version. "
+            "Use the 'suffixes' keyword instead."
+        )
+    return resolved_suffixes
 
 
 def _shape_mismatch_error(x, y):
@@ -5237,12 +5267,21 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 # rows require.
                 if (
                     isinstance(target, np.dtype)
+                    and target.kind in "iu"
                     and result._data[name].null_count
                 ):
                     return
                 result[name] = result[name].astype(target)
 
             def _keep_left_dtype(target, right_dtype):
+                if (
+                    PANDAS_GE_31
+                    and isinstance(target, np.dtype)
+                    and isinstance(right_dtype, np.dtype)
+                    and target.kind == right_dtype.kind == "M"
+                ):
+                    # pandas 3.1 keeps the common timestamp resolution.
+                    return False
                 # pandas presents a shared-name key with the LEFT dtype when an
                 # extension dtype is involved (all joins) or for inner/left
                 # joins; right/outer numpy keys take the common type.
@@ -5312,10 +5351,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         other,
         on=None,
         how="left",
-        lsuffix="",
-        rsuffix="",
+        lsuffix=no_default,
+        rsuffix=no_default,
         sort=False,
         validate: str | None = None,
+        *,
+        suffixes=no_default,
     ):
         """Join columns with other DataFrame on index or on a key column.
 
@@ -5335,8 +5376,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             * cross: creates the cartesian product from both frames, preserves the order
               of the left keys.
         lsuffix, rsuffix : str
-            The suffices to add to the left (*lsuffix*) and right (*rsuffix*)
+            The suffixes to add to the left (*lsuffix*) and right (*rsuffix*)
             column names when avoiding conflicts.
+
+            .. deprecated:: 27.2
+                Use ``suffixes`` instead with pandas 3.1 or later.
         sort : bool
             Set to True to ensure sorted ordering.
         validate : str, optional
@@ -5349,6 +5393,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             * "many_to_many" or "m:m": allowed, but does not result in checks.
 
             Currently not supported.
+        suffixes : tuple of str or None, optional
+            Suffixes for overlapping left and right column names. Requires
+            pandas 3.1 or later and cannot be combined with ``lsuffix`` or
+            ``rsuffix``. Defaults to ``('', '')``.
 
         Returns
         -------
@@ -5360,6 +5408,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             - *other* must be a single DataFrame for now.
             - *on* is not supported yet due to lack of multi-index support.
         """
+        resolved_suffixes = _resolve_join_suffixes(lsuffix, rsuffix, suffixes)
         if on is not None:
             raise NotImplementedError("The on parameter is not yet supported")
         elif validate is not None:
@@ -5372,7 +5421,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             left_index=True,
             right_index=True,
             how=how,
-            suffixes=(lsuffix, rsuffix),
+            suffixes=resolved_suffixes,
             sort=sort,
         )
         df.index.name = (
@@ -5388,7 +5437,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             and isinstance(other_pd_cols, pd.CategoricalIndex)
             and self_pd_cols.dtype == other_pd_cols.dtype
         ):
-            df.columns = self_pd_cols.append(other_pd_cols)
+            combined = self_pd_cols.append(other_pd_cols)
+            result_cols = df._data.to_pandas_index
+            if combined.astype(object).equals(result_cols.astype(object)):
+                df.columns = combined
+            else:
+                df.columns = result_cols.rename(combined.name)
         return df
 
     @_performance_tracking

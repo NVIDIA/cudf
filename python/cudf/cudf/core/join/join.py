@@ -12,6 +12,7 @@ from pandas.errors import MergeError
 import pylibcudf as plc
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import sorting
 from cudf.core.column import ColumnBase, access_columns
 from cudf.core.copy_types import GatherMap
@@ -26,7 +27,7 @@ from cudf.core.join._join_helpers import (
     _match_join_keys,
 )
 from cudf.options import get_option
-from cudf.utils.dtypes import SIZE_TYPE_DTYPE
+from cudf.utils.dtypes import SIZE_TYPE_DTYPE, find_common_type
 
 if TYPE_CHECKING:
     from cudf.core.dataframe import DataFrame
@@ -342,16 +343,32 @@ class Merge:
                         f"{rcol.dtype} columns for key '{left_key.name}'. "
                         "If you wish to proceed you should use pd.concat"
                     )
-            lcol_casted, rcol_casted = _match_join_keys(lcol, rcol, self.how)
-            # The common-typed columns are always used to compute the join
-            # maps; the columns written into the output frame may differ.
+            # Match retained NumPy NaNs against the missing MultiIndex codes
+            # before any cast to integer. Preserve the original data mask on
+            # output when matching needs a different representation.
+            matches_missing = PANDAS_GE_31 and (
+                isinstance(left_key, _IndexIndexer)
+                and isinstance(self.lhs.index, cudf.MultiIndex)
+                or isinstance(right_key, _IndexIndexer)
+                and isinstance(self.rhs.index, cudf.MultiIndex)
+            )
+            lmatch = (
+                lcol.nans_to_nulls()
+                if matches_missing and isinstance(lcol.dtype, np.dtype)
+                else lcol
+            )
+            rmatch = (
+                rcol.nans_to_nulls()
+                if matches_missing and isinstance(rcol.dtype, np.dtype)
+                else rcol
+            )
+            lcol_casted, rcol_casted = _match_join_keys(
+                lmatch, rmatch, self.how
+            )
             left_join_cols.append(lcol_casted)
             right_join_cols.append(rcol_casted)
-            # ``_match_join_keys`` returns the keys unchanged (still
-            # categorical) when both sides share the same categories, and
-            # otherwise decategorizes them -- matching pandas, which keeps the
-            # result categorical only when the category sets match.
-            output_lcol, output_rcol = lcol_casted, rcol_casted
+            output_lcol = lcol if lmatch is not lcol else lcol_casted
+            output_rcol = rcol if rmatch is not rcol else rcol_casted
 
             # pandas keeps an *empty* key column at its original dtype even when
             # the other (empty) side has a different numeric/object dtype;
@@ -444,7 +461,6 @@ class Merge:
                 if left_rows is not None
                 else DataFrame._from_data({})
             )
-            del left_rows
             right_result = (
                 self.rhs._gather(
                     GatherMap.from_column_unchecked(
@@ -455,10 +471,32 @@ class Merge:
                 if right_rows is not None
                 else DataFrame._from_data({})
             )
-            del right_rows
-        result = DataFrame._from_data(
-            *self._merge_results(left_result, right_result)
-        )
+        data, index = self._merge_results(left_result, right_result)
+        if (
+            self.how in {"inner", "left", "right", "outer"}
+            and self._left_index_flag != self._right_index_flag
+        ):
+            if self._right_index_flag:
+                source, opposite = self.lhs, self.rhs
+                indexed_result, source_side = right_result, "left"
+                rows, unmatched = left_rows, self._left_unmatched
+            else:
+                source, opposite = self.rhs, self.lhs
+                indexed_result, source_side = left_result, "right"
+                rows, unmatched = right_rows, self._right_unmatched
+            if isinstance(opposite.index, cudf.MultiIndex):
+                if not len(source) and self.how != source_side:
+                    index = indexed_result.index
+                elif PANDAS_GE_31 and unmatched and len(source):
+                    # pandas takes -1 as the last source index label in a
+                    # mixed MultiIndex join, even though data cells stay null.
+                    index = source.index._gather(
+                        rows.clip(-1, None), check_bounds=False
+                    )
+            del rows
+        if self.how != "cross":
+            del left_rows, right_rows
+        result = DataFrame._from_data(data, index)
         if self.how == "cross" and result._num_columns == 0:
             from cudf.core.index import RangeIndex
 
@@ -466,6 +504,8 @@ class Merge:
             # column-less table whose row count an empty ColumnAccessor cannot
             # carry. Rebuild the result with the row count captured above.
             result = DataFrame._from_data({}, index=RangeIndex(cross_num_rows))
+            if PANDAS_GE_31:
+                result._data.rangeindex = True
 
         if self.sort:
             result = self._sort_result(result)
@@ -556,6 +596,32 @@ class Merge:
         # rhs is simply dropped. For outer joins, the two key columns are
         # combined by filling nulls in the left key column with corresponding
         # values from the right key column:
+        def fill_missing_key(primary, secondary):
+            # Preserve valid NumPy NaNs when coalescing a MultiIndex key.
+            preserve_nan = (
+                PANDAS_GE_31
+                and isinstance(primary.dtype, np.dtype)
+                and primary.dtype.kind == "f"
+                and (
+                    self._left_index_flag
+                    and isinstance(self.lhs.index, cudf.MultiIndex)
+                    or self._right_index_flag
+                    and isinstance(self.rhs.index, cudf.MultiIndex)
+                )
+            )
+            if preserve_nan:
+                if not primary.null_count:
+                    return primary
+                if (
+                    isinstance(secondary.dtype, np.dtype)
+                    and secondary.dtype.kind in "iuf"
+                ):
+                    # Unmatched rows draw from both key domains.
+                    primary = primary.astype(
+                        find_common_type((primary.dtype, secondary.dtype))
+                    )
+            return primary.fillna(secondary, include_nan=not preserve_nan)
+
         if self.how == "outer":
             for lkey, rkey in zip(
                 self._left_keys, self._right_keys, strict=True
@@ -564,7 +630,9 @@ class Merge:
                     # fill nulls in lhs from values in the rhs
                     lkey.set(
                         left_result,
-                        lkey.get(left_result).fillna(rkey.get(right_result)),
+                        fill_missing_key(
+                            lkey.get(left_result), rkey.get(right_result)
+                        ),
                     )
 
         # For a single-flag mixed merge (left_on + right_index, or
@@ -577,14 +645,18 @@ class Merge:
                 if self._right_index_flag and isinstance(lkey, _ColumnIndexer):
                     lkey.set(
                         left_result,
-                        lkey.get(left_result).fillna(rkey.get(right_result)),
+                        fill_missing_key(
+                            lkey.get(left_result), rkey.get(right_result)
+                        ),
                     )
                 elif self._left_index_flag and isinstance(
                     rkey, _ColumnIndexer
                 ):
                     rkey.set(
                         right_result,
-                        rkey.get(right_result).fillna(lkey.get(left_result)),
+                        fill_missing_key(
+                            rkey.get(right_result), lkey.get(left_result)
+                        ),
                     )
 
         # All columns from the left table make it into the output. Non-key

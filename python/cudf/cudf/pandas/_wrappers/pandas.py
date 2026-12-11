@@ -38,7 +38,9 @@ from pandas.tseries.holiday import (
 )
 
 import cudf
+from cudf.api.extensions import no_default
 from cudf.core._compat import PANDAS_GE_31
+from cudf.core.dataframe import _resolve_join_suffixes
 
 from ... import testing as cudf_testing
 from ..annotation import nvtx
@@ -302,6 +304,26 @@ def _ExcelWriter__init__(self, *args, **kwargs):
     pass
 
 
+@functools.wraps(pd.DataFrame.join)
+def _DataFrame_join(
+    self,
+    other,
+    on=None,
+    how="left",
+    lsuffix=no_default,
+    rsuffix=no_default,
+    sort=False,
+    validate=None,
+    *,
+    suffixes=no_default,
+):
+    # Resolve deprecated arguments once, even when pandas must retry the join.
+    suffixes = _resolve_join_suffixes(lsuffix, rsuffix, suffixes)
+    return _FastSlowAttribute("join").__get__(self, type(self))(
+        other, on=on, how=how, sort=sort, validate=validate, suffixes=suffixes
+    )
+
+
 DataFrame = make_final_proxy_type(
     "DataFrame",
     cudf.DataFrame,
@@ -309,6 +331,7 @@ DataFrame = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=cudf.from_pandas,
     additional_attributes={
+        **({"join": _DataFrame_join} if PANDAS_GE_31 else {}),
         "__array__": array_method,
         "__dir__": _DataFrame__dir__,
         "__arrow_c_stream__": _FastSlowAttribute("__arrow_c_stream__"),
@@ -483,6 +506,41 @@ def Index__setattr__(self, name, value):
     )
 
 
+@functools.wraps(pd.Index.rename)
+def _Index_rename(self, name, inplace=False):
+    # A slow Index can be shared with a Categorical or another pandas owner.
+    # Mutating a GPU copy would leave that original owner's name unchanged.
+    wrapped = self._fsproxy_wrapped
+    if inplace and isinstance(wrapped, pd.Index):
+        return _FunctionProxy(_Unusable(), wrapped.rename)(name, inplace=True)
+    return _FastSlowAttribute("rename").__get__(self, type(self))(
+        name, inplace=inplace
+    )
+
+
+@functools.wraps(pd.Index.join)
+def _Index_join(self, other, *args, **kwargs):
+    result = _FastSlowAttribute("join").__get__(self, type(self))(
+        other, *args, **kwargs
+    )
+
+    def original_proxy(index):
+        if is_proxy_object(index):
+            wrapped = object.__getattribute__(index, "_fsproxy_wrapped")
+            for original in (self, other):
+                if is_proxy_object(
+                    original
+                ) and wrapped is object.__getattribute__(
+                    original, "_fsproxy_wrapped"
+                ):
+                    return original
+        return index
+
+    if isinstance(result, tuple):
+        return original_proxy(result[0]), result[1], result[2]
+    return original_proxy(result)
+
+
 Index = make_final_proxy_type(
     "Index",
     cudf.Index,
@@ -506,6 +564,8 @@ Index = make_final_proxy_type(
         "__init__": _DELETE,
         "__new__": Index__new__,
         "__setattr__": Index__setattr__,
+        "rename": _Index_rename,
+        "join": _Index_join,
         "_constructor": _FastSlowAttribute("_constructor"),
         "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),
         "_accessors": set(),
@@ -530,6 +590,8 @@ RangeIndex = make_final_proxy_type(
     additional_attributes={
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
+        "rename": _Index_rename,
+        "join": _Index_join,
         "name": _FastSlowAttribute("name"),
         "nbytes": _FastSlowAttribute("nbytes", private=True),
         "array": _FastSlowAttribute("array", private=True),
@@ -591,6 +653,7 @@ CategoricalIndex = make_final_proxy_type(
     additional_attributes={
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
+        "rename": _Index_rename,
         "name": _FastSlowAttribute("name"),
         "nbytes": _FastSlowAttribute("nbytes", private=True),
         "array": _FastSlowAttribute("array", private=True),
@@ -634,6 +697,7 @@ DatetimeIndex = make_final_proxy_type(
     additional_attributes={
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
+        "rename": _Index_rename,
         "_data": _FastSlowAttribute("_data", private=True),
         "_mask": _FastSlowAttribute("_mask", private=True),
         "_engine": _FastSlowAttribute("_engine", private=True),
@@ -683,6 +747,7 @@ TimedeltaIndex = make_final_proxy_type(
     additional_attributes={
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
+        "rename": _Index_rename,
         "_data": _FastSlowAttribute("_data", private=True),
         "_mask": _FastSlowAttribute("_mask", private=True),
         "_engine": _FastSlowAttribute("_engine", private=True),
@@ -1127,6 +1192,7 @@ IntervalIndex = make_final_proxy_type(
     additional_attributes={
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
+        "rename": _Index_rename,
         "_data": _FastSlowAttribute("_data", private=True),
         "_mask": _FastSlowAttribute("_mask", private=True),
         "_engine": _FastSlowAttribute("_engine", private=True),

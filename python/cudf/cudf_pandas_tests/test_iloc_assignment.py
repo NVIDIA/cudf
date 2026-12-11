@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import sys
+
 import numpy as np
 import pandas as xpd
 import pytest
@@ -49,3 +51,11 @@ def test_numeric_iloc_ranges_keep_gpu_execution(monkeypatch):
         [[100, 101, 2], [100, 101, 5], [6, 7, 8], [9, 10, 11]]
     )
     assert_eq(expected, actual._fsproxy_slow)
+
+
+def test_scalar_iloc_with_no_columns_keeps_row_range_compact(monkeypatch):
+    actual = xpd.DataFrame({"a": [1, 2]})
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual.iloc[range(sys.maxsize + 1), []] = 0
+    assert_eq(pd.DataFrame({"a": [1, 2]}), actual._fsproxy_slow)

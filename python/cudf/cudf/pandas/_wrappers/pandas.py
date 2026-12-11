@@ -1259,16 +1259,15 @@ RollingGroupBy = make_intermediate_proxy_type(
 )
 
 
-def _DataFrameIlocIndexer__setitem__(self, key, value):
+@functools.wraps(pd.core.indexing._iLocIndexer.__setitem__)
+def _pandas_dataframe_iloc_setitem(indexer, key, value):
     if PANDAS_GE_31 and isinstance(key, tuple):
         # Preserve rectangular indexing when pandas handles a datetimelike
         # value on the fallback path. NumPy treats two ranges as paired keys.
         key = tuple(
             list(item) if isinstance(item, range) else item for item in key
         )
-    return _FastSlowAttribute("__setitem__").__get__(self, type(self))(
-        key, value
-    )
+    indexer[key] = value
 
 
 _SeriesIlocIndexer = make_intermediate_proxy_type(
@@ -1281,7 +1280,14 @@ _DataFrameIlocIndexer = make_intermediate_proxy_type(
     "_SeriesIlocIndexer",
     cudf.core.dataframe._DataFrameIlocIndexer,
     pd.core.indexing._iLocIndexer,
-    additional_attributes={"__setitem__": _DataFrameIlocIndexer__setitem__},
+    additional_attributes={
+        "__setitem__": functools.partialmethod(
+            _FunctionProxy(
+                cudf.core.dataframe._DataFrameIlocIndexer.__setitem__,
+                _pandas_dataframe_iloc_setitem,
+            )
+        ),
+    },
 )
 
 _SeriesLocIndexer = make_intermediate_proxy_type(

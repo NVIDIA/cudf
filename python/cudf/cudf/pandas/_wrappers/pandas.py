@@ -776,10 +776,6 @@ def _datetime_index_tz_localize(
     self, tz, ambiguous="raise", nonexistent="raise"
 ):
     def localize(index, tz, ambiguous, nonexistent):
-        if not isinstance(index, cudf.DatetimeIndex):
-            return index.tz_localize(
-                tz, ambiguous=ambiguous, nonexistent=nonexistent
-            )
         raise_ambiguous = isinstance(ambiguous, str) and ambiguous == "raise"
         raise_nonexistent = (
             isinstance(nonexistent, str) and nonexistent == "raise"
@@ -805,9 +801,9 @@ def _datetime_index_tz_localize(
             )
         return result
 
-    return _fast_slow_function_call(
-        localize, self, tz, ambiguous, nonexistent
-    )[0]
+    return _FunctionProxy(localize, pd.DatetimeIndex.tz_localize)(
+        self, tz, ambiguous=ambiguous, nonexistent=nonexistent
+    )
 
 
 def _slow_to_fast_index(index):

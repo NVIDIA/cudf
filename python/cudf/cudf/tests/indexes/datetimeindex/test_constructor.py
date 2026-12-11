@@ -283,15 +283,25 @@ def test_intersect_after_removing_timezone(start, freq):
 
 
 @pytest.mark.parametrize("gpu_input", [False, True])
-@pytest.mark.parametrize("kwargs", [{}, {"freq": None}])
-def test_constructor_inherits_only_omitted_frequency(gpu_input, kwargs):
-    data = pd.date_range("2025-01-01", periods=3, freq="h", name="dates")
+@pytest.mark.parametrize("kwargs", [{}, {"freq": None}, {"copy": True}])
+@pytest.mark.parametrize("freq", ["h", "ME"])
+def test_constructor_inherits_only_omitted_frequency(gpu_input, kwargs, freq):
+    data = pd.date_range("2025-01-31", periods=3, freq=freq, name="dates")
     source = cudf.from_pandas(data) if gpu_input else data
     with cudf.option_context("mode.pandas_compatible", True):
         actual = cudf.DatetimeIndex(source, **kwargs)
     expected = pd.DatetimeIndex(data, **kwargs)
     assert actual.freq == expected.freq
     pd.testing.assert_index_equal(actual.to_pandas(), expected)
+
+
+def test_gpu_calendar_frequency_override():
+    data = pd.date_range("2025-01-31", periods=3, freq="ME")
+    with cudf.option_context("mode.pandas_compatible", True):
+        index = cudf.from_pandas(data)
+        assert cudf.DatetimeIndex(index, freq="ME").freq == data.freq
+        with pytest.raises(ValueError):
+            cudf.DatetimeIndex(index, freq="h")
 
 
 @pytest.mark.parametrize("tz", [None, "UTC", "US/Eastern"])

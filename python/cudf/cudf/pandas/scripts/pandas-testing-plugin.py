@@ -363,8 +363,6 @@ NODEIDS_THAT_FAIL = {
     "tests/arrays/integer/test_construction.py::test_from_dtype_from_float[False-UInt64Dtype]": "Failed: DID NOT RAISE <class 'ValueError'>",
     "tests/arrays/integer/test_construction.py::test_from_dtype_from_float[False-UInt8Dtype]": "Failed: DID NOT RAISE <class 'ValueError'>",
     "tests/arrays/integer/test_dtypes.py::test_astype_copy": "TODO: Add a reason for failure",
-    "tests/arrays/integer/test_function.py::test_ufuncs_single_float[False-log]": "AssertionError: ColumnBase are different",
-    "tests/arrays/integer/test_function.py::test_ufuncs_single_float[False-sqrt]": "AssertionError: ColumnBase are different",
     "tests/arrays/interval/test_interval_pyarrow.py::test_from_arrow_from_raw_struct_array": "TODO: Add a reason for failure",
     "tests/arrays/masked/test_arithmetic.py::test_frame[boolean-__floordiv__]": "TODO: Add a reason for failure",
     "tests/arrays/masked/test_arithmetic.py::test_frame[boolean-__rfloordiv__]": "TODO: Add a reason for failure",

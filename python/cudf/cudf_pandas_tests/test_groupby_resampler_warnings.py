@@ -29,7 +29,7 @@ pd = xpd._fsproxy_slow
         ),
     ],
 )
-def test_resampler_tuple_warning(tuple_column):
+def test_resampler_tuple_warning(tuple_column, monkeypatch):
     recorded = []
     results = []
     for module in (pd, xpd):
@@ -41,6 +41,8 @@ def test_resampler_tuple_warning(tuple_column):
         source = module.DataFrame(
             data, index=module.date_range("2020-01-01", periods=2)
         )
+        if module is xpd and PANDAS_GE_31 and not tuple_column:
+            monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             try:

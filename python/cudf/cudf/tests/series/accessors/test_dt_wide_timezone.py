@@ -172,3 +172,32 @@ def test_strftime_nanoseconds(unit, timezone):
             "%N %z" if timezone else "%N",
         ):
             assert_eq(expected.dt.strftime(fmt), actual.dt.strftime(fmt))
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us"])
+@pytest.mark.parametrize(
+    "fmt,expected",
+    [
+        ("%I", ["12", "01", "11", None]),
+        ("%I:%M %p", ["12:15 AM", "01:02 PM", "11:45 PM", None]),
+    ],
+)
+def test_strftime_far_future_twelve_hour_clock(unit, fmt, expected):
+    values = np.array(
+        [
+            "10000-01-01T00:15:00",
+            "2024-02-01T13:02:03",
+            "44000-04-03T23:45:30",
+            "NaT",
+        ],
+        dtype=f"datetime64[{unit}]",
+    )
+    actual = cudf.DatetimeIndex(values)
+    with cudf.option_context("mode.pandas_compatible", False):
+        assert actual.strftime(fmt).to_arrow().to_pylist() == expected
+    with cudf.option_context("mode.pandas_compatible", True):
+        for source in (pd.DatetimeIndex(values), actual):
+            with pytest.raises(
+                NotImplementedError, match="strftime not yet supported"
+            ):
+                source.strftime(fmt)

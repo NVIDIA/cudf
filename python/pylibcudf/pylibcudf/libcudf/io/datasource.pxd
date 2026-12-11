@@ -12,6 +12,8 @@ cdef extern from "cudf/io/datasource.hpp" \
         namespace "cudf::io" nogil:
 
     cdef cppclass datasource:
+        size_t size() except +libcudf_exception_handler const
+
         cppclass buffer:
             const uint8_t* data() except +libcudf_exception_handler const
             size_t size() except +libcudf_exception_handler const

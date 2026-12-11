@@ -117,10 +117,6 @@ def _snapshot_s3_csv(
     compression,
     reader_options,
 ):
-    if any(byte_range) and compression != plc.io.types.CompressionType.NONE:
-        raise RuntimeError(
-            "Reading compressed data using `byte range` is unsupported"
-        )
     fs = _kvikio_s3_filesystem(path)
     key = path.removeprefix("s3://")
     if nrows is not None and nrows < 0:
@@ -130,6 +126,8 @@ def _snapshot_s3_csv(
     ):
         # S3File verifies the object's ETag or version on each range read.
         with fs.open(key, "rb", cache_type="none") as source:
+            if byte_range[0] > source.size:
+                raise ValueError("Invalid byte range offset")
             if source.version_id is None and "ETag" not in source.details:
                 raise OSError(
                     "S3 object has no version or ETag for CSV recovery"
@@ -472,6 +470,20 @@ def read_csv(
 
     header_bytes = None
     if s3_path is not None and read_header:
+        if (
+            any(byte_range)
+            and c_compression != plc.io.types.CompressionType.NONE
+        ):
+            raise RuntimeError(
+                "Reading compressed data using `byte range` is unsupported"
+            )
+        # Opening the original URI enforces native KvikIO support and access
+        # before positional discovery can read from the Python client.
+        (source_size,) = source_info._get_source_sizes()
+        if byte_range[0] > source_size:
+            raise ValueError("Invalid byte range offset")
+        if byte_range[0] and header >= 0:
+            raise RuntimeError("byte_range offset with header not supported")
         filepath_or_buffer, byte_range, header_bytes = snapshot_s3()
         source_info = plc.io.SourceInfo([filepath_or_buffer])
         s3_path = None

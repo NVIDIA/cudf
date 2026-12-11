@@ -632,6 +632,7 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
     def _check_new_boolean_column(series):
         if (
             PANDAS_GE_31
+            and get_option("mode.pandas_compatible")
             and series.dtype == np.dtype("bool")
             and series._column.has_nulls()
         ):

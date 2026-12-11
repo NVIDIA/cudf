@@ -9,6 +9,7 @@ import pandas as xpd
 import pyarrow as pa
 import pytest
 
+import cudf
 from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED
 from cudf.pandas.fast_slow_proxy import FallbackError
@@ -78,6 +79,8 @@ def test_loc_append_list_preserves_columns_and_validates_length(monkeypatch):
 def test_loc_row_expansion_keeps_temporal_missing_value(dtype, missing):
     def expand(module):
         frame = module.DataFrame({"a": module.Series([1], dtype=dtype)})
+        if module is xpd:
+            assert isinstance(frame._fsproxy_wrapped, cudf.DataFrame)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             frame.loc[1] = [missing]

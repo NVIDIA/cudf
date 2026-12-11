@@ -21,7 +21,7 @@ def test_str_cat_iterator_flags():
 
 
 @pytest.mark.parametrize("allow_duplicates", [True, False])
-def test_concat_opaque_iterable_flags(allow_duplicates):
+def test_concat_opaque_iterable_flags(allow_duplicates, monkeypatch):
     def make_frames(module):
         return deque(
             module.DataFrame({"a": [value]}).set_flags(
@@ -31,7 +31,10 @@ def test_concat_opaque_iterable_flags(allow_duplicates):
         )
 
     expected = pd.concat(make_frames(pd), ignore_index=True)
-    result = xpd.concat(make_frames(xpd), ignore_index=True)
+    inputs = make_frames(xpd)
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        result = xpd.concat(inputs, ignore_index=True)
     assert (
         result.flags.allows_duplicate_labels
         == expected.flags.allows_duplicate_labels

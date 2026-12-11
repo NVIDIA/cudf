@@ -199,3 +199,11 @@ def test_melt_equal_datetime_labels_at_different_resolutions():
                 var_name=np.datetime64("2005", "Y"),
                 value_name=np.datetime64("2005-01-01", "D"),
             )
+
+
+def test_melt_preserved_index_rejects_duplicate_labels():
+    expected = pd.DataFrame({"x": [1], "y": [2]})
+    for frame in (expected, cudf.from_pandas(expected)):
+        frame.flags.allows_duplicate_labels = False
+        with pytest.raises(pd.errors.DuplicateLabelError):
+            frame.melt(ignore_index=False)

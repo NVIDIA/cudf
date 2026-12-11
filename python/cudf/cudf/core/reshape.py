@@ -799,15 +799,11 @@ def melt(
         [frame[val]._column for val in value_vars]
     )
 
-    result = cudf.DataFrame._from_data(
-        mdata,
-        attrs=frame.attrs,
-        allows_duplicate_labels=frame.flags.allows_duplicate_labels,
-    )
+    result = cudf.DataFrame._from_data(mdata, attrs=frame.attrs)
     if not ignore_index:
         taker = np.tile(np.arange(len(frame)), frame.shape[1] - len(id_vars))
         result.index = frame.index.take(taker)
-
+    result.flags.allows_duplicate_labels = frame.flags.allows_duplicate_labels
     return result
 
 

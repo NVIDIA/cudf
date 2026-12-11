@@ -51,7 +51,7 @@ from cudf_polars.streaming.utils import _concat
 from cudf_polars.utils.config import RankLocalCPUComputeMode, get_total_device_memory
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, MutableMapping
+    from collections.abc import Callable, Iterator, MutableMapping
     from concurrent.futures import Executor, ThreadPoolExecutor
     from pathlib import Path
 
@@ -877,7 +877,7 @@ def evaluate_on_rank(
     ir: IR,
     config_options: ConfigOptions[StreamingExecutor],
     *,
-    quent_query_worker_state: QuentQueryWorkerState | None = None,
+    quent_worker_runtime: cudf_polars.quent._runtime.QuentWorkerRuntime | None = None,
     query_id: uuid.UUID,
 ) -> tuple[DataFrame, list[ChannelMetadata]]:
     """
@@ -903,9 +903,9 @@ def evaluate_on_rank(
         Root of the **pre-lowered** IR graph.
     config_options
         Executor configuration forwarded from the client.
-    quent_query_worker_state
-        The Quent query-worker state for this rank, or ``None`` when tracing is
-        disabled.
+    quent_worker_runtime
+        Worker-local Quent runtime, required when tracing is enabled in
+        ``config_options``.
     query_id
         A unique identifier for the query.
 
@@ -916,19 +916,49 @@ def evaluate_on_rank(
     metadata
         Collected channel metadata.
     """
-    # Each query reserves its collective IDs from its own pool, so that the
-    # IDs agree across ranks even if this process concurrently takes part in
-    # other queries (possibly on other communicators).
-    with collective_id_scope():
-        return _evaluate_on_rank(
-            ctx,
-            comm,
-            py_executor,
-            ir,
-            config_options,
-            quent_query_worker_state=quent_query_worker_state,
-            query_id=query_id,
-        )
+    with _evaluate_on_rank_context(
+        ctx,
+        comm,
+        py_executor,
+        ir,
+        config_options,
+        quent_worker_runtime=quent_worker_runtime,
+        query_id=query_id,
+    ) as result:
+        return result
+
+
+@contextlib.contextmanager
+def _evaluate_on_rank_context(
+    ctx: Context,
+    comm: Communicator,
+    py_executor: ThreadPoolExecutor,
+    ir: IR,
+    config_options: ConfigOptions[StreamingExecutor],
+    *,
+    quent_worker_runtime: cudf_polars.quent._runtime.QuentWorkerRuntime | None,
+    query_id: uuid.UUID,
+) -> Iterator[tuple[DataFrame, list[ChannelMetadata]]]:
+    """Evaluate on this rank and keep the Quent scope open for result handling."""
+    quent_query: contextlib.AbstractContextManager[QuentQueryWorkerState | None] = (
+        contextlib.nullcontext()
+    )
+    if config_options.executor.quent_context is not None:
+        assert quent_worker_runtime is not None
+        quent_query = quent_worker_runtime.query(query_id, ctx.br())
+    with quent_query as quent_query_worker_state:
+        # Each query uses its own ID pool so concurrent queries agree across ranks.
+        with collective_id_scope():
+            result = _evaluate_on_rank(
+                ctx,
+                comm,
+                py_executor,
+                ir,
+                config_options,
+                quent_query_worker_state=quent_query_worker_state,
+                query_id=query_id,
+            )
+        yield result
 
 
 def _evaluate_on_rank(

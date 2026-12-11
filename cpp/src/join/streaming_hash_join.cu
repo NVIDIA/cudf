@@ -91,7 +91,7 @@ auto make_device_comparators(
   std::span<std::shared_ptr<row::equality::preprocessed_table> const> preprocessed_right,
   Factory factory,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref temp_mr)
+  cudf::memory_resources mr)
 {
   using allocator_type  = cudf::detail::rmm_host_allocator<Equality>;
   auto host_comparators = std::vector<Equality, allocator_type>{
@@ -105,7 +105,7 @@ auto make_device_comparators(
     cudf::host_span<Equality const>{
       host_comparators.data(), host_comparators.size(), /*is_device_accessible=*/true},
     stream,
-    temp_mr);
+    mr);
   stream.sync();  // wait for host_comparators to finish copying before it goes out of scope
   return d_comparators;
 }
@@ -117,7 +117,7 @@ auto make_device_row_comparators(
   nullate::DYNAMIC has_nulls,
   null_equality compare_nulls,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref temp_mr)
+  cudf::memory_resources mr)
 {
   using equality_type =
     row::equality::device_row_comparator<has_nested,
@@ -131,7 +131,7 @@ auto make_device_row_comparators(
       return comparator.equal_to<has_nested>(has_nulls, compare_nulls).comparator;
     },
     stream,
-    temp_mr);
+    mr);
 }
 
 auto make_device_primitive_row_comparators(
@@ -140,7 +140,7 @@ auto make_device_primitive_row_comparators(
   nullate::DYNAMIC has_nulls,
   null_equality compare_nulls,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref temp_mr)
+  cudf::memory_resources mr)
 {
   using equality_type = row::primitive::row_equality_comparator;
 
@@ -150,7 +150,7 @@ auto make_device_primitive_row_comparators(
       return equality_type{has_nulls, preprocessed_left, right, compare_nulls};
     },
     stream,
-    temp_mr);
+    mr);
 }
 
 size_type checked_batch_count(size_type batches)
@@ -562,16 +562,16 @@ CUDF_KERNEL void retrieve_kernel(size_type num_rows,
     });
 }
 
-using join_indices = std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                               std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                                         std::unique_ptr<rmm::device_uvector<size_type>>>>;
+using join_indices = std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                               std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                                         std::unique_ptr<cuda::device_buffer<size_type>>>>;
 
 join_indices make_join_indices(std::size_t size,
                                cuda::stream_ref stream,
                                rmm::device_async_resource_ref mr)
 {
   auto make_indices = [&] {
-    return std::make_unique<rmm::device_uvector<size_type>>(size, stream, mr);
+    return std::make_unique<cuda::device_buffer<size_type>>(stream, mr, size, cuda::no_init);
   };
   auto left_indices  = make_indices();
   auto batch_indices = make_indices();
@@ -634,9 +634,10 @@ join_indices retrieve_matches(size_type num_rows,
   if (join_size > 0) {
     auto& [left_indices, right_indices] = result;
     auto& [batch_indices, row_indices]  = right_indices;
-    cudf::prefetch::detail::prefetch(*left_indices, stream);
-    cudf::prefetch::detail::prefetch(*batch_indices, stream);
-    cudf::prefetch::detail::prefetch(*row_indices, stream);
+    auto const bytes                    = join_size * sizeof(size_type);
+    cudf::prefetch::detail::prefetch(left_indices->data(), bytes, stream);
+    cudf::prefetch::detail::prefetch(batch_indices->data(), bytes, stream);
+    cudf::prefetch::detail::prefetch(row_indices->data(), bytes, stream);
     retrieve_kernel<GroupSize><<<num_blocks, block_size, 0, stream.get()>>>(num_rows,
                                                                             table,
                                                                             equal,
@@ -747,11 +748,11 @@ class streaming_hash_join_impl {
                  cudf::data_type_error);
     auto const keys = right_partition.select(right_key_indices);
 
-    auto preprocessed = row::equality::preprocessed_table::create(keys, stream, mr.get_output_mr());
+    auto preprocessed     = row::equality::preprocessed_table::create(keys, stream, mr);
     auto const batch_rows = keys.num_rows();
     auto row_bitmask      = [&]() -> std::optional<cuda::device_buffer<cudf::bitmask_type>> {
       if (batch_rows > 0 && compare_nulls == null_equality::UNEQUAL && cudf::has_nulls(keys)) {
-        return cudf::detail::bitmask_and(keys, stream, mr.get_temporary_mr()).first;
+        return cudf::detail::bitmask_and(keys, stream, mr.as_temporary()).first;
       }
       return std::nullopt;
     }();
@@ -801,7 +802,7 @@ class streaming_hash_join_impl {
     static_assert(!(has_nested && use_primitive),
                   "primitive row comparators are never used for nested keys");
     auto preprocessed_left =
-      row::equality::preprocessed_table::create(left, stream, resources.get_temporary_mr());
+      row::equality::preprocessed_table::create(left, stream, resources.as_temporary());
     auto const num_batches = inserted_batches.load(std::memory_order_relaxed);
     auto const right_comparators =
       std::span{preprocessed_right}.first(static_cast<std::size_t>(num_batches));
@@ -812,14 +813,14 @@ class streaming_hash_join_impl {
                                                      nullate::DYNAMIC{has_nulls},
                                                      compare_nulls,
                                                      stream,
-                                                     resources.get_temporary_mr());
+                                                     resources.as_temporary());
       } else {
         return make_device_row_comparators<has_nested>(preprocessed_left,
                                                        right_comparators,
                                                        nullate::DYNAMIC{has_nulls},
                                                        compare_nulls,
                                                        stream,
-                                                       resources.get_temporary_mr());
+                                                       resources.as_temporary());
       }
     }();
     auto const d_batch_starts = cudf::detail::make_device_buffer_async(
@@ -911,9 +912,9 @@ table_view streaming_hash_join::get_partition(size_type batch_id) const
   return _impl->get_partition(batch_id);
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                    std::unique_ptr<rmm::device_uvector<size_type>>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                    std::unique_ptr<cuda::device_buffer<size_type>>>>
 streaming_hash_join::inner_join(table_view const& left,
                                 std::optional<std::size_t> output_size,
                                 cuda::stream_ref stream,

@@ -1,6 +1,6 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2019-2025, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
@@ -300,5 +300,45 @@ public class HostMemoryBufferTest extends CudfTestBase {
       hostBuffer2.getBytes(result, 0, 0, result.length);
       assertArrayEquals(data, result);
     }
+  }
+
+  private static void verifyPageableSameStreamAsyncRoundTrip(int length) {
+    byte[] data = rba(length);
+    byte[] sentinel = new byte[length];
+    Arrays.fill(sentinel, (byte) 0xAA);
+    byte[] midResult = new byte[length];
+    byte[] outResult = new byte[length];
+
+    try (Cuda.Stream stream = new Cuda.Stream(true);
+         HostMemoryBuffer initHost = HostMemoryBuffer.allocate(length, false);
+         HostMemoryBuffer pageableMid = HostMemoryBuffer.allocate(length, false);
+         HostMemoryBuffer pageableOut = HostMemoryBuffer.allocate(length, false);
+         DeviceMemoryBuffer devSrc = DeviceMemoryBuffer.allocate(length, stream);
+         DeviceMemoryBuffer devDst = DeviceMemoryBuffer.allocate(length, stream)) {
+      initHost.setBytes(0, data, 0, length);
+      pageableMid.setBytes(0, sentinel, 0, length);
+      pageableOut.setBytes(0, sentinel, 0, length);
+
+      devSrc.copyFromHostBufferAsync(initHost, stream);
+      pageableMid.copyFromDeviceBufferAsync(devSrc, stream);
+      devDst.copyFromHostBufferAsync(pageableMid, stream);
+      pageableOut.copyFromDeviceBufferAsync(devDst, stream);
+      stream.sync();
+
+      pageableMid.getBytes(midResult, 0, 0, length);
+      pageableOut.getBytes(outResult, 0, 0, length);
+      assertArrayEquals(data, midResult);
+      assertArrayEquals(data, outResult);
+    }
+  }
+
+  @Test
+  public void testPageableSameStreamAsyncRoundTripSmall() {
+    verifyPageableSameStreamAsyncRoundTrip(4 * 1024);
+  }
+
+  @Test
+  public void testPageableSameStreamAsyncRoundTripLarge() {
+    verifyPageableSameStreamAsyncRoundTrip(256 * 1024);
   }
 }

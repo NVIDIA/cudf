@@ -168,12 +168,14 @@ abstract public class MemoryBuffer implements AutoCloseable {
           long destOffset, MemoryBuffer src, long srcOffset, long length, Cuda.Stream stream) {
     addressOutOfBoundsCheck(address + destOffset, length, "copy range dest");
     src.addressOutOfBoundsCheck(src.address + srcOffset, length, "copy range src");
-    Cuda.memcpy(address + destOffset, src.address + srcOffset, length, CudaMemcpyKind.DEFAULT, stream);
+    Cuda.memcpy(address + destOffset, src.address + srcOffset, length, stream);
   }
 
   /**
    * Copy a subset of src to this buffer starting at destOffset using the specified CUDA stream.
    * The copy is async and may not have completed when this returns.
+   * The source and destination buffers must remain valid and unmodified until the stream is
+   * synchronized.
    * @param destOffset the offset in this to start copying from.
    * @param src what to copy from
    * @param srcOffset offset into src to start out
@@ -184,7 +186,7 @@ abstract public class MemoryBuffer implements AutoCloseable {
           long destOffset, MemoryBuffer src, long srcOffset, long length, Cuda.Stream stream) {
     addressOutOfBoundsCheck(address + destOffset, length, "copy range dest");
     src.addressOutOfBoundsCheck(src.address + srcOffset, length, "copy range src");
-    Cuda.asyncMemcpy(address + destOffset, src.address + srcOffset, length, CudaMemcpyKind.DEFAULT, stream);
+    Cuda.asyncMemcpy(address + destOffset, src.address + srcOffset, length, stream);
   }
 
   /**

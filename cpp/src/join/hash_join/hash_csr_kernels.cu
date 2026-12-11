@@ -123,22 +123,21 @@ struct padded_counts {
 }  // namespace
 
 std::pair<cuda::device_buffer<cuda::std::int64_t>, std::size_t> hash_csr_match_offsets(
-  device_span<size_type const> match_counts, cuda::stream_ref stream)
+  device_span<size_type const> match_counts, cuda::stream_ref stream, cudf::memory_resources mr)
 {
-  auto const temp_mr  = cudf::get_current_device_resource_ref();
   auto const num_rows = static_cast<size_type>(match_counts.size());
   // 64-bit indices keep the end offset's index in range when there are INT32_MAX probe rows
   auto const sizes = cuda::transform_iterator(cuda::counting_iterator<cuda::std::int64_t>{0},
                                               padded_counts{match_counts.data(), num_rows});
   cuda::device_buffer<cuda::std::int64_t> offsets(
-    stream, temp_mr, match_counts.size() + 1, cuda::no_init);
+    stream, mr.get_output_mr(), match_counts.size() + 1, cuda::no_init);
   auto const output_size = cudf::detail::sizes_to_offsets(
-    sizes, sizes + num_rows + 1, offsets.begin(), 0, stream, temp_mr);
+    sizes, sizes + num_rows + 1, offsets.begin(), 0, stream, mr.as_temporary());
   return {std::move(offsets), static_cast<std::size_t>(output_size)};
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 hash_csr_retrieve(bool is_outer,
                   std::size_t output_size,
                   device_span<cuda::std::int64_t const> offsets,
@@ -151,14 +150,17 @@ hash_csr_retrieve(bool is_outer,
 {
   CUDF_EXPECTS(offsets.size() == probe_groups.size() + 1,
                "Need one offset per probe row plus the end offset");
-  auto left_indices = std::make_unique<rmm::device_uvector<size_type>>(
-    output_size + extra_capacity, stream, mr.get_output_mr());
-  auto right_indices = std::make_unique<rmm::device_uvector<size_type>>(
-    output_size + extra_capacity, stream, mr.get_output_mr());
-  left_indices->resize(output_size, stream);
-  right_indices->resize(output_size, stream);
-  cudf::prefetch::detail::prefetch(*left_indices, stream);
-  cudf::prefetch::detail::prefetch(*right_indices, stream);
+  auto left_indices = std::make_unique<cuda::device_buffer<size_type>>(
+    stream, mr.get_output_mr(), output_size + extra_capacity, cuda::no_init);
+  auto right_indices = std::make_unique<cuda::device_buffer<size_type>>(
+    stream, mr.get_output_mr(), output_size + extra_capacity, cuda::no_init);
+  // TODO(https://github.com/NVIDIA/cccl/issues/12051): Revisit resizing to the emitted prefix
+  // when device_buffer supports keeping the tail as spare capacity.
+  if (output_size != 0) {
+    auto const bytes = output_size * sizeof(size_type);
+    cudf::prefetch::detail::prefetch(left_indices->data(), bytes, stream);
+    cudf::prefetch::detail::prefetch(right_indices->data(), bytes, stream);
+  }
 
   dispatch_bool(is_outer, [&](auto outer) {
     launch_hash_csr_retrieve_kernel<decltype(outer)::value>(

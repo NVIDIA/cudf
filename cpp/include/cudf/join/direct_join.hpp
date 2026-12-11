@@ -11,8 +11,7 @@
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
-
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <memory>
@@ -50,12 +49,12 @@ namespace CUDF_EXPORT cudf {
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned indices' device memory
  *
- * @return A pair of vectors [`left_indices`, `right_indices`] that can be used to construct the
+ * @return A pair of buffers [`left_indices`, `right_indices`] that can be used to construct the
  * result of performing an inner join between two tables with `left_keys` and `right_keys` as the
- * join keys
+ * join keys.
  */
-[[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                        std::unique_ptr<rmm::device_uvector<size_type>>>
+[[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                        std::unique_ptr<cuda::device_buffer<size_type>>>
 direct_inner_join(column_view const& left_keys,
                   column_view const& right_keys,
                   std::size_t capacity,

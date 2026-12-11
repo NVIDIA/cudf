@@ -1445,15 +1445,11 @@ def _read_parquet(
         if skip_rows is None:
             skip_rows = 0
         empty_columns = columns is not None and len(columns) == 0
+        # Filters can change the row count independently of the stored range.
+        allow_range_index = filters is None and (
+            not empty_columns or PYARROW_GE_26
+        )
         if get_option("io.parquet.low_memory"):
-            # If filters are used, we can't rely on a RangeIndex
-            # (row count may be reduced)
-            allow_range_index = filters is None and (
-                len(filepaths_or_buffers) > 1
-                if columns is None
-                else len(columns) != 0 or PYARROW_GE_26
-            )
-
             options = (
                 plc.io.parquet.ParquetReaderOptions.builder(
                     plc.io.SourceInfo(filepaths_or_buffers)
@@ -1542,12 +1538,6 @@ def _read_parquet(
                 )
             return df
         else:
-            allow_range_index = True
-            if (
-                columns is not None and len(columns) == 0 and not PYARROW_GE_26
-            ) or filters:
-                allow_range_index = False
-
             options = (
                 plc.io.parquet.ParquetReaderOptions.builder(
                     plc.io.SourceInfo(filepaths_or_buffers)
@@ -2919,6 +2909,9 @@ def _parquet_file_ranges(descriptors, sources, rows_per_file):
 
 
 def _slice_parquet_ranges(ranges, skip_rows, nrows):
+    if len(ranges) == 1:
+        stop = skip_rows + nrows if nrows >= 0 else None
+        return RangeIndex(ranges[0][skip_rows:stop])
     selected = []
     for r in ranges:
         start = min(skip_rows, len(r))
@@ -3047,8 +3040,9 @@ def _process_metadata(
                     idx = concat(filtered_idx)
                 else:
                     idx = Index._from_column(column_empty(0))
-            elif len(per_file_user_data) > 1:
-                if combine_ranges:
+            elif len(per_file_user_data) > 1 or df._num_columns:
+                # An individual fragment may carry its parent dataset's range.
+                if combine_ranges or len(per_file_user_data) == 1:
                     file_ranges = _parquet_file_ranges(
                         range_descriptors,
                         filepaths_or_buffers,

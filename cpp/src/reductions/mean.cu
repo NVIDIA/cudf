@@ -3,31 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "compound.cuh"
+#include "algebraic_reduction.cuh"
 
-#include <cudf/dictionary/dictionary_column_view.hpp>
-#include <cudf/reduction/detail/reduction_functions.hpp>
-#include <cudf/utilities/memory_resource.hpp>
+namespace cudf::reduction::detail {
 
-#include <cuda/stream>
+template std::unique_ptr<scalar> algebraic_reduce<aggregation::MEAN>(
+  column_view const&,
+  data_type,
+  std::optional<std::reference_wrapper<scalar const>>,
+  reduce_aggregation const&,
+  cuda::stream_ref,
+  cudf::memory_resources);
 
-namespace cudf {
-namespace reduction {
-namespace detail {
-
-std::unique_ptr<cudf::scalar> mean(column_view const& col,
-                                   cudf::data_type const output_dtype,
-                                   cuda::stream_ref stream,
-                                   cudf::memory_resources mr)
-{
-  auto col_type =
-    cudf::is_dictionary(col.type()) ? dictionary_column_view(col).keys().type() : col.type();
-
-  using reducer = compound::detail::element_type_dispatcher<op::mean>;
-  return cudf::type_dispatcher(
-    col_type, reducer(), col, output_dtype, /* ddof is not used for mean*/ 1, stream, mr);
-}
-
-}  // namespace detail
-}  // namespace reduction
-}  // namespace cudf
+}  // namespace cudf::reduction::detail

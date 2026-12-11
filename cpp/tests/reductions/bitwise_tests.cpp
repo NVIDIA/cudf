@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -210,6 +210,15 @@ TEST_F(BitwiseAggregationTest, InvalidInputType)
   EXPECT_THROW(cudf::reduce(string_col, *agg_or, cudf::data_type{cudf::type_to_id<int32_t>()}),
                std::invalid_argument);
   EXPECT_THROW(cudf::reduce(string_col, *agg_xor, cudf::data_type{cudf::type_to_id<int32_t>()}),
+               std::invalid_argument);
+
+  // Dictionary input is not supported
+  auto const dict_col = cudf::test::dictionary_column_wrapper<int32_t>{0x1F, 0x0F, 0x33};
+  EXPECT_THROW(cudf::reduce(dict_col, *agg_and, cudf::data_type{cudf::type_to_id<int32_t>()}),
+               std::invalid_argument);
+  EXPECT_THROW(cudf::reduce(dict_col, *agg_or, cudf::data_type{cudf::type_to_id<int32_t>()}),
+               std::invalid_argument);
+  EXPECT_THROW(cudf::reduce(dict_col, *agg_xor, cudf::data_type{cudf::type_to_id<int32_t>()}),
                std::invalid_argument);
 }
 

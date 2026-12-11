@@ -3,30 +3,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "compound.cuh"
+#include "algebraic_segmented_reduction.cuh"
 
-#include <cudf/reduction/detail/segmented_reduction_functions.hpp>
-#include <cudf/utilities/memory_resource.hpp>
+namespace cudf::reduction::detail {
 
-#include <cuda/stream>
+template std::unique_ptr<column> algebraic_segmented_reduce<aggregation::MEAN>(
+  column_view const&,
+  device_span<size_type const>,
+  data_type,
+  null_policy,
+  std::optional<std::reference_wrapper<scalar const>>,
+  segmented_reduce_aggregation const&,
+  cuda::stream_ref,
+  cudf::memory_resources);
 
-namespace cudf {
-namespace reduction {
-namespace detail {
-
-std::unique_ptr<cudf::column> segmented_mean(column_view const& col,
-                                             device_span<size_type const> offsets,
-                                             cudf::data_type const output_dtype,
-                                             null_policy null_handling,
-                                             cuda::stream_ref stream,
-                                             cudf::memory_resources mr)
-{
-  using reducer            = compound::detail::compound_segmented_dispatcher<op::mean>;
-  constexpr size_type ddof = 1;  // ddof for mean calculation
-  return cudf::type_dispatcher(
-    col.type(), reducer{}, col, offsets, output_dtype, null_handling, ddof, stream, mr);
-}
-
-}  // namespace detail
-}  // namespace reduction
-}  // namespace cudf
+}  // namespace cudf::reduction::detail

@@ -3,28 +3,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "simple.cuh"
+#include "algebraic_segmented_reduction.cuh"
 
-#include <cudf/reduction/detail/segmented_reduction_functions.hpp>
-#include <cudf/utilities/memory_resource.hpp>
+namespace cudf::reduction::detail {
 
-namespace cudf {
-namespace reduction {
-namespace detail {
+template std::unique_ptr<column> algebraic_segmented_reduce<aggregation::SUM>(
+  column_view const&,
+  device_span<size_type const>,
+  data_type,
+  null_policy,
+  std::optional<std::reference_wrapper<scalar const>>,
+  segmented_reduce_aggregation const&,
+  cuda::stream_ref,
+  cudf::memory_resources);
 
-std::unique_ptr<cudf::column> segmented_sum(
-  column_view const& col,
-  device_span<size_type const> offsets,
-  cudf::data_type const output_dtype,
-  null_policy null_handling,
-  std::optional<std::reference_wrapper<scalar const>> init,
-  cuda::stream_ref stream,
-  cudf::memory_resources mr)
-{
-  using reducer = simple::detail::column_type_dispatcher<op::sum>;
-  return cudf::type_dispatcher(
-    col.type(), reducer{}, col, offsets, output_dtype, null_handling, init, stream, mr);
-}
-}  // namespace detail
-}  // namespace reduction
-}  // namespace cudf
+}  // namespace cudf::reduction::detail

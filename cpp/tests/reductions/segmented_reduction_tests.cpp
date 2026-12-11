@@ -1584,4 +1584,72 @@ TEST_F(SegmentedReductionStringTest, MinMaxSlicedInput)
   }
 }
 
+template <typename T>
+struct SegmentedReductionDurationTest : public cudf::test::BaseFixture {};
+
+TYPED_TEST_SUITE(SegmentedReductionDurationTest, cudf::test::DurationTypes);
+
+TYPED_TEST(SegmentedReductionDurationTest, Sum)
+{
+  using T   = TypeParam;
+  using Rep = typename T::rep;
+
+  auto const type      = cudf::data_type{cudf::type_to_id<T>()};
+  auto const sum_agg   = cudf::make_sum_aggregation<cudf::segmented_reduce_aggregation>();
+  auto const offsets   = std::vector<cudf::size_type>{0, 3, 5, 5};
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
+    offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+
+  auto const input =
+    cudf::test::fixed_width_column_wrapper<T, Rep>{{1, 2, 3, -4, 10}, {1, 0, 1, 1, 1}};
+  auto const expected =
+    cudf::test::fixed_width_column_wrapper<T, Rep>{{4, 6, 0}, {true, true, false}};
+  auto const res =
+    cudf::segmented_reduce(input, d_offsets, *sum_agg, type, cudf::null_policy::EXCLUDE);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*res, expected);
+
+  auto const init = cudf::duration_scalar<T>{T{10}, true};
+  auto const expected_init =
+    cudf::test::fixed_width_column_wrapper<T, Rep>{{14, 16, 10}, {true, true, true}};
+  auto const res_init =
+    cudf::segmented_reduce(input, d_offsets, *sum_agg, type, cudf::null_policy::EXCLUDE, init);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*res_init, expected_init);
+
+  auto const other_duration = cudf::type_to_id<T>() == cudf::type_id::DURATION_SECONDS
+                                ? cudf::type_id::DURATION_MILLISECONDS
+                                : cudf::type_id::DURATION_SECONDS;
+  EXPECT_THROW(
+    cudf::segmented_reduce(
+      input, d_offsets, *sum_agg, cudf::data_type{other_duration}, cudf::null_policy::EXCLUDE),
+    cudf::logic_error);
+  EXPECT_THROW(
+    cudf::segmented_reduce(input,
+                           d_offsets,
+                           *cudf::make_mean_aggregation<cudf::segmented_reduce_aggregation>(),
+                           type,
+                           cudf::null_policy::EXCLUDE),
+    cudf::logic_error);
+}
+
+TEST_F(SegmentedReductionTestUntyped, WidenedCastAndRejectedDurationOutput)
+{
+  auto const halves    = cudf::test::fixed_width_column_wrapper<double>{0.5, 0.5, 0.25};
+  auto const offsets   = std::vector<cudf::size_type>{0, 2, 3};
+  auto const d_offsets = cudf::detail::make_device_buffer_async(
+    offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+  auto const sum_agg = cudf::make_sum_aggregation<cudf::segmented_reduce_aggregation>();
+
+  auto const res = cudf::segmented_reduce(
+    halves, d_offsets, *sum_agg, cudf::data_type{cudf::type_id::INT32}, cudf::null_policy::EXCLUDE);
+  auto const expected = cudf::test::fixed_width_column_wrapper<int32_t>{{1, 0}, {true, true}};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*res, expected);
+
+  EXPECT_THROW(cudf::segmented_reduce(halves,
+                                      d_offsets,
+                                      *sum_agg,
+                                      cudf::data_type{cudf::type_id::DURATION_SECONDS},
+                                      cudf::null_policy::EXCLUDE),
+               cudf::logic_error);
+}
+
 #undef XXX

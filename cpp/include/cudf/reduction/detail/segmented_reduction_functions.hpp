@@ -5,335 +5,198 @@
 
 #pragma once
 
+#include <cudf/aggregation.hpp>
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
+#include <cudf/detail/aggregation/algebra/compose.hpp>
+#include <cudf/detail/aggregation/algebra/concepts.hpp>
+#include <cudf/detail/aggregation/algebra/monoids.hpp>
+#include <cudf/reduction/detail/reduction_functions.hpp>
 #include <cudf/scalar/scalar.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/span.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
+#include <cuda/std/concepts>
+#include <cuda/std/type_traits>
+#include <cuda/std/utility>
 #include <cuda/stream>
 
+#include <cstddef>
+#include <functional>
+#include <memory>
 #include <optional>
 
 namespace cudf {
 namespace reduction::detail {
 
 /**
- * @brief Compute sum of each segment in the input column
+ * @brief Standalone admission table mapping `(K, Source, Result)` to its `cudf::detail::algebra`
+ * implementation for `segmented_reduce`.
  *
- * If an input segment is empty, the segment result is null.
+ * Specializing `segmented_reduce_algebra` with a `type` alias admits `(K, Source, Result)` into
+ * `algebraic_segmented_reduce<K>`. Setting `static constexpr bool accepts_init = true;` permits an
+ * initial value scalar.
  *
- * If `null_handling==null_policy::INCLUDE`, all elements in a segment must be valid
- * for the reduced value to be valid.
- * If `null_handling==null_policy::EXCLUDE`, the reduced value is valid if any element
- * in the segment is valid.
- *
- * @throw cudf::logic_error if input column type is not convertible to `output_dtype`.
- * @throw cudf::logic_error if `output_dtype` is not an arithmetic type.
- *
- * @param col Input column data
- * @param offsets Indices to identify segment boundaries within input `col`
- * @param output_dtype Data type of the output column
- * @param null_handling Specifies how null elements are processed for each segment
- * @param init Initial value of each segment
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned column's device memory
- * @return Sums of segments as type `output_dtype`
+ * MIN and MAX of string columns reduce row indices and gather afterwards: see
+ * `segmented/minmax_special_case.cuh`.
  */
-std::unique_ptr<column> segmented_sum(column_view const& col,
-                                      device_span<size_type const> offsets,
-                                      data_type const output_dtype,
-                                      null_policy null_handling,
-                                      std::optional<std::reference_wrapper<scalar const>> init,
-                                      cuda::stream_ref stream,
-                                      cudf::memory_resources mr);
+template <aggregation::Kind K, typename Source, typename Result>
+struct segmented_reduce_algebra {};
+
+template <cudf::concepts::arithmetic S, cudf::concepts::arithmetic R>
+struct segmented_reduce_algebra<aggregation::SUM, S, R> {
+  using type                         = impl::numeric_reduction_t<cudf::detail::algebra::sum, S, R>;
+  static constexpr bool accepts_init = true;
+};
+template <typename T>
+  requires(cudf::concepts::fixed_point<T> or cudf::concepts::duration<T>)
+struct segmented_reduce_algebra<aggregation::SUM, T, T> {
+  using type = cudf::detail::algebra::sum<device_storage_type_t<T>, device_storage_type_t<T>>;
+  static constexpr bool accepts_init = true;
+};
+
+template <cudf::concepts::arithmetic S, cudf::concepts::arithmetic R>
+struct segmented_reduce_algebra<aggregation::PRODUCT, S, R> {
+  using type = impl::numeric_reduction_t<cudf::detail::algebra::product, S, R>;
+  static constexpr bool accepts_init = true;
+};
+template <cudf::concepts::fixed_point T>
+struct segmented_reduce_algebra<aggregation::PRODUCT, T, T> {
+  using type = cudf::detail::algebra::product<device_storage_type_t<T>, device_storage_type_t<T>>;
+  static constexpr bool accepts_init = true;
+};
+
+template <cudf::concepts::arithmetic S, cudf::concepts::arithmetic R>
+struct segmented_reduce_algebra<aggregation::SUM_OF_SQUARES, S, R> {
+  using type = impl::numeric_reduction_t<cudf::detail::algebra::sum_of_squares, S, R>;
+};
+template <cudf::concepts::fixed_point T>
+struct segmented_reduce_algebra<aggregation::SUM_OF_SQUARES, T, T> {
+  using type =
+    cudf::detail::algebra::sum_of_squares<device_storage_type_t<T>, device_storage_type_t<T>>;
+};
+
+template <cudf::concepts::fixed_width T>
+struct segmented_reduce_algebra<aggregation::MIN, T, T> {
+  using type = cudf::detail::algebra::min<device_storage_type_t<T>, device_storage_type_t<T>>;
+  static constexpr bool accepts_init = true;
+};
+template <cudf::concepts::fixed_width T>
+struct segmented_reduce_algebra<aggregation::MAX, T, T> {
+  using type = cudf::detail::algebra::max<device_storage_type_t<T>, device_storage_type_t<T>>;
+  static constexpr bool accepts_init = true;
+};
+
+template <cudf::concepts::arithmetic S>
+struct segmented_reduce_algebra<aggregation::ANY, S, bool> {
+  using type                         = cudf::detail::algebra::max<S, bool>;
+  static constexpr bool accepts_init = true;
+};
+template <cudf::concepts::arithmetic S>
+struct segmented_reduce_algebra<aggregation::ALL, S, bool> {
+  using type                         = cudf::detail::algebra::min<S, bool>;
+  static constexpr bool accepts_init = true;
+};
+
+template <cudf::concepts::arithmetic S, cuda::std::floating_point R>
+struct segmented_reduce_algebra<aggregation::MEAN, S, R> {
+  using type = cudf::detail::algebra::mean<S, R>;
+};
+template <cudf::concepts::arithmetic S, cuda::std::floating_point R>
+struct segmented_reduce_algebra<aggregation::VARIANCE, S, R> {
+  using type = cudf::detail::algebra::variance<S, R>;
+};
+template <cudf::concepts::arithmetic S, cuda::std::floating_point R>
+struct segmented_reduce_algebra<aggregation::STD, S, R> {
+  using type = cudf::detail::algebra::standard_deviation<S, R>;
+};
+
+template <aggregation::Kind K, typename Source, typename Result>
+using segmented_reduce_algebra_t = typename segmented_reduce_algebra<K, Source, Result>::type;
+
+template <aggregation::Kind K, typename Source, typename Result>
+concept segmented_reduces =
+  requires { typename segmented_reduce_algebra<K, Source, Result>::type; };
+
+template <aggregation::Kind K, typename Source, typename Result>
+concept segmented_reduces_with_init = segmented_reduces<K, Source, Result> and requires {
+  requires bool { segmented_reduce_algebra<K, Source, Result>::accepts_init };
+};
+
+namespace segmented_impl {
+template <aggregation::Kind K, typename Source, std::size_t... Result>
+constexpr bool reduces_from(cuda::std::index_sequence<Result...>)
+{
+  return (segmented_reduces<K, Source, id_to_type<static_cast<type_id>(Result)>> or ...);
+}
+
+template <aggregation::Kind K, typename Source, std::size_t... Result>
+constexpr bool reduces_from_with_init(cuda::std::index_sequence<Result...>)
+{
+  return (segmented_reduces_with_init<K, Source, id_to_type<static_cast<type_id>(Result)>> or ...);
+}
+
+template <aggregation::Kind K, std::size_t... Source>
+constexpr bool reduces_any(cuda::std::index_sequence<Source...>)
+{
+  return (reduces_from<K, id_to_type<static_cast<type_id>(Source)>>(impl::all_type_ids) or ...);
+}
+
+template <aggregation::Kind K, std::size_t... Source>
+constexpr bool reduces_any_with_init(cuda::std::index_sequence<Source...>)
+{
+  return (reduces_from_with_init<K, id_to_type<static_cast<type_id>(Source)>>(impl::all_type_ids) or
+          ...);
+}
+}  // namespace segmented_impl
+
+template <aggregation::Kind K, typename Source>
+concept segmented_reduces_from = segmented_impl::reduces_from<K, Source>(impl::all_type_ids);
+
+template <aggregation::Kind K>
+concept segmented_reduces_any = segmented_impl::reduces_any<K>(impl::all_type_ids);
+
+template <aggregation::Kind K>
+concept segmented_reduces_any_with_init =
+  segmented_impl::reduces_any_with_init<K>(impl::all_type_ids);
 
 /**
- * @brief Computes product of each segment in the input column
+ * @brief Reduces each segment of `col` with the aggregation that `segmented_reduce_algebra` has
+ * for kind `K`.
  *
- * If an input segment is empty, the segment result is null.
+ * The definition is in `reductions/segmented/algebraic_segmented_reduction.cuh`. Each kind is
+ * instantiated in a translation unit of its own.
  *
- * If `null_handling==null_policy::INCLUDE`, all elements in a segment must be valid
- * for the reduced value to be valid.
- * If `null_handling==null_policy::EXCLUDE`, the reduced value is valid if any element
- * in the segment is valid.
+ * @throw cudf::logic_error if `segmented_reduce` does not compute the kind for the column type and
+ * `output_dtype` (see `segmented_reduces`)
  *
- * @throw cudf::logic_error if input column type is not convertible to `output_dtype`.
- * @throw cudf::logic_error if `output_dtype` is not an arithmetic type.
- *
- * @param col Input column data
- * @param offsets Indices to identify segment boundaries within input `col`
- * @param output_dtype Data type of the output column
- * @param null_handling Specifies how null elements are processed for each segment
- * @param init Initial value of each segment
+ * @tparam K The aggregation kind
+ * @param col The column of elements to reduce per segment
+ * @param offsets Indices identifying segment boundaries (`offsets.size() - 1` segments)
+ * @param output_dtype Requested data type of the output column. Numbers reduced to another type of
+ * number are accumulated in `int64_t` or `double` and cast to this type
+ * @param null_handling Specifies how null elements are processed within each segment
+ * @param init Optional initial value to combine with each segment's elements
+ * @param agg The requested aggregation, holding any parameters of the kind
  * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned column's device memory
- * @return Product of segments as type `output_dtype`
+ * @param mr Device memory resources used for temporary allocations and the returned column
+ * @return Column of `output_dtype` containing one reduced value per segment
  */
-std::unique_ptr<column> segmented_product(column_view const& col,
-                                          device_span<size_type const> offsets,
-                                          data_type const output_dtype,
-                                          null_policy null_handling,
-                                          std::optional<std::reference_wrapper<scalar const>> init,
-                                          cuda::stream_ref stream,
-                                          cudf::memory_resources mr);
+template <aggregation::Kind K>
+std::unique_ptr<column> algebraic_segmented_reduce(
+  column_view const& col,
+  device_span<size_type const> offsets,
+  data_type output_dtype,
+  null_policy null_handling,
+  std::optional<std::reference_wrapper<scalar const>> init,
+  segmented_reduce_aggregation const& agg,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr);
 
 /**
- * @brief Compute minimum of each segment in the input column
- *
- * If an input segment is empty, the segment result is null.
- *
- * If `null_handling==null_policy::INCLUDE`, all elements in a segment must be valid
- * for the reduced value to be valid.
- * If `null_handling==null_policy::EXCLUDE`, the reduced value is valid if any element
- * in the segment is valid.
- *
- * @throw cudf::logic_error if input column type is not convertible to `output_dtype`.
- *
- * @param col Input column data
- * @param offsets Indices to identify segment boundaries within input `col`
- * @param output_dtype Data type of the output column
- * @param null_handling Specifies how null elements are processed for each segment
- * @param init Initial value of each segment
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned column's device memory
- * @return Minimums of segments as type `output_dtype`
- */
-std::unique_ptr<column> segmented_min(column_view const& col,
-                                      device_span<size_type const> offsets,
-                                      data_type const output_dtype,
-                                      null_policy null_handling,
-                                      std::optional<std::reference_wrapper<scalar const>> init,
-                                      cuda::stream_ref stream,
-                                      cudf::memory_resources mr);
-
-/**
- * @brief Compute maximum of each segment in the input column
- *
- * If an input segment is empty, the segment result is null.
- *
- * If `null_handling==null_policy::INCLUDE`, all elements in a segment must be valid
- * for the reduced value to be valid.
- * If `null_handling==null_policy::EXCLUDE`, the reduced value is valid if any element
- * in the segment is valid.
- *
- * @throw cudf::logic_error if input column type is not convertible to `output_dtype`.
- *
- * @param col Input column data
- * @param offsets Indices to identify segment boundaries within input `col`
- * @param output_dtype Data type of the output column
- * @param null_handling Specifies how null elements are processed for each segment
- * @param init Initial value of each segment
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned column's device memory
- * @return Maximums of segments as type `output_dtype`
- */
-std::unique_ptr<column> segmented_max(column_view const& col,
-                                      device_span<size_type const> offsets,
-                                      data_type const output_dtype,
-                                      null_policy null_handling,
-                                      std::optional<std::reference_wrapper<scalar const>> init,
-                                      cuda::stream_ref stream,
-                                      cudf::memory_resources mr);
-
-/**
- * @brief Compute if any of the values in the segment are true when typecasted to bool
- *
- * If an input segment is empty, the segment result is null.
- *
- * If `null_handling==null_policy::INCLUDE`, all elements in a segment must be valid
- * for the reduced value to be valid.
- * If `null_handling==null_policy::EXCLUDE`, the reduced value is valid if any element
- * in the segment is valid.
- *
- * @throw cudf::logic_error if input column type is not convertible to bool.
- * @throw cudf::logic_error if `output_dtype` is not BOOL8.
- *
- * @param col Input column data
- * @param offsets Indices to identify segment boundaries within input `col`
- * @param output_dtype Data type of the output column
- * @param null_handling Specifies how null elements are processed for each segment
- * @param init Initial value of each segment
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned column's device memory
- * @return Column of type BOOL8 for the results of the segments
- */
-std::unique_ptr<column> segmented_any(column_view const& col,
-                                      device_span<size_type const> offsets,
-                                      data_type const output_dtype,
-                                      null_policy null_handling,
-                                      std::optional<std::reference_wrapper<scalar const>> init,
-                                      cuda::stream_ref stream,
-                                      cudf::memory_resources mr);
-
-/**
- * @brief Compute if all of the values in the segment are true when typecasted to bool
- *
- * If an input segment is empty, the segment result is null.
- *
- * If `null_handling==null_policy::INCLUDE`, all elements in a segment must be valid
- * for the reduced value to be valid.
- * If `null_handling==null_policy::EXCLUDE`, the reduced value is valid if any element
- * in the segment is valid.
- *
- * @throw cudf::logic_error if input column type is not convertible to bool.
- * @throw cudf::logic_error if `output_dtype` is not BOOL8.
- *
- * @param col Input column data
- * @param offsets Indices to identify segment boundaries within input `col`
- * @param output_dtype Data type of the output column
- * @param null_handling Specifies how null elements are processed for each segment
- * @param init Initial value of each segment
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned column's device memory
- * @return Column of BOOL8 for the results of the segments
- */
-std::unique_ptr<column> segmented_all(column_view const& col,
-                                      device_span<size_type const> offsets,
-                                      data_type const output_dtype,
-                                      null_policy null_handling,
-                                      std::optional<std::reference_wrapper<scalar const>> init,
-                                      cuda::stream_ref stream,
-                                      cudf::memory_resources mr);
-
-/**
- * @brief Computes mean of elements of segments in the input column
- *
- * If input segment is empty, the segment result is null.
- *
- * If `null_handling==null_policy::INCLUDE`, all elements in a segment must be valid
- * for the reduced value to be valid.
- * If `null_handling==null_policy::EXCLUDE`, the reduced value is valid if any element
- * in the segment is valid.
- *
- * @throw cudf::logic_error if input column type is not arithmetic type
- * @throw cudf::logic_error if `output_dtype` is not floating point type
- *
- * @param col Input column data
- * @param offsets Indices to identify segment boundaries within input `col`
- * @param output_dtype Data type of the output column
- * @param null_handling Specifies how null elements are processed for each segment
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned column's device memory
- * @return Column of `output_dtype` for the reduction results of the segments
- */
-std::unique_ptr<column> segmented_mean(column_view const& col,
-                                       device_span<size_type const> offsets,
-                                       data_type const output_dtype,
-                                       null_policy null_handling,
-                                       cuda::stream_ref stream,
-                                       cudf::memory_resources mr);
-
-/**
- * @brief Computes sum of squares of elements of segments in the input column
- *
- * If input segment is empty, the segment result is null.
- *
- * If `null_handling==null_policy::INCLUDE`, all elements in a segment must be valid
- * for the reduced value to be valid.
- * If `null_handling==null_policy::EXCLUDE`, the reduced value is valid if any element
- * in the segment is valid.
- *
- * @throw cudf::logic_error if input column type is not arithmetic type
- * @throw cudf::logic_error if `output_dtype` is not an arithmetic type
- *
- * @param col Input column data
- * @param offsets Indices to identify segment boundaries within input `col`
- * @param output_dtype Data type of the output column
- * @param null_handling Specifies how null elements are processed for each segment
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned column's device memory
- * @return Column of `output_dtype` for the reduction results of the segments
- */
-std::unique_ptr<column> segmented_sum_of_squares(column_view const& col,
-                                                 device_span<size_type const> offsets,
-                                                 data_type const output_dtype,
-                                                 null_policy null_handling,
-                                                 cuda::stream_ref stream,
-                                                 cudf::memory_resources mr);
-
-/**
- * @brief Computes the standard deviation of elements of segments in the input column
- *
- * If input segment is empty, the segment result is null.
- *
- * If `null_handling==null_policy::INCLUDE`, all elements in a segment must be valid
- * for the reduced value to be valid.
- * If `null_handling==null_policy::EXCLUDE`, the reduced value is valid if any element
- * in the segment is valid.
- *
- * @throw cudf::logic_error if input column type is not arithmetic type
- * @throw cudf::logic_error if `output_dtype` is not floating point type
- *
- * @param col Input column data
- * @param offsets Indices to identify segment boundaries within input `col`
- * @param output_dtype Data type of the output column
- * @param null_handling Specifies how null elements are processed for each segment
- * @param ddof Delta degrees of freedom.
- *             The divisor used is N - ddof, where N the number of elements in each segment
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned column's device memory
- * @return Column of `output_dtype` for the reduction results of the segments
- */
-std::unique_ptr<column> segmented_standard_deviation(column_view const& col,
-                                                     device_span<size_type const> offsets,
-                                                     data_type const output_dtype,
-                                                     null_policy null_handling,
-                                                     size_type ddof,
-                                                     cuda::stream_ref stream,
-                                                     cudf::memory_resources mr);
-
-/**
- * @brief Computes the variance of elements of segments in the input column
- *
- * If input segment is empty, the segment result is null.
- *
- * If `null_handling==null_policy::INCLUDE`, all elements in a segment must be valid
- * for the reduced value to be valid.
- * If `null_handling==null_policy::EXCLUDE`, the reduced value is valid if any element
- * in the segment is valid.
- *
- * @throw cudf::logic_error if input column type is not arithmetic type
- * @throw cudf::logic_error if `output_dtype` is not floating point type
- *
- * @param col Input column data
- * @param offsets Indices to identify segment boundaries within input `col`
- * @param output_dtype Data type of the output column
- * @param null_handling Specifies how null elements are processed for each segment
- * @param ddof Delta degrees of freedom.
- *             The divisor used is N - ddof, where N the number of elements in each segment
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned column's device memory
- * @return Column of `output_dtype` for the reduction results of the segments
- */
-std::unique_ptr<column> segmented_variance(column_view const& col,
-                                           device_span<size_type const> offsets,
-                                           data_type const output_dtype,
-                                           null_policy null_handling,
-                                           size_type ddof,
-                                           cuda::stream_ref stream,
-                                           cudf::memory_resources mr);
-
-/**
- * @brief Counts the number of unique values within each segment of a column
- *
- * Unique entries are counted by comparing adjacent values so the column segments
- * are expected to be sorted before calling this function otherwise the results
- * are undefined.
- *
- * If any input segment is empty, that segment's result is null.
- *
- * If `null_handling==null_policy::INCLUDE`, the segment count is the number of
- * unique values +1 which includes all the null entries in that segment.
- * If `null_handling==null_policy::EXCLUDE`, the segment count does not include nulls.
- *
- * @throw cudf::logic_error if input column type is a nested type
- *
- * @param col Input column data
- * @param offsets Indices to identify segment boundaries within input `col`
- * @param null_handling Specifies how null elements are processed for each segment
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned column's device memory
- * @return Column of unique counts per segment
+ * @brief Counts the number of unique values within each segment of a column.
  */
 std::unique_ptr<column> segmented_nunique(column_view const& col,
                                           device_span<size_type const> offsets,

@@ -7,37 +7,242 @@
 
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column_view.hpp>
+#include <cudf/detail/aggregation/algebra/compose.hpp>
+#include <cudf/detail/aggregation/algebra/concepts.hpp>
+#include <cudf/detail/aggregation/algebra/monoids.hpp>
 #include <cudf/lists/lists_column_view.hpp>
 #include <cudf/scalar/scalar.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
+#include <cuda/std/concepts>
+#include <cuda/std/type_traits>
+#include <cuda/std/utility>
 #include <cuda/stream>
 
+#include <cstddef>
 #include <optional>
+#include <utility>
 
 namespace cudf {
 namespace reduction::detail {
+
+namespace impl {
+// NOTE: Widening all integral types to `int64_t` preserves legacy `reduce` and
+// `segmented_reduce` behavior, but may do the wrong thing for unsigned types (in
+// particular `uint64_t` values >= 2^63 wrap negative before casting to the output type).
+template <cudf::concepts::arithmetic S>
+using wide_t = cuda::std::conditional_t<cuda::std::is_integral_v<S>, int64_t, double>;
+
+template <template <typename, typename> typename Monoid,
+          cudf::concepts::arithmetic S,
+          cudf::concepts::arithmetic R>
+struct numeric_reduction {
+  using type = cudf::detail::algebra::cast_result<Monoid<S, wide_t<S>>, R>;
+};
+
+template <template <typename, typename> typename Monoid,
+          cudf::concepts::arithmetic S,
+          cudf::concepts::arithmetic R>
+  requires(cuda::std::same_as<S, R> or cuda::std::same_as<wide_t<S>, R>)
+struct numeric_reduction<Monoid, S, R> {
+  using type = Monoid<S, R>;
+};
+
+template <template <typename, typename> typename Monoid,
+          cudf::concepts::arithmetic S,
+          cudf::concepts::arithmetic R>
+using numeric_reduction_t = typename numeric_reduction<Monoid, S, R>::type;
+}  // namespace impl
+
 /**
- * @brief Computes sum of elements in input column
+ * @brief Admission table mapping `(K, Source, Result)` to its `cudf::detail::algebra`
+ * implementation for scalar `reduce`.
  *
- * If all elements in input column are null, output scalar is null.
+ * Specializing `reduce_algebra` with a `type` alias admits `(K, Source, Result)` into
+ * `algebraic_reduce<K>`. Setting `static constexpr bool accepts_init = true;` permits an initial
+ * value scalar.
  *
- * @throw cudf::logic_error if input column type is not convertible to `output_dtype`
- * @throw cudf::logic_error if `output_dtype` is not an arithmetic type
- *
- * @param col input column to compute sum
- * @param output_dtype data type of return type and typecast elements of input column
- * @param init initial value of the sum
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned scalar's device memory
- * @return Sum as scalar of type `output_dtype`
+ * MIN and MAX of nested columns are reduced without the algebra, as are non-algebraic kinds: see
+ * `reductions.cpp` and `minmax_special_case.cuh`.
  */
-std::unique_ptr<scalar> sum(column_view const& col,
-                            data_type const output_dtype,
-                            std::optional<std::reference_wrapper<scalar const>> init,
-                            cuda::stream_ref stream,
-                            cudf::memory_resources mr);
+template <aggregation::Kind K, typename Source, typename Result>
+struct reduce_algebra {};
+
+template <cudf::concepts::arithmetic S, cudf::concepts::arithmetic R>
+struct reduce_algebra<aggregation::SUM, S, R> {
+  using type                         = impl::numeric_reduction_t<cudf::detail::algebra::sum, S, R>;
+  static constexpr bool accepts_init = true;
+};
+template <typename T>
+  requires(cudf::concepts::fixed_point<T> or cudf::concepts::duration<T>)
+struct reduce_algebra<aggregation::SUM, T, T> {
+  using type = cudf::detail::algebra::sum<device_storage_type_t<T>, device_storage_type_t<T>>;
+  static constexpr bool accepts_init = true;
+};
+
+template <cudf::concepts::arithmetic S, cudf::concepts::arithmetic R>
+struct reduce_algebra<aggregation::PRODUCT, S, R> {
+  using type = impl::numeric_reduction_t<cudf::detail::algebra::product, S, R>;
+  static constexpr bool accepts_init = true;
+};
+template <cudf::concepts::fixed_point T>
+struct reduce_algebra<aggregation::PRODUCT, T, T> {
+  using type = cudf::detail::algebra::product<device_storage_type_t<T>, device_storage_type_t<T>>;
+  static constexpr bool accepts_init = true;
+};
+
+template <cudf::concepts::arithmetic S, cudf::concepts::arithmetic R>
+struct reduce_algebra<aggregation::SUM_OF_SQUARES, S, R> {
+  using type = impl::numeric_reduction_t<cudf::detail::algebra::sum_of_squares, S, R>;
+};
+template <cudf::concepts::fixed_point T>
+struct reduce_algebra<aggregation::SUM_OF_SQUARES, T, T> {
+  using type =
+    cudf::detail::algebra::sum_of_squares<device_storage_type_t<T>, device_storage_type_t<T>>;
+};
+
+template <typename T>
+  requires(cudf::concepts::fixed_width<T> or cudf::concepts::string_view<T>)
+struct reduce_algebra<aggregation::MIN, T, T> {
+  using type = cudf::detail::algebra::min<device_storage_type_t<T>, device_storage_type_t<T>>;
+  static constexpr bool accepts_init = true;
+};
+template <typename T>
+  requires(cudf::concepts::fixed_width<T> or cudf::concepts::string_view<T>)
+struct reduce_algebra<aggregation::MAX, T, T> {
+  using type = cudf::detail::algebra::max<device_storage_type_t<T>, device_storage_type_t<T>>;
+  static constexpr bool accepts_init = true;
+};
+
+template <cudf::concepts::arithmetic S>
+struct reduce_algebra<aggregation::ANY, S, bool> {
+  using type                         = cudf::detail::algebra::max<S, bool>;
+  static constexpr bool accepts_init = true;
+};
+template <cudf::concepts::arithmetic S>
+struct reduce_algebra<aggregation::ALL, S, bool> {
+  using type                         = cudf::detail::algebra::min<S, bool>;
+  static constexpr bool accepts_init = true;
+};
+
+template <cudf::concepts::arithmetic S, cuda::std::floating_point R>
+struct reduce_algebra<aggregation::MEAN, S, R> {
+  using type = cudf::detail::algebra::mean<S, R>;
+};
+template <cudf::concepts::arithmetic S, cuda::std::floating_point R>
+struct reduce_algebra<aggregation::VARIANCE, S, R> {
+  using type = cudf::detail::algebra::variance<S, R>;
+};
+template <cudf::concepts::arithmetic S, cuda::std::floating_point R>
+struct reduce_algebra<aggregation::STD, S, R> {
+  using type = cudf::detail::algebra::standard_deviation<S, R>;
+};
+
+template <cuda::std::integral T>
+struct reduce_algebra<aggregation::BITWISE_AGG, T, T> {
+  using type = cudf::detail::algebra::bitwise<T, T>;
+};
+
+template <aggregation::Kind K, typename Source, typename Result>
+using reduce_algebra_t = typename reduce_algebra<K, Source, Result>::type;
+
+/**
+ * @brief Whether scalar `reduce` computes kind `K` of `Source` elements into a `Result` scalar
+ * with `cudf::detail::algebra`.
+ */
+template <aggregation::Kind K, typename Source, typename Result>
+concept reduces = requires { typename reduce_algebra<K, Source, Result>::type; };
+
+/**
+ * @brief Whether `(K, Source, Result)` is admitted by `reduce_algebra` and accepts an initial
+ * value scalar.
+ */
+template <aggregation::Kind K, typename Source, typename Result>
+concept reduces_with_init = reduces<K, Source, Result> and requires {
+  requires bool { reduce_algebra<K, Source, Result>::accepts_init };
+};
+
+namespace impl {
+inline constexpr auto all_type_ids =
+  cuda::std::make_index_sequence<static_cast<std::size_t>(type_id::NUM_TYPE_IDS)>{};
+
+template <aggregation::Kind K, typename Source, std::size_t... Result>
+constexpr bool reduces_from(cuda::std::index_sequence<Result...>)
+{
+  return (reduces<K, Source, id_to_type<static_cast<type_id>(Result)>> or ...);
+}
+
+template <aggregation::Kind K, typename Source, std::size_t... Result>
+constexpr bool reduces_from_with_init(cuda::std::index_sequence<Result...>)
+{
+  return (reduces_with_init<K, Source, id_to_type<static_cast<type_id>(Result)>> or ...);
+}
+
+template <aggregation::Kind K, std::size_t... Source>
+constexpr bool reduces_any(cuda::std::index_sequence<Source...>)
+{
+  return (reduces_from<K, id_to_type<static_cast<type_id>(Source)>>(all_type_ids) or ...);
+}
+
+template <aggregation::Kind K, std::size_t... Source>
+constexpr bool reduces_any_with_init(cuda::std::index_sequence<Source...>)
+{
+  return (reduces_from_with_init<K, id_to_type<static_cast<type_id>(Source)>>(all_type_ids) or ...);
+}
+}  // namespace impl
+
+/**
+ * @brief Whether scalar `reduce` computes kind `K` of `Source` elements into some output type.
+ */
+template <aggregation::Kind K, typename Source>
+concept reduces_from = impl::reduces_from<K, Source>(impl::all_type_ids);
+
+/**
+ * @brief Whether kind `K` has any admission rule in `reduce_algebra`.
+ */
+template <aggregation::Kind K>
+concept reduces_any = impl::reduces_any<K>(impl::all_type_ids);
+
+/**
+ * @brief Whether kind `K` accepts an initial value in `reduce_algebra`.
+ */
+template <aggregation::Kind K>
+concept reduces_any_with_init = impl::reduces_any_with_init<K>(impl::all_type_ids);
+
+/**
+ * @brief Reduces a column with the aggregation that `cudf::detail::algebra` has for kind
+ * `K`, one that `reduces` some element type
+ *
+ * The result is null if no element of the column is valid, or if the valid elements are
+ * too few for the aggregation (a variance of fewer than `ddof + 1` elements).
+ *
+ * The definition is in `reductions/algebraic_reduction.cuh`. Each kind is instantiated in a
+ * translation unit of its own.
+ *
+ * @throw cudf::logic_error if reduce does not compute the kind for the column type and
+ * `output_dtype` (see `reduces`)
+ *
+ * @tparam K The aggregation kind
+ * @param col The column to reduce
+ * @param output_dtype The type of the result. Numbers reduced to another type of number
+ * are accumulated in `int64_t` or `double` and the result is cast to this type
+ * @param init An initial value to combine with the elements, for the kinds whose result
+ * is their state
+ * @param agg The requested aggregation, which holds any parameters of the kind
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Device memory resources used to allocate the returned scalar's device memory
+ * @return The reduction as a scalar of type `output_dtype`
+ */
+template <aggregation::Kind K>
+std::unique_ptr<scalar> algebraic_reduce(column_view const& col,
+                                         data_type output_dtype,
+                                         std::optional<std::reference_wrapper<scalar const>> init,
+                                         reduce_aggregation const& agg,
+                                         cuda::stream_ref stream,
+                                         cudf::memory_resources mr);
 
 /**
  * @brief Computes sum with overflow detection of signed integer or decimal elements in input column
@@ -60,46 +265,6 @@ std::unique_ptr<scalar> sum_overflow(column_view const& col,
                                      std::optional<std::reference_wrapper<scalar const>> init,
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr);
-
-/**
- * @brief Computes minimum of elements in input column
- *
- * If all elements in input column are null, output scalar is null.
- *
- * @throw cudf::logic_error if input column type is not the same as `output_dtype`
- *
- * @param col input column to compute minimum
- * @param output_dtype data type of return type and typecast elements of input column
- * @param init initial value of the minimum
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned scalar's device memory
- * @return Minimum element as scalar of type `output_dtype`
- */
-std::unique_ptr<scalar> min(column_view const& col,
-                            data_type const output_dtype,
-                            std::optional<std::reference_wrapper<scalar const>> init,
-                            cuda::stream_ref stream,
-                            cudf::memory_resources mr);
-
-/**
- * @brief Computes maximum of elements in input column
- *
- * If all elements in input column are null, output scalar is null.
- *
- * @throw cudf::logic_error if input column type is not the same as `output_dtype`
- *
- * @param col input column to compute maximum
- * @param output_dtype data type of return type and typecast elements of input column
- * @param init initial value of the maximum
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned scalar's device memory
- * @return Maximum element as scalar of type `output_dtype`
- */
-std::unique_ptr<scalar> max(column_view const& col,
-                            data_type const output_dtype,
-                            std::optional<std::reference_wrapper<scalar const>> init,
-                            cuda::stream_ref stream,
-                            cudf::memory_resources mr);
 
 /**
  * @brief Computes index of the minimum element in the input column.
@@ -148,48 +313,6 @@ std::pair<std::unique_ptr<scalar>, std::unique_ptr<scalar>> minmax(cudf::column_
                                                                    cudf::memory_resources mr);
 
 /**
- * @brief Computes any of elements in input column is true when typecasted to bool
- *
- * If all elements in input column are null, output scalar is null.
- *
- * @throw cudf::logic_error if input column type is not convertible to bool
- * @throw cudf::logic_error if `output_dtype` is not bool
- *
- * @param col input column to compute any
- * @param output_dtype data type of return type and typecast elements of input column
- * @param init initial value of the any
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned scalar's device memory
- * @return bool scalar if any of elements is true when typecasted to bool
- */
-std::unique_ptr<scalar> any(column_view const& col,
-                            data_type const output_dtype,
-                            std::optional<std::reference_wrapper<scalar const>> init,
-                            cuda::stream_ref stream,
-                            cudf::memory_resources mr);
-
-/**
- * @brief Computes all of elements in input column is true when typecasted to bool
- *
- * If all elements in input column are null, output scalar is null.
- *
- * @throw cudf::logic_error if input column type is not convertible to bool
- * @throw cudf::logic_error if `output_dtype` is not bool
- *
- * @param col input column to compute all
- * @param output_dtype data type of return type and typecast elements of input column
- * @param init initial value of the all
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned scalar's device memory
- * @return bool scalar if all of elements is true when typecasted to bool
- */
-std::unique_ptr<scalar> all(column_view const& col,
-                            data_type const output_dtype,
-                            std::optional<std::reference_wrapper<scalar const>> init,
-                            cuda::stream_ref stream,
-                            cudf::memory_resources mr);
-
-/**
  * @brief Compute frequency for each unique element in the input column.
  *
  * The result histogram is stored in structs column having two children. The first child contains
@@ -215,109 +338,6 @@ std::unique_ptr<scalar> histogram(column_view const& input,
 std::unique_ptr<scalar> merge_histogram(column_view const& input,
                                         cuda::stream_ref stream,
                                         cudf::memory_resources mr);
-
-/**
- * @brief Computes product of elements in input column
- *
- * If all elements in input column are null, output scalar is null.
- *
- * @throw cudf::logic_error if input column type is not convertible to `output_dtype`
- * @throw cudf::logic_error if `output_dtype` is not an arithmetic type
- *
- * @param col input column to compute product
- * @param output_dtype data type of return type and typecast elements of input column
- * @param init initial value of the product
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned scalar's device memory
- * @return Product as scalar of type `output_dtype`
- */
-std::unique_ptr<scalar> product(column_view const& col,
-                                data_type const output_dtype,
-                                std::optional<std::reference_wrapper<scalar const>> init,
-                                cuda::stream_ref stream,
-                                cudf::memory_resources mr);
-
-/**
- * @brief Computes sum of squares of elements in input column
- *
- * If all elements in input column are null, output scalar is null.
- *
- * @throw cudf::logic_error if input column type is not convertible to `output_dtype`
- * @throw cudf::logic_error if `output_dtype` is not an arithmetic type
- *
- * @param col input column to compute sum of squares
- * @param output_dtype data type of return type and typecast elements of input column
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned scalar's device memory
- * @return Sum of squares as scalar of type `output_dtype`
- */
-std::unique_ptr<scalar> sum_of_squares(column_view const& col,
-                                       data_type const output_dtype,
-                                       cuda::stream_ref stream,
-                                       cudf::memory_resources mr);
-
-/**
- * @brief Computes mean of elements in input column
- *
- * If all elements in input column are null, output scalar is null.
- *
- * @throw cudf::logic_error if input column type is not arithmetic type
- * @throw cudf::logic_error if `output_dtype` is not floating point type
- *
- * @param col input column to compute mean
- * @param output_dtype data type of return type and typecast elements of input column
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned scalar's device memory
- * @return Mean as scalar of type `output_dtype`
- */
-std::unique_ptr<scalar> mean(column_view const& col,
-                             data_type const output_dtype,
-                             cuda::stream_ref stream,
-                             cudf::memory_resources mr);
-
-/**
- * @brief Computes variance of elements in input column
- *
- * If all elements in input column are null, output scalar is null.
- *
- * @throw cudf::logic_error if input column type is not arithmetic type
- * @throw cudf::logic_error if `output_dtype` is not floating point type
- *
- * @param col input column to compute variance
- * @param output_dtype data type of return type and typecast elements of input column
- * @param ddof Delta degrees of freedom. The divisor used is N - ddof, where N represents the number
- * of elements.
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned scalar's device memory
- * @return Variance as scalar of type `output_dtype`
- */
-std::unique_ptr<scalar> variance(column_view const& col,
-                                 data_type const output_dtype,
-                                 size_type ddof,
-                                 cuda::stream_ref stream,
-                                 cudf::memory_resources mr);
-
-/**
- * @brief Computes standard deviation of elements in input column
- *
- * If all elements in input column are null, output scalar is null.
- *
- * @throw cudf::logic_error if input column type is not arithmetic type
- * @throw cudf::logic_error if `output_dtype` is not floating point type
- *
- * @param col input column to compute standard deviation
- * @param output_dtype data type of return type and typecast elements of input column
- * @param ddof Delta degrees of freedom. The divisor used is N - ddof, where N represents the number
- * of elements.
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned scalar's device memory
- * @return Standard deviation as scalar of type `output_dtype`
- */
-std::unique_ptr<scalar> standard_deviation(column_view const& col,
-                                           data_type const output_dtype,
-                                           size_type ddof,
-                                           cuda::stream_ref stream,
-                                           cudf::memory_resources mr);
 
 /**
  * @brief Returns nth element in input column
@@ -408,20 +428,6 @@ std::unique_ptr<scalar> merge_sets(lists_column_view const& col,
                                    nan_equality nans_equal,
                                    cuda::stream_ref stream,
                                    cudf::memory_resources mr);
-
-/**
- * @brief Performs bitwise reduction on the input column, ignoring nulls.
- *
- * @param bit_op Bitwise operation to perform on the input
- * @param col input column to perform bitwise reduction on
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate the returned scalar's device memory
- * @return Scalar containing the result of bitwise operation on all elements of the input
- */
-std::unique_ptr<scalar> bitwise_reduction(bitwise_op bit_op,
-                                          column_view const& col,
-                                          cuda::stream_ref stream,
-                                          cudf::memory_resources mr);
 
 /**
  * @brief Computes quantile value of the elements in the input column

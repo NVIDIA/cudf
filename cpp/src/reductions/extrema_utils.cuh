@@ -139,11 +139,8 @@ class arg_minmax_dispatcher {
                                           cuda::stream_ref stream,
                                           cudf::memory_resources mr) const
   {
-    using Op = std::conditional_t<K == aggregation::ARGMIN,
-                                  reduction::detail::op::min,
-                                  reduction::detail::op::max>;
     auto const binop_generator =
-      reduction::detail::arg_minmax_binop_generator::create<Op>(input, stream, mr);
+      reduction::detail::arg_minmax_binop_generator::create<K>(input, stream, mr);
     return find_extremum_idx(cuda::counting_iterator<cudf::size_type>{0},
                              input.size(),
                              stream,

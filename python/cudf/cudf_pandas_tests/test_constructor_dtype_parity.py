@@ -291,6 +291,8 @@ def test_datetime_index_default_localization_errors(wall, policy, monkeypatch):
         ([0, 1, 1, 2], [0, 1, 1, 2]),
         ([0, 1, 1, 2], [2, 1, 3, 1]),
         ([], [2, 1, 1]),
+        ([0, 0, 4], [0, 1, 4]),
+        ([4, 1, 4], []),
         ([1, 3, 0, 2], [1, 3, 0, 2]),
         ([3, 2, 1, 0], [3, 2, 1, 0]),
     ],
@@ -304,6 +306,8 @@ def test_irregular_mixed_timezone_arithmetic(
         idx = pd.date_range(
             "2024-03-09", periods=4, freq="24h", tz="US/Eastern"
         )
+        if 4 in left_order or 4 in right_order:
+            idx = idx.insert(len(idx), pd.NaT)
         left = pd.DataFrame(
             {"a": range(len(left_order))},
             index=idx.take(left_order).rename("left"),

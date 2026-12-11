@@ -112,6 +112,9 @@ def test_reindex_temporal_string_fill_mixed_columns(fill, monkeypatch):
         {
             "time": pd.Series(["2000-01-01", None], dtype="datetime64[us]"),
             "text": pd.Series(["original", None], dtype="str"),
+            "category": pd.Categorical(
+                ["original", None], categories=["original", fill]
+            ),
         }
     )
     accelerated = xpd.DataFrame(frame)
@@ -133,14 +136,15 @@ def test_reindex_temporal_string_fill_mixed_columns(fill, monkeypatch):
 def test_reindex_temporal_string_checks_source_before_dropping_rows():
     expected = pd.Series(["3000-01-01", None], dtype="datetime64[us]")
     native = cudf.from_pandas(expected)
-    for source in (expected, xpd.Series(expected)):
-        with (
-            pytest.warns(Warning, match="reindexing with a fill_value"),
-            pytest.raises(pd.errors.OutOfBoundsDatetime),
-        ):
-            source.reindex([1, 2], fill_value="2001-01-01")
-    with (
-        cudf.option_context("mode.pandas_compatible", True),
-        pytest.raises(pd.errors.OutOfBoundsDatetime),
-    ):
-        native.reindex([1, 2], fill_value="2001-01-01")
+    with cudf.option_context("mode.pandas_compatible", True):
+        recorded = []
+        for source in (expected, native, xpd.Series(expected)):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with pytest.raises(pd.errors.OutOfBoundsDatetime):
+                    source.reindex([1, 2], fill_value="2001-01-01")
+            recorded.append(
+                [(type(w.message), str(w.message)) for w in caught]
+            )
+    assert len(recorded[0]) == 1
+    assert recorded[0] == recorded[1] == recorded[2]

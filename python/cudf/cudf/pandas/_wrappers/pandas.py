@@ -9,6 +9,7 @@ import inspect
 import operator
 import os
 import pickle
+import warnings
 from functools import cached_property
 
 import numpy as np
@@ -235,6 +236,39 @@ _CategoricalAccessor = make_intermediate_proxy_type(
 )
 
 
+def _fast_reindex(obj, *args, **kwargs):
+    if not PANDAS_GE_31 or not isinstance(kwargs.get("fill_value"), str):
+        return obj.reindex(*args, **kwargs)
+    # pandas emits the promotion warnings itself when the GPU call falls back.
+    # Preserve the caller's filters and every other warning.
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            return obj.reindex(*args, **kwargs)
+    except Exception:
+        if not _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False):
+            caught[:] = [
+                w
+                for w in caught
+                if not (
+                    w.category is pd.errors.Pandas4Warning
+                    and str(w.message).startswith(
+                        "reindexing with a fill_value"
+                    )
+                )
+            ]
+        raise
+    finally:
+        for warning in caught:
+            warnings.showwarning(
+                warning.message,
+                warning.category,
+                warning.filename,
+                warning.lineno,
+                file=warning.file,
+                line=warning.line,
+            )
+
+
 def _astype(self, *args, **kwargs):
     def astype(obj, *args, **kwargs):
         result = obj.astype(*args, **kwargs)
@@ -349,6 +383,7 @@ DataFrame = make_final_proxy_type(
     slow_to_fast=cudf.from_pandas,
     additional_attributes={
         "astype": _astype,
+        "reindex": _FastSlowAttribute("reindex", fast=_fast_reindex),
         "__array__": array_method,
         "__dir__": _DataFrame__dir__,
         "__arrow_c_stream__": _FastSlowAttribute("__arrow_c_stream__"),
@@ -444,6 +479,7 @@ Series = make_final_proxy_type(
     slow_to_fast=_slow_to_fast_series,
     additional_attributes={
         "astype": _astype,
+        "reindex": _FastSlowAttribute("reindex", fast=_fast_reindex),
         "__array__": array_method,
         "__array_function__": array_function_method,
         "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),

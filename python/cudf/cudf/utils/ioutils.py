@@ -285,8 +285,10 @@ index : bool, default None
     To retain the existing layout, the append identity needs permission to
     discover a fragment and read its Parquet schema (stored in the footer).
     When appending to a metadata-only dataset, size-split fragments store their
-    own ranges. To switch to a partitioned or physical index layout, write a
-    new dataset.
+    own ranges. PyArrow dataset readers can return positional labels when
+    combining these ranges. Start the dataset with ``index=True`` to preserve
+    the labels for those readers. To switch to a partitioned or physical
+    index layout, write a new dataset.
 partition_cols : list, optional, default None
     Column names by which to partition the dataset
     Columns are partitioned in the order they are given.

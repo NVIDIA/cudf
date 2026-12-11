@@ -6717,3 +6717,89 @@ def test_pyarrow_local_range_dataset_works_without_fsspec(
     assert [
         pq.ParquetFile(p).read().to_pandas().index.tolist() for p in parts
     ] == [[10, 12], [20, 22], [24, 26]]
+
+
+@pytest.mark.parametrize(
+    "writer", ["cudf", "pyarrow", "cudf_first", "cudf_last"]
+)
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("select", ["all", "window", "groups"])
+def test_parquet_default_range_scope(tmp_path, writer, low_memory, select):
+    for label, values in (("a", [0, 1]), ("b", [2, 3])):
+        batch = pd.DataFrame({"value": values})
+        options = {
+            "basename_template": label + "-{i}.parquet",
+            "row_group_size": 1,
+        }
+        if writer == "cudf" or (writer, label) in {
+            ("cudf_first", "a"),
+            ("cudf_last", "b"),
+        }:
+            cudf.from_pandas(batch).to_parquet(
+                tmp_path, engine="pyarrow", **options
+            )
+        else:
+            pq.write_to_dataset(
+                pa.Table.from_pandas(batch), tmp_path, **options
+            )
+    paths = sorted(tmp_path.glob("*.parquet"))
+    if select == "groups":
+        kwargs = {"row_groups": [[1], [0]]}
+        expected_values = [1, 2]
+        expected_labels = [1, 0]  # Explicit groups use per-file row offsets.
+    elif select == "window":
+        kwargs = {"skip_rows": 1, "nrows": 2}
+        expected_values = [1, 2]
+        expected_labels = [1, 0] if writer in {"cudf", "cudf_last"} else [1, 2]
+    else:
+        kwargs = {}
+        expected_values = [0, 1, 2, 3]
+        expected_labels = (
+            [0, 1, 0, 1]
+            if writer in {"cudf", "cudf_last"}
+            else expected_values
+        )
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(paths, **kwargs).to_pandas()
+    assert result.index.tolist() == expected_labels
+    assert result["value"].tolist() == expected_values
+    assert pq.ParquetDataset(
+        paths
+    ).read_pandas().to_pandas().index.tolist() == [0, 1, 2, 3]
+
+
+@pytest.mark.parametrize("writer", ["cudf", "pyarrow"])
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_parquet_single_fragment_row_groups_range_scope(
+    tmp_path, writer, low_memory
+):
+    batch = pd.DataFrame(
+        {"value": [1, 2, 3, 4]}, index=pd.RangeIndex(22, 10, -3, name="rows")
+    )
+    if writer == "cudf":
+        cudf.from_pandas(batch).to_parquet(
+            tmp_path, engine="pyarrow", row_group_size=1
+        )
+        (path,) = tmp_path.glob("*.parquet")
+    else:
+        path = tmp_path / "external.parquet"
+        batch.to_parquet(path, row_group_size=1)
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(path, row_groups=[1, 3]).to_pandas()
+    assert result.index.tolist() == ([19, 13] if writer == "cudf" else [1, 3])
+    assert result.index.name == ("rows" if writer == "cudf" else None)
+    assert result["value"].tolist() == [2, 4]
+
+
+def test_parquet_row_groups_ignore_a_copied_fragment_range(tmp_path):
+    frame = cudf.DataFrame(
+        {"v": [0, 1, 2, 3]}, index=cudf.RangeIndex(22, 10, -3)
+    )
+    original = tmp_path / "original"
+    frame.to_parquet(original, engine="pyarrow")
+    table = pq.read_table(original)
+    fragment = tmp_path / "slice.parquet"
+    pq.write_table(table.slice(1, 2), fragment, row_group_size=1)
+    result = cudf.read_parquet(fragment, row_groups=[1]).to_pandas()
+    assert result.index.tolist() == [1]
+    assert result["v"].tolist() == [2]

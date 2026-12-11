@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -9,6 +9,7 @@
 #include "io/orc/reader_impl_chunking.hpp"
 #include "io/orc/reader_impl_helpers.hpp"
 #include "io/utilities/hostdevice_span.hpp"
+#include "orc_error.cuh"
 
 #include <cudf/detail/algorithms/copy_if.cuh>
 #include <cudf/detail/copy.hpp>
@@ -16,6 +17,9 @@
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/structs/utilities.hpp>
 #include <cudf/detail/transform.hpp>
+#include <cudf/detail/utilities/batched_memcpy.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/io/config_utils.hpp>
@@ -23,13 +27,10 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-#include <rmm/device_buffer.hpp>
-#include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
-
+#include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/std/utility>
+#include <cuda/stream>
 #include <thrust/fill.h>
 #include <thrust/for_each.h>
 #include <thrust/scan.h>
@@ -62,22 +63,24 @@ namespace {
  * @param row_index_stride Distance between each row index
  * @param use_base_stride Whether to use base stride obtained from meta or use the computed value
  * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Memory resources used to allocate the returned buffer and temporary device memory
  * @return Device buffer to decompressed data
  */
-rmm::device_buffer decompress_stripe_data(
+cuda::device_buffer<std::uint8_t> decompress_stripe_data(
   range const& loaded_stripe_range,
   range const& stream_range,
   std::size_t num_decode_stripes,
   cudf::detail::hostdevice_span<compressed_stream_info> compinfo,
   stream_source_map<stripe_level_comp_info> const& compinfo_map,
   orc_decompressor const& decompressor,
-  host_span<rmm::device_buffer const> stripe_data,
+  host_span<cuda::device_buffer<std::uint8_t> const> stripe_data,
   host_span<orc_stream_info const> stream_info,
   cudf::detail::hostdevice_2dvector<column_desc>& chunks,
   cudf::detail::hostdevice_2dvector<row_group>& row_groups,
   size_type row_index_stride,
   bool use_base_stride,
-  rmm::cuda_stream_view stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   // Whether we have the comppression info precomputed.
   auto const compinfo_ready = not compinfo_map.empty();
@@ -92,9 +95,7 @@ rmm::device_buffer decompress_stripe_data(
 
     auto& stream_comp_info = compinfo[stream_idx - stream_range.begin];
     stream_comp_info       = compressed_stream_info(
-      static_cast<uint8_t const*>(
-        stripe_data[info.source.stripe_idx - loaded_stripe_range.begin].data()) +
-        info.dst_pos,
+      stripe_data[info.source.stripe_idx - loaded_stripe_range.begin].data() + info.dst_pos,
       info.length);
     if (compinfo_ready) {
       auto const& cached_comp_info                 = compinfo_map.at(info.source);
@@ -130,19 +131,23 @@ rmm::device_buffer decompress_stripe_data(
     "Inconsistent info on compression blocks");
 
   // Buffer needs to be padded.This is required by `decode_column_data_kernel`.
-  rmm::device_buffer decomp_data(
-    cudf::util::round_up_safe(total_decomp_size, BUFFER_PADDING_MULTIPLE), stream);
+  cuda::device_buffer<std::uint8_t> decomp_data(
+    stream,
+    mr.get_output_mr(),
+    cudf::detail::round_up_safe(total_decomp_size, BUFFER_PADDING_MULTIPLE),
+    cuda::no_init);
 
   // If total_decomp_size is zero, the input data may be just empty.
   // This is still a valid input, thus do not be panick.
-  if (decomp_data.is_empty()) { return decomp_data; }
+  if (decomp_data.empty()) { return decomp_data; }
 
-  rmm::device_uvector<device_span<uint8_t const>> inflate_in(
-    num_compressed_blocks + num_uncompressed_blocks, stream);
-  rmm::device_uvector<device_span<uint8_t>> inflate_out(
-    num_compressed_blocks + num_uncompressed_blocks, stream);
-  rmm::device_uvector<codec_exec_result> inflate_res(num_compressed_blocks, stream);
-  thrust::fill(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  cuda::device_buffer<device_span<uint8_t const>> inflate_in(
+    stream, mr.get_temporary_mr(), num_compressed_blocks + num_uncompressed_blocks, cuda::no_init);
+  cuda::device_buffer<device_span<uint8_t>> inflate_out(
+    stream, mr.get_temporary_mr(), num_compressed_blocks + num_uncompressed_blocks, cuda::no_init);
+  cuda::device_buffer<codec_exec_result> inflate_res(
+    stream, mr.get_temporary_mr(), num_compressed_blocks, cuda::no_init);
+  thrust::fill(cudf::detail::exec_policy_nosync(stream, mr),
                inflate_res.begin(),
                inflate_res.end(),
                codec_exec_result{0, codec_status::FAILURE});
@@ -153,7 +158,7 @@ rmm::device_buffer decompress_stripe_data(
   uint32_t start_pos             = 0;
   auto start_pos_uncomp          = (uint32_t)num_compressed_blocks;
   for (std::size_t i = 0; i < compinfo.size(); ++i) {
-    auto dst_base                 = static_cast<uint8_t*>(decomp_data.data());
+    auto dst_base                 = decomp_data.data();
     compinfo[i].uncompressed_data = dst_base + decomp_offset;
     compinfo[i].dec_in_ctl        = inflate_in.data() + start_pos;
     compinfo[i].dec_out_ctl       = inflate_out.data() + start_pos;
@@ -177,7 +182,7 @@ rmm::device_buffer decompress_stripe_data(
 
   // Value for checking whether we decompress successfully.
   // It doesn't need to be atomic as there is no race condition: we only write `true` if needed.
-  cudf::detail::hostdevice_vector<bool> any_block_failure(1, stream);
+  cudf::detail::hostdevice_vector<bool> any_block_failure(1, stream, mr.as_temporary());
   any_block_failure[0] = false;
   any_block_failure.host_to_device_async(stream);
 
@@ -188,11 +193,12 @@ rmm::device_buffer decompress_stripe_data(
     inflate_res,
     max_uncomp_block_size,
     total_decomp_size,
-    stream);
+    stream,
+    mr.as_temporary());
 
   // Check if any block has been failed to decompress.
   // Not using `thrust::any` or `thrust::count_if` to defer stream sync.
-  thrust::for_each(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::for_each(cudf::detail::exec_policy_nosync(stream, mr),
                    cuda::counting_iterator<std::size_t>{0},
                    cuda::counting_iterator{inflate_res.size()},
                    [results           = inflate_res.begin(),
@@ -203,12 +209,23 @@ rmm::device_buffer decompress_stripe_data(
                    });
 
   if (num_uncompressed_blocks > 0) {
-    cudf::io::detail::gpu_copy_uncompressed_blocks(
-      device_span<device_span<uint8_t const>>{inflate_in.data() + num_compressed_blocks,
-                                              num_uncompressed_blocks},
-      device_span<device_span<uint8_t>>{inflate_out.data() + num_compressed_blocks,
-                                        num_uncompressed_blocks},
-      stream);
+    auto const inputs   = inflate_in.data() + num_compressed_blocks;
+    auto const outputs  = inflate_out.data() + num_compressed_blocks;
+    auto const src_iter = cuda::make_transform_iterator(
+      cuda::counting_iterator<std::size_t>{0},
+      cuda::proclaim_return_type<uint8_t const*>(
+        [inputs] __device__(std::size_t i) { return inputs[i].data(); }));
+    auto const dst_iter = cuda::make_transform_iterator(
+      cuda::counting_iterator<std::size_t>{0},
+      cuda::proclaim_return_type<uint8_t*>(
+        [outputs] __device__(std::size_t i) { return outputs[i].data(); }));
+    auto const size_iter = cuda::make_transform_iterator(
+      cuda::counting_iterator<std::size_t>{0},
+      cuda::proclaim_return_type<size_t>([inputs, outputs] __device__(std::size_t i) {
+        return inputs[i].size() < outputs[i].size() ? inputs[i].size() : outputs[i].size();
+      }));
+    cudf::detail::batched_memcpy_async(
+      src_iter, dst_iter, size_iter, num_uncompressed_blocks, stream, mr.as_temporary());
   }
 
   // Copy without stream sync, thus need to wait for stream sync below to access.
@@ -270,8 +287,8 @@ rmm::device_buffer decompress_stripe_data(
  */
 void update_null_mask(cudf::detail::hostdevice_2dvector<column_desc>& chunks,
                       host_span<column_buffer> out_buffers,
-                      rmm::cuda_stream_view stream,
-                      rmm::device_async_resource_ref mr)
+                      cuda::stream_ref stream,
+                      cudf::memory_resources mr)
 {
   auto const num_stripes = chunks.size().first;
   auto const num_columns = chunks.size().second;
@@ -291,24 +308,27 @@ void update_null_mask(cudf::detail::hostdevice_2dvector<column_desc>& chunks,
       auto parent_mask_len = chunks[0][col_idx].column_num_rows;
 
       if (child_valid_map_base != nullptr) {
-        rmm::device_uvector<uint32_t> dst_idx(child_mask_len, stream);
+        cudf::memory_resources mrs(mr);
+        auto temp_mr = mrs.get_temporary_mr();
+        cuda::device_buffer<uint32_t> dst_idx(stream, temp_mr, child_mask_len, cuda::no_init);
         // Copy indexes at which the parent has valid value.
         cudf::detail::copy_if_async(
           cuda::counting_iterator<int64_t>{0},
           cuda::counting_iterator{parent_mask_len},
           dst_idx.begin(),
-          [parent_valid_map_base] __device__(auto idx) {
+          [parent_valid_map_base] __device__(auto idx) -> bool {
             return bit_is_set(parent_valid_map_base, idx);
           },
-          stream);
+          stream,
+          mrs.as_temporary());
 
         auto merged_null_mask = cudf::detail::create_null_mask(
-          parent_mask_len, mask_state::ALL_NULL, rmm::cuda_stream_view(stream), mr);
-        auto merged_mask      = static_cast<bitmask_type*>(merged_null_mask.data());
+          parent_mask_len, mask_state::ALL_NULL, cuda::stream_ref(stream), mr);
+        auto merged_mask      = merged_null_mask.data();
         uint32_t* dst_idx_ptr = dst_idx.data();
         // Copy child valid bits from child column to valid indexes, this will merge both child
         // and parent null masks
-        thrust::for_each(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+        thrust::for_each(cudf::detail::exec_policy_nosync(stream, mr),
                          cuda::counting_iterator<std::size_t>{0},
                          cuda::counting_iterator<std::size_t>{0} + dst_idx.size(),
                          [child_valid_map_base, dst_idx_ptr, merged_mask] __device__(auto idx) {
@@ -321,9 +341,8 @@ void update_null_mask(cudf::detail::hostdevice_2dvector<column_desc>& chunks,
 
       } else {
         // Since child column doesn't have a mask, copy parent null mask
-        auto mask_size = bitmask_allocation_size_bytes(parent_mask_len);
         out_buffers[col_idx].set_null_mask(
-          rmm::device_buffer(static_cast<void*>(parent_valid_map_base), mask_size, stream, mr));
+          cudf::detail::copy_bitmask(parent_valid_map_base, 0, parent_mask_len, stream, mr));
       }
     }
   }
@@ -348,6 +367,7 @@ void update_null_mask(cudf::detail::hostdevice_2dvector<column_desc>& chunks,
  * @param row_index_stride Distance between each row index
  * @param level Current nesting level being processed
  * @param d_tz_table Local time to UTC conversion table
+ * @param orc_base_epoch ORC epoch in the writer's timezone
  * @param chunks Vector of list of column chunk descriptors
  * @param row_groups Vector of list of row index descriptors
  * @param out_buffers Output columns' device buffers
@@ -359,11 +379,12 @@ void decode_stream_data(int64_t num_dicts,
                         size_type row_index_stride,
                         std::size_t level,
                         table_device_view const& d_tz_table,
+                        duration_s orc_base_epoch,
                         cudf::detail::hostdevice_2dvector<column_desc>& chunks,
                         cudf::detail::device_2dspan<row_group> row_groups,
                         std::vector<column_buffer>& out_buffers,
-                        rmm::cuda_stream_view stream,
-                        rmm::device_async_resource_ref mr)
+                        cuda::stream_ref stream,
+                        cudf::memory_resources mr)
 {
   auto const num_stripes = chunks.size().first;
   auto const num_columns = chunks.size().second;
@@ -377,23 +398,31 @@ void decode_stream_data(int64_t num_dicts,
       auto& chunk            = chunks[stripe_idx][col_idx];
       chunk.column_data_base = out_buffers[col_idx].data();
       chunk.valid_map_base   = out_buffers[col_idx].null_mask();
+      chunk.null_count       = 0;
     });
   });
 
   // Allocate global dictionary for deserializing
-  rmm::device_uvector<dictionary_entry> global_dict(num_dicts, stream);
+  cuda::device_buffer<dictionary_entry> global_dict(
+    stream, mr.get_temporary_mr(), num_dicts, cuda::no_init);
 
   chunks.host_to_device_async(stream);
-  decode_nulls_and_string_dictionaries(
-    chunks.base_device_ptr(), global_dict.data(), num_columns, num_stripes, skip_rows, stream);
+  kernel_error error_status(stream, mr.as_temporary());
+  decode_nulls_and_string_dictionaries(chunks.base_device_ptr(),
+                                       global_dict.data(),
+                                       num_columns,
+                                       num_stripes,
+                                       skip_rows,
+                                       row_groups,
+                                       level,
+                                       error_status.data(),
+                                       stream);
 
   if (level > 0) {
     // Update nullmasks for children if parent was a struct and had null mask
     update_null_mask(chunks, out_buffers, stream, mr);
   }
 
-  cudf::detail::device_scalar<size_type> error_count(
-    0, stream, cudf::get_current_device_resource_ref());
   decode_column_data(chunks.base_device_ptr(),
                      global_dict.data(),
                      row_groups,
@@ -401,15 +430,19 @@ void decode_stream_data(int64_t num_dicts,
                      num_stripes,
                      skip_rows,
                      d_tz_table,
+                     orc_base_epoch,
                      row_groups.size().first,
                      row_index_stride,
                      level,
-                     error_count.data(),
+                     error_status.data(),
                      stream);
   chunks.device_to_host_async(stream);
-  // `value` synchronizes
-  auto const num_errors = error_count.value(stream);
-  CUDF_EXPECTS(num_errors == 0, "ORC data decode failed");
+  auto const errors = error_status.value_sync(stream);
+  CUDF_EXPECTS(
+    (errors & static_cast<kernel_error::value_type>(error_code::UNREPRESENTABLE_DATE)) == 0,
+    "ORC DATE cannot be represented in the proleptic Gregorian calendar");
+  CUDF_EXPECTS(errors == 0,
+               "ORC data decode failed with code(s) " + kernel_error::to_string(errors));
 
   std::for_each(col_idx_it + 0, col_idx_it + num_columns, [&](auto col_idx) {
     out_buffers[col_idx].null_count() =
@@ -428,7 +461,8 @@ void decode_stream_data(int64_t num_dicts,
  */
 void scan_null_counts(cudf::detail::hostdevice_2dvector<column_desc> const& chunks,
                       uint32_t* d_prefix_sums,
-                      rmm::cuda_stream_view stream)
+                      cuda::stream_ref stream,
+                      cudf::memory_resources mr)
 {
   auto const num_stripes = chunks.size().first;
   if (num_stripes == 0) return;
@@ -447,10 +481,10 @@ void scan_null_counts(cudf::detail::hostdevice_2dvector<column_desc> const& chun
       prefix_sums_to_update.push_back({col_idx, d_prefix_sums + num_stripes * col_idx});
     }
   }
-  auto const d_prefix_sums_to_update = cudf::detail::make_device_uvector_async(
-    prefix_sums_to_update, stream, cudf::get_current_device_resource_ref());
+  auto const d_prefix_sums_to_update =
+    cudf::detail::make_device_buffer_async(prefix_sums_to_update, stream, mr.as_temporary());
 
-  thrust::for_each(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::for_each(cudf::detail::exec_policy_nosync(stream, mr),
                    d_prefix_sums_to_update.begin(),
                    d_prefix_sums_to_update.end(),
                    [num_stripes, chunks = chunks.device_view()] __device__(auto const& idx_psums) {
@@ -465,7 +499,7 @@ void scan_null_counts(cudf::detail::hostdevice_2dvector<column_desc> const& chun
                      thrust::inclusive_scan(thrust::seq, psums, psums + num_stripes, psums);
                    });
   // `prefix_sums_to_update` goes out of scope, copy has to be done before we return
-  stream.synchronize();
+  stream.sync();
 }
 
 /**
@@ -582,10 +616,12 @@ struct list_buffer_data {
 };
 
 // Generates offsets for list buffer from number of elements in a row.
-void generate_offsets_for_list(host_span<list_buffer_data> buff_data, rmm::cuda_stream_view stream)
+void generate_offsets_for_list(host_span<list_buffer_data> buff_data,
+                               cuda::stream_ref stream,
+                               cudf::memory_resources mr)
 {
   for (auto& list_data : buff_data) {
-    thrust::exclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::exclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                            list_data.data,
                            list_data.data + list_data.size,
                            list_data.data);
@@ -607,12 +643,14 @@ void generate_offsets_for_list(host_span<list_buffer_data> buff_data, rmm::cuda_
  * @param segment_length Value to control granularity of the output ranges
  * @param size_limit A limit on the output size of each split range
  * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Memory resources used to allocate temporary device memory
  * @return A vector of ranges as splits of the input
  */
 std::vector<range> find_table_splits(table_view const& input,
                                      size_type segment_length,
                                      std::size_t size_limit,
-                                     rmm::cuda_stream_view stream)
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
 {
   if (size_limit == 0) {
     return std::vector<range>{range{0, static_cast<std::size_t>(input.num_rows())}};
@@ -623,14 +661,14 @@ std::vector<range> find_table_splits(table_view const& input,
   // `segmented_row_bit_count` requires that `segment_length` is not larger than number of rows.
   segment_length = std::min(segment_length, input.num_rows());
 
-  auto const d_segmented_sizes = cudf::detail::segmented_row_bit_count(
-    input, segment_length, stream, cudf::get_current_device_resource_ref());
+  auto const d_segmented_sizes =
+    cudf::detail::segmented_row_bit_count(input, segment_length, stream, mr.as_temporary());
 
-  auto segmented_sizes =
-    cudf::detail::hostdevice_vector<cumulative_size>(d_segmented_sizes->size(), stream);
+  auto segmented_sizes = cudf::detail::hostdevice_vector<cumulative_size>(
+    d_segmented_sizes->size(), stream, mr.as_temporary());
 
   thrust::transform(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    cudf::detail::exec_policy_nosync(stream, mr),
     cuda::counting_iterator<cudf::size_type>{0},
     cuda::counting_iterator{d_segmented_sizes->size()},
     segmented_sizes.d_begin(),
@@ -645,7 +683,7 @@ std::vector<range> find_table_splits(table_view const& input,
                              static_cast<std::size_t>(size)};
     });
 
-  thrust::inclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::inclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                          segmented_sizes.d_begin(),
                          segmented_sizes.d_end(),
                          segmented_sizes.d_begin(),
@@ -699,8 +737,9 @@ void reader_impl::decompress_and_decode_stripes(read_mode mode)
                "Number or rows to decode exceeds the column size limit.",
                std::overflow_error);
 
-  auto const tz_table_dptr = table_device_view::create(_file_itm_data.tz_table->view(), _stream);
-  auto const num_levels    = _selected_columns.num_levels();
+  auto const tz_table_dptr =
+    table_device_view::create(_file_itm_data.tz_table->view(), _stream, _mr.as_temporary());
+  auto const num_levels = _selected_columns.num_levels();
   _out_buffers.resize(num_levels);
 
   // Column descriptors ('chunks').
@@ -717,8 +756,8 @@ void reader_impl::decompress_and_decode_stripes(read_mode mode)
       std::size_t{0},
       [](auto const& sum, auto const& cols_level) { return sum + cols_level.size(); });
 
-    return cudf::detail::make_zeroed_device_uvector_async<uint32_t>(
-      num_total_cols * stripe_count, _stream, cudf::get_current_device_resource_ref());
+    return cudf::detail::make_zeroed_device_buffer_async<uint32_t>(
+      num_total_cols * stripe_count, _stream, _mr.as_temporary());
   }();
   std::size_t num_processed_lvl_columns      = 0;
   std::size_t num_processed_prev_lvl_columns = 0;
@@ -736,7 +775,8 @@ void reader_impl::decompress_and_decode_stripes(read_mode mode)
         max_num_streams = std::max(max_num_streams, stream_range.size());
       }
     }
-    return cudf::detail::hostdevice_vector<compressed_stream_info>{max_num_streams, _stream};
+    return cudf::detail::hostdevice_vector<compressed_stream_info>{
+      max_num_streams, _stream, _mr.as_temporary()};
   }();
 
   auto& col_meta = *_col_meta;
@@ -753,7 +793,8 @@ void reader_impl::decompress_and_decode_stripes(read_mode mode)
     auto& chunks      = lvl_chunks[level];
 
     auto const num_lvl_columns = columns_level.size();
-    chunks = cudf::detail::hostdevice_2dvector<column_desc>(stripe_count, num_lvl_columns, _stream);
+    chunks                     = cudf::detail::hostdevice_2dvector<column_desc>(
+      stripe_count, num_lvl_columns, _stream, _mr.as_temporary());
     memset(chunks.base_host_ptr(), 0, chunks.size_bytes());
 
     bool const use_index =
@@ -801,8 +842,7 @@ void reader_impl::decompress_and_decode_stripes(read_mode mode)
       CUDF_EXPECTS(not is_stripe_data_empty or stripe_info->indexLength == 0,
                    "Invalid index rowgroup stream data");
 
-      auto const dst_base =
-        static_cast<uint8_t*>(stripe_data[stripe_idx - load_stripe_start].data());
+      auto const dst_base           = stripe_data[stripe_idx - load_stripe_start].data();
       auto const num_rows_in_stripe = static_cast<int64_t>(stripe_info->numberOfRows);
 
       uint32_t const rowgroup_id = num_rowgroups;
@@ -837,6 +877,10 @@ void reader_impl::decompress_and_decode_stripes(read_mode mode)
 
         // num_child_rows for a struct column will be same, for other nested types it will be
         // calculated.
+        chunk.convert_dates_to_proleptic =
+          _options.convert_dates_to_proleptic and
+          _metadata.per_file_metadata[stripe.source_idx].ff.calendar ==
+            CalendarKind::JULIAN_GREGORIAN;
         chunk.num_child_rows = (chunk.type_kind != STRUCT) ? 0 : chunk.num_rows;
         chunk.dtype_id       = column_types[col_idx].id();
         chunk.decimal_scale  = _metadata.per_file_metadata[stripe.source_idx]
@@ -870,8 +914,8 @@ void reader_impl::decompress_and_decode_stripes(read_mode mode)
     if (stripe_data.empty()) { continue; }
 
     // Process dataset chunks into output columns.
-    auto row_groups =
-      cudf::detail::hostdevice_2dvector<row_group>(num_rowgroups, num_lvl_columns, _stream);
+    auto row_groups = cudf::detail::hostdevice_2dvector<row_group>(
+      num_rowgroups, num_lvl_columns, _stream, _mr.as_temporary());
     if (level > 0 and row_groups.size().first) {
       cudf::host_span<row_group> row_groups_span(row_groups.base_host_ptr(),
                                                  num_rowgroups * num_lvl_columns);
@@ -906,12 +950,14 @@ void reader_impl::decompress_and_decode_stripes(read_mode mode)
                                                 row_groups,
                                                 _metadata.get_row_index_stride(),
                                                 level == 0,
-                                                _stream);
+                                                _stream,
+                                                _mr.as_temporary());
 
       // Just save the decompressed data and clear out the raw data to free up memory.
       stripe_data[stripe_start - load_stripe_start] = std::move(decomp_data);
       for (std::size_t i = 1; i < stripe_count; ++i) {
-        stripe_data[i + stripe_start - load_stripe_start] = {};
+        stripe_data[i + stripe_start - load_stripe_start] =
+          cuda::device_buffer<std::uint8_t>(_stream, _mr.get_temporary_mr());
       }
 
     } else {
@@ -954,6 +1000,7 @@ void reader_impl::decompress_and_decode_stripes(read_mode mode)
                        _metadata.get_row_index_stride(),
                        level,
                        *tz_table_dptr,
+                       _file_itm_data.orc_base_epoch,
                        chunks,
                        row_groups,
                        _out_buffers[level],
@@ -962,8 +1009,10 @@ void reader_impl::decompress_and_decode_stripes(read_mode mode)
 
     if (nested_cols.size()) {
       // Extract information to process nested child columns.
-      scan_null_counts(
-        chunks, null_count_prefix_sums.data() + num_processed_lvl_columns * stripe_count, _stream);
+      scan_null_counts(chunks,
+                       null_count_prefix_sums.data() + num_processed_lvl_columns * stripe_count,
+                       _stream,
+                       _mr);
 
       row_groups.device_to_host(_stream);
       aggregate_child_meta(
@@ -979,7 +1028,7 @@ void reader_impl::decompress_and_decode_stripes(read_mode mode)
           }
         });
 
-      if (not buff_data.empty()) { generate_offsets_for_list(buff_data, _stream); }
+      if (not buff_data.empty()) { generate_offsets_for_list(buff_data, _stream, _mr); }
     }
     num_processed_prev_lvl_columns = num_processed_lvl_columns;
     num_processed_lvl_columns += num_lvl_columns;
@@ -1009,10 +1058,12 @@ void reader_impl::decompress_and_decode_stripes(read_mode mode)
 
     auto& stripe_data = _file_itm_data.lvl_stripe_data[level];
     if (_metadata.per_file_metadata[0].ps.compression != orc::NONE) {
-      stripe_data[stripe_start - load_stripe_start] = {};
+      stripe_data[stripe_start - load_stripe_start] =
+        cuda::device_buffer<std::uint8_t>(_stream, _mr.get_temporary_mr());
     } else {
       for (std::size_t i = 0; i < stripe_count; ++i) {
-        stripe_data[i + stripe_start - load_stripe_start] = {};
+        stripe_data[i + stripe_start - load_stripe_start] =
+          cuda::device_buffer<std::uint8_t>(_stream, _mr.get_temporary_mr());
       }
     }
   }
@@ -1025,7 +1076,8 @@ void reader_impl::decompress_and_decode_stripes(read_mode mode)
   _chunk_read_data.output_table_ranges = find_table_splits(_chunk_read_data.decoded_table->view(),
                                                            _chunk_read_data.output_row_granularity,
                                                            _chunk_read_data.chunk_read_limit,
-                                                           _stream);
+                                                           _stream,
+                                                           _mr);
 }
 
 }  // namespace cudf::io::orc::detail

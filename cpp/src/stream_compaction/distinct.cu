@@ -1,27 +1,37 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "distinct_helpers.hpp"
+#include "hash/murmurhash3_x86_32.cuh"
 
-#include <cudf/column/column_view.hpp>
+#include <cudf/column/column.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/detail/cuco_helpers.hpp>
 #include <cudf/detail/gather.hpp>
-#include <cudf/detail/iterator.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/row_operator/equality.cuh>
 #include <cudf/detail/row_operator/hashing.cuh>
 #include <cudf/detail/stream_compaction.hpp>
+#include <cudf/hashing.hpp>
+#include <cudf/hashing/detail/hashing.hpp>
+#include <cudf/stream_compaction.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-#include <rmm/device_uvector.hpp>
+#include <rmm/device_buffer.hpp>
 #include <rmm/mr/polymorphic_allocator.hpp>
+#include <rmm/resource_ref.hpp>
 
+#include <cuco/types.cuh>
+#include <cuda/buffer>
+#include <cuda/stream>
+
+#include <memory>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -41,7 +51,7 @@ namespace {
  * @param func The input functor to invoke
  */
 template <bool HasNested, typename Func>
-rmm::device_uvector<cudf::size_type> dispatch_row_equal(
+std::pair<cuda::device_buffer<size_type>, size_type> dispatch_row_equal(
   null_equality compare_nulls,
   nan_equality compare_nans,
   bool has_nulls,
@@ -64,45 +74,75 @@ rmm::device_uvector<cudf::size_type> dispatch_row_equal(
 }
 }  // namespace
 
-rmm::device_uvector<size_type> distinct_indices(table_view const& input,
-                                                duplicate_keep_option keep,
-                                                null_equality nulls_equal,
-                                                nan_equality nans_equal,
-                                                rmm::cuda_stream_view stream,
-                                                rmm::device_async_resource_ref mr)
+std::pair<cuda::device_buffer<size_type>, size_type> distinct_indices(table_view const& input,
+                                                                      duplicate_keep_option keep,
+                                                                      null_equality nulls_equal,
+                                                                      nan_equality nans_equal,
+                                                                      cuda::stream_ref stream,
+                                                                      cudf::memory_resources mr)
 {
   auto const num_rows = input.num_rows();
 
   if (num_rows == 0 or input.num_columns() == 0) {
-    return rmm::device_uvector<size_type>(0, stream, mr);
+    return {cuda::device_buffer<size_type>{stream, mr.get_output_mr()}, 0};
   }
 
   auto const preprocessed_input =
-    cudf::detail::row::hash::preprocessed_table::create(input, stream);
+    cudf::detail::row::hash::preprocessed_table::create(input, stream, mr.as_temporary());
   auto const has_nulls          = nullate::DYNAMIC{cudf::has_nested_nulls(input)};
   auto const has_nested_columns = cudf::detail::has_nested_columns(input);
 
   auto const row_hash  = cudf::detail::row::hash::row_hasher(preprocessed_input);
   auto const row_equal = cudf::detail::row::equality::self_comparator(preprocessed_input);
 
-  auto const helper_func = [&](auto const& d_equal) {
+  auto const helper_func = [&](auto const& d_equal, auto const& d_hash, auto const& reduce_func) {
     using RowEqual = std::decay_t<decltype(d_equal)>;
-    auto set       = distinct_set_t<RowEqual>{num_rows,
-                                              0.5,  // desired load factor
-                                              cuco::empty_key{cudf::detail::CUDF_SIZE_TYPE_SENTINEL},
-                                              d_equal,
-                                              {row_hash.device_hasher(has_nulls)},
-                                              {},
-                                              {},
-                                              rmm::mr::polymorphic_allocator<char>{},
-                                              stream.value()};
-    return detail::reduce_by_row(set, num_rows, keep, stream, mr);
+    using RowHash  = std::decay_t<decltype(d_hash)>;
+    auto set =
+      distinct_set_t<RowEqual, RowHash>{num_rows,
+                                        0.5,  // desired load factor
+                                        cuco::empty_key{cudf::detail::CUDF_SIZE_TYPE_SENTINEL},
+                                        d_equal,
+                                        d_hash,
+                                        {},
+                                        {},
+                                        rmm::mr::polymorphic_allocator<char>{mr.get_temporary_mr()},
+                                        stream.get()};
+    return reduce_func(set);
   };
 
-  if (cudf::detail::has_nested_columns(input)) {
-    return dispatch_row_equal<true>(nulls_equal, nans_equal, has_nulls, row_equal, helper_func);
+  if (has_nested_columns) {
+    if (keep == duplicate_keep_option::KEEP_ANY) {
+      auto const hashes =
+        cudf::hashing::detail::murmurhash3_x86_32(preprocessed_input,
+                                                  num_rows,
+                                                  hashing::detail::DEFAULT_ALGORITHM_HASH_SEED,
+                                                  stream,
+                                                  mr.as_temporary());
+      auto const d_hash = distinct_precomputed_hash{hashes->view().data<hash_value_type>()};
+      return dispatch_row_equal<true>(
+        nulls_equal, nans_equal, has_nulls, row_equal, [&](auto const& d_equal) {
+          return helper_func(d_equal, d_hash, [&](auto& set) {
+            return detail::reduce_by_row_keep_any(set, num_rows, stream, mr);
+          });
+        });
+    }
+
+    auto const d_hash = row_hash.device_hasher(has_nulls);
+    return dispatch_row_equal<true>(
+      nulls_equal, nans_equal, has_nulls, row_equal, [&](auto const& d_equal) {
+        return helper_func(d_equal, d_hash, [&](auto& set) {
+          return detail::reduce_by_row_keep_first_last_none(set, num_rows, keep, stream, mr);
+        });
+      });
   } else {
-    return dispatch_row_equal<false>(nulls_equal, nans_equal, has_nulls, row_equal, helper_func);
+    auto const d_hash = row_hash.device_hasher(has_nulls);
+    return dispatch_row_equal<false>(
+      nulls_equal, nans_equal, has_nulls, row_equal, [&](auto const& d_equal) {
+        return helper_func(d_equal, d_hash, [&](auto& set) {
+          return detail::reduce_by_row(set, num_rows, keep, stream, mr);
+        });
+      });
   }
 }
 
@@ -111,21 +151,18 @@ std::unique_ptr<table> distinct(table_view const& input,
                                 duplicate_keep_option keep,
                                 null_equality nulls_equal,
                                 nan_equality nans_equal,
-                                rmm::cuda_stream_view stream,
-                                rmm::device_async_resource_ref mr)
+                                cuda::stream_ref stream,
+                                cudf::memory_resources mr)
 {
   if (input.num_rows() == 0 or input.num_columns() == 0 or keys.empty()) {
     return empty_like(input);
   }
 
-  auto const gather_map = detail::distinct_indices(input.select(keys),
-                                                   keep,
-                                                   nulls_equal,
-                                                   nans_equal,
-                                                   stream,
-                                                   cudf::get_current_device_resource_ref());
+  auto const gather_map = detail::distinct_indices(
+    input.select(keys), keep, nulls_equal, nans_equal, stream, mr.as_temporary());
   return detail::gather(input,
-                        gather_map,
+                        device_span<size_type const>{gather_map.first.data(),
+                                                     static_cast<std::size_t>(gather_map.second)},
                         out_of_bounds_policy::DONT_CHECK,
                         negative_index_policy::NOT_ALLOWED,
                         stream,
@@ -139,8 +176,8 @@ std::unique_ptr<table> distinct(table_view const& input,
                                 duplicate_keep_option keep,
                                 null_equality nulls_equal,
                                 nan_equality nans_equal,
-                                rmm::cuda_stream_view stream,
-                                rmm::device_async_resource_ref mr)
+                                cuda::stream_ref stream,
+                                cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::distinct(input, keys, keep, nulls_equal, nans_equal, stream, mr);
@@ -150,12 +187,16 @@ std::unique_ptr<column> distinct_indices(table_view const& input,
                                          duplicate_keep_option keep,
                                          null_equality nulls_equal,
                                          nan_equality nans_equal,
-                                         rmm::cuda_stream_view stream,
-                                         rmm::device_async_resource_ref mr)
+                                         cuda::stream_ref stream,
+                                         cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  auto indices = detail::distinct_indices(input, keep, nulls_equal, nans_equal, stream, mr);
-  return std::make_unique<column>(std::move(indices), rmm::device_buffer{}, 0);
+  auto [indices, size] = detail::distinct_indices(input, keep, nulls_equal, nans_equal, stream, mr);
+  return std::make_unique<column>(data_type{type_id::INT32},
+                                  size,
+                                  std::move(indices),
+                                  cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                  0);
 }
 
 }  // namespace cudf

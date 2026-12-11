@@ -1,9 +1,9 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "strings/regex/regex_program_impl.h"
+#include "strings/regex/regex_program_impl.hpp"
 #include "strings/regex/utilities.cuh"
 
 #include <cudf/column/column.hpp>
@@ -18,13 +18,12 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-
+#include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/stream>
 #include <thrust/execution_policy.h>
 #include <thrust/fill.h>
-#include <thrust/iterator/permutation_iterator.h>
 
 namespace cudf {
 namespace strings {
@@ -76,29 +75,31 @@ struct extract_fn {
 //
 std::unique_ptr<table> extract(strings_column_view const& input,
                                regex_program const& prog,
-                               rmm::cuda_stream_view stream,
-                               rmm::device_async_resource_ref mr)
+                               cuda::stream_ref stream,
+                               cudf::memory_resources mr)
 {
   // create device object from regex_program
-  auto d_prog = regex_device_builder::create_prog_device(prog, stream);
+  auto d_prog = regex_device_builder::create_prog_device(prog, stream, mr.as_temporary());
 
   auto const groups = d_prog->group_counts();
   CUDF_EXPECTS(groups > 0, "Group indicators not found in regex pattern");
 
-  auto indices   = rmm::device_uvector<string_index_pair>(input.size() * groups, stream);
+  auto indices = cuda::device_buffer<string_index_pair>(
+    stream, mr.get_temporary_mr(), input.size() * groups, cuda::no_init);
   auto d_indices = cudf::detail::device_2dspan<string_index_pair>(indices, groups);
 
-  auto const d_strings = column_device_view::create(input.parent(), stream);
+  auto const d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
 
   if (!input.is_empty()) {
-    launch_for_each_kernel(extract_fn{*d_strings, d_indices}, *d_prog, input.size(), stream);
+    launch_for_each_kernel(
+      extract_fn{*d_strings, d_indices}, *d_prog, input.size(), stream, mr.as_temporary());
   }
 
   // build a result column for each group
   std::vector<std::unique_ptr<column>> results(groups);
   auto make_strings_lambda = [&](size_type column_index) {
     // this iterator transposes the extract results into column order
-    auto indices_itr = thrust::make_permutation_iterator(
+    auto indices_itr = cuda::make_permutation_iterator(
       indices.begin(),
       cudf::detail::make_counting_transform_iterator(
         0, cuda::proclaim_return_type<size_type>([column_index, groups] __device__(size_type idx) {
@@ -146,13 +147,13 @@ struct extract_single_fn {
 std::unique_ptr<column> extract_single(strings_column_view const& input,
                                        regex_program const& prog,
                                        size_type group,
-                                       rmm::cuda_stream_view stream,
-                                       rmm::device_async_resource_ref mr)
+                                       cuda::stream_ref stream,
+                                       cudf::memory_resources mr)
 {
   if (input.is_empty()) { return make_empty_column(type_id::STRING); }
 
   // create device object from regex_program
-  auto d_prog = regex_device_builder::create_prog_device(prog, stream);
+  auto d_prog = regex_device_builder::create_prog_device(prog, stream, mr.as_temporary());
 
   auto const groups = d_prog->group_counts();
   CUDF_EXPECTS(groups > 0, "capture groups not found in regex pattern", std::invalid_argument);
@@ -160,14 +161,19 @@ std::unique_ptr<column> extract_single(strings_column_view const& input,
                "group parameter outside the range of capture groups found in the regex pattern",
                std::invalid_argument);
 
-  auto indices = rmm::device_uvector<string_index_pair>(input.size(), stream);
+  auto indices = cuda::device_buffer<string_index_pair>(
+    stream, mr.get_temporary_mr(), input.size(), cuda::no_init);
 
-  auto const d_strings = column_device_view::create(input.parent(), stream);
+  auto const d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
 
-  launch_transform_kernel(
-    extract_single_fn{*d_strings, group}, *d_prog, indices.data(), input.size(), stream);
+  launch_transform_kernel(extract_single_fn{*d_strings, group},
+                          *d_prog,
+                          indices.data(),
+                          input.size(),
+                          stream,
+                          mr.as_temporary());
 
-  return make_strings_column(indices.begin(), indices.end(), stream, mr);
+  return cudf::make_strings_column(indices, stream, mr);
 }
 
 }  // namespace detail
@@ -176,8 +182,8 @@ std::unique_ptr<column> extract_single(strings_column_view const& input,
 
 std::unique_ptr<table> extract(strings_column_view const& input,
                                regex_program const& prog,
-                               rmm::cuda_stream_view stream,
-                               rmm::device_async_resource_ref mr)
+                               cuda::stream_ref stream,
+                               cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::extract(input, prog, stream, mr);
@@ -186,8 +192,8 @@ std::unique_ptr<table> extract(strings_column_view const& input,
 std::unique_ptr<column> extract_single(strings_column_view const& input,
                                        regex_program const& prog,
                                        size_type group,
-                                       rmm::cuda_stream_view stream,
-                                       rmm::device_async_resource_ref mr)
+                                       cuda::stream_ref stream,
+                                       cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::extract_single(input, prog, group, stream, mr);

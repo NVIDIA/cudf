@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -15,6 +15,7 @@
 #include "reader_impl_chunking.hpp"
 #include "reader_impl_helpers.hpp"
 
+#include <cudf/detail/utilities/getenv_or.hpp>
 #include <cudf/detail/utilities/host_vector.hpp>
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/detail/parquet.hpp>
@@ -22,7 +23,7 @@
 #include <cudf/io/parquet_schema.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream>
 
 #include <memory>
 #include <optional>
@@ -50,13 +51,13 @@ class reader_impl {
    * @param parquet_metadatas Pre-materialized Parquet file metadata(s). Read from sources if empty
    * @param options Settings for controlling reading behavior
    * @param stream CUDA stream used for device memory operations and kernel launches
-   * @param mr Device memory resource to use for device memory allocation
+   * @param mr Memory resources used to allocate temporary and output device memory
    */
   explicit reader_impl(std::vector<std::unique_ptr<datasource>>&& sources,
                        std::vector<FileMetaData>&& parquet_metadatas,
                        parquet_reader_options const& options,
-                       rmm::cuda_stream_view stream,
-                       rmm::device_async_resource_ref mr);
+                       cuda::stream_ref stream,
+                       cudf::memory_resources mr);
 
   /**
    * @brief Read an entire set or a subset of data and returns a set of columns
@@ -97,15 +98,15 @@ class reader_impl {
    * @param parquet_metadatas Pre-materialized Parquet file metadata(s). Read from sources if empty
    * @param options Settings for controlling reading behavior
    * @param stream CUDA stream used for device memory operations and kernel launches
-   * @param mr Device memory resource to use for device memory allocation
+   * @param mr Memory resources used to allocate temporary and output device memory
    */
   explicit reader_impl(std::size_t chunk_read_limit,
                        std::size_t pass_read_limit,
                        std::vector<std::unique_ptr<datasource>>&& sources,
                        std::vector<FileMetaData>&& parquet_metadatas,
                        parquet_reader_options const& options,
-                       rmm::cuda_stream_view stream,
-                       rmm::device_async_resource_ref mr);
+                       cuda::stream_ref stream,
+                       cudf::memory_resources mr);
 
   reader_impl(reader_impl const&)            = delete;
   reader_impl& operator=(reader_impl const&) = delete;
@@ -179,7 +180,7 @@ class reader_impl {
   /**
    * @brief Preprocess string length and bounds information for the subpass.
    *
-   * At the end of this process, the `str_bytes` field of the the PageInfo struct
+   * At the end of this process, the `str_bytes` field of the PageInfo struct
    * will be populated, and if applicable, the delta_temp_buf in the subpass struct will
    * be allocated and the pages in the subpass will point into it properly.
    *
@@ -187,6 +188,29 @@ class reader_impl {
    * @param read_info The range of rows to be read in the subpass
    */
   void preprocess_chunk_strings(read_mode mode, row_range const& read_info);
+
+  /**
+   * @brief Detect per-column eligibility for direct Parquet-dict → DICTIONARY32 transcode, and
+   * apply the required host-side mutations to `_output_buffers` and `subpass.pages`.
+   *
+   * Must be called after `prepare_data()`. Populates `_dict_transcode_eligible` with a bool per
+   * input column indicating whether the column will be assembled as a DICTIONARY32 output later in
+   * `assemble_dict_transcoded_columns`. That member is the sole signal of whether the fast path is
+   * active: `assemble_dict_transcoded_columns` no-ops when no column is eligible.
+   *
+   * @param mode Value indicating if the data sources are read all at once or chunk by chunk
+   */
+  void prepare_dict_transcode(read_mode mode);
+
+  /**
+   * @brief Assemble DICTIONARY32 output columns for input columns that were marked eligible by
+   * `prepare_dict_transcode`.
+   *
+   * @param out_columns The output columns vector to transcode in place.
+   * @param mr Memory resources for the assembled columns
+   */
+  void assemble_dict_transcoded_columns(std::vector<std::unique_ptr<column>>& out_columns,
+                                        cudf::memory_resources mr);
 
   /**
    * @brief Copies over the relevant page mask information for the subpass
@@ -214,6 +238,15 @@ class reader_impl {
    * read completion
    */
   std::pair<bool, std::future<void>> read_column_chunks();
+
+  /**
+   * @brief Build the `column_selection_options` bundle for `select_columns()`.
+   *
+   * @param options Reader options
+   * @return Column selection options
+   */
+  [[nodiscard]] column_selection_options make_column_selection_options(
+    parquet_reader_options const& options) const;
 
   /**
    * @brief Read compressed data and page information for the current pass.
@@ -299,11 +332,13 @@ class reader_impl {
    * @param mode Value indicating if the data sources are read all at once or chunk by chunk
    * @param out_metadata The output table metadata
    * @param out_columns The columns for building the output table
+   * @param mr Memory resources for the decoded columns
    * @return The output table along with columns' metadata
    */
   table_with_metadata finalize_output(read_mode mode,
                                       table_metadata& out_metadata,
-                                      std::vector<std::unique_ptr<column>>& out_columns);
+                                      std::vector<std::unique_ptr<column>>& out_columns,
+                                      cudf::memory_resources mr);
 
   /**
    * @brief Allocate data buffers for the output columns.
@@ -311,8 +346,31 @@ class reader_impl {
    * @param mode Value indicating if the data sources are read all at once or chunk by chunk
    * @param skip_rows Crop all rows below skip_rows
    * @param num_rows Number of rows to read
+   * @param mr Memory resources for the decoded columns
    */
-  void allocate_columns(read_mode mode, size_t skip_rows, size_t num_rows);
+  void allocate_columns(read_mode mode,
+                        size_t skip_rows,
+                        size_t num_rows,
+                        cudf::memory_resources mr);
+
+  /**
+   * @brief Checks if a decoded column buffer is copied again by the dictionary encode before it
+   * is returned
+   *
+   * @param buffer Column buffer
+   * @param top_level_index Index of the top-level output column, or `std::nullopt` if nested
+   * @return True if the column buffer belongs on the temporary resource
+   */
+  [[nodiscard]] bool is_intermediate_column(cudf::io::detail::inline_column_buffer const& buffer,
+                                            std::optional<size_t> top_level_index) const;
+
+  /**
+   * @brief Schema used to build the top-level output column from its buffer.
+   *
+   * @param index Index of the top-level output column
+   * @return Reader column schema, if any
+   */
+  [[nodiscard]] std::optional<reader_column_schema> output_column_schema(size_t index) const;
 
   /**
    * @brief Calculate per-page offsets for string data
@@ -342,6 +400,17 @@ class reader_impl {
                                                 size_t num_rows);
 
   /**
+   * @brief Fill in string and list offsets for rows covered by pruned data pages.
+   *
+   * @param skip_rows Offset of the first row in the table chunk
+   * @param num_rows Number of rows in the table chunk
+   * @param initial_str_offsets Initial offsets used to construct large nested strings
+   */
+  void fill_pruned_offsets(size_t skip_rows,
+                           size_t num_rows,
+                           cudf::device_span<size_t> initial_str_offsets);
+
+  /**
    * @brief Creates file-wide parquet chunk information.
    *
    * Creates information about all chunks in the file, storing it in
@@ -363,10 +432,41 @@ class reader_impl {
    */
   void compute_output_chunks_for_subpass();
 
+  /**
+   * @brief Check if there is more work to be done
+   */
   [[nodiscard]] bool has_more_work() const
   {
     return _file_itm_data.num_passes() > 0 &&
            _file_itm_data._current_input_pass < _file_itm_data.num_passes();
+  }
+
+  /**
+   * @brief Effective `ignore_missing_columns` policy for column selection
+   *
+   * This flag would be disabled when multiple sources use mismatched-schema column selection.
+   *
+   * @param options Reader options
+   * @return Effective `ignore_missing_columns` value
+   */
+  [[nodiscard]] bool ignore_missing_columns_policy(parquet_reader_options const& options) const
+  {
+    return options.is_enabled_ignore_missing_columns() and
+           not(has_cols_from_mismatched_sources(options) and _metadata->get_num_sources() > 1);
+  }
+
+ private:
+  /**
+   * @brief Check if the user has specified columns from mismatched sources
+   *
+   * @param options Reader options
+   * @return True if the user has specified columns from mismatched sources
+   */
+  [[nodiscard]] bool has_cols_from_mismatched_sources(parquet_reader_options const& options) const
+  {
+    return (options.get_column_names().has_value() or
+            options.get_column_field_ids().has_value()) and
+           options.is_enabled_allow_mismatched_pq_schemas();
   }
 
  protected:
@@ -378,8 +478,8 @@ class reader_impl {
    */
   [[nodiscard]] bool uses_custom_row_bounds(read_mode mode) const
   {
-    // TODO: `read_mode` is hardcoded to `true` when `read_mode::CHUNKED_READ` to enforce
-    // `compute_page_sizes()` computation for all remaining chunks.
+    // Chunked reads always report custom row bounds so that `compute_page_sizes()` runs for all
+    // remaining chunks
     return (mode == read_mode::READ_ALL)
              ? (_options.num_rows.has_value() or _options.skip_rows != 0)
              : true;
@@ -395,26 +495,29 @@ class reader_impl {
     return _file_itm_data._output_chunk_count == 0;
   }
 
-  /**
-   * @brief Check if number of rows per source should be included in output metadata.
-   *
-   * @return True if AST filter is not present
-   */
-  [[nodiscard]] bool include_output_num_rows_per_source() const
-  {
-    return not _expr_conv.get_converted_expr().has_value();
-  }
-
   [[nodiscard]] cudf::detail::hostdevice_span<bool> subpass_page_mask_span() const
   {
     return _subpass_page_mask ? *_subpass_page_mask : cudf::detail::hostdevice_span<bool>{};
   }
 
   /**
+   * @brief Evaluates the filter expression against the decoded rows
+   *
+   * Column references are offset by the number of prepended index columns, and `IS_NULL` on a
+   * nested column is evaluated via a synthesized null check column appended to `input`.
+   *
+   * @throws std::logic_error if there is no filter expression
+   *
+   * @param input Decoded columns, including any prepended index columns
+   * @return BOOL8 column, true for the rows that pass the filter
+   */
+  [[nodiscard]] std::unique_ptr<column> compute_row_filter(table_view input) const;
+
+  /**
    * @brief Calculate the number of rows read from each source in the output chunk
    *
    * @param chunk_start_row The offset of the first row in the output chunk
-   * @param chunk_num_rows The number of rows in the the output chunk
+   * @param chunk_num_rows The number of rows in the output chunk
    * @return Vector of number of rows from each respective data source in the output chunk
    */
   [[nodiscard]] std::vector<size_t> calculate_output_num_rows_per_source(size_t chunk_start_row,
@@ -424,21 +527,13 @@ class reader_impl {
    * @brief Computes the names of columns to be read from the file, if specified.
    *
    * @param options The reader options
-   * @param ignore_missing_columns Whether to ignore non-existent projected columns
    * @return Names of columns to be read from the file if specified, `nullopt` otherwise
    */
   [[nodiscard]] std::optional<std::vector<std::string>> get_column_projection(
-    parquet_reader_options const& options, bool ignore_missing_columns) const;
+    parquet_reader_options const& options) const;
 
-  /**
-   * @brief Cast any fixed-point output columns to the decimal width specified in options.
-   *
-   * @param out_columns Output columns to cast
-   */
-  void apply_decimal_width_cast(std::vector<std::unique_ptr<cudf::column>>& out_columns);
-
-  rmm::cuda_stream_view _stream;
-  rmm::device_async_resource_ref _mr{cudf::get_current_device_resource_ref()};
+  cuda::stream_ref _stream;
+  cudf::memory_resources _mr;
 
   // Reader configs.
   struct {
@@ -458,13 +553,19 @@ class reader_impl {
     bool use_jit_filter = false;
     // Whether to use case-sensitive matching for column names
     bool case_sensitive_names = true;
+    // Whether to prepend the source file index column to the output
+    bool prepend_source_index_column = false;
+    // Whether to prepend the file-local row index column to the output
+    bool prepend_row_index_column = false;
+    // Whether to try outputting DICTIONARY32 columns for fully dict-encoded string columns
+    bool output_dict_columns = false;
   } _options;
 
-  // name to reference converter to extract AST output filter
-  named_to_reference_converter _expr_conv{std::nullopt, table_metadata{}, true};
+  // Converts the input filter to AST output filter.
+  parquet_filter_normalizer _expr_conv{std::nullopt, table_metadata{}, true};
 
   std::vector<std::unique_ptr<datasource>> _sources;
-  std::unique_ptr<aggregate_reader_metadata> _metadata;
+  std::shared_ptr<aggregate_reader_metadata> _metadata;
 
   // Number of sources
   size_t _num_sources{0};
@@ -495,8 +596,11 @@ class reader_impl {
 
   bool _strings_to_categorical = false;
 
-  // are there usable page indexes available
-  bool _has_page_index = false;
+  // are offset indexes available for selected row groups
+  bool _has_offset_index = false;
+
+  // whether sparse page I/O is enabled
+  bool _sparse_page_io = false;
 
   std::optional<std::vector<reader_column_schema>> _reader_column_schema;
 
@@ -516,6 +620,14 @@ class reader_impl {
 
   std::size_t _output_chunk_read_limit{0};  // output chunk size limit in bytes
   std::size_t _input_pass_read_limit{0};    // input pass memory usage limit in bytes
+
+  // Per-input-column flag indicating whether that column was selected for direct
+  // Parquet-dict → DICTIONARY32 transcode.
+  std::vector<bool> _dict_transcode_eligible;
+
+  // LIBCUDF_PARQUET_NZ_MAP=0 turns off the nz map. Read here rather than in a constructor body
+  // because `hybrid_scan_reader_impl` reaches this class through the default constructor.
+  bool _nz_map_enabled{cudf::detail::get_bool_env_or("LIBCUDF_PARQUET_NZ_MAP", true)};
 };
 
 }  // namespace cudf::io::parquet::detail

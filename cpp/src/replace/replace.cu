@@ -3,7 +3,7 @@
  * SPDX-FileCopyrightText: Copyright 2018 BlazingDB, Inc.
  * SPDX-FileCopyrightText: Copyright 2018 Cristhian Alberto Gonzales Castillo <cristhian@blazingdb.com>
  * SPDX-FileCopyrightText: Copyright 2018 Alexander Ocsa <alexander@blazingdb.com>
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 // clang-format on
@@ -42,16 +42,16 @@
 #include <cudf/dictionary/dictionary_factories.hpp>
 #include <cudf/replace.hpp>
 #include <cudf/strings/detail/replace.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_checks.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-
 #include <cuda/std/iterator>
 #include <cuda/std/utility>
+#include <cuda/stream>
 #include <thrust/execution_policy.h>
 #include <thrust/find.h>
 #include <thrust/tuple.h>
@@ -165,15 +165,14 @@ CUDF_KERNEL void replace_kernel(cudf::column_device_view input,
  *        `replace_kernel` with the appropriate data types.
  */
 struct replace_kernel_forwarder {
-  template <typename col_type, std::enable_if_t<cudf::is_fixed_width<col_type>()>* = nullptr>
+  template <cudf::concepts::fixed_width col_type>
   std::unique_ptr<cudf::column> operator()(cudf::column_view const& input_col,
                                            cudf::column_view const& values_to_replace,
                                            cudf::column_view const& replacement_values,
-                                           rmm::cuda_stream_view stream,
-                                           rmm::device_async_resource_ref mr)
+                                           cuda::stream_ref stream,
+                                           cudf::memory_resources mr)
   {
-    cudf::detail::device_scalar<cudf::size_type> valid_counter(
-      0, stream, cudf::get_current_device_resource_ref());
+    cudf::detail::device_scalar<cudf::size_type> valid_counter(0, stream, mr.get_temporary_mr());
     cudf::size_type* valid_count = valid_counter.data();
 
     auto replace = [&] {
@@ -201,12 +200,13 @@ struct replace_kernel_forwarder {
     auto device_values_to_replace  = cudf::column_device_view::create(values_to_replace, stream);
     auto device_replacement_values = cudf::column_device_view::create(replacement_values, stream);
 
-    replace<<<grid.num_blocks, BLOCK_SIZE, 0, stream.value()>>>(*device_in,
-                                                                *device_out,
-                                                                valid_count,
-                                                                output_view.size(),
-                                                                *device_values_to_replace,
-                                                                *device_replacement_values);
+    replace<<<grid.num_blocks, BLOCK_SIZE, 0, stream.get()>>>(*device_in,
+                                                              *device_out,
+                                                              valid_count,
+                                                              output_view.size(),
+                                                              *device_values_to_replace,
+                                                              *device_replacement_values);
+    CUDF_CUDA_TRY(cudaGetLastError());
 
     if (output_view.nullable()) {
       output->set_null_count(output->size() - valid_counter.value(stream));
@@ -214,12 +214,12 @@ struct replace_kernel_forwarder {
     return output;
   }
 
-  template <typename col_type, std::enable_if_t<not cudf::is_fixed_width<col_type>()>* = nullptr>
+  template <typename col_type>
   std::unique_ptr<cudf::column> operator()(cudf::column_view const&,
                                            cudf::column_view const&,
                                            cudf::column_view const&,
-                                           rmm::cuda_stream_view,
-                                           rmm::device_async_resource_ref)
+                                           cuda::stream_ref,
+                                           cudf::memory_resources)
   {
     CUDF_FAIL("No specialization exists for this type");
   }
@@ -230,8 +230,8 @@ std::unique_ptr<cudf::column> replace_kernel_forwarder::operator()<cudf::string_
   cudf::column_view const& input_col,
   cudf::column_view const& values_to_replace,
   cudf::column_view const& replacement_values,
-  rmm::cuda_stream_view stream,
-  rmm::device_async_resource_ref mr)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   return cudf::strings::detail::find_and_replace_all(
     input_col, values_to_replace, replacement_values, stream, mr);
@@ -242,8 +242,8 @@ std::unique_ptr<cudf::column> replace_kernel_forwarder::operator()<cudf::diction
   cudf::column_view const& input_col,
   cudf::column_view const& values_to_replace,
   cudf::column_view const& replacement_values,
-  rmm::cuda_stream_view stream,
-  rmm::device_async_resource_ref mr)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   auto input        = cudf::dictionary_column_view(input_col);
   auto values       = cudf::dictionary_column_view(values_to_replace);
@@ -253,14 +253,14 @@ std::unique_ptr<cudf::column> replace_kernel_forwarder::operator()<cudf::diction
     auto new_keys = cudf::detail::concatenate(
       std::vector<cudf::column_view>({values.keys(), replacements.keys()}),
       stream,
-      cudf::get_current_device_resource_ref());
+      mr.as_temporary());
     return cudf::dictionary::detail::add_keys(input, new_keys->view(), stream, mr);
   }();
-  auto matched_view   = cudf::dictionary_column_view(matched_input->view());
-  auto matched_values = cudf::dictionary::detail::set_keys(
-    values, matched_view.keys(), stream, cudf::get_current_device_resource_ref());
+  auto matched_view = cudf::dictionary_column_view(matched_input->view());
+  auto matched_values =
+    cudf::dictionary::detail::set_keys(values, matched_view.keys(), stream, mr.as_temporary());
   auto matched_replacements = cudf::dictionary::detail::set_keys(
-    replacements, matched_view.keys(), stream, cudf::get_current_device_resource_ref());
+    replacements, matched_view.keys(), stream, mr.as_temporary());
 
   auto indices_type = matched_view.indices().type();
   auto new_indices  = cudf::type_dispatcher<cudf::dispatch_storage_type>(
@@ -284,8 +284,8 @@ namespace detail {
 std::unique_ptr<cudf::column> find_and_replace_all(cudf::column_view const& input_col,
                                                    cudf::column_view const& values_to_replace,
                                                    cudf::column_view const& replacement_values,
-                                                   rmm::cuda_stream_view stream,
-                                                   rmm::device_async_resource_ref mr)
+                                                   cuda::stream_ref stream,
+                                                   cudf::memory_resources mr)
 {
   CUDF_EXPECTS(values_to_replace.size() == replacement_values.size(),
                "values_to_replace and replacement_values size mismatch.");
@@ -327,8 +327,8 @@ std::unique_ptr<cudf::column> find_and_replace_all(cudf::column_view const& inpu
 std::unique_ptr<cudf::column> find_and_replace_all(cudf::column_view const& input_col,
                                                    cudf::column_view const& values_to_replace,
                                                    cudf::column_view const& replacement_values,
-                                                   rmm::cuda_stream_view stream,
-                                                   rmm::device_async_resource_ref mr)
+                                                   cuda::stream_ref stream,
+                                                   cudf::memory_resources mr)
 {
   return detail::find_and_replace_all(input_col, values_to_replace, replacement_values, stream, mr);
 }

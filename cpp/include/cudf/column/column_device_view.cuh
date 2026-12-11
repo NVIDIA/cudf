@@ -1,24 +1,26 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
 
 #include <cudf/column/column_device_view_base.cuh>
 #include <cudf/column/column_view.hpp>
-#include <cudf/detail/utilities/alignment.hpp>
 #include <cudf/lists/list_view.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/structs/struct_view.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <cuda/iterator>
-#include <cuda/std/utility>
-#include <thrust/iterator/transform_iterator.h>
+#include <cuda/memory>
+#include <cuda/std/concepts>
+#include <cuda/stream>
 
 #include <functional>
 
@@ -28,6 +30,20 @@
  */
 
 namespace CUDF_EXPORT cudf {
+
+namespace detail {
+
+/**
+ * @brief A column element and its validity.
+ * @tparam T Element type
+ */
+template <typename T>
+struct value_and_validity {
+  T value{};              ///< Element value, undefined when invalid
+  bool is_valid = false;  ///< Whether the element is valid
+};
+
+}  // namespace detail
 
 /**
  * @brief An immutable, non-owning view of device data as a column of elements
@@ -113,7 +129,7 @@ class alignas(16) column_device_view : public column_device_view_core {
    * @param element_index Position of the desired element
    * @return The element at the specified index
    */
-  template <typename T, CUDF_ENABLE_IF(is_rep_layout_compatible<T>())>
+  template <cudf::concepts::rep_layout_compatible T>
   [[nodiscard]] __device__ T element(size_type element_index) const noexcept
   {
     return base::element<T>(element_index);
@@ -130,7 +146,7 @@ class alignas(16) column_device_view : public column_device_view_core {
    * @param element_index Position of the desired string element
    * @return string_view instance representing this element at this index
    */
-  template <typename T, CUDF_ENABLE_IF(cuda::std::is_same_v<T, string_view>)>
+  template <cudf::concepts::string_view T>
   [[nodiscard]] __device__ T element(size_type element_index) const noexcept
   {
     return base::element<T>(element_index);
@@ -146,7 +162,7 @@ class alignas(16) column_device_view : public column_device_view_core {
    * @param element_index Position of the desired element
    * @return numeric::fixed_point representing the element at this index
    */
-  template <typename T, CUDF_ENABLE_IF(cudf::is_fixed_point<T>())>
+  template <cudf::concepts::fixed_point T>
   [[nodiscard]] __device__ T element(size_type element_index) const noexcept
   {
     return base::element<T>(element_index);
@@ -159,16 +175,14 @@ class alignas(16) column_device_view : public column_device_view_core {
    * The basic dictionary elements are the indices which can be any index type.
    */
   struct index_element_fn {
-    template <typename IndexType,
-              CUDF_ENABLE_IF(is_index_type<IndexType>() and cuda::std::is_signed_v<IndexType>)>
+    template <cuda::std::signed_integral IndexType>
     __device__ size_type operator()(column_device_view const& indices, size_type index)
     {
       return static_cast<size_type>(indices.element<IndexType>(index));
     }
 
-    template <typename IndexType,
-              typename... Args,
-              CUDF_ENABLE_IF(not(is_index_type<IndexType>() and cuda::std::is_signed_v<IndexType>))>
+    template <typename IndexType, typename... Args>
+      requires(not cuda::std::signed_integral<IndexType>)
     __device__ size_type operator()(Args&&... args)
     {
       CUDF_UNREACHABLE("dictionary indices must be a signed integral type");
@@ -200,7 +214,7 @@ class alignas(16) column_device_view : public column_device_view_core {
    * @param element_index Position of the desired element
    * @return dictionary32 instance representing this element at this index
    */
-  template <typename T, CUDF_ENABLE_IF(cuda::std::is_same_v<T, dictionary32>)>
+  template <cudf::concepts::dictionary T>
   [[nodiscard]] __device__ T element(size_type element_index) const noexcept
   {
     size_type index    = element_index + offset();  // account for this view's _offset
@@ -217,7 +231,7 @@ class alignas(16) column_device_view : public column_device_view_core {
   template <typename T>
   CUDF_HOST_DEVICE static constexpr bool has_element_accessor()
   {
-    return has_element_accessor_impl<column_device_view, T>::value;
+    return has_element_accessor_impl<column_device_view, T>;
   }
 
   /// Counting iterator
@@ -226,7 +240,7 @@ class alignas(16) column_device_view : public column_device_view_core {
    * @brief Iterator for navigating this column
    */
   template <typename T>
-  using const_iterator = thrust::transform_iterator<detail::value_accessor<T>, count_it>;
+  using const_iterator = cuda::transform_iterator<detail::value_accessor<T>, count_it>;
 
   /**
    * @brief Return an iterator to the first element of the column.
@@ -243,7 +257,8 @@ class alignas(16) column_device_view : public column_device_view_core {
    * @tparam T Type of the elements in the column
    * @return An iterator to the first element of the column
    */
-  template <typename T, CUDF_ENABLE_IF(column_device_view::has_element_accessor<T>())>
+  template <typename T>
+    requires(column_device_view::has_element_accessor<T>())
   [[nodiscard]] const_iterator<T> begin() const
   {
     return const_iterator<T>{count_it{0}, detail::value_accessor<T>{*this}};
@@ -263,7 +278,8 @@ class alignas(16) column_device_view : public column_device_view_core {
    *
    * @return An iterator to the element following the last element of the column
    */
-  template <typename T, CUDF_ENABLE_IF(column_device_view::has_element_accessor<T>())>
+  template <typename T>
+    requires(column_device_view::has_element_accessor<T>())
   [[nodiscard]] const_iterator<T> end() const
   {
     return const_iterator<T>{count_it{size()}, detail::value_accessor<T>{*this}};
@@ -274,14 +290,14 @@ class alignas(16) column_device_view : public column_device_view_core {
    */
   template <typename T, typename Nullate>
   using const_optional_iterator =
-    thrust::transform_iterator<detail::optional_accessor<T, Nullate>, count_it>;
+    cuda::transform_iterator<detail::optional_accessor<T, Nullate>, count_it>;
 
   /**
    * @brief Pair iterator for navigating this column
    */
   template <typename T, bool has_nulls>
   using const_pair_iterator =
-    thrust::transform_iterator<detail::pair_accessor<T, has_nulls>, count_it>;
+    cuda::transform_iterator<detail::pair_accessor<T, has_nulls>, count_it>;
 
   /**
    * @brief Pair rep iterator for navigating this column
@@ -290,7 +306,7 @@ class alignas(16) column_device_view : public column_device_view_core {
    */
   template <typename T, bool has_nulls>
   using const_pair_rep_iterator =
-    thrust::transform_iterator<detail::pair_rep_accessor<T, has_nulls>, count_it>;
+    cuda::transform_iterator<detail::pair_rep_accessor<T, has_nulls>, count_it>;
 
   /**
    * @brief Return an optional iterator to the first element of the column.
@@ -346,9 +362,8 @@ class alignas(16) column_device_view : public column_device_view_core {
    * @param has_nulls  A cudf::nullate type describing how to check for nulls
    * @return An optional iterator to the first element of the column
    */
-  template <typename T,
-            typename Nullate,
-            CUDF_ENABLE_IF(column_device_view::has_element_accessor<T>())>
+  template <typename T, typename Nullate>
+    requires(column_device_view::has_element_accessor<T>())
   auto optional_begin(Nullate has_nulls) const
   {
     return const_optional_iterator<T, Nullate>{
@@ -358,14 +373,14 @@ class alignas(16) column_device_view : public column_device_view_core {
   /**
    * @brief Return a pair iterator to the first element of the column.
    *
-   * Dereferencing the returned iterator returns a `cuda::std::pair<T, bool>`.
+   * Dereferencing the returned iterator returns a `detail::value_and_validity<T>`.
    *
    * If an element at position `i` is valid (or `has_nulls == false`), then
-   * for `p = *(iter + i)`, `p.first` contains the value of the element at `i`
-   * and `p.second == true`.
+   * for `p = *(iter + i)`, `p.value` contains the value of the element at `i`
+   * and `p.is_valid == true`.
    *
-   * Else, if the element at `i` is null, then the value of `p.first` is
-   * undefined and `p.second == false`.
+   * Else, if the element at `i` is null, then the value of `p.value` is
+   * undefined and `p.is_valid == false`.
    *
    * This function does not participate in overload resolution if
    * `column_device_view::has_element_accessor<T>()` is false.
@@ -376,9 +391,8 @@ class alignas(16) column_device_view : public column_device_view_core {
    *
    * @return A pair iterator to the first element of the column
    */
-  template <typename T,
-            bool has_nulls,
-            CUDF_ENABLE_IF(column_device_view::has_element_accessor<T>())>
+  template <typename T, bool has_nulls>
+    requires(column_device_view::has_element_accessor<T>())
   [[nodiscard]] const_pair_iterator<T, has_nulls> pair_begin() const
   {
     return const_pair_iterator<T, has_nulls>{count_it{0},
@@ -388,16 +402,16 @@ class alignas(16) column_device_view : public column_device_view_core {
   /**
    * @brief Return a pair iterator to the first element of the column.
    *
-   * Dereferencing the returned iterator returns a `cuda::std::pair<rep_type, bool>`,
+   * Dereferencing the returned iterator returns a `detail::value_and_validity<rep_type>`,
    * where `rep_type` is `device_storage_type<T>`, the type used to store
    * the value on the device.
    *
    * If an element at position `i` is valid (or `has_nulls == false`), then
-   * for `p = *(iter + i)`, `p.first` contains the value of the element at `i`
-   * and `p.second == true`.
+   * for `p = *(iter + i)`, `p.value` contains the value of the element at `i`
+   * and `p.is_valid == true`.
    *
-   * Else, if the element at `i` is null, then the value of `p.first` is
-   * undefined and `p.second == false`.
+   * Else, if the element at `i` is null, then the value of `p.value` is
+   * undefined and `p.is_valid == false`.
    *
    * This function does not participate in overload resolution if
    * `column_device_view::has_element_accessor<T>()` is false.
@@ -408,9 +422,8 @@ class alignas(16) column_device_view : public column_device_view_core {
    *
    * @return A pair iterator to the first element of the column
    */
-  template <typename T,
-            bool has_nulls,
-            CUDF_ENABLE_IF(column_device_view::has_element_accessor<T>())>
+  template <typename T, bool has_nulls>
+    requires(column_device_view::has_element_accessor<T>())
   [[nodiscard]] const_pair_rep_iterator<T, has_nulls> pair_rep_begin() const
   {
     return const_pair_rep_iterator<T, has_nulls>{count_it{0},
@@ -433,9 +446,8 @@ class alignas(16) column_device_view : public column_device_view_core {
    * @param has_nulls  A cudf::nullate type describing how to check for nulls
    * @return An optional iterator to the element following the last element of the column
    */
-  template <typename T,
-            typename Nullate,
-            CUDF_ENABLE_IF(column_device_view::has_element_accessor<T>())>
+  template <typename T, typename Nullate>
+    requires(column_device_view::has_element_accessor<T>())
   auto optional_end(Nullate has_nulls) const
   {
     return const_optional_iterator<T, Nullate>{
@@ -453,9 +465,8 @@ class alignas(16) column_device_view : public column_device_view_core {
    * @throws cudf::logic_error if column datatype and Element type mismatch.
    * @return A pair iterator to the element following the last element of the column
    */
-  template <typename T,
-            bool has_nulls,
-            CUDF_ENABLE_IF(column_device_view::has_element_accessor<T>())>
+  template <typename T, bool has_nulls>
+    requires(column_device_view::has_element_accessor<T>())
   [[nodiscard]] const_pair_iterator<T, has_nulls> pair_end() const
   {
     return const_pair_iterator<T, has_nulls>{count_it{size()},
@@ -474,9 +485,8 @@ class alignas(16) column_device_view : public column_device_view_core {
    *
    * @return A pair iterator to the element following the last element of the column
    */
-  template <typename T,
-            bool has_nulls,
-            CUDF_ENABLE_IF(column_device_view::has_element_accessor<T>())>
+  template <typename T, bool has_nulls>
+    requires(column_device_view::has_element_accessor<T>())
   [[nodiscard]] const_pair_rep_iterator<T, has_nulls> pair_rep_end() const
   {
     return const_pair_rep_iterator<T, has_nulls>{count_it{size()},
@@ -498,11 +508,14 @@ class alignas(16) column_device_view : public column_device_view_core {
    *
    * @param source_view The `column_view` to make usable in device code
    * @param stream CUDA stream used for device memory operations for children columns.
+   * @param mr Device memory resource used to allocate the returned child-view storage
    * @return A `unique_ptr` to a `column_device_view` that makes the data from
    *`source_view` available in device memory.
    */
   static std::unique_ptr<column_device_view, std::function<void(column_device_view*)>> create(
-    column_view source_view, rmm::cuda_stream_view stream = cudf::get_default_stream());
+    column_view source_view,
+    cuda::stream_ref stream   = cudf::get_default_stream(),
+    cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Destroy the `column_device_view` object.
@@ -645,13 +658,15 @@ class alignas(16) mutable_column_device_view : public mutable_column_device_view
    *
    * @param source_view The `column_view` to make usable in device code
    * @param stream CUDA stream used for device memory operations for children columns.
+   * @param mr Device memory resource used to allocate the returned child-view storage
    * @return A `unique_ptr` to a `mutable_column_device_view` that makes the
    * data from `source_view` available in device memory.
    */
   static std::unique_ptr<mutable_column_device_view,
                          std::function<void(mutable_column_device_view*)>>
   create(mutable_column_view source_view,
-         rmm::cuda_stream_view stream = cudf::get_default_stream());
+         cuda::stream_ref stream   = cudf::get_default_stream(),
+         cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Returns reference to element at the specified index.
@@ -670,7 +685,7 @@ class alignas(16) mutable_column_device_view : public mutable_column_device_view
    * @param element_index Position of the desired element
    * @return Reference to the element at the specified index
    */
-  template <typename T, CUDF_ENABLE_IF(is_rep_layout_compatible<T>())>
+  template <cudf::concepts::rep_layout_compatible T>
   [[nodiscard]] __device__ T& element(size_type element_index) const noexcept
   {
     return base::element<T>(element_index);
@@ -685,7 +700,7 @@ class alignas(16) mutable_column_device_view : public mutable_column_device_view
   template <typename T>
   CUDF_HOST_DEVICE static constexpr bool has_element_accessor()
   {
-    return has_element_accessor_impl<mutable_column_device_view, T>::value;
+    return has_element_accessor_impl<mutable_column_device_view, T>;
   }
 
   /// Counting iterator
@@ -694,7 +709,7 @@ class alignas(16) mutable_column_device_view : public mutable_column_device_view
    * @brief Iterator for navigating this column
    */
   template <typename T>
-  using iterator = thrust::transform_iterator<detail::mutable_value_accessor<T>, count_it>;
+  using iterator = cuda::transform_iterator<detail::mutable_value_accessor<T>, count_it>;
 
   /**
    * @brief Return first element (accounting for offset) after underlying data
@@ -706,7 +721,8 @@ class alignas(16) mutable_column_device_view : public mutable_column_device_view
    * @tparam T The desired type
    * @return Pointer to the first element after casting
    */
-  template <typename T, CUDF_ENABLE_IF(mutable_column_device_view::has_element_accessor<T>())>
+  template <typename T>
+    requires(mutable_column_device_view::has_element_accessor<T>())
   iterator<T> begin()
   {
     return iterator<T>{count_it{0}, detail::mutable_value_accessor<T>{*this}};
@@ -722,7 +738,8 @@ class alignas(16) mutable_column_device_view : public mutable_column_device_view
    * @tparam T The desired type
    * @return Pointer to one past the last element after casting
    */
-  template <typename T, CUDF_ENABLE_IF(mutable_column_device_view::has_element_accessor<T>())>
+  template <typename T>
+    requires(mutable_column_device_view::has_element_accessor<T>())
   iterator<T> end()
   {
     return iterator<T>{count_it{size()}, detail::mutable_value_accessor<T>{*this}};
@@ -922,9 +939,9 @@ struct optional_accessor {
  *
  * A unary functor returns pair with scalar value at `id` and boolean validity
  * `operator() (cudf::size_type id)` computes `element`  and
- * returns a `pair(element, validity)`
+ * returns the element and its validity
  *
- * the return value for element `i` will return `pair(column[i], validity)`
+ * the return value for element `i` will contain the column value and its validity
  * `validity` is `true` if `has_nulls=false`.
  * `validity` is validity of the element at `i` if `has_nulls=true` and the
  * column is nullable.
@@ -955,9 +972,9 @@ struct pair_accessor {
    * @brief Pair accessor
    *
    * @param[in] i index of the element
-   * @return pair(element, validity)
+   * @return Element value and validity
    */
-  __device__ inline cuda::std::pair<T, bool> operator()(cudf::size_type i) const
+  __device__ inline value_and_validity<T> operator()(cudf::size_type i) const
   {
     return {col.element<T>(i), (has_nulls ? col.is_valid_nocheck(i) : true)};
   }
@@ -968,9 +985,9 @@ struct pair_accessor {
  *
  * A unary functor returns pair with representative scalar value at `id` and boolean validity
  * `operator() (cudf::size_type id)` computes `element`  and
- * returns a `pair(element, validity)`
+ * returns the element and its validity
  *
- * the return value for element `i` will return `pair(column[i], validity)`
+ * the return value for element `i` will contain the column value and its validity
  * `validity` is `true` if `has_nulls=false`.
  * `validity` is validity of the element at `i` if `has_nulls=true` and the
  * column is nullable.
@@ -1003,24 +1020,22 @@ struct pair_rep_accessor {
    * @brief Pair accessor
    *
    * @param[in] i index of element to access
-   * @return pair of element and validity
+   * @return Element value and validity
    */
-  __device__ inline cuda::std::pair<rep_type, bool> operator()(cudf::size_type i) const
+  __device__ inline value_and_validity<rep_type> operator()(cudf::size_type i) const
   {
     return {get_rep<T>(i), (has_nulls ? col.is_valid_nocheck(i) : true)};
   }
 
  private:
-  template <typename R>
+  template <cuda::std::same_as<rep_type> R>
   [[nodiscard]] __device__ inline auto get_rep(cudf::size_type i) const
-    requires(std::is_same_v<R, rep_type>)
   {
     return col.element<R>(i);
   }
 
   template <typename R>
   [[nodiscard]] __device__ inline auto get_rep(cudf::size_type i) const
-    requires(not std::is_same_v<R, rep_type>)
   {
     return col.element<R>(i).value();
   }
@@ -1091,12 +1106,14 @@ ColumnDeviceView* child_columns_to_device_array(ColumnViewIterator child_begin,
                                                 void* h_ptr,
                                                 void* d_ptr)
 {
-  ColumnDeviceView* d_children = detail::align_ptr_for_type<ColumnDeviceView>(d_ptr);
-  auto num_children            = std::distance(child_begin, child_end);
+  auto d_children =
+    static_cast<ColumnDeviceView*>(cuda::align_up(d_ptr, alignof(ColumnDeviceView)));
+  auto num_children = std::distance(child_begin, child_end);
   if (num_children > 0) {
     // The beginning of the memory must be the fixed-sized ColumnDeviceView
     // struct objects in order for d_children to be used as an array.
-    auto h_column = detail::align_ptr_for_type<ColumnDeviceView>(h_ptr);
+    auto h_column =
+      static_cast<ColumnDeviceView*>(cuda::align_up(h_ptr, alignof(ColumnDeviceView)));
     auto d_column = d_children;
 
     // Any child data is assigned past the end of this array: h_end and d_end.

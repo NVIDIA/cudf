@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -15,21 +15,24 @@
 #include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/strings_column_view.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/prefetch.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-#include <rmm/device_buffer.hpp>
-#include <rmm/exec_policy.hpp>
-
-#include <cub/cub.cuh>
+#include <cub/device/device_memcpy.cuh>
+#include <cuda/buffer>
 #include <cuda/functional>
+#include <cuda/iterator>
+#include <cuda/std/bit>
+#include <cuda/std/execution>
 #include <cuda/std/iterator>
+#include <cuda/stream>
 #include <thrust/binary_search.h>
 #include <thrust/execution_policy.h>
-#include <thrust/iterator/transform_iterator.h>
 
 #include <cstddef>
+#include <iterator>
+#include <memory>
 
 namespace cudf {
 namespace strings {
@@ -55,6 +58,57 @@ __forceinline__ __device__ uint4 load_uint4(char const* ptr)
 }
 
 /**
+ * @brief Cooperatively copy one string with a full warp, using aligned 16-byte stores.
+ *
+ * The byte copies at either end keep unaligned loads within the input string. All warp lanes
+ * participate, including when the string is too short for vectorized copies.
+ *
+ * @param in_start First character of the input string
+ * @param out_chars Output character buffer
+ * @param out_start First output byte for this string
+ * @param out_end One past the last output byte for this string
+ * @param alignment_offset Output buffer address modulo `sizeof(uint4)`
+ * @param warp_lane Lane within the warp
+ */
+__forceinline__ __device__ void copy_string_warp(char const* in_start,
+                                                 char* out_chars,
+                                                 int64_t out_start,
+                                                 int64_t out_end,
+                                                 std::size_t alignment_offset,
+                                                 std::size_t warp_lane)
+{
+  constexpr size_t out_datatype_size = sizeof(uint4);
+  constexpr size_t in_datatype_size  = sizeof(uint);
+
+  // Reserve four bytes at each end so load_uint4 cannot read beyond the input string.
+  int64_t const out_start_aligned =
+    (out_start + in_datatype_size + alignment_offset + out_datatype_size - 1) / out_datatype_size *
+      out_datatype_size -
+    alignment_offset;
+  int64_t const out_end_aligned =
+    (out_end - in_datatype_size + alignment_offset) / out_datatype_size * out_datatype_size -
+    alignment_offset;
+
+  for (int64_t ichar = out_start_aligned + warp_lane * out_datatype_size; ichar < out_end_aligned;
+       ichar += cudf::detail::warp_size * out_datatype_size) {
+    // The bounds already align out_chars + ichar; avoid converting back to a uint4 index.
+    *cuda::std::bit_cast<uint4*>(out_chars + ichar) = load_uint4(in_start + (ichar - out_start));
+  }
+
+  if (out_end_aligned <= out_start_aligned) {
+    for (auto ichar = out_start + warp_lane; ichar < out_end; ichar += cudf::detail::warp_size) {
+      out_chars[ichar] = in_start[ichar - out_start];
+    }
+  } else {
+    if (out_start + warp_lane < out_start_aligned) {
+      out_chars[out_start + warp_lane] = in_start[warp_lane];
+    }
+    auto const ichar = out_end_aligned + warp_lane;
+    if (ichar < out_end) { out_chars[ichar] = in_start[ichar - out_start]; }
+  }
+}
+
+/**
  * @brief Gather characters from the input iterator, with string parallel strategy.
  *
  * This strategy assigns strings to warps so that each warp can cooperatively copy from the input
@@ -77,16 +131,12 @@ CUDF_KERNEL void gather_chars_fn_string_parallel(StringIterator strings_begin,
                                                  MapIterator string_indices,
                                                  size_type total_out_strings)
 {
-  constexpr size_t out_datatype_size = sizeof(uint4);
-  constexpr size_t in_datatype_size  = sizeof(uint);
-
   auto const global_thread_id = cudf::detail::grid_1d::global_thread_id();
   auto const global_warp_id   = global_thread_id / cudf::detail::warp_size;
   auto const warp_lane        = global_thread_id % cudf::detail::warp_size;
   auto const nwarps           = cudf::detail::grid_1d::grid_stride() / cudf::detail::warp_size;
 
-  auto const alignment_offset = reinterpret_cast<std::uintptr_t>(out_chars) % out_datatype_size;
-  uint4* out_chars_aligned    = reinterpret_cast<uint4*>(out_chars - alignment_offset);
+  auto const alignment_offset = cuda::std::bit_cast<std::uintptr_t>(out_chars) % sizeof(uint4);
 
   for (auto istring = global_warp_id; istring < total_out_strings; istring += nwarps) {
     auto const out_start = out_offsets[istring];
@@ -95,44 +145,12 @@ CUDF_KERNEL void gather_chars_fn_string_parallel(StringIterator strings_begin,
     // This check is necessary because string_indices[istring] may be out of bound.
     if (out_start == out_end) continue;
 
-    char const* in_start = strings_begin[string_indices[istring]].data();
-
-    // Both `out_start_aligned` and `out_end_aligned` are indices into `out_chars`.
-    // `out_start_aligned` is the first 16B aligned memory location after `out_start + 4`.
-    // `out_end_aligned` is the last 16B aligned memory location before `out_end - 4`. Characters
-    // between `[out_start_aligned, out_end_aligned)` will be copied using uint4.
-    // `out_start + 4` and `out_end - 4` are used instead of `out_start` and `out_end` to avoid
-    // `load_uint4` reading beyond string boundaries.
-    int64_t const out_start_aligned =
-      (out_start + in_datatype_size + alignment_offset + out_datatype_size - 1) /
-        out_datatype_size * out_datatype_size -
-      alignment_offset;
-    int64_t const out_end_aligned =
-      (out_end - in_datatype_size + alignment_offset) / out_datatype_size * out_datatype_size -
-      alignment_offset;
-
-    for (int64_t ichar = out_start_aligned + warp_lane * out_datatype_size; ichar < out_end_aligned;
-         ichar += cudf::detail::warp_size * out_datatype_size) {
-      *(out_chars_aligned + (ichar + alignment_offset) / out_datatype_size) =
-        load_uint4(in_start + ichar - out_start);
-    }
-
-    // Copy characters of the current string outside [out_start_aligned, out_end_aligned)
-    if (out_end_aligned <= out_start_aligned) {
-      // In this case, `[out_start_aligned, out_end_aligned)` is an empty set, and we copy the
-      // entire string.
-      for (auto ichar = out_start + warp_lane; ichar < out_end; ichar += cudf::detail::warp_size) {
-        out_chars[ichar] = in_start[ichar - out_start];
-      }
-    } else {
-      // Copy characters in range `[out_start, out_start_aligned)`.
-      if (out_start + warp_lane < out_start_aligned) {
-        out_chars[out_start + warp_lane] = in_start[warp_lane];
-      }
-      // Copy characters in range `[out_end_aligned, out_end)`.
-      auto const ichar = out_end_aligned + warp_lane;
-      if (ichar < out_end) { out_chars[ichar] = in_start[ichar - out_start]; }
-    }
+    copy_string_warp(strings_begin[string_indices[istring]].data(),
+                     out_chars,
+                     out_start,
+                     out_end,
+                     alignment_offset,
+                     warp_lane);
   }
 }
 
@@ -215,26 +233,29 @@ CUDF_KERNEL void gather_chars_fn_char_parallel(StringIterator strings_begin,
  * @param begin Start of index iterator.
  * @param end End of index iterator.
  * @param stream CUDA stream used for device memory operations and kernel launches.
- * @param mr Device memory resource used to allocate the returned column's device memory.
+ * @param mr Memory resources used for temporary allocations and the returned column.
  * @return New strings column containing the gathered strings.
  */
 template <bool NullifyOutOfBounds, typename MapIterator>
 std::unique_ptr<cudf::column> gather(strings_column_view const& strings,
                                      MapIterator begin,
                                      MapIterator end,
-                                     rmm::cuda_stream_view stream,
-                                     rmm::device_async_resource_ref mr)
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
 {
+  auto const output_mr = mr.get_output_mr();
+  auto const temp_mr   = mr.get_temporary_mr();
+
   auto const output_count = std::distance(begin, end);
   if (output_count == 0) return make_empty_column(type_id::STRING);
 
   // build offsets column
-  auto const d_strings    = column_device_view::create(strings.parent(), stream);
+  auto const d_strings    = column_device_view::create(strings.parent(), stream, mr.as_temporary());
   auto const d_in_offsets = cudf::detail::offsetalator_factory::make_input_iterator(
     strings.is_empty() ? make_empty_column(type_id::INT32)->view() : strings.offsets(),
     strings.offset());
 
-  auto sizes_itr = thrust::make_transform_iterator(
+  auto sizes_itr = cuda::transform_iterator(
     begin,
     cuda::proclaim_return_type<size_type>(
       [d_strings = *d_strings, d_in_offsets] __device__(size_type idx) {
@@ -252,8 +273,8 @@ std::unique_ptr<cudf::column> gather(strings_column_view const& strings,
   cudf::prefetch::detail::prefetch(strings.chars_begin(stream), strings.chars_size(stream), stream);
 
   // build output char column
-  auto out_chars_data = rmm::device_uvector<char>(out_char_bytes, stream, mr);
-  cudf::prefetch::detail::prefetch(out_chars_data, stream);
+  auto out_chars_data = cuda::device_buffer<char>(stream, output_mr, out_char_bytes, cuda::no_init);
+  cudf::prefetch::detail::prefetch(out_chars_data.data(), out_chars_data.size(), stream);
   auto d_out_chars = out_chars_data.data();
 
   constexpr int warps_per_threadblock = 4;
@@ -266,13 +287,13 @@ std::unique_ptr<cudf::column> gather(strings_column_view const& strings,
   if (average_string_length > string_parallel_threshold) {
     constexpr int max_threadblocks = 65536;
     auto const grid_size =
-      min(cudf::util::div_rounding_up_safe(static_cast<int64_t>(output_count),
-                                           static_cast<int64_t>(warps_per_threadblock)),
+      min(cudf::detail::div_rounding_up_safe(static_cast<int64_t>(output_count),
+                                             static_cast<int64_t>(warps_per_threadblock)),
           static_cast<int64_t>(max_threadblocks));
     gather_chars_fn_string_parallel<<<grid_size,
                                       warps_per_threadblock * cudf::detail::warp_size,
                                       0,
-                                      stream.value()>>>(
+                                      stream.get()>>>(
       d_strings->begin<string_view>(), d_out_chars, offsets_view, begin, output_count);
   } else {
     // Threshold is based on empirical data on H100.
@@ -282,20 +303,20 @@ std::unique_ptr<cudf::column> gather(strings_column_view const& strings,
 
     if (output_count < cub_batch_copy_threshold) {
       constexpr int strings_per_threadblock = 32;
-      auto const grid_size                  = cudf::util::div_rounding_up_safe(
+      auto const grid_size                  = cudf::detail::div_rounding_up_safe(
         static_cast<int64_t>(output_count), static_cast<int64_t>(strings_per_threadblock));
       gather_chars_fn_char_parallel<strings_per_threadblock>
-        <<<grid_size, warps_per_threadblock * cudf::detail::warp_size, 0, stream.value()>>>(
+        <<<grid_size, warps_per_threadblock * cudf::detail::warp_size, 0, stream.get()>>>(
           d_strings->begin<string_view>(), d_out_chars, offsets_view, begin, output_count);
     } else {
       // Iterator over the character column of input strings to gather
-      auto in_chars_itr = thrust::make_transform_iterator(
+      auto in_chars_itr = cuda::transform_iterator(
         begin,
-        cuda::proclaim_return_type<const char*>([d_strings = *d_strings] __device__(size_type idx) {
+        cuda::proclaim_return_type<char const*>([d_strings = *d_strings] __device__(size_type idx) {
           if (NullifyOutOfBounds && (idx < 0 || idx >= d_strings.size())) {
-            return static_cast<const char*>(nullptr);
+            return static_cast<char const*>(nullptr);
           }
-          if (not d_strings.is_valid(idx)) { return static_cast<const char*>(nullptr); }
+          if (not d_strings.is_valid(idx)) { return static_cast<char const*>(nullptr); }
           return d_strings.element<string_view>(idx).data();
         }));
 
@@ -307,35 +328,19 @@ std::unique_ptr<cudf::column> gather(strings_column_view const& strings,
             return d_out_chars + offsets_view[idx];
           }));
 
-      // Determine temporary device storage requirements
-      size_t temp_storage_bytes = 0;
-      cub::DeviceMemcpy::Batched(nullptr,
-                                 temp_storage_bytes,
-                                 in_chars_itr,
-                                 out_chars_itr,
-                                 sizes_itr,
-                                 output_count,
-                                 stream.value());
-
-      // Allocate temporary storage
-      auto d_temp_storage = rmm::device_buffer(temp_storage_bytes, stream, mr);
-
-      // Run batched copy algorithm
-      cub::DeviceMemcpy::Batched(d_temp_storage.data(),
-                                 temp_storage_bytes,
-                                 in_chars_itr,
-                                 out_chars_itr,
-                                 sizes_itr,
-                                 output_count,
-                                 stream.value());
+      auto env = cuda::std::execution::env{
+        cuda::std::execution::prop{cuda::get_stream_t{}, stream},
+        cuda::std::execution::prop{cuda::mr::get_memory_resource_t{}, temp_mr}};
+      CUDF_CUDA_TRY(
+        cub::DeviceMemcpy::Batched(in_chars_itr, out_chars_itr, sizes_itr, output_count, env));
     }
   }
 
   return make_strings_column(output_count,
                              std::move(out_offsets_column),
-                             out_chars_data.release(),
+                             std::move(out_chars_data),
                              0,  // caller sets these
-                             rmm::device_buffer{});
+                             cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
 
 /**
@@ -358,7 +363,7 @@ std::unique_ptr<cudf::column> gather(strings_column_view const& strings,
  * @param end End of index iterator.
  * @param nullify_out_of_bounds If true, indices outside the column's range are nullified.
  * @param stream CUDA stream used for device memory operations and kernel launches.
- * @param mr Device memory resource used to allocate the returned column's device memory.
+ * @param mr Memory resources used for temporary allocations and the returned column.
  * @return New strings column containing the gathered strings.
  */
 template <typename MapIterator>
@@ -366,8 +371,8 @@ std::unique_ptr<cudf::column> gather(strings_column_view const& strings,
                                      MapIterator begin,
                                      MapIterator end,
                                      bool nullify_out_of_bounds,
-                                     rmm::cuda_stream_view stream,
-                                     rmm::device_async_resource_ref mr)
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
 {
   if (nullify_out_of_bounds) return gather<true>(strings, begin, end, stream, mr);
   return gather<false>(strings, begin, end, stream, mr);

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -16,13 +16,13 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-#include <rmm/device_buffer.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
 
+#include <cuda/buffer>
 #include <cuda/iterator>
+#include <cuda/stream>
 
 #include <filesystem>
 #include <fstream>
@@ -40,9 +40,7 @@ namespace {
  * given column index
  */
 [[nodiscard]] auto compute_page_row_counts_and_offsets(
-  cudf::io::parquet::FileMetaData const& metadata,
-  cudf::size_type col_idx,
-  rmm::cuda_stream_view stream)
+  cudf::io::parquet::FileMetaData const& metadata, cudf::size_type col_idx, cuda::stream_ref stream)
 {
   auto const num_colchunks = metadata.row_groups.front().columns.size();
 
@@ -109,22 +107,24 @@ namespace {
 }
 
 /**
- * @brief Makes an INT64 index column containing elements: [0, size)
+ * @brief Makes an INT32 index column containing elements: [0, size)
  *
  * @param num_rows Number of rows
  * @param stream CUDA stream
  *
  * @return A unique pointer to a column
  */
-auto make_index_column(cudf::size_type num_rows, rmm::cuda_stream_view stream)
+auto make_index_column(cudf::size_type num_rows, cuda::stream_ref stream)
 {
   std::vector<cudf::size_type> data(num_rows);
   std::iota(data.begin(), data.end(), 0);
-  auto buffer = rmm::device_buffer(data.data(), num_rows * sizeof(int64_t), stream);
+  cuda::device_buffer<cudf::size_type> buffer(
+    stream, cudf::get_current_device_resource_ref(), data.begin(), data.end());
+  stream.sync();
   return std::make_unique<cudf::column>(cudf::data_type{cudf::type_to_id<cudf::size_type>()},
                                         num_rows,
                                         std::move(buffer),
-                                        rmm::device_buffer{},
+                                        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
                                         0);
 }
 
@@ -138,13 +138,15 @@ auto make_index_column(cudf::size_type num_rows, rmm::cuda_stream_view stream)
  * @return A unique pointer to a column
  */
 template <typename T>
-auto make_column(cudf::host_span<T const> host_data, rmm::cuda_stream_view stream)
+auto make_column(cudf::host_span<T const> host_data, cuda::stream_ref stream)
 {
-  auto device_buffer = rmm::device_buffer(host_data.data(), host_data.size() * sizeof(T), stream);
+  cuda::device_buffer<T> device_buffer(
+    stream, cudf::get_current_device_resource_ref(), host_data.begin(), host_data.end());
+  stream.sync();
   return std::make_unique<cudf::column>(cudf::data_type{cudf::type_to_id<T>()},
                                         host_data.size(),
                                         std::move(device_buffer),
-                                        rmm::device_buffer{},
+                                        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
                                         0);
 }
 
@@ -165,28 +167,31 @@ auto make_page_data_list_column(cudf::host_span<T const> data,
                                 cudf::host_span<cudf::size_type const> col_page_offsets,
                                 cudf::size_type num_row_groups,
                                 cudf::size_type num_pages_this_column,
-                                rmm::cuda_stream_view stream)
+                                cuda::stream_ref stream)
 {
   CUDF_EXPECTS(col_page_offsets.size() == num_row_groups + 1,
                "Mismatch between offsets and number of row groups");
 
   auto offsets_column = make_column<cudf::size_type>(col_page_offsets, stream);
 
-  auto page_data_buffer =
-    rmm::device_buffer(data.data(), num_pages_this_column * sizeof(int64_t), stream);
+  cuda::device_buffer<T> page_data_buffer(stream,
+                                          cudf::get_current_device_resource_ref(),
+                                          data.begin(),
+                                          data.begin() + num_pages_this_column);
+  stream.sync();
 
   auto page_data_column =
     std::make_unique<cudf::column>(cudf::data_type{cudf::type_to_id<int64_t>()},
                                    num_pages_this_column,
                                    std::move(page_data_buffer),
-                                   rmm::device_buffer{},
+                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
                                    0);
 
   return cudf::make_lists_column(num_row_groups,
                                  std::move(offsets_column),
                                  std::move(page_data_column),
                                  0,
-                                 rmm::device_buffer{});
+                                 cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
 
 }  // namespace
@@ -232,12 +237,12 @@ std::tuple<cudf::io::parquet::FileMetaData, bool> read_parquet_file_metadata(
     std::cout << "The input parquet file does not contain a page index\n";
   }
 
-  return std::tuple{reader->parquet_metadata(), has_page_index};
+  return std::tuple{*reader->parquet_metadata(), has_page_index};
 }
 
 void write_rowgroup_metadata(cudf::io::parquet::FileMetaData const& metadata,
                              std::string const& output_filepath,
-                             rmm::cuda_stream_view stream)
+                             cuda::stream_ref stream)
 {
   CUDF_FUNC_RANGE();
 
@@ -278,28 +283,38 @@ void write_rowgroup_metadata(cudf::io::parquet::FileMetaData const& metadata,
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.emplace_back(make_index_column(num_row_groups, stream));
 
-  auto row_offsets_buffer =
-    rmm::device_buffer(row_group_row_offsets.data(), num_row_groups * sizeof(int64_t), stream);
-  auto row_counts_buffer =
-    rmm::device_buffer(row_group_row_counts.data(), num_row_groups * sizeof(int64_t), stream);
-  auto byte_offsets_buffer =
-    rmm::device_buffer(row_group_byte_offsets.data(), num_row_groups * sizeof(int64_t), stream);
+  cuda::device_buffer<int64_t> row_offsets_buffer(stream,
+                                                  cudf::get_current_device_resource_ref(),
+                                                  row_group_row_offsets.begin(),
+                                                  row_group_row_offsets.begin() + num_row_groups);
+  cuda::device_buffer<int64_t> row_counts_buffer(stream,
+                                                 cudf::get_current_device_resource_ref(),
+                                                 row_group_row_counts.begin(),
+                                                 row_group_row_counts.begin() + num_row_groups);
+  cuda::device_buffer<int64_t> byte_offsets_buffer(stream,
+                                                   cudf::get_current_device_resource_ref(),
+                                                   row_group_byte_offsets.begin(),
+                                                   row_group_byte_offsets.begin() + num_row_groups);
 
-  columns.emplace_back(std::make_unique<cudf::column>(cudf::data_type{cudf::type_to_id<int64_t>()},
-                                                      num_row_groups,
-                                                      std::move(row_offsets_buffer),
-                                                      rmm::device_buffer{},
-                                                      0));
-  columns.emplace_back(std::make_unique<cudf::column>(cudf::data_type{cudf::type_to_id<int64_t>()},
-                                                      num_row_groups,
-                                                      std::move(row_counts_buffer),
-                                                      rmm::device_buffer{},
-                                                      0));
-  columns.emplace_back(std::make_unique<cudf::column>(cudf::data_type{cudf::type_to_id<int64_t>()},
-                                                      num_row_groups,
-                                                      std::move(byte_offsets_buffer),
-                                                      rmm::device_buffer{},
-                                                      0));
+  stream.sync();
+  columns.emplace_back(
+    std::make_unique<cudf::column>(cudf::data_type{cudf::type_to_id<int64_t>()},
+                                   num_row_groups,
+                                   std::move(row_offsets_buffer),
+                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                   0));
+  columns.emplace_back(
+    std::make_unique<cudf::column>(cudf::data_type{cudf::type_to_id<int64_t>()},
+                                   num_row_groups,
+                                   std::move(row_counts_buffer),
+                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                   0));
+  columns.emplace_back(
+    std::make_unique<cudf::column>(cudf::data_type{cudf::type_to_id<int64_t>()},
+                                   num_row_groups,
+                                   std::move(byte_offsets_buffer),
+                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                   0));
 
   auto table = std::make_unique<cudf::table>(std::move(columns));
 
@@ -318,7 +333,7 @@ void write_rowgroup_metadata(cudf::io::parquet::FileMetaData const& metadata,
 
 void write_page_metadata(cudf::io::parquet::FileMetaData const& metadata,
                          std::string const& output_filepath,
-                         rmm::cuda_stream_view stream)
+                         cuda::stream_ref stream)
 {
   CUDF_FUNC_RANGE();
 
@@ -349,7 +364,7 @@ void write_page_metadata(cudf::io::parquet::FileMetaData const& metadata,
       columns.emplace_back(make_page_data_list_column<int64_t>(
         page_byte_offsets, col_page_offsets, num_row_groups, num_pages_this_column, stream));
 
-      stream.synchronize();
+      stream.sync();
     });
 
   CUDF_EXPECTS(columns.size() == (num_columns * output_cols_per_column) + 1,

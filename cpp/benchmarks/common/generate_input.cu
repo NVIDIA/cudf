@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -12,7 +12,6 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/offsets_iterator_factory.cuh>
-#include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/valid_if.cuh>
 #include <cudf/filling.hpp>
 #include <cudf/lists/combine.hpp>
@@ -24,6 +23,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -32,9 +32,13 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
+#include <cuda/buffer>
+#include <cuda/cmath>
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/std/concepts>
 #include <cuda/std/functional>
+#include <cuda/std/random>
 #include <cuda/std/tuple>
 #include <thrust/binary_search.h>
 #include <thrust/copy.h>
@@ -45,8 +49,6 @@
 #include <thrust/iterator/transform_iterator.h>
 #include <thrust/iterator/transform_output_iterator.h>
 #include <thrust/iterator/zip_iterator.h>
-#include <thrust/random/uniform_int_distribution.h>
-#include <thrust/random/uniform_real_distribution.h>
 #include <thrust/scan.h>
 #include <thrust/shuffle.h>
 #include <thrust/tabulate.h>
@@ -65,7 +67,7 @@ namespace {
 /**
  * @brief Mersenne Twister pseudo-random engine.
  */
-auto deterministic_engine(unsigned seed) { return thrust::minstd_rand{seed}; }
+auto deterministic_engine(unsigned seed) { return cuda::std::philox4x32{seed}; }
 
 /**
  *  Computes the mean value for a distribution of given type and value bounds.
@@ -134,13 +136,13 @@ int num_direct_parents(int num_lvls, int num_leaf_columns)
 double avg_element_size(data_profile const& profile, cudf::data_type dtype);
 
 // Utilities to determine the mean size of an element, given the data profile
-template <typename T, CUDF_ENABLE_IF(cudf::is_fixed_width<T>())>
+template <cudf::concepts::fixed_width T>
 double non_fixed_width_size(data_profile const& profile)
 {
   CUDF_FAIL("Should not be called, use `size_of` for this type instead");
 }
 
-template <typename T, CUDF_ENABLE_IF(!cudf::is_fixed_width<T>())>
+template <typename T>
 double non_fixed_width_size(data_profile const& profile)
 {
   CUDF_FAIL("not implemented!");
@@ -227,10 +229,10 @@ double avg_element_size(data_profile const& profile, cudf::data_type dtype)
  * @brief bool generator with given probability [0.0 - 1.0] of returning true.
  */
 struct bool_generator {
-  thrust::minstd_rand engine;
-  thrust::uniform_real_distribution<float> dist;
+  cuda::std::philox4x32 engine;
+  cuda::std::uniform_real_distribution<float> dist;
   double probability_true;
-  bool_generator(thrust::minstd_rand engine, double probability_true)
+  bool_generator(cuda::std::philox4x32 engine, double probability_true)
     : engine(engine), dist{0, 1}, probability_true{probability_true}
   {
   }
@@ -242,6 +244,11 @@ struct bool_generator {
   __device__ bool operator()(size_t n)
   {
     engine.discard(n);
+    // Short-circuit the degenerate endpoints so that probability_true == 1.0 (null_probability ==
+    // 0) always yields all-valid and probability_true == 0.0 always yields all-null, independent of
+    // the float distribution's endpoint behavior (which can return exactly 1.0f).
+    if (probability_true >= 1.0) return true;
+    if (probability_true <= 0.0) return false;
     return dist(engine) < probability_true;
   }
 };
@@ -249,17 +256,17 @@ struct bool_generator {
 /**
  * @brief Functor that computes a random column element with the given data profile.
  *
- * The implementation is SFINAEd for different type groups. Currently only used for fixed-width
+ * The implementation is specialized for different type groups. Currently only used for fixed-width
  * types.
  */
-template <typename T, typename Enable = void>
+template <typename T>
 struct random_value_fn;
 
 /**
  * @brief Creates an random timestamp/duration value
  */
-template <typename T>
-struct random_value_fn<T, std::enable_if_t<cudf::is_chrono<T>()>> {
+template <cudf::concepts::chrono T>
+struct random_value_fn<T> {
   distribution_fn<int64_t> seconds_gen;
   distribution_fn<int64_t> nanoseconds_gen;
 
@@ -277,8 +284,8 @@ struct random_value_fn<T, std::enable_if_t<cudf::is_chrono<T>()>> {
       nanoseconds_gen = make_distribution<int64_t>(distribution_id::UNIFORM, 0l, 1000000000l);
     } else {
       // Don't need a random seconds generator for sub-second intervals
-      seconds_gen = [range_s](thrust::minstd_rand&, size_t size) {
-        rmm::device_uvector<int64_t> result(size, cudf::get_default_stream());
+      seconds_gen = [range_s](cuda::std::philox4x32&, size_t size) {
+        auto result = make_distribution_buffer<int64_t>(size);
         thrust::uninitialized_fill(
           thrust::device, result.begin(), result.end(), range_s.second.count());
         return result;
@@ -293,11 +300,11 @@ struct random_value_fn<T, std::enable_if_t<cudf::is_chrono<T>()>> {
     }
   }
 
-  rmm::device_uvector<T> operator()(thrust::minstd_rand& engine, unsigned size)
+  cuda::device_buffer<T> operator()(cuda::std::philox4x32& engine, unsigned size)
   {
     auto const sec = seconds_gen(engine, size);
     auto const ns  = nanoseconds_gen(engine, size);
-    rmm::device_uvector<T> result(size, cudf::get_default_stream());
+    auto result    = make_distribution_buffer<T>(size);
     thrust::transform(
       thrust::device,
       sec.begin(),
@@ -317,8 +324,8 @@ struct random_value_fn<T, std::enable_if_t<cudf::is_chrono<T>()>> {
 /**
  * @brief Creates an random fixed_point value.
  */
-template <typename T>
-struct random_value_fn<T, std::enable_if_t<cudf::is_fixed_point<T>()>> {
+template <cudf::concepts::fixed_point T>
+struct random_value_fn<T> {
   using DeviceType = cudf::device_storage_type_t<T>;
   DeviceType const lower_bound;
   DeviceType const upper_bound;
@@ -333,7 +340,7 @@ struct random_value_fn<T, std::enable_if_t<cudf::is_fixed_point<T>()>> {
   {
   }
 
-  [[nodiscard]] numeric::scale_type get_scale(thrust::minstd_rand& engine)
+  [[nodiscard]] numeric::scale_type get_scale(cuda::std::philox4x32& engine)
   {
     if (not scale.has_value()) {
       constexpr int max_scale = std::numeric_limits<DeviceType>::digits10;
@@ -344,7 +351,7 @@ struct random_value_fn<T, std::enable_if_t<cudf::is_fixed_point<T>()>> {
     return scale.value_or(numeric::scale_type{0});
   }
 
-  rmm::device_uvector<DeviceType> operator()(thrust::minstd_rand& engine, unsigned size)
+  cuda::device_buffer<DeviceType> operator()(cuda::std::philox4x32& engine, unsigned size)
   {
     return dist(engine, size);
   }
@@ -353,8 +360,8 @@ struct random_value_fn<T, std::enable_if_t<cudf::is_fixed_point<T>()>> {
 /**
  * @brief Creates an random numeric value with the given distribution.
  */
-template <typename T>
-struct random_value_fn<T, std::enable_if_t<!std::is_same_v<T, bool> && cudf::is_numeric<T>()>> {
+template <cudf::concepts::arithmetic_not_bool T>
+struct random_value_fn<T> {
   T const lower_bound;
   T const upper_bound;
   distribution_fn<T> dist;
@@ -366,28 +373,28 @@ struct random_value_fn<T, std::enable_if_t<!std::is_same_v<T, bool> && cudf::is_
   {
   }
 
-  auto operator()(thrust::minstd_rand& engine, unsigned size) { return dist(engine, size); }
+  auto operator()(cuda::std::philox4x32& engine, unsigned size) { return dist(engine, size); }
 };
 
 /**
  * @brief Creates an boolean value with given probability of returning `true`.
  */
-template <typename T>
-struct random_value_fn<T, typename std::enable_if_t<std::is_same_v<T, bool>>> {
+template <cudf::concepts::boolean T>
+struct random_value_fn<T> {
   // Bernoulli distribution
   distribution_fn<bool> dist;
 
   random_value_fn(distribution_params<bool> const& desc)
-    : dist{[valid_prob = desc.probability_true](thrust::minstd_rand& engine,
-                                                size_t size) -> rmm::device_uvector<bool> {
-        rmm::device_uvector<bool> result(size, cudf::get_default_stream());
+    : dist{[valid_prob = desc.probability_true](cuda::std::philox4x32& engine,
+                                                size_t size) -> cuda::device_buffer<bool> {
+        auto result = make_distribution_buffer<bool>(size);
         thrust::tabulate(
           thrust::device, result.begin(), result.end(), bool_generator(engine, valid_prob));
         return result;
       }}
   {
   }
-  auto operator()(thrust::minstd_rand& engine, unsigned size) { return dist(engine, size); }
+  auto operator()(cuda::std::philox4x32& engine, unsigned size) { return dist(engine, size); }
 };
 
 /**
@@ -400,10 +407,10 @@ struct random_value_fn<T, typename std::enable_if_t<std::is_same_v<T, bool>>> {
  * @param engine       Random engine
  * @return Generated indices of type `cudf::size_type`
  */
-rmm::device_uvector<cudf::size_type> sample_indices_with_run_length(cudf::size_type avg_run_len,
+cuda::device_buffer<cudf::size_type> sample_indices_with_run_length(cudf::size_type avg_run_len,
                                                                     cudf::size_type cardinality,
                                                                     cudf::size_type num_rows,
-                                                                    thrust::minstd_rand& engine)
+                                                                    cuda::std::philox4x32& engine)
 {
   auto sample_dist = random_value_fn<cudf::size_type>{
     distribution_params<cudf::size_type>{distribution_id::UNIFORM, 0, cardinality - 1}};
@@ -416,7 +423,7 @@ rmm::device_uvector<cudf::size_type> sample_indices_with_run_length(cudf::size_t
       thrust::device, run_lens.begin(), run_lens.end(), run_lens.begin(), cuda::std::plus<int>{});
     auto const samples_indices = sample_dist(engine, approx_run_len + 1);
     // This is gather.
-    auto avg_repeated_sample_indices_iterator = thrust::make_transform_iterator(
+    auto avg_repeated_sample_indices_iterator = cuda::transform_iterator(
       cuda::counting_iterator<cudf::size_type>{0},
       cuda::proclaim_return_type<cudf::size_type>(
         [rb              = run_lens.begin(),
@@ -425,8 +432,7 @@ rmm::device_uvector<cudf::size_type> sample_indices_with_run_length(cudf::size_t
           auto sample_idx = thrust::upper_bound(thrust::seq, rb, re, i) - rb;
           return samples_indices[sample_idx];
         }));
-    rmm::device_uvector<cudf::size_type> repeated_sample_indices(num_rows,
-                                                                 cudf::get_default_stream());
+    auto repeated_sample_indices = make_distribution_buffer<cudf::size_type>(num_rows);
     thrust::copy(thrust::device,
                  avg_repeated_sample_indices_iterator,
                  avg_repeated_sample_indices_iterator + num_rows,
@@ -438,29 +444,19 @@ rmm::device_uvector<cudf::size_type> sample_indices_with_run_length(cudf::size_t
   }
 }
 
-struct valid_or_zero {
-  template <typename T>
-  __device__ T operator()(cuda::std::tuple<T, bool> len_valid) const
-  {
-    return cuda::std::get<1>(len_valid) ? cuda::std::get<0>(len_valid) : T{0};
-  }
-};
-
-enum class string_encoding {
-  ASCII,
-  UTF8,
-};
-
-template <string_encoding Encoding = string_encoding::UTF8>
 struct string_generator {
   char* chars;
-  thrust::minstd_rand engine;
-  thrust::uniform_int_distribution<unsigned char> char_dist;
-  string_generator(char* c, thrust::minstd_rand& engine)
-    : chars(c), engine(engine), char_dist(32, Encoding == string_encoding::ASCII ? 126 : 137)
-  // ~90% ASCII, ~10% UTF-8.
-  // ~80% not-space, ~20% space.
-  // range 32-127 is ASCII; 127-136 will be multi-byte UTF-8
+  cuda::std::philox4x32 engine;
+  cuda::std::uniform_int_distribution<unsigned char> char_dist;
+  unsigned char last_char;  // replaces a multi-byte character that would not fit at the end;
+                            // char_lower is always ASCII so it is within the range
+  // With the default range of 32-137: ~90% ASCII, ~10% UTF-8.
+  // Characters 32-126 are ASCII; 127 and above will be multi-byte UTF-8
+  string_generator(char* c,
+                   cuda::std::philox4x32& engine,
+                   unsigned char char_lower,
+                   unsigned char char_upper)
+    : chars(c), engine(engine), char_dist(char_lower, char_upper), last_char(char_lower)
   {
   }
   __device__ void operator()(cuda::std::tuple<int64_t, int64_t> str_begin_end)
@@ -470,12 +466,10 @@ struct string_generator {
     engine.discard(begin);
     for (auto i = begin; i < end; ++i) {
       auto ch = char_dist(engine);
-      if constexpr (Encoding == string_encoding::UTF8) {
-        if (i == end - 1 && ch >= '\x7F') ch = ' ';  // last element ASCII only.
-        if (ch >= '\x7F') {                          // x7F is at the top edge of ASCII
-          chars[i++] = '\xC4';                       // these characters are assigned two bytes
-          ch         = (ch >> 2) | 0x80;
-        }
+      if (i == end - 1 && ch >= '\x7F') ch = last_char;  // last element ASCII only.
+      if (ch >= '\x7F') {                                // x7F is at the top edge of ASCII
+        chars[i++] = '\xC4';                             // these characters are assigned two bytes
+        ch         = (ch >> 2) | 0x80;
       }
       chars[i] = static_cast<char>(ch);
     }
@@ -486,13 +480,15 @@ struct string_generator {
  * @brief Create a UTF-8 string column with the average length.
  *
  */
-template <string_encoding Encoding = string_encoding::UTF8>
 std::unique_ptr<cudf::column> create_random_utf8_string_column(data_profile const& profile,
-                                                               thrust::minstd_rand& engine,
+                                                               cuda::std::philox4x32& engine,
                                                                cudf::size_type num_rows)
 {
-  auto len_dist =
-    random_value_fn<uint32_t>{profile.get_distribution_params<cudf::string_view>().length_params};
+  auto const string_params = profile.get_distribution_params<cudf::string_view>();
+  auto const char_lower    = string_params.char_lower;
+  auto const char_upper    = string_params.char_upper;
+
+  auto len_dist   = random_value_fn<uint32_t>{string_params.length_params};
   auto valid_dist = random_value_fn<bool>(
     distribution_params<bool>{1. - profile.get_null_probability().value_or(0)});
   auto lengths   = len_dist(engine, num_rows + 1);
@@ -508,49 +504,45 @@ std::unique_ptr<cudf::column> create_random_utf8_string_column(data_profile cons
     lengths.begin(),
     cuda::proclaim_return_type<cudf::size_type>([] __device__(auto) { return 0; }),
     cuda::std::logical_not<bool>{});
-  auto valid_lengths = thrust::make_transform_iterator(
-    thrust::make_zip_iterator(cuda::std::make_tuple(lengths.begin(), null_mask.begin())),
-    valid_or_zero{});
-
   // offsets are created as INT32 or INT64 as appropriate
   auto [offsets, chars_length] = cudf::strings::detail::make_offsets_child_column(
-    valid_lengths, valid_lengths + num_rows, stream, mr);
+    lengths.begin(), lengths.begin() + num_rows, stream, mr);
   // use the offsetalator to normalize the offset values for use by the string_generator
   auto offsets_itr = cudf::detail::offsetalator_factory::make_input_iterator(offsets->view());
-  rmm::device_uvector<char> chars(chars_length, cudf::get_default_stream());
+  cuda::device_buffer<char> chars(cudf::get_default_stream(),
+                                  cudf::get_current_device_resource_ref(),
+                                  chars_length,
+                                  cuda::no_init);
   thrust::for_each_n(thrust::device,
-                     thrust::make_zip_iterator(cuda::std::make_tuple(offsets_itr, offsets_itr + 1)),
+                     cuda::make_zip_iterator(cuda::std::make_tuple(offsets_itr, offsets_itr + 1)),
                      num_rows,
-                     string_generator<Encoding>{chars.data(), engine});
+                     string_generator{chars.data(), engine, char_lower, char_upper});
 
   auto [result_bitmask, null_count] =
     profile.get_null_probability().has_value()
       ? cudf::bools_to_mask(cudf::device_span<bool const>(null_mask), stream)
-      : std::pair{std::make_unique<rmm::device_buffer>(), 0};
+      : std::pair{std::make_unique<cuda::device_buffer<cudf::bitmask_type>>(
+                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED)),
+                  0};
 
-  return cudf::make_strings_column(num_rows,
-                                   std::move(offsets),
-                                   chars.release(),
-                                   null_count,
-                                   std::move(*result_bitmask.release()));
+  return cudf::make_strings_column(
+    num_rows, std::move(offsets), std::move(chars), null_count, std::move(*result_bitmask));
 }
 
 // Forward declarations for create_rand_col_fn
 template <typename T>
 std::unique_ptr<cudf::column> create_random_column(data_profile const& profile,
-                                                   thrust::minstd_rand& engine,
+                                                   cuda::std::philox4x32& engine,
                                                    cudf::size_type num_rows);
 
-template <typename T>
-  requires(cudf::is_numeric_not_bool<T>())
+template <cudf::concepts::arithmetic_not_bool T>
 std::unique_ptr<cudf::column> create_distinct_rows_column(data_profile const& profile,
-                                                          thrust::minstd_rand& engine,
+                                                          cuda::std::philox4x32& engine,
                                                           cudf::size_type num_rows);
 
 template <typename T>
-  requires(!cudf::is_numeric_not_bool<T>())
 std::unique_ptr<cudf::column> create_distinct_rows_column(data_profile const& profile,
-                                                          thrust::minstd_rand& engine,
+                                                          cuda::std::philox4x32& engine,
                                                           cudf::size_type num_rows);
 
 /**
@@ -560,7 +552,7 @@ struct create_rand_col_fn {
  public:
   template <typename T>
   std::unique_ptr<cudf::column> operator()(data_profile const& profile,
-                                           thrust::minstd_rand& engine,
+                                           cuda::std::philox4x32& engine,
                                            cudf::size_type num_rows)
   {
     if (profile.get_cardinality() >= num_rows) {
@@ -582,7 +574,7 @@ struct create_rand_col_fn {
  */
 template <typename T>
 std::unique_ptr<cudf::column> create_random_column(data_profile const& profile,
-                                                   thrust::minstd_rand& engine,
+                                                   cuda::std::philox4x32& engine,
                                                    cudf::size_type num_rows)
 {
   // Bernoulli distribution
@@ -600,8 +592,10 @@ std::unique_ptr<cudf::column> create_random_column(data_profile const& profile,
 
   // Distribution for picking elements from the array of samples
   auto const avg_run_len = profile.get_avg_run_length();
-  rmm::device_uvector<DeviceType> data(0, cudf::get_default_stream());
-  rmm::device_uvector<bool> null_mask(0, cudf::get_default_stream());
+  cuda::device_buffer<DeviceType> data(cudf::get_default_stream(),
+                                       cudf::get_current_device_resource_ref());
+  cuda::device_buffer<bool> null_mask(cudf::get_default_stream(),
+                                      cudf::get_current_device_resource_ref());
 
   if (profile.get_cardinality() == 0 and avg_run_len == 1) {
     data      = value_dist(engine, num_rows);
@@ -611,14 +605,16 @@ std::unique_ptr<cudf::column> create_random_column(data_profile const& profile,
       return (profile_cardinality == 0 or profile_cardinality > num_rows) ? num_rows
                                                                           : profile_cardinality;
     }();
-    rmm::device_uvector<bool> samples_null_mask = valid_dist(engine, cardinality);
-    rmm::device_uvector<DeviceType> samples     = value_dist(engine, cardinality);
+    cuda::device_buffer<bool> samples_null_mask = valid_dist(engine, cardinality);
+    auto sample_dist = random_value_fn<T>{profile.get_distribution_params<T>()};
+    auto samples     = sample_dist(engine, cardinality);
 
     // generate n samples and gather.
     auto const sample_indices =
       sample_indices_with_run_length(avg_run_len, cardinality, num_rows, engine);
-    data      = rmm::device_uvector<DeviceType>(num_rows, cudf::get_default_stream());
-    null_mask = rmm::device_uvector<bool>(num_rows, cudf::get_default_stream());
+    data = cuda::device_buffer<DeviceType>(
+      cudf::get_default_stream(), cudf::get_current_device_resource_ref(), num_rows, cuda::no_init);
+    null_mask = make_distribution_buffer<bool>(num_rows);
     thrust::gather(
       thrust::device, sample_indices.begin(), sample_indices.end(), samples.begin(), data.begin());
     thrust::gather(thrust::device,
@@ -631,10 +627,15 @@ std::unique_ptr<cudf::column> create_random_column(data_profile const& profile,
   auto [result_bitmask, null_count] =
     profile.get_null_probability().has_value()
       ? cudf::bools_to_mask(cudf::device_span<bool const>(null_mask))
-      : std::pair{std::make_unique<rmm::device_buffer>(), 0};
+      : std::pair{std::make_unique<cuda::device_buffer<cudf::bitmask_type>>(
+                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED)),
+                  0};
 
-  return std::make_unique<cudf::column>(
-    dtype, num_rows, data.release(), std::move(*result_bitmask.release()), null_count);
+  return std::make_unique<cudf::column>(dtype,
+                                        num_rows,
+                                        std::move(data).template as_bytes<std::byte>(),
+                                        std::move(*result_bitmask),
+                                        null_count);
 }
 
 /**
@@ -648,7 +649,7 @@ std::unique_ptr<cudf::column> create_random_column(data_profile const& profile,
  */
 template <>
 std::unique_ptr<cudf::column> create_random_column<cudf::string_view>(data_profile const& profile,
-                                                                      thrust::minstd_rand& engine,
+                                                                      cuda::std::philox4x32& engine,
                                                                       cudf::size_type num_rows)
 {
   auto const cardinality = std::min(profile.get_cardinality(), num_rows);
@@ -668,16 +669,15 @@ std::unique_ptr<cudf::column> create_random_column<cudf::string_view>(data_profi
 }
 
 template <>
-std::unique_ptr<cudf::column> create_random_column<cudf::dictionary32>(data_profile const& profile,
-                                                                       thrust::minstd_rand& engine,
-                                                                       cudf::size_type num_rows)
+std::unique_ptr<cudf::column> create_random_column<cudf::dictionary32>(
+  data_profile const& profile, cuda::std::philox4x32& engine, cudf::size_type num_rows)
 {
   CUDF_FAIL("not implemented yet");
 }
 
 template <>
 std::unique_ptr<cudf::column> create_random_column<cudf::struct_view>(data_profile const& profile,
-                                                                      thrust::minstd_rand& engine,
+                                                                      cuda::std::philox4x32& engine,
                                                                       cudf::size_type num_rows)
 {
   auto const dist_params = profile.get_distribution_params<cudf::struct_view>();
@@ -710,12 +710,14 @@ std::unique_ptr<cudf::column> create_random_column<cudf::struct_view>(data_profi
           return cudf::bools_to_mask(cudf::device_span<bool const>(valids),
                                      cudf::get_default_stream());
         }
-        return std::pair{std::make_unique<rmm::device_buffer>(), 0};
+        return std::pair{std::make_unique<cuda::device_buffer<cudf::bitmask_type>>(
+                           cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED)),
+                         0};
       }();
 
       // Adopt remaining children as evenly as possible
-      auto const num_to_adopt = cudf::util::div_rounding_up_unsafe(
-        std::distance(current_child, children.end()), std::distance(current_parent, parents.end()));
+      auto const num_to_adopt = cuda::ceil_div(std::distance(current_child, children.end()),
+                                               std::distance(current_parent, parents.end()));
       CUDF_EXPECTS(num_to_adopt > 0, "No children columns left to adopt");
 
       std::vector<std::unique_ptr<cudf::column>> children_to_adopt;
@@ -725,7 +727,7 @@ std::unique_ptr<cudf::column> create_random_column<cudf::struct_view>(data_profi
       current_child += children_to_adopt.size();
 
       *current_parent = cudf::make_structs_column(
-        num_rows, std::move(children_to_adopt), null_count, std::move(*null_mask.release()));
+        num_rows, std::move(children_to_adopt), null_count, std::move(*null_mask));
     }
 
     if (lvl == 1) {
@@ -758,7 +760,7 @@ struct clamp_down {
  */
 template <>
 std::unique_ptr<cudf::column> create_random_column<cudf::list_view>(data_profile const& profile,
-                                                                    thrust::minstd_rand& engine,
+                                                                    cuda::std::philox4x32& engine,
                                                                     cudf::size_type num_rows)
 {
   auto const dist_params       = profile.get_distribution_params<cudf::list_view>();
@@ -788,28 +790,32 @@ std::unique_ptr<cudf::column> create_random_column<cudf::list_view>(data_profile
     auto offsets = len_dist(engine, current_num_rows + 1);
     auto valids  = valid_dist(engine, current_num_rows);
     // to ensure these values <= current_child_column->size()
-    auto output_offsets = thrust::make_transform_output_iterator(
+    auto output_offsets = cuda::make_transform_output_iterator(
       offsets.begin(), clamp_down{current_child_column->size()});
 
     thrust::exclusive_scan(thrust::device, offsets.begin(), offsets.end(), output_offsets);
-    thrust::device_pointer_cast(offsets.end())[-1] =
+    thrust::device_pointer_cast(offsets.data())[offsets.size() - 1] =
       current_child_column->size();  // Always include all elements
 
-    auto offsets_column = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
-                                                         current_num_rows + 1,
-                                                         offsets.release(),
-                                                         rmm::device_buffer{},
-                                                         0);
+    auto offsets_column =
+      std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
+                                     current_num_rows + 1,
+                                     std::move(offsets).template as_bytes<std::byte>(),
+                                     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                     0);
 
-    auto [null_mask, null_count] = profile.get_null_probability().has_value()
-                                     ? cudf::bools_to_mask(cudf::device_span<bool const>(valids))
-                                     : std::pair{std::make_unique<rmm::device_buffer>(), 0};
+    auto [null_mask, null_count] =
+      profile.get_null_probability().has_value()
+        ? cudf::bools_to_mask(cudf::device_span<bool const>(valids))
+        : std::pair{std::make_unique<cuda::device_buffer<cudf::bitmask_type>>(
+                      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED)),
+                    0};
 
     list_column = cudf::make_lists_column(current_num_rows,
                                           std::move(offsets_column),
                                           std::move(current_child_column),
                                           null_count,
-                                          std::move(*null_mask.release()));
+                                          std::move(*null_mask));
 
     if (auto const cv = list_column->view();
         cudf::has_nonempty_nulls(cv, cudf::get_default_stream())) {
@@ -821,10 +827,9 @@ std::unique_ptr<cudf::column> create_random_column<cudf::list_view>(data_profile
 }
 
 // Numeric types: create a sequence of unique values, then shuffle
-template <typename T>
-  requires(cudf::is_numeric_not_bool<T>())
+template <cudf::concepts::arithmetic_not_bool T>
 std::unique_ptr<cudf::column> create_distinct_rows_column(data_profile const& profile,
-                                                          thrust::minstd_rand& engine,
+                                                          cuda::std::philox4x32& engine,
                                                           cudf::size_type num_rows)
 {
   auto init = cudf::make_fixed_width_scalar(T{});
@@ -834,7 +839,7 @@ std::unique_ptr<cudf::column> create_distinct_rows_column(data_profile const& pr
   thrust::shuffle(thrust::device,
                   col->mutable_view().template begin<T>(),
                   col->mutable_view().template end<T>(),
-                  engine);
+                  cuda::std::philox4x32(engine()));
 
   if (profile.get_null_probability().has_value()) {
     auto valid_dist =
@@ -842,7 +847,7 @@ std::unique_ptr<cudf::column> create_distinct_rows_column(data_profile const& pr
     auto null_mask = valid_dist(engine, num_rows);
     auto [result_bitmask, null_count] =
       cudf::bools_to_mask(cudf::device_span<bool const>(null_mask), cudf::get_default_stream());
-    col->set_null_mask(std::move(*result_bitmask.release()), null_count);
+    col->set_null_mask(std::move(*result_bitmask), null_count);
   }
 
   return col;
@@ -850,9 +855,8 @@ std::unique_ptr<cudf::column> create_distinct_rows_column(data_profile const& pr
 
 // catch-all for all types not handled specifically above
 template <typename T>
-  requires(!cudf::is_numeric_not_bool<T>())
 std::unique_ptr<cudf::column> create_distinct_rows_column(data_profile const& profile,
-                                                          thrust::minstd_rand& engine,
+                                                          cuda::std::philox4x32& engine,
                                                           cudf::size_type num_rows)
 {
   return create_random_column<T>(profile, engine, num_rows);
@@ -860,8 +864,12 @@ std::unique_ptr<cudf::column> create_distinct_rows_column(data_profile const& pr
 
 template <>
 std::unique_ptr<cudf::column> create_distinct_rows_column<cudf::string_view>(
-  data_profile const& profile, thrust::minstd_rand& engine, cudf::size_type num_rows)
+  data_profile const& profile, cuda::std::philox4x32& engine, cudf::size_type num_rows)
 {
+  // uniqueness comes from appending the row index as decimal digits
+  auto const string_params = profile.get_distribution_params<cudf::string_view>();
+  CUDF_EXPECTS(string_params.char_lower <= '0' && string_params.char_upper >= '9',
+               "Character range must include the digits 0-9 to generate distinct strings");
   auto col        = create_random_column<cudf::string_view>(profile, engine, num_rows);
   auto int_col    = cudf::sequence(num_rows, *cudf::make_fixed_width_scalar<int32_t>(0));
   auto int2strcol = cudf::strings::from_integers(int_col->view());
@@ -871,7 +879,7 @@ std::unique_ptr<cudf::column> create_distinct_rows_column<cudf::string_view>(
 
 template <>
 std::unique_ptr<cudf::column> create_distinct_rows_column<cudf::list_view>(
-  data_profile const& profile, thrust::minstd_rand& engine, cudf::size_type num_rows)
+  data_profile const& profile, cuda::std::philox4x32& engine, cudf::size_type num_rows)
 {
   auto const dist_params = profile.get_distribution_params<cudf::list_view>();
   auto col               = create_random_column<cudf::list_view>(profile, engine, num_rows);
@@ -879,8 +887,12 @@ std::unique_ptr<cudf::column> create_distinct_rows_column<cudf::list_view>(
   auto child_column      = cudf::sequence(num_rows, *zero);
   for (int lvl = dist_params.max_depth; lvl > 0; --lvl) {
     auto offsets_column = cudf::sequence(num_rows + 1, *zero);
-    auto list_column    = cudf::make_lists_column(
-      num_rows, std::move(offsets_column), std::move(child_column), 0, rmm::device_buffer{});
+    auto list_column =
+      cudf::make_lists_column(num_rows,
+                              std::move(offsets_column),
+                              std::move(child_column),
+                              0,
+                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
     if (auto const cv = list_column->view();
         cudf::has_nonempty_nulls(cv, cudf::get_default_stream())) {
       list_column = cudf::purge_nonempty_nulls(
@@ -895,14 +907,14 @@ std::unique_ptr<cudf::column> create_distinct_rows_column<cudf::list_view>(
 
 template <>
 std::unique_ptr<cudf::column> create_distinct_rows_column<cudf::dictionary32>(
-  data_profile const& profile, thrust::minstd_rand& engine, cudf::size_type num_rows)
+  data_profile const& profile, cuda::std::philox4x32& engine, cudf::size_type num_rows)
 {
   CUDF_FAIL("not implemented yet");
 }
 
 template <>
 std::unique_ptr<cudf::column> create_distinct_rows_column<cudf::struct_view>(
-  data_profile const& profile, thrust::minstd_rand& engine, cudf::size_type num_rows)
+  data_profile const& profile, cuda::std::philox4x32& engine, cudf::size_type num_rows)
 {
   auto const dist_params = profile.get_distribution_params<cudf::struct_view>();
   auto col               = create_random_column<cudf::struct_view>(profile, engine, num_rows);
@@ -910,8 +922,8 @@ std::unique_ptr<cudf::column> create_distinct_rows_column<cudf::struct_view>(
   children.push_back(cudf::sequence(num_rows, *cudf::make_fixed_width_scalar<int32_t>(0)));
   for (int lvl = dist_params.max_depth; lvl > 1; --lvl) {
     std::vector<std::unique_ptr<cudf::column>> parents;
-    parents.push_back(
-      cudf::create_structs_hierarchy(num_rows, std::move(children), 0, rmm::device_buffer{}));
+    parents.push_back(cudf::create_structs_hierarchy(
+      num_rows, std::move(children), 0, cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED)));
     std::swap(parents, children);
   }
   auto const null_count = col->null_count();
@@ -982,7 +994,7 @@ std::unique_ptr<cudf::table> create_random_table(std::vector<cudf::type_id> cons
                                                  unsigned seed)
 {
   auto seed_engine = deterministic_engine(seed);
-  thrust::uniform_int_distribution<unsigned> seed_dist;
+  cuda::std::uniform_int_distribution<unsigned> seed_dist;
 
   std::vector<std::unique_ptr<cudf::column>> output_columns;
   std::transform(
@@ -1008,7 +1020,7 @@ std::unique_ptr<cudf::table> create_sequence_table(std::vector<cudf::type_id> co
                                                    unsigned seed)
 {
   auto seed_engine = deterministic_engine(seed);
-  thrust::uniform_int_distribution<unsigned> seed_dist;
+  cuda::std::uniform_int_distribution<unsigned> seed_dist;
 
   auto columns = std::vector<std::unique_ptr<cudf::column>>(dtype_ids.size());
   std::transform(dtype_ids.begin(), dtype_ids.end(), columns.begin(), [&](auto dtype) mutable {
@@ -1061,22 +1073,26 @@ std::unique_ptr<cudf::column> create_string_column(cudf::size_type num_rows,
   auto gather_table =
     create_random_table({cudf::type_id::INT32}, row_count{num_rows}, gather_profile);
 
-  // Create scatter map by placing 0-index values throughout the gather-map
-  auto scatter_data = cudf::sequence(num_matches,
-                                     cudf::numeric_scalar<int32_t>(0),
-                                     cudf::numeric_scalar<int32_t>(num_rows / num_matches));
-  auto zero_scalar  = cudf::numeric_scalar<int32_t>(0);
-  auto table        = cudf::scatter({zero_scalar}, scatter_data->view(), gather_table->view());
-  auto gather_map   = table->view().column(0);
-  table             = cudf::gather(cudf::table_view({data_view}), gather_map);
+  if (num_matches > 0) {  // guard against division by zero
+    // Create scatter map by placing 0-index values throughout the gather-map
+    auto zero_scalar  = cudf::numeric_scalar<int32_t>(0);
+    auto scatter_data = cudf::sequence(
+      num_matches, zero_scalar, cudf::numeric_scalar<int32_t>(num_rows / num_matches));
+    gather_table = cudf::scatter({zero_scalar}, scatter_data->view(), gather_table->view());
+  }
+
+  auto gather_map = gather_table->view().column(0);
+  auto table      = cudf::gather(cudf::table_view({data_view}), gather_map);
 
   return std::move(table->release().front());
 }
 
-std::pair<rmm::device_buffer, cudf::size_type> create_random_null_mask(
+std::pair<cuda::device_buffer<cudf::bitmask_type>, cudf::size_type> create_random_null_mask(
   cudf::size_type size, std::optional<double> null_probability, unsigned seed)
 {
-  if (not null_probability.has_value()) { return {rmm::device_buffer{}, 0}; }
+  if (not null_probability.has_value()) {
+    return {cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0};
+  }
   CUDF_EXPECTS(*null_probability >= 0.0 and *null_probability <= 1.0,
                "Null probability must be within the range [0.0, 1.0]");
   if (*null_probability == 0.0f) {
@@ -1094,10 +1110,14 @@ std::pair<rmm::device_buffer, cudf::size_type> create_random_null_mask(
 
 std::unique_ptr<cudf::column> create_ascii_string_column(data_profile const& profile,
                                                          cudf::size_type num_rows,
-                                                         unsigned seed = 1)
+                                                         unsigned seed)
 {
-  auto engine = deterministic_engine(seed);
-  return create_random_utf8_string_column<string_encoding::ASCII>(profile, engine, num_rows);
+  // limit the character range to ASCII and use the regular strings generator
+  auto const string_params = profile.get_distribution_params<cudf::string_view>();
+  auto ascii_profile       = profile;
+  ascii_profile.set_string_char_range(string_params.char_lower,
+                                      std::min<unsigned char>(string_params.char_upper, 126));
+  return create_random_column(cudf::type_id::STRING, row_count{num_rows}, ascii_profile, seed);
 }
 
 std::vector<cudf::type_id> get_type_or_group(int32_t id)
@@ -1146,4 +1166,127 @@ std::vector<cudf::type_id> get_type_or_group(std::vector<int32_t> const& ids)
     all_type_ids.insert(std::end(all_type_ids), std::cbegin(type_ids), std::cend(type_ids));
   }
   return all_type_ids;
+}
+
+void data_profile::set_bool_probability_true(double p)
+{
+  CUDF_EXPECTS(p >= 0. and p <= 1., "probability must be in range [0...1]");
+  bool_probability_true = p;
+}
+
+void data_profile::set_null_probability(std::optional<double> p)
+{
+  CUDF_EXPECTS(p.value_or(0.) >= 0. and p.value_or(0.) <= 1.,
+               "probability must be in range [0...1]");
+  null_probability = p;
+}
+
+void data_profile::set_list_depth(cudf::size_type max_depth)
+{
+  CUDF_EXPECTS(max_depth > 0, "List depth must be positive");
+  list_dist_desc.max_depth = max_depth;
+}
+
+void data_profile::set_struct_depth(cudf::size_type max_depth)
+{
+  CUDF_EXPECTS(max_depth > 0, "Struct depth must be positive");
+  struct_dist_desc.max_depth = max_depth;
+}
+
+void data_profile::set_struct_types(cudf::host_span<cudf::type_id const> types)
+{
+  CUDF_EXPECTS(
+    std::none_of(
+      types.begin(), types.end(), [](auto& type) { return type == cudf::type_id::STRUCT; }),
+    "Cannot include STRUCT as its own subtype");
+  struct_dist_desc.leaf_types.assign(types.begin(), types.end());
+}
+
+void data_profile::set_string_char_range(unsigned char lower, unsigned char upper)
+{
+  CUDF_EXPECTS(lower <= upper, "Lower bound must be <= upper bound");
+  // a single-byte character is needed to end a string when a 2-byte character does not fit
+  CUDF_EXPECTS(lower < 127, "Lower bound must be an ASCII character (< 127)");
+  string_dist_desc.char_lower = lower;
+  string_dist_desc.char_upper = upper;
+}
+
+template <cudf::concepts::integral_not_bool T>
+distribution_params<T> data_profile::get_distribution_params() const
+{
+  auto it = int_params.find(cudf::type_to_id<T>());
+  if (it == int_params.end()) {
+    auto const range = default_range<T>();
+    return distribution_params<T>{default_distribution_id<T>(), range.first, range.second};
+  } else {
+    auto& desc = it->second;
+    return {desc.id, static_cast<T>(desc.lower_bound), static_cast<T>(desc.upper_bound)};
+  }
+}
+
+template <cuda::std::floating_point T>
+distribution_params<T> data_profile::get_distribution_params() const
+{
+  auto it = float_params.find(cudf::type_to_id<T>());
+  if (it == float_params.end()) {
+    auto const range = default_range<T>();
+    return distribution_params<T>{default_distribution_id<T>(), range.first, range.second};
+  } else {
+    auto& desc = it->second;
+    return {desc.id, static_cast<T>(desc.lower_bound), static_cast<T>(desc.upper_bound)};
+  }
+}
+
+template <cudf::concepts::boolean T>
+distribution_params<T> data_profile::get_distribution_params() const
+{
+  return distribution_params<T>{bool_probability_true};
+}
+
+template <cudf::concepts::chrono T>
+distribution_params<T> data_profile::get_distribution_params() const
+{
+  auto it = int_params.find(cudf::type_to_id<T>());
+  if (it == int_params.end()) {
+    auto const range = default_range<T>();
+    return distribution_params<T>{default_distribution_id<T>(), range.first, range.second};
+  } else {
+    auto& desc = it->second;
+    return {
+      desc.id, static_cast<int64_t>(desc.lower_bound), static_cast<int64_t>(desc.upper_bound)};
+  }
+}
+
+template <cudf::concepts::string_view T>
+distribution_params<T> data_profile::get_distribution_params() const
+{
+  return string_dist_desc;
+}
+
+template <cudf::concepts::list_view T>
+distribution_params<T> data_profile::get_distribution_params() const
+{
+  return list_dist_desc;
+}
+
+template <cudf::concepts::struct_view T>
+distribution_params<T> data_profile::get_distribution_params() const
+{
+  return struct_dist_desc;
+}
+
+template <cudf::concepts::fixed_point T>
+distribution_params<T> data_profile::get_distribution_params() const
+{
+  using rep = typename T::rep;
+  auto it   = decimal_params.find(cudf::type_to_id<T>());
+  if (it == decimal_params.end()) {
+    auto const range = default_range<rep>();
+    auto const scale = std::optional<numeric::scale_type>{};
+    return distribution_params<T>{default_distribution_id<rep>(), range.first, range.second, scale};
+  } else {
+    auto& desc = it->second;
+    return {
+      desc.id, static_cast<rep>(desc.lower_bound), static_cast<rep>(desc.upper_bound), desc.scale};
+  }
 }

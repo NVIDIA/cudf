@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -65,7 +65,7 @@ struct corresponding_operator<aggregation::SUM> {
   using type = DeviceSum;
 };
 template <>
-struct corresponding_operator<aggregation::SUM_WITH_OVERFLOW> {
+struct corresponding_operator<aggregation::SUM_OVERFLOW> {
   using type = DeviceSum;
 };
 template <>
@@ -123,10 +123,10 @@ CUDF_HOST_DEVICE constexpr bool is_identity_supported()
 {
   return cudf::is_fixed_width<T>() and
          ((k == aggregation::SUM) or (k == aggregation::SUM_OF_SQUARES) or
-          (k == aggregation::MIN) or (k == aggregation::MAX) or (k == aggregation::COUNT_VALID) or
-          (k == aggregation::COUNT_ALL) or (k == aggregation::ARGMIN) or
-          (k == aggregation::ARGMAX) or (k == aggregation::STD) or (k == aggregation::VARIANCE) or
-          (k == aggregation::M2) or
+          (k == aggregation::MEAN) or (k == aggregation::MIN) or (k == aggregation::MAX) or
+          (k == aggregation::COUNT_VALID) or (k == aggregation::COUNT_ALL) or
+          (k == aggregation::ARGMIN) or (k == aggregation::ARGMAX) or (k == aggregation::STD) or
+          (k == aggregation::VARIANCE) or (k == aggregation::M2) or
           (k == aggregation::PRODUCT) and cudf::detail::is_product_supported<T>());
 }
 

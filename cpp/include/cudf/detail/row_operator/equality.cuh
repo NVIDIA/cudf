@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -15,11 +15,13 @@
 #include <cudf/lists/lists_column_device_view.cuh>
 #include <cudf/structs/structs_column_device_view.cuh>
 #include <cudf/table/table_device_view.cuh>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda/iterator>
+#include <cuda/std/concepts>
 #include <cuda/std/functional>
 #include <thrust/equal.h>
 #include <thrust/execution_policy.h>
@@ -34,7 +36,10 @@ namespace detail::row::equality {
  * @brief Equality comparator functor that compares physical values rather than logical
  * elements like lists, strings, or structs. It evaluates `NaN` not equal to all other values for
  * IEEE-754 compliance.
+ *
+ * @tparam EqualScale Whether corresponding decimal values are known to have identical scales
  */
+template <bool EqualScale = false>
 struct physical_equality_comparator {
   /**
    * @brief Operator for equality comparisons.
@@ -48,14 +53,21 @@ struct physical_equality_comparator {
   template <typename Element>
   __device__ constexpr bool operator()(Element const lhs, Element const rhs) const noexcept
   {
-    return lhs == rhs;
+    if constexpr (EqualScale && cudf::is_fixed_point<Element>()) {
+      return lhs.value() == rhs.value();
+    } else {
+      return lhs == rhs;
+    }
   }
 };
 
 /**
  * @brief Equality comparator functor that compares physical values rather than logical
  * elements like lists, strings, or structs. It evaluates `NaN` as equal to other `NaN`s.
+ *
+ * @tparam EqualScale Whether corresponding decimal values are known to have identical scales
  */
+template <bool EqualScale = false>
 struct nan_equal_physical_equality_comparator {
   /**
    * @brief Operator for equality comparison of non-floating point values.
@@ -66,9 +78,12 @@ struct nan_equal_physical_equality_comparator {
    */
   template <typename Element>
   __device__ constexpr bool operator()(Element const lhs, Element const rhs) const noexcept
-    requires(not cuda::std::is_floating_point_v<Element>)
   {
-    return lhs == rhs;
+    if constexpr (EqualScale && cudf::is_fixed_point<Element>()) {
+      return lhs.value() == rhs.value();
+    } else {
+      return lhs == rhs;
+    }
   }
 
   /**
@@ -80,9 +95,8 @@ struct nan_equal_physical_equality_comparator {
    * @param rhs Second element
    * @return `true` if `lhs` == `rhs` else `false`
    */
-  template <typename Element>
+  template <cuda::std::floating_point Element>
   __device__ constexpr bool operator()(Element const lhs, Element const rhs) const noexcept
-    requires(cuda::std::is_floating_point_v<Element>)
   {
     return isnan(lhs) and isnan(rhs) ? true : lhs == rhs;
   }
@@ -111,7 +125,7 @@ struct nan_equal_physical_equality_comparator {
  */
 template <bool has_nested_columns,
           typename Nullate,
-          typename PhysicalEqualityComparator = nan_equal_physical_equality_comparator>
+          typename PhysicalEqualityComparator = nan_equal_physical_equality_comparator<>>
 class device_row_comparator {
   friend class self_comparator;
   friend class two_table_comparator;
@@ -175,23 +189,26 @@ class device_row_comparator {
     {
     }
 
-    template <typename KeyType>
-    __device__ bool operator()(size_type lhs_element_index,
-                               size_type rhs_element_index) const noexcept
-      requires(cudf::is_equality_comparable<KeyType, KeyType>())
+    /**
+     * @brief Compares two dictionary keys for equality
+     *
+     * @param lhs_key_index Index into the keys of the `lhs` dictionary column
+     * @param rhs_key_index Index into the keys of the `rhs` dictionary column
+     * @return `true` if the keys are equal
+     */
+    template <cuda::std::equality_comparable KeyType>
+    __device__ bool operator()(size_type lhs_key_index, size_type rhs_key_index) const noexcept
     {
-      auto const lidx = lhs.element<cudf::dictionary32>(lhs_element_index).value();
-      auto const ridx = rhs.element<cudf::dictionary32>(rhs_element_index).value();
       auto const lh_elem =
-        lhs.child(cudf::dictionary_column_view::keys_column_index).element<KeyType>(lidx);
+        lhs.child(cudf::dictionary_column_view::keys_column_index).element<KeyType>(lhs_key_index);
       auto const rh_elem =
-        rhs.child(cudf::dictionary_column_view::keys_column_index).element<KeyType>(ridx);
+        rhs.child(cudf::dictionary_column_view::keys_column_index).element<KeyType>(rhs_key_index);
       return comparator(lh_elem, rh_elem);
     }
 
     template <typename KeyType, typename... Args>
     __device__ bool operator()(Args...) const noexcept
-      requires(not cudf::is_equality_comparable<KeyType, KeyType>())
+      requires(not cuda::std::equality_comparable<KeyType>)
     {
       CUDF_UNREACHABLE("Key types are not comparable");
     }
@@ -240,11 +257,10 @@ class device_row_comparator {
      * @return True if lhs and rhs are equal or if both lhs and rhs are null and nulls are
      * considered equal (`nulls_are_equal` == `null_equality::EQUAL`)
      */
-    template <typename Element>
+    template <cuda::std::equality_comparable Element>
     __device__ bool operator()(size_type const lhs_element_index,
                                size_type const rhs_element_index) const noexcept
-      requires(cudf::is_equality_comparable<Element, Element>() and
-               not cudf::is_dictionary<Element>())
+      requires(not cudf::concepts::dictionary<Element>)
     {
       if (check_nulls) {
         bool const lhs_is_null{lhs.is_null(lhs_element_index)};
@@ -260,13 +276,12 @@ class device_row_comparator {
                         rhs.element<Element>(rhs_element_index));
     }
 
-    template <typename Element>
+    template <cudf::concepts::dictionary Element>
 #ifndef NDEBUG
     __attribute__((noinline))
 #endif
     __device__ bool
     operator()(size_type const lhs_element_index, size_type const rhs_element_index) const noexcept
-      requires(cudf::is_dictionary<Element>())
     {
       if (check_nulls) {
         bool const lhs_is_null{lhs.is_null(lhs_element_index)};
@@ -278,28 +293,32 @@ class device_row_comparator {
         }
       }
 
+      // Read the dictionary indices before dispatching on the keys type: inside the dispatch they
+      // would be re-read (each with its own index-type dispatch) in every key-type case.
+      auto const lhs_key_index = lhs.element<cudf::dictionary32>(lhs_element_index).value();
+      auto const rhs_key_index = rhs.element<cudf::dictionary32>(rhs_element_index).value();
       return cudf::type_dispatcher<dispatch_void_if_nested>(
         lhs.child(cudf::dictionary_column_view::keys_column_index).type(),
         dictionary_comparator{lhs, rhs, comparator},
-        lhs_element_index,
-        rhs_element_index);
+        lhs_key_index,
+        rhs_key_index);
     }
 
     template <typename Element, typename... Args>
     __device__ bool operator()(Args...) const noexcept
-      requires(not cudf::is_equality_comparable<Element, Element>() and
-               (not has_nested_columns or not cudf::is_nested<Element>()))
+      requires(not cuda::std::equality_comparable<Element> and
+               (not has_nested_columns or not cudf::concepts::nested<Element>))
     {
       CUDF_UNREACHABLE("Attempted to compare elements of uncomparable types.");
     }
 
-    template <typename Element>
+    template <cudf::concepts::nested Element>
 #ifndef NDEBUG
     __attribute__((noinline))
 #endif
     __device__ bool
     operator()(size_type const lhs_element_index, size_type const rhs_element_index) const noexcept
-      requires(has_nested_columns and cudf::is_nested<Element>())
+      requires(has_nested_columns)
     {
       column_device_view lcol = lhs.slice(lhs_element_index, 1);
       column_device_view rcol = rhs.slice(rhs_element_index, 1);
@@ -322,11 +341,11 @@ class device_row_comparator {
         }
         if (lcol.type().id() == type_id::STRUCT) {
           if (lcol.num_child_columns() == 0) { return true; }
-          lcol = detail::structs_column_device_view(lcol).get_sliced_child(0);
-          rcol = detail::structs_column_device_view(rcol).get_sliced_child(0);
+          lcol = structs_column_device_view(lcol).get_sliced_child(0);
+          rcol = structs_column_device_view(rcol).get_sliced_child(0);
         } else if (lcol.type().id() == type_id::LIST) {
-          auto l_list_col = detail::lists_column_device_view(lcol);
-          auto r_list_col = detail::lists_column_device_view(rcol);
+          auto l_list_col = lists_column_device_view(lcol);
+          auto r_list_col = lists_column_device_view(rcol);
 
           auto lsizes = make_list_size_iterator(l_list_col);
           auto rsizes = make_list_size_iterator(r_list_col);
@@ -362,9 +381,8 @@ class device_row_comparator {
        *
        * @return True if ALL elements compare equal, false otherwise
        */
-      template <typename Element>
+      template <cuda::std::equality_comparable Element>
       __device__ bool operator()() const noexcept
-        requires(cudf::is_equality_comparable<Element, Element>())
       {
         return thrust::all_of(thrust::seq,
                               cuda::counting_iterator<cudf::size_type>{0},
@@ -374,7 +392,7 @@ class device_row_comparator {
 
       template <typename Element, typename... Args>
       __device__ bool operator()(Args...) const noexcept
-        requires(not cudf::is_equality_comparable<Element, Element>())
+        requires(not cuda::std::equality_comparable<Element>)
       {
         CUDF_UNREACHABLE("Attempted to compare elements of uncomparable types.");
       }
@@ -387,11 +405,11 @@ class device_row_comparator {
     PhysicalEqualityComparator const comparator;
   };
 
-  table_device_view const lhs;
-  table_device_view const rhs;
-  Nullate const check_nulls;
-  null_equality const nulls_are_equal;
-  PhysicalEqualityComparator const comparator;
+  table_device_view lhs;
+  table_device_view rhs;
+  Nullate check_nulls;
+  null_equality nulls_are_equal;
+  PhysicalEqualityComparator comparator;
 };
 
 /**
@@ -407,9 +425,12 @@ class self_comparator {
    * @param t The table to compare
    * @param stream The stream to construct this object on. Not the stream that will be used for
    * comparisons using this object.
+   * @param temp_mr Device memory resource used for temporary allocations
    */
-  self_comparator(table_view const& t, rmm::cuda_stream_view stream)
-    : d_t(preprocessed_table::create(t, stream))
+  self_comparator(table_view const& t,
+                  cuda::stream_ref stream,
+                  rmm::device_async_resource_ref temp_mr)
+    : d_t(preprocessed_table::create(t, stream, cudf::memory_resources{temp_mr, temp_mr}))
   {
   }
 
@@ -451,7 +472,7 @@ class self_comparator {
    */
   template <bool has_nested_columns,
             typename Nullate,
-            typename PhysicalEqualityComparator = nan_equal_physical_equality_comparator>
+            typename PhysicalEqualityComparator = nan_equal_physical_equality_comparator<>>
   auto equal_to(Nullate nullate                       = {},
                 null_equality nulls_are_equal         = null_equality::EQUAL,
                 PhysicalEqualityComparator comparator = {}) const noexcept
@@ -515,10 +536,12 @@ class two_table_comparator {
    * @param right The right table to compare.
    * @param stream The stream to construct this object on. Not the stream that will be used for
    * comparisons using this object.
+   * @param temp_mr Device memory resource used for temporary allocations
    */
   two_table_comparator(table_view const& left,
                        table_view const& right,
-                       rmm::cuda_stream_view stream);
+                       cuda::stream_ref stream,
+                       rmm::device_async_resource_ref temp_mr);
 
   /**
    * @brief Construct an owning object for performing equality comparisons between two rows from two
@@ -567,7 +590,7 @@ class two_table_comparator {
    */
   template <bool has_nested_columns,
             typename Nullate,
-            typename PhysicalEqualityComparator = nan_equal_physical_equality_comparator>
+            typename PhysicalEqualityComparator = nan_equal_physical_equality_comparator<>>
   auto equal_to(Nullate nullate                       = {},
                 null_equality nulls_are_equal         = null_equality::EQUAL,
                 PhysicalEqualityComparator comparator = {}) const noexcept

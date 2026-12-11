@@ -1,12 +1,15 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <cudf_test/base_fixture.hpp>
+#include <cudf_test/byte_literals.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/large_memory.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 
 #include <cudf/column/column.hpp>
@@ -21,13 +24,15 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
+#include <rmm/mr/statistics_resource_adaptor.hpp>
 #include <rmm/resource_ref.hpp>
 
-#include <thrust/iterator/transform_iterator.h>
+#include <cuda/iterator>
+#include <cuda/stream>
 
 #include <limits>
 #include <memory>
+#include <stdexcept>
 
 template <typename T>
 using column_wrapper = cudf::test::fixed_width_column_wrapper<T>;
@@ -52,7 +57,7 @@ namespace {
                                                                     : cudf::join_prefilter::NO;
 }
 
-// Helper to perform semi/anti join with configurable build side
+// Helper to perform semi/anti join via either filtered_join or mark_join
 std::unique_ptr<cudf::table> left_semi_join(
   cudf::table_view const& left_input,
   cudf::table_view const& right_input,
@@ -353,35 +358,91 @@ TEST_P(SemiAntiJoinTest, AntiJoinWithStructsAndNullsOnOneSide)
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*expected, *result);
 }
 
+TEST_P(SemiAntiJoinTest, SlicedAndNestedKeysNullsNotEqual)
+{
+  using cudf::test::iterators::null_at;
+  using cudf::test::iterators::nulls_at;
+  auto const implementation = GetParam();
+  auto constexpr null{0};
+
+  // Joins on column 0 and compares column 1, the ids of the left rows that are kept
+  auto const check = [&](cudf::table_view const& left,
+                         cudf::table_view const& right,
+                         column_wrapper<int32_t> const& semi_ids,
+                         column_wrapper<int32_t> const& anti_ids) {
+    auto const semi =
+      left_semi_join(left, right, {0}, {0}, cudf::null_equality::UNEQUAL, implementation);
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(cudf::table_view{{semi_ids}},
+                                       *cudf::sort(semi->select({1})));
+    auto const anti =
+      left_anti_join(left, right, {0}, {0}, cudf::null_equality::UNEQUAL, implementation);
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(cudf::table_view{{anti_ids}},
+                                       *cudf::sort(anti->select({1})));
+  };
+
+  // Rows [1, 5) are joined: left keys {0, 1, null, 3} and right keys {null, 0, 3, null}
+  auto const left_keys  = [] { return column_wrapper<int32_t>{{9, 0, 1, null, 3}, null_at(3)}; };
+  auto const right_keys = [] {
+    return column_wrapper<int32_t>{{9, null, 0, 3, null}, nulls_at({1, 4})};
+  };
+  auto const sliced = [](cudf::table_view const& input) {
+    return cudf::slice(input, {1, 5}).front();
+  };
+  column_wrapper<int32_t> ids{0, 1, 2, 3, 4};
+
+  {
+    auto left  = left_keys();
+    auto right = right_keys();
+    check(sliced(cudf::table_view{{left, ids}}), sliced(cudf::table_view{{right}}), {1, 4}, {2, 3});
+  }
+
+  // The only nulls are in the struct field
+  {
+    auto left_field  = left_keys();
+    auto right_field = right_keys();
+    cudf::test::structs_column_wrapper left{{left_field}};
+    cudf::test::structs_column_wrapper right{{right_field}};
+    check(sliced(cudf::table_view{{left, ids}}), sliced(cudf::table_view{{right}}), {1, 4}, {2, 3});
+  }
+
+  // The only nulls are in the list elements
+  {
+    cudf::test::lists_column_wrapper<int32_t> left{{{1, null}, null_at(1)}, {}, {3}};
+    cudf::test::lists_column_wrapper<int32_t> right{{{1, null}, null_at(1)}, {}, {3}};
+    column_wrapper<int32_t> list_ids{0, 1, 2};
+    check(cudf::table_view{{left, list_ids}}, cudf::table_view{{right}}, {1, 2}, {0});
+  }
+}
+
 TEST_P(SemiAntiJoinTest, AntiJoinEmptyTables)
 {
   auto const implementation = GetParam();
-  cudf::table empty_build_table{};
-  cudf::table empty_probe_table{};
+  cudf::table empty_right_table{};
+  cudf::table empty_left_table{};
   column_wrapper<int32_t> col{0, 1, 2};
   auto nonempty_table = cudf::table_view{{col}};
-  // Empty build and probe tables
+  // Empty left and right tables
   {
     auto result = left_anti_join(
-      empty_probe_table, empty_build_table, {}, {}, cudf::null_equality::EQUAL, implementation);
+      empty_left_table, empty_right_table, {}, {}, cudf::null_equality::EQUAL, implementation);
     auto expected_indices_col = column_wrapper<cudf::size_type>{};
-    auto expected             = cudf::gather(empty_probe_table, expected_indices_col);
+    auto expected             = cudf::gather(empty_left_table, expected_indices_col);
     CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*expected, *result);
   }
-  // Empty build table
+  // Empty right table
   {
     auto result = left_anti_join(
-      nonempty_table, empty_build_table, {0}, {}, cudf::null_equality::EQUAL, implementation);
+      nonempty_table, empty_right_table, {0}, {}, cudf::null_equality::EQUAL, implementation);
     auto expected_indices_col = column_wrapper<cudf::size_type>{0, 1, 2};
     auto expected             = cudf::gather(nonempty_table, expected_indices_col);
     CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*expected, *result);
   }
-  // Empty probe table
+  // Empty left table
   {
     auto result = left_anti_join(
-      empty_probe_table, nonempty_table, {}, {0}, cudf::null_equality::EQUAL, implementation);
+      empty_left_table, nonempty_table, {}, {0}, cudf::null_equality::EQUAL, implementation);
     auto expected_indices_col = column_wrapper<cudf::size_type>{};
-    auto expected             = cudf::gather(empty_probe_table, expected_indices_col);
+    auto expected             = cudf::gather(empty_left_table, expected_indices_col);
     CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*expected, *result);
   }
 }
@@ -389,38 +450,40 @@ TEST_P(SemiAntiJoinTest, AntiJoinEmptyTables)
 TEST_P(SemiAntiJoinTest, SemiJoinEmptyTables)
 {
   auto const implementation = GetParam();
-  cudf::table empty_build_table{};
-  cudf::table empty_probe_table{};
+  cudf::table empty_right_table{};
+  cudf::table empty_left_table{};
   column_wrapper<int32_t> col{0, 1, 2};
   auto nonempty_table = cudf::table_view{{col}};
-  // Empty build and probe tables
+  // Empty left and right tables
   {
     auto result = left_semi_join(
-      empty_probe_table, empty_build_table, {}, {}, cudf::null_equality::EQUAL, implementation);
+      empty_left_table, empty_right_table, {}, {}, cudf::null_equality::EQUAL, implementation);
     auto expected_indices_col = column_wrapper<cudf::size_type>{};
-    auto expected             = cudf::gather(empty_probe_table, expected_indices_col);
+    auto expected             = cudf::gather(empty_left_table, expected_indices_col);
     CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*expected, *result);
   }
-  // Empty build table
+  // Empty right table
   {
     auto result = left_semi_join(
-      nonempty_table, empty_build_table, {0}, {}, cudf::null_equality::EQUAL, implementation);
+      nonempty_table, empty_right_table, {0}, {}, cudf::null_equality::EQUAL, implementation);
     auto expected_indices_col = column_wrapper<cudf::size_type>{};
-    auto expected             = cudf::gather(empty_probe_table, expected_indices_col);
+    auto expected             = cudf::gather(nonempty_table, expected_indices_col);
     CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*expected, *result);
   }
-  // Empty probe table
+  // Empty left table
   {
     auto result = left_semi_join(
-      empty_probe_table, nonempty_table, {}, {0}, cudf::null_equality::EQUAL, implementation);
+      empty_left_table, nonempty_table, {}, {0}, cudf::null_equality::EQUAL, implementation);
     auto expected_indices_col = column_wrapper<cudf::size_type>{};
-    auto expected             = cudf::gather(empty_probe_table, expected_indices_col);
+    auto expected             = cudf::gather(empty_left_table, expected_indices_col);
     CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*expected, *result);
   }
 }
 
 TEST_P(SemiAntiJoinTest, AntiSemiJoinLargeExtentOverflowPrevention)
 {
+  using namespace cudf::test::literals;
+  CUDF_TEST_REQUIRE_DEVICE_MEMORY_OR_SKIP(24_GiB);
   auto const implementation = GetParam();
   if (use_mark_join(implementation)) { GTEST_SKIP(); }
   // Test validates size_t extent can handle bucket storage sizes that would
@@ -435,19 +498,19 @@ TEST_P(SemiAntiJoinTest, AntiSemiJoinLargeExtentOverflowPrevention)
 
   // Create test tables and validate semi join operations succeed
   auto const init = cudf::numeric_scalar<cudf::size_type>{0};
-  auto build_col  = cudf::sequence(table_size, init, cudf::numeric_scalar<cudf::size_type>{1});
+  auto right_col  = cudf::sequence(table_size, init, cudf::numeric_scalar<cudf::size_type>{1});
 
-  auto build_table = cudf::table_view{{build_col->view()}};
-  cudf::table empty_probe_table{};
+  auto right_table = cudf::table_view{{right_col->view()}};
+  cudf::table empty_left_table{};
 
   // Test with load factors that would cause overflow in int32_t extent
   EXPECT_NO_THROW({
     cudf::filtered_join obj(
-      build_table, cudf::null_equality::EQUAL, load_factor, cudf::get_default_stream());
+      right_table, cudf::null_equality::EQUAL, load_factor, cudf::get_default_stream());
     auto result = obj.semi_join(
-      empty_probe_table, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+      empty_left_table, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
     result = obj.anti_join(
-      empty_probe_table, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+      empty_left_table, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   });
 }
 
@@ -513,6 +576,103 @@ TEST_F(SemiAntiJoinTest, MarkJoinPrefilterLoadFactorOverload)
   auto sorted_expected     = cudf::gather(expected, *expected_sort_order);
 
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*sorted_expected, *sorted_result);
+}
+
+TEST_F(SemiAntiJoinTest, InvalidLoadFactor)
+{
+  column_wrapper<int32_t> keys{0, 1, 2};
+  auto const table = cudf::table_view{{keys}};
+
+  for (auto const load_factor : {-0.1, 0.0, 1.1}) {
+    SCOPED_TRACE(load_factor);
+    EXPECT_THROW(cudf::filtered_join(
+                   table, cudf::null_equality::EQUAL, load_factor, cudf::get_default_stream()),
+                 std::invalid_argument);
+    EXPECT_THROW(cudf::mark_join(table, load_factor), std::invalid_argument);
+  }
+}
+
+TEST_F(SemiAntiJoinTest, FilteredJoinMemoryResource)
+{
+  column_wrapper<int32_t> left_col0{0, 1, 2};
+  column_wrapper<int32_t> right_col0{0, 1, 3};
+
+  auto left  = cudf::table_view{{left_col0}};
+  auto right = cudf::table_view{{right_col0}};
+
+  auto mr = rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
+
+  cudf::filtered_join obj(right, cudf::null_equality::EQUAL, cudf::get_default_stream(), mr);
+
+  EXPECT_GT(mr.get_bytes_counter().peak, 0);
+
+  auto const join_indices =
+    obj.semi_join(left, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+  auto indices_span = cudf::device_span<cudf::size_type const>{*join_indices};
+  auto indices_col  = cudf::column_view{indices_span};
+  auto result       = cudf::gather(left, indices_col);
+
+  column_wrapper<int32_t> expected_column{0, 1};
+  auto expected = cudf::table_view{{expected_column}};
+
+  auto result_sort_order   = cudf::sorted_order(result->view());
+  auto sorted_result       = cudf::gather(result->view(), *result_sort_order);
+  auto expected_sort_order = cudf::sorted_order(expected);
+  auto sorted_expected     = cudf::gather(expected, *expected_sort_order);
+
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*sorted_expected, *sorted_result);
+}
+
+TEST_F(SemiAntiJoinTest, FilteredJoinMemoryResources)
+{
+  column_wrapper<int32_t> right_0{{0, 1, 3}, {true, false, true}};
+  column_wrapper<int32_t> right_1{{4, 5, 6}, {true, true, false}};
+  auto const right = cudf::table_view{{right_0, right_1}};
+
+  auto resources = cudf::test::memory_resource_test_harness{};
+  {
+    auto guard = resources.fail_on_current_device_resource_use();
+    cudf::filtered_join obj(
+      right, cudf::null_equality::UNEQUAL, cudf::get_default_stream(), resources.resources());
+    resources.synchronize(cudf::get_default_stream());
+    resources.expect_output_allocations_live(cudf::get_default_stream());
+    resources.expect_temporary_allocation_activity(cudf::get_default_stream());
+    resources.expect_temporary_allocations_released(cudf::get_default_stream());
+  }
+}
+
+TEST_F(SemiAntiJoinTest, MarkJoinMemoryResource)
+{
+  column_wrapper<int32_t> left_col{0, 1, 1, 2, 3, 5};
+  auto left = cudf::table_view{{left_col}};
+
+  auto mr = rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
+
+  cudf::mark_join obj(
+    left, cudf::null_equality::EQUAL, cudf::join_prefilter::YES, cudf::get_default_stream(), mr);
+
+  EXPECT_GT(mr.get_bytes_counter().peak, 0);
+}
+
+TEST_F(SemiAntiJoinTest, MarkJoinMemoryResources)
+{
+  column_wrapper<int32_t> left_0{{0, 1, 3}, {true, false, true}};
+  column_wrapper<int32_t> left_1{{4, 5, 6}, {true, true, false}};
+  auto const left = cudf::table_view{{left_0, left_1}};
+
+  auto resources = cudf::test::memory_resource_test_harness{};
+  {
+    auto guard = resources.fail_on_current_device_resource_use();
+    cudf::mark_join obj(left,
+                        cudf::null_equality::UNEQUAL,
+                        cudf::join_prefilter::YES,
+                        cudf::get_default_stream(),
+                        resources.resources());
+    resources.synchronize(cudf::get_default_stream());
+    resources.expect_output_allocations_live(cudf::get_default_stream());
+    resources.expect_temporary_allocation_activity(cudf::get_default_stream());
+    resources.expect_temporary_allocations_released(cudf::get_default_stream());
+  }
 }
 
 std::string test_name(join_implementation implementation)

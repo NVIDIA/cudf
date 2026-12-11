@@ -1,290 +1,167 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+
+#include "jit/cache.hpp"
+#include "jit/error.hpp"
+#include "jit/helpers.hpp"
+#include "jit/output_columns.hpp"
+#include "jit/parser.hpp"
+#include "jit/reflect.hpp"
+#include "jit/row_ir.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/detail/device_scalar.hpp>
+#include <cudf/detail/evaluation_status.hpp>
+#include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.cuh>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/transform.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
+#include <cudf/detail/utilities/cuda.hpp>
+#include <cudf/detail/utilities/cuda_memcpy.hpp>
+#include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/vector_factories.hpp>
-#include <cudf/detail/valid_if.cuh>
+#include <cudf/errc.hpp>
 #include <cudf/null_mask.hpp>
-#include <cudf/stream_compaction.hpp>
 #include <cudf/strings/detail/strings_column_factories.cuh>
 #include <cudf/strings/detail/utilities.hpp>
+#include <cudf/utilities/bit.hpp>
+#include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/span.hpp>
 #include <cudf/utilities/traits.hpp>
-#include <cudf/utilities/type_dispatcher.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
+#include <rmm/device_uvector.hpp>
+#include <rmm/exec_policy.hpp>
 
+#include <cub/device/device_memcpy.cuh>
+#include <cuda/buffer>
 #include <cuda/iterator>
+#include <cuda/std/span>
+#include <cuda/stream>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/logical.h>
 
-#include <jit/cache.hpp>
-#include <jit/helpers.hpp>
-#include <jit/parser.hpp>
-#include <jit/row_ir.hpp>
-#include <jit/span.cuh>
-#include <jit/util.hpp>
-#include <jit_preprocessed_files/transform/jit/kernel.cu.jit.hpp>
+#include <cudf_fragments.hpp>
+#include <rtcx/rtcx.hpp>
 
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstddef>
+#include <cstdint>
+#include <format>
+#include <functional>
+#include <iterator>
+#include <memory>
+#include <optional>
 #include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <utility>
 #include <variant>
+#include <vector>
 
 namespace cudf {
 namespace {
 
-struct mutable_fixed_width_column_view {
-  mutable_column_view _view;
-
-  auto to_device(rmm::cuda_stream_view stream) const
-  {
-    return mutable_column_device_view::create(_view, stream);
-  }
-};
-
-struct fixed_width_column {
-  std::unique_ptr<column> _col = nullptr;
-
-  static auto make(data_type type,
-                   size_type size,
-                   rmm::device_buffer null_mask,
-                   size_type null_count,
-                   rmm::cuda_stream_view stream,
-                   rmm::device_async_resource_ref mr)
-  {
-    return fixed_width_column{
-      make_fixed_width_column(type, size, std::move(null_mask), null_count, stream, mr)};
-  }
-
-  auto mutable_view() const { return mutable_fixed_width_column_view{_col->mutable_view()}; }
-
-  void set_null_count(size_type count) { _col->set_null_count(count); }
-
-  bool nullable() const { return _col->nullable(); }
-
-  bitmask_type* null_mask() { return _col->mutable_view().null_mask(); }
-};
-
-struct mutable_string_views_column_view {
-  void* _data{nullptr};
-  size_type _size{0};
-  bitmask_type const* _null_mask{nullptr};
-  size_type _offset{0};
-  size_type _null_count{0};
-
-  auto to_device(rmm::cuda_stream_view stream) const
-  {
-    using view = mutable_column_device_view;
-    return std::unique_ptr<view, std::function<void(view*)>>(
-      new view{
-        view::create(data_type{type_id::EMPTY}, _size, _data, _null_mask, _offset, nullptr, 0)},
-      [](auto* p) { delete p; });
-  }
-};
-
-struct string_views_column {
-  rmm::device_buffer _data;
-  size_type _size{0};
-  rmm::device_buffer _null_mask{};
-  size_type _null_count{0};
-
-  static auto make(size_type size,
-                   rmm::device_buffer null_mask,
-                   size_type null_count,
-                   rmm::cuda_stream_view stream,
-                   rmm::device_async_resource_ref mr)
-  {
-    rmm::device_buffer data{static_cast<size_t>(size) * sizeof(string_view), stream, mr};
-    return string_views_column{std::move(data), size, std::move(null_mask), null_count};
-  }
-
-  auto mutable_view() const
-  {
-    return mutable_string_views_column_view{
-      const_cast<void*>(_data.data()),
-      _size,
-      static_cast<bitmask_type*>(const_cast<void*>(_null_mask.data())),
-      0,
-      _null_count};
-  }
-
-  void set_null_count(size_type count) { _null_count = count; }
-
-  bool nullable() const { return !_null_mask.is_empty(); }
-
-  bitmask_type* null_mask() { return static_cast<bitmask_type*>(_null_mask.data()); }
-};
-
-struct mutable_strings_column_view {
-  mutable_column_view _view;
-
-  auto to_device(rmm::cuda_stream_view stream) const
-  {
-    return mutable_column_device_view::create(_view, stream);
-  }
-};
-
-struct mutable_strings_column {
-  std::unique_ptr<column> _col = nullptr;
-
-  static auto make(size_type size,
-                   rmm::device_buffer chars,
-                   std::unique_ptr<column> offsets,
-                   rmm::device_buffer null_mask,
-                   size_type null_count)
-  {
-    return mutable_strings_column{make_strings_column(
-      size, std::move(offsets), std::move(chars), null_count, std::move(null_mask))};
-  }
-
-  auto mutable_view() const { return mutable_strings_column_view{_col->mutable_view()}; }
-
-  void set_null_count(size_type count) { _col->set_null_count(count); }
-
-  bool nullable() const { return _col->nullable(); }
-
-  bitmask_type* null_mask() { return _col->mutable_view().null_mask(); }
-};
+using jit::fixed_width_column;
+using jit::mutable_strings_column;
+using jit::output_column;
+using jit::string_views_column;
 
 using input_column_view = transform_input;
-using output_column = std::variant<fixed_width_column, string_views_column, mutable_strings_column>;
-using handle        = std::variant<
-         std::unique_ptr<column_device_view, std::function<void(column_device_view*)>>,
-         std::unique_ptr<mutable_column_device_view, std::function<void(mutable_column_device_view*)>>>;
+
+using handle = std::variant<
+  std::unique_ptr<column_device_view, std::function<void(column_device_view*)>>,
+  std::unique_ptr<mutable_column_device_view, std::function<void(mutable_column_device_view*)>>>;
 
 namespace jit_transform {
 
-jitify2::Kernel instantiate(null_aware is_null_aware,
-                            bool has_user_data,
-                            std::string const& ins,
-                            std::string const& outs,
-                            std::vector<std::string> const& ptx_input_types,
-                            std::vector<std::string> const& ptx_output_types,
-                            std::string const& udf,
-                            udf_source_type source_type)
+kernel instantiate(bool is_null_aware,
+                   bool has_user_data,
+                   std::string const& ins,
+                   std::string const& outs,
+                   std::string const& udf,
+                   std::string_view udf_expression,
+                   cudf::lto_fragments lto_fragments)
 {
   CUDF_FUNC_RANGE();
-  auto cuda_source = (source_type == udf_source_type::PTX)
-                       ? jit::parse_single_function_ptx(
-                           udf,
-                           "GENERIC_TRANSFORM_OP",
-                           jit::build_ptx_params(ptx_output_types, ptx_input_types, has_user_data))
-                       : jit::parse_single_function_cuda(udf, "GENERIC_TRANSFORM_OP");
+  auto cuda_source = udf_expression.empty()
+                       ? jit::parse_single_function_cuda(udf, "GENERIC_TRANSFORM_OP")
+                       : jit::define_operation(udf, "GENERIC_TRANSFORM_OP", udf_expression);
 
-  auto kernel = jitify2::reflection::Template("cudf::jit::transform_kernel")
-                  .instantiate(is_null_aware, has_user_data, ins, outs);
+  auto kernel = rtcx::reflect_template("cudf::jit::transform_kernel",
+                                       rtcx::reflect(is_null_aware),
+                                       rtcx::reflect(has_user_data),
+                                       ins,
+                                       outs);
 
   return jit::get_udf_kernel(
-    *transform_jit_kernel_cu_jit, kernel, cuda_source, {"-restrict", "--dopt=on"});
+    "cudf/cpp/src/transform/jit/kernel.cu", kernel, cuda_source, lto_fragments);
 }
 
-void launch(jitify2::Kernel const& kernel,
+void launch(cudf::kernel const& kernel,
             size_type row_size,
             bitmask_type const* stencil,
             void* user_data,
             column_device_view_core const* input_cols,
             mutable_column_device_view_core const* output_cols,
-            rmm::cuda_stream_view stream)
+            detail::packed_evaluation_status* status,
+            cuda::stream_ref stream)
 {
   CUDF_FUNC_RANGE();
-  void* args[] = {&row_size, &stencil, &user_data, &input_cols, &output_cols};
-  kernel->configure_1d_max_occupancy(0, 0, nullptr, stream.value())->launch_raw(args);
+  auto const cfg = kernel.max_occupancy_config(0, 0);
+  CUDF_EXPECTS(cfg.block_size % cudf::detail::warp_size == 0,
+               "Expected block size to be a multiple of warp size",
+               std::runtime_error);
+  kernel.launch_with({cfg.min_grid_size},
+                     {cfg.block_size},
+                     0,
+                     stream,
+                     row_size,
+                     stencil,
+                     user_data,
+                     input_cols,
+                     output_cols,
+                     status);
 }
 
-std::string reflect_input_element(column_view const& c) { return type_to_name(c.type()); }
-
-std::string reflect_input_element(scalar_column_view const& c) { return type_to_name(c.type()); }
-
-std::string reflect_output_element(fixed_width_column const& c)
+std::tuple<rtcx::blob, lto_binary_type, std::string> instantiate_fragment(
+  bool is_null_aware,
+  bool has_user_data,
+  std::string const& ins,
+  std::string const& outs,
+  std::span<transform_input_spec const> inputs,
+  std::span<transform_output_spec const> outputs)
 {
-  return type_to_name(c._col->type());
-}
+  CUDF_FUNC_RANGE();
+  // substitutes the `CUDF_KERNEL_INSTANCE` macro
+  auto kernel = rtcx::reflect_template("cudf::jit::transform_kernel",
+                                       rtcx::reflect(is_null_aware),
+                                       rtcx::reflect(has_user_data),
+                                       ins,
+                                       outs);
 
-std::string reflect_output_element(string_views_column const&) { return "cudf::string_view"; }
+  // substitutes the `CUDF_UDF_TYPE` macro
+  auto signature = jit::reflect_udf_signature(
+    is_null_aware, has_user_data, inputs, outputs, /*use_physical_types=*/true);
 
-std::string reflect_output_element(mutable_strings_column const&)
-{
-  return "cuda::std::span<char>";
-}
-
-std::string reflect_input_column(column_view const&) { return "cudf::column_device_view_core"; }
-
-std::string reflect_input_column(scalar_column_view const&)
-{
-  return "cudf::column_device_view_core";
-}
-
-std::string reflect_output_column(fixed_width_column const&)
-{
-  return "cudf::mutable_column_device_view_core";
-}
-
-std::string reflect_output_column(string_views_column const&)
-{
-  return "cudf::jit::mutable_vector_device_view";
-}
-
-std::string reflect_output_column(mutable_strings_column const&)
-{
-  return "cudf::jit::mutable_strings_column_device_view";
-}
-
-auto reflect(udf_source_type source_type,
-             std::span<input_column_view const> inputs,
-             std::span<output_column const> outputs)
-{
-  std::vector<std::string> in_types;
-
-  for (size_t i = 0; i < inputs.size(); i++) {
-    auto& in       = inputs[i];
-    auto column    = std::visit([](auto& c) { return reflect_input_column(c); }, in);
-    auto element   = std::visit([](auto& c) { return reflect_input_element(c); }, in);
-    bool as_scalar = std::holds_alternative<scalar_column_view>(in);
-    auto accessor  = jitify2::reflection::Template("cudf::jit::column_accessor")
-                      .instantiate(i, column, element, as_scalar);
-    in_types.push_back(accessor);
-  }
-
-  std::vector<std::string> out_types;
-
-  for (size_t i = 0; i < outputs.size(); i++) {
-    auto& out      = outputs[i];
-    auto column    = std::visit([](auto& c) { return reflect_output_column(c); }, out);
-    auto element   = std::visit([](auto& c) { return reflect_output_element(c); }, out);
-    bool as_scalar = false;  // never scalar
-    auto accessor  = jitify2::reflection::Template("cudf::jit::column_accessor")
-                      .instantiate(i, column, element, as_scalar);
-
-    out_types.push_back(accessor);
-  }
-
-  auto ins  = jitify2::reflection::Template("cudf::jit::type_list").instantiate(in_types);
-  auto outs = jitify2::reflection::Template("cudf::jit::type_list").instantiate(out_types);
-
-  std::vector<std::string> ptx_in_types;
-  std::vector<std::string> ptx_out_types;
-
-  if (source_type == udf_source_type::PTX) {
-    for (auto& in : inputs) {
-      ptx_in_types.push_back(std::visit([](auto& c) { return reflect_input_element(c); }, in));
-    }
-
-    for (auto& out : outputs) {
-      ptx_out_types.push_back(std::visit([](auto& c) { return reflect_output_element(c); }, out));
-    }
-  }
-
-  return std::make_tuple(ins, outs, ptx_in_types, ptx_out_types);
+  return {jit::get_udf_kernel_fragment("cudf/cpp/src/transform/jit/kernel.cu", kernel, signature),
+          lto_binary_type::LTO_IR,
+          kernel};
 }
 
 auto to_args(std::span<input_column_view const> inputs,
-             std::span<output_column const> outputs,
-             rmm::cuda_stream_view stream,
-             rmm::device_async_resource_ref mr)
+             std::span<output_column> outputs,
+             cuda::stream_ref stream,
+             cudf::memory_resources mr)
 {
   std::vector<handle> handles;
   auto h_args =
@@ -293,12 +170,12 @@ auto to_args(std::span<input_column_view const> inputs,
 
   for (auto& in : inputs) {
     if (auto* col = std::get_if<column_view>(&in)) {
-      auto handle = column_device_view::create(*col, stream);
+      auto handle = column_device_view::create(*col, stream, mr);
       h_args.push_back(*handle);
       handles.emplace_back(std::move(handle));
     } else {
       auto& scalar = std::get<scalar_column_view>(in);
-      auto handle  = column_device_view::create(scalar.as_column_view(), stream);
+      auto handle  = column_device_view::create(scalar.as_column_view(), stream, mr);
       h_args.push_back(*handle);
       handles.emplace_back(std::move(handle));
     }
@@ -314,37 +191,159 @@ auto to_args(std::span<input_column_view const> inputs,
       out);
   }
 
-  auto d_args = detail::make_device_uvector(h_args, stream, mr);
+  auto d_args = detail::make_device_buffer(h_args, stream, mr);
 
   return std::make_tuple(std::move(d_args), std::move(handles));
 }
 
-void run(null_aware is_null_aware,
+kernel get_linked_kernel(
+  std::optional<std::tuple<std::span<uint8_t const>, lto_binary_type, char const*>>
+    precompiled_kernel_fragment,
+  bool is_null_aware,
+  bool has_user_data,
+  std::span<transform_input_spec const> inputs,
+  std::span<transform_output_spec const> outputs,
+  std::span<uint8_t const> udf_binary,
+  lto_binary_type source_type,
+  cudf::lto_fragments link_fragments = {})
+{
+  auto [in_types, out_types] = jit::reflect(source_type, inputs, outputs);
+
+  std::span<uint8_t const> kernel_fragment;
+  lto_binary_type kernel_fragment_binary_type = lto_binary_type::FATBIN;
+  rtcx::blob fragment_blob                    = nullptr;
+  std::string kernel_fragment_id;
+
+  if (precompiled_kernel_fragment.has_value()) {
+    std::tie(kernel_fragment, kernel_fragment_binary_type, kernel_fragment_id) =
+      *precompiled_kernel_fragment;
+  } else {
+    std::tie(fragment_blob, kernel_fragment_binary_type, kernel_fragment_id) =
+      instantiate_fragment(is_null_aware, has_user_data, in_types, out_types, inputs, outputs);
+    kernel_fragment = fragment_blob->view();
+  }
+
+  return jit::get_lto_udf_kernel("cudf/cpp/src/transform/jit/kernel.cu",
+                                 kernel_fragment,
+                                 kernel_fragment_binary_type,
+                                 kernel_fragment_id,
+                                 udf_binary,
+                                 source_type,
+                                 link_fragments);
+}
+
+kernel get_kernel(bool is_null_aware,
+                  bool has_user_data,
+                  std::span<transform_input_spec const> inputs,
+                  std::span<transform_output_spec const> outputs,
+                  std::string const& udf,
+                  udf_source_type source_type,
+                  std::string_view udf_expression,
+                  cudf::lto_fragments lto_fragments)
+{
+  if (source_type == udf_source_type::PTX && udf_expression.empty()) {
+    return get_linked_kernel(std::nullopt,
+                             is_null_aware,
+                             has_user_data,
+                             inputs,
+                             outputs,
+                             {reinterpret_cast<uint8_t const*>(udf.data()), udf.size()},
+                             lto_binary_type::PTX,
+                             lto_fragments);
+  }
+  auto [in_types, out_types] = jit::reflect(source_type, inputs, outputs);
+  return instantiate(
+    is_null_aware, has_user_data, in_types, out_types, udf, udf_expression, lto_fragments);
+}
+
+kernel get_kernel(bool is_null_aware,
+                  bool has_user_data,
+                  std::span<input_column_view const> inputs,
+                  std::span<output_column const> outputs,
+                  std::string const& udf,
+                  udf_source_type source_type,
+                  std::string_view udf_expression,
+                  cudf::lto_fragments lto_fragments)
+{
+  return get_kernel(is_null_aware,
+                    has_user_data,
+                    jit::make_input_specs(inputs),
+                    jit::make_output_specs(outputs),
+                    udf,
+                    source_type,
+                    udf_expression,
+                    lto_fragments);
+}
+
+void run(bool is_null_aware,
          bool has_user_data,
          size_type row_size,
          bitmask_type const* d_stencil,
          void* user_data,
          std::span<input_column_view const> inputs,
-         std::span<output_column const> outputs,
+         std::span<output_column> outputs,
+         detail::packed_evaluation_status* d_status,
          std::string const& udf,
          udf_source_type source_type,
-         rmm::cuda_stream_view stream,
-         rmm::device_async_resource_ref mr)
+         cuda::stream_ref stream,
+         cudf::memory_resources mr,
+         std::string_view udf_expression,
+         cudf::lto_fragments lto_fragments)
 {
-  auto [in_types, out_types, ptx_in_types, ptx_out_types] = reflect(source_type, inputs, outputs);
-  auto kernel                                             = instantiate(is_null_aware,
-                            has_user_data,
-                            in_types,
-                            out_types,
-                            ptx_in_types,
-                            ptx_out_types,
-                            udf,
-                            source_type);
-  auto [cols, handles]                                    = to_args(inputs, outputs, stream, mr);
-  auto* input_cols = reinterpret_cast<column_device_view_core const*>(cols.data());
+  auto kernel = get_kernel(
+    is_null_aware, has_user_data, inputs, outputs, udf, source_type, udf_expression, lto_fragments);
+  auto [cols, handles] = to_args(inputs, outputs, stream, mr.as_temporary());
+  auto* input_cols     = reinterpret_cast<column_device_view_core const*>(cols.data());
   auto* output_cols =
     reinterpret_cast<mutable_column_device_view_core const*>(input_cols + inputs.size());
-  return launch(kernel, row_size, d_stencil, user_data, input_cols, output_cols, stream);
+  return launch(kernel, row_size, d_stencil, user_data, input_cols, output_cols, d_status, stream);
+}
+
+void run(kernel const& kernel,
+         size_type row_size,
+         bitmask_type const* d_stencil,
+         void* user_data,
+         std::span<input_column_view const> inputs,
+         std::span<output_column> outputs,
+         detail::packed_evaluation_status* d_status,
+         cuda::stream_ref stream,
+         cudf::memory_resources mr)
+{
+  auto [cols, handles] = to_args(inputs, outputs, stream, mr.as_temporary());
+  auto* input_cols     = reinterpret_cast<column_device_view_core const*>(cols.data());
+  auto* output_cols =
+    reinterpret_cast<mutable_column_device_view_core const*>(input_cols + inputs.size());
+  return launch(kernel, row_size, d_stencil, user_data, input_cols, output_cols, d_status, stream);
+}
+
+void run_lto(std::optional<std::tuple<std::span<uint8_t const>, lto_binary_type, char const*>>
+               precompiled_kernel_fragment,
+             bool is_null_aware,
+             bool has_user_data,
+             size_type row_size,
+             bitmask_type const* d_stencil,
+             void* user_data,
+             std::span<input_column_view const> inputs,
+             std::span<output_column> outputs,
+             detail::packed_evaluation_status* d_status,
+             std::span<uint8_t const> udf_binary,
+             lto_binary_type source_type,
+             cuda::stream_ref stream,
+             cudf::memory_resources mr)
+{
+  auto kernel = get_linked_kernel(precompiled_kernel_fragment,
+                                  is_null_aware,
+                                  has_user_data,
+                                  jit::make_input_specs(inputs),
+                                  jit::make_output_specs(outputs),
+                                  udf_binary,
+                                  source_type);
+
+  auto [cols, handles] = to_args(inputs, outputs, stream, mr.as_temporary());
+  auto* input_cols     = reinterpret_cast<column_device_view_core const*>(cols.data());
+  auto* output_cols =
+    reinterpret_cast<mutable_column_device_view_core const*>(input_cols + inputs.size());
+  return launch(kernel, row_size, d_stencil, user_data, input_cols, output_cols, d_status, stream);
 }
 
 }  // namespace jit_transform
@@ -367,7 +366,7 @@ CUDF_KERNEL void copy_offset_bitmask(bitmask_type* __restrict__ destination,
 size_type inplace_null_mask_and(bitmask_type* null_mask,
                                 size_type row_size,
                                 std::span<transform_input const> inputs,
-                                rmm::cuda_stream_view stream)
+                                cuda::stream_ref stream)
 {
   CUDF_FUNC_RANGE();
 
@@ -441,9 +440,9 @@ size_type inplace_null_mask_and(bitmask_type* null_mask,
         null_mask, nullable_masks[0] + (src_begin / bits_per_word), num_bytes, stream));
     } else {
       detail::grid_1d config(row_size, 256);
-      copy_offset_bitmask<<<config.num_blocks, config.num_threads_per_block, 0, stream.value()>>>(
+      copy_offset_bitmask<<<config.num_blocks, config.num_threads_per_block, 0, stream.get()>>>(
         static_cast<bitmask_type*>(null_mask), nullable_masks[0], src_begin, src_end, num_words);
-      CUDF_CHECK_CUDA(stream.value());
+      CUDF_CHECK_CUDA(stream.get());
     }
     return nullable_null_counts[0];
   }
@@ -490,37 +489,13 @@ auto get_null_transformation(null_aware is_null_aware,
   return output_may_be_nullable;
 }
 
-void perform_checks(udf_source_type source_type,
+void perform_checks(std::variant<udf_source_type, lto_binary_type> source_type,
                     null_aware is_null_aware,
                     std::optional<size_type> in_row_size,
                     std::span<transform_input const> inputs,
                     std::span<transform_output const> outputs,
                     std::span<std::unique_ptr<column> const> string_offsets)
 {
-  if (source_type == udf_source_type::PTX) {
-    CUDF_EXPECTS(std::none_of(inputs.begin(),
-                              inputs.end(),
-                              [](auto& in) {
-                                return std::visit(
-                                  [](auto& c) {
-                                    return !is_integral(c.type()) && !is_floating_point(c.type());
-                                  },
-                                  in);
-                              }),
-                 "Transforms with PTX UDFs only support integer, floating-point, and boolean",
-                 std::invalid_argument);
-    CUDF_EXPECTS(std::none_of(outputs.begin(),
-                              outputs.end(),
-                              [](auto& out) {
-                                return !is_integral(out.type) && !is_floating_point(out.type);
-                              }),
-                 "Transforms with PTX UDFs only support integer, floating-point, and boolean types",
-                 std::invalid_argument);
-    CUDF_EXPECTS(is_null_aware == null_aware::NO,
-                 "PTX UDFs do not support null-aware transformations",
-                 std::invalid_argument);
-  }
-
   CUDF_EXPECTS(std::none_of(outputs.begin(),
                             outputs.end(),
                             [](auto& out) {
@@ -529,14 +504,20 @@ void perform_checks(udf_source_type source_type,
                "Transforms only support output of fixed-width or string types",
                std::invalid_argument);
 
-  CUDF_EXPECTS(std::none_of(inputs.begin(),
-                            inputs.end(),
-                            [&](auto& in) {
-                              auto type = std::visit([](auto& c) { return c.type(); }, in);
-                              return !is_fixed_width(type) && type.id() != type_id::STRING;
-                            }),
-               "Transforms only support input of fixed-width or string types",
-               std::invalid_argument);
+  static constexpr auto is_input_value_supported = [](auto const& c) {
+    return is_fixed_width(c.type()) || c.type().id() == type_id::STRING || is_dictionary(c.type());
+  };
+  static constexpr auto is_supported_input_type = [&](auto const& c) {
+    auto col = std::visit([](auto const& c) { return jit::as_column_view(c); }, c);
+    return is_input_value_supported(col) ||
+           (is_dictionary(col.type()) &&
+            is_input_value_supported(col.child(dictionary_keys_column_index)));
+  };
+  CUDF_EXPECTS(
+    std::none_of(
+      inputs.begin(), inputs.end(), [&](auto const& in) { return !is_supported_input_type(in); }),
+    "Transforms only support input of fixed-width, string, or dictionary types",
+    std::invalid_argument);
 
   if (!in_row_size.has_value()) {
     CUDF_EXPECTS(
@@ -579,7 +560,7 @@ std::optional<std::pair<bitmask_type*, size_type>> make_stencil(
   size_type row_size,
   std::span<transform_input const> inputs,
   std::span<output_column> outputs,
-  rmm::cuda_stream_view stream)
+  cuda::stream_ref stream)
 {
   CUDF_FUNC_RANGE();
 
@@ -613,16 +594,16 @@ std::optional<std::pair<bitmask_type*, size_type>> make_stencil(
   return std::pair<bitmask_type*, size_type>{*stencil, stencil_null_count};
 }
 
-rmm::device_uvector<char> make_chars_buffer(column_view const& offsets_view,
+cuda::device_buffer<char> make_chars_buffer(column_view const& offsets_view,
                                             int64_t chars_size,
                                             string_view const* begin,
                                             bitmask_type const* stencil,
                                             size_type size,
-                                            rmm::cuda_stream_view stream,
-                                            rmm::device_async_resource_ref mr)
+                                            cuda::stream_ref stream,
+                                            cudf::memory_resources mr)
 {
   auto offsets = detail::offsetalator_factory::make_input_iterator(offsets_view);
-  auto chars   = rmm::device_uvector<char>(chars_size, stream, mr);
+  auto chars   = cuda::device_buffer<char>(stream, mr.get_output_mr(), chars_size, cuda::no_init);
 
   auto srcs = detail::make_counting_transform_iterator(
     size_type{0}, [begin] __device__(size_type idx) -> void const* { return begin[idx].data(); });
@@ -640,25 +621,26 @@ rmm::device_uvector<char> make_chars_buffer(column_view const& offsets_view,
 
   size_t temp_storage_bytes = 0;
   CUDF_CUDA_TRY(cub::DeviceMemcpy::Batched(
-    nullptr, temp_storage_bytes, srcs, dsts, src_sizes, size, stream.value()));
-  rmm::device_buffer d_temp_storage(temp_storage_bytes, stream);
+    nullptr, temp_storage_bytes, srcs, dsts, src_sizes, size, stream.get()));
+  cuda::device_buffer<std::byte> d_temp_storage(
+    stream, mr.get_temporary_mr(), temp_storage_bytes, cuda::no_init);
   CUDF_CUDA_TRY(cub::DeviceMemcpy::Batched(
-    d_temp_storage.data(), temp_storage_bytes, srcs, dsts, src_sizes, size, stream.value()));
+    d_temp_storage.data(), temp_storage_bytes, srcs, dsts, src_sizes, size, stream.get()));
 
   return chars;
 }
 
 std::unique_ptr<column> make_strings_column(device_span<string_view const> strings,
-                                            rmm::device_buffer null_mask,
+                                            cuda::device_buffer<cudf::bitmask_type> null_mask,
                                             size_type null_count,
-                                            rmm::cuda_stream_view stream,
-                                            rmm::device_async_resource_ref mr)
+                                            cuda::stream_ref stream,
+                                            cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   auto size = static_cast<size_type>(strings.size());
   if (size == 0) return make_empty_column(type_id::STRING);
 
-  auto stencil = static_cast<bitmask_type const*>(null_mask.data());
+  auto stencil = null_mask.data();
 
   // build offsets column from the strings sizes
   auto sizes = detail::make_counting_transform_iterator(
@@ -673,7 +655,7 @@ std::unique_ptr<column> make_strings_column(device_span<string_view const> strin
   auto chars = make_chars_buffer(offsets->view(), bytes, strings.data(), stencil, size, stream, mr);
 
   return make_strings_column(
-    size, std::move(offsets), chars.release(), null_count, std::move(null_mask));
+    size, std::move(offsets), std::move(chars), null_count, std::move(null_mask));
 }
 
 auto make_outputs(null_aware is_null_aware,
@@ -682,8 +664,8 @@ auto make_outputs(null_aware is_null_aware,
                   std::span<transform_output const> outputs,
                   std::span<char const> is_output_nullable,
                   std::vector<std::unique_ptr<column>> string_offsets,
-                  rmm::cuda_stream_view stream,
-                  rmm::device_async_resource_ref mr)
+                  cuda::stream_ref stream,
+                  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
@@ -706,8 +688,9 @@ auto make_outputs(null_aware is_null_aware,
       } else {
         auto chars_size =
           strings::detail::get_offset_value(string_offsets[i]->view(), row_size, stream);
-        auto chars = rmm::device_buffer{static_cast<size_t>(chars_size), stream, mr};
-        auto col   = mutable_strings_column::make(
+        auto chars = cuda::device_buffer<char>{
+          stream, mr.get_output_mr(), static_cast<size_t>(chars_size), cuda::no_init};
+        auto col = mutable_strings_column::make(
           row_size, std::move(chars), std::move(string_offsets[i]), std::move(null_mask), 0);
         cols.emplace_back(std::move(col));
       }
@@ -724,7 +707,7 @@ auto make_outputs(null_aware is_null_aware,
 void update_null_counts(std::span<output_column> outputs,
                         null_aware is_null_aware,
                         size_type row_size,
-                        rmm::cuda_stream_view stream)
+                        cuda::stream_ref stream)
 {
   // update null counts if the function is not null-aware, since we haven't processed nullability
   // ahead of time (as in the non-null-aware case)
@@ -751,25 +734,20 @@ void update_null_counts(std::span<output_column> outputs,
   }
 }
 
-auto finalize_output(fixed_width_column&& c, rmm::cuda_stream_view, rmm::device_async_resource_ref)
+auto finalize_output(fixed_width_column&& c, cuda::stream_ref, cudf::memory_resources)
 {
   return std::move(c._col);
 }
 
-auto finalize_output(mutable_strings_column&& c,
-                     rmm::cuda_stream_view,
-                     rmm::device_async_resource_ref)
+auto finalize_output(mutable_strings_column&& c, cuda::stream_ref, cudf::memory_resources)
 {
   return std::move(c._col);
 }
 
-auto finalize_output(string_views_column&& c,
-                     rmm::cuda_stream_view stream,
-                     rmm::device_async_resource_ref mr)
+auto finalize_output(string_views_column&& c, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   return make_strings_column(
-    device_span<string_view const>{static_cast<string_view const*>(c._data.data()),
-                                   static_cast<size_t>(c._size)},
+    device_span<string_view const>{c._data.data(), static_cast<size_t>(c._size)},
     std::move(c._null_mask),
     c._null_count,
     stream,
@@ -779,8 +757,8 @@ auto finalize_output(string_views_column&& c,
 auto finalize_outputs(null_aware is_null_aware,
                       size_type row_size,
                       std::vector<output_column> outputs,
-                      rmm::cuda_stream_view stream,
-                      rmm::device_async_resource_ref mr)
+                      cuda::stream_ref stream,
+                      cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
@@ -803,8 +781,12 @@ std::unique_ptr<table> execute_transform(std::string const& udf,
                                          std::span<transform_input const> inputs,
                                          std::span<transform_output const> outputs,
                                          std::vector<std::unique_ptr<column>> string_offsets,
-                                         rmm::cuda_stream_view stream,
-                                         rmm::device_async_resource_ref mr)
+                                         kernel const* compiled_kernel,
+                                         cuda::stream_ref stream,
+                                         cudf::memory_resources mr,
+                                         std::string_view udf_expression,
+                                         cudf::lto_fragments lto_fragments,
+                                         std::span<detail::error_operator const> error_operator_map)
 {
   auto row_size = in_row_size.has_value() ? *in_row_size : jit::get_projection_size(inputs);
   auto output_may_be_nullable    = get_null_transformation(is_null_aware, inputs, outputs);
@@ -819,17 +801,39 @@ std::unique_ptr<table> execute_transform(std::string const& udf,
 
   auto stencil_arg       = stencil.has_value() ? stencil->first : nullptr;
   auto stencil_has_nulls = stencil.has_value() ? (stencil->second > 0) : false;
-  jit_transform::run(is_null_aware,
-                     user_data.has_value(),
-                     row_size,
-                     stencil_has_nulls ? stencil_arg : nullptr,
-                     user_data.value_or(nullptr),
-                     inputs,
-                     output_columns,
-                     udf,
-                     source_type,
-                     stream,
-                     mr);
+
+  detail::device_scalar<detail::packed_evaluation_status> d_status(
+    detail::evaluation_status::success, stream, mr.get_temporary_mr());
+
+  if (compiled_kernel == nullptr) {
+    jit_transform::run(is_null_aware == null_aware::YES,
+                       user_data.has_value(),
+                       row_size,
+                       stencil_has_nulls ? stencil_arg : nullptr,
+                       user_data.value_or(nullptr),
+                       inputs,
+                       output_columns,
+                       d_status.data(),
+                       udf,
+                       source_type,
+                       stream,
+                       mr,
+                       udf_expression,
+                       lto_fragments);
+  } else {
+    jit_transform::run(*compiled_kernel,
+                       row_size,
+                       stencil_has_nulls ? stencil_arg : nullptr,
+                       user_data.value_or(nullptr),
+                       inputs,
+                       output_columns,
+                       d_status.data(),
+                       stream,
+                       mr);
+  }
+
+  detail::handle_evaluation_status(
+    d_status.value(stream), error_operator_map, "Transform UDF evaluation");
 
   auto finalized = finalize_outputs(is_null_aware, row_size, std::move(output_columns), stream, mr);
   return std::make_unique<table>(std::move(finalized));
@@ -837,19 +841,31 @@ std::unique_ptr<table> execute_transform(std::string const& udf,
 
 }  // namespace
 
-std::unique_ptr<table> multi_transform(std::string const& udf,
-                                       udf_source_type source_type,
-                                       null_aware is_null_aware,
-                                       std::optional<void*> user_data,
-                                       std::span<transform_input const> inputs,
-                                       std::span<transform_output const> outputs,
-                                       std::vector<std::unique_ptr<column>>&& string_offsets,
-                                       std::optional<size_type> row_size,
-                                       rmm::cuda_stream_view stream,
-                                       rmm::device_async_resource_ref mr)
+std::unique_ptr<table> transform(std::string const& udf,
+                                 udf_source_type source_type,
+                                 null_aware is_null_aware,
+                                 std::optional<void*> user_data,
+                                 std::span<transform_input const> inputs,
+                                 std::span<transform_output const> outputs,
+                                 std::vector<std::unique_ptr<column>>&& string_offsets,
+                                 std::optional<size_type> row_size,
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   perform_checks(source_type, is_null_aware, row_size, inputs, outputs, string_offsets);
+  if (source_type == udf_source_type::PTX) {
+    return transform_lto({reinterpret_cast<uint8_t const*>(udf.data()), udf.size()},
+                         lto_binary_type::PTX,
+                         is_null_aware,
+                         user_data,
+                         inputs,
+                         outputs,
+                         std::move(string_offsets),
+                         row_size,
+                         stream,
+                         mr);
+  }
   return execute_transform(udf,
                            source_type,
                            is_null_aware,
@@ -858,83 +874,348 @@ std::unique_ptr<table> multi_transform(std::string const& udf,
                            inputs,
                            outputs,
                            std::move(string_offsets),
+                           nullptr,
                            stream,
-                           mr);
-}
-
-std::unique_ptr<column> transform_extended(std::span<transform_input const> inputs,
-                                           std::string const& udf,
-                                           data_type output_type,
-                                           udf_source_type source_type,
-                                           std::optional<void*> user_data,
-                                           null_aware is_null_aware,
-                                           std::optional<size_type> row_size,
-                                           output_nullability null_policy,
-                                           rmm::cuda_stream_view stream,
-                                           rmm::device_async_resource_ref mr)
-{
-  transform_output outputs[] = {{.type = output_type, .nullability = null_policy}};
-  auto table                 = multi_transform(
-    udf, source_type, is_null_aware, user_data, inputs, outputs, {}, row_size, stream, mr);
-  auto cols = table->release();
-  return std::move(cols[0]);
-}
-
-std::unique_ptr<column> transform(std::vector<column_view> const& columns,
-                                  std::string const& transform_udf,
-                                  data_type output_type,
-                                  bool is_ptx,
-                                  std::optional<void*> user_data,
-                                  null_aware is_null_aware,
-                                  output_nullability null_policy,
-                                  rmm::cuda_stream_view stream,
-                                  rmm::device_async_resource_ref mr)
-{
-  // legacy behavior was to detect which column were scalars based on their sizes
-  std::vector<transform_input> inputs;
-
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-  auto base_column = jit::get_transform_base_column(columns);
-  for (auto const& col : columns) {
-    if (jit::is_scalar(base_column->size(), col.size())) {
-#pragma GCC diagnostic pop
-      inputs.emplace_back(scalar_column_view{col});
-    } else {
-      inputs.emplace_back(col);
-    }
-  }
-
-  return transform_extended(inputs,
-                            transform_udf,
-                            output_type,
-                            is_ptx ? udf_source_type::PTX : udf_source_type::CUDA,
-                            user_data,
-                            is_null_aware,
-                            base_column->size(),
-                            null_policy,
-                            stream,
-                            mr);
+                           mr,
+                           {},
+                           {},
+                           {});
 }
 
 std::unique_ptr<column> compute_column_jit(table_view const& table,
                                            ast::expression const& expr,
-                                           rmm::cuda_stream_view stream,
-                                           rmm::device_async_resource_ref mr)
+                                           cudf::lto_fragments fragments,
+                                           cuda::stream_ref stream,
+                                           cudf::memory_resources mr)
 {
-  detail::row_ir::ast_args ast_args{.table = table};
-  auto args = detail::row_ir::ast_converter::compute_column(
-    detail::row_ir::target::CUDA, expr, ast_args, stream, mr);
-  return transform_extended(args.inputs,
-                            args.udf,
-                            args.output_type,
-                            args.source_type,
-                            args.user_data,
-                            args.is_null_aware,
-                            args.row_size,
-                            args.null_policy,
-                            stream,
-                            mr);
+  CUDF_FUNC_RANGE();
+  std::array<std::reference_wrapper<ast::expression const>, 1> expressions{expr};
+  auto cols = compute_table_jit(table, expressions, fragments, stream, mr)->release();
+  return std::move(cols[0]);
+}
+
+std::unique_ptr<table> compute_table_jit(
+  table_view const& table,
+  std::span<std::reference_wrapper<ast::expression const> const> expressions,
+  cudf::lto_fragments fragments,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  auto args = detail::row_ir::ast_converter::compute_table(detail::row_ir::target::CUDA,
+                                                           expressions,
+                                                           fragments,
+                                                           table,
+                                                           {},
+                                                           "compute_operation",
+                                                           stream,
+                                                           mr);
+  perform_checks(args.source_type,
+                 args.is_null_aware,
+                 args.row_size,
+                 args.inputs,
+                 args.outputs,
+                 args.string_offsets);
+  return execute_transform(args.udf,
+                           args.source_type,
+                           args.is_null_aware,
+                           args.row_size,
+                           args.user_data,
+                           args.inputs,
+                           args.outputs,
+                           std::move(args.string_offsets),
+                           nullptr,
+                           stream,
+                           mr,
+                           args.udf_expression,
+                           args.lto_fragments,
+                           args.error_operator_map);
+}
+
+// if we have a matching pre-compiled kernel fragment for the given transform configuration, return
+// it to use for LTO linking instead of compiling a new one
+std::optional<std::tuple<std::span<uint8_t const>, lto_binary_type, char const*>>
+dispatch_lto_kernel_fragment(bool is_null_aware,
+                             bool has_user_data,
+                             std::span<transform_input const> inputs,
+                             std::span<output_column const> outputs)
+{
+  auto strip_whitespace = [](std::string_view str) {
+    std::string result;
+    result.reserve(str.size());
+    for (char c : str) {
+      if (!std::isspace(static_cast<unsigned char>(c))) { result.push_back(c); }
+    }
+    return result;
+  };
+
+  // TODO: better and less error-prone symbol mangling, but this is sufficient for now.
+
+  // the contract here is that CMake and this dispatch function agree on symbol mangling of the
+  // reflected kernel name.
+  auto [in_types, out_types] = jit::reflect(lto_binary_type::FATBIN, inputs, outputs);
+  auto target = strip_whitespace(rtcx::reflect_template("cudf::jit::transform_kernel",
+                                                        rtcx::reflect(is_null_aware),
+                                                        rtcx::reflect(has_user_data),
+                                                        in_types,
+                                                        out_types));
+
+  for (size_t i = 0; i < std::size(cudf_fragments::transform_kernel_FILE_INDEX); i++) {
+    auto file_index = cudf_fragments::transform_kernel_FILE_INDEX[i];
+    auto instance   = strip_whitespace(cudf_fragments::transform_kernel_INSTANCE[i]);
+    if (target == instance) {
+      return std::make_tuple(cudf_fragments::get(file_index),
+                             lto_binary_type::FATBIN,
+                             cudf_fragments::transform_kernel_INSTANCE[i]);
+    }
+  }
+
+  return std::nullopt;
+}
+
+std::unique_ptr<table> transform_lto(std::span<uint8_t const> udf,
+                                     lto_binary_type binary_type,
+                                     null_aware is_null_aware,
+                                     std::optional<void*> user_data,
+                                     std::span<transform_input const> inputs,
+                                     std::span<transform_output const> outputs,
+                                     std::vector<std::unique_ptr<column>>&& string_offsets,
+                                     std::optional<size_type> in_row_size,
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  perform_checks(binary_type, is_null_aware, in_row_size, inputs, outputs, string_offsets);
+  auto row_size = in_row_size.has_value() ? *in_row_size : jit::get_projection_size(inputs);
+  auto output_may_be_nullable = get_null_transformation(is_null_aware, inputs, outputs);
+
+  auto [output_columns, stencil] = make_outputs(is_null_aware,
+                                                row_size,
+                                                inputs,
+                                                outputs,
+                                                output_may_be_nullable,
+                                                std::move(string_offsets),
+                                                stream,
+                                                mr);
+  auto stencil_arg               = stencil.has_value() ? stencil->first : nullptr;
+  auto stencil_has_nulls         = stencil.has_value() ? (stencil->second > 0) : false;
+
+  auto precompiled_kernel_fragment = dispatch_lto_kernel_fragment(
+    is_null_aware == null_aware::YES, user_data.has_value(), inputs, output_columns);
+
+  detail::device_scalar<detail::packed_evaluation_status> d_status(
+    detail::evaluation_status::success, stream, mr.get_temporary_mr());
+
+  jit_transform::run_lto(precompiled_kernel_fragment,
+                         is_null_aware == null_aware::YES,
+                         user_data.has_value(),
+                         row_size,
+                         stencil_has_nulls ? stencil_arg : nullptr,
+                         user_data.value_or(nullptr),
+                         inputs,
+                         output_columns,
+                         d_status.data(),
+                         udf,
+                         binary_type,
+                         stream,
+                         mr);
+
+  detail::handle_evaluation_status(d_status.value(stream), {}, "Transform UDF evaluation");
+
+  auto finalized = finalize_outputs(is_null_aware, row_size, std::move(output_columns), stream, mr);
+  return std::make_unique<table>(std::move(finalized));
+}
+
+struct transform_program::impl {
+  void validate(udf_source_type source_type,
+                std::span<transform_input const> actual_inputs,
+                std::span<transform_output const> actual_outputs,
+                std::span<std::unique_ptr<column> const> string_offsets) const
+  {
+    auto actual_input_specs  = jit::make_input_specs(actual_inputs);
+    auto actual_output_specs = jit::make_output_specs(actual_outputs, string_offsets);
+    auto actual_reflection   = jit::reflect(source_type, actual_input_specs, actual_output_specs);
+    CUDF_EXPECTS(reflection_ == actual_reflection,
+                 "Transform program specifications do not match the provided inputs and outputs",
+                 std::invalid_argument);
+  }
+
+  impl(std::string const& udf,
+       udf_source_type source_type,
+       null_aware is_null_aware,
+       std::optional<void*> user_data,
+       std::vector<transform_input_spec> inputs,
+       std::vector<transform_output_spec> outputs,
+       std::string_view udf_expression,
+       cudf::lto_fragments lto_fragments)
+    : reflection_{jit::reflect(source_type, inputs, outputs)},
+      source_type_{source_type},
+      is_null_aware_{is_null_aware},
+      user_data_{user_data},
+      kernel_{jit_transform::get_kernel(is_null_aware_ == null_aware::YES,
+                                        user_data_.has_value(),
+                                        inputs,
+                                        outputs,
+                                        udf,
+                                        source_type_,
+                                        udf_expression,
+                                        lto_fragments)}
+  {
+  }
+
+  jit::transform_reflection reflection_;
+  udf_source_type source_type_;
+  null_aware is_null_aware_;
+  std::optional<void*> user_data_;
+  kernel kernel_;
+  std::vector<std::unique_ptr<column>> ast_scalar_columns_;
+  std::optional<std::vector<std::optional<int32_t>>> ast_input_column_indices_;
+  std::vector<data_type> ast_input_types_;
+  std::vector<bool> ast_input_nullable_;
+  std::vector<transform_output> ast_outputs_;
+  std::vector<detail::error_operator> ast_error_operator_map_;
+};
+
+transform_program::transform_program(std::string const& udf,
+                                     udf_source_type source_type,
+                                     null_aware is_null_aware,
+                                     std::optional<void*> user_data,
+                                     std::span<transform_input const> inputs,
+                                     std::span<transform_output const> outputs,
+                                     std::span<std::unique_ptr<column> const> string_offsets)
+  : transform_program(udf,
+                      source_type,
+                      is_null_aware,
+                      user_data,
+                      jit::make_input_specs(inputs),
+                      jit::make_output_specs(outputs, string_offsets))
+{
+}
+
+transform_program::transform_program(std::string const& udf,
+                                     udf_source_type source_type,
+                                     null_aware is_null_aware,
+                                     std::optional<void*> user_data,
+                                     std::span<transform_input_spec const> inputs,
+                                     std::span<transform_output_spec const> outputs)
+{
+  CUDF_FUNC_RANGE();
+  impl_ = std::make_unique<impl>(udf,
+                                 source_type,
+                                 is_null_aware,
+                                 user_data,
+                                 std::vector<transform_input_spec>{inputs.begin(), inputs.end()},
+                                 std::vector<transform_output_spec>{outputs.begin(), outputs.end()},
+                                 std::string_view{},
+                                 cudf::lto_fragments{});
+}
+
+transform_program::transform_program(
+  table_view const& table,
+  std::span<std::reference_wrapper<ast::expression const> const> expressions,
+  cudf::lto_fragments fragments,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  auto args = detail::row_ir::ast_converter::compute_table(detail::row_ir::target::CUDA,
+                                                           expressions,
+                                                           fragments,
+                                                           table,
+                                                           {},
+                                                           "compute_operation",
+                                                           stream,
+                                                           mr);
+  impl_     = std::make_unique<impl>(args.udf,
+                                 args.source_type,
+                                 args.is_null_aware,
+                                 args.user_data,
+                                 jit::make_input_specs(args.inputs),
+                                 jit::make_output_specs(args.outputs, args.string_offsets),
+                                 args.udf_expression,
+                                 args.lto_fragments);
+  impl_->ast_error_operator_map_ = std::move(args.error_operator_map);
+  CUDF_EXPECTS(args.inputs.size() == args.input_column_indices.size(),
+               "AST transform input metadata size mismatch");
+  for (auto i = std::size_t{0}; i < args.inputs.size(); ++i) {
+    auto& input = args.inputs[i];
+    CUDF_EXPECTS(
+      args.input_column_indices[i].has_value() == std::holds_alternative<column_view>(input),
+      "AST transform inputs must be table columns or scalar literals");
+    impl_->ast_input_types_.push_back(std::visit([](auto& view) { return view.type(); }, input));
+    impl_->ast_input_nullable_.push_back(
+      std::visit([](auto& view) { return view.nullable(); }, input));
+    if (auto const* scalar = std::get_if<scalar_column_view>(&input)) {
+      // The program must outlive non-owning scalar-column literals in the source AST.
+      // TODO: Reuse converter-owned scalar columns to avoid copies while preserving input order.
+      impl_->ast_scalar_columns_.push_back(
+        std::make_unique<column>(scalar->as_column_view(), stream, mr));
+    }
+  }
+  impl_->ast_input_column_indices_ = std::move(args.input_column_indices);
+  impl_->ast_outputs_              = std::move(args.outputs);
+}
+
+transform_program::transform_program(transform_program&&)            = default;
+transform_program& transform_program::operator=(transform_program&&) = default;
+transform_program::~transform_program()                              = default;
+
+std::unique_ptr<table> transform_program::run(std::span<transform_input const> inputs,
+                                              std::span<transform_output const> outputs,
+                                              std::vector<std::unique_ptr<column>>&& string_offsets,
+                                              std::optional<size_type> row_size,
+                                              cuda::stream_ref stream,
+                                              cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  impl_->validate(impl_->source_type_, inputs, outputs, string_offsets);
+  perform_checks(
+    impl_->source_type_, impl_->is_null_aware_, row_size, inputs, outputs, string_offsets);
+  return execute_transform({},
+                           impl_->source_type_,
+                           impl_->is_null_aware_,
+                           row_size,
+                           impl_->user_data_,
+                           inputs,
+                           outputs,
+                           std::move(string_offsets),
+                           &impl_->kernel_,
+                           stream,
+                           mr,
+                           {},
+                           {},
+                           impl_->ast_error_operator_map_);
+}
+
+std::unique_ptr<table> transform_program::run(table_view const& table,
+                                              cuda::stream_ref stream,
+                                              cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  CUDF_EXPECTS(impl_->ast_input_column_indices_.has_value(),
+               "Transform program was not constructed from an AST expression",
+               std::invalid_argument);
+
+  std::vector<transform_input> inputs;
+  auto scalar_index = std::size_t{0};
+  for (auto i = std::size_t{0}; i < impl_->ast_input_column_indices_->size(); ++i) {
+    auto& column_index = (*impl_->ast_input_column_indices_)[i];
+    if (column_index.has_value()) {
+      auto input = table.column(*column_index);
+      CUDF_EXPECTS(input.type() == impl_->ast_input_types_[i] &&
+                     input.nullable() == impl_->ast_input_nullable_[i],
+                   "AST transform program input schema does not match the provided table",
+                   std::invalid_argument);
+      inputs.emplace_back(input);
+    } else {
+      CUDF_EXPECTS(scalar_index < impl_->ast_scalar_columns_.size(),
+                   "AST transform scalar input metadata mismatch");
+      inputs.emplace_back(scalar_column_view{impl_->ast_scalar_columns_[scalar_index++]->view()});
+    }
+  }
+  CUDF_EXPECTS(scalar_index == impl_->ast_scalar_columns_.size(),
+               "AST transform scalar input metadata mismatch");
+  return run(inputs, impl_->ast_outputs_, {}, table.num_rows(), stream, mr);
 }
 
 }  // namespace cudf

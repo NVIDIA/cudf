@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -9,13 +9,15 @@
 #include <cudf/column/column_view.hpp>
 #include <cudf/datetime.hpp>
 #include <cudf/detail/datetime.hpp>
-#include <cudf/detail/datetime_ops.cuh>
 #include <cudf/detail/indexalator.cuh>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/operators/datetime.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -23,86 +25,24 @@
 #include <cudf/utilities/type_dispatcher.hpp>
 #include <cudf/wrappers/durations.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/exec_policy.hpp>
 
 #include <cuda/iterator>
-#include <thrust/iterator/permutation_iterator.h>
+#include <cuda/stream>
 #include <thrust/transform.h>
 
 namespace cudf {
 namespace datetime {
 namespace detail {
 
-enum class rounding_function {
-  CEIL,   ///< Rounds up to the next integer multiple of the provided frequency
-  FLOOR,  ///< Rounds down to the next integer multiple of the provided frequency
-  ROUND   ///< Rounds to the nearest integer multiple of the provided frequency
-};
+using rounding_function = cudf::detail::ops::datetime_rounding;
 
 template <datetime_component Component>
 struct extract_component_operator {
   template <typename Timestamp>
-  __device__ inline int16_t operator()(Timestamp const ts) const
+  __device__ int16_t operator()(Timestamp ts) const
   {
-    using namespace cuda::std::chrono;
-
-    auto days_since_epoch = floor<days>(ts);
-
-    auto time_since_midnight = ts - days_since_epoch;
-
-    if (time_since_midnight.count() < 0) { time_since_midnight += days(1); }
-
-    auto const hrs_  = [&] { return duration_cast<hours>(time_since_midnight); };
-    auto const mins_ = [&] { return duration_cast<minutes>(time_since_midnight) - hrs_(); };
-    auto const secs_ = [&] {
-      return duration_cast<seconds>(time_since_midnight) - hrs_() - mins_();
-    };
-    auto const millisecs_ = [&] {
-      return duration_cast<milliseconds>(time_since_midnight) - hrs_() - mins_() - secs_();
-    };
-    auto const microsecs_ = [&] {
-      return duration_cast<microseconds>(time_since_midnight) - hrs_() - mins_() - secs_() -
-             millisecs_();
-    };
-    auto const nanosecs_ = [&] {
-      return duration_cast<nanoseconds>(time_since_midnight) - hrs_() - mins_() - secs_() -
-             millisecs_() - microsecs_();
-    };
-
-    switch (Component) {
-      case datetime_component::YEAR:
-        return static_cast<int>(year_month_day(days_since_epoch).year());
-      case datetime_component::MONTH:
-        return static_cast<unsigned>(year_month_day(days_since_epoch).month());
-      case datetime_component::DAY:
-        return static_cast<unsigned>(year_month_day(days_since_epoch).day());
-      case datetime_component::WEEKDAY:
-        return year_month_weekday(days_since_epoch).weekday().iso_encoding();
-      case datetime_component::HOUR: return hrs_().count();
-      case datetime_component::MINUTE: return mins_().count();
-      case datetime_component::SECOND: return secs_().count();
-      case datetime_component::MILLISECOND: return millisecs_().count();
-      case datetime_component::MICROSECOND: return microsecs_().count();
-      case datetime_component::NANOSECOND: return nanosecs_().count();
-      default: return 0;
-    }
-  }
-};
-
-// This functor takes the rounding type as runtime info and dispatches to the ceil/floor/round
-// function.
-template <typename DurationType>
-struct RoundFunctor {
-  template <typename Timestamp>
-  __device__ inline auto operator()(rounding_function round_kind, Timestamp dt)
-  {
-    switch (round_kind) {
-      case rounding_function::CEIL: return cuda::std::chrono::ceil<DurationType>(dt);
-      case rounding_function::FLOOR: return cuda::std::chrono::floor<DurationType>(dt);
-      case rounding_function::ROUND: return cuda::std::chrono::round<DurationType>(dt);
-      default: CUDF_UNREACHABLE("Unsupported rounding kind.");
-    }
+    return cudf::detail::ops::extract_datetime_component<Component>(ts);
   }
 };
 
@@ -110,128 +50,38 @@ struct RoundingDispatcher {
   rounding_function round_kind;
   rounding_frequency component;
 
-  RoundingDispatcher(rounding_function round_kind, rounding_frequency component)
-    : round_kind(round_kind), component(component)
-  {
-  }
-
   template <typename Timestamp>
-  __device__ inline Timestamp operator()(Timestamp const ts) const
+  __device__ Timestamp operator()(Timestamp ts) const
   {
-    switch (component) {
-      case rounding_frequency::DAY:
-        return time_point_cast<typename Timestamp::duration>(
-          RoundFunctor<duration_D>{}(round_kind, ts));
-      case rounding_frequency::HOUR:
-        return time_point_cast<typename Timestamp::duration>(
-          RoundFunctor<duration_h>{}(round_kind, ts));
-      case rounding_frequency::MINUTE:
-        return time_point_cast<typename Timestamp::duration>(
-          RoundFunctor<duration_m>{}(round_kind, ts));
-      case rounding_frequency::SECOND:
-        return time_point_cast<typename Timestamp::duration>(
-          RoundFunctor<duration_s>{}(round_kind, ts));
-      case rounding_frequency::MILLISECOND:
-        return time_point_cast<typename Timestamp::duration>(
-          RoundFunctor<duration_ms>{}(round_kind, ts));
-      case rounding_frequency::MICROSECOND:
-        return time_point_cast<typename Timestamp::duration>(
-          RoundFunctor<duration_us>{}(round_kind, ts));
-      case rounding_frequency::NANOSECOND:
-        return time_point_cast<typename Timestamp::duration>(
-          RoundFunctor<duration_ns>{}(round_kind, ts));
-      default: CUDF_UNREACHABLE("Unsupported datetime rounding resolution.");
-    }
+    return cudf::detail::ops::round_datetime(ts, round_kind, component);
   }
 };
 
-// Number of days until month indexed by leap year and month (0-based index)
-static __device__ int16_t const days_until_month[2][13] = {
-  {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365},  // For non leap years
-  {0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335, 366}   // For leap years
-};
+#define CUDF_DATETIME_OPERATOR(Name, Function, Result) \
+  struct Name {                                        \
+    template <typename Timestamp>                      \
+    __device__ Result operator()(Timestamp ts) const   \
+    {                                                  \
+      return cudf::detail::ops::Function(ts);          \
+    }                                                  \
+  };
 
-// Round up the date to the last day of the month and return the
-// date only (without the time component)
-struct extract_last_day_of_month {
-  template <typename Timestamp>
-  __device__ inline timestamp_D operator()(Timestamp const ts) const
-  {
-    using namespace cuda::std::chrono;
-    year_month_day const ymd(floor<days>(ts));
-    auto const ymdl = year_month_day_last{ymd.year() / ymd.month() / last};
-    return timestamp_D{sys_days{ymdl}};
-  }
-};
+CUDF_DATETIME_OPERATOR(extract_last_day_of_month, last_day_of_month, timestamp_D)
+CUDF_DATETIME_OPERATOR(days_in_month_op, days_in_month, int16_t)
+CUDF_DATETIME_OPERATOR(extract_day_num_of_year, day_of_year, int16_t)
+CUDF_DATETIME_OPERATOR(extract_quarter_op, extract_quarter, int16_t)
+CUDF_DATETIME_OPERATOR(is_leap_year_op, is_leap_year, bool)
 
-// Extract the number of days of the month
-// A similar operator to `extract_last_day_of_month`, except this returns
-// an integer while the other returns a timestamp.
-struct days_in_month_op {
-  template <typename Timestamp>
-  __device__ inline int16_t operator()(Timestamp const ts) const
-  {
-    using namespace cuda::std::chrono;
-    auto const date = year_month_day(floor<days>(ts));
-    auto const ymdl = year_month_day_last(date.year() / date.month() / last);
-    return static_cast<int16_t>(unsigned{ymdl.day()});
-  }
-};
-
-// Extract the day number of the year present in the timestamp
-struct extract_day_num_of_year {
-  template <typename Timestamp>
-  __device__ inline int16_t operator()(Timestamp const ts) const
-  {
-    using namespace cuda::std::chrono;
-
-    // Only has the days - time component is chopped off, which is what we want
-    auto const days_since_epoch = floor<days>(ts);
-    auto const date             = year_month_day(days_since_epoch);
-
-    return days_until_month[date.year().is_leap()][unsigned{date.month()} - 1] +
-           unsigned{date.day()};
-  }
-};
-
-// Extract the quarter to which the timestamp belongs to
-struct extract_quarter_op {
-  template <typename Timestamp>
-  __device__ inline int16_t operator()(Timestamp const ts) const
-  {
-    using namespace cuda::std::chrono;
-
-    // Only has the days - time component is chopped off, which is what we want
-    auto const days_since_epoch = floor<days>(ts);
-    auto const date             = year_month_day(days_since_epoch);
-    auto const month            = unsigned{date.month()};
-
-    // (x + y - 1) / y = ceil(x/y), where x and y are unsigned. x = month, y = 3
-    return (month + 2) / 3;
-  }
-};
-
-// Returns true if the year is a leap year
-struct is_leap_year_op {
-  template <typename Timestamp>
-  __device__ inline bool operator()(Timestamp const ts) const
-  {
-    using namespace cuda::std::chrono;
-    auto const days_since_epoch = floor<days>(ts);
-    auto const date             = year_month_day(days_since_epoch);
-    return date.year().is_leap();
-  }
-};
+#undef CUDF_DATETIME_OPERATOR
 
 // Specific function for applying ceil/floor/round date ops
 struct dispatch_round {
-  template <typename Timestamp>
+  template <cudf::concepts::timestamp Timestamp>
   std::unique_ptr<cudf::column> operator()(rounding_function round_kind,
                                            rounding_frequency component,
                                            cudf::column_view const& column,
-                                           rmm::cuda_stream_view stream,
-                                           rmm::device_async_resource_ref mr) const
-    requires(cudf::is_timestamp<Timestamp>())
+                                           cuda::stream_ref stream,
+                                           cudf::memory_resources mr) const
   {
     auto size            = column.size();
     auto output_col_type = data_type{cudf::type_to_id<Timestamp>()};
@@ -246,7 +96,7 @@ struct dispatch_round {
                                           stream,
                                           mr);
 
-    thrust::transform(rmm::exec_policy_nosync(stream),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       column.begin<Timestamp>(),
                       column.end<Timestamp>(),
                       output->mutable_view().begin<Timestamp>(),
@@ -259,7 +109,7 @@ struct dispatch_round {
 
   template <typename Timestamp, typename... Args>
   std::unique_ptr<cudf::column> operator()(Args&&...)
-    requires(!cudf::is_timestamp<Timestamp>())
+    requires(not cudf::concepts::timestamp<Timestamp>)
   {
     CUDF_FAIL("Must be cudf::timestamp");
   }
@@ -274,17 +124,15 @@ struct launch_functor {
   launch_functor(column_view inp, mutable_column_view out) : input(inp), output(out) {}
 
   template <typename Element>
-  void operator()(rmm::cuda_stream_view stream) const
-    requires(!cudf::is_timestamp_t<Element>::value)
+  void operator()(cuda::stream_ref stream) const
   {
     CUDF_FAIL("Cannot extract datetime component from non-timestamp column.");
   }
 
-  template <typename Timestamp>
-  void operator()(rmm::cuda_stream_view stream) const
-    requires(cudf::is_timestamp_t<Timestamp>::value)
+  template <cudf::concepts::timestamp Timestamp>
+  void operator()(cuda::stream_ref stream) const
   {
-    thrust::transform(rmm::exec_policy_nosync(stream),
+    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
                       input.begin<Timestamp>(),
                       input.end<Timestamp>(),
                       output.begin<OutputColT>(),
@@ -295,8 +143,8 @@ struct launch_functor {
 // Create an output column by applying the functor to every element from the input column
 template <typename TransformFunctor, cudf::type_id OutputColCudfT>
 std::unique_ptr<column> apply_datetime_op(column_view const& column,
-                                          rmm::cuda_stream_view stream,
-                                          rmm::device_async_resource_ref mr)
+                                          cuda::stream_ref stream,
+                                          cudf::memory_resources mr)
 {
   CUDF_EXPECTS(is_timestamp(column.type()), "Column type should be timestamp");
   auto size            = column.size();
@@ -322,17 +170,16 @@ std::unique_ptr<column> apply_datetime_op(column_view const& column,
 struct add_calendrical_months_functor {
   template <typename Element, typename... Args>
   std::unique_ptr<column> operator()(Args&&...) const
-    requires(!cudf::is_timestamp_t<Element>::value)
+    requires(not cudf::concepts::timestamp<Element>)
   {
     CUDF_FAIL("Cannot extract datetime component from non-timestamp column.");
   }
 
-  template <typename Timestamp, typename MonthIterator>
+  template <cudf::concepts::timestamp Timestamp, typename MonthIterator>
   std::unique_ptr<column> operator()(column_view timestamp_column,
                                      MonthIterator months_begin,
-                                     rmm::cuda_stream_view stream,
-                                     rmm::device_async_resource_ref mr) const
-    requires(cudf::is_timestamp_t<Timestamp>::value)
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr) const
   {
     auto size            = timestamp_column.size();
     auto output_col_type = timestamp_column.type();
@@ -347,13 +194,13 @@ struct add_calendrical_months_functor {
       make_fixed_width_column(output_col_type, size, mask_state::UNALLOCATED, stream, mr);
     auto output_mview = output->mutable_view();
 
-    thrust::transform(rmm::exec_policy_nosync(stream),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       timestamp_column.begin<Timestamp>(),
                       timestamp_column.end<Timestamp>(),
                       months_begin,
                       output->mutable_view().begin<Timestamp>(),
                       [] __device__(auto& timestamp, auto& months) {
-                        return add_calendrical_months_with_scale_back(
+                        return cudf::detail::ops::add_calendrical_months(
                           timestamp, cuda::std::chrono::months{months});
                       });
     return output;
@@ -362,8 +209,8 @@ struct add_calendrical_months_functor {
 
 std::unique_ptr<column> add_calendrical_months(column_view const& timestamp_column,
                                                column_view const& months_column,
-                                               rmm::cuda_stream_view stream,
-                                               rmm::device_async_resource_ref mr)
+                                               cuda::stream_ref stream,
+                                               cudf::memory_resources mr)
 {
   CUDF_EXPECTS(is_timestamp(timestamp_column.type()), "Column type should be timestamp");
   CUDF_EXPECTS(
@@ -389,15 +236,15 @@ std::unique_ptr<column> add_calendrical_months(column_view const& timestamp_colu
 
 std::unique_ptr<column> add_calendrical_months(column_view const& timestamp_column,
                                                scalar const& months,
-                                               rmm::cuda_stream_view stream,
-                                               rmm::device_async_resource_ref mr)
+                                               cuda::stream_ref stream,
+                                               cudf::memory_resources mr)
 {
   CUDF_EXPECTS(is_timestamp(timestamp_column.type()), "Column type should be timestamp");
   CUDF_EXPECTS(months.type().id() == type_id::INT16 or months.type().id() == type_id::INT32,
                "Months type should be INT16 or INT32");
 
   if (months.is_valid(stream)) {
-    auto const months_begin_iter = thrust::make_permutation_iterator(
+    auto const months_begin_iter = cuda::make_permutation_iterator(
       cudf::detail::indexalator_factory::make_input_iterator(months),
       cuda::make_constant_iterator(0));
     auto output = type_dispatcher(timestamp_column.type(),
@@ -418,54 +265,54 @@ std::unique_ptr<column> add_calendrical_months(column_view const& timestamp_colu
 std::unique_ptr<column> round_general(rounding_function round_kind,
                                       rounding_frequency component,
                                       column_view const& column,
-                                      rmm::cuda_stream_view stream,
-                                      rmm::device_async_resource_ref mr)
+                                      cuda::stream_ref stream,
+                                      cudf::memory_resources mr)
 {
   return cudf::type_dispatcher(
     column.type(), dispatch_round{}, round_kind, component, column, stream, mr);
 }
 
 std::unique_ptr<column> last_day_of_month(column_view const& column,
-                                          rmm::cuda_stream_view stream,
-                                          rmm::device_async_resource_ref mr)
+                                          cuda::stream_ref stream,
+                                          cudf::memory_resources mr)
 {
   return detail::apply_datetime_op<detail::extract_last_day_of_month,
                                    cudf::type_id::TIMESTAMP_DAYS>(column, stream, mr);
 }
 
 std::unique_ptr<column> day_of_year(column_view const& column,
-                                    rmm::cuda_stream_view stream,
-                                    rmm::device_async_resource_ref mr)
+                                    cuda::stream_ref stream,
+                                    cudf::memory_resources mr)
 {
   return detail::apply_datetime_op<detail::extract_day_num_of_year, cudf::type_id::INT16>(
     column, stream, mr);
 }
 
 std::unique_ptr<column> is_leap_year(column_view const& column,
-                                     rmm::cuda_stream_view stream,
-                                     rmm::device_async_resource_ref mr)
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
 {
   return apply_datetime_op<is_leap_year_op, type_id::BOOL8>(column, stream, mr);
 }
 
 std::unique_ptr<column> days_in_month(column_view const& column,
-                                      rmm::cuda_stream_view stream,
-                                      rmm::device_async_resource_ref mr)
+                                      cuda::stream_ref stream,
+                                      cudf::memory_resources mr)
 {
   return apply_datetime_op<days_in_month_op, type_id::INT16>(column, stream, mr);
 }
 
 std::unique_ptr<column> extract_quarter(column_view const& column,
-                                        rmm::cuda_stream_view stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cuda::stream_ref stream,
+                                        cudf::memory_resources mr)
 {
   return apply_datetime_op<extract_quarter_op, type_id::INT16>(column, stream, mr);
 }
 
 std::unique_ptr<cudf::column> extract_datetime_component(cudf::column_view const& column,
                                                          datetime_component component,
-                                                         rmm::cuda_stream_view stream,
-                                                         rmm::device_async_resource_ref mr)
+                                                         cuda::stream_ref stream,
+                                                         cudf::memory_resources mr)
 {
 #define extract(field)                                                                 \
   case field:                                                                          \
@@ -492,8 +339,8 @@ std::unique_ptr<cudf::column> extract_datetime_component(cudf::column_view const
 
 std::unique_ptr<column> ceil_datetimes(column_view const& column,
                                        rounding_frequency freq,
-                                       rmm::cuda_stream_view stream,
-                                       rmm::device_async_resource_ref mr)
+                                       cuda::stream_ref stream,
+                                       cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::round_general(detail::rounding_function::CEIL, freq, column, stream, mr);
@@ -501,8 +348,8 @@ std::unique_ptr<column> ceil_datetimes(column_view const& column,
 
 std::unique_ptr<column> floor_datetimes(column_view const& column,
                                         rounding_frequency freq,
-                                        rmm::cuda_stream_view stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cuda::stream_ref stream,
+                                        cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::round_general(detail::rounding_function::FLOOR, freq, column, stream, mr);
@@ -510,8 +357,8 @@ std::unique_ptr<column> floor_datetimes(column_view const& column,
 
 std::unique_ptr<column> round_datetimes(column_view const& column,
                                         rounding_frequency freq,
-                                        rmm::cuda_stream_view stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cuda::stream_ref stream,
+                                        cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::round_general(detail::rounding_function::ROUND, freq, column, stream, mr);
@@ -519,24 +366,24 @@ std::unique_ptr<column> round_datetimes(column_view const& column,
 
 std::unique_ptr<cudf::column> extract_datetime_component(cudf::column_view const& column,
                                                          datetime_component component,
-                                                         rmm::cuda_stream_view stream,
-                                                         rmm::device_async_resource_ref mr)
+                                                         cuda::stream_ref stream,
+                                                         cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::extract_datetime_component(column, component, stream, mr);
 }
 
 std::unique_ptr<column> last_day_of_month(column_view const& column,
-                                          rmm::cuda_stream_view stream,
-                                          rmm::device_async_resource_ref mr)
+                                          cuda::stream_ref stream,
+                                          cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::last_day_of_month(column, stream, mr);
 }
 
 std::unique_ptr<column> day_of_year(column_view const& column,
-                                    rmm::cuda_stream_view stream,
-                                    rmm::device_async_resource_ref mr)
+                                    cuda::stream_ref stream,
+                                    cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::day_of_year(column, stream, mr);
@@ -544,8 +391,8 @@ std::unique_ptr<column> day_of_year(column_view const& column,
 
 std::unique_ptr<cudf::column> add_calendrical_months(cudf::column_view const& timestamp_column,
                                                      cudf::column_view const& months_column,
-                                                     rmm::cuda_stream_view stream,
-                                                     rmm::device_async_resource_ref mr)
+                                                     cuda::stream_ref stream,
+                                                     cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::add_calendrical_months(timestamp_column, months_column, stream, mr);
@@ -553,32 +400,32 @@ std::unique_ptr<cudf::column> add_calendrical_months(cudf::column_view const& ti
 
 std::unique_ptr<cudf::column> add_calendrical_months(cudf::column_view const& timestamp_column,
                                                      cudf::scalar const& months,
-                                                     rmm::cuda_stream_view stream,
-                                                     rmm::device_async_resource_ref mr)
+                                                     cuda::stream_ref stream,
+                                                     cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::add_calendrical_months(timestamp_column, months, stream, mr);
 }
 
 std::unique_ptr<column> is_leap_year(column_view const& column,
-                                     rmm::cuda_stream_view stream,
-                                     rmm::device_async_resource_ref mr)
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::is_leap_year(column, stream, mr);
 }
 
 std::unique_ptr<column> days_in_month(column_view const& column,
-                                      rmm::cuda_stream_view stream,
-                                      rmm::device_async_resource_ref mr)
+                                      cuda::stream_ref stream,
+                                      cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::days_in_month(column, stream, mr);
 }
 
 std::unique_ptr<column> extract_quarter(column_view const& column,
-                                        rmm::cuda_stream_view stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cuda::stream_ref stream,
+                                        cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::extract_quarter(column, stream, mr);

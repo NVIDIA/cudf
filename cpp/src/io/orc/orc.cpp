@@ -1,10 +1,11 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "orc.hpp"
 
+#include "datetime/timezone_utils.hpp"
 #include "orc_field_reader.hpp"
 #include "orc_field_writer.hpp"
 
@@ -12,13 +13,20 @@
 #include <cudf/io/orc.hpp>
 #include <cudf/lists/lists_column_view.hpp>
 
+#include <cuda/numeric>
 #include <thrust/tabulate.h>
 
-#include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
 namespace cudf::io::orc::detail {
+
+duration_s base_epoch_in_timezone(std::string_view timezone)
+{
+  static constexpr duration_s utc_epoch{orc_utc_epoch};
+  return utc_epoch - cudf::detail::get_ut_offset(std::nullopt, timezone, timestamp_s{utc_epoch});
+}
 
 namespace {
 [[nodiscard]] constexpr uint32_t varint_size(uint64_t val)
@@ -72,7 +80,8 @@ void protobuf_reader::read(Footer& s, size_t maxlen)
                        field_reader(6, s.numberOfRows),
                        raw_field_reader(7, s.statistics),
                        field_reader(8, s.rowIndexStride),
-                       field_reader(9, s.writer));
+                       field_reader(9, s.writer),
+                       field_reader(11, s.calendar));
   function_builder(s, maxlen, op);
 }
 
@@ -312,6 +321,7 @@ size_t protobuf_writer::write(Footer const& s)
   w.field_repeated_struct_blob(7, s.statistics);
   w.field_uint(8, s.rowIndexStride);
   if (s.writer) w.field_uint(9, *s.writer);
+  if (s.calendar) w.field_uint(11, static_cast<uint32_t>(*s.calendar));
   return w.value();
 }
 
@@ -432,9 +442,9 @@ host_span<uint8_t const> orc_decompressor::decompress_blocks(host_span<uint8_t c
       // Uncompressed block
       max_dst_length += block_len;
     } else {
-      CUDF_EXPECTS(max_dst_length <= std::numeric_limits<size_t>::max() - m_blockSize,
-                   "ORC decompression: compression block size overflow");
-      max_dst_length += m_blockSize;
+      auto const next = cuda::add_overflow<size_t>(max_dst_length, m_blockSize);
+      CUDF_EXPECTS(!next.overflow, "ORC decompression: compression block size overflow");
+      max_dst_length = next.value;
     }
     i += block_len;
     CUDF_EXPECTS(i <= src.size() and block_len <= m_blockSize, "Error in decompression");
@@ -465,7 +475,7 @@ host_span<uint8_t const> orc_decompressor::decompress_blocks(host_span<uint8_t c
   return m_buf;
 }
 
-metadata::metadata(datasource* const src, rmm::cuda_stream_view stream) : source(src)
+metadata::metadata(datasource* const src, cuda::stream_ref stream) : source(src)
 {
   auto const len         = source->size();
   auto const max_ps_size = std::min(len, static_cast<size_t>(256));

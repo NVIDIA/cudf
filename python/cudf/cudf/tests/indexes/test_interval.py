@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import numpy as np
 import pandas as pd
@@ -6,7 +6,6 @@ import pyarrow as pa
 import pytest
 
 import cudf
-from cudf.core._compat import PANDAS_CURRENT_SUPPORTED_VERSION, PANDAS_VERSION
 from cudf.core.index import IntervalIndex, interval_range
 from cudf.testing import assert_eq
 
@@ -21,6 +20,80 @@ def test_interval_to_arrow():
     expect = pa.Array.from_pandas(pd.IntervalIndex([pd.Interval(0, 1)]))
     got = cudf.IntervalIndex([pd.Interval(0, 1)]).to_arrow()
     assert_eq(expect, got)
+
+
+@pytest.mark.parametrize("closed", ["left", "right", "both", "neither"])
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize("tz", [None, "US/Eastern", "Asia/Kolkata"])
+@pytest.mark.parametrize(
+    "selection", [slice(None), slice(1, 3), slice(1, 2), slice(0, 0)]
+)
+def test_interval_to_pandas_datetime(closed, unit, tz, selection):
+    breaks = pd.date_range("2025-03-08", periods=5, tz=tz, unit=unit)
+    expected = pd.Series(
+        pd.IntervalIndex.from_breaks(breaks, closed=closed), name="intervals"
+    ).iloc[selection]
+    intervals = cudf.IntervalIndex.from_breaks(
+        cudf.from_pandas(breaks), closed=closed, name="intervals"
+    )
+    result = cudf.Series(intervals, name="intervals").iloc[selection]
+
+    actual = result.to_pandas()
+    assert_eq(actual, expected, check_dtype=True)
+    assert actual.dtype.closed == closed
+    assert_eq(
+        cudf.IntervalIndex(result, name="intervals").to_pandas(),
+        pd.IntervalIndex(expected, name="intervals"),
+    )
+
+
+@pytest.mark.parametrize("closed", ["left", "right", "both", "neither"])
+@pytest.mark.parametrize("subtype", ["Float64", "float64[pyarrow]"])
+def test_interval_to_pandas_extension_subtype(closed, subtype):
+    breaks = pd.Series([0.0, 0.4, 0.6], dtype=subtype)
+    expected = pd.IntervalIndex.from_breaks(
+        breaks, closed=closed, dtype=pd.IntervalDtype(subtype, closed)
+    )
+    result = cudf.IntervalIndex.from_breaks(
+        cudf.from_pandas(breaks), closed=closed
+    )
+
+    assert_eq(result.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("closed", ["left", "right", "both", "neither"])
+@pytest.mark.parametrize(
+    "subtype", ["float64", "datetime64[ns]", "timedelta64[ns]"]
+)
+@pytest.mark.parametrize("all_null", [False, True])
+def test_interval_to_pandas_nulls(closed, subtype, all_null):
+    expected = pd.Series(
+        pd.IntervalIndex.from_breaks(
+            np.arange(5).astype(subtype), closed=closed
+        )
+    )
+    expected.iloc[slice(None) if all_null else 1] = None
+    result = cudf.from_pandas(expected)
+
+    for selection in (slice(None), slice(1, 3), slice(1, 2)):
+        actual = result.iloc[selection].to_pandas()
+        selected = expected.iloc[selection]
+        assert_eq(actual, selected, check_dtype=True)
+        assert actual.dtype.closed == closed
+        assert_eq(actual.isna(), selected.isna())
+
+
+@pytest.mark.parametrize(
+    "left, right",
+    [
+        (0, pd.Timestamp("2025-01-02")),
+        (pd.Timestamp("2025-01-01"), pd.Timedelta(days=2)),
+    ],
+)
+def test_intervalindex_mixed_endpoint_types(left, right):
+    for index_type in (pd.IntervalIndex, cudf.IntervalIndex):
+        with pytest.raises(ValueError, match=r"differing left .* and right"):
+            index_type.from_tuples([(left, right)])
 
 
 INTERVAL_BOUNDARY_TYPES = [
@@ -40,20 +113,6 @@ PERIODS_TYPES = [
     np.int32,
     np.int64,
 ]
-
-
-def assert_with_pandas_2_bug(pindex, gindex):
-    # pandas upcasts to 64 bit https://github.com/pandas-dev/pandas/issues/57268
-    # using Series to use check_dtype
-    if gindex.dtype.subtype.kind == "f":
-        gindex = gindex.astype(
-            cudf.IntervalDtype(subtype="float64", closed=gindex.dtype.closed)
-        )
-    elif gindex.dtype.subtype.kind == "i":
-        gindex = gindex.astype(
-            cudf.IntervalDtype(subtype="int64", closed=gindex.dtype.closed)
-        )
-    assert_eq(pd.Series(pindex), cudf.Series(gindex), check_dtype=False)
 
 
 @pytest.mark.parametrize("closed", ["left", "right", "both", "neither"])
@@ -106,7 +165,7 @@ def test_interval_range_freq_basic_dtype(start_t, end_t, freq_t):
     gindex = cudf.interval_range(
         start=start, end=end, freq=freq, closed="left"
     )
-    assert_with_pandas_2_bug(pindex, gindex)
+    assert_eq(pindex, gindex)
 
 
 @pytest.mark.parametrize("closed", ["left", "right", "both", "neither"])
@@ -139,23 +198,17 @@ def test_interval_range_periods_basic_dtype(start_t, end_t, periods_t):
     assert_eq(pindex, gindex)
 
 
-@pytest.mark.skipif(
-    PANDAS_VERSION < PANDAS_CURRENT_SUPPORTED_VERSION,
-    reason="Does not warn on older versions of pandas",
-)
-def test_interval_range_periods_warnings():
+def test_interval_range_periods_non_integer_raises():
     start_val, end_val, periods_val = 0, 4, 1.0
 
-    with pytest.warns(FutureWarning):
-        pindex = pd.interval_range(
+    with pytest.raises(TypeError):
+        pd.interval_range(
             start=start_val, end=end_val, periods=periods_val, closed="left"
         )
-    with pytest.warns(FutureWarning):
-        gindex = cudf.interval_range(
+    with pytest.raises(TypeError):
+        cudf.interval_range(
             start=start_val, end=end_val, periods=periods_val, closed="left"
         )
-
-    assert_eq(pindex, gindex)
 
 
 @pytest.mark.parametrize("closed", ["left", "right", "both", "neither"])
@@ -184,7 +237,7 @@ def test_interval_range_periods_freq_end_dtype(periods_t, freq_t, end_t):
     gindex = cudf.interval_range(
         end=end, freq=freq, periods=periods, closed="left"
     )
-    assert_with_pandas_2_bug(pindex, gindex)
+    assert_eq(pindex, gindex)
 
 
 @pytest.mark.parametrize("closed", ["left", "right", "both", "neither"])
@@ -213,7 +266,7 @@ def test_interval_range_periods_freq_start_dtype(periods_t, freq_t, start_t):
     gindex = cudf.interval_range(
         start=start, freq=freq, periods=periods, closed="left"
     )
-    assert_with_pandas_2_bug(pindex, gindex)
+    assert_eq(pindex, gindex)
 
 
 @pytest.mark.parametrize("closed", ["right", "left", "both", "neither"])
@@ -290,26 +343,18 @@ def test_interval_index_from_breaks(closed):
     [
         (0.0, None, 0.2, 5),
         (0.0, 1.0, None, 5),
-        pytest.param(
+        (
             0.0,
             1.0,
             0.2,
             None,
-            marks=pytest.mark.skipif(
-                condition=PANDAS_VERSION < PANDAS_CURRENT_SUPPORTED_VERSION,
-                reason="https://github.com/pandas-dev/pandas/pull/54477",
-            ),
         ),
         (None, 1.0, 0.2, 5),
-        pytest.param(
+        (
             0.0,
             1.0,
             0.1,
             None,
-            marks=pytest.mark.xfail(
-                condition=PANDAS_VERSION < PANDAS_CURRENT_SUPPORTED_VERSION,
-                reason="https://github.com/pandas-dev/pandas/pull/54477",
-            ),
         ),
         (0.0, 1.0, None, 10),
         (0.0, None, 0.25, 4),
@@ -392,4 +437,48 @@ def test_interval_range_name():
 def test_from_interval_range_indexing():
     result = cudf.interval_range(start=0, end=1, name="a").repeat(2)
     expected = pd.interval_range(start=0, end=1, name="a").repeat(2)
+    assert_eq(result, expected)
+
+
+def test_interval_equality_series_eq():
+    s = cudf.Series(pd.arrays.IntervalArray.from_breaks([0, 1, 2, 3]))
+    result = s == s
+    expected = cudf.Series([True, True, True])
+    assert_eq(result, expected)
+
+
+def test_interval_equality_series_ne():
+    s = cudf.Series(pd.arrays.IntervalArray.from_breaks([0, 1, 2, 3]))
+    other = cudf.Series(pd.arrays.IntervalArray.from_breaks([0, 1, 2, 4]))
+    result = s != other
+    expected = cudf.Series([False, False, True])
+    assert_eq(result, expected)
+
+
+def test_interval_equality_series_eq_with_nulls():
+    pi = pd.arrays.IntervalArray.from_breaks([0.0, 1.0, 2.0, 3.0])
+    ps = pd.array(pi, dtype=pi.dtype)
+    ps[1] = pd.NA
+    s = cudf.Series(ps)
+    result = s == s
+    # cudf uses NULL_EQUALS semantics: null == null is True
+    expected = cudf.Series([True, True, True])
+    assert_eq(result, expected)
+
+
+def test_interval_equality_index_eq():
+    idx = cudf.IntervalIndex.from_breaks([0, 1, 2, 3])
+    other = cudf.IntervalIndex.from_breaks([0, 1, 5, 3])
+    result = idx == other
+    expected = np.array([True, False, False])
+    np.testing.assert_array_equal(result.get(), expected)
+
+
+@pytest.mark.parametrize("closed", ["left", "right", "both", "neither"])
+def test_interval_equality_eq_respects_closed(closed):
+    s = cudf.Series(
+        pd.arrays.IntervalArray.from_breaks([0, 1, 2], closed=closed)
+    )
+    result = s == s
+    expected = cudf.Series([True, True])
     assert_eq(result, expected)

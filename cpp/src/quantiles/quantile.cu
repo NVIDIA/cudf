@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -10,6 +10,8 @@
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/sorting.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/detail/valid_if.cuh>
 #include <cudf/dictionary/detail/iterator.cuh>
@@ -17,18 +19,14 @@
 #include <cudf/quantiles.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-#include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
-
 #include <cuda/functional>
 #include <cuda/iterator>
-#include <thrust/iterator/permutation_iterator.h>
-#include <thrust/iterator/transform_iterator.h>
+#include <cuda/stream>
 #include <thrust/transform.h>
 
 #include <memory>
@@ -43,22 +41,22 @@ struct quantile_functor {
   std::vector<double> const& q;
   interpolation interp;
   bool retain_types;
-  rmm::cuda_stream_view stream;
-  rmm::device_async_resource_ref mr;
+  cuda::stream_ref stream;
+  cudf::memory_resources mr;
 
   template <typename T>
   std::unique_ptr<column> operator()(column_view const& input)
-    requires(not std::is_arithmetic_v<T> and not cudf::is_fixed_point<T>())
+    requires(not cudf::concepts::arithmetic<T> and not cudf::concepts::fixed_point<T>)
   {
     CUDF_FAIL("quantile does not support non-numeric types");
   }
 
   template <typename T>
   std::unique_ptr<column> operator()(column_view const& input)
-    requires(std::is_arithmetic_v<T> or cudf::is_fixed_point<T>())
+    requires(cudf::concepts::arithmetic<T> or cudf::concepts::fixed_point<T>)
   {
-    using StorageType   = cudf::device_storage_type_t<T>;
-    using ExactResult   = std::conditional_t<exact and not cudf::is_fixed_point<T>(), double, T>;
+    using StorageType = cudf::device_storage_type_t<T>;
+    using ExactResult = std::conditional_t<exact and not cudf::concepts::fixed_point<T>, double, T>;
     using StorageResult = cudf::device_storage_type_t<ExactResult>;
 
     auto const type =
@@ -76,13 +74,12 @@ struct quantile_functor {
     auto d_input  = column_device_view::create(input, stream);
     auto d_output = mutable_column_device_view::create(output->mutable_view(), stream);
 
-    auto q_device =
-      cudf::detail::make_device_uvector(q, stream, cudf::get_current_device_resource_ref());
+    auto q_device = cudf::detail::make_device_buffer(q, stream, mr.as_temporary());
 
     if (!cudf::is_dictionary(input.type())) {
       auto sorted_data =
-        thrust::make_permutation_iterator(input.data<StorageType>(), ordered_indices);
-      thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+        cuda::make_permutation_iterator(input.data<StorageType>(), ordered_indices);
+      thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                         q_device.begin(),
                         q_device.end(),
                         d_output->template begin<StorageResult>(),
@@ -92,9 +89,9 @@ struct quantile_functor {
                               sorted_data, size, q, interp);
                           }));
     } else {
-      auto sorted_data = thrust::make_permutation_iterator(
+      auto sorted_data = cuda::make_permutation_iterator(
         dictionary::detail::make_dictionary_iterator<T>(*d_input), ordered_indices);
-      thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                         q_device.begin(),
                         q_device.end(),
                         d_output->template begin<StorageResult>(),
@@ -106,7 +103,7 @@ struct quantile_functor {
     }
 
     if (input.nullable()) {
-      auto sorted_validity = thrust::make_transform_iterator(
+      auto sorted_validity = cuda::transform_iterator(
         ordered_indices,
         cuda::proclaim_return_type<bool>(
           [input = *d_input] __device__(size_type idx) { return input.is_valid_nocheck(idx); }));
@@ -134,8 +131,8 @@ std::unique_ptr<column> quantile(column_view const& input,
                                  std::vector<double> const& q,
                                  interpolation interp,
                                  bool retain_types,
-                                 rmm::cuda_stream_view stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
 {
   auto functor = quantile_functor<exact, SortMapIterator>{
     ordered_indices, size, q, interp, retain_types, stream, mr};
@@ -152,8 +149,8 @@ std::unique_ptr<column> quantile(column_view const& input,
                                  interpolation interp,
                                  column_view const& indices,
                                  bool exact,
-                                 rmm::cuda_stream_view stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
 {
   if (indices.is_empty()) {
     auto begin = cuda::counting_iterator<size_type>{0};
@@ -183,8 +180,8 @@ std::unique_ptr<column> quantile(column_view const& input,
                                  interpolation interp,
                                  column_view const& ordered_indices,
                                  bool exact,
-                                 rmm::cuda_stream_view stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::quantile(input, q, interp, ordered_indices, exact, stream, mr);

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -8,6 +8,7 @@
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/row_operator/equality.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/valid_if.cuh>
 #include <cudf/lists/contains.hpp>
 #include <cudf/lists/detail/contains.hpp>
@@ -20,8 +21,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_checks.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cuda/functional>
 #include <cuda/iterator>
@@ -158,11 +157,12 @@ void index_of(InputIterator input_it,
               column_view const& search_keys,
               duplicate_find_option find_option,
               DeviceComp d_comp,
-              rmm::cuda_stream_view stream)
+              cuda::stream_ref stream,
+              cudf::memory_resources mr)
 {
   auto const keys_dv_ptr       = column_device_view::create(search_keys, stream);
   auto const key_validity_iter = cudf::detail::make_validity_iterator<true>(*keys_dv_ptr);
-  thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     input_it,
                     input_it + num_rows,
                     output_it,
@@ -176,8 +176,8 @@ void index_of(InputIterator input_it,
 std::unique_ptr<column> dispatch_index_of(lists_column_view const& lists,
                                           column_view const& search_keys,
                                           duplicate_find_option find_option,
-                                          rmm::cuda_stream_view stream,
-                                          rmm::device_async_resource_ref mr)
+                                          cuda::stream_ref stream,
+                                          cudf::memory_resources mr)
 {
   CUDF_EXPECTS(cudf::type_dispatcher(search_keys.type(), is_supported_type_fn{}),
                "Unsupported type in `dispatch_index_of` function.");
@@ -199,7 +199,7 @@ std::unique_ptr<column> dispatch_index_of(lists_column_view const& lists,
   auto const input_it      = cudf::detail::make_counting_transform_iterator(
     size_type{0},
     cuda::proclaim_return_type<list_device_view>(
-      [lists = cudf::detail::lists_column_device_view{*lists_cdv_ptr}] __device__(auto const idx) {
+      [lists = cudf::lists_column_device_view{*lists_cdv_ptr}] __device__(auto const idx) {
         return list_device_view{lists, idx};
       }));
 
@@ -210,14 +210,31 @@ std::unique_ptr<column> dispatch_index_of(lists_column_view const& lists,
   auto const keys_tview  = cudf::table_view{{search_keys}};
   auto const child_tview = cudf::table_view{{child}};
   auto const has_nulls   = has_nested_nulls(child_tview) || has_nested_nulls(keys_tview);
-  auto const comparator =
-    cudf::detail::row::equality::two_table_comparator(child_tview, keys_tview, stream);
+  auto const comparator  = cudf::detail::row::equality::two_table_comparator(
+    cudf::detail::row::equality::preprocessed_table::create(child_tview, stream, mr.as_temporary()),
+    cudf::detail::row::equality::preprocessed_table::create(keys_tview, stream, mr.as_temporary()));
   if (cudf::is_nested(search_keys.type())) {
     auto const d_comp = comparator.equal_to<true>(nullate::DYNAMIC{has_nulls});
-    index_of(input_it, num_rows, output_it, child, search_keys, find_option, d_comp, stream);
+    index_of(input_it,
+             num_rows,
+             output_it,
+             child,
+             search_keys,
+             find_option,
+             d_comp,
+             stream,
+             mr.as_temporary());
   } else {
     auto const d_comp = comparator.equal_to<false>(nullate::DYNAMIC{has_nulls});
-    index_of(input_it, num_rows, output_it, child, search_keys, find_option, d_comp, stream);
+    index_of(input_it,
+             num_rows,
+             output_it,
+             child,
+             search_keys,
+             find_option,
+             d_comp,
+             stream,
+             mr.as_temporary());
   }
 
   if (search_keys_have_nulls || lists.has_nulls()) {
@@ -237,15 +254,15 @@ std::unique_ptr<column> dispatch_index_of(lists_column_view const& lists,
  * the search key(s) were found.
  */
 std::unique_ptr<column> to_contains(std::unique_ptr<column>&& key_positions,
-                                    rmm::cuda_stream_view stream,
-                                    rmm::device_async_resource_ref mr)
+                                    cuda::stream_ref stream,
+                                    cudf::memory_resources mr)
 {
   CUDF_EXPECTS(key_positions->type().id() == type_to_id<size_type>(),
                "Expected input column of type cudf::size_type.");
   auto const positions_begin = key_positions->view().template begin<size_type>();
   auto result                = make_numeric_column(
     data_type{type_id::BOOL8}, key_positions->size(), mask_state::UNALLOCATED, stream, mr);
-  thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     positions_begin,
                     positions_begin + key_positions->size(),
                     result->mutable_view().template begin<bool>(),
@@ -256,7 +273,7 @@ std::unique_ptr<column> to_contains(std::unique_ptr<column>&& key_positions,
 
   auto const null_count                             = key_positions->null_count();
   [[maybe_unused]] auto [data, null_mask, children] = key_positions->release();
-  result->set_null_mask(std::move(*null_mask.release()), null_count);
+  result->set_null_mask(std::move(*null_mask), null_count);
 
   return result;
 }
@@ -266,8 +283,8 @@ namespace detail {
 std::unique_ptr<column> index_of(lists_column_view const& lists,
                                  cudf::scalar const& search_key,
                                  duplicate_find_option find_option,
-                                 rmm::cuda_stream_view stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
 {
   if (!search_key.is_valid(stream)) {
     return make_numeric_column(
@@ -290,8 +307,8 @@ std::unique_ptr<column> index_of(lists_column_view const& lists,
 std::unique_ptr<column> index_of(lists_column_view const& lists,
                                  column_view const& search_keys,
                                  duplicate_find_option find_option,
-                                 rmm::cuda_stream_view stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
 {
   CUDF_EXPECTS(search_keys.size() == lists.size(),
                "Number of search keys must match list column size.");
@@ -300,36 +317,30 @@ std::unique_ptr<column> index_of(lists_column_view const& lists,
 
 std::unique_ptr<column> contains(lists_column_view const& lists,
                                  cudf::scalar const& search_key,
-                                 rmm::cuda_stream_view stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
 {
-  auto key_indices = detail::index_of(lists,
-                                      search_key,
-                                      duplicate_find_option::FIND_FIRST,
-                                      stream,
-                                      cudf::get_current_device_resource_ref());
+  auto key_indices =
+    detail::index_of(lists, search_key, duplicate_find_option::FIND_FIRST, stream, mr);
   return to_contains(std::move(key_indices), stream, mr);
 }
 
 std::unique_ptr<column> contains(lists_column_view const& lists,
                                  column_view const& search_keys,
-                                 rmm::cuda_stream_view stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
 {
   CUDF_EXPECTS(search_keys.size() == lists.size(),
                "Number of search keys must match list column size.");
 
-  auto key_indices = detail::index_of(lists,
-                                      search_keys,
-                                      duplicate_find_option::FIND_FIRST,
-                                      stream,
-                                      cudf::get_current_device_resource_ref());
+  auto key_indices =
+    detail::index_of(lists, search_keys, duplicate_find_option::FIND_FIRST, stream, mr);
   return to_contains(std::move(key_indices), stream, mr);
 }
 
 std::unique_ptr<column> contains_nulls(lists_column_view const& lists,
-                                       rmm::cuda_stream_view stream,
-                                       rmm::device_async_resource_ref mr)
+                                       cuda::stream_ref stream,
+                                       cudf::memory_resources mr)
 {
   auto const lists_cv      = lists.parent();
   auto output              = make_numeric_column(data_type{type_to_id<bool>()},
@@ -342,18 +353,18 @@ std::unique_ptr<column> contains_nulls(lists_column_view const& lists,
   auto const lists_cdv_ptr = column_device_view::create(lists_cv, stream);
 
   thrust::tabulate(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    cudf::detail::exec_policy_nosync(stream, mr),
     out_begin,
     out_begin + lists.size(),
-    cuda::proclaim_return_type<bool>([lists = cudf::detail::lists_column_device_view{
-                                        *lists_cdv_ptr}] __device__(auto const list_idx) {
-      auto const list = list_device_view{lists, list_idx};
-      return list.is_null() ||
-             thrust::any_of(thrust::seq,
-                            cuda::counting_iterator<cudf::size_type>{0},
-                            cuda::counting_iterator{list.size()},
-                            [&list](auto const idx) { return list.is_null(idx); });
-    }));
+    cuda::proclaim_return_type<bool>(
+      [lists = cudf::lists_column_device_view{*lists_cdv_ptr}] __device__(auto const list_idx) {
+        auto const list = list_device_view{lists, list_idx};
+        return list.is_null() ||
+               thrust::any_of(thrust::seq,
+                              cuda::counting_iterator<cudf::size_type>{0},
+                              cuda::counting_iterator{list.size()},
+                              [&list](auto const idx) { return list.is_null(idx); });
+      }));
 
   return output;
 }
@@ -362,8 +373,8 @@ std::unique_ptr<column> contains_nulls(lists_column_view const& lists,
 
 std::unique_ptr<column> contains(lists_column_view const& lists,
                                  cudf::scalar const& search_key,
-                                 rmm::cuda_stream_view stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::contains(lists, search_key, stream, mr);
@@ -371,16 +382,16 @@ std::unique_ptr<column> contains(lists_column_view const& lists,
 
 std::unique_ptr<column> contains(lists_column_view const& lists,
                                  column_view const& search_keys,
-                                 rmm::cuda_stream_view stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::contains(lists, search_keys, stream, mr);
 }
 
 std::unique_ptr<column> contains_nulls(lists_column_view const& lists,
-                                       rmm::cuda_stream_view stream,
-                                       rmm::device_async_resource_ref mr)
+                                       cuda::stream_ref stream,
+                                       cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::contains_nulls(lists, stream, mr);
@@ -389,8 +400,8 @@ std::unique_ptr<column> contains_nulls(lists_column_view const& lists,
 std::unique_ptr<column> index_of(lists_column_view const& lists,
                                  cudf::scalar const& search_key,
                                  duplicate_find_option find_option,
-                                 rmm::cuda_stream_view stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::index_of(lists, search_key, find_option, stream, mr);
@@ -399,8 +410,8 @@ std::unique_ptr<column> index_of(lists_column_view const& lists,
 std::unique_ptr<column> index_of(lists_column_view const& lists,
                                  column_view const& search_keys,
                                  duplicate_find_option find_option,
-                                 rmm::cuda_stream_view stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::index_of(lists, search_keys, find_option, stream, mr);

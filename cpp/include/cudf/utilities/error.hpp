@@ -1,10 +1,12 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
+#include <cudf/errc.hpp>
+#include <cudf/utilities/evaluation_error.hpp>
 #include <cudf/utilities/export.hpp>
 
 #include <cuda.h>
@@ -14,11 +16,15 @@
 #include <string>
 #include <type_traits>
 
+/**
+ * @file
+ * @brief Exception types and error-checking macros used throughout libcudf.
+ */
+
 namespace CUDF_EXPORT cudf {
 /**
  * @addtogroup utility_error
  * @{
- * @file
  */
 
 /**
@@ -45,6 +51,7 @@ struct logic_error : std::logic_error {
   // TODO Add an error code member? This would be useful for translating an
   // exception to an error code in a pure-C API
 
+  /// @brief Destroy the logic error object
   ~logic_error() override
   {
     // Needed so that the first instance of the implicit destructor for any TU isn't 'constructed'
@@ -104,6 +111,7 @@ struct data_type_error : std::invalid_argument {
    */
   explicit data_type_error(std::string const& message) : std::invalid_argument(message) {}
 };
+
 /** @} */
 
 }  // namespace CUDF_EXPORT cudf

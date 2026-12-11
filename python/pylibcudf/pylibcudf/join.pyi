@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from enum import IntEnum
@@ -11,9 +11,33 @@ from pylibcudf.table import Table
 from pylibcudf.types import NullEquality
 from pylibcudf.utils import CudaStreamLike
 
-class SetAsBuildTable(IntEnum):
-    LEFT = ...
-    RIGHT = ...
+class NullableJoin(IntEnum):
+    NO = ...
+    YES = ...
+
+class AsofJoinStrategy(IntEnum):
+    BACKWARD = ...
+
+class AsofJoinExactMatches(IntEnum):
+    YES = ...
+
+class AsofJoin:
+    def __init__(
+        self,
+        right_by: Table,
+        right_on: Column,
+        stream: CudaStreamLike | None = None,
+        mr: DeviceMemoryResource | None = None,
+    ) -> None: ...
+    def join(
+        self,
+        left_by: Table,
+        left_on: Column,
+        strategy: AsofJoinStrategy = AsofJoinStrategy.BACKWARD,
+        exact_matches: AsofJoinExactMatches = AsofJoinExactMatches.YES,
+        stream: CudaStreamLike | None = None,
+        mr: DeviceMemoryResource | None = None,
+    ) -> Column: ...
 
 def inner_join(
     left_keys: Table,
@@ -145,20 +169,50 @@ def mixed_left_anti_join(
 class FilteredJoin:
     def __init__(
         self,
-        build: Table,
-        compare_nulls: NullEquality,
+        right: Table,
+        compare_nulls: NullEquality = ...,
         load_factor: float = ...,
         stream: CudaStreamLike | None = None,
+        mr: DeviceMemoryResource | None = None,
     ) -> None: ...
     def semi_join(
         self,
-        probe: Table,
+        left: Table,
         stream: CudaStreamLike | None = None,
         mr: DeviceMemoryResource | None = None,
     ) -> Column: ...
     def anti_join(
         self,
-        probe: Table,
+        left: Table,
         stream: CudaStreamLike | None = None,
         mr: DeviceMemoryResource | None = None,
     ) -> Column: ...
+
+class HashJoin:
+    def __init__(
+        self,
+        right: Table,
+        has_nulls: NullableJoin = ...,
+        compare_nulls: NullEquality = ...,
+        load_factor: float = ...,
+        stream: CudaStreamLike | None = None,
+        mr: DeviceMemoryResource | None = None,
+    ) -> None: ...
+    def inner_join(
+        self,
+        left: Table,
+        stream: CudaStreamLike | None = None,
+        mr: DeviceMemoryResource | None = None,
+    ) -> tuple[Column, Column]: ...
+    def left_join(
+        self,
+        left: Table,
+        stream: CudaStreamLike | None = None,
+        mr: DeviceMemoryResource | None = None,
+    ) -> tuple[Column, Column]: ...
+    def full_join(
+        self,
+        left: Table,
+        stream: CudaStreamLike | None = None,
+        mr: DeviceMemoryResource | None = None,
+    ) -> tuple[Column, Column]: ...

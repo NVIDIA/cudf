@@ -1,14 +1,16 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
 
 #include <cudf/types.hpp>
 
-#include <cuda_runtime.h>
+#include <cuda/std/iterator>
 
-#include <iterator>
+#ifndef __CUDACC_RTC__
+#include <cuda_runtime.h>
+#endif
 
 /**
  * @file
@@ -32,6 +34,13 @@ using char_utf8 = uint32_t;  ///< UTF-8 characters are 1-4 bytes
  */
 class string_view {
  public:
+  /**
+   * @brief The string length is initialized to this value as a place-holder
+   *
+   * The number of characters in a string is computed on-demand.
+   */
+  static constexpr cudf::size_type UNKNOWN_STRING_LENGTH{-1};
+
   /**
    * @brief Return the number of bytes in this string
    *
@@ -68,7 +77,7 @@ class string_view {
     using value_type        = char_utf8;
     using reference         = char_utf8&;
     using pointer           = char_utf8*;
-    using iterator_category = std::input_iterator_tag;
+    using iterator_category = cuda::std::input_iterator_tag;
     __device__ inline const_iterator(string_view const& str, size_type pos);
     const_iterator(const_iterator const& mit)        = default;
     const_iterator(const_iterator&& mit)             = default;
@@ -361,13 +370,6 @@ class string_view {
   char const* _data{};          ///< Pointer to device memory contain char array for this string
   size_type _bytes{};           ///< Number of bytes in _data for this string
   mutable size_type _length{};  ///< Number of characters in this string (computed)
-
-  /**
-   * @brief The string length is initialized to this value as a place-holder
-   *
-   * The number of characters in a string is computed on-demand.
-   */
-  static inline cudf::size_type const UNKNOWN_STRING_LENGTH{-1};
 
   /**
    * @brief Return the character position of the given byte offset.

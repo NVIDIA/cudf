@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -7,17 +7,87 @@
 
 #include "parquet_gpu.hpp"
 
+#include <cudf/detail/utilities/host_worker_pool.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/io/parquet_schema.hpp>
+#include <cudf/io/text/byte_range_info.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
+#include <cuda/buffer>
+#include <thrust/host_vector.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <functional>
+#include <future>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace cudf::io::parquet::detail {
+
+/**
+ * @brief Size in bytes of a bloom filter block
+ *
+ * cuco's Arrow bloom filter bitsets must be aligned to this size and be a multiple of it long.
+ * TODO(NVIDIA/cuCollections#829): replace with a cuco-provided block-size / alignment accessor.
+ */
+auto constexpr bloom_filter_block_bytes = std::size_t{32};
+
+/**
+ * @brief Construct metadatas from inputs using the host worker pool for multiple inputs
+ *
+ * All submitted tasks are waited on before any exception is propagated.
+ *
+ * @tparam T Metadata construction input type
+ * @tparam UnaryOp Callable invocable as `op(T const&)`
+ *
+ * @throws std::exception The first exception from submitting or running the tasks
+ *
+ * @param inputs Metadata construction inputs, one per source
+ * @param op Operation constructing a metadata object from one input
+ * @return Constructed metadata objects, in input order
+ */
+template <typename T, typename UnaryOp>
+[[nodiscard]] auto parallel_construct_metadatas(std::span<T const> inputs, UnaryOp op)
+{
+  using result_type = std::invoke_result_t<UnaryOp, T const&>;
+
+  std::vector<result_type> results;
+  results.reserve(inputs.size());
+
+  // Avoid using the thread pool for a single input
+  if (inputs.size() == 1) {
+    results.emplace_back(op(inputs.front()));
+    return results;
+  }
+
+  std::vector<std::future<result_type>> tasks;
+  cudf::detail::futures_wait_guard tasks_guard{tasks};
+  tasks.reserve(inputs.size());
+
+  std::transform(inputs.begin(), inputs.end(), std::back_inserter(tasks), [&op](T const& input) {
+    return cudf::detail::host_worker_pool().submit_task(
+      [&op, input_ptr = &input] { return op(*input_ptr); });
+  });
+
+  // Rethrows the first task failure; the guard waits for the remaining tasks on unwinding
+  for (auto& task : tasks) {
+    results.emplace_back(task.get());
+  }
+
+  return results;
+}
 
 /**
  * @brief page location and size info
@@ -60,52 +130,31 @@ struct column_chunk_info {
  * @brief The row_group_info class
  */
 struct row_group_info {
-  size_type index;  // row group index within a file. aggregate_reader_metadata::get_row_group() is
-                    // called with index and source_index
-  size_t start_row;
+  size_type index;   // row group index within a file. aggregate_reader_metadata::get_row_group() is
+                     // called with index and source_index
+  size_t start_row;  // global start row of this row group
+  size_t source_start_row;     // file-local start row of this row group within its source file
   size_t unadjusted_num_rows;  // number of unadjusted rows in the row group
   size_type source_index;      // file index.
-  size_t compressed_size;      // compressed size of the row group
-  size_t max_leaf_values;      // maximum number of leaf values in the row group
 
   // Optional metadata pulled from the column and offset indexes, if present.
   std::optional<std::vector<column_chunk_info>> column_chunks;
-
-  /**
-   * @brief Indicates the presence of page-level indexes.
-   */
-  [[nodiscard]] bool has_page_index() const { return column_chunks.has_value(); }
 };
 
 /**
- * @brief Returns a normalized (lowercased) column name or path when case-insensitive matching is
- * enabled
- *
- * @param col_path The column name or path to normalize
- * @param case_sensitive_names Whether to normalize the column path case-insensitively
- *
- * @return The normalized column path
+ * @brief Row group size information for pass partitioning.
  */
-[[nodiscard]] std::string normalize_column_path(std::string_view col_path,
-                                                bool case_sensitive_names);
-
-/**
- * @brief Compares two column paths with specified case sensitivity
- *
- * @param lhs The left-hand side column path
- * @param rhs The right-hand side column path
- * @param case_sensitive Whether to compare the column paths case-sensitively
- *
- * @return Boolean indicating if the column paths are equal
- */
-[[nodiscard]] bool are_column_paths_equal(std::string_view lhs,
-                                          std::string_view rhs,
-                                          bool case_sensitive);
+struct row_group_size_info {
+  size_t unadjusted_num_rows;  // number of unadjusted rows in this row group
+  size_t compressed_size;      // compressed size of the selected columns in this row group
+  size_t max_leaf_values;      // maximum number of leaf values over the selected columns
+};
 
 /**
  * @brief Translates Parquet datatype to cuDF type enum
  */
 [[nodiscard]] type_id to_type_id(SchemaElement const& schema,
+                                 std::optional<type_id> arrow_type,
                                  bool strings_to_categorical,
                                  type_id timestamp_type_id,
                                  type_id decimal_type_id);
@@ -121,6 +170,30 @@ struct row_group_info {
 }
 
 /**
+ * @brief Derives a bounded input `pass_read_limit` from a `chunk_read_limit`.
+ *
+ * @param chunk_read_limit The output chunk byte limit
+ * @return The derived input pass byte limit
+ */
+[[nodiscard]] std::size_t derive_pass_read_limit(std::size_t chunk_read_limit);
+
+/**
+ * @brief Find the offset of the column chunk with the given schema index in the specified row group
+ *
+ * @note For mismatched schemas, `schema_idx` must be pre-mapped to the row group's source using
+ * `map_schema_index`.
+ *
+ * @param row_group Row group
+ * @param schema_idx Schema index, already mapped to the row group's source
+ * @param cached_offset Offset from a previous lookup
+ * @return Offset of the matching column chunk
+ */
+[[nodiscard]] size_type find_colchunk_iter_offset(
+  RowGroup const& row_group,
+  size_type schema_idx,
+  std::optional<size_type> cached_offset = std::nullopt);
+
+/**
  * @brief Class for parsing dataset metadata
  */
 struct metadata : public FileMetaData {
@@ -133,10 +206,37 @@ struct metadata : public FileMetaData {
   metadata& operator=(metadata&& other)      = default;
   ~metadata();
 
-  void setup_page_index(cudf::host_span<uint8_t const> page_index_bytes, int64_t min_offset);
+  /**
+   * @brief Computes the byte range of the page index, or an empty range if
+   *  it is not available or already set up
+   *
+   * @throws std::overflow_error if the byte ranges overflow int64_t
+   */
+  [[nodiscard]] text::byte_range_info page_index_byte_range() const;
+
+  /**
+   * @brief Parses column and offset indexes from the page index bytes starting at `min_offset`
+   */
+  void setup_page_index(std::span<uint8_t const> page_index_bytes, int64_t min_offset);
+
+  /**
+   * @brief Returns whether the page index has been set up
+   */
+  [[nodiscard]] bool is_page_index_setup() const { return is_page_index_setup_; }
 
  protected:
   void sanitize_schema();
+
+  /**
+   * @brief Decodes the arrow:schema from the key value metadata, if any, and sets the arrow types
+   * of the corresponding schema elements
+   *
+   * Resets all previously set arrow types first so it is safe to call more than once.
+   */
+  void apply_arrow_schema();
+
+ private:
+  bool is_page_index_setup_ = false;
 };
 
 /**
@@ -155,11 +255,55 @@ struct surviving_row_group_metrics {
   std::optional<size_type> after_bloom_filter;  // number of surviving row groups after bloom filter
 };
 
+/**
+ * @brief Column selection mode
+ */
+enum class column_selection_mode : uint8_t {
+  NONE        = 0,  // No column selection
+  BY_NAME     = 1,  // Select columns by name
+  BY_INDEX    = 2,  // Select columns by top-levelindex
+  BY_FIELD_ID = 3,  // Select columns by field ID
+};
+
+/**
+ * @brief Bundle of column selection parameters
+ */
+struct column_selection_options {
+  // Column selection mode
+  column_selection_mode selection_mode = column_selection_mode::NONE;
+  // Whether to always include the PANDAS index column(s)
+  bool include_index = false;
+  // Type conversion parameter: convert strings to categorical columns
+  bool strings_to_categorical = false;
+  // Whether to ignore non-existent projected columns
+  bool ignore_missing_columns = false;
+  // Type conversion parameter for timestamp columns
+  type_id timestamp_type_id = type_id::EMPTY;
+  // Type conversion parameter for decimal columns
+  type_id decimal_type_id = type_id::EMPTY;
+  // Whether column name matching is case sensitive
+  bool case_sensitive_names = true;
+};
+
+/**
+ * @brief Parses and validates a Parquet `BloomFilterHeader` from the front of `bytes`
+ *
+ * @param bytes Host bytes starting at the beginning of a bloom filter (header followed by bitset)
+ *
+ * @return A pair of the bloom filter header size and the bitset size in bytes, or `std::nullopt`
+ * if the header is missing or unsupported
+ */
+[[nodiscard]] std::optional<std::pair<int64_t, std::size_t>> parse_bloom_filter_header(
+  host_span<uint8_t const> bytes);
+
 class aggregate_reader_metadata {
  protected:
-  std::vector<metadata> per_file_metadata;
+  // Per-file metadata may be shared with other aggregates, e.g. hybrid scan metadata handles
+  std::vector<std::shared_ptr<metadata>> per_file_metadata;
   std::vector<std::unordered_map<std::string, std::string>> keyval_maps;
   std::vector<std::unordered_map<int32_t, int32_t>> schema_idx_maps;
+  std::unordered_set<int32_t> nullable_across_sources;
+  bool use_arrow_schema = false;  ///< Whether to use the arrow:schema types of the sources
 
   int64_t num_rows;
   size_type num_row_groups;
@@ -167,8 +311,8 @@ class aggregate_reader_metadata {
   /**
    * @brief Create a metadata object from each element in the source vector
    */
-  static std::vector<metadata> metadatas_from_sources(
-    host_span<std::unique_ptr<datasource> const> sources, bool read_page_indexes = true);
+  static std::vector<std::shared_ptr<metadata>> metadatas_from_sources(
+    std::span<std::unique_ptr<datasource> const> sources, bool read_page_indexes = true);
 
   /**
    * @brief Collect the keyvalue maps from each per-file metadata object into a vector of maps.
@@ -190,23 +334,13 @@ class aggregate_reader_metadata {
     bool has_cols_from_mismatched_srcs) const;
 
   /**
-   * @brief Decodes and constructs the arrow schema from the ARROW_SCHEMA_KEY IPC message
-   * in key value metadata section of Parquet file footer
+   * @brief Records a schema index as nullable if the corresponding field is nullable in another
+   * source
+   *
+   * @param schema_idx Schema index in the zeroth source
+   * @param src Corresponding SchemaElement in another source
    */
-  [[nodiscard]] arrow_schema_data_types collect_arrow_schema() const;
-
-  /**
-   * @brief Co-walks the collected arrow and Parquet schema, updates
-   * dtypes and destroys the no longer needed arrow schema object(s).
-   */
-  void apply_arrow_schema();
-
-  /**
-   * @brief Decode an arrow:IPC message and returns an optional string_view of
-   * its metadata header
-   */
-  [[nodiscard]] std::optional<std::string_view> decode_ipc_message(
-    std::string_view const serialized_message) const;
+  void propagate_optional_field(int schema_idx, SchemaElement const& src);
 
   /**
    * @brief Sums up the number of rows of each source
@@ -227,11 +361,6 @@ class aggregate_reader_metadata {
   void column_info_for_row_group(row_group_info& rg_info, size_t chunk_start_row) const;
 
   /**
-   * @brief Returns the required alignment for bloom filter buffers
-   */
-  [[nodiscard]] size_t get_bloom_filter_alignment() const;
-
-  /**
    * @brief Reads bloom filter bitsets for the specified columns from the given lists of row
    * groups.
    *
@@ -240,30 +369,28 @@ class aggregate_reader_metadata {
    * @param column_schemas Schema indices of columns whose bloom filters will be read
    * @param num_row_groups Number of row groups in the file
    * @param stream CUDA stream used for device memory operations and kernel launches
-   * @param aligned_mr Aligned device memory resource to allocate bloom filter buffers
+   * @param mr Device memory resource used to allocate bloom filter buffers
    *
-   * @return A flattened list of bloom filter bitset device buffers for each predicate column across
-   * row group
+   * @return A pair of the device buffers backing the bloom filter bitsets and a flattened,
+   * per-chunk list of bitset device spans (empty spans for chunks without a bloom filter)
    */
-  [[nodiscard]] std::vector<rmm::device_buffer> read_bloom_filters(
-    host_span<std::unique_ptr<datasource> const> sources,
-    host_span<std::vector<size_type> const> row_group_indices,
-    host_span<int const> column_schemas,
-    size_type num_row_groups,
-    rmm::cuda_stream_view stream,
-    rmm::device_async_resource_ref aligned_mr) const;
+  [[nodiscard]] std::pair<std::vector<cuda::device_buffer<uint8_t>>,
+                          std::vector<cudf::device_span<cuda::std::byte const>>>
+  read_bloom_filters(std::span<std::unique_ptr<datasource> const> sources,
+                     std::span<std::vector<size_type> const> row_group_indices,
+                     std::span<int const> column_schemas,
+                     size_type num_row_groups,
+                     cuda::stream_ref stream,
+                     cudf::memory_resources mr) const;
 
   /**
    * @brief Collects Parquet types for the columns with the specified schema indices
    *
-   * @param row_group_indices Lists of row groups, once per source
    * @param column_schemas Schema indices of columns whose types will be collected
    *
    * @return A list of parquet types for the columns matching the provided schema indices
    */
-  [[nodiscard]] std::vector<Type> get_parquet_types(
-    host_span<std::vector<size_type> const> row_group_indices,
-    host_span<int const> column_schemas) const;
+  [[nodiscard]] std::vector<Type> get_parquet_types(std::span<int const> column_schemas) const;
 
   /**
    * @brief Filters the row groups using row bounds (`skip_rows` and `num_rows`)
@@ -280,7 +407,7 @@ class aggregate_reader_metadata {
                            std::vector<std::vector<size_type>>,
                            std::vector<std::vector<size_t>>,
                            std::vector<std::vector<size_t>>>
-  apply_row_bounds_filter(cudf::host_span<std::vector<size_type> const> input_row_group_indices,
+  apply_row_bounds_filter(std::span<std::vector<size_type> const> input_row_group_indices,
                           int64_t rows_to_skip,
                           int64_t rows_to_read) const;
 
@@ -300,9 +427,44 @@ class aggregate_reader_metadata {
    * @return A vector of surviving row group indices
    */
   [[nodiscard]] std::vector<std::vector<size_type>> apply_byte_bounds_filter(
-    host_span<std::vector<size_type> const> input_row_group_indices,
+    std::span<std::vector<size_type> const> input_row_group_indices,
     size_t bytes_to_skip,
     std::optional<size_t> const& bytes_to_read) const;
+
+ private:
+  /**
+   * @brief Probe whether any filter column carries usable row-group statistics
+   *
+   * Returns true iff at least one column chunk referenced by `filter_column_schemas` in the first
+   * selected row group of any source carries any of `min` / `max` / `min_value` / `max_value` /
+   * `null_count`. Inspecting one row group per source is sufficient; see
+   * https://github.com/NVIDIA/cudf/pull/22664#issuecomment-4557500237.
+   *
+   * @param input_row_group_indices Selected row group indices, one vector per source
+   * @param filter_column_schemas Zeroth-source schema indices of the columns referenced by the
+   *        filter
+   * @return True if any filter column carries row-group statistics
+   */
+  [[nodiscard]] bool any_row_group_stats_available(
+    std::span<std::vector<size_type> const> input_row_group_indices,
+    std::span<int const> filter_column_schemas) const;
+
+ protected:
+  /**
+   * @brief Computes a boolean mask indicating if an output column's bloom filters cannot be queried
+   * with a literal of its output type
+   *
+   * A column is flagged if, in any source, it is a timestamp whose Parquet logical type requires
+   * rescaling to the output clock rate, or a decimal whose physical values may be wider than its
+   * output storage type.
+   *
+   * @param output_dtypes Output column data types
+   * @param output_column_schemas Output column schema indices
+   *
+   * @return Boolean vector indicating if the output column cannot use bloom filters
+   */
+  [[nodiscard]] thrust::host_vector<bool> calc_bloom_hash_mismatch_mask(
+    std::span<data_type const> output_dtypes, std::span<int const> output_column_schemas) const;
 
   /**
    * @brief Filters the row groups using stats filter
@@ -313,40 +475,46 @@ class aggregate_reader_metadata {
    * @param output_column_schemas schema indices of output columns
    * @param filter AST expression to filter row groups based on bloom filter membership
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
    *
    * @return Surviving row group indices if any of them are filtered.
    */
   [[nodiscard]] std::optional<std::vector<std::vector<size_type>>> apply_stats_filters(
-    host_span<std::vector<size_type> const> input_row_group_indices,
+    std::span<std::vector<size_type> const> input_row_group_indices,
     size_type total_row_groups,
-    host_span<data_type const> output_dtypes,
-    host_span<int const> output_column_schemas,
+    std::span<data_type const> output_dtypes,
+    std::span<int const> output_column_schemas,
     std::reference_wrapper<ast::expression const> filter,
-    rmm::cuda_stream_view stream) const;
+    cuda::stream_ref stream,
+    cudf::memory_resources mr) const;
 
   /**
    * @brief Filters the row groups using bloom filters
    *
    * @param bloom_filter_data Device spans of bloom filter data for each input row group
    * @param input_row_group_indices Lists of input row groups, one per source
-   * @param literals Lists of equality literals, one per each input row group
+   * @param literals Lists of equality literals, one per output column
+   * @param operators Lists of comparison operators for `literals`, one per output column
    * @param total_row_groups Total number of row groups in `input_row_group_indices`
    * @param output_dtypes Datatypes of output columns
    * @param bloom_filter_col_schemas Schema indices of bloom filter columns only
    * @param filter AST expression to filter row groups based on bloom filter membership
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
    *
    * @return Surviving row group indices if any of them are filtered.
    */
   [[nodiscard]] std::optional<std::vector<std::vector<size_type>>> apply_bloom_filters(
-    cudf::host_span<cudf::device_span<cuda::std::byte const> const> bloom_filter_data,
-    host_span<std::vector<size_type> const> input_row_group_indices,
-    host_span<std::vector<ast::literal*> const> literals,
+    std::span<cudf::device_span<cuda::std::byte const> const> bloom_filter_data,
+    std::span<std::vector<size_type> const> input_row_group_indices,
+    std::span<std::vector<ast::literal*> const> literals,
+    std::span<std::vector<ast::ast_operator> const> operators,
     size_type total_row_groups,
-    host_span<data_type const> output_dtypes,
-    host_span<int const> bloom_filter_col_schemas,
+    std::span<data_type const> output_dtypes,
+    std::span<int const> bloom_filter_col_schemas,
     std::reference_wrapper<ast::expression const> filter,
-    rmm::cuda_stream_view stream) const;
+    cuda::stream_ref stream,
+    cudf::memory_resources mr) const;
 
   /**
    * @brief Initialize the internal variables
@@ -354,7 +522,7 @@ class aggregate_reader_metadata {
   void initialize_internals(bool use_arrow_schema, bool has_cols_from_mismatched_srcs);
 
  public:
-  aggregate_reader_metadata(host_span<std::unique_ptr<datasource> const> sources,
+  aggregate_reader_metadata(std::span<std::unique_ptr<datasource> const> sources,
                             bool use_arrow_schema,
                             bool has_cols_from_mismatched_srcs,
                             bool read_page_indexes = true);
@@ -363,21 +531,71 @@ class aggregate_reader_metadata {
                             bool use_arrow_schema,
                             bool has_cols_from_mismatched_srcs);
 
+  /**
+   * @brief Constructor from per-file metadata that may be shared with other aggregates
+   *
+   * The per-file metadata is neither copied nor modified, so it can be shared by aggregates built
+   * concurrently with different options.
+   *
+   * @throws std::invalid_argument if no sources are provided
+   *
+   * @param parquet_metadatas Per-file metadata, one per source
+   * @param use_arrow_schema Whether to use Arrow schema
+   * @param has_cols_from_mismatched_srcs Whether to have columns from mismatched sources
+   */
+  aggregate_reader_metadata(std::vector<std::shared_ptr<metadata>>&& parquet_metadatas,
+                            bool use_arrow_schema,
+                            bool has_cols_from_mismatched_srcs);
+
   aggregate_reader_metadata(aggregate_reader_metadata const&)            = delete;
   aggregate_reader_metadata& operator=(aggregate_reader_metadata const&) = delete;
   aggregate_reader_metadata(aggregate_reader_metadata&&)                 = default;
   aggregate_reader_metadata& operator=(aggregate_reader_metadata&&)      = default;
 
+  /**
+   * @brief Get the row group object
+   *
+   * @param row_group_index Index of the row group
+   * @param src_idx Index of the source to get the row group from
+   * @return Const reference to the row group object
+   */
   [[nodiscard]] RowGroup const& get_row_group(size_type row_group_index, size_type src_idx) const;
 
   /**
-   * @brief Get Parquet file metadatas
+   * @brief Computes row group size information over selected columns
    *
-   * @return Parquet file metadatas
+   * When `input_columns` is specified, computes the compressed size and maximum leaf value count
+   * over only those columns. Otherwise, over all columns in the row group.
+   *
+   * @param row_group_index Index of the row group within its source
+   * @param src_idx Index of the input source
+   * @param input_columns Optional selected leaf columns
+   * @return Row group size information
    */
-  [[nodiscard]] std::vector<FileMetaData> get_parquet_metadatas() const
+  [[nodiscard]] row_group_size_info get_row_group_size_info(
+    size_type row_group_index,
+    size_type src_idx,
+    std::optional<std::span<input_column_info const>> input_columns) const;
+
+  /**
+   * @brief Check if all row groups have an offset index
+   *
+   * @param row_groups Span of row group objects
+   * @param input_columns Span of input column objects
+   * @return True if all row groups have an offset index
+   */
+  [[nodiscard]] bool has_offset_index(std::span<row_group_info const> row_groups,
+                                      std::span<input_column_info const> input_columns) const;
+
+  /**
+   * @brief Get the Parquet file metadata of all sources without copying it
+   *
+   * @return Shared Parquet file metadata, one per source
+   */
+  [[nodiscard]] std::vector<std::shared_ptr<FileMetaData const>> get_parquet_metadatas() const
   {
-    return std::vector<FileMetaData>{per_file_metadata.begin(), per_file_metadata.end()};
+    return std::vector<std::shared_ptr<FileMetaData const>>(per_file_metadata.begin(),
+                                                            per_file_metadata.end());
   }
 
   /**
@@ -419,6 +637,19 @@ class aggregate_reader_metadata {
     const;
 
   /**
+   * @brief Decodes min/max statistics for selected column chunks.
+   *
+   * @param column_names Dotted leaf-column paths to decode statistics for
+   * @param stream CUDA stream used for device memory operations
+   * @param mr Device memory resource to use for device memory allocation
+   * @return Table of row-group identifiers and decoded min/max bounds
+   */
+  [[nodiscard]] std::unique_ptr<table> read_column_chunk_bounds(
+    std::span<std::string const> column_names,
+    cuda::stream_ref stream,
+    cudf::memory_resources mr) const;
+
+  /**
    * @brief Get total number of rows across all files
    *
    * @return Total number of rows across all files
@@ -433,6 +664,13 @@ class aggregate_reader_metadata {
   [[nodiscard]] auto get_num_row_groups() const { return num_row_groups; }
 
   /**
+   * @brief Get total number of sources
+   *
+   * @return Total number of sources
+   */
+  [[nodiscard]] auto get_num_sources() const { return per_file_metadata.size(); }
+
+  /**
    * @brief Get the number of row groups per file
    *
    * @return Number of row groups per file
@@ -440,7 +678,17 @@ class aggregate_reader_metadata {
   [[nodiscard]] std::vector<size_type> get_num_row_groups_per_file() const;
 
   /**
+   * @brief Computes file-local row group row offsets for the specified source
+   *
+   * @param src_idx The source (per_file_metadata) index
+   * @return Vector of file-local row group row offsets
+   */
+  [[nodiscard]] std::vector<size_t> compute_source_row_group_offsets(size_type src_idx) const;
+
+  /**
    * @brief Checks if a schema index from 0th source is mapped to the specified file index
+   *
+   * @note Only columns selected by `select_columns` are mapped.
    *
    * @param schema_idx The index of the SchemaElement in the zeroth file.
    * @param pfm_idx The index of the file (per_file_metadata) to check mappings for.
@@ -452,12 +700,56 @@ class aggregate_reader_metadata {
   /**
    * @brief Maps schema index from 0th source file to the specified file index
    *
+   * @note Only columns selected by `select_columns` are mapped.
+   *
+   * @throws std::out_of_range if `schema_idx` is not mapped to `pfm_idx`
+   *
    * @param schema_idx The index of the SchemaElement in the zeroth file.
    * @param pfm_idx The index of the file (per_file_metadata) to map the schema_idx to.
    *
    * @return Mapped schema index
    */
   [[nodiscard]] int map_schema_index(int schema_idx, int pfm_idx) const;
+
+  /**
+   * @brief Maps schema index from 0th source file to every source file
+   *
+   * @note Only columns selected by `select_columns` are mapped.
+   *
+   * @throws std::out_of_range if `schema_idx` is not mapped to some source
+   *
+   * @param schema_idx The index of the SchemaElement in the zeroth file.
+   *
+   * @return Mapped schema indices, one per source
+   */
+  [[nodiscard]] std::vector<int> map_schema_index_to_sources(int schema_idx) const;
+
+  /**
+   * @brief Checks if a field that is REQUIRED in the zeroth source is nullable in another source
+   *
+   * @note Only columns selected by `select_columns` are tracked.
+   *
+   * @param schema_idx The index of the SchemaElement in the zeroth file.
+   *
+   * @return True if the field is nullable in a source other than the zeroth one
+   */
+  [[nodiscard]] bool is_nullable_across_sources(int schema_idx) const
+  {
+    return nullable_across_sources.contains(schema_idx);
+  }
+
+  /**
+   * @brief Checks if a schema element is a binary BYTE_ARRAY leaf of a logical group, i.e. the
+   * `inline` child of a valid FILE group or the `metadata` / `value` child of a VARIANT group
+   *
+   * Such leaves are always read as `list<uint8>` and are never converted to categories.
+   *
+   * @param schema_idx The index of the SchemaElement in the pfm_idx'th file
+   * @param pfm_idx The index of the per_file_metadata, default = 0 if not specified
+   *
+   * @return True if the schema element is a binary leaf of a logical group
+   */
+  [[nodiscard]] bool is_binary_leaf(int schema_idx, int pfm_idx = 0) const;
 
   /**
    * @brief Extracts the schema_idx'th SchemaElement from the pfm_idx'th file
@@ -474,7 +766,18 @@ class aggregate_reader_metadata {
       schema_idx >= 0 and pfm_idx >= 0 and std::cmp_less(pfm_idx, per_file_metadata.size()),
       "Parquet reader encountered an invalid schema_idx or pfm_idx",
       std::out_of_range);
-    return per_file_metadata[pfm_idx].schema[schema_idx];
+    return per_file_metadata[pfm_idx]->schema[schema_idx];
+  }
+
+  /**
+   * @brief Returns the arrow:schema type of a column, if any and if arrow:schema is in use
+   *
+   * @param schema_idx Schema index in the `pfm_idx`th source
+   * @param pfm_idx Source index
+   */
+  [[nodiscard]] std::optional<type_id> arrow_type(int schema_idx, int pfm_idx = 0) const
+  {
+    return use_arrow_schema ? get_schema(schema_idx, pfm_idx).arrow_type : std::nullopt;
   }
 
   [[nodiscard]] auto const& get_schema_tree(int pfm_idx = 0) const
@@ -482,7 +785,7 @@ class aggregate_reader_metadata {
     CUDF_EXPECTS(pfm_idx >= 0 and std::cmp_less(pfm_idx, per_file_metadata.size()),
                  "Parquet reader encountered an invalid pfm_idx",
                  std::out_of_range);
-    return per_file_metadata[pfm_idx].schema;
+    return per_file_metadata[pfm_idx]->schema;
   }
 
   [[nodiscard]] auto const& get_key_value_metadata() const& { return keyval_maps; }
@@ -500,8 +803,8 @@ class aggregate_reader_metadata {
    */
   [[nodiscard]] inline int get_output_nesting_depth(int schema_index) const
   {
-    auto& pfm = per_file_metadata[0];
-    int depth = 0;
+    auto const& pfm = *per_file_metadata[0];
+    int depth       = 0;
 
     // walk upwards, skipping repeated fields
     while (schema_index > 0) {
@@ -534,18 +837,6 @@ class aggregate_reader_metadata {
   [[nodiscard]] std::vector<std::string> get_pandas_index_names() const;
 
   /**
-   * @brief Computes the compressed and total size, the number of rows, and the maximum number of
-   * leaf values in the specified row group
-   *
-   * @param row_group The row group
-   *
-   * @return A tuple of row group compressed size, total size, number of rows, and maximum leaf
-   * values
-   */
-  [[nodiscard]] std::tuple<size_t, size_t, size_t, size_t> get_row_group_properties(
-    RowGroup const& rg) const;
-
-  /**
    * @brief Filters the row groups using stats and bloom filters based on predicate filter
    *
    * @param sources Lists of input datasources
@@ -560,13 +851,13 @@ class aggregate_reader_metadata {
    */
   [[nodiscard]] std::pair<std::optional<std::vector<std::vector<size_type>>>,
                           surviving_row_group_metrics>
-  filter_row_groups(host_span<std::unique_ptr<datasource> const> sources,
-                    host_span<std::vector<size_type> const> input_row_group_indices,
+  filter_row_groups(std::span<std::unique_ptr<datasource> const> sources,
+                    std::span<std::vector<size_type> const> input_row_group_indices,
                     size_type total_row_groups,
-                    host_span<data_type const> output_dtypes,
-                    host_span<int const> output_column_schemas,
+                    std::span<data_type const> output_dtypes,
+                    std::span<int const> output_column_schemas,
                     std::reference_wrapper<ast::expression const> filter,
-                    rmm::cuda_stream_view stream) const;
+                    cuda::stream_ref stream) const;
 
   /**
    * @brief Filters and reduces down to a selection of row groups
@@ -594,28 +885,27 @@ class aggregate_reader_metadata {
                            std::vector<size_t>,
                            size_type,
                            surviving_row_group_metrics>
-  select_row_groups(host_span<std::unique_ptr<datasource> const> sources,
-                    host_span<std::vector<size_type> const> row_group_indices,
+  select_row_groups(std::span<std::unique_ptr<datasource> const> sources,
+                    std::span<std::vector<size_type> const> row_group_indices,
                     int64_t row_start,
                     std::optional<int64_t> const& row_count,
                     size_t start_byte,
                     std::optional<size_t> const& byte_count,
-                    host_span<data_type const> output_dtypes,
-                    host_span<int const> output_column_schemas,
+                    std::span<data_type const> output_dtypes,
+                    std::span<int const> output_column_schemas,
                     std::optional<std::reference_wrapper<ast::expression const>> filter,
-                    rmm::cuda_stream_view stream) const;
+                    cuda::stream_ref stream) const;
 
   /**
    * @brief Filters and reduces down to a selection of columns
    *
+   * @note Not thread-safe. Builds the cross-source schema index mappings and the set of fields
+   * nullable across sources, which are shared by every reader using this metadata object.
+   *
    * @param use_names List of paths of column names to select; `nullopt` if user did not select
    * columns to read
    * @param filter_columns_names List of paths of column names that are present only in filter
-   * @param include_index Whether to always include the PANDAS index column(s)
-   * @param strings_to_categorical Type conversion parameter
-   * @param ignore_missing_columns Whether to ignore non-existent projected columns
-   * @param timestamp_type_id Type conversion parameter
-   * @param decimal_type_id Type conversion parameter
+   * @param selection_options Column selection options
    *
    * @return input column information, output column buffers, list of output column schema
    * indices
@@ -625,12 +915,7 @@ class aggregate_reader_metadata {
                            std::vector<size_type>>
   select_columns(std::optional<std::vector<std::string>> const& use_names,
                  std::optional<std::vector<std::string>> const& filter_columns_names,
-                 bool include_index,
-                 bool strings_to_categorical,
-                 bool ignore_missing_columns,
-                 type_id timestamp_type_id,
-                 type_id decimal_type_id,
-                 bool case_sensitive_names);
+                 column_selection_options const& selection_options);
 };
 
 }  // namespace cudf::io::parquet::detail

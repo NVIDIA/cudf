@@ -1,13 +1,14 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
 
 #include <cudf/column/column_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream>
 
 namespace cudf {
 namespace detail {
@@ -33,8 +34,8 @@ bool is_radix_sortable(column_view const& column);
  */
 std::unique_ptr<column> sort_radix(column_view const& input,
                                    bool ascending,
-                                   rmm::cuda_stream_view stream,
-                                   rmm::device_async_resource_ref mr);
+                                   cuda::stream_ref stream,
+                                   cudf::memory_resources mr);
 
 /**
  * @brief Sort a column using radix sort
@@ -45,10 +46,12 @@ std::unique_ptr<column> sort_radix(column_view const& input,
  * @param indices The indices to return
  * @param ascending The sort order
  * @param stream The CUDA stream to use
+ * @param mr Memory resources; only the temporary resource is used
  */
 void sorted_order_radix(column_view const& input,
                         mutable_column_view& indices,
                         bool ascending,
-                        rmm::cuda_stream_view stream);
+                        cuda::stream_ref stream,
+                        cudf::memory_resources mr);
 }  // namespace detail
 }  // namespace cudf

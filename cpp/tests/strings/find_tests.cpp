@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -9,11 +9,18 @@
 #include <cudf_test/iterator_utilities.hpp>
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/attributes.hpp>
 #include <cudf/strings/find.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 
+#include <cuda/iterator>
+
+#include <algorithm>
+#include <numeric>
+#include <random>
+#include <string>
 #include <vector>
 
 struct StringsFindTest : public cudf::test::BaseFixture {};
@@ -171,6 +178,114 @@ TEST_F(StringsFindTest, FindLongStrings)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 }
 
+TEST_F(StringsFindTest, FindBytes)
+{
+  cudf::test::strings_column_wrapper input({"ÄbÇ", "日本b", "abc", "x", "", "ÄbÇb", ""},
+                                           {true, true, true, true, true, true, false});
+  auto view = cudf::strings_column_view(input);
+
+  auto results  = cudf::strings::find_bytes(view, cudf::string_scalar("b"));
+  auto expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+    {2, 6, 1, -1, -1, 2, -1}, {true, true, true, true, true, true, false});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+
+  results  = cudf::strings::rfind_bytes(view, cudf::string_scalar("b"));
+  expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+    {2, 6, 1, -1, -1, 5, -1}, {true, true, true, true, true, true, false});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+
+  // a multi-byte target
+  results  = cudf::strings::find_bytes(view, cudf::string_scalar("Ç"));
+  expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+    {3, -1, -1, -1, -1, 3, -1}, {true, true, true, true, true, true, false});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+
+  // start and stop are byte offsets too
+  results  = cudf::strings::find_bytes(view, cudf::string_scalar("b"), 3);
+  expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+    {-1, 6, -1, -1, -1, 5, -1}, {true, true, true, true, true, true, false});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+  results  = cudf::strings::rfind_bytes(view, cudf::string_scalar("b"), 0, 5);
+  expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+    {2, -1, 1, -1, -1, 2, -1}, {true, true, true, true, true, true, false});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+
+  // empty target
+  results  = cudf::strings::find_bytes(view, cudf::string_scalar(""), 1);
+  expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+    {1, 1, 1, 1, -1, 1, -1}, {true, true, true, true, true, true, false});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+  results  = cudf::strings::rfind_bytes(view, cudf::string_scalar(""));
+  expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+    {5, 7, 3, 1, 0, 6, -1}, {true, true, true, true, true, true, false});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+}
+
+namespace {
+/**
+ * @brief Host reference for find_bytes/rfind_bytes: std::string positions are byte offsets
+ */
+cudf::size_type find_bytes_reference(
+  std::string const& str, std::string const& tgt, int start, int stop, bool forward)
+{
+  auto const size = static_cast<int>(str.size());
+  auto const end  = (stop < 0 || stop > size) ? size : stop;
+  if (start + static_cast<int>(tgt.size()) > end) { return -1; }
+  auto const range = str.substr(0, end);
+  auto const pos   = forward ? range.find(tgt, start) : range.rfind(tgt);
+  return (pos == std::string::npos || static_cast<int>(pos) < start)
+           ? -1
+           : static_cast<cudf::size_type>(pos);
+}
+}  // namespace
+
+TEST_F(StringsFindTest, FindBytesReference)
+{
+  // Short rows use the thread-per-row path and long rows the warp-per-row path
+  std::vector<std::string> const pieces{"a", "b", "é", "日本", "ab", "𝞃", " ", "xyz"};
+  // 1-byte, multi-character, spanning ASCII and multibyte, and 4-byte character targets
+  std::vector<std::string> const targets{"b", "日本", "bé", "𝞃 "};
+  std::mt19937 rng(17);
+  for (auto row_pieces : {4, 120}) {
+    std::vector<std::string> h_strings;
+    for (int i = 0; i < 40; ++i) {
+      std::string str;
+      auto const count = std::uniform_int_distribution<int>(0, row_pieces)(rng);
+      for (int j = 0; j < count; ++j) {
+        str += pieces[std::uniform_int_distribution<std::size_t>(0, pieces.size() - 1)(rng)];
+      }
+      h_strings.push_back(str);
+    }
+    cudf::test::strings_column_wrapper input(h_strings.begin(), h_strings.end());
+    auto view = cudf::strings_column_view(input);
+
+    for (auto const& tgt : targets) {
+      // start 1 is often inside a multibyte character and 40 is past the end of short rows;
+      // stop 10 cuts short rows and 200 cuts most long rows
+      for (auto start : {0, 1, 40}) {
+        for (auto stop : {-1, 10, 200}) {
+          if (stop >= 0 && start > stop) { continue; }
+          for (auto forward : {true, false}) {
+            std::vector<cudf::size_type> h_expected;
+            for (auto const& str : h_strings) {
+              h_expected.push_back(find_bytes_reference(str, tgt, start, stop, forward));
+            }
+            auto expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+              h_expected.begin(), h_expected.end());
+            auto const target = cudf::string_scalar(tgt);
+            auto results      = forward ? cudf::strings::find_bytes(view, target, start, stop)
+                                        : cudf::strings::rfind_bytes(view, target, start, stop);
+            SCOPED_TRACE("target='" + tgt + "' start=" + std::to_string(start) +
+                         " stop=" + std::to_string(stop) + " forward=" + std::to_string(forward) +
+                         " row_pieces=" + std::to_string(row_pieces));
+            CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST_F(StringsFindTest, Contains)
 {
   cudf::test::strings_column_wrapper strings(
@@ -228,6 +343,109 @@ TEST_F(StringsFindTest, ContainsLongStrings)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 }
 
+TEST_F(StringsFindTest, ContainsMixedLengths)
+{
+  // Row lengths from 0 bytes to 70 KB with the target at the start, middle or end of a row,
+  // a near miss, and targets placed around every 4 KiB boundary of the longer rows.
+  auto const target = std::string("0987 5W43");
+  auto const tsize  = static_cast<int>(target.size());
+  std::vector<std::string> data;
+  std::vector<bool> valid;
+  std::vector<bool> expected;
+  auto add = [&](std::string row, bool is_valid) {
+    expected.push_back(is_valid && row.find(target) != std::string::npos);
+    data.push_back(std::move(row));
+    valid.push_back(is_valid);
+  };
+  auto with_target = [&](std::string row, int pos) {
+    row.replace(pos, tsize, target);
+    return row;
+  };
+  for (int len : {0,    1,    5,    8,    9,    10,   16,   17,    31,    32,    33,    63,   64,
+                  65,   100,  127,  128,  129,  255,  256,  257,   511,   512,   1000,  1024, 2047,
+                  2048, 4095, 4096, 4097, 8191, 8192, 8193, 12000, 12288, 16384, 40000, 70000}) {
+    auto const filler = std::string(len, 'x');
+    add(filler, true);
+    add(filler, false);
+    if (len < tsize) { continue; }
+    add(with_target(filler, 0), true);
+    add(with_target(filler, (len - tsize) / 2), true);
+    add(with_target(filler, len - tsize), true);
+    // near miss: all but the last byte of the target
+    auto near_miss = filler;
+    near_miss.replace(0, tsize - 1, target.substr(0, tsize - 1));
+    add(near_miss, true);
+    for (int boundary = 4096; boundary < len; boundary += 4096) {
+      for (int pos : {boundary - tsize, boundary - 4, boundary}) {  // ends at, straddles, starts at
+        if (pos + tsize <= len) { add(with_target(filler, pos), true); }
+      }
+    }
+  }
+  // shuffle so rows of different lengths are interleaved
+  std::vector<std::size_t> perm(data.size());
+  std::iota(perm.begin(), perm.end(), 0);
+  std::shuffle(perm.begin(), perm.end(), std::mt19937{42});
+  std::vector<std::string> sdata;
+  std::vector<bool> svalid;
+  std::vector<bool> sexpected;
+  for (auto i : perm) {
+    sdata.push_back(data[i]);
+    svalid.push_back(valid[i]);
+    sexpected.push_back(expected[i]);
+  }
+
+  auto const input = cudf::test::strings_column_wrapper(sdata.begin(), sdata.end(), svalid.begin());
+  auto const sv    = cudf::strings_column_view(input);
+  auto results     = cudf::strings::contains(sv, cudf::string_scalar(target));
+  auto exp_results = cudf::test::fixed_width_column_wrapper<bool>(
+    sexpected.begin(), sexpected.end(), svalid.begin());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, exp_results);
+
+  // sliced input
+  auto const size   = static_cast<cudf::size_type>(sdata.size());
+  auto const sliced = cudf::slice(input, {7, size - 5}).front();
+  results = cudf::strings::contains(cudf::strings_column_view(sliced), cudf::string_scalar(target));
+  exp_results = cudf::test::fixed_width_column_wrapper<bool>(
+    sexpected.begin() + 7, sexpected.end() - 5, svalid.begin() + 7);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, exp_results);
+
+  // empty target: every valid row contains it
+  results             = cudf::strings::contains(sv, cudf::string_scalar(""));
+  auto const all_true = std::vector<bool>(sdata.size(), true);
+  exp_results =
+    cudf::test::fixed_width_column_wrapper<bool>(all_true.begin(), all_true.end(), svalid.begin());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, exp_results);
+}
+
+TEST_F(StringsFindTest, ContainsManyRows)
+{
+  // 20K rows of random lengths, a few longer than 8 KB. The filler often matches the first
+  // byte of the target but never the whole target.
+  auto const target = std::string("Zq");
+  std::mt19937 rng(7);
+  std::uniform_int_distribution<int> len_dist(0, 600);
+  std::uniform_int_distribution<int> char_dist(0, 2);
+  std::uniform_int_distribution<int> hit_dist(0, 3);
+  std::vector<std::string> data;
+  std::vector<bool> expected;
+  for (int i = 0; i < 20000; ++i) {
+    auto const len = (i % 997 == 0) ? 9000 + (i % 3000) : len_dist(rng);
+    std::string row(len, ' ');
+    std::generate(row.begin(), row.end(), [&] { return "Zab"[char_dist(rng)]; });
+    if (len >= 2 && hit_dist(rng) == 0) {
+      row.replace(std::uniform_int_distribution<int>(0, len - 2)(rng), 2, target);
+    }
+    expected.push_back(row.find(target) != std::string::npos);
+    data.push_back(std::move(row));
+  }
+  auto const input = cudf::test::strings_column_wrapper(data.begin(), data.end());
+  auto results =
+    cudf::strings::contains(cudf::strings_column_view(input), cudf::string_scalar(target));
+  auto const exp_results =
+    cudf::test::fixed_width_column_wrapper<bool>(expected.begin(), expected.end());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, exp_results);
+}
+
 TEST_F(StringsFindTest, StartsWith)
 {
   cudf::test::strings_column_wrapper strings({"Héllo", "thesé", "", "lease", "tést strings", ""},
@@ -258,9 +476,9 @@ TEST_F(StringsFindTest, StartsWith)
   {
     std::vector<char const*> h_targets{"éa", "th", "e", "ll", nullptr, ""};
     cudf::test::strings_column_wrapper targets(
-      h_targets.begin(),
-      h_targets.end(),
-      thrust::make_transform_iterator(h_targets.begin(), [](auto str) { return str != nullptr; }));
+      h_targets.begin(), h_targets.end(), cuda::transform_iterator(h_targets.begin(), [](auto str) {
+        return str != nullptr;
+      }));
 
     auto targets_view = cudf::strings_column_view(targets);
     cudf::test::fixed_width_column_wrapper<bool> expected({0, 1, 0, 0, 0, 1},
@@ -300,9 +518,9 @@ TEST_F(StringsFindTest, EndsWith)
   {
     std::vector<char const*> h_targets{"éa", "sé", "th", nullptr, "tést strings", ""};
     cudf::test::strings_column_wrapper targets(
-      h_targets.begin(),
-      h_targets.end(),
-      thrust::make_transform_iterator(h_targets.begin(), [](auto str) { return str != nullptr; }));
+      h_targets.begin(), h_targets.end(), cuda::transform_iterator(h_targets.begin(), [](auto str) {
+        return str != nullptr;
+      }));
 
     auto targets_view = cudf::strings_column_view(targets);
     cudf::test::fixed_width_column_wrapper<bool> expected({0, 1, 0, 0, 1, 1},
@@ -330,6 +548,8 @@ TEST_F(StringsFindTest, ZeroSizeStringsColumn)
   EXPECT_EQ(results->size(), 0);
   results = cudf::strings::ends_with(strings_view, strings_view);
   EXPECT_EQ(results->size(), 0);
+  results = cudf::strings::find(strings_view, strings_view);
+  EXPECT_EQ(results->size(), 0);
   results = cudf::strings::count(strings_view, cudf::string_scalar("é"));
   EXPECT_EQ(results->size(), 0);
 }
@@ -353,6 +573,30 @@ TEST_F(StringsFindTest, EmptyTarget)
     {0, 0, 0, 0, 0, 0}, {true, true, false, true, true, true});
   results = cudf::strings::find(strings_view, cudf::string_scalar(""));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_find);
+  // a targets column of only empty strings has no character data
+  cudf::test::strings_column_wrapper targets({"", "", "", "", "", ""});
+  results = cudf::strings::find(strings_view, cudf::strings_column_view(targets));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_find);
+  {
+    // rows longer than 64 bytes on average are searched warp-per-row
+    std::string utf8;  // 100 bytes, 50 characters
+    for (int i = 0; i < 50; ++i) {
+      utf8 += "é";
+    }
+    cudf::test::strings_column_wrapper long_strings({std::string(100, 'a'), utf8});
+    cudf::test::strings_column_wrapper long_targets({"", ""});
+    auto const long_view    = cudf::strings_column_view(long_strings);
+    auto const targets_view = cudf::strings_column_view(long_targets);
+    using expected_t        = cudf::test::fixed_width_column_wrapper<cudf::size_type>;
+    results                 = cudf::strings::find(long_view, targets_view);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_t({0, 0}));
+    results = cudf::strings::find(long_view, targets_view, 50);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_t({50, 50}));
+    results = cudf::strings::find(long_view, targets_view, 100);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_t({100, -1}));
+    results = cudf::strings::find(long_view, targets_view, 101);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_t({-1, -1}));
+  }
 
   auto expected_rfind = cudf::strings::count_characters(strings_view);
   results             = cudf::strings::rfind(strings_view, cudf::string_scalar(""));
@@ -426,10 +670,37 @@ TEST_F(StringsFindTest, AllNull)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_bool);
   results = cudf::strings::ends_with(strings_view, targets_view);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_bool);
+  results = cudf::strings::find(strings_view, targets_view);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_st);
   results = cudf::strings::find_instance(strings_view, cudf::string_scalar("e"), 0);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_st);
   results = cudf::strings::count(strings_view, cudf::string_scalar(""));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_st);
+}
+
+TEST_F(StringsFindTest, FindWithTargetsSliced)
+{
+  cudf::test::strings_column_wrapper strings({"Héllo", "", "", "lease"},
+                                             {true, false, false, true});
+  cudf::test::strings_column_wrapper targets({"é", "a", "e", "s"});
+  {
+    // the sliced input rows are all null while the parent column is not
+    auto const sliced_strings = cudf::slice(strings, {1, 3}).front();
+    auto const sliced_targets = cudf::slice(targets, {1, 3}).front();
+    cudf::test::fixed_width_column_wrapper<cudf::size_type> expected(
+      {0, 0}, cudf::test::iterators::all_nulls());
+    auto const results = cudf::strings::find(cudf::strings_column_view(sliced_strings),
+                                             cudf::strings_column_view(sliced_targets));
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+  }
+  {
+    auto const sliced_strings = cudf::slice(strings, {2, 4}).front();
+    auto const sliced_targets = cudf::slice(targets, {2, 4}).front();
+    cudf::test::fixed_width_column_wrapper<cudf::size_type> expected({0, 3}, {false, true});
+    auto const results = cudf::strings::find(cudf::strings_column_view(sliced_strings),
+                                             cudf::strings_column_view(sliced_targets));
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+  }
 }
 
 TEST_F(StringsFindTest, ErrorCheck)
@@ -445,6 +716,16 @@ TEST_F(StringsFindTest, ErrorCheck)
 
   EXPECT_THROW(cudf::strings::find(strings_view, cudf::string_scalar(""), 2, 1), cudf::logic_error);
   EXPECT_THROW(cudf::strings::rfind(strings_view, cudf::string_scalar(""), 2, 1),
+               cudf::logic_error);
+  EXPECT_THROW(cudf::strings::find_bytes(strings_view, cudf::string_scalar(""), 2, 1),
+               cudf::logic_error);
+  EXPECT_THROW(cudf::strings::rfind_bytes(strings_view, cudf::string_scalar(""), 2, 1),
+               cudf::logic_error);
+  EXPECT_THROW(cudf::strings::find_bytes(strings_view, cudf::string_scalar("1"), -1),
+               cudf::logic_error);
+  EXPECT_THROW(cudf::strings::find_bytes(strings_view, cudf::string_scalar("1"), 1, 0),
+               cudf::logic_error);
+  EXPECT_THROW(cudf::strings::rfind_bytes(strings_view, cudf::string_scalar("1"), 1, 0),
                cudf::logic_error);
   EXPECT_THROW(cudf::strings::find(strings_view, targets_view), cudf::logic_error);
   EXPECT_THROW(cudf::strings::find(strings_view, strings_view, -1), cudf::logic_error);

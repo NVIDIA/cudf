@@ -19,17 +19,23 @@ on:
         description: "JSON array of test names to run (discovers all tests if empty)"
         default: ""
 
+permissions: {}
+
 jobs:
   discover-sanitizer-tests:
     if: ${{ inputs.test_names == '' }}
     runs-on: linux-amd64-cpu4
+    permissions:
+      contents: read
     container:
-      image: rapidsai/ci-conda:26.06-latest
+      image: rapidsai/ci-conda:27.02-latest
     outputs:
       tests: ${{ steps.find-tests.outputs.tests }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
       - name: Discover test executables
         id: find-tests
         shell: bash
@@ -39,9 +45,11 @@ jobs:
     name: Run ${{ inputs.tool_name }} on ${{ matrix.test_name }}
     needs: discover-sanitizer-tests
     if: ${{ !cancelled() }}
-    runs-on: linux-amd64-gpu-l4-latest-1
+    runs-on: linux-amd64-gpu-rtxpro6000-latest-1
+    permissions:
+      contents: read
     container:
-      image: rapidsai/ci-conda:26.06-latest
+      image: rapidsai/ci-conda:27.02-latest
       options: --gpus all
     continue-on-error: true
     strategy:
@@ -50,7 +58,9 @@ jobs:
         test_name: ${{ fromJson(inputs.test_names || needs.discover-sanitizer-tests.outputs.tests) }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
       - name: Run compute-sanitizer ${{ inputs.tool_name }} on ${{ matrix.test_name }}
         shell: bash
         env:

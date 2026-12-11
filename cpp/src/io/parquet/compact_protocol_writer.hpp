@@ -1,19 +1,22 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2018-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
 #include <cudf/io/parquet_schema.hpp>
+#include <cudf/utilities/export.hpp>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
-namespace cudf::io::parquet::detail {
+namespace CUDF_EXPORT cudf {
+namespace io::parquet::detail {
 
 /**
  * @brief Class for parsing Parquet's Thrift Compact Protocol encoded metadata
@@ -30,7 +33,9 @@ class CompactProtocolWriter {
   size_t write(TimeType const&);
   size_t write(TimestampType const&);
   size_t write(IntType const&);
-  size_t write(LogicalType const&);
+  size_t write(VariantType const&);
+  size_t write(GeographyType const&);
+  size_t write(LogicalType const&, LogicalTypePayload const&);
   size_t write(SchemaElement const&);
   size_t write(RowGroup const&);
   size_t write(KeyValue const&);
@@ -43,6 +48,10 @@ class CompactProtocolWriter {
   size_t write(ColumnOrder const&);
   size_t write(PageEncodingStats const&);
   size_t write(SortingColumn const&);
+  size_t write(DataPageHeader const&);
+  size_t write(DictionaryPageHeader const&);
+  size_t write(DataPageHeaderV2 const&);
+  size_t write(PageHeader const&);
 
  protected:
   std::vector<uint8_t>& m_buf;
@@ -62,7 +71,9 @@ class CompactProtocolFieldWriter {
 
   void put_byte(uint8_t v);
 
-  void put_byte(uint8_t const* raw, uint32_t len);
+  void put_bytes(uint8_t const* raw, uint32_t len);
+
+  void put_bytes(std::string_view str);
 
   uint32_t put_uint(uint64_t v);
 
@@ -90,8 +101,8 @@ class CompactProtocolFieldWriter {
   template <typename Enum>
   inline void field_int_list(int field, std::vector<Enum> const& val);
 
-  template <typename T>
-  inline void field_struct(int field, T const& val);
+  template <typename T, typename... Args>
+  inline void field_struct(int field, T const& val, Args const&... args);
 
   inline void field_empty_struct(int field);
 
@@ -117,4 +128,5 @@ template <>
 inline void CompactProtocolFieldWriter::field_int_list<int64_t>(int field,
                                                                 std::vector<int64_t> const& val);
 
-}  // namespace cudf::io::parquet::detail
+}  // namespace io::parquet::detail
+}  // namespace CUDF_EXPORT cudf

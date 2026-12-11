@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2018-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2018-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import numpy as np
@@ -8,7 +8,6 @@ from pandas.api import types as pd_types  # noqa: TID251
 
 import cudf
 from cudf.api import types
-from cudf.core._compat import PANDAS_CURRENT_SUPPORTED_VERSION, PANDAS_VERSION
 
 
 @pytest.mark.parametrize(
@@ -42,8 +41,8 @@ from cudf.core._compat import PANDAS_CURRENT_SUPPORTED_VERSION, PANDAS_VERSION
         (np.float64(), False),
         (np.complex128(), False),
         (np.str_(), False),
-        (np.datetime64(), False),
-        (np.timedelta64(), False),
+        (np.datetime64("NaT", "ns"), False),
+        (np.timedelta64(0, "ns"), False),
         # NumPy dtype objects.
         (np.dtype("bool"), False),
         (np.dtype("int"), False),
@@ -148,8 +147,8 @@ def test_is_categorical_dtype(obj, expect):
         (np.float64(), True),
         (np.complex128(), True),
         (np.str_(), False),
-        (np.datetime64(), False),
-        (np.timedelta64(), False),
+        (np.datetime64("NaT", "ns"), False),
+        (np.timedelta64(0, "ns"), False),
         # NumPy dtype objects.
         (np.dtype("bool"), True),
         (np.dtype("int"), True),
@@ -213,6 +212,17 @@ def test_is_categorical_dtype(obj, expect):
         (cudf.Series([[1, 2], [3, 4, 5]]), False),
         (cudf.Series([{"a": 1, "b": 2}, {"c": 3}]), False),
         (cudf.Series(dtype=cudf.IntervalDtype(int)), False),
+        (cudf.Index([], dtype="bool"), True),
+        (cudf.Index([], dtype="int64"), True),
+        (cudf.Index([], dtype="uint8"), True),
+        (cudf.Index([], dtype="float64"), True),
+        (cudf.Index([], dtype="boolean"), True),
+        (cudf.Index([], dtype="Int64"), True),
+        (cudf.Index([], dtype="UInt16"), True),
+        (cudf.Index([], dtype="Float32"), True),
+        (cudf.Index([], dtype="str"), False),
+        (cudf.Index([], dtype="datetime64[s]"), False),
+        (cudf.Index([], dtype="timedelta64[s]"), False),
     ),
 )
 def test_is_numeric_dtype(obj, expect):
@@ -250,8 +260,8 @@ def test_is_numeric_dtype(obj, expect):
         (np.float64(), False),
         (np.complex128(), False),
         (np.str_(), False),
-        (np.datetime64(), False),
-        (np.timedelta64(), False),
+        (np.datetime64("NaT", "ns"), False),
+        (np.timedelta64(0, "ns"), False),
         # NumPy dtype objects.
         (np.dtype("bool"), False),
         (np.dtype("int"), True),
@@ -352,8 +362,8 @@ def test_is_integer_dtype(obj, expect):
         (np.float64(), False),
         (np.complex128(), False),
         (np.str_(), False),
-        (np.datetime64(), False),
-        (np.timedelta64(), False),
+        (np.datetime64("NaT", "ns"), False),
+        (np.timedelta64(0, "ns"), False),
         # NumPy dtype objects.
         (np.dtype("bool"), False),
         (np.dtype("int"), False),
@@ -455,8 +465,8 @@ def test_is_integer(obj, expect):
         (np.float64(), False),
         (np.complex128(), False),
         (np.str_(), True),
-        (np.datetime64(), False),
-        (np.timedelta64(), False),
+        (np.datetime64("NaT", "ns"), False),
+        (np.timedelta64(0, "ns"), False),
         # NumPy dtype objects.
         (np.dtype("bool"), False),
         (np.dtype("int"), False),
@@ -484,22 +494,8 @@ def test_is_integer(obj, expect):
         (pd.Series(dtype="int"), False),
         (pd.Series(dtype="float"), False),
         (pd.Series(dtype="complex"), False),
-        pytest.param(
-            pd.Series(dtype="str"),
-            True,
-            marks=pytest.mark.skipif(
-                PANDAS_VERSION < PANDAS_CURRENT_SUPPORTED_VERSION,
-                reason="bug in previous pandas versions",
-            ),
-        ),
-        pytest.param(
-            pd.Series(dtype="unicode"),
-            True,
-            marks=pytest.mark.skipif(
-                PANDAS_VERSION < PANDAS_CURRENT_SUPPORTED_VERSION,
-                reason="bug in previous pandas versions",
-            ),
-        ),
+        (pd.Series(dtype="str"), True),
+        (pd.Series(dtype="unicode"), True),
         (pd.Series(dtype="datetime64[s]"), False),
         (pd.Series(dtype="timedelta64[s]"), False),
         (pd.Series(dtype="category"), False),
@@ -571,8 +567,8 @@ def test_is_string_dtype(obj, expect):
         (np.float64(), False),
         (np.complex128(), False),
         (np.str_(), False),
-        (np.datetime64(), True),
-        (np.timedelta64(), False),
+        (np.datetime64("NaT", "ns"), True),
+        (np.timedelta64(0, "ns"), False),
         # NumPy dtype objects.
         (np.dtype("bool"), False),
         (np.dtype("int"), False),
@@ -673,8 +669,8 @@ def test_is_datetime_dtype(obj, expect):
         (np.float64(), False),
         (np.complex128(), False),
         (np.str_(), False),
-        (np.datetime64(), False),
-        (np.timedelta64(), False),
+        (np.datetime64("NaT", "ns"), False),
+        (np.timedelta64(0, "ns"), False),
         # NumPy dtype objects.
         (np.dtype("bool"), False),
         (np.dtype("int"), False),
@@ -775,8 +771,8 @@ def test_is_list_dtype(obj, expect):
         (np.float64(), False),
         (np.complex128(), False),
         (np.str_(), False),
-        (np.datetime64(), False),
-        (np.timedelta64(), False),
+        (np.datetime64("NaT", "ns"), False),
+        (np.timedelta64(0, "ns"), False),
         # NumPy dtype objects.
         (np.dtype("bool"), False),
         (np.dtype("int"), False),
@@ -880,8 +876,8 @@ def test_is_struct_dtype(obj, expect):
         (np.float64(), False),
         (np.complex128(), False),
         (np.str_(), False),
-        (np.datetime64(), False),
-        (np.timedelta64(), False),
+        (np.datetime64("NaT", "ns"), False),
+        (np.timedelta64(0, "ns"), False),
         # NumPy dtype objects.
         (np.dtype("bool"), False),
         (np.dtype("int"), False),
@@ -951,10 +947,6 @@ def test_is_decimal_dtype(obj, expect):
     assert types.is_decimal_dtype(obj) == expect
 
 
-@pytest.mark.skipif(
-    PANDAS_VERSION < PANDAS_CURRENT_SUPPORTED_VERSION,
-    reason="inconsistent warnings in older pandas versions",
-)
 @pytest.mark.parametrize(
     "obj",
     (
@@ -986,8 +978,8 @@ def test_is_decimal_dtype(obj, expect):
         np.float64(),
         np.complex128(),
         np.str_(),
-        np.datetime64(),
-        np.timedelta64(),
+        np.datetime64("NaT", "ns"),
+        np.timedelta64(0, "ns"),
         # NumPy dtype objects.
         np.dtype("bool"),
         np.dtype("int"),
@@ -1067,8 +1059,8 @@ def test_pandas_agreement(obj):
         np.float64(),
         np.complex128(),
         np.str_(),
-        np.datetime64(),
-        np.timedelta64(),
+        np.datetime64("NaT", "ns"),
+        np.timedelta64(0, "ns"),
         # NumPy dtype objects.
         np.dtype("bool"),
         np.dtype("int"),

@@ -1,11 +1,12 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/reduction/unique_count.hpp>
@@ -73,6 +74,20 @@ TYPED_TEST(TypedUniqueCount, TableNoNull)
 }
 
 struct UniqueCount : public cudf::test::BaseFixture {};
+
+TEST_F(UniqueCount, AllNull)
+{
+  auto const input_col =
+    cudf::test::strings_column_wrapper({"", "", ""}, cudf::test::iterators::all_nulls());
+
+  EXPECT_EQ(1, cudf::unique_count(input_col, null_policy::INCLUDE, nan_policy::NAN_IS_VALID));
+  EXPECT_EQ(0, cudf::unique_count(input_col, null_policy::EXCLUDE, nan_policy::NAN_IS_VALID));
+
+  auto const single_null =
+    cudf::test::strings_column_wrapper({""}, cudf::test::iterators::all_nulls());
+  EXPECT_EQ(1, cudf::unique_count(single_null, null_policy::INCLUDE, nan_policy::NAN_IS_VALID));
+  EXPECT_EQ(0, cudf::unique_count(single_null, null_policy::EXCLUDE, nan_policy::NAN_IS_VALID));
+}
 
 TEST_F(UniqueCount, WithNull)
 {
@@ -224,6 +239,7 @@ TEST_F(UniqueCount, EmptyColumn)
 
   constexpr auto expected = 0;
   EXPECT_EQ(expected, cudf::unique_count(input_col, null_policy::EXCLUDE, nan_policy::NAN_IS_NULL));
+  EXPECT_EQ(expected, cudf::unique_count(input_col, null_policy::INCLUDE, nan_policy::NAN_IS_NULL));
 }
 
 TEST_F(UniqueCount, NullableLists)
@@ -269,4 +285,37 @@ TEST_F(UniqueCount, NullableStructOfStructs)
 
   EXPECT_EQ(6, cudf::unique_count(input, null_equality::EQUAL));
   EXPECT_EQ(8, cudf::unique_count(input, null_equality::UNEQUAL));
+}
+
+TEST_F(UniqueCount, ExplicitMemoryResources)
+{
+  auto const input =
+    cudf::test::strings_column_wrapper({"a", "a", "", "b"}, cudf::test::iterators::nulls_at({2}));
+  auto const stream = cudf::test::get_default_stream();
+  {
+    auto harness = cudf::test::memory_resource_test_harness{};
+    cudf::test::expect_api_uses_memory_resources(
+      harness,
+      [&](cudf::memory_resources mr) {
+        return cudf::unique_count(
+          input, null_policy::INCLUDE, nan_policy::NAN_IS_VALID, stream, mr);
+      },
+      [](auto) { return 0; },
+      [](auto result) { EXPECT_EQ(result, 3); },
+      {cudf::test::output_allocation_expectation::EXACT,
+       cudf::test::temporary_allocation_expectation::SOME});
+  }
+  {
+    auto const input_table = cudf::table_view{{input}};
+    auto harness           = cudf::test::memory_resource_test_harness{};
+    cudf::test::expect_api_uses_memory_resources(
+      harness,
+      [&](cudf::memory_resources mr) {
+        return cudf::unique_count(input_table, null_equality::EQUAL, stream, mr);
+      },
+      [](auto) { return 0; },
+      [](auto result) { EXPECT_EQ(result, 3); },
+      {cudf::test::output_allocation_expectation::EXACT,
+       cudf::test::temporary_allocation_expectation::SOME});
+  }
 }

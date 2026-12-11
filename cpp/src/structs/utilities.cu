@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -16,6 +16,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
 #include <functional>
@@ -27,7 +28,7 @@ namespace cudf::structs::detail {
  * @copydoc cudf::structs::detail::extract_ordered_struct_children
  */
 std::vector<std::vector<column_view>> extract_ordered_struct_children(
-  host_span<column_view const> struct_cols, rmm::cuda_stream_view stream)
+  host_span<column_view const> struct_cols, cuda::stream_ref stream)
 {
   auto const num_children = struct_cols[0].num_children();
   auto const num_cols     = static_cast<size_type>(struct_cols.size());
@@ -81,8 +82,8 @@ struct table_flattener {
   std::vector<order> const& column_order;
   std::vector<null_order> const& null_precedence;
   column_nullability nullability;
-  rmm::cuda_stream_view stream;
-  rmm::device_async_resource_ref mr;
+  cuda::stream_ref stream;
+  cudf::memory_resources mr;
 
   temporary_nullable_data nullable_data;
   std::vector<std::unique_ptr<column>> validity_as_column;
@@ -94,8 +95,8 @@ struct table_flattener {
                   std::vector<order> const& column_order,
                   std::vector<null_order> const& null_precedence,
                   column_nullability nullability,
-                  rmm::cuda_stream_view stream,
-                  rmm::device_async_resource_ref mr)
+                  cuda::stream_ref stream,
+                  cudf::memory_resources mr)
     : column_order{column_order},
       null_precedence{null_precedence},
       nullability{nullability},
@@ -191,8 +192,8 @@ std::unique_ptr<flattened_table> flatten_nested_columns(
   std::vector<order> const& column_order,
   std::vector<null_order> const& null_precedence,
   column_nullability nullability,
-  rmm::cuda_stream_view stream,
-  rmm::device_async_resource_ref mr)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   auto const has_struct = std::any_of(input.begin(), input.end(), is_struct);
   if (not has_struct) {
@@ -214,6 +215,7 @@ namespace {
  * nulls that appear in the descendant columns due to the null mask update are not purged.
  *
  * @param null_mask Null mask to be applied to the input column
+ * @param mask_offset Index of the bit in `null_mask` corresponding to the first row of `input`
  * @param null_count Null count in the given null mask
  * @param input Column to apply the null mask to
  * @param stream CUDA stream used for device memory operations and kernel launches
@@ -221,10 +223,11 @@ namespace {
  * @return A new column with potentially new null mask
  */
 std::unique_ptr<column> superimpose_nulls(bitmask_type const* null_mask,
+                                          size_type mask_offset,
                                           size_type null_count,
                                           std::unique_ptr<column>&& input,
-                                          rmm::cuda_stream_view stream,
-                                          rmm::device_async_resource_ref mr)
+                                          cuda::stream_ref stream,
+                                          cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   if (input->type().id() == cudf::type_id::EMPTY) {
@@ -236,13 +239,13 @@ std::unique_ptr<column> superimpose_nulls(bitmask_type const* null_mask,
   auto const num_rows = input->size();
 
   if (!input->nullable()) {
-    input->set_null_mask(cudf::detail::copy_bitmask(null_mask, 0, num_rows, stream, mr),
-                         null_count);
+    input->set_null_mask(
+      cudf::detail::copy_bitmask(null_mask, mask_offset, mask_offset + num_rows, stream, mr),
+      null_count);
   } else {
     auto current_mask = input->mutable_view().null_mask();
-    std::vector<bitmask_type const*> masks{reinterpret_cast<bitmask_type const*>(null_mask),
-                                           reinterpret_cast<bitmask_type const*>(current_mask)};
-    std::vector<size_type> begin_bits{0, 0};
+    std::vector<bitmask_type const*> masks{null_mask, current_mask};
+    std::vector<size_type> begin_bits{mask_offset, 0};
     auto const valid_count = cudf::detail::inplace_bitmask_and(
       device_span<bitmask_type>(current_mask, num_bitmask_words(num_rows)),
       masks,
@@ -267,18 +270,18 @@ std::unique_ptr<column> superimpose_nulls(bitmask_type const* null_mask,
                "Child columns must have the same number of rows as the Struct column.");
 
   for (auto& child : content.children) {
-    child = superimpose_nulls(static_cast<bitmask_type const*>(content.null_mask->data()),
-                              new_null_count,
-                              std::move(child),
-                              stream,
-                              mr);
+    child =
+      superimpose_nulls(content.null_mask->data(), 0, new_null_count, std::move(child), stream, mr);
   }
-  return std::make_unique<column>(cudf::data_type{type_id::STRUCT},
-                                  num_rows,
-                                  rmm::device_buffer{},  // Empty data buffer. Structs hold no data.
-                                  std::move(*content.null_mask),
-                                  new_null_count,
-                                  std::move(content.children));
+  return std::make_unique<column>(
+    cudf::data_type{type_id::STRUCT},
+    num_rows,
+    cuda::device_buffer<std::byte>{
+      cudf::get_default_stream(),
+      cudf::get_current_device_resource_ref()},  // Empty data buffer. Structs hold no data.
+    std::move(*content.null_mask),
+    new_null_count,
+    std::move(content.children));
 }
 
 /**
@@ -300,8 +303,8 @@ std::unique_ptr<column> superimpose_nulls(bitmask_type const* null_mask,
 std::vector<std::unique_ptr<column>> superimpose_nulls(
   host_span<bitmask_type const* const> null_masks,
   std::vector<std::unique_ptr<column>> inputs,
-  rmm::cuda_stream_view stream,
-  rmm::device_async_resource_ref mr)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
@@ -401,7 +404,7 @@ std::vector<std::unique_ptr<column>> superimpose_nulls(
  * @copydoc cudf::structs::detail::push_down_nulls
  */
 std::pair<column_view, temporary_nullable_data> push_down_nulls_no_sanitize(
-  column_view const& input, rmm::cuda_stream_view stream, rmm::device_async_resource_ref mr)
+  column_view const& input, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   auto ret_nullable_data = temporary_nullable_data{};
   if (input.type().id() != type_id::STRUCT) {
@@ -421,7 +424,7 @@ std::pair<column_view, temporary_nullable_data> push_down_nulls_no_sanitize(
     auto parent_child_null_masks =
       std::vector<cudf::bitmask_type const*>{structs_view.null_mask(), child.null_mask()};
 
-    auto [new_child_mask, null_count] = [&] {
+    auto [new_child_mask, null_count] = [&]() -> std::pair<bitmask_type const*, size_type> {
       if (not child.nullable()) {
         // Adopt parent STRUCT's null mask.
         return std::pair{structs_view.null_mask(), 0};
@@ -440,9 +443,7 @@ std::pair<column_view, temporary_nullable_data> push_down_nulls_no_sanitize(
                                                               stream,
                                                               mr);
       ret_nullable_data.new_null_masks.push_back(std::move(new_mask));
-      return std::pair{
-        reinterpret_cast<bitmask_type const*>(ret_nullable_data.new_null_masks.back().data()),
-        null_count};
+      return std::pair{ret_nullable_data.new_null_masks.back().data(), null_count};
     }();
 
     return column_view(child.type(),
@@ -488,20 +489,21 @@ void temporary_nullable_data::emplace_back(temporary_nullable_data&& other)
   move_append(new_columns, other.new_columns);
 }
 
-/*
- * @copydoc cudf::structs::detail::superimpose_and_sanitize_nulls
- */
-std::unique_ptr<column> superimpose_and_sanitize_nulls(bitmask_type const* null_mask,
-                                                       size_type null_count,
-                                                       std::unique_ptr<column>&& input,
-                                                       rmm::cuda_stream_view stream,
-                                                       rmm::device_async_resource_ref mr)
+namespace {
+std::unique_ptr<column> superimpose_and_sanitize_nulls_impl(bitmask_type const* null_mask,
+                                                            size_type mask_offset,
+                                                            size_type null_count,
+                                                            std::unique_ptr<column>&& input,
+                                                            cuda::stream_ref stream,
+                                                            cudf::memory_resources mr)
 {
-  CUDF_FUNC_RANGE();
-  input = superimpose_nulls(null_mask, null_count, std::move(input), stream, mr);
+  if (null_mask != nullptr) {
+    input = superimpose_nulls(null_mask, mask_offset, null_count, std::move(input), stream, mr);
+  }
 
-  nvtxRangePushA("purging");
-  if (auto const input_view = input->view(); cudf::detail::has_nonempty_nulls(input_view, stream)) {
+  cudf::scoped_range purging{"purging"};
+  if (auto const input_view = input->view();
+      cudf::detail::has_nonempty_nulls(input_view, stream, mr.as_temporary())) {
     // We can't call `purge_nonempty_nulls` for individual child column(s) that need to be
     // sanitized. Instead, we have to call it from the top level column.
     // This is to make sure all the columns (top level + all children) have consistent offsets.
@@ -509,16 +511,47 @@ std::unique_ptr<column> superimpose_and_sanitize_nulls(bitmask_type const* null_
     // also different from the parent column, causing data corruption.
     return cudf::detail::purge_nonempty_nulls(input_view, stream, mr);
   }
-  nvtxRangePop();
-
   return std::move(input);
+}
+}  // namespace
+
+/*
+ * @copydoc cudf::structs::detail::superimpose_and_sanitize_nulls(bitmask_type const*, size_type,
+ * std::unique_ptr<column>&&, cuda::stream_ref, cudf::memory_resources)
+ */
+std::unique_ptr<column> superimpose_and_sanitize_nulls(bitmask_type const* null_mask,
+                                                       size_type null_count,
+                                                       std::unique_ptr<column>&& input,
+                                                       cuda::stream_ref stream,
+                                                       cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  return superimpose_and_sanitize_nulls_impl(
+    null_mask, 0, null_count, std::move(input), stream, mr);
+}
+
+/*
+ * @copydoc cudf::structs::detail::superimpose_and_sanitize_nulls(column_view const&,
+ * std::unique_ptr<column>&&, cuda::stream_ref, cudf::memory_resources)
+ */
+std::unique_ptr<column> superimpose_and_sanitize_nulls(column_view const& parent,
+                                                       std::unique_ptr<column>&& input,
+                                                       cuda::stream_ref stream,
+                                                       cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  CUDF_EXPECTS(parent.size() == input->size(),
+               "The parent column must have the same number of rows as the input column.",
+               std::invalid_argument);
+  return superimpose_and_sanitize_nulls_impl(
+    parent.null_mask(), parent.offset(), parent.null_count(), std::move(input), stream, mr);
 }
 
 std::vector<std::unique_ptr<column>> superimpose_and_sanitize_nulls(
   host_span<bitmask_type const* const> null_masks,
   std::vector<std::unique_ptr<column>> inputs,
-  rmm::cuda_stream_view stream,
-  rmm::device_async_resource_ref mr)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   inputs = superimpose_nulls(null_masks, std::move(inputs), stream, mr);
@@ -526,7 +559,7 @@ std::vector<std::unique_ptr<column>> superimpose_and_sanitize_nulls(
   std::vector<std::unique_ptr<column>> purged_columns;
   for (auto& input : inputs) {
     auto const input_view = input->view();
-    auto const nullbool   = cudf::detail::has_nonempty_nulls(input_view, stream);
+    auto const nullbool   = cudf::detail::has_nonempty_nulls(input_view, stream, mr.as_temporary());
     if (nullbool) {
       purged_columns.emplace_back(cudf::detail::purge_nonempty_nulls(input_view, stream, mr));
     } else {
@@ -538,9 +571,7 @@ std::vector<std::unique_ptr<column>> superimpose_and_sanitize_nulls(
 }
 
 std::vector<std::unique_ptr<column>> enforce_null_consistency(
-  std::vector<std::unique_ptr<column>> columns,
-  rmm::cuda_stream_view stream,
-  rmm::device_async_resource_ref mr)
+  std::vector<std::unique_ptr<column>> columns, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
@@ -551,10 +582,11 @@ std::vector<std::unique_ptr<column>> enforce_null_consistency(
 
   // Helper struct to store and manipulate struct column properties
   struct contents {
-    size_type null_count                          = 0;        // Number of null values in the struct
-    std::unique_ptr<rmm::device_buffer> null_mask = nullptr;  // Null mask buffer for the struct
-    size_type num_children                        = 0;  // Number of child columns in this struct
-    size_type num_elements                        = 0;  // Number of rows in the struct
+    size_type null_count = 0;  // Number of null values
+    std::unique_ptr<cuda::device_buffer<cudf::bitmask_type>> null_mask =
+      nullptr;                   // Null mask buffer
+    size_type num_children = 0;  // Number of child columns
+    size_type num_elements = 0;  // Number of rows
   };
 
   std::vector<contents> struct_contents;  // Store properties of each struct column
@@ -573,10 +605,9 @@ std::vector<std::unique_ptr<column>> enforce_null_consistency(
       struct_contents.back().null_mask = std::move(col_contents.null_mask);
 
       // Add null mask pointers for each child of this struct
-      struct_root_masks.insert(
-        struct_root_masks.end(),
-        col_contents.children.size(),
-        static_cast<bitmask_type const*>(struct_contents.back().null_mask->data()));
+      struct_root_masks.insert(struct_root_masks.end(),
+                               col_contents.children.size(),
+                               struct_contents.back().null_mask->data());
 
       // Add all child columns from this struct
       for (auto& child : col_contents.children) {
@@ -602,26 +633,28 @@ std::vector<std::unique_ptr<column>> enforce_null_consistency(
     offset += struct_contents[i].num_children;
 
     // Replace the original struct column with a reconstructed one containing updated children
-    columns[struct_column_positions[i]] =
-      std::make_unique<column>(cudf::data_type{type_id::STRUCT},
-                               struct_contents[i].num_elements,
-                               rmm::device_buffer{},  // Empty data buffer. Structs hold no data.
-                               std::move(*struct_contents[i].null_mask),
-                               struct_contents[i].null_count,
-                               std::move(children));
+    columns[struct_column_positions[i]] = std::make_unique<column>(
+      cudf::data_type{type_id::STRUCT},
+      struct_contents[i].num_elements,
+      cuda::device_buffer<std::byte>{
+        cudf::get_default_stream(),
+        cudf::get_current_device_resource_ref()},  // Empty data buffer. Structs hold no data.
+      std::move(*struct_contents[i].null_mask),
+      struct_contents[i].null_count,
+      std::move(children));
   }
 
   return columns;
 }
 
 std::pair<column_view, temporary_nullable_data> push_down_nulls(column_view const& input,
-                                                                rmm::cuda_stream_view stream,
-                                                                rmm::device_async_resource_ref mr)
+                                                                cuda::stream_ref stream,
+                                                                cudf::memory_resources mr)
 {
   auto output = push_down_nulls_no_sanitize(input, stream, mr);
 
   if (auto const output_view = output.first;
-      cudf::detail::has_nonempty_nulls(output_view, stream)) {
+      cudf::detail::has_nonempty_nulls(output_view, stream, mr)) {
     output.second.new_columns.emplace_back(
       cudf::detail::purge_nonempty_nulls(output_view, stream, mr));
     output.first = output.second.new_columns.back()->view();
@@ -636,8 +669,8 @@ std::pair<column_view, temporary_nullable_data> push_down_nulls(column_view cons
 }
 
 std::pair<table_view, temporary_nullable_data> push_down_nulls(table_view const& table,
-                                                               rmm::cuda_stream_view stream,
-                                                               rmm::device_async_resource_ref mr)
+                                                               cuda::stream_ref stream,
+                                                               cudf::memory_resources mr)
 {
   auto processed_columns = std::vector<column_view>{};
   auto nullable_data     = temporary_nullable_data{};

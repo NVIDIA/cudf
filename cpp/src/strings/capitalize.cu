@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -7,6 +7,7 @@
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/strings/capitalize.hpp>
 #include <cudf/strings/detail/char_tables.hpp>
 #include <cudf/strings/detail/strings_children.cuh>
@@ -16,11 +17,11 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-
+#include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/std/iterator>
 #include <cuda/std/utility>
+#include <cuda/stream>
 #include <thrust/binary_search.h>
 #include <thrust/transform.h>
 
@@ -126,7 +127,7 @@ struct base_fn {
   char* d_chars{};
   cudf::detail::input_offsetalator d_offsets;
 
-  base_fn(column_device_view const& d_column, rmm::cuda_stream_view stream)
+  base_fn(column_device_view const& d_column, cuda::stream_ref stream)
     : d_flags(get_character_flags_table(stream)),
       d_case_table(get_character_cases_table(stream)),
       d_special_case_mapping(get_special_case_mapping_table(stream)),
@@ -234,7 +235,7 @@ struct capitalize_fn : base_fn<capitalize_fn> {
 
   capitalize_fn(column_device_view const& d_column,
                 string_view const& d_delimiters,
-                rmm::cuda_stream_view stream)
+                cuda::stream_ref stream)
     : base_fn(d_column, stream), d_delimiters(d_delimiters)
   {
   }
@@ -258,7 +259,7 @@ struct title_fn : base_fn<title_fn> {
 
   title_fn(column_device_view const& d_column,
            string_character_types sequence_type,
-           rmm::cuda_stream_view stream)
+           cuda::stream_ref stream)
     : base_fn(d_column, stream), sequence_type(sequence_type)
   {
   }
@@ -311,14 +312,14 @@ struct is_title_fn {
 template <typename CapitalFn>
 std::unique_ptr<column> capitalizer(CapitalFn cfn,
                                     strings_column_view const& input,
-                                    rmm::cuda_stream_view stream,
-                                    rmm::device_async_resource_ref mr)
+                                    cuda::stream_ref stream,
+                                    cudf::memory_resources mr)
 {
   auto [offsets_column, chars] = make_strings_children(cfn, input.size(), stream, mr);
 
   return make_strings_column(input.size(),
                              std::move(offsets_column),
-                             chars.release(),
+                             std::move(chars),
                              input.null_count(),
                              cudf::detail::copy_bitmask(input.parent(), stream, mr));
 }
@@ -327,29 +328,29 @@ std::unique_ptr<column> capitalizer(CapitalFn cfn,
 
 std::unique_ptr<column> capitalize(strings_column_view const& input,
                                    string_scalar const& delimiters,
-                                   rmm::cuda_stream_view stream,
-                                   rmm::device_async_resource_ref mr)
+                                   cuda::stream_ref stream,
+                                   cudf::memory_resources mr)
 {
   CUDF_EXPECTS(delimiters.is_valid(stream), "Delimiter must be a valid string");
   if (input.is_empty()) return make_empty_column(type_id::STRING);
-  auto const d_column     = column_device_view::create(input.parent(), stream);
+  auto const d_column     = column_device_view::create(input.parent(), stream, mr.as_temporary());
   auto const d_delimiters = delimiters.value(stream);
   return capitalizer(capitalize_fn{*d_column, d_delimiters, stream}, input, stream, mr);
 }
 
 std::unique_ptr<column> title(strings_column_view const& input,
                               string_character_types sequence_type,
-                              rmm::cuda_stream_view stream,
-                              rmm::device_async_resource_ref mr)
+                              cuda::stream_ref stream,
+                              cudf::memory_resources mr)
 {
   if (input.is_empty()) return make_empty_column(type_id::STRING);
-  auto d_column = column_device_view::create(input.parent(), stream);
+  auto d_column = column_device_view::create(input.parent(), stream, mr.as_temporary());
   return capitalizer(title_fn{*d_column, sequence_type, stream}, input, stream, mr);
 }
 
 std::unique_ptr<column> is_title(strings_column_view const& input,
-                                 rmm::cuda_stream_view stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
 {
   if (input.is_empty()) return make_empty_column(type_id::BOOL8);
   auto results  = make_numeric_column(data_type{type_id::BOOL8},
@@ -358,8 +359,8 @@ std::unique_ptr<column> is_title(strings_column_view const& input,
                                      input.null_count(),
                                      stream,
                                      mr);
-  auto d_column = column_device_view::create(input.parent(), stream);
-  thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  auto d_column = column_device_view::create(input.parent(), stream, mr.as_temporary());
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     cuda::counting_iterator<size_type>{0},
                     cuda::counting_iterator<size_type>{input.size()},
                     results->mutable_view().data<bool>(),
@@ -372,8 +373,8 @@ std::unique_ptr<column> is_title(strings_column_view const& input,
 
 std::unique_ptr<column> capitalize(strings_column_view const& input,
                                    string_scalar const& delimiter,
-                                   rmm::cuda_stream_view stream,
-                                   rmm::device_async_resource_ref mr)
+                                   cuda::stream_ref stream,
+                                   cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::capitalize(input, delimiter, stream, mr);
@@ -381,16 +382,16 @@ std::unique_ptr<column> capitalize(strings_column_view const& input,
 
 std::unique_ptr<column> title(strings_column_view const& input,
                               string_character_types sequence_type,
-                              rmm::cuda_stream_view stream,
-                              rmm::device_async_resource_ref mr)
+                              cuda::stream_ref stream,
+                              cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::title(input, sequence_type, stream, mr);
 }
 
 std::unique_ptr<column> is_title(strings_column_view const& input,
-                                 rmm::cuda_stream_view stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::is_title(input, stream, mr);

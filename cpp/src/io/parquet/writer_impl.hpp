@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -20,7 +20,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/error.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream>
 
 #include <memory>
 #include <string>
@@ -47,11 +47,13 @@ class writer::impl {
    * @param options Settings for controlling behavior
    * @param mode Option to write at once or in chunks
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
    */
   explicit impl(std::vector<std::unique_ptr<data_sink>> sinks,
                 parquet_writer_options const& options,
                 cudf::io::detail::single_write_mode mode,
-                rmm::cuda_stream_view stream);
+                cuda::stream_ref stream,
+                cudf::memory_resources mr);
 
   /**
    * @brief Constructor with chunked writer options.
@@ -60,11 +62,13 @@ class writer::impl {
    * @param options Settings for controlling behavior
    * @param mode Option to write at once or in chunks
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
    */
   explicit impl(std::vector<std::unique_ptr<data_sink>> sinks,
                 chunked_parquet_writer_options const& options,
                 cudf::io::detail::single_write_mode mode,
-                rmm::cuda_stream_view stream);
+                cuda::stream_ref stream,
+                cudf::memory_resources mr);
 
   /**
    * @brief Destructor to complete any incomplete write and release resources.
@@ -115,6 +119,14 @@ class writer::impl {
 
  private:
   /**
+   * @brief Writes the footer of each output file, unless the writer is closed or the last write
+   * failed.
+   *
+   * @return Whether the footers were written
+   */
+  bool write_file_footers();
+
+  /**
    * @brief Write the intermediate Parquet data into the data sink.
    *
    * The intermediate data is generated from processing (compressing/encoding) a cuDF input table
@@ -137,7 +149,8 @@ class writer::impl {
                                   host_span<uint8_t> bounce_buffer);
 
   // Cuda stream to be used
-  rmm::cuda_stream_view _stream;
+  cuda::stream_ref _stream;
+  cudf::memory_resources _mr;
 
   // Writer options.
   compression_type const _compression;
@@ -156,6 +169,7 @@ class writer::impl {
   bool const _write_arrow_schema;
   std::optional<std::vector<sorting_column>> _sorting_columns;
   int32_t const _column_index_truncate_length;
+  int32_t const _statistics_truncate_length;
   std::vector<std::map<std::string, std::string>> const _kv_meta;  // Optional user metadata.
   cudf::io::detail::single_write_mode const
     _single_write_mode;  // Special parameter only used by `write()` to

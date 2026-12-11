@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -10,29 +10,36 @@
 #include <cudf/io/types.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+/**
+ * @file
+ * @brief APIs for reading and writing Parquet files.
+ */
 
 namespace CUDF_EXPORT cudf {
 namespace io {
 /**
  * @addtogroup io_readers
  * @{
- * @file
  */
 
 constexpr size_t default_row_group_size_bytes =
-  std::numeric_limits<size_t>::max();                          ///< Infinite bytes per row group
-constexpr size_type default_row_group_size_rows = 1'000'000;   ///< 1 million rows per row group
-constexpr size_t default_max_page_size_bytes    = 512 * 1024;  ///< 512KB per page
-constexpr size_type default_max_page_size_rows  = 20000;       ///< 20k rows per page
-constexpr int32_t default_column_index_truncate_length = 64;   ///< truncate to 64 bytes
+  std::numeric_limits<size_t>::max();                           ///< Infinite bytes per row group
+constexpr size_type default_row_group_size_rows = 1'000'000;    ///< 1 million rows per row group
+constexpr size_t default_max_page_size_bytes    = 512 * 1024;   ///< 512KB per page
+constexpr size_type default_max_page_size_rows  = 20000;        ///< 20k rows per page
+constexpr int32_t default_column_index_truncate_length = 64;    ///< truncate to 64 bytes
+constexpr int32_t default_statistics_truncate_length   = 4096;  ///< truncate to 4096 bytes
 constexpr size_t default_max_dictionary_size           = 1024 * 1024;  ///< 1MB dictionary size
 constexpr size_type default_max_page_fragment_size     = 5000;  ///< 5000 rows per page fragment
 
@@ -66,11 +73,14 @@ class parquet_reader_options_builder;
 class parquet_reader_options {
   source_info _source;
 
+  // Column selection options. At most one of these may be set at a time.
+
   // Path in schema of column names to read; `nullopt` is all
   std::optional<std::vector<std::string>> _column_names;
-  // Indices of top-level columns to read; `nullopt` is all (cannot be used alongside
-  // `_column_names`)
+  // Indices of top-level columns to read; `nullopt` is all
   std::optional<std::vector<cudf::size_type>> _column_indices;
+  // Parquet field IDs of columns/fields to read; `nullopt` is all
+  std::optional<std::vector<int32_t>> _column_field_ids;
 
   // List of individual row groups to read (ignored if empty)
   std::vector<std::vector<size_type>> _row_groups;
@@ -103,9 +113,15 @@ class parquet_reader_options {
   type_id _decimal_width{type_id::EMPTY};
   // Whether to use JIT compilation for filtering
   bool _use_jit_filter = false;
+  // Whether to output flat string columns as DICT32 encoded columns
+  bool _output_dict_columns = false;
   // Whether column name matching is case sensitive. In case of multiple
   // case-insensitive matches, the first matched column is selected
   bool _case_sensitive_names = true;
+  // Whether to prepend a source file index column to the output
+  bool _prepend_source_index_column = false;
+  // Whether to prepend a file-local row index column to the output
+  bool _prepend_row_index_column = false;
 
   std::optional<std::vector<reader_column_schema>> _reader_column_schema;
 
@@ -254,6 +270,13 @@ class parquet_reader_options {
   [[nodiscard]] auto const& get_column_indices() const { return _column_indices; }
 
   /**
+   * @brief Returns Parquet field IDs of columns/fields to be read, if set.
+   *
+   * @return Parquet field IDs of columns/fields to be read; `nullopt` if the option is not set
+   */
+  [[nodiscard]] auto const& get_column_field_ids() const { return _column_field_ids; }
+
+  /**
    * @brief Returns list of individual row groups to be read.
    *
    * @return List of individual row groups to be read
@@ -297,6 +320,47 @@ class parquet_reader_options {
    * @return `true` if column name matching is case sensitive (default)
    */
   [[nodiscard]] bool is_enabled_case_sensitive_names() const { return _case_sensitive_names; }
+
+  /**
+   * @brief Returns whether to prepend a source file index column to the output.
+   *
+   * @return `true` if a source file index column should be prepended
+   */
+  [[nodiscard]] bool is_enabled_prepend_source_index_column() const
+  {
+    return _prepend_source_index_column;
+  }
+
+  /**
+   * @brief Returns whether to prepend a file-local row index column to the output.
+   *
+   * The row index column contains, for each output row, the row's index within its parquet
+   * source file. If the source index column is also enabled, the column order is: source index,
+   * row index, data columns.
+   *
+   * @return `true` if a row index column should be prepended
+   */
+  [[nodiscard]] bool is_enabled_prepend_row_index_column() const
+  {
+    return _prepend_row_index_column;
+  }
+
+  /**
+   * @brief Returns whether the reader returns flat string columns as DICTIONARY32 encoded columns
+   *
+   * When true, the reader outputs STRING columns as DICTIONARY32 encoded columns. A DICTIONARY32
+   * column consists of an INT32 indices child and a STRING keys child.
+   *
+   * When AST/JIT filters are set, a string column the filter references is materialized as
+   * STRING, operated on by the filter, and its filtered result is then encoded as a DICTIONARY32
+   * column. Every other eligible column still takes the direct transcode fast path, and the filter
+   * is applied to its DICTIONARY32 column. Such a column keeps all of its Parquet dictionary
+   * entries as keys, so some keys may be unused by the surviving rows; use
+   * `cudf::dictionary::remove_unused_keys` to drop them.
+   *
+   * @return `true` if the reader returns flat string columns as DICTIONARY32 encoded columns
+   */
+  [[nodiscard]] bool is_enabled_output_dict_columns() const { return _output_dict_columns; }
 
   /**
    * @brief Set a new source location
@@ -356,7 +420,9 @@ class parquet_reader_options {
   void set_column_names(std::vector<std::string> column_names)
   {
     CUDF_EXPECTS(not _column_indices.has_value(),
-                 "Cannot select columns by indices and names simultaneously");
+                 "Cannot select columns by names and indices simultaneously");
+    CUDF_EXPECTS(not _column_field_ids.has_value(),
+                 "Cannot select columns by names and field IDs simultaneously");
     _column_names = std::move(column_names);
   }
 
@@ -375,7 +441,27 @@ class parquet_reader_options {
   {
     CUDF_EXPECTS(not _column_names.has_value(),
                  "Cannot select columns by indices and names simultaneously");
+    CUDF_EXPECTS(not _column_field_ids.has_value(),
+                 "Cannot select columns by indices and field IDs simultaneously");
+    CUDF_EXPECTS(
+      not _allow_mismatched_pq_schemas,
+      "Cannot select columns by indices and allow mismatched Parquet schemas simultaneously");
     _column_indices = std::move(col_indices);
+  }
+
+  /**
+   * @brief Sets the Parquet field IDs of columns/fields to be read from all input sources.
+   *
+   * @param column_field_ids A vector of Parquet field IDs to attempt to read from each input
+   * source.
+   */
+  void set_column_field_ids(std::vector<int32_t> column_field_ids)
+  {
+    CUDF_EXPECTS(not _column_names.has_value(),
+                 "Cannot select columns by field IDs and names simultaneously");
+    CUDF_EXPECTS(not _column_indices.has_value(),
+                 "Cannot select columns by field IDs and indices simultaneously");
+    _column_field_ids = std::move(column_field_ids);
   }
 
   /**
@@ -392,6 +478,15 @@ class parquet_reader_options {
    * To read row groups [0, 2] from the first input and [1] from the second input, call:
    *   set_row_groups({{0, 2}, {1}});
    *
+   * Output ordering: rows are emitted in input-source order; all rows selected from source 0
+   * are emitted before rows selected from source 1, and so on. Within each source, row groups
+   * appear in the exact order given by the inner vector; the reader does not sort or deduplicate
+   * the indices, and repeated indices are emitted multiple times. An empty inner vector means that
+   * source contributes no rows but does not affect the order of the remaining sources. When this
+   * setter is not called, all row groups are read in source order, then in on-disk order within
+   * each source. Row groups removed by standard `read_parquet` predicate pushdown (statistics or
+   * bloom filter pruning) are dropped in place; the remaining row groups keep their relative order.
+   *
    * @param row_groups A vector of vectors, one per input source, each specifying the
    *                   row group indices to read from that source.
    */
@@ -407,27 +502,44 @@ class parquet_reader_options {
    * For a parquet with columns ["A", "B", "C", ... "X", "Y", "Z"],
    * Example 1: with/without column projection
    * @code
-   * use_columns({"A", "X", "Z"})
-   * .filter(operation(ast_operator::LESS, column_name_reference{"C"}, literal{100}));
+   * auto const value  = cudf::numeric_scalar<int32_t>{100};
+   * auto const lit    = literal{value};
+   * auto const col_c  = column_name_reference{"C"};
+   * auto const filter = operation(ast_operator::LESS, col_c, lit);
+   * builder.column_names({"A", "X", "Z"}).filter(filter);
    * @endcode
    * Column "C" need not be present in output table.
    * Example 2: without column projection
    * @code
-   * filter(operation(ast_operator::LESS, column_reference{1}, literal{100}));
+   * auto const col_1  = column_reference{1};
+   * auto const filter = operation(ast_operator::LESS, col_1, lit);
+   * builder.filter(filter);
    * @endcode
    * Here, `1` will refer to column "B" because output will contain all columns in
    * order ["A", ..., "Z"].
    * Example 3: with column projection
    * @code
-   * use_columns({"A", "Z", "X"})
-   * .filter(operation(ast_operator::LESS, column_reference{1}, literal{100}));
+   * builder.column_names({"A", "Z", "X"}).filter(filter);
    * @endcode
    * Here, `1` will refer to column "Z" because output will contain 3 columns in
    * order ["A", "Z", "X"].
    *
+   * Only references to `filter` and its operands are stored, so they must outlive these options
+   * and any reader created from them.
+   *
+   * Struct and list columns are supported only as direct operands of `IS_NULL`.
+   *
+   * @throws std::invalid_argument During reader filter validation if the filter uses a struct or
+   * list column as anything other than a direct operand of `IS_NULL`.
+   *
    * @param filter AST expression to use as filter
    */
   void set_filter(ast::expression const& filter) { _filter = filter; }
+
+  /**
+   * @brief Deleted overload to prevent a temporary filter from dangling after the call.
+   */
+  void set_filter(ast::expression const&&) = delete;
 
   /**
    * @brief Sets to enable/disable conversion of strings to categories.
@@ -457,7 +569,13 @@ class parquet_reader_options {
    * @param val Boolean indicating whether to read matching projected and filter columns from
    * mismatched Parquet sources.
    */
-  void enable_allow_mismatched_pq_schemas(bool val) { _allow_mismatched_pq_schemas = val; }
+  void enable_allow_mismatched_pq_schemas(bool val)
+  {
+    CUDF_EXPECTS(
+      not val or not _column_indices.has_value(),
+      "Cannot enable reading mismatched Parquet schemas when selecting columns by index");
+    _allow_mismatched_pq_schemas = val;
+  }
 
   /**
    * @brief Sets to enable/disable ignoring of non-existent projected columns while reading.
@@ -512,17 +630,36 @@ class parquet_reader_options {
   /**
    * @brief Sets timestamp_type used to cast timestamp columns.
    *
+   * TIMESTAMP_DAYS resolution is not supported; cast the output column to get it.
+   *
+   * @throw std::invalid_argument if `type` is TIMESTAMP_DAYS or neither EMPTY nor a timestamp type
+   *
    * @param type The timestamp data_type to which all timestamp columns need to be cast
    */
-  void set_timestamp_type(data_type type) { _timestamp_type = type; }
+  void set_timestamp_type(data_type type);
 
   /**
    * @brief Sets decimal width used to cast decimal columns.
    *
    * @param width The decimal type_id (DECIMAL32, DECIMAL64, or DECIMAL128) to which all decimal
    * columns need to be cast. The scale of each column is preserved from the file.
+   * @throws std::invalid_argument if `width` is not EMPTY or a decimal type
    */
-  void set_decimal_width(type_id width) { _decimal_width = width; }
+  void set_decimal_width(type_id width)
+  {
+    CUDF_EXPECTS(width == type_id::EMPTY or width == type_id::DECIMAL32 or
+                   width == type_id::DECIMAL64 or width == type_id::DECIMAL128,
+                 "decimal_width must be a decimal type",
+                 std::invalid_argument);
+    _decimal_width = width;
+  }
+
+  /**
+   * @brief Sets whether to use JIT for filtering.
+   *
+   * @param val Boolean indicating whether to enable JIT filtering.
+   */
+  void enable_use_jit_filter(bool val) { _use_jit_filter = val; }
 
   /**
    * @brief Sets whether column name matching is case sensitive.
@@ -533,6 +670,27 @@ class parquet_reader_options {
    * @param val Boolean indicating whether to enable case-sensitive matching.
    */
   void enable_case_sensitive_names(bool val) { _case_sensitive_names = val; }
+
+  /**
+   * @brief Sets whether to prepend a source file index column to the output.
+   *
+   * @param val Boolean indicating whether to prepend the source file index column.
+   */
+  void enable_prepend_source_index_column(bool val) { _prepend_source_index_column = val; }
+
+  /**
+   * @brief Sets whether to prepend a file-local row index column to the output.
+   *
+   * @param val Boolean indicating whether to prepend the row index column.
+   */
+  void enable_prepend_row_index_column(bool val) { _prepend_row_index_column = val; }
+
+  /**
+   * @brief Sets to enable/disable trying to output DICTIONARY32 columns for flat string columns.
+   *
+   * @param val Boolean indicating whether to output DICTIONARY32 columns for flat string columns
+   */
+  void enable_output_dict_columns(bool val) { _output_dict_columns = val; }
 };
 
 /**
@@ -596,9 +754,20 @@ class parquet_reader_options_builder {
   }
 
   /**
-   * @brief Sets vector of individual row groups to read.
+   * @brief Sets the Parquet field IDs of columns/fields to be read from all input sources.
    *
-   * @param row_groups Vector of row groups to read
+   * @param column_field_ids A vector of Parquet field IDs to attempt to read from each input
+   * source.
+   * @return this for chaining
+   */
+  parquet_reader_options_builder& column_field_ids(std::vector<int32_t> column_field_ids)
+  {
+    options.set_column_field_ids(std::move(column_field_ids));
+    return *this;
+  }
+
+  /**
+   * @copydoc parquet_reader_options::set_row_groups
    * @return this for chaining
    */
   parquet_reader_options_builder& row_groups(std::vector<std::vector<size_type>> row_groups)
@@ -618,6 +787,13 @@ class parquet_reader_options_builder {
   }
 
   /**
+   * @brief Deleted overload to prevent a temporary filter from dangling after the call.
+   *
+   * @return this for chaining
+   */
+  parquet_reader_options_builder& filter(ast::expression const&&) = delete;
+
+  /**
    * @brief Sets enable/disable conversion of strings to categories.
    *
    * @param val Boolean value to enable/disable conversion of string columns to categories
@@ -625,7 +801,7 @@ class parquet_reader_options_builder {
    */
   parquet_reader_options_builder& convert_strings_to_categories(bool val)
   {
-    options._convert_strings_to_categories = val;
+    options.enable_convert_strings_to_categories(val);
     return *this;
   }
 
@@ -637,7 +813,7 @@ class parquet_reader_options_builder {
    */
   parquet_reader_options_builder& use_pandas_metadata(bool val)
   {
-    options._use_pandas_metadata = val;
+    options.enable_use_pandas_metadata(val);
     return *this;
   }
 
@@ -649,7 +825,7 @@ class parquet_reader_options_builder {
    */
   parquet_reader_options_builder& use_arrow_schema(bool val)
   {
-    options._use_arrow_schema = val;
+    options.enable_use_arrow_schema(val);
     return *this;
   }
 
@@ -664,7 +840,7 @@ class parquet_reader_options_builder {
    */
   parquet_reader_options_builder& allow_mismatched_pq_schemas(bool val)
   {
-    options._allow_mismatched_pq_schemas = val;
+    options.enable_allow_mismatched_pq_schemas(val);
     return *this;
   }
 
@@ -677,7 +853,7 @@ class parquet_reader_options_builder {
    */
   parquet_reader_options_builder& ignore_missing_columns(bool val)
   {
-    options._ignore_missing_columns = val;
+    options.enable_ignore_missing_columns(val);
     return *this;
   }
 
@@ -689,7 +865,7 @@ class parquet_reader_options_builder {
    */
   parquet_reader_options_builder& set_column_schema(std::vector<reader_column_schema> val)
   {
-    options._reader_column_schema = std::move(val);
+    options.set_column_schema(std::move(val));
     return *this;
   }
 
@@ -747,12 +923,14 @@ class parquet_reader_options_builder {
   /**
    * @brief timestamp_type used to cast timestamp columns.
    *
+   * @throw std::invalid_argument if `type` is TIMESTAMP_DAYS or neither EMPTY nor a timestamp type
+   *
    * @param type The timestamp data_type to which all timestamp columns need to be cast
    * @return this for chaining
    */
   parquet_reader_options_builder& timestamp_type(data_type type)
   {
-    options._timestamp_type = type;
+    options.set_timestamp_type(type);
     return *this;
   }
 
@@ -765,19 +943,19 @@ class parquet_reader_options_builder {
    */
   parquet_reader_options_builder& decimal_width(type_id width)
   {
-    options._decimal_width = width;
+    options.set_decimal_width(width);
     return *this;
   }
 
   /**
-   * @brief Enable/disable use of JIT for filter step.
+   * @brief Sets whether to use JIT for filtering.
    *
-   * @param use_jit_filter Boolean value whether to use JIT filter
+   * @param val Boolean indicating whether to enable JIT filtering.
    * @return this for chaining
    */
-  parquet_reader_options_builder& use_jit_filter(bool use_jit_filter)
+  parquet_reader_options_builder& use_jit_filter(bool val)
   {
-    options._use_jit_filter = use_jit_filter;
+    options.enable_use_jit_filter(val);
     return *this;
   }
 
@@ -792,7 +970,48 @@ class parquet_reader_options_builder {
    */
   parquet_reader_options_builder& case_sensitive_names(bool val)
   {
-    options._case_sensitive_names = val;
+    options.enable_case_sensitive_names(val);
+    return *this;
+  }
+
+  /**
+   * @brief Sets whether to prepend a source file index column to the output.
+   *
+   * @param val Boolean indicating whether to prepend a source file index column
+   * @return this for chaining
+   */
+  parquet_reader_options_builder& prepend_source_index_column(bool val)
+  {
+    options.enable_prepend_source_index_column(val);
+    return *this;
+  }
+
+  /**
+   * @brief Sets whether to prepend a file-local row index column to the output.
+   *
+   * @param val Boolean indicating whether to prepend a row index column
+   * @return this for chaining
+   */
+  parquet_reader_options_builder& prepend_row_index_column(bool val)
+  {
+    options.enable_prepend_row_index_column(val);
+    return *this;
+  }
+
+  /**
+   * @brief Sets options for enabling/disabling output of DICTIONARY32 columns for flat string
+   * columns.
+   *
+   * @param val Boolean value whether to output flat string columns as DICTIONARY32 encoded columns
+   *
+   * @note When enabled, the output columns will be of type DICTIONARY32. When disabled, the output
+   * columns will be of type STRING.
+   *
+   * @return this for chaining
+   */
+  parquet_reader_options_builder& output_dict_columns(bool val)
+  {
+    options.enable_output_dict_columns(val);
     return *this;
   }
 
@@ -821,17 +1040,19 @@ class parquet_reader_options_builder {
  *  auto result  = cudf::io::read_parquet(options);
  * @endcode
  *
+ * Row-group selection and output ordering are described in
+ * `parquet_reader_options::set_row_groups()`.
+ *
  * @param options Settings for controlling reading behavior
  * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate device memory of the table in the returned
- * table_with_metadata
+ * @param mr Memory resources used to allocate temporary and output table device memory
  *
  * @return The set of columns along with metadata
  */
 table_with_metadata read_parquet(
   parquet_reader_options const& options,
-  rmm::cuda_stream_view stream      = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Reads a Parquet dataset into a set of columns using pre-existing Parquet datasources and
@@ -845,12 +1066,14 @@ table_with_metadata read_parquet(
  *  auto result  = cudf::io::read_parquet(std::move(sources), std::move(metadatas), options);
  * @endcode
  *
+ * Row-group selection and output ordering are described in
+ * `parquet_reader_options::set_row_groups()`.
+ *
  * @param sources Input `datasource` objects to read the dataset from
  * @param parquet_metadatas Pre-materialized Parquet file metadata(s). Read from sources if empty
  * @param options Settings for controlling reading behavior
  * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to allocate device memory of the table in the returned
- * table_with_metadata
+ * @param mr Memory resources used to allocate temporary and output table device memory
  *
  * @return The set of columns along with metadata
  */
@@ -858,8 +1081,8 @@ table_with_metadata read_parquet(
   std::vector<std::unique_ptr<cudf::io::datasource>>&& sources,
   std::vector<parquet::FileMetaData>&& parquet_metadatas,
   parquet_reader_options const& options,
-  rmm::cuda_stream_view stream      = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief The chunked parquet reader class to read Parquet file iteratively in to a series of
@@ -891,13 +1114,12 @@ class chunked_parquet_reader {
    *        or `0` if there is no limit
    * @param options The options used to read Parquet file
    * @param stream CUDA stream used for device memory operations and kernel launches
-   * @param mr Device memory resource to use for device memory allocation
+   * @param mr Memory resources used to allocate temporary and output device memory
    */
-  chunked_parquet_reader(
-    std::size_t chunk_read_limit,
-    parquet_reader_options const& options,
-    rmm::cuda_stream_view stream      = cudf::get_default_stream(),
-    rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  chunked_parquet_reader(std::size_t chunk_read_limit,
+                         parquet_reader_options const& options,
+                         cuda::stream_ref stream   = cudf::get_default_stream(),
+                         cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Constructor for chunked reader using pre-existing Parquet datasources and
@@ -913,15 +1135,14 @@ class chunked_parquet_reader {
    * @param parquet_metadatas Pre-materialized Parquet file metadata(s). Read from sources if empty
    * @param options The options used to read Parquet file
    * @param stream CUDA stream used for device memory operations and kernel launches
-   * @param mr Device memory resource to use for device memory allocation
+   * @param mr Memory resources used to allocate temporary and output device memory
    */
-  chunked_parquet_reader(
-    std::size_t chunk_read_limit,
-    std::vector<std::unique_ptr<cudf::io::datasource>>&& sources,
-    std::vector<parquet::FileMetaData>&& parquet_metadatas,
-    parquet_reader_options const& options,
-    rmm::cuda_stream_view stream      = cudf::get_default_stream(),
-    rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  chunked_parquet_reader(std::size_t chunk_read_limit,
+                         std::vector<std::unique_ptr<cudf::io::datasource>>&& sources,
+                         std::vector<parquet::FileMetaData>&& parquet_metadatas,
+                         parquet_reader_options const& options,
+                         cuda::stream_ref stream   = cudf::get_default_stream(),
+                         cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Constructor for chunked reader.
@@ -940,14 +1161,13 @@ class chunked_parquet_reader {
    * `0` if there is no limit
    * @param options The options used to read Parquet file
    * @param stream CUDA stream used for device memory operations and kernel launches
-   * @param mr Device memory resource to use for device memory allocation
+   * @param mr Memory resources used to allocate temporary and output device memory
    */
-  chunked_parquet_reader(
-    std::size_t chunk_read_limit,
-    std::size_t pass_read_limit,
-    parquet_reader_options const& options,
-    rmm::cuda_stream_view stream      = cudf::get_default_stream(),
-    rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  chunked_parquet_reader(std::size_t chunk_read_limit,
+                         std::size_t pass_read_limit,
+                         parquet_reader_options const& options,
+                         cuda::stream_ref stream   = cudf::get_default_stream(),
+                         cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Constructor for chunked reader using pre-existing Parquet datasources and
@@ -969,16 +1189,15 @@ class chunked_parquet_reader {
    * @param parquet_metadatas Pre-materialized Parquet file metadata(s). Read from sources if empty
    * @param options The options used to read Parquet file
    * @param stream CUDA stream used for device memory operations and kernel launches
-   * @param mr Device memory resource to use for device memory allocation
+   * @param mr Memory resources used to allocate temporary and output device memory
    */
-  chunked_parquet_reader(
-    std::size_t chunk_read_limit,
-    std::size_t pass_read_limit,
-    std::vector<std::unique_ptr<cudf::io::datasource>>&& sources,
-    std::vector<parquet::FileMetaData>&& parquet_metadatas,
-    parquet_reader_options const& options,
-    rmm::cuda_stream_view stream      = cudf::get_default_stream(),
-    rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  chunked_parquet_reader(std::size_t chunk_read_limit,
+                         std::size_t pass_read_limit,
+                         std::vector<std::unique_ptr<cudf::io::datasource>>&& sources,
+                         std::vector<parquet::FileMetaData>&& parquet_metadatas,
+                         parquet_reader_options const& options,
+                         cuda::stream_ref stream   = cudf::get_default_stream(),
+                         cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Destructor, destroying the internal reader instance.
@@ -1017,7 +1236,6 @@ class chunked_parquet_reader {
 /**
  * @addtogroup io_writers
  * @{
- * @file
  */
 
 /**
@@ -1061,6 +1279,8 @@ class parquet_writer_options_base {
   size_type _max_page_size_rows = default_max_page_size_rows;
   // Maximum size of min or max values in column index
   int32_t _column_index_truncate_length = default_column_index_truncate_length;
+  // Maximum size of min or max values in column chunk and page header statistics
+  int32_t _statistics_truncate_length = default_statistics_truncate_length;
   // When to use dictionary encoding for data
   dictionary_policy _dictionary_policy = dictionary_policy::ADAPTIVE;
   // Maximum size of column chunk dictionary (in bytes)
@@ -1201,6 +1421,14 @@ class parquet_writer_options_base {
   }
 
   /**
+   * @brief Returns maximum length of min or max values in column chunk and page header
+   * statistics, in bytes.
+   *
+   * @return length min/max will be truncated to
+   */
+  [[nodiscard]] auto get_statistics_truncate_length() const { return _statistics_truncate_length; }
+
+  /**
    * @brief Returns policy for dictionary use.
    *
    * @return policy for dictionary use
@@ -1339,6 +1567,14 @@ class parquet_writer_options_base {
    * @param size_bytes length min/max will be truncated to
    */
   void set_column_index_truncate_length(int32_t size_bytes);
+
+  /**
+   * @brief Sets the maximum length of min or max values in column chunk and page header
+   * statistics, in bytes.
+   *
+   * @param size_bytes length min/max will be truncated to
+   */
+  void set_statistics_truncate_length(int32_t size_bytes);
 
   /**
    * @brief Sets the policy for dictionary use.
@@ -1498,8 +1734,8 @@ class parquet_writer_options_builder_base {
    *
    * Values exceeding this limit will be truncated, but modified such that they will still
    * be valid lower and upper bounds. This only applies to variable length types, such as string.
-   * Maximum values will not be truncated if there is no suitable truncation that results in
-   * a valid upper bound.
+   * A max with no valid truncation is written in full if it fits `statistics_truncate_length`, else
+   * the chunk's column index is omitted.
    *
    * Default value is 64.
    *
@@ -1507,6 +1743,18 @@ class parquet_writer_options_builder_base {
    * @return this for chaining
    */
   BuilderT& column_index_truncate_length(int32_t val);
+
+  /**
+   * @brief Sets the maximum size in bytes of string and binary min/max statistics values.
+   *
+   * Longer values are truncated to valid bounds and marked inexact. A max with no valid truncation
+   * is omitted. Fixed-length byte array values are never truncated: if wider than this limit and
+   * `sizeof(__int128_t)` bytes, their min/max and the chunk's column index are omitted.
+   *
+   * @param val length min/max will be truncated to, with 0 indicating no truncation
+   * @return this for chaining
+   */
+  BuilderT& statistics_truncate_length(int32_t val);
 
   /**
    * @brief Sets the policy for dictionary use.
@@ -1772,12 +2020,15 @@ class parquet_writer_options_builder
  *
  * @param options Settings for controlling writing behavior
  * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Memory resources used for temporary allocations
  * @return A parquet-compatible blob that contains the file metadata (parquet FileMetadata thrift
  * message).
  */
 
 std::unique_ptr<std::vector<uint8_t>> write_parquet(
-  parquet_writer_options const& options, rmm::cuda_stream_view stream = cudf::get_default_stream());
+  parquet_writer_options const& options,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Merges multiple raw metadata blobs that were previously created by write_parquet
@@ -1879,9 +2130,13 @@ class chunked_parquet_writer {
    *
    * @param[in] options options used to write table
    * @param[in] stream CUDA stream used for device memory operations and kernel launches
+   * @param[in] mr Memory resources used for temporary allocations by this constructor and by
+   * `write()` and `close()`. The resources, including the current device resource when `mr` is
+   * defaulted, must stay valid and unchanged until the writer is destroyed, even after `close()`.
    */
   chunked_parquet_writer(chunked_parquet_writer_options const& options,
-                         rmm::cuda_stream_view stream = cudf::get_default_stream());
+                         cuda::stream_ref stream   = cudf::get_default_stream(),
+                         cudf::memory_resources mr = cudf::get_current_device_resource_ref());
   /**
    * @brief Default destructor.
    *        This is added to not leak detail API

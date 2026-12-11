@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -10,10 +10,19 @@
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/hashing.hpp>
+#include <cudf/table/table_view.hpp>
 
 constexpr cudf::test::debug_output_level verbosity{cudf::test::debug_output_level::ALL_ERRORS};
 
 class MD5HashTest : public cudf::test::BaseFixture {};
+
+TEST_F(MD5HashTest, ZeroColumns)
+{
+  constexpr auto digest = "d41d8cd98f00b204e9800998ecf8427e";
+  cudf::test::strings_column_wrapper const expected{digest, digest, digest};
+  auto const result = cudf::hashing::md5(cudf::table_view{{}, 3});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
+}
 
 TEST_F(MD5HashTest, MultiValue)
 {

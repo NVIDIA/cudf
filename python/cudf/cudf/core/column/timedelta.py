@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -21,10 +21,12 @@ from cudf.core.column.column import (
     as_column,
     fixed_dtype_policy,
 )
-from cudf.core.column.temporal_base import TemporalBaseColumn
+from cudf.core.column.temporal_base import (
+    TemporalBaseColumn,
+    _raise_on_invalid_ordering_scalar,
+)
 from cudf.errors import MixedTypeError
 from cudf.utils.dtypes import (
-    CUDF_STRING_DTYPE,
     cudf_dtype_from_pa_type,
     cudf_dtype_to_pa_type,
     dtype_to_pylibcudf_type,
@@ -49,7 +51,7 @@ if TYPE_CHECKING:
 
 @functools.cache
 def get_np_td_unit_conversion(
-    reso: str, dtype: None | np.dtype
+    reso: str, dtype: np.dtype | None
 ) -> np.timedelta64:
     td = np.timedelta64(unit_to_nanoseconds_conversion[reso], "ns")
     if dtype is not None:
@@ -120,6 +122,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
 
     def _binaryop(self, other: ColumnBinaryOperand, op: str) -> ColumnBase:
         reflect, op = self._check_reflected_op(op)
+        _raise_on_invalid_ordering_scalar(self.dtype, other, op)
         other = self._normalize_binop_operand(other)
         if other is NotImplemented:
             return NotImplemented
@@ -217,8 +220,8 @@ class TimeDeltaColumn(TemporalBaseColumn):
     def total_seconds(self) -> ColumnBase:
         conversion = unit_to_nanoseconds_conversion[self.time_unit] / 1e9
         # Typecast to decimal128 to avoid floating point precision issues
-        # https://github.com/rapidsai/cudf/issues/17664
-        return (
+        # https://github.com/NVIDIA/cudf/issues/17664
+        result = (
             (self.astype(self._UNDERLYING_DTYPE) * conversion)
             .astype(
                 cudf.Decimal128Dtype(cudf.Decimal128Dtype.MAX_PRECISION, 9)
@@ -226,19 +229,22 @@ class TimeDeltaColumn(TemporalBaseColumn):
             .round(decimals=abs(int(math.log10(conversion))))
             .astype(np.dtype(np.float64))
         )
+        if isinstance(self.dtype, pd.ArrowDtype):
+            result = result.astype(
+                get_dtype_of_same_kind(self.dtype, np.dtype(np.float64))
+            )
+        return result
 
     def as_datetime_column(self, dtype: np.dtype) -> None:  # type: ignore[override]
         raise TypeError(
             f"cannot astype a timedelta from {self.dtype} to {dtype}"
         )
 
-    def strftime(
-        self, format: str, dtype: DtypeObj = CUDF_STRING_DTYPE
-    ) -> StringColumn:
+    def strftime(self, format: str, dtype: DtypeObj) -> StringColumn:
         if len(self) == 0:
-            return super().strftime(format)
+            return super().strftime(format, dtype)
         return cast(
-            cudf.core.column.string.StringColumn,
+            "cudf.core.column.string.StringColumn",
             PylibcudfFunction(
                 plc.strings.convert.convert_durations.from_durations,
                 fixed_dtype_policy(dtype),
@@ -256,49 +262,59 @@ class TimeDeltaColumn(TemporalBaseColumn):
             )
         if isinstance(dtype, np.dtype) and dtype.kind == "U":
             dtype = np.dtype("object")
-        if cudf.get_option("mode.pandas_compatible"):
-            components = self.components
-            has_hours = components["hours"].any()
-            has_minutes = components["minutes"].any()
-            has_seconds = components["seconds"].any()
-            has_millis = (
-                self.time_unit in {"ns", "us", "ms"}
-                and components["milliseconds"].any()
+        if isinstance(self.dtype, pd.ArrowDtype) and isinstance(
+            dtype, pd.StringDtype
+        ):
+            # pandas formats each Arrow duration as a Timedelta scalar, including
+            # the time on whole days and a positive time after a negative day.
+            ticks = self.as_numerical_column(self._UNDERLYING_DTYPE)
+            ticks = ticks.copy_if_else(
+                plc.Scalar.from_py(None, dtype=plc.DataType(plc.TypeId.INT64)),
+                ticks != pd.NaT.value,
             )
-            has_micros = (
-                self.time_unit in {"ns", "us"} and self.microseconds.any()
+            ticks_per_day = (
+                unit_to_nanoseconds_conversion["D"]
+                // unit_to_nanoseconds_conversion[self.time_unit]
             )
-            has_nanos = self.time_unit == "ns" and self.nanoseconds.any()
-
-            has_subday = has_hours or has_minutes or has_seconds
-            has_fraction = has_millis or has_micros or has_nanos
-            return self._as_string_pandas_compat(
+            days = (ticks // ticks_per_day).as_string_column(dtype)
+            time_of_day = (ticks % ticks_per_day).as_timedelta_column(
+                self.dtype.numpy_dtype
+            )
+            clock = time_of_day._as_string_pandas_compat(
                 dtype,
-                has_subday=has_subday,
-                has_fraction=has_fraction,
-                has_nanos=has_nanos,
+                "%H:%M:%S",
+                has_fraction=self.time_unit != "s",
             )
+            return days.concatenate(
+                [clock], " days ", None
+            ).replace_with_backrefs(r"^(-\d+ days )", r"\1+")
+        components = self.components
+        has_hours = components["hours"].any()
+        has_minutes = components["minutes"].any()
+        has_seconds = components["seconds"].any()
+        has_millis = (
+            self.time_unit in {"ns", "us", "ms"}
+            and components["milliseconds"].any()
+        )
+        has_micros = self.time_unit in {"ns", "us"} and self.microseconds.any()
+        has_nanos = self.time_unit == "ns" and self.nanoseconds.any()
 
-        return self.strftime("%D days %H:%M:%S", dtype=dtype)
+        has_subday = has_hours or has_minutes or has_seconds
+        has_fraction = has_millis or has_micros or has_nanos
+        return self._as_string_pandas_compat(
+            dtype,
+            "%D days %H:%M:%S" if has_subday or has_fraction else "%D days",
+            has_fraction=has_fraction,
+        )
 
     def _as_string_pandas_compat(
         self,
         dtype: DtypeObj,
+        fmt: str,
         *,
-        has_subday: bool,
         has_fraction: bool,
-        has_nanos: bool,
     ) -> StringColumn:
         """Convert to string using pandas-compatible formatting."""
-        nat_scalar = pa_scalar_to_plc_scalar(
-            pa.scalar("NaT", type=pa.string())
-        )
-
-        if not (has_subday or has_fraction):
-            fmt = "%D days"
-        else:
-            fmt = "%D days %H:%M:%S"
-
         with self.access(mode="read", scope="internal"):
             # Determine which pylibcudf column to format: for ms we
             # cast to us so %S natively outputs 6 fractional digits.
@@ -316,23 +332,13 @@ class TimeDeltaColumn(TemporalBaseColumn):
             )
 
         if has_fraction:
-            if has_nanos:
+            if self.time_unit == "ns":
                 # Rows that are exact microseconds: strip the
                 # trailing "000" → 6 digits.
                 plc_result = plc.strings.replace_re.replace_with_backrefs(
                     plc_result,
                     plc.strings.regex_program.RegexProgram.create(
                         r"(\.\d{6})000$",
-                        plc.strings.regex_flags.RegexFlags.DEFAULT,
-                    ),
-                    r"\1",
-                )
-            elif self.time_unit == "ns":
-                # No actual nanos but stored as ns: trim 9 → 6.
-                plc_result = plc.strings.replace_re.replace_with_backrefs(
-                    plc_result,
-                    plc.strings.regex_program.RegexProgram.create(
-                        r"(\.\d{6})\d{3}$",
                         plc.strings.regex_flags.RegexFlags.DEFAULT,
                     ),
                     r"\1",
@@ -350,11 +356,8 @@ class TimeDeltaColumn(TemporalBaseColumn):
                 r"\1",
             )
 
-        # Fill nulls with "NaT".
-        plc_result = plc.replace.replace_nulls(plc_result, nat_scalar)
-
         return cast(
-            cudf.core.column.string.StringColumn,
+            "cudf.core.column.string.StringColumn",
             ColumnBase.create(plc_result, dtype),
         )
 

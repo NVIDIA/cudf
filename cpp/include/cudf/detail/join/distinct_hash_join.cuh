@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -8,11 +8,11 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/mr/polymorphic_allocator.hpp>
 
 #include <cuco/static_set.cuh>
+#include <cuda/stream>
 
 #include <cstddef>
 #include <memory>
@@ -111,20 +111,25 @@ class distinct_hash_join {
    * @param right The right table, from which the hash table is built
    * @param compare_nulls Controls whether null join-key values should match or not.
    * @param stream CUDA stream used for device memory operations and kernel launches.
+   * @param mr Memory resources: the output resource backs the hash table and preprocessed right
+   * table, which live as long as this object; the temporary resource backs construction scratch.
    */
   distinct_hash_join(cudf::table_view const& right,
                      cudf::null_equality compare_nulls,
-                     rmm::cuda_stream_view stream);
+                     cuda::stream_ref stream,
+                     cudf::memory_resources mr);
 
   /**
-   * @copydoc distinct_hash_join(cudf::table_view const&, null_equality, rmm::cuda_stream_view)
+   * @copydoc distinct_hash_join(cudf::table_view const&, null_equality, cuda::stream_ref,
+   * cudf::memory_resources)
    *
    * @param load_factor The hash table occupancy ratio in (0,1]. A value of 0.5 means 50% occupancy.
    */
   distinct_hash_join(cudf::table_view const& right,
                      cudf::null_equality compare_nulls,
                      double load_factor,
-                     rmm::cuda_stream_view stream);
+                     cuda::stream_ref stream,
+                     cudf::memory_resources mr);
 
   /**
    * @copydoc cudf::distinct_hash_join::inner_join
@@ -132,16 +137,15 @@ class distinct_hash_join {
   std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
             std::unique_ptr<rmm::device_uvector<size_type>>>
   inner_join(cudf::table_view const& left,
-             rmm::cuda_stream_view stream,
-             rmm::device_async_resource_ref mr) const;
+             cuda::stream_ref stream,
+             cudf::memory_resources mr) const;
 
   /**
    * @copydoc cudf::distinct_hash_join::left_join
    */
-  std::unique_ptr<rmm::device_uvector<size_type>> left_join(
-    cudf::table_view const& left,
-    rmm::cuda_stream_view stream,
-    rmm::device_async_resource_ref mr) const;
+  std::unique_ptr<rmm::device_uvector<size_type>> left_join(cudf::table_view const& left,
+                                                            cuda::stream_ref stream,
+                                                            cudf::memory_resources mr) const;
 
  private:
   using probing_scheme_type = cuco::linear_probing<1, hasher>;
@@ -159,6 +163,7 @@ class distinct_hash_join {
   bool _has_nested_columns;  ///< True if nested columns are present in right and left tables
   cudf::null_equality _nulls_equal;  ///< Whether to consider nulls as equal
   cudf::table_view _right;           ///< Input table to build the hash map
+  cudf::memory_resources _mr;        ///< Resources backing this object's allocations
   std::shared_ptr<cudf::detail::row::equality::preprocessed_table>
     _preprocessed_right;        ///< Input table preprocssed for row operators
   hash_table_type _hash_table;  ///< Hash table built on `_right`

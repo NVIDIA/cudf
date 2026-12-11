@@ -1,7 +1,8 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import string
 from functools import partial
 
 import pytest
@@ -9,19 +10,12 @@ import pytest
 import polars as pl
 
 from cudf_polars import execute_with_cudf
+from cudf_polars.dsl.translate import Translator
 from cudf_polars.testing.asserts import (
-    assert_collect_raises,
     assert_gpu_result_equal,
     assert_ir_translation_raises,
 )
 from cudf_polars.testing.engine_utils import is_streaming_engine
-from cudf_polars.utils.versions import (
-    POLARS_VERSION_LT_131,
-    POLARS_VERSION_LT_132,
-    POLARS_VERSION_LT_133,
-    POLARS_VERSION_LT_136,
-    POLARS_VERSION_LT_138,
-)
 
 
 @pytest.fixture
@@ -155,22 +149,44 @@ def test_supported_stringfunction_expression(engine: pl.GPUEngine, ldf):
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_unsupported_stringfunction(ldf):
+def test_starts_ends_with_null_literal(engine: pl.GPUEngine):
+    q = pl.LazyFrame({"a": ["apple", None, "banana"]}).select(
+        pl.col("a").str.starts_with(pl.lit(None, dtype=pl.String)).alias("starts"),
+        pl.col("a").str.ends_with(pl.lit(None, dtype=pl.String)).alias("ends"),
+    )
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_unsupported_stringfunction(engine: pl.GPUEngine, ldf):
     q = ldf.select(pl.col("a").str.encode("hex"))
 
-    assert_ir_translation_raises(q, NotImplementedError)
+    assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
-def test_contains_re_non_strict_raises(ldf):
+def test_contains_re_non_strict(engine: pl.GPUEngine, ldf):
     q = ldf.select(pl.col("a").str.contains(".", strict=False))
+    assert_gpu_result_equal(q, engine=engine)
 
-    assert_ir_translation_raises(q, NotImplementedError)
+
+def test_contains_re_non_strict_invalid(engine: pl.GPUEngine, ldf):
+    q = ldf.select(pl.col("a").str.contains("[", strict=False))
+    assert_gpu_result_equal(q, engine=engine)
 
 
-def test_contains_re_non_literal_raises(ldf):
+def test_contains_empty_regex_with_null(engine: pl.GPUEngine):
+    q = pl.LazyFrame({"a": ["abc", None, ""]}).select(pl.col("a").str.contains(""))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_contains_re_non_strict_libcudf_unsupported(engine: pl.GPUEngine, ldf):
+    q = ldf.select(pl.col("a").str.contains("a{1000}", strict=False))
+    assert_ir_translation_raises(q, engine, NotImplementedError)
+
+
+def test_contains_re_non_literal_raises(engine: pl.GPUEngine, ldf):
     q = ldf.select(pl.col("a").str.contains(pl.col("c"), literal=False))
 
-    assert_ir_translation_raises(q, NotImplementedError)
+    assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
 @pytest.mark.parametrize(
@@ -226,14 +242,28 @@ def test_slice_scalars_length_and_offset(engine: pl.GPUEngine, ldf, offset, leng
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_slice_column(slice_column_data):
+def test_slice_column(engine: pl.GPUEngine, slice_column_data):
     if "length" in slice_column_data.collect_schema():
         q = slice_column_data.select(
             pl.col("a").str.slice(pl.col("start"), pl.col("length"))
         )
     else:
         q = slice_column_data.select(pl.col("a").str.slice(pl.col("start")))
-    assert_ir_translation_raises(q, NotImplementedError)
+    assert_ir_translation_raises(q, engine, NotImplementedError)
+    translator = Translator(q._ldf.visit(), engine)
+    translator.translate_ir()
+    assert any(
+        "only supports literal start and stop" in str(e) for e in translator.errors
+    )
+
+
+@pytest.mark.parametrize("name", ["head", "tail"])
+def test_head_tail_expr_n(engine: pl.GPUEngine, name):
+    df = pl.LazyFrame(
+        {"a": ["abcdef", "hello", None, "xy", "abcd"], "n": [2, 0, 3, None, -1]}
+    )
+    q = df.select(getattr(pl.col("a").str, name)(pl.col("n")))
+    assert_gpu_result_equal(q, engine=engine)
 
 
 @pytest.fixture
@@ -254,9 +284,9 @@ def test_split_exact(engine: pl.GPUEngine, ldf_split, n):
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_split_exact_inclusive_unsupported(ldf_split):
+def test_split_exact_inclusive_unsupported(engine: pl.GPUEngine, ldf_split):
     q = ldf_split.select(pl.col("a").str.split_exact("_", 1, inclusive=True))
-    assert_ir_translation_raises(q, NotImplementedError)
+    assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
 def test_split_exact_null_correct_children(engine: pl.GPUEngine):
@@ -304,16 +334,46 @@ def test_to_datetime(
         outcome = "success"
 
     if outcome == "translation_error":
-        assert_ir_translation_raises(q, NotImplementedError)
+        assert_ir_translation_raises(q, engine, NotImplementedError)
     elif outcome == "collect_error":
-        cudf_exc = pl.exceptions.InvalidOperationError
-        assert_collect_raises(
-            q,
-            polars_except=pl.exceptions.InvalidOperationError,
-            cudf_except=cudf_exc,
-        )
+        with pytest.raises(pl.exceptions.InvalidOperationError):
+            q.collect(engine="in-memory")
+        if is_streaming_engine(engine):
+            with pytest.RaisesGroup(pl.exceptions.InvalidOperationError):
+                q.collect(engine=engine)
+        else:
+            with pytest.raises(pl.exceptions.InvalidOperationError):
+                q.collect(engine=engine)
     else:
         assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "format",
+    [
+        "%Y-%m-%dT%H:%M:%S%#z",
+        "%#z",
+        # A literal "%%" does not cancel a following "%#" flag.
+        "%Y-%m-%d %%%#z",
+    ],
+)
+def test_to_datetime_unsupported_format_raises(engine: pl.GPUEngine, format):
+    df = pl.LazyFrame({"a": ["2020-01-01T00:00:00Z", "invalid"]})
+    q = df.select(
+        pl.col("a").str.strptime(pl.Datetime, format, strict=False, cache=False)
+    )
+    assert_ir_translation_raises(q, engine, NotImplementedError)
+
+
+def test_to_datetime_escaped_percent_hash(engine: pl.GPUEngine):
+    # "%%" is a literal "%", so "%%#" is not the "#" flag. The literal suffix
+    # is "#x" rather than "#z": Polars matches the "%#z" substring of "%%#z"
+    # as a timezone directive and rejects every conversion.
+    df = pl.LazyFrame({"a": ["2020-01-01 %#x", "2021-06-15 %#x"]})
+    q = df.select(
+        pl.col("a").str.strptime(pl.Datetime("ms"), "%Y-%m-%d %%#x", cache=False)
+    )
+    assert_gpu_result_equal(q, engine=engine)
 
 
 @pytest.mark.parametrize(
@@ -327,63 +387,60 @@ def test_replace_literal(engine: pl.GPUEngine, ldf, target, repl, n):
 
 
 @pytest.mark.parametrize("target, repl", [("", ""), ("a", pl.col("a"))])
-def test_replace_literal_unsupported(ldf, target, repl):
+def test_replace_literal_unsupported(engine: pl.GPUEngine, ldf, target, repl):
     q = ldf.select(pl.col("a").str.replace(target, repl, literal=True))
-    assert_ir_translation_raises(q, NotImplementedError)
+    assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
-def test_replace_re(ldf):
+def test_replace_re(engine: pl.GPUEngine, ldf):
     q = ldf.select(pl.col("a").str.replace("A", "a", literal=False))
-    assert_ir_translation_raises(q, NotImplementedError)
+    assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
 @pytest.mark.parametrize(
     "target,repl",
     [
-        (["A", "de", "kLm", "awef"], "a"),
-        (["A", "de", "kLm", "awef"], ""),
+        (["A", "de", "kLm", "awef"], ["a"]),
+        (["A", "de", "kLm", "awef"], [""]),
         (["A", "de", "kLm", "awef"], ["a", "b", "c", "d"]),
         (["A", "de", "kLm", "awef"], ["a", "b", "c", ""]),
         (
-            pl.lit(pl.Series(["A", "de", "kLm", "awef"])),
-            pl.lit(pl.Series(["a", "b", "c", "d"])),
+            pl.lit(pl.Series(["A", "de", "kLm", "awef"])).implode(),
+            pl.lit(pl.Series(["a", "b", "c", "d"])).implode(),
         ),
     ],
 )
 def test_replace_many(engine: pl.GPUEngine, ldf, target, repl):
     q = ldf.select(pl.col("a").str.replace_many(target, repl))
-    _need_support_for_implode_agg = isinstance(repl, list)
-    if _need_support_for_implode_agg:
-        assert_gpu_result_equal(q, engine=engine)
-    elif POLARS_VERSION_LT_131:
-        assert_ir_translation_raises(q, NotImplementedError)
-    else:
-        # Polars 1.31 now gives us replacement argument as a list
-        assert_gpu_result_equal(q, engine=engine)
+    assert_gpu_result_equal(q, engine=engine)
 
 
 @pytest.mark.parametrize(
     "target,repl",
-    [(["A", ""], ["a", "b"]), (pl.col("a").drop_nulls(), pl.col("a").drop_nulls())],
+    [
+        (["A", ""], ["a", "b"]),
+        (pl.col("a").drop_nulls().implode(), pl.col("a").drop_nulls().implode()),
+    ],
 )
-def test_replace_many_notimplemented(ldf, target, repl):
+def test_replace_many_notimplemented(engine: pl.GPUEngine, ldf, target, repl):
     q = ldf.select(pl.col("a").str.replace_many(target, repl))
-    assert_ir_translation_raises(q, NotImplementedError)
+    assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
-def test_replace_many_ascii_case(ldf):
+def test_replace_many_ascii_case(engine: pl.GPUEngine, ldf):
     q = ldf.select(
-        pl.col("a").str.replace_many(["a", "b", "c"], "a", ascii_case_insensitive=True)
+        pl.col("a").str.replace_many(
+            ["a", "b", "c"], ["a"], ascii_case_insensitive=True
+        )
     )
 
-    assert_ir_translation_raises(q, NotImplementedError)
+    assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
-@pytest.mark.skipif(POLARS_VERSION_LT_136, reason="leftmost arg added in 1.36")
-def test_replace_many_leftmost(ldf):
-    q = ldf.select(pl.col("a").str.replace_many(["a", "b"], "x", leftmost=True))
+def test_replace_many_leftmost(engine: pl.GPUEngine, ldf):
+    q = ldf.select(pl.col("a").str.replace_many(["a", "b"], ["x"], leftmost=True))
 
-    assert_ir_translation_raises(q, NotImplementedError)
+    assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
 _strip_data = [
@@ -453,9 +510,9 @@ def test_strip_chars_end(engine: pl.GPUEngine, strip_ldf, to_strip):
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_strip_chars_column(strip_ldf):
+def test_strip_chars_column(engine: pl.GPUEngine, strip_ldf):
     q = strip_ldf.select(pl.col("a").str.strip_chars(pl.col("a")))
-    assert_ir_translation_raises(q, NotImplementedError)
+    assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
 def test_invalid_regex_raises():
@@ -463,27 +520,90 @@ def test_invalid_regex_raises():
 
     q = df.select(pl.col("a").str.contains(r"ab)", strict=True))
 
-    assert_collect_raises(
-        q,
-        polars_except=pl.exceptions.ComputeError,
-        cudf_except=pl.exceptions.ComputeError,
-    )
+    with pytest.raises(pl.exceptions.ComputeError):
+        q.collect()
+    with pytest.raises(pl.exceptions.ComputeError):
+        q.collect(engine=pl.GPUEngine(executor="in-memory", raise_on_fail=True))
 
 
-@pytest.mark.parametrize("pattern", ["a{1000}", "a(?i:B)", ""])
-def test_unsupported_regex_raises(pattern):
+@pytest.mark.parametrize("pattern", ["a{1000}", "(?x)a b", ""])
+def test_unsupported_regex_raises(engine: pl.GPUEngine, pattern):
     df = pl.LazyFrame({"a": ["abc"]})
 
     q = df.select(pl.col("a").str.contains(pattern, strict=True))
-    assert_ir_translation_raises(q, NotImplementedError)
+    if pattern == "":
+        assert_gpu_result_equal(q, engine=engine)
+    else:
+        assert_ir_translation_raises(q, engine, NotImplementedError)
 
     q = df.select(pl.col("a").str.count_matches(pattern))
-    assert_ir_translation_raises(q, NotImplementedError)
+    assert_ir_translation_raises(q, engine, NotImplementedError)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "(?i)ab",
+        "a(?i)b",
+        "(?i:a)b",
+        "(?m)^b",
+        "(?s)a.b",
+        "(?ims)^A.B$",
+        "x(?i)Y",
+        "(?s)",
+        "(?i)(?m)",
+        "a(?-i:B)",
+        "(?i)a(?-i)B",
+        "(?i:a(?-i:b))",
+        "(?m-i)^ab$",
+        "(?s)a(?-s).b",
+    ],
+)
+def test_regex_inline_flags(engine: pl.GPUEngine, pattern):
+    df = pl.LazyFrame({"a": ["ab", "AB", "aB", "Ab", "x\nb", "a\nb", "xy\nAB", None]})
+
+    q = df.select(pl.col("a").str.contains(pattern, strict=True))
+    assert_gpu_result_equal(q, engine=engine)
+
+    q = df.select(pl.col("a").str.count_matches(pattern))
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_string_to_integer(engine: pl.GPUEngine, str_to_integer_data, integer_type):
     q = str_to_integer_data.select(pl.col("a").cast(integer_type))
     assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_str_to_integer(engine: pl.GPUEngine, strict, integer_type):
+    df = pl.LazyFrame({"a": ["1", "2", "-3", None, "0"]})
+    q = df.select(pl.col("a").str.to_integer(dtype=integer_type, strict=strict))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_str_to_integer_non_strict_invalid_to_null(engine: pl.GPUEngine):
+    df = pl.LazyFrame({"a": ["1", "invalid", "", None, "999999999999999999999999"]})
+    q = df.select(pl.col("a").str.to_integer(dtype=pl.Int32, strict=False))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_str_to_integer_strict_raises(engine: pl.GPUEngine):
+    df = pl.LazyFrame({"a": ["1", "invalid"]})
+    q = df.select(pl.col("a").str.to_integer(strict=True))
+    with pytest.raises(pl.exceptions.ComputeError):
+        q.collect()
+    if is_streaming_engine(engine):
+        with pytest.RaisesGroup(pl.exceptions.InvalidOperationError):
+            q.collect(engine=engine)
+    else:
+        with pytest.raises(pl.exceptions.InvalidOperationError):
+            q.collect(engine=engine)
+
+
+def test_str_to_integer_base_unsupported(engine: pl.GPUEngine):
+    df = pl.LazyFrame({"a": ["110", "101"]})
+    q = df.select(pl.col("a").str.to_integer(base=2, strict=False))
+    assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
 def test_string_from_integer(engine: pl.GPUEngine, str_from_integer_data):
@@ -493,6 +613,23 @@ def test_string_from_integer(engine: pl.GPUEngine, str_from_integer_data):
 
 def test_string_to_float(engine: pl.GPUEngine, str_to_float_data, floating_type):
     q = str_to_float_data.select(pl.col("a").cast(floating_type))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize("scale", [0, 1, 2, 4])
+@pytest.mark.parametrize(
+    "values",
+    [
+        ["1.23", "-4.5", None, "0", "123456789.01", "abc", "1.234"],
+        [],
+        [None, None],
+        ["1.23"],
+    ],
+    ids=["mixed", "empty", "all-null", "single-row"],
+)
+def test_string_to_decimal(engine: pl.GPUEngine, scale, values):
+    ldf = pl.LazyFrame({"a": pl.Series(values, dtype=pl.String)})
+    q = ldf.select(pl.col("a").str.to_decimal(scale=scale))
     assert_gpu_result_equal(q, engine=engine)
 
 
@@ -515,14 +652,17 @@ def test_string_from_float(engine: pl.GPUEngine, request, str_from_float_data):
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_string_to_numeric_invalid(numeric_type):
+def test_string_to_numeric_invalid(engine, numeric_type):
     df = pl.LazyFrame({"a": ["a", "b", "c"]})
     q = df.select(pl.col("a").cast(numeric_type))
-    assert_collect_raises(
-        q,
-        polars_except=pl.exceptions.InvalidOperationError,
-        cudf_except=pl.exceptions.InvalidOperationError,
-    )
+    with pytest.raises(pl.exceptions.InvalidOperationError):
+        q.collect()
+    if is_streaming_engine(engine):
+        with pytest.RaisesGroup(pl.exceptions.InvalidOperationError):
+            q.collect(engine=engine)
+    else:
+        with pytest.raises(pl.exceptions.InvalidOperationError):
+            q.collect(engine=engine)
 
 
 @pytest.mark.parametrize("ignore_nulls", [False, True])
@@ -558,30 +698,17 @@ def test_string_zfill(engine: pl.GPUEngine, fill, input_strings):
     q = ldf.select(pl.col("a").str.zfill(fill))
 
     if fill is not None and fill < 0:
-        cudf_except = (
-            pl.exceptions.InvalidOperationError
-            if not POLARS_VERSION_LT_132
-            else pl.exceptions.ComputeError
-        )
-        assert_collect_raises(
-            q,
-            polars_except=pl.exceptions.InvalidOperationError,
-            cudf_except=cudf_except,
-        )
+        with pytest.raises(pl.exceptions.InvalidOperationError):
+            q.collect()
+        with pytest.raises(pl.exceptions.InvalidOperationError):
+            q.collect(engine=engine)
     else:
         assert_gpu_result_equal(q, engine=engine)
 
 
 @pytest.mark.parametrize(
     "fill",
-    [
-        5
-        if not POLARS_VERSION_LT_131
-        else pytest.param(5, marks=pytest.mark.xfail(reason="fixed in Polars 1.30")),
-        999
-        if not POLARS_VERSION_LT_131
-        else pytest.param(999, marks=pytest.mark.xfail(reason="fixed in Polars 1.30")),
-    ],
+    [5, 999],
 )
 def test_string_zfill_pl_129(engine: pl.GPUEngine, fill):
     ldf = pl.LazyFrame({"a": ["-1", "+2"]})
@@ -595,12 +722,8 @@ def test_string_zfill_pl_129(engine: pl.GPUEngine, fill):
         0,
         1,
         2,
-        5
-        if not POLARS_VERSION_LT_131
-        else pytest.param(5, marks=pytest.mark.xfail(reason="fixed in Polars 1.30")),
-        999
-        if not POLARS_VERSION_LT_131
-        else pytest.param(999, marks=pytest.mark.xfail(reason="fixed in Polars 1.30")),
+        5,
+        999,
         -1,
         pytest.param(None, marks=pytest.mark.xfail(reason="None dtype")),
     ],
@@ -614,26 +737,34 @@ def test_string_zfill_column(engine: pl.GPUEngine, fill):
     ).lazy()
     q = ldf.select(pl.col("input_strings").str.zfill(pl.col("fill")))
     if fill is not None and fill < 0:
-        cudf_except = (
-            pl.exceptions.InvalidOperationError if POLARS_VERSION_LT_132 else ()
-        )
-        assert_collect_raises(
-            q,
-            polars_except=pl.exceptions.InvalidOperationError,
-            cudf_except=cudf_except,
-        )
+        with pytest.raises(pl.exceptions.InvalidOperationError):
+            q.collect()
+        q.collect(engine=engine)
     else:
         assert_gpu_result_equal(q, engine=engine)
 
 
-def test_string_zfill_forbidden_chars():
+def test_string_zfill_column_null_widths(engine: pl.GPUEngine):
+    df = pl.LazyFrame(
+        {
+            "s": ["1", "0", "123", None, "45", "6"],
+            "w": [3, None, 5, 3, None, 0],
+        }
+    )
+    q = df.select(pl.col("s").str.zfill(pl.col("w")))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_string_zfill_forbidden_chars(engine: pl.GPUEngine):
     ldf = pl.LazyFrame({"a": ["Café", "345", "東京", None]})
     q = ldf.select(pl.col("a").str.zfill(3))
-    assert_collect_raises(
-        q,
-        polars_except=(),
-        cudf_except=pl.exceptions.InvalidOperationError,
-    )
+    # disallowed by libcudf
+    if is_streaming_engine(engine):
+        with pytest.RaisesGroup(pl.exceptions.InvalidOperationError):
+            q.collect(engine=engine)
+    else:
+        with pytest.raises(pl.exceptions.InvalidOperationError):
+            q.collect(engine=engine)
 
 
 @pytest.mark.parametrize(
@@ -663,10 +794,6 @@ def test_string_zfill_forbidden_chars():
     ],
 )
 def test_string_pad_start(engine: pl.GPUEngine, width, char):
-    if is_streaming_engine(engine):
-        pytest.skip(
-            "Avoiding possible segfault with cuda 12.9 builds https://github.com/rapidsai/cudf/issues/21828"
-        )
     df = pl.LazyFrame({"a": ["abc", "defg", "hij"]})
     q = df.select(pl.col("a").str.pad_start(width, char))
     assert_gpu_result_equal(q, engine=engine)
@@ -745,6 +872,43 @@ def test_string_head(engine: pl.GPUEngine, ldf, head):
     assert_gpu_result_equal(q, engine=engine)
 
 
+@pytest.mark.parametrize("operation", ["head", "tail"])
+@pytest.mark.parametrize("integer_type", [pl.Int32, pl.Int64])
+def test_string_head_tail_by_column(engine: pl.GPUEngine, operation, integer_type):
+    ldf = pl.LazyFrame(
+        {
+            "a": ["AbC", "de", "FGHI", None, "", "Wïth ünicode"],
+            "n": pl.Series([1, -1, 0, 2, None, 999], dtype=integer_type),
+        }
+    )
+    q = ldf.select(getattr(pl.col("a").str, operation)(pl.col("n")))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize("operation", ["head", "tail"])
+@pytest.mark.parametrize(
+    "a,n",
+    [
+        (
+            pl.Series([], dtype=pl.String),
+            pl.Series([], dtype=pl.Int64),
+        ),
+        (
+            pl.Series([None, None], dtype=pl.String),
+            pl.Series([1, -1], dtype=pl.Int64),
+        ),
+        (
+            pl.Series(["abc", None], dtype=pl.String),
+            pl.Series([None, None], dtype=pl.Int64),
+        ),
+    ],
+)
+def test_string_head_tail_by_column_shortcuts(engine: pl.GPUEngine, operation, a, n):
+    ldf = pl.LazyFrame({"a": a, "n": n})
+    q = ldf.select(getattr(pl.col("a").str, operation)(pl.col("n")))
+    assert_gpu_result_equal(q, engine=engine)
+
+
 @pytest.mark.parametrize("ignore_nulls", [True, False])
 @pytest.mark.parametrize("separator", ["*", ""])
 def test_concat_horizontal(engine: pl.GPUEngine, ldf, ignore_nulls, separator):
@@ -765,9 +929,6 @@ def test_contains_any(engine: pl.GPUEngine, ldf, ascii_case_insensitive):
 
 
 def test_contains_any_empty(engine: pl.GPUEngine):
-    # libcudf's ``contains_multiple`` asserts ``num_blocks > 0`` and crashes
-    # on a zero-row input, so the expression short-circuits to an empty
-    # bool column.
     ldf = pl.LazyFrame({"a": pl.Series([], dtype=pl.String)})
     q = ldf.select(pl.col("a").str.contains_any(["a", "b"]))
     assert_gpu_result_equal(q, engine=engine)
@@ -778,9 +939,16 @@ def test_count_matches(engine: pl.GPUEngine, ldf):
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_count_matches_literal_unsupported(ldf):
-    q = ldf.select(pl.col("a").str.count_matches("a", literal=True))
-    assert_ir_translation_raises(q, NotImplementedError)
+@pytest.mark.parametrize("pattern", ["a", ".", "a+", "+", "L"])
+def test_count_matches_literal(engine: pl.GPUEngine, pattern):
+    df = pl.LazyFrame({"a": ["a.b.c", "a1b2", "...", "", None, "a+a+a", "kLm"]})
+    q = df.select(pl.col("a").str.count_matches(pattern, literal=True))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_count_matches_literal_empty_unsupported(engine: pl.GPUEngine, ldf):
+    q = ldf.select(pl.col("a").str.count_matches("", literal=True))
+    assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
 def test_strip_prefix(engine: pl.GPUEngine, ldf):
@@ -819,10 +987,6 @@ def ldf_jsonlike():
 def test_json_decode(engine: pl.GPUEngine, ldf_jsonlike):
     q = ldf_jsonlike.select(pl.col("a").str.json_decode(pl.Struct({"a": pl.String()})))
     assert_gpu_result_equal(q, engine=engine)
-
-    if POLARS_VERSION_LT_133:
-        q = ldf_jsonlike.select(pl.col("a").str.json_decode(None))  # type: ignore[arg-type]
-        assert_ir_translation_raises(q, NotImplementedError)
 
 
 def test_json_decode_empty(engine: pl.GPUEngine):
@@ -865,9 +1029,17 @@ def ldf_find():
     )
 
 
-def test_find_literal_false_strict_false_unsupported(ldf_find):
-    q = ldf_find.select(pl.col("a").str.find("a", literal=False, strict=False))
-    assert_ir_translation_raises(q, NotImplementedError)
+@pytest.mark.parametrize("pattern", ["a", "[", ""])
+def test_find_literal_false_strict_false(engine: pl.GPUEngine, ldf_find, pattern):
+    q = ldf_find.select(pl.col("a").str.find(pattern, literal=False, strict=False))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_find_literal_false_strict_false_libcudf_unsupported(
+    engine: pl.GPUEngine, ldf_find
+):
+    q = ldf_find.select(pl.col("a").str.find("a{1000}", literal=False, strict=False))
+    assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
 @pytest.mark.parametrize("literal", [True, False])
@@ -877,9 +1049,9 @@ def test_find_literal(engine: pl.GPUEngine, ldf_find, literal, pattern):
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_find_literal_false_column_unsupported(ldf_find):
+def test_find_literal_false_column_unsupported(engine: pl.GPUEngine, ldf_find):
     q = ldf_find.select(pl.col("a").str.find(pl.col("pat"), literal=False))
-    assert_ir_translation_raises(q, NotImplementedError)
+    assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
 @pytest.fixture
@@ -887,15 +1059,15 @@ def ldf_extract():
     return pl.LazyFrame({"a": ["?!. 123 foo", None]})
 
 
-@pytest.mark.parametrize("group_index", [1, 2])
+@pytest.mark.parametrize("group_index", [0, 1, 2])
 def test_extract(engine: pl.GPUEngine, ldf_extract, group_index):
     q = ldf_extract.select(pl.col("a").str.extract(r"(\S+) (\d+) (.+)", group_index))
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_extract_group_index_0_unsupported(ldf_extract):
-    q = ldf_extract.select(pl.col("a").str.extract(r"(\S+) (\d+) (.+)", 0))
-    assert_ir_translation_raises(q, NotImplementedError)
+def test_extract_group_index_0_no_capture_group(engine: pl.GPUEngine, ldf_extract):
+    q = ldf_extract.select(pl.col("a").str.extract(r"\d+", 0))
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_extract_groups(engine: pl.GPUEngine, ldf_extract):
@@ -932,12 +1104,45 @@ def test_concat_str_with_boolean(engine: pl.GPUEngine):
     assert_gpu_result_equal(q, engine=engine)
 
 
-@pytest.mark.skipif(
-    POLARS_VERSION_LT_138, reason="Split with literal parameter added in 1.38"
-)
-def test_split_regex_not_supported():
+def test_split_regex_not_supported(engine: pl.GPUEngine):
     lf = pl.LazyFrame({"a": ["foo1bar", "baz456boo", "abc321"]})
 
     q = lf.select(pl.col("a").str.split(r"\d+", literal=False))
 
-    assert_ir_translation_raises(q, NotImplementedError)
+    assert_ir_translation_raises(q, engine, NotImplementedError)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        ["a.b*c", "no_meta", "", None],
+        ["(x)|[y]{z}", "^start$ end+", "back\\slash", "~#&-"],
+        [string.printable],
+    ],
+)
+def test_escape_regex(engine: pl.GPUEngine, data):
+    lf = pl.LazyFrame({"a": pl.Series(data, dtype=pl.String)})
+    q = lf.select(pl.col("a").str.escape_regex())
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pl.col("s").str.contains(""),
+        pl.col("s").str.find(""),
+        pl.col("s").str.head(0),
+        pl.col("s").str.tail(0),
+        pl.col("s").cast(pl.Int64, strict=False),
+    ],
+)
+def test_sliced_input_with_nulls(engine: pl.GPUEngine, expr):
+    # sort().slice() hands the expression a column with a nonzero offset.
+    ldf = pl.LazyFrame(
+        {
+            "s": ["0", None, "2", "3", "x", "5", None, "7", "x", "9"],
+            "k": range(10),
+        }
+    )
+    q = ldf.sort("k").slice(3, 6).select(expr)
+    assert_gpu_result_equal(q, engine=engine)

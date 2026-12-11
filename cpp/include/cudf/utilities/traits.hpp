@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -7,23 +7,25 @@
 
 #include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/wrappers/dictionary.hpp>
 #include <cudf/wrappers/durations.hpp>
 #include <cudf/wrappers/timestamps.hpp>
 
+#include <cuda/std/concepts>
 #include <cuda/std/type_traits>
+
+/**
+ * @file
+ * @brief Type traits for classifying and querying properties of cudf column and scalar types.
+ */
 
 namespace CUDF_EXPORT cudf {
 
 /**
  * @addtogroup utility_types
  * @{
- * @file
  */
-
-/// Utility metafunction that maps a sequence of any types to the type void.
-template <typename...>
-using void_t = void;
 
 /**
  * @brief Convenience macro for SFINAE as an unnamed template parameter.
@@ -31,85 +33,46 @@ using void_t = void;
  * Example:
  * \code{cpp}
  * // This function will participate in overload resolution only if T is an integral type
- * template <typename T, CUDF_ENABLE_IF(std::is_integral_v<T> )>
+ * template <typename T, CUDF_ENABLE_IF(cuda::std::is_integral_v<T> )>
  * void foo();
  * \endcode
  *
+ * @deprecated Use C++20 concepts or `requires` clauses instead.
  */
-#define CUDF_ENABLE_IF(...) cuda::std::enable_if_t<(__VA_ARGS__)>* = nullptr
-
-/// Checks if two types are comparable using less operator (i.e. <).
-template <typename L, typename R>
-using less_comparable = decltype(cuda::std::declval<L>() < cuda::std::declval<R>());
-
-/// Checks if two types are comparable using greater operator (i.e. >).
-template <typename L, typename R>
-using greater_comparable = decltype(cuda::std::declval<L>() > cuda::std::declval<R>());
-
-/// Checks if two types are comparable using equality operator (i.e. ==).
-template <typename L, typename R>
-using equality_comparable = decltype(cuda::std::declval<L>() == cuda::std::declval<R>());
+// A [[deprecated]] entity named in the expansion would not warn under GCC when cudf headers are
+// included as system headers, so the warning is emitted by the preprocessor instead
+#define CUDF_ENABLE_IF(...)                                                                  \
+  _Pragma("GCC warning \"CUDF_ENABLE_IF is deprecated. Use concepts or requires clauses.\"") \
+    cuda::std::enable_if_t<(__VA_ARGS__)>* = nullptr
 
 namespace detail {
-template <typename L, typename R, typename = void>
-struct is_relationally_comparable_impl : cuda::std::false_type {};
-
-template <typename L, typename R>
-struct is_relationally_comparable_impl<L,
-                                       R,
-                                       void_t<less_comparable<L, R>, greater_comparable<L, R>>>
-  : cuda::std::true_type {};
-
-template <typename L, typename R, typename = void>
-struct is_equality_comparable_impl : cuda::std::false_type {};
-
-template <typename L, typename R>
-struct is_equality_comparable_impl<L, R, void_t<equality_comparable<L, R>>> : cuda::std::true_type {
-};
-
-// has common type
-template <typename AlwaysVoid, typename... Ts>
-struct has_common_type_impl : cuda::std::false_type {};
-
 template <typename... Ts>
-struct has_common_type_impl<void_t<cuda::std::common_type_t<Ts...>>, Ts...> : cuda::std::true_type {
-};
+constexpr inline bool has_common_type_impl = requires { typename cuda::std::common_type_t<Ts...>; };
 }  // namespace detail
 
 /// Checks if types have a common type
 template <typename... Ts>
-using has_common_type = typename detail::has_common_type_impl<void, Ts...>::type;
+using has_common_type = cuda::std::bool_constant<detail::has_common_type_impl<Ts...>>;
 
 /// Helper variable template for has_common_type<>::value
 template <typename... Ts>
-constexpr inline bool has_common_type_v = detail::has_common_type_impl<void, Ts...>::value;
+constexpr inline bool has_common_type_v = detail::has_common_type_impl<Ts...>;
 
 /// Checks if a type is a timestamp type.
 template <typename T>
-using is_timestamp_t = cuda::std::disjunction<cuda::std::is_same<cudf::timestamp_D, T>,
-                                              cuda::std::is_same<cudf::timestamp_h, T>,
-                                              cuda::std::is_same<cudf::timestamp_m, T>,
-                                              cuda::std::is_same<cudf::timestamp_s, T>,
-                                              cuda::std::is_same<cudf::timestamp_ms, T>,
-                                              cuda::std::is_same<cudf::timestamp_us, T>,
-                                              cuda::std::is_same<cudf::timestamp_ns, T>>;
+using is_timestamp_t = cuda::std::bool_constant<cudf::concepts::timestamp<T>>;
 
 /// Checks if a type is a duration type.
 template <typename T>
-using is_duration_t = cuda::std::disjunction<cuda::std::is_same<cudf::duration_D, T>,
-                                             cuda::std::is_same<cudf::duration_h, T>,
-                                             cuda::std::is_same<cudf::duration_m, T>,
-                                             cuda::std::is_same<cudf::duration_s, T>,
-                                             cuda::std::is_same<cudf::duration_ms, T>,
-                                             cuda::std::is_same<cudf::duration_us, T>,
-                                             cuda::std::is_same<cudf::duration_ns, T>>;
+using is_duration_t = cuda::std::bool_constant<cudf::concepts::duration<T>>;
 
 /**
  * @brief Indicates whether objects of types `L` and `R` can be relationally
  *compared.
  *
- * Given two objects `L l`, and `R r`, returns true if `l < r` and `l > r` are
- * well-formed expressions.
+ * Equivalent to `cuda::std::totally_ordered_with<L, R>`: given two objects `L l`, and `R r`,
+ * `l < r`, `l > r`, `l <= r`, `l >= r`, `l == r` and `l != r` must all be well-formed in both
+ * argument orders, and `L` and `R` must share a common reference type.
  *
  * @tparam L Type of the first object
  * @tparam R Type of the second object
@@ -119,7 +82,7 @@ using is_duration_t = cuda::std::disjunction<cuda::std::is_same<cudf::duration_D
 template <typename L, typename R>
 constexpr inline bool is_relationally_comparable()
 {
-  return detail::is_relationally_comparable_impl<L, R>::value;
+  return cuda::std::totally_ordered_with<L, R>;
 }
 
 /**
@@ -135,8 +98,9 @@ bool is_relationally_comparable(data_type type);
  * @brief Indicates whether objects of types `L` and `R` can be compared
  * for equality.
  *
- * Given two objects `L l`, and `R r`, returns true if `l == r` is a
- * well-formed expression.
+ * Equivalent to `cuda::std::equality_comparable_with<L, R>`: given two objects `L l`, and `R r`,
+ * `l == r` and `l != r` must be well-formed in both argument orders, and `L` and `R` must share a
+ * common reference type.
  *
  * @tparam L Type of the first object
  * @tparam R Type of the second object
@@ -146,7 +110,7 @@ bool is_relationally_comparable(data_type type);
 template <typename L, typename R>
 constexpr inline bool is_equality_comparable()
 {
-  return detail::is_equality_comparable_impl<L, R>::value;
+  return cuda::std::equality_comparable_with<L, R>;
 }
 
 /**
@@ -168,7 +132,7 @@ bool is_equality_comparable(data_type type);
 template <typename T>
 CUDF_HOST_DEVICE constexpr inline bool is_numeric()
 {
-  return cuda::std::is_arithmetic<T>();
+  return concepts::arithmetic<T>;
 }
 
 /**
@@ -198,7 +162,7 @@ bool is_numeric(data_type type);
 template <typename T>
 constexpr inline bool is_index_type()
 {
-  return cuda::std::is_integral_v<T> and not cuda::std::is_same_v<T, bool>;
+  return concepts::index_type<T>;
 }
 
 /**
@@ -283,7 +247,7 @@ CUDF_HOST_DEVICE constexpr inline bool is_signed_iterator()
 template <typename T>
 CUDF_HOST_DEVICE constexpr inline bool is_integral()
 {
-  return cuda::std::is_integral_v<T>;
+  return cuda::std::integral<T>;
 }
 
 /**
@@ -307,7 +271,7 @@ bool is_integral(data_type type);
 template <typename T>
 constexpr inline bool is_integral_not_bool()
 {
-  return cuda::std::is_integral_v<T> and not cuda::std::is_same_v<T, bool>;
+  return concepts::integral_not_bool<T>;
 }
 
 /**
@@ -331,7 +295,7 @@ bool is_integral_not_bool(data_type type);
 template <typename T>
 constexpr inline bool is_numeric_not_bool()
 {
-  return cudf::is_numeric<T>() and not cuda::std::is_same_v<T, bool>;
+  return concepts::arithmetic_not_bool<T>;
 }
 
 /**
@@ -355,7 +319,7 @@ bool is_numeric_not_bool(data_type type);
 template <typename T>
 CUDF_HOST_DEVICE constexpr inline bool is_floating_point()
 {
-  return cuda::std::is_floating_point_v<T>;
+  return cuda::std::floating_point<T>;
 }
 
 /**
@@ -373,8 +337,8 @@ bool is_floating_point(data_type type);
  * @brief Indicates whether `T` is a std::byte type.
  *
  * @tparam T The type to verify
- * @return true `type` is std::byte
- * @return false `type` is not std::byte
+ * @return true `T` is std::byte
+ * @return false `T` is not std::byte
  */
 template <typename T>
 constexpr inline bool is_byte()
@@ -385,14 +349,14 @@ constexpr inline bool is_byte()
 /**
  * @brief Indicates whether `T` is a Boolean type.
  *
- * @param type The `data_type` to verify
- * @return true `type` is Boolean
- * @return false `type` is not Boolean
+ * @tparam T The type to verify
+ * @return true `T` is Boolean
+ * @return false `T` is not Boolean
  */
 template <typename T>
 constexpr inline bool is_boolean()
 {
-  return cuda::std::is_same_v<T, bool>;
+  return concepts::boolean<T>;
 }
 
 /**
@@ -414,7 +378,7 @@ bool is_boolean(data_type type);
 template <typename T>
 CUDF_HOST_DEVICE constexpr inline bool is_timestamp()
 {
-  return is_timestamp_t<T>::value;
+  return concepts::timestamp<T>;
 }
 
 /**
@@ -438,12 +402,7 @@ bool is_timestamp(data_type type);
 template <typename T>
 CUDF_HOST_DEVICE constexpr inline bool is_fixed_point()
 {
-  return cuda::std::is_same_v<numeric::decimal32, T> ||
-         cuda::std::is_same_v<numeric::decimal64, T> ||
-         cuda::std::is_same_v<numeric::decimal128, T> ||
-         cuda::std::is_same_v<numeric::fixed_point<int32_t, numeric::Radix::BASE_2>, T> ||
-         cuda::std::is_same_v<numeric::fixed_point<int64_t, numeric::Radix::BASE_2>, T> ||
-         cuda::std::is_same_v<numeric::fixed_point<__int128_t, numeric::Radix::BASE_2>, T>;
+  return concepts::fixed_point<T>;
 }
 
 /**
@@ -465,7 +424,7 @@ bool is_fixed_point(data_type type);
 template <typename T>
 CUDF_HOST_DEVICE constexpr inline bool is_duration()
 {
-  return is_duration_t<T>::value;
+  return concepts::duration<T>;
 }
 
 /**
@@ -489,7 +448,7 @@ bool is_duration(data_type type);
 template <typename T>
 CUDF_HOST_DEVICE constexpr inline bool is_chrono()
 {
-  return is_duration<T>() || is_timestamp<T>();
+  return concepts::chrono<T>;
 }
 
 /**
@@ -519,8 +478,7 @@ bool is_chrono(data_type type);
 template <typename T>
 constexpr bool is_rep_layout_compatible()
 {
-  return cudf::is_numeric<T>() or cudf::is_chrono<T>() or cudf::is_boolean<T>() or
-         cudf::is_byte<T>();
+  return concepts::rep_layout_compatible<T>;
 }
 
 /**
@@ -533,7 +491,7 @@ constexpr bool is_rep_layout_compatible()
 template <typename T>
 CUDF_HOST_DEVICE constexpr inline bool is_dictionary()
 {
-  return cuda::std::is_same_v<dictionary32, T>;
+  return concepts::dictionary<T>;
 }
 
 /**
@@ -555,7 +513,7 @@ bool is_dictionary(data_type type);
 template <typename T>
 constexpr inline bool is_dictionary_key()
 {
-  return !is_dictionary<T>() && is_relationally_comparable<T, T>();
+  return concepts::dictionary_key<T>;
 }
 
 /**
@@ -579,9 +537,7 @@ bool is_dictionary_key(data_type type);
 template <typename T>
 CUDF_HOST_DEVICE constexpr inline bool is_fixed_width()
 {
-  // TODO Add fixed width wrapper types
-  // Is a category fixed width?
-  return cudf::is_numeric<T>() || cudf::is_chrono<T>() || cudf::is_fixed_point<T>();
+  return concepts::fixed_width<T>;
 }
 
 /**
@@ -594,8 +550,6 @@ CUDF_HOST_DEVICE constexpr inline bool is_fixed_width()
  * @return false  `type` is variable-width
  */
 bool is_fixed_width(data_type type);
-
-class string_view;
 
 /**
  * @brief Indicates whether the type `T` is a compound type.
@@ -612,9 +566,7 @@ class string_view;
 template <typename T>
 CUDF_HOST_DEVICE constexpr inline bool is_compound()
 {
-  return cuda::std::is_same_v<T, cudf::string_view> or
-         cuda::std::is_same_v<T, cudf::dictionary32> or cuda::std::is_same_v<T, cudf::list_view> or
-         cuda::std::is_same_v<T, cudf::struct_view>;
+  return concepts::compound<T>;
 }
 
 /**
@@ -638,14 +590,14 @@ bool is_compound(data_type type);
  * can have an arbitrarily deep list of descendants of the same
  * type. Strings are not a nested type, but lists are.
  *
- * @param T The type to verify
- * @return true T is a nested type
- * @return false T is not a nested type
+ * @tparam T The type to verify
+ * @return true `T` is a nested type
+ * @return false `T` is not a nested type
  */
 template <typename T>
 CUDF_HOST_DEVICE constexpr inline bool is_nested()
 {
-  return cuda::std::is_same_v<T, cudf::list_view> || cuda::std::is_same_v<T, cudf::struct_view>;
+  return concepts::nested<T>;
 }
 
 /**
@@ -675,16 +627,6 @@ bool is_nested(data_type type);
  * @return `true` if the types are castable
  */
 bool is_bit_castable(data_type from, data_type to);
-
-template <typename From, typename To>
-struct is_convertible : cuda::std::is_convertible<From, To> {};
-
-// This will ensure that timestamps can be promoted to a higher precision. Presently, they can't
-// do that due to nvcc/gcc compiler issues
-template <typename Duration1, typename Duration2>
-struct is_convertible<cudf::detail::timestamp<Duration1>, cudf::detail::timestamp<Duration2>>
-  : cuda::std::is_convertible<typename cudf::detail::time_point<Duration1>::duration,
-                              typename cudf::detail::time_point<Duration2>::duration> {};
 
 /** @} */
 

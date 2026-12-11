@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -9,10 +9,12 @@
 #include <cudf/table/table_device_view.cuh>
 #include <cudf/table/table_view.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-#include <rmm/device_buffer.hpp>
+#include <cuda/buffer>
+#include <cuda/memory>
+#include <cuda/stream>
 
 #include <memory>
 #include <numeric>
@@ -22,24 +24,14 @@ namespace detail {
 template <typename ColumnDeviceView, typename HostTableView>
 void table_device_view_base<ColumnDeviceView, HostTableView>::destroy()
 {
-  delete _descendant_storage;
   delete this;
 }
 
 template <typename ColumnDeviceView, typename HostTableView>
 table_device_view_base<ColumnDeviceView, HostTableView>::table_device_view_base(
-  HostTableView source_view, rmm::cuda_stream_view stream)
-  : _num_rows{source_view.num_rows()}, _num_columns{source_view.num_columns()}
+  HostTableView source_view, ColumnDeviceView* columns)
+  : _columns{columns}, _num_rows{source_view.num_rows()}, _num_columns{source_view.num_columns()}
 {
-  // The table's columns must be converted to ColumnDeviceView
-  // objects and copied into device memory for the table_device_view's
-  // _columns member.
-  if (source_view.num_columns() > 0) {
-    std::unique_ptr<rmm::device_buffer> descendant_storage_owner;
-    std::tie(descendant_storage_owner, _columns) =
-      contiguous_copy_column_device_views<ColumnDeviceView, HostTableView>(source_view, stream);
-    _descendant_storage = descendant_storage_owner.release();
-  }
 }
 
 // Explicit instantiation for a device table of immutable views
@@ -51,8 +43,10 @@ template class table_device_view_base<mutable_column_device_view, mutable_table_
 }  // namespace detail
 
 template <typename ColumnDeviceView, typename HostTableView>
-std::pair<std::unique_ptr<rmm::device_buffer>, ColumnDeviceView*>
-contiguous_copy_column_device_views(HostTableView source_view, rmm::cuda_stream_view stream)
+std::pair<std::unique_ptr<cuda::device_buffer<std::byte>>, ColumnDeviceView*>
+create_column_device_views(HostTableView source_view,
+                           cuda::stream_ref stream,
+                           cudf::memory_resources mr)
 {
   // First calculate the size of memory needed to hold the
   // table's ColumnDeviceViews. This is done by calling extent()
@@ -75,9 +69,14 @@ contiguous_copy_column_device_views(HostTableView source_view, rmm::cuda_stream_
   // ColumnDeviceViews so the column can set the pointer(s) for any
   // of its child objects.
   // align both h_ptr, d_ptr
-  auto descendant_storage = std::make_unique<rmm::device_buffer>(padded_views_size_bytes, stream);
-  void* h_ptr             = detail::align_ptr_for_type<ColumnDeviceView>(h_buffer.data());
-  void* d_ptr    = detail::align_ptr_for_type<ColumnDeviceView>(descendant_storage->data());
+  auto descendant_storage = std::make_unique<cuda::device_buffer<std::byte>>(
+    stream,
+    mr.get_output_mr(),
+    padded_views_size_bytes,
+    cuda::no_init,
+    cuda::std::execution::prop{cuda::allocation_alignment, alignof(ColumnDeviceView)});
+  void* h_ptr    = cuda::align_up(h_buffer.data(), alignof(ColumnDeviceView));
+  void* d_ptr    = cuda::align_up(descendant_storage->data(), alignof(ColumnDeviceView));
   auto d_columns = detail::child_columns_to_device_array<ColumnDeviceView>(
     source_view.begin(), source_view.end(), h_ptr, d_ptr);
 
@@ -88,8 +87,53 @@ contiguous_copy_column_device_views(HostTableView source_view, rmm::cuda_stream_
   return std::make_pair(std::move(descendant_storage), d_columns);
 }
 
-template std::pair<std::unique_ptr<rmm::device_buffer>, column_device_view*>
-contiguous_copy_column_device_views<column_device_view, host_span<column_view const>>(
-  host_span<column_view const> source_view, rmm::cuda_stream_view stream);
+template std::pair<std::unique_ptr<cuda::device_buffer<std::byte>>, column_device_view*>
+create_column_device_views<column_device_view, host_span<column_view const>>(
+  host_span<column_view const> source_view, cuda::stream_ref stream, cudf::memory_resources mr);
+
+table_device_view::table_device_view(table_view source_view, column_device_view* columns)
+  : detail::table_device_view_base<column_device_view, table_view>(source_view, columns)
+{
+}
+
+std::unique_ptr<table_device_view, std::function<void(table_device_view*)>>
+table_device_view::create(table_view source_view,
+                          cuda::stream_ref stream,
+                          cudf::memory_resources mr)
+{
+  auto [descendant_storage, columns] =
+    create_column_device_views<column_device_view, table_view>(source_view, stream, mr);
+  auto deleter = [ds = descendant_storage.release()](table_device_view* tv) {
+    tv->destroy();
+    delete ds;
+  };
+  std::unique_ptr<table_device_view, decltype(deleter)> result{
+    new table_device_view(source_view, columns), deleter};
+  return result;
+}
+
+mutable_table_device_view::mutable_table_device_view(mutable_table_view source_view,
+                                                     mutable_column_device_view* columns)
+  : detail::table_device_view_base<mutable_column_device_view, mutable_table_view>(source_view,
+                                                                                   columns)
+{
+}
+
+std::unique_ptr<mutable_table_device_view, std::function<void(mutable_table_device_view*)>>
+mutable_table_device_view::create(mutable_table_view source_view,
+                                  cuda::stream_ref stream,
+                                  cudf::memory_resources mr)
+{
+  auto [descendant_storage, columns] =
+    create_column_device_views<mutable_column_device_view, mutable_table_view>(
+      source_view, stream, mr);
+  auto deleter = [ds = descendant_storage.release()](mutable_table_device_view* tv) {
+    tv->destroy();
+    delete ds;
+  };
+  std::unique_ptr<mutable_table_device_view, decltype(deleter)> result{
+    new mutable_table_device_view(source_view, columns), deleter};
+  return result;
+}
 
 }  // namespace cudf

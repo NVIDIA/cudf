@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -10,6 +10,7 @@
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/row_operator/equality.cuh>
 #include <cudf/detail/row_operator/hashing.cuh>
+#include <cudf/null_mask.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/structs/structs_column_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -20,10 +21,10 @@
 #include <cuco/operator.hpp>
 #include <cuco/static_set.cuh>
 #include <cuda/atomic>
+#include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/std/tuple>
-#include <thrust/iterator/zip_iterator.h>
 #include <thrust/uninitialized_fill.h>
 
 #include <optional>
@@ -63,8 +64,8 @@ struct is_not_zero {
 auto gather_histogram(table_view const& input,
                       device_span<size_type const> distinct_indices,
                       std::unique_ptr<column>&& distinct_counts,
-                      rmm::cuda_stream_view stream,
-                      rmm::device_async_resource_ref mr)
+                      cuda::stream_ref stream,
+                      cudf::memory_resources mr)
 {
   auto distinct_rows = cudf::detail::gather(input,
                                             distinct_indices,
@@ -76,11 +77,15 @@ auto gather_histogram(table_view const& input,
   std::vector<std::unique_ptr<column>> struct_children;
   struct_children.emplace_back(std::move(distinct_rows->release().front()));
   struct_children.emplace_back(std::move(distinct_counts));
-  auto output_structs = make_structs_column(
-    static_cast<size_type>(distinct_indices.size()), std::move(struct_children), 0, {}, stream, mr);
+  auto output_structs =
+    make_structs_column(static_cast<size_type>(distinct_indices.size()),
+                        std::move(struct_children),
+                        0,
+                        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                        stream,
+                        mr);
 
-  return std::make_unique<cudf::list_scalar>(
-    std::move(*output_structs.release()), true, stream, mr);
+  return std::make_unique<cudf::list_scalar>(std::move(*output_structs), true, stream, mr);
 }
 
 }  // namespace
@@ -90,20 +95,23 @@ std::unique_ptr<column> make_empty_histogram_like(column_view const& values)
   std::vector<std::unique_ptr<column>> struct_children;
   struct_children.emplace_back(empty_like(values));
   struct_children.emplace_back(make_empty_column(type_id::INT64));
-  return std::make_unique<column>(data_type{type_id::STRUCT},
-                                  0,
-                                  rmm::device_buffer{},
-                                  rmm::device_buffer{},
-                                  0,
-                                  std::move(struct_children));
+  return std::make_unique<column>(
+    data_type{type_id::STRUCT},
+    0,
+    cuda::device_buffer<std::byte>{cudf::get_default_stream(),
+                                   cudf::get_current_device_resource_ref()},
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+    0,
+    std::move(struct_children));
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>, std::unique_ptr<column>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>, std::unique_ptr<column>>
 compute_row_frequencies(table_view const& input,
                         std::optional<column_view> const& partial_counts,
-                        rmm::cuda_stream_view stream,
-                        rmm::device_async_resource_ref mr)
+                        cuda::stream_ref stream,
+                        cudf::memory_resources mr)
 {
+  cudf::memory_resources mrs{mr};
   auto const has_nested_columns = cudf::detail::has_nested_columns(input);
 
   // Nested types are not tested, thus we just throw exception if we see such input for now.
@@ -112,8 +120,9 @@ compute_row_frequencies(table_view const& input,
                "Nested types are not yet supported in histogram aggregation.",
                std::invalid_argument);
 
+  auto const temp_mr = mr.get_temporary_mr();
   auto const preprocessed_input =
-    cudf::detail::row::hash::preprocessed_table::create(input, stream);
+    cudf::detail::row::hash::preprocessed_table::create(input, stream, temp_mr);
   auto const has_nulls = nullate::DYNAMIC{cudf::has_nested_nulls(input)};
 
   auto const row_hasher = cudf::detail::row::hash::row_hasher(preprocessed_input);
@@ -121,8 +130,9 @@ compute_row_frequencies(table_view const& input,
   auto const row_comp   = cudf::detail::row::equality::self_comparator(preprocessed_input);
 
   // Always compare NaNs as equal.
-  using nan_equal_comparator = cudf::detail::row::equality::nan_equal_physical_equality_comparator;
-  auto const value_comp      = nan_equal_comparator{};
+  using nan_equal_comparator =
+    cudf::detail::row::equality::nan_equal_physical_equality_comparator<>;
+  auto const value_comp = nan_equal_comparator{};
   // Hard set the tparam `has_nested_columns` = false for now as we don't yet support nested columns
   auto const key_equal = row_comp.equal_to<false>(has_nulls, null_equality::EQUAL, value_comp);
 
@@ -132,12 +142,12 @@ compute_row_frequencies(table_view const& input,
   std::size_t const num_rows = input.num_rows();
 
   // Construct a vector to store reduced counts and init to zero
-  rmm::device_uvector<histogram_count_type> reduction_results(num_rows, stream, mr);
-  thrust::uninitialized_fill(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-    reduction_results.begin(),
-    reduction_results.end(),
-    histogram_count_type{0});
+  cuda::device_buffer<histogram_count_type> reduction_results(
+    stream, mr.get_temporary_mr(), num_rows, cuda::no_init);
+  thrust::uninitialized_fill(rmm::exec_policy_nosync(stream, temp_mr),
+                             reduction_results.begin(),
+                             reduction_results.end(),
+                             histogram_count_type{0});
 
   // Construct a hash set
   auto row_set =
@@ -148,8 +158,8 @@ compute_row_frequencies(table_view const& input,
                      cuco::linear_probing<DEFAULT_HISTOGRAM_CG_SIZE, row_hash>{key_hasher},
                      {},  // thread scope
                      {},  // storage
-                     rmm::mr::polymorphic_allocator<char>{},
-                     stream.value()};
+                     rmm::mr::polymorphic_allocator<char>{temp_mr},
+                     stream.get()};
 
   // Device-accessible reference to the hash set with `insert_and_find` operator
   auto row_set_ref = row_set.ref(cuco::op::insert_and_find);
@@ -157,7 +167,7 @@ compute_row_frequencies(table_view const& input,
   // Compute frequencies (aka distinct counts) for the input rows.
   // Note that we consider null and NaNs as always equal.
   thrust::for_each(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    rmm::exec_policy_nosync(stream, temp_mr),
     cuda::counting_iterator<std::size_t>{0},
     cuda::counting_iterator<std::size_t>{num_rows},
     [set_ref = row_set_ref,
@@ -175,27 +185,29 @@ compute_row_frequencies(table_view const& input,
   auto const set_size = row_set.size(stream);
 
   // Vector of distinct indices
-  auto distinct_indices = std::make_unique<rmm::device_uvector<size_type>>(set_size, stream, mr);
+  auto distinct_indices = std::make_unique<cuda::device_buffer<size_type>>(
+    stream, mr.get_output_mr(), set_size, cuda::no_init);
   // Column of distinct counts
   auto distinct_counts = make_numeric_column(
     data_type{type_to_id<histogram_count_type>()}, set_size, mask_state::UNALLOCATED, stream, mr);
 
   // Copy row indices and counts to the output if counts are non-zero
-  auto const input_it = thrust::make_zip_iterator(
+  auto const input_it = cuda::make_zip_iterator(
     cuda::std::make_tuple(cuda::counting_iterator<cudf::size_type>{0}, reduction_results.begin()));
-  auto const output_it = thrust::make_zip_iterator(cuda::std::make_tuple(
+  auto const output_it = cuda::make_zip_iterator(cuda::std::make_tuple(
     distinct_indices->begin(), distinct_counts->mutable_view().begin<histogram_count_type>()));
 
   // Reduction results above are either group sizes of equal rows, or `0`.
   // The final output is non-zero group sizes only.
-  cudf::detail::copy_if_async(input_it, input_it + num_rows, output_it, is_not_zero{}, stream);
+  cudf::detail::copy_if_async(
+    input_it, input_it + num_rows, output_it, is_not_zero{}, stream, mrs.as_temporary());
 
   return {std::move(distinct_indices), std::move(distinct_counts)};
 }
 
 std::unique_ptr<cudf::scalar> histogram(column_view const& input,
-                                        rmm::cuda_stream_view stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cuda::stream_ref stream,
+                                        cudf::memory_resources mr)
 {
   // Empty group should be handled before reaching here.
   CUDF_EXPECTS(input.size() > 0, "Input should not be empty.", std::invalid_argument);
@@ -207,8 +219,8 @@ std::unique_ptr<cudf::scalar> histogram(column_view const& input,
 }
 
 std::unique_ptr<cudf::scalar> merge_histogram(column_view const& input,
-                                              rmm::cuda_stream_view stream,
-                                              rmm::device_async_resource_ref mr)
+                                              cuda::stream_ref stream,
+                                              cudf::memory_resources mr)
 {
   // Empty group should be handled before reaching here.
   CUDF_EXPECTS(input.size() > 0, "Input should not be empty.", std::invalid_argument);

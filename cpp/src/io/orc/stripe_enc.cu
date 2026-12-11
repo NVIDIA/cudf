@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -10,6 +10,7 @@
 
 #include <cudf/detail/null_mask.cuh>
 #include <cudf/detail/utilities/batched_memcpy.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
@@ -19,15 +20,15 @@
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-#include <rmm/exec_policy.hpp>
-
-#include <cub/cub.cuh>
+#include <cub/block/block_reduce.cuh>
+#include <cub/block/block_scan.cuh>
+#include <cuda/buffer>
+#include <cuda/cmath>
 #include <cuda/functional>
+#include <cuda/std/bit>
 #include <cuda/std/limits>
-#include <thrust/for_each.h>
-#include <thrust/iterator/zip_iterator.h>
-#include <thrust/transform.h>
+#include <cuda/std/type_traits>
+#include <cuda/stream>
 
 namespace cudf::io::orc::detail {
 
@@ -59,8 +60,6 @@ struct intrle_enc_state_s {
 };
 
 struct strdata_enc_state_s {
-  uint32_t char_count;
-  uint32_t lengths_red[(512 / 32)];
   char const* str_data[512];
 };
 
@@ -230,7 +229,7 @@ static __device__ uint32_t byte_rle(
         uint32_t run_id = t >> 7;
         uint32_t run    = min(literal_run - run_id * 128, 128);
         if (!(t & 0x7f)) dst[run_id + t] = 0x100 - run;
-        dst[run_id + t + 1] = (cid == CI_PRESENT) ? __brev(v0) >> 24 : v0;
+        dst[run_id + t + 1] = (cid == CI_PRESENT) ? cuda::std::bit_reverse(v0) : v0;
       }
       dst += num_runs + literal_run;
       out_cnt += literal_run;
@@ -243,7 +242,7 @@ static __device__ uint32_t byte_rle(
         if (t == literal_run)  // repeat_run follows literal_run
         {
           dst[0] = 0x7f;
-          dst[1] = (cid == CI_PRESENT) ? __brev(v0) >> 24 : v0;
+          dst[1] = (cid == CI_PRESENT) ? cuda::std::bit_reverse(v0) : v0;
         }
         dst += 2;
         out_cnt += 130;
@@ -259,7 +258,7 @@ static __device__ uint32_t byte_rle(
         if (t == literal_run)  // repeat_run follows literal_run
         {
           dst[0] = repeat_run - 3;
-          dst[1] = (cid == CI_PRESENT) ? __brev(v0) >> 24 : v0;
+          dst[1] = (cid == CI_PRESENT) ? cuda::std::bit_reverse(v0) : v0;
         }
         dst += 2;
         out_cnt += repeat_run;
@@ -275,7 +274,7 @@ static __device__ uint32_t byte_rle(
 /**
  * @brief Maps the symbol size in bytes to RLEv2 5-bit length code
  */
-static const __device__ __constant__ uint8_t kByteLengthToRLEv2_W[9] = {
+static __device__ const __constant__ uint8_t kByteLengthToRLEv2_W[9] = {
   0, 7, 15, 23, 27, 28, 29, 30, 31};
 
 /**
@@ -408,7 +407,7 @@ static __device__ uint32_t IntegerRLE(
       vmax = block_reduce(temp_storage).Reduce(vmax, cuda::maximum{});
       if (t == 0) {
         uint32_t mode1_w, mode2_w;
-        typename std::make_unsigned<T>::type vrange_mode1, vrange_mode2;
+        typename cuda::std::make_unsigned<T>::type vrange_mode1, vrange_mode2;
         block_vmin = static_cast<uint64_t>(vmin);
         if constexpr (sizeof(T) > 4) {
           vrange_mode1 = (is_signed) ? max(zigzag(vmin), zigzag(vmax)) : vmax;
@@ -466,7 +465,7 @@ static __device__ uint32_t IntegerRLE(
         }
         dst += 2;
 
-        typename std::make_unsigned<T>::type zzv0 = v0;
+        typename cuda::std::make_unsigned<T>::type zzv0 = v0;
         if (t < literal_run) { zzv0 = zigzag(v0); }
         if (literal_w < 8) {
           StoreBitsBigEndian(dst, zzv0, literal_w, literal_run, t);
@@ -565,54 +564,21 @@ static __device__ uint32_t IntegerRLE(
  * @param[in] strenc string encoder state
  * @param[in] len(t) string length (per thread)
  * @param[in] t thread id
+ * @param[in] scan_storage shared memory storage to perform block scan
+ *
+ * @return total number of bytes stored by the block
  */
-static __device__ void store_string_data(uint8_t* dst,
-                                         strdata_enc_state_s* strenc,
-                                         uint32_t len,
-                                         int t)
+template <int block_size, typename Storage>
+static __device__ uint32_t store_string_data(
+  uint8_t* dst, strdata_enc_state_s* strenc, uint32_t len, int t, Storage& scan_storage)
 {
-  // Start with summing up all the lengths
-  uint32_t pos = len;
-  uint32_t wt  = t & 0x1f;
-  for (uint32_t n = 1; n < 32; n <<= 1) {
-    uint32_t tmp = shuffle(pos, (wt & ~n) | (n - 1));
-    pos += (wt & n) ? tmp : 0;
-  }
-  if (wt == 0x1f) { strenc->lengths_red[t >> 5] = pos; }
-  dst += pos - len;
-  __syncthreads();
-  if (t < 32) {
-    uint32_t wlen = (wt < 16) ? strenc->lengths_red[wt] : 0;
-    uint32_t wpos = wlen;
-    for (uint32_t n = 1; n < 16; n <<= 1) {
-      uint32_t tmp = shuffle(wpos, (wt & ~n) | (n - 1));
-      wpos += (wt & n) ? tmp : 0;
-    }
-    if (wt < 16) { strenc->lengths_red[wt] = wpos - wlen; }
-    if (wt == 0xf) {
-      strenc->char_count = wpos;  // Update stream position
-    }
-  }
-  __syncthreads();
+  uint32_t pos;
+  uint32_t char_count;
+  cub::BlockScan<uint32_t, block_size>(scan_storage).ExclusiveSum(len, pos, char_count);
   // TBD: Might be more efficient to loop over 4 strings and copy 8 consecutive character at a time
   // rather than have each thread to a memcpy
-  if (len > 0) { memcpy(dst + strenc->lengths_red[t >> 5], strenc->str_data[t], len); }
-}
-
-/**
- * @brief In-place conversion from lengths to positions
- *
- * @param[in] vals input values
- * @param[in] numvals number of values
- * @param[in] t thread id
- */
-template <class T>
-inline __device__ void lengths_to_positions(T* vals, uint32_t numvals, unsigned int t)
-{
-  for (uint32_t n = 1; n < numvals; n <<= 1) {
-    __syncthreads();
-    if ((t & n) && (t < numvals)) vals[t] += vals[(t & ~n) | (n - 1)];
-  }
+  if (len > 0) { memcpy(dst + pos, strenc->str_data[t], len); }
+  return char_count;
 }
 
 template <int block_size, typename Storage>
@@ -711,12 +677,14 @@ static __device__ void encode_null_mask(orcenc_state_s* s,
  *
  * @param[in] chunks encoder chunks device array [column][rowgroup]
  * @param[in, out] streams chunk streams device array [column][rowgroup]
+ * @param[in] base_epoch Instant that encoded timestamps are stored relative to
  */
 // blockDim {`encode_block_size`,1,1}
 template <int block_size>
 CUDF_KERNEL void __launch_bounds__(block_size)
   encode_column_data_kernel(device_2dspan<encoder_chunk const> chunks,
-                            device_2dspan<encoder_chunk_streams> streams)
+                            device_2dspan<encoder_chunk_streams> streams,
+                            duration_s base_epoch)
 {
   __shared__ __align__(16) orcenc_state_s state_g;
   __shared__ union {
@@ -783,13 +751,13 @@ CUDF_KERNEL void __launch_bounds__(block_size)
         return bit_value_or(pushdown_mask, column.offset() + row, true) and
                bit_value_or(column.null_mask(), column.offset() + row, true);
       }();
-      s->buf.u32[t] = is_value_valid ? 1u : 0u;
-
-      // TODO: Could use a faster reduction relying on _popc() for the initial phase
-      lengths_to_positions(s->buf.u32, encode_block_size, t);
-      __syncthreads();
+      // `valid_pos` is the 1-based position of this thread's value among the valid values
+      uint32_t valid_pos;
+      uint32_t num_valid;
+      cub::BlockScan<uint32_t, block_size>(temp_storage.scan_u32)
+        .InclusiveSum(is_value_valid ? 1u : 0u, valid_pos, num_valid);
       if (is_value_valid) {
-        int nz_idx = (s->nnz + s->buf.u32[t] - 1) & (maxnumvals - 1);
+        int nz_idx = (s->nnz + valid_pos - 1) & (maxnumvals - 1);
         switch (s->chunk.type_kind) {
           case INT:
           case DATE:
@@ -800,15 +768,29 @@ CUDF_KERNEL void __launch_bounds__(block_size)
           case BOOLEAN:
           case BYTE: s->vals.u8[nz_idx] = column.element<uint8_t>(row); break;
           case TIMESTAMP: {
-            int64_t ts          = column.element<int64_t>(row);
-            int32_t ts_scale    = cudf::detail::powers_of_ten[9 - min(s->chunk.scale, 9)];
-            int64_t seconds     = ts / ts_scale;
-            int64_t nanos       = (ts - seconds * ts_scale);
-            s->vals.i64[nz_idx] = seconds - orc_utc_epoch;
+            auto const ts             = column.element<int64_t>(row);
+            auto const ticks_per_sec  = cudf::detail::powers_of_ten[9 - min(s->chunk.scale, 9)];
+            auto const nanos_per_tick = cudf::detail::powers_of_ten[min(s->chunk.scale, 9)];
+
+            auto seconds = ts / ticks_per_sec;
+            auto nanos   = (ts - seconds * ticks_per_sec) * nanos_per_tick;
+
+            // Adjust to keep the nanosecond remainder non-negative.
+            // See https://github.com/NVIDIA/cudf/issues/19350.
+            if (nanos < 0) {
+              seconds -= 1;
+              nanos += 1'000'000'000;
+            }
+            // ORC readers borrow a second when the stored seconds are negative and the stored nanos
+            // are at least 1 ms (ORC-306/ORC-763, mirrored in the reader), so give that second back
+            // here. Timestamps in the last 999 ms before the epoch then store zero seconds and are
+            // read back a second later, as documented on `write_orc` (ORC-771).
+            if (seconds < 0 and nanos > 999'999) { seconds += 1; }
+
+            s->vals.i64[nz_idx] = seconds - base_epoch.count();
             if (nanos != 0) {
               // Trailing zeroes are encoded in the lower 3-bits
               uint32_t zeroes = 0;
-              nanos *= cudf::detail::powers_of_ten[min(s->chunk.scale, 9)];
               if (!(nanos % 100)) {
                 nanos /= 100;
                 zeroes = 1;
@@ -834,9 +816,9 @@ CUDF_KERNEL void __launch_bounds__(block_size)
               }
               s->vals.u32[nz_idx] = dict_idx;
             } else {
-              string_view value                       = column.element<string_view>(row);
-              s->u.strenc.str_data[s->buf.u32[t] - 1] = value.data();
-              s->lengths.u32[nz_idx]                  = value.size_bytes();
+              string_view value                   = column.element<string_view>(row);
+              s->u.strenc.str_data[valid_pos - 1] = value.data();
+              s->lengths.u32[nz_idx]              = value.size_bytes();
             }
             break;
             // Reusing the lengths array for the scale stream
@@ -846,8 +828,8 @@ CUDF_KERNEL void __launch_bounds__(block_size)
           case MAP: {
             auto const& offsets = column.child(lists_column_view::offsets_column_index);
             // Compute list length from the offsets
-            s->lengths.u32[nz_idx] = offsets.element<size_type>(row + 1 + column.offset()) -
-                                     offsets.element<size_type>(row + column.offset());
+            s->lengths.u32[nz_idx] = offsets.element<int32_t>(row + 1 + column.offset()) -
+                                     offsets.element<int32_t>(row + column.offset());
           } break;
           default: break;
         }
@@ -855,16 +837,20 @@ CUDF_KERNEL void __launch_bounds__(block_size)
       __syncthreads();
       if (s->chunk.type_kind == STRING && s->chunk.encoding_kind != DICTIONARY_V2) {
         // Store string data
-        uint32_t nz     = s->buf.u32[511];
+        uint32_t nz     = num_valid;
         uint32_t nz_idx = (s->nnz + t) & 0x3ff;
         uint32_t len    = (t < nz && s->u.strenc.str_data[t]) ? s->lengths.u32[nz_idx] : 0;
-        store_string_data(
-          s->stream.data_ptrs[CI_DATA] + s->strm_pos[CI_DATA], &s->u.strenc, len, t);
-        if (!t) { s->strm_pos[CI_DATA] += s->u.strenc.char_count; }
+        auto const char_count =
+          store_string_data<block_size>(s->stream.data_ptrs[CI_DATA] + s->strm_pos[CI_DATA],
+                                        &s->u.strenc,
+                                        len,
+                                        t,
+                                        temp_storage.scan_u32);
+        if (!t) { s->strm_pos[CI_DATA] += char_count; }
         __syncthreads();
       } else if (s->chunk.type_kind == BOOLEAN) {
         // bool8 -> 8x bool1
-        uint32_t nz = s->buf.u32[511];
+        uint32_t nz = num_valid;
         uint8_t n   = ((s->nnz + nz) - (s->nnz & ~7) + 7) >> 3;
         if (t < n) {
           uint32_t idx8                              = (s->nnz & ~7) + (t << 3);
@@ -880,7 +866,7 @@ CUDF_KERNEL void __launch_bounds__(block_size)
         __syncthreads();
       }
       if (!t) {
-        uint32_t nz = s->buf.u32[511];
+        uint32_t nz = num_valid;
         s->nnz += nz;
         s->numvals += nz;
         s->numlengths += (s->chunk.type_kind == TIMESTAMP || s->chunk.type_kind == DECIMAL ||
@@ -1008,7 +994,10 @@ CUDF_KERNEL void __launch_bounds__(block_size)
                                     device_2dspan<encoder_chunk_streams> streams)
 {
   __shared__ __align__(16) orcenc_state_s state_g;
-  __shared__ typename cub::BlockReduce<uint32_t, block_size>::TempStorage temp_storage;
+  __shared__ union {
+    typename cub::BlockReduce<uint32_t, block_size>::TempStorage reduce;
+    typename cub::BlockScan<uint32_t, block_size>::TempStorage scan;
+  } temp_storage;
 
   orcenc_state_s* const s = &state_g;
   uint32_t stripe_id      = blockIdx.x;
@@ -1047,11 +1036,13 @@ CUDF_KERNEL void __launch_bounds__(block_size)
         count           = string_val.size_bytes();
       }
       s->u.strenc.str_data[t] = ptr;
-      store_string_data(s->stream.data_ptrs[CI_DICTIONARY] + s->strm_pos[CI_DICTIONARY],
-                        &s->u.strenc,
-                        (ptr) ? count : 0,
-                        t);
-      if (!t) { s->strm_pos[CI_DICTIONARY] += s->u.strenc.char_count; }
+      auto const char_count   = store_string_data<block_size>(
+        s->stream.data_ptrs[CI_DICTIONARY] + s->strm_pos[CI_DICTIONARY],
+        &s->u.strenc,
+        (ptr) ? count : 0,
+        t,
+        temp_storage.scan);
+      if (!t) { s->strm_pos[CI_DICTIONARY] += char_count; }
     } else {
       // Encoding string lengths
       uint32_t count =
@@ -1063,7 +1054,7 @@ CUDF_KERNEL void __launch_bounds__(block_size)
       __syncthreads();
       if (s->numlengths + numvals > 0) {
         uint32_t n = IntegerRLE<CI_DATA2, uint32_t, false, 0x3ff, block_size>(
-          s, s->lengths.u32, s->cur_row, s->numlengths + numvals, t, temp_storage);
+          s, s->lengths.u32, s->cur_row, s->numlengths + numvals, t, temp_storage.reduce);
         __syncthreads();
         if (!t) {
           s->numlengths += numvals;
@@ -1148,8 +1139,8 @@ CUDF_KERNEL void __launch_bounds__(256)
   __shared__ __align__(16) stripe_stream ss;
   __shared__ uint8_t* uncomp_base_g;
 
-  auto const padded_block_header_size = util::round_up_unsafe(block_header_size, comp_block_align);
-  auto const padded_comp_block_size   = util::round_up_unsafe(max_comp_blk_size, comp_block_align);
+  auto const padded_block_header_size = cuda::round_up(block_header_size, comp_block_align);
+  auto const padded_comp_block_size   = cuda::round_up(max_comp_blk_size, comp_block_align);
 
   auto const stripe_id = blockIdx.x / strm_desc.size().second;
   auto const stream_id = blockIdx.x % strm_desc.size().second;
@@ -1299,11 +1290,13 @@ CUDF_KERNEL void decimal_sizes_to_offsets_kernel(device_2dspan<rowgroup_rows con
 
 void encode_orc_column_data(device_2dspan<encoder_chunk const> chunks,
                             device_2dspan<encoder_chunk_streams> streams,
-                            rmm::cuda_stream_view stream)
+                            duration_s base_epoch,
+                            cuda::stream_ref stream)
 {
   auto const num_blocks = chunks.size().first * chunks.size().second;
   encode_column_data_kernel<encode_block_size>
-    <<<num_blocks, encode_block_size, 0, stream.value()>>>(chunks, streams);
+    <<<num_blocks, encode_block_size, 0, stream.get()>>>(chunks, streams, base_epoch);
+  CUDF_CUDA_TRY(cudaGetLastError());
 }
 
 void encode_stripe_dictionaries(stripe_dictionary const* stripes,
@@ -1312,38 +1305,40 @@ void encode_stripe_dictionaries(stripe_dictionary const* stripes,
                                 size_type num_string_columns,
                                 size_type num_stripes,
                                 device_2dspan<encoder_chunk_streams> enc_streams,
-                                rmm::cuda_stream_view stream)
+                                cuda::stream_ref stream)
 {
   constexpr int block_size = 512;  // 512 threads per dictionary
   dim3 dim_grid(num_string_columns * num_stripes, 2);
   encode_string_dictionaries_kernel<block_size>
-    <<<dim_grid, block_size, 0, stream.value()>>>(stripes, columns, chunks, enc_streams);
+    <<<dim_grid, block_size, 0, stream.get()>>>(stripes, columns, chunks, enc_streams);
+  CUDF_CUDA_TRY(cudaGetLastError());
 }
 
 void compact_orc_data_streams(device_2dspan<stripe_stream> strm_desc,
                               device_2dspan<encoder_chunk_streams> enc_streams,
-                              rmm::cuda_stream_view stream)
+                              cuda::stream_ref stream,
+                              cudf::memory_resources mr)
 {
   auto const num_rowgroups = enc_streams.size().second;
   auto const num_streams   = strm_desc.size().second;
   auto const num_stripes   = strm_desc.size().first;
   auto const num_chunks    = num_rowgroups * num_streams;
-  auto srcs                = cudf::detail::make_zeroed_device_uvector_async<uint8_t*>(
-    num_chunks, stream, cudf::get_current_device_resource_ref());
-  auto dsts = cudf::detail::make_zeroed_device_uvector_async<uint8_t*>(
-    num_chunks, stream, cudf::get_current_device_resource_ref());
-  auto lengths = cudf::detail::make_zeroed_device_uvector_async<size_t>(
-    num_chunks, stream, cudf::get_current_device_resource_ref());
+  auto srcs =
+    cudf::detail::make_zeroed_device_buffer_async<uint8_t*>(num_chunks, stream, mr.as_temporary());
+  auto dsts =
+    cudf::detail::make_zeroed_device_buffer_async<uint8_t*>(num_chunks, stream, mr.as_temporary());
+  auto lengths =
+    cudf::detail::make_zeroed_device_buffer_async<size_t>(num_chunks, stream, mr.as_temporary());
 
   auto const num_blocks =
-    cudf::util::div_rounding_up_unsafe(num_stripes, compact_streams_block_size) *
-    strm_desc.size().second;
-  init_batched_memcpy_kernel<<<num_blocks, compact_streams_block_size, 0, stream.value()>>>(
+    cuda::ceil_div(num_stripes, compact_streams_block_size) * strm_desc.size().second;
+  init_batched_memcpy_kernel<<<num_blocks, compact_streams_block_size, 0, stream.get()>>>(
     strm_desc, enc_streams, srcs, dsts, lengths);
+  CUDF_CUDA_TRY(cudaGetLastError());
 
   // Copy streams in a batched manner.
   cudf::detail::batched_memcpy_async(
-    srcs.begin(), dsts.begin(), lengths.begin(), lengths.size(), stream);
+    srcs.begin(), dsts.begin(), lengths.begin(), lengths.size(), stream, mr.as_temporary());
 }
 
 std::optional<writer_compression_statistics> compress_orc_data_streams(
@@ -1357,37 +1352,43 @@ std::optional<writer_compression_statistics> compress_orc_data_streams(
   device_2dspan<stripe_stream> strm_desc,
   device_2dspan<encoder_chunk_streams> enc_streams,
   device_span<codec_exec_result> comp_res,
-  rmm::cuda_stream_view stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
-  rmm::device_uvector<device_span<uint8_t const>> comp_in(num_compressed_blocks, stream);
-  rmm::device_uvector<device_span<uint8_t>> comp_out(num_compressed_blocks, stream);
+  cuda::device_buffer<device_span<uint8_t const>> comp_in(
+    stream, mr.get_temporary_mr(), num_compressed_blocks, cuda::no_init);
+  cuda::device_buffer<device_span<uint8_t>> comp_out(
+    stream, mr.get_temporary_mr(), num_compressed_blocks, cuda::no_init);
 
   size_t const num_blocks = strm_desc.size().first * strm_desc.size().second;
-  init_compression_blocks_kernel<<<num_blocks, 256, 0, stream.value()>>>(strm_desc,
-                                                                         enc_streams,
-                                                                         comp_in,
-                                                                         comp_out,
-                                                                         comp_res,
-                                                                         compressed_data,
-                                                                         comp_blk_size,
-                                                                         max_comp_blk_size,
-                                                                         comp_block_align);
+  init_compression_blocks_kernel<<<num_blocks, 256, 0, stream.get()>>>(strm_desc,
+                                                                       enc_streams,
+                                                                       comp_in,
+                                                                       comp_out,
+                                                                       comp_res,
+                                                                       compressed_data,
+                                                                       comp_blk_size,
+                                                                       max_comp_blk_size,
+                                                                       comp_block_align);
+  CUDF_CUDA_TRY(cudaGetLastError());
 
-  cudf::io::detail::compress(compression, comp_in, comp_out, comp_res, stream);
+  cudf::io::detail::compress(compression, comp_in, comp_out, comp_res, stream, mr.as_temporary());
 
-  compact_compressed_blocks_kernel<<<num_blocks, 1024, 0, stream.value()>>>(
+  compact_compressed_blocks_kernel<<<num_blocks, 1024, 0, stream.get()>>>(
     strm_desc, comp_in, comp_out, comp_res, compressed_data, comp_blk_size, max_comp_blk_size);
+  CUDF_CUDA_TRY(cudaGetLastError());
 
   if (collect_statistics) {
-    return cudf::io::detail::collect_compression_statistics(comp_in, comp_res, stream);
+    return cudf::io::detail::collect_compression_statistics(comp_in, comp_res, stream, mr);
   } else {
     return std::nullopt;
   }
 }
 
 void decimal_sizes_to_offsets(device_2dspan<rowgroup_rows const> rg_bounds,
-                              std::map<uint32_t, rmm::device_uvector<uint32_t>>& elem_sizes,
-                              rmm::cuda_stream_view stream)
+                              std::map<uint32_t, cuda::device_buffer<uint32_t>>& elem_sizes,
+                              cuda::stream_ref stream,
+                              cudf::memory_resources mr)
 {
   if (rg_bounds.count() == 0) return;
 
@@ -1399,14 +1400,15 @@ void decimal_sizes_to_offsets(device_2dspan<rowgroup_rows const> rg_bounds,
   });
 
   // Copy the vector of views to the device so that we can pass it to the kernel
-  auto d_sizes = cudf::detail::make_device_uvector_async<decimal_column_element_sizes>(
-    h_sizes, stream, cudf::get_current_device_resource_ref());
+  auto d_sizes = cudf::detail::make_device_buffer_async<decimal_column_element_sizes>(
+    h_sizes, stream, mr.as_temporary());
 
   constexpr int block_size = 256;
   // number of rowgroups * number of decimal columns
   auto const num_blocks = elem_sizes.size() * rg_bounds.size().first;
   decimal_sizes_to_offsets_kernel<block_size>
-    <<<num_blocks, block_size, 0, stream.value()>>>(rg_bounds, d_sizes);
+    <<<num_blocks, block_size, 0, stream.get()>>>(rg_bounds, d_sizes);
+  stream.sync();
 }
 
 }  // namespace cudf::io::orc::detail

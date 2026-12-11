@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # TODO: Document StructFunction to remove noqa
 # ruff: noqa: D101
@@ -10,7 +10,7 @@ from enum import IntEnum, auto
 from io import StringIO
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-import polars as pl
+import polars as pl  # noqa: TC002 (used at runtime for pl.Struct, pl.Series etc.)
 
 import pylibcudf as plc
 
@@ -21,7 +21,7 @@ from cudf_polars.utils.dtypes import make_empty_column
 if TYPE_CHECKING:
     from typing import Self
 
-    from polars import polars  # type: ignore[attr-defined]
+    from polars import _plr as polars
 
     from cudf_polars.containers import DataFrame, DataType
 
@@ -33,12 +33,13 @@ class StructFunction(Expr):
         """Internal and picklable representation of polars' `StructFunction`."""
 
         FieldByName = auto()
+        DropFields = auto()
         RenameFields = auto()
         PrefixFields = auto()
         SuffixFields = auto()
         JsonEncode = auto()
-        WithFields = auto()  # TODO: https://github.com/rapidsai/cudf/issues/19284
-        MapFieldNames = auto()  # TODO: https://github.com/rapidsai/cudf/issues/19285
+        WithFields = auto()  # TODO: https://github.com/NVIDIA/cudf/issues/19284
+        MapFieldNames = auto()
         FieldByIndex = auto()
         MultipleFields = (
             auto()
@@ -54,6 +55,9 @@ class StructFunction(Expr):
                 function = None
             if function != "StructFunction":
                 raise ValueError("StructFunction required")
+            name = name.split("(", maxsplit=1)[0]
+            if name == "Drop":
+                name = "DropFields"
             return getattr(cls, name)
 
     __slots__ = ("name", "options")
@@ -61,10 +65,12 @@ class StructFunction(Expr):
 
     _supported_ops: ClassVar[set[Name]] = {
         Name.FieldByName,
+        Name.DropFields,
         Name.RenameFields,
         Name.PrefixFields,
         Name.SuffixFields,
         Name.JsonEncode,
+        Name.MapFieldNames,
     }
 
     def __init__(
@@ -83,6 +89,15 @@ class StructFunction(Expr):
             raise NotImplementedError(
                 f"Struct function {self.name}"
             )  # pragma: no cover
+        if self.name in {
+            StructFunction.Name.RenameFields,
+            StructFunction.Name.MapFieldNames,
+        }:
+            fields = cast("pl.Struct", self.dtype.polars_type).fields
+            if len({field.name for field in fields}) != len(fields):
+                raise NotImplementedError(
+                    f"Struct function {self.name} with duplicate field names"
+                )
 
     def do_evaluate(
         self, df: DataFrame, *, context: ExecutionContext = ExecutionContext.FRAME
@@ -96,7 +111,7 @@ class StructFunction(Expr):
                 (
                     i
                     for i, field in enumerate(
-                        cast(pl.Struct, self.children[0].dtype.polars_type).fields
+                        cast("pl.Struct", self.children[0].dtype.polars_type).fields
                     )
                     if field.name == self.options[0]
                 ),
@@ -107,8 +122,31 @@ class StructFunction(Expr):
                 column.obj.children()[field_index],
                 dtype=self.dtype,
             )
+        elif self.name == StructFunction.Name.DropFields:
+            input_fields = cast("pl.Struct", self.children[0].dtype.polars_type).fields
+            output_fields = cast("pl.Struct", self.dtype.polars_type).fields
+            output_names = {field.name for field in output_fields}
+            children = [
+                child
+                for field, child in zip(
+                    input_fields, column.obj.children(), strict=True
+                )
+                if field.name in output_names
+            ]
+            return Column(
+                plc.Column(
+                    self.dtype.plc_type,
+                    column.size,
+                    column.obj.data(),
+                    column.obj.null_mask(),
+                    column.obj.null_count(),
+                    column.obj.offset(),
+                    children,
+                ),
+                dtype=self.dtype,
+            )
         elif self.name == StructFunction.Name.JsonEncode:
-            # Once https://github.com/rapidsai/cudf/issues/19338 is implemented,
+            # Once https://github.com/NVIDIA/cudf/issues/19338 is implemented,
             # we can use do this conversion on host.
             if column.size == 0:
                 # write_json emits no lines for an empty input, which makes
@@ -126,7 +164,7 @@ class StructFunction(Expr):
                 [
                     (field.name, [])
                     for field in cast(
-                        pl.Struct, self.children[0].dtype.polars_type
+                        "pl.Struct", self.children[0].dtype.polars_type
                     ).fields
                 ],
             )
@@ -150,8 +188,9 @@ class StructFunction(Expr):
             StructFunction.Name.RenameFields,
             StructFunction.Name.PrefixFields,
             StructFunction.Name.SuffixFields,
+            StructFunction.Name.MapFieldNames,
         }:
-            return column
+            return Column(column.obj, dtype=self.dtype).sorted_like(column)
         else:
             raise NotImplementedError(
                 f"Struct function {self.name}"

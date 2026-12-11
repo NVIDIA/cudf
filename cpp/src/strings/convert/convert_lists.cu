@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -12,7 +12,8 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/buffer>
+#include <cuda/stream>
 
 namespace cudf {
 namespace strings {
@@ -125,7 +126,7 @@ struct format_lists_fn {
       auto const view = get_nested_child(stack_idx);
 
       auto offsets   = view.child(cudf::lists_column_view::offsets_column_index);
-      auto d_offsets = offsets.data<size_type>() + view.offset();
+      auto d_offsets = offsets.data<int32_t>() + view.offset();
 
       // add pending separator
       if (item.separator == item_separator::LIST) {
@@ -183,8 +184,8 @@ struct format_lists_fn {
 std::unique_ptr<column> format_list_column(lists_column_view const& input,
                                            string_scalar const& na_rep,
                                            strings_column_view const& separators,
-                                           rmm::cuda_stream_view stream,
-                                           rmm::device_async_resource_ref mr)
+                                           cuda::stream_ref stream,
+                                           cudf::memory_resources mr)
 {
   if (input.is_empty()) return make_empty_column(data_type{type_id::STRING});
 
@@ -201,11 +202,13 @@ std::unique_ptr<column> format_list_column(lists_column_view const& input,
   CUDF_EXPECTS(na_rep.is_valid(stream), "Null replacement string must be valid");
 
   // create stack memory for processing nested lists
-  auto stack_buffer = rmm::device_uvector<stack_item>(input.size() * depth, stream);
+  auto stack_buffer = cuda::device_buffer<stack_item>(
+    stream, mr.get_temporary_mr(), input.size() * depth, cuda::no_init);
 
-  auto const d_input      = column_device_view::create(input.parent(), stream);
-  auto const d_separators = column_device_view::create(separators.parent(), stream);
-  auto const d_na_rep     = na_rep.value(stream);
+  auto const d_input = column_device_view::create(input.parent(), stream, mr.as_temporary());
+  auto const d_separators =
+    column_device_view::create(separators.parent(), stream, mr.as_temporary());
+  auto const d_na_rep = na_rep.value(stream);
 
   auto [offsets_column, chars] = make_strings_children(
     format_lists_fn{*d_input, *d_separators, d_na_rep, stack_buffer.data(), depth},
@@ -213,8 +216,11 @@ std::unique_ptr<column> format_list_column(lists_column_view const& input,
     stream,
     mr);
 
-  return make_strings_column(
-    input.size(), std::move(offsets_column), chars.release(), 0, rmm::device_buffer{});
+  return make_strings_column(input.size(),
+                             std::move(offsets_column),
+                             std::move(chars),
+                             0,
+                             cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
 
 }  // namespace detail
@@ -224,8 +230,8 @@ std::unique_ptr<column> format_list_column(lists_column_view const& input,
 std::unique_ptr<column> format_list_column(lists_column_view const& input,
                                            string_scalar const& na_rep,
                                            strings_column_view const& separators,
-                                           rmm::cuda_stream_view stream,
-                                           rmm::device_async_resource_ref mr)
+                                           cuda::stream_ref stream,
+                                           cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::format_list_column(input, na_rep, separators, stream, mr);

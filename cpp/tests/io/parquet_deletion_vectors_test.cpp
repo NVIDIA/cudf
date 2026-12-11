@@ -1,12 +1,14 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "parquet_common.hpp"
 
 #include <cudf_test/base_fixture.hpp>
+#include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 
 #include <cudf/copying.hpp>
@@ -15,9 +17,8 @@
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-
 #include <cuda/iterator>
+#include <cuda/stream>
 #include <thrust/sequence.h>
 
 #include <roaring/roaring.h>
@@ -70,17 +71,21 @@ std::vector<char> write_parquet(cudf::table_view const& input_table, std::size_t
 template <typename T>
 auto build_column_from_host_data(cudf::host_span<T const> host_data,
                                  cudf::type_id data_type,
-                                 rmm::cuda_stream_view stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
 {
   CUDF_EXPECTS(not host_data.empty(), "Host data vector must not be empty");
 
   auto const num_rows = host_data.size();
-  rmm::device_buffer buffer{num_rows * sizeof(T), stream, mr};
-  cudf::detail::cuda_memcpy_async<T>(
-    cudf::device_span<T>{static_cast<T*>(buffer.data()), num_rows}, host_data, stream);
-  return std::make_unique<cudf::column>(
-    cudf::data_type{data_type}, num_rows, std::move(buffer), rmm::device_buffer{}, 0);
+  cuda::device_buffer<std::byte> buffer{
+    stream, mr.get_output_mr(), num_rows * sizeof(T), cuda::no_init};
+  cudf::detail::cuda_memcpy<T>(
+    cudf::device_span<T>{reinterpret_cast<T*>(buffer.data()), num_rows}, host_data, stream);
+  return std::make_unique<cudf::column>(cudf::data_type{data_type},
+                                        num_rows,
+                                        std::move(buffer),
+                                        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                        0);
 }
 
 /**
@@ -136,14 +141,17 @@ auto build_expected_row_indices(cudf::host_span<std::size_t const> row_group_off
  * @param num_rows Number of rows in the table
  * @param deletion_probability The probability of a row being deleted
  * @param row_indices Host vector of row indices
+ * @param are_retention_vectors Whether to add retained, rather than deleted, row indices to the
+ * bitmap
  *
- * @return A pair of a deletion vector and a host row mask vector
+ * @return A pair of a roaring bitmap and a host row mask vector
  */
-auto build_deletion_vector_and_expected_row_mask(cudf::size_type num_rows,
-                                                 float deletion_probability,
-                                                 cudf::host_span<std::size_t const> row_indices,
-                                                 rmm::cuda_stream_view stream,
-                                                 rmm::device_async_resource_ref mr)
+auto build_roaring_bitmap_and_expected_row_mask(cudf::size_type num_rows,
+                                                float deletion_probability,
+                                                cudf::host_span<std::size_t const> row_indices,
+                                                cuda::stream_ref stream,
+                                                cudf::memory_resources mr,
+                                                bool are_retention_vectors = false)
 {
   static constexpr auto seed = 0xbaLL;
   std::mt19937 engine{seed};
@@ -164,8 +172,9 @@ auto build_deletion_vector_and_expected_row_mask(cudf::size_type num_rows,
   std::for_each(cuda::counting_iterator<size_t>(0),
                 cuda::counting_iterator<size_t>(num_rows),
                 [&](auto row_idx) {
-                  // Insert provided host row index if the row is deleted in the row mask
-                  if (not expected_row_mask[row_idx]) {
+                  // For retention vectors, retain rows selected in the row mask. For deletion
+                  // vectors, delete the remaining rows.
+                  if (expected_row_mask[row_idx] == are_retention_vectors) {
                     roaring::api::roaring64_bitmap_add_bulk(
                       deletion_vector, &roaring64_context, row_indices[row_idx]);
                   }
@@ -196,8 +205,8 @@ std::unique_ptr<cudf::table> build_expected_table(
   cudf::table_view const& input_table_view,
   cudf::column_view const& expected_row_index_column,
   cudf::column_view const& row_mask_column,
-  rmm::cuda_stream_view stream,
-  rmm::device_async_resource_ref mr)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   auto const num_rows = input_table_view.num_rows();
 
@@ -213,7 +222,8 @@ std::unique_ptr<cudf::table> build_expected_table(
                  cuda::counting_iterator(input_table_view.num_columns()),
                  std::back_inserter(index_and_columns),
                  [&](auto col_idx) { return input_table_view.column(col_idx); });
-  return cudf::apply_boolean_mask(cudf::table_view{index_and_columns}, row_mask_column, stream, mr);
+  return cudf::apply_retention_mask(
+    cudf::table_view{index_and_columns}, row_mask_column, stream, mr);
 }
 
 /**
@@ -222,14 +232,14 @@ std::unique_ptr<cudf::table> build_expected_table(
  * well as the `cudf::io::parquet::experimental::chunked_parquet_reader`
  */
 template <cudf::size_type num_concat = 1>
-void test_read_parquet_and_apply_deletion_vector(
+void test_read_parquet_and_apply_mask(
   cudf::host_span<char const> parquet_buffer,
   cudf::io::parquet::experimental::deletion_vector_info const& deletion_vector_info,
   cudf::table_view const& input_table_view,
   cudf::column_view const& expected_row_mask_column,
   cudf::column_view const& expected_row_index_column,
-  rmm::cuda_stream_view stream,
-  rmm::device_async_resource_ref mr)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   static_assert(std::cmp_greater_equal(num_concat, 1),
                 "num_concat must be greater than or equal to 1");
@@ -245,6 +255,7 @@ void test_read_parquet_and_apply_deletion_vector(
     .deletion_vector_row_counts = std::vector(num_concat, input_table_view.num_rows()),
     .row_group_offsets          = {},
     .row_group_num_rows         = {},
+    .are_retention_vectors      = deletion_vector_info.are_retention_vectors,
   };
 
   // Vector to hold the Parquet buffer spans
@@ -296,8 +307,13 @@ void test_read_parquet_and_apply_deletion_vector(
           local_expected_row_indices, cudf::type_id::UINT64, stream, mr);
 
         auto [local_deletion_vector, local_expected_row_mask_column] =
-          build_deletion_vector_and_expected_row_mask(
-            num_input_rows, deletion_probability, local_expected_row_indices, stream, mr);
+          build_roaring_bitmap_and_expected_row_mask(
+            num_input_rows,
+            deletion_probability,
+            local_expected_row_indices,
+            stream,
+            mr,
+            final_deletion_vector_info.are_retention_vectors);
 
         // Insert the expected table, the corresponding deletion vector and its data span
         tables.emplace_back(build_expected_table(input_table_view,
@@ -348,7 +364,9 @@ void test_read_parquet_and_apply_deletion_vector(
   };
 
   test_chunked_table_with_deletion_vector(512, 2048);
-  test_chunked_table_with_deletion_vector(1024, 10240);
+  // Both small limit pairs split these fixtures at row-group boundaries. Cover the
+  // second pair once rather than repeating the same splits for every source count.
+  if constexpr (num_concat == 1) { test_chunked_table_with_deletion_vector(1024, 10240); }
   test_chunked_table_with_deletion_vector(10240, 102400);
   test_chunked_table_with_deletion_vector(102400, 0);
   test_chunked_table_with_deletion_vector(0, 0);
@@ -358,6 +376,42 @@ void test_read_parquet_and_apply_deletion_vector(
 
 // Base test fixture for API tests
 struct ParquetDeletionVectorsTest : public cudf::test::BaseFixture {};
+
+TEST_F(ParquetDeletionVectorsTest, ReadUsesMemoryResources)
+{
+  auto const stream = cudf::test::get_default_stream();
+  cudf::test::fixed_width_column_wrapper<int32_t> values{42, 43, 44};
+  auto const buffer  = write_parquet(cudf::table_view{{values}}, 3);
+  auto const options = cudf::io::parquet_reader_options::builder(
+                         cudf::io::source_info{cudf::host_span<char const>{buffer}})
+                         .build();
+
+  auto* bitmap = roaring::api::roaring64_bitmap_create();
+  roaring::api::roaring64_bitmap_add(bitmap, 1);
+  std::vector<cuda::std::byte> serialized(
+    roaring::api::roaring64_bitmap_portable_size_in_bytes(bitmap));
+  roaring::api::roaring64_bitmap_portable_serialize(bitmap,
+                                                    reinterpret_cast<char*>(serialized.data()));
+  roaring::api::roaring64_bitmap_free(bitmap);
+  auto const deletion_vector_info = cudf::io::parquet::experimental::deletion_vector_info{
+    .serialized_roaring_bitmaps = {serialized}, .deletion_vector_row_counts = {3}};
+
+  cudf::test::fixed_width_column_wrapper<uint64_t> expected_indices{0, 2};
+  cudf::test::fixed_width_column_wrapper<int32_t> expected_values{42, 44};
+  auto const expected = cudf::table_view{{expected_indices, expected_values}};
+  cudf::test::memory_resource_test_harness harness;
+  cudf::test::expect_api_uses_memory_resources(
+    harness,
+    [&](auto mr) {
+      return cudf::io::parquet::experimental::read_parquet(
+        options, deletion_vector_info, stream, mr);
+    },
+    [](auto const& result) { return result.tbl->alloc_size(); },
+    [&](auto const& result) { CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view()); },
+    {cudf::test::output_allocation_expectation::AT_LEAST_LIVE,
+     cudf::test::temporary_allocation_expectation::SOME},
+    stream);
+}
 
 TEST_F(ParquetDeletionVectorsTest, NoRowIndexColumn)
 {
@@ -383,37 +437,58 @@ TEST_F(ParquetDeletionVectorsTest, NoRowIndexColumn)
   auto expected_row_index_column = build_column_from_host_data<std::size_t>(
     expected_row_indices, cudf::type_id::UINT64, stream, mr);
 
-  // Build deletion vector and the expected row mask column
-  auto [deletion_vector, expected_row_mask_column] = build_deletion_vector_and_expected_row_mask(
-    num_rows, deletion_probability, expected_row_indices, stream, mr);
-
   // Use num_concat = 1 here since the row index column is simply a sequence and input table
   // concatenation won't properly reset it.
   auto constexpr num_concat = 1;
-  cudf::io::parquet::experimental::deletion_vector_info deletion_vector_info{
-    .serialized_roaring_bitmaps = {deletion_vector},
-    .deletion_vector_row_counts = {input_table->view().num_rows()}};
-  test_read_parquet_and_apply_deletion_vector<num_concat>(parquet_buffer,
-                                                          deletion_vector_info,
-                                                          input_table->view(),
-                                                          expected_row_mask_column->view(),
-                                                          expected_row_index_column->view(),
-                                                          stream,
-                                                          mr);
+
+  // Build deletion vector and the expected row mask column
+  {
+    auto [deletion_vector, expected_row_mask_column] = build_roaring_bitmap_and_expected_row_mask(
+      num_rows, deletion_probability, expected_row_indices, stream, mr);
+    auto deletion_vector_info = cudf::io::parquet::experimental::deletion_vector_info{
+      .serialized_roaring_bitmaps = {deletion_vector},
+      .deletion_vector_row_counts = {input_table->view().num_rows()}};
+    test_read_parquet_and_apply_mask<num_concat>(parquet_buffer,
+                                                 deletion_vector_info,
+                                                 input_table->view(),
+                                                 expected_row_mask_column->view(),
+                                                 expected_row_index_column->view(),
+                                                 stream,
+                                                 mr);
+  }
+
+  // Retention vectors retain the rows present in the bitmap.
+  {
+    auto constexpr are_retention_vectors               = true;
+    auto [retention_vector, retention_row_mask_column] = build_roaring_bitmap_and_expected_row_mask(
+      num_rows, deletion_probability, expected_row_indices, stream, mr, are_retention_vectors);
+    auto retention_vector_info = cudf::io::parquet::experimental::deletion_vector_info{
+      .serialized_roaring_bitmaps = {retention_vector},
+      .deletion_vector_row_counts = {input_table->view().num_rows()},
+      .are_retention_vectors      = are_retention_vectors};
+    test_read_parquet_and_apply_mask<num_concat>(parquet_buffer,
+                                                 retention_vector_info,
+                                                 input_table->view(),
+                                                 retention_row_mask_column->view(),
+                                                 expected_row_index_column->view(),
+                                                 stream,
+                                                 mr);
+  }
+
   // Test no row index column and no deletion vector
   {
     // Build expected row mask column containing all true values
     auto expected_row_mask = thrust::host_vector<bool>(num_rows, true);
     auto expected_row_mask_column =
       build_column_from_host_data<bool>(expected_row_mask, cudf::type_id::BOOL8, stream, mr);
-    deletion_vector_info = cudf::io::parquet::experimental::deletion_vector_info{};
-    test_read_parquet_and_apply_deletion_vector<num_concat>(parquet_buffer,
-                                                            deletion_vector_info,
-                                                            input_table->view(),
-                                                            expected_row_mask_column->view(),
-                                                            expected_row_index_column->view(),
-                                                            stream,
-                                                            mr);
+    auto deletion_vector_info = cudf::io::parquet::experimental::deletion_vector_info{};
+    test_read_parquet_and_apply_mask<num_concat>(parquet_buffer,
+                                                 deletion_vector_info,
+                                                 input_table->view(),
+                                                 expected_row_mask_column->view(),
+                                                 expected_row_index_column->view(),
+                                                 stream,
+                                                 mr);
   }
 }
 
@@ -477,7 +552,7 @@ TEST_F(ParquetDeletionVectorsTest, CustomRowIndexColumn)
     expected_row_indices, cudf::type_id::UINT64, stream, mr);
 
   // Build deletion vector and the expected row mask column
-  auto [deletion_vector, expected_row_mask_column] = build_deletion_vector_and_expected_row_mask(
+  auto [deletion_vector, expected_row_mask_column] = build_roaring_bitmap_and_expected_row_mask(
     num_rows, deletion_probability, expected_row_indices, stream, mr);
 
   // Don't concatenate the input table and test with single deletion vector
@@ -486,38 +561,58 @@ TEST_F(ParquetDeletionVectorsTest, CustomRowIndexColumn)
     .deletion_vector_row_counts = {input_table->view().num_rows()},
     .row_group_offsets          = row_group_offsets,
     .row_group_num_rows         = row_group_num_rows};
-  test_read_parquet_and_apply_deletion_vector<1>(parquet_buffer,
-                                                 deletion_vector_info,
-                                                 input_table->view(),
-                                                 expected_row_mask_column->view(),
-                                                 expected_row_index_column->view(),
-                                                 stream,
-                                                 mr);
+  test_read_parquet_and_apply_mask<1>(parquet_buffer,
+                                      deletion_vector_info,
+                                      input_table->view(),
+                                      expected_row_mask_column->view(),
+                                      expected_row_index_column->view(),
+                                      stream,
+                                      mr);
 
   // Concatenate input table and test with multiple deletion vectors
-  test_read_parquet_and_apply_deletion_vector<4>(parquet_buffer,
-                                                 deletion_vector_info,
-                                                 input_table->view(),
-                                                 expected_row_mask_column->view(),
-                                                 expected_row_index_column->view(),
-                                                 stream,
-                                                 mr);
+  test_read_parquet_and_apply_mask<4>(parquet_buffer,
+                                      deletion_vector_info,
+                                      input_table->view(),
+                                      expected_row_mask_column->view(),
+                                      expected_row_index_column->view(),
+                                      stream,
+                                      mr);
 
   // Concatenate input table and test with many deletion vectors (>= stream fork threshold of 8)
-  test_read_parquet_and_apply_deletion_vector<8>(parquet_buffer,
-                                                 deletion_vector_info,
-                                                 input_table->view(),
-                                                 expected_row_mask_column->view(),
-                                                 expected_row_index_column->view(),
-                                                 stream,
-                                                 mr);
-  test_read_parquet_and_apply_deletion_vector<16>(parquet_buffer,
-                                                  deletion_vector_info,
-                                                  input_table->view(),
-                                                  expected_row_mask_column->view(),
-                                                  expected_row_index_column->view(),
-                                                  stream,
-                                                  mr);
+  test_read_parquet_and_apply_mask<8>(parquet_buffer,
+                                      deletion_vector_info,
+                                      input_table->view(),
+                                      expected_row_mask_column->view(),
+                                      expected_row_index_column->view(),
+                                      stream,
+                                      mr);
+  test_read_parquet_and_apply_mask<16>(parquet_buffer,
+                                       deletion_vector_info,
+                                       input_table->view(),
+                                       expected_row_mask_column->view(),
+                                       expected_row_index_column->view(),
+                                       stream,
+                                       mr);
+
+  // Retention vectors with custom row indices.
+  {
+    auto constexpr are_retention_vectors               = true;
+    auto [retention_vector, retention_row_mask_column] = build_roaring_bitmap_and_expected_row_mask(
+      num_rows, deletion_probability, expected_row_indices, stream, mr, are_retention_vectors);
+    deletion_vector_info = cudf::io::parquet::experimental::deletion_vector_info{
+      .serialized_roaring_bitmaps = {retention_vector},
+      .deletion_vector_row_counts = {input_table->view().num_rows()},
+      .row_group_offsets          = row_group_offsets,
+      .row_group_num_rows         = row_group_num_rows,
+      .are_retention_vectors      = are_retention_vectors};
+    test_read_parquet_and_apply_mask<1>(parquet_buffer,
+                                        deletion_vector_info,
+                                        input_table->view(),
+                                        retention_row_mask_column->view(),
+                                        expected_row_index_column->view(),
+                                        stream,
+                                        mr);
+  }
 
   // Test custom row index column and no deletion vector
   {
@@ -528,13 +623,13 @@ TEST_F(ParquetDeletionVectorsTest, CustomRowIndexColumn)
 
     auto deletion_vector_info = cudf::io::parquet::experimental::deletion_vector_info{
       .row_group_offsets = row_group_offsets, .row_group_num_rows = row_group_num_rows};
-    test_read_parquet_and_apply_deletion_vector<1>(parquet_buffer,
-                                                   deletion_vector_info,
-                                                   input_table->view(),
-                                                   expected_row_mask_column->view(),
-                                                   expected_row_index_column->view(),
-                                                   stream,
-                                                   mr);
+    test_read_parquet_and_apply_mask<1>(parquet_buffer,
+                                        deletion_vector_info,
+                                        input_table->view(),
+                                        expected_row_mask_column->view(),
+                                        expected_row_index_column->view(),
+                                        stream,
+                                        mr);
   }
 }
 
@@ -562,24 +657,28 @@ TEST_F(DeletionVectorsCountTests, NoRowIndex)
   auto row_indices = thrust::host_vector<size_t>(num_rows);
   std::iota(row_indices.begin(), row_indices.end(), size_t{0});
 
-  auto [deletion_vector, expected_row_mask_column] = build_deletion_vector_and_expected_row_mask(
-    num_rows, deletion_probability, row_indices, stream, mr);
+  for (auto const are_retention_vectors : {false, true}) {
+    auto [deletion_vector, expected_row_mask_column] = build_roaring_bitmap_and_expected_row_mask(
+      num_rows, deletion_probability, row_indices, stream, mr, are_retention_vectors);
 
-  auto const expected_row_mask = cudf::detail::make_host_vector(
-    cudf::device_span<bool const>(expected_row_mask_column->view().data<bool>(), num_rows), stream);
-  auto const expected_deleted =
-    std::count(expected_row_mask.begin(), expected_row_mask.end(), false);
+    auto const expected_row_mask = cudf::detail::make_host_vector(
+      cudf::device_span<bool const>(expected_row_mask_column->view().data<bool>(), num_rows),
+      stream);
+    auto const expected_deleted =
+      std::count(expected_row_mask.begin(), expected_row_mask.end(), false);
 
-  auto deletion_vector_info = cudf::io::parquet::experimental::deletion_vector_info{
-    .serialized_roaring_bitmaps = {deletion_vector},
-    .deletion_vector_row_counts = {num_rows},
-    .row_group_offsets          = {},
-    .row_group_num_rows         = {}};
+    auto deletion_vector_info = cudf::io::parquet::experimental::deletion_vector_info{
+      .serialized_roaring_bitmaps = {deletion_vector},
+      .deletion_vector_row_counts = {num_rows},
+      .row_group_offsets          = {},
+      .row_group_num_rows         = {},
+      .are_retention_vectors      = are_retention_vectors};
 
-  for (auto chunk_size : {num_rows, num_rows / 2}) {
-    auto const result = cudf::io::parquet::experimental::compute_num_deleted_rows(
-      deletion_vector_info, chunk_size, stream);
-    EXPECT_EQ(result, expected_deleted);
+    for (auto chunk_size : {num_rows, num_rows / 2}) {
+      auto const result = cudf::io::parquet::experimental::compute_num_deleted_rows(
+        deletion_vector_info, chunk_size, stream);
+      EXPECT_EQ(result, expected_deleted);
+    }
   }
 }
 
@@ -628,7 +727,7 @@ TEST_F(DeletionVectorsCountTests, CustomRowIndex)
   auto expected_row_indices =
     build_expected_row_indices(row_group_offsets, row_group_num_rows, num_rows);
 
-  auto [deletion_vector, expected_row_mask_column] = build_deletion_vector_and_expected_row_mask(
+  auto [deletion_vector, expected_row_mask_column] = build_roaring_bitmap_and_expected_row_mask(
     num_rows, deletion_probability, expected_row_indices, stream, mr);
 
   auto const expected_row_mask = cudf::detail::make_host_vector(
@@ -681,7 +780,7 @@ TEST_F(DeletionVectorsCountTests, MultipleDeletionVectors)
     auto local_indices =
       cudf::host_span<size_t const>(expected_row_indices.data() + span_start, num_rows_per_dv);
 
-    auto [dv, mask_col] = build_deletion_vector_and_expected_row_mask(
+    auto [dv, mask_col] = build_roaring_bitmap_and_expected_row_mask(
       num_rows_per_dv, deletion_probability, local_indices, stream, mr);
 
     auto const host_mask = cudf::detail::make_host_vector(

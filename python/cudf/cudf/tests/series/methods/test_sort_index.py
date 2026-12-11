@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2020-2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import numpy as np
@@ -7,8 +7,10 @@ import pytest
 
 import cudf
 from cudf.testing import assert_eq
+from cudf.testing._utils import ignore_inplace_warning
 
 
+@ignore_inplace_warning("Series.sort_index")
 @pytest.mark.parametrize(
     "index",
     [
@@ -30,7 +32,6 @@ def test_series_sort_index(
         axis=axis,
         ascending=ascending,
         ignore_index=ignore_index,
-        inplace=inplace,
         na_position=na_position,
     )
     got = gs.sort_index(
@@ -41,7 +42,9 @@ def test_series_sort_index(
         na_position=na_position,
     )
 
+    # As of pandas 3.0, pandas may coerce a Index[int64] to a RangeIndex
     if inplace is True:
-        assert_eq(ps, gs, check_index_type=True)
+        assert got is None
+        assert_eq(expected, gs)
     else:
-        assert_eq(expected, got, check_index_type=True)
+        assert_eq(expected, got)

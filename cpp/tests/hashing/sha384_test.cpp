@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -9,6 +9,7 @@
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/hashing.hpp>
+#include <cudf/table/table_view.hpp>
 #include <cudf/utilities/error.hpp>
 
 class SHA384HashTest : public cudf::test::BaseFixture {};
@@ -25,6 +26,16 @@ TEST_F(SHA384HashTest, EmptyTable)
   auto const output_one_empty_column = cudf::hashing::sha384(empty_table);
   EXPECT_EQ(empty_column->size(), output_one_empty_column->size());
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(empty_column->view(), output_one_empty_column->view());
+}
+
+TEST_F(SHA384HashTest, ZeroColumns)
+{
+  constexpr auto digest =
+    "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da"
+    "274edebfe76f65fbd51ad2f14898b95b";
+  cudf::test::strings_column_wrapper const expected{digest, digest, digest};
+  auto const result = cudf::hashing::sha384(cudf::table_view{{}, 3});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
 }
 
 TEST_F(SHA384HashTest, MultiValue)

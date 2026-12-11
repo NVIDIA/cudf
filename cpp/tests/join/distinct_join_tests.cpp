@@ -1,13 +1,17 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <cudf_test/base_fixture.hpp>
+#include <cudf_test/byte_literals.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/large_memory.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 
 #include <cudf/column/column.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/join/distinct_hash_join.hpp>
 #include <cudf/sorting.hpp>
@@ -16,10 +20,11 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <cuco/utility/error.hpp>
+#include <rmm/mr/statistics_resource_adaptor.hpp>
 
 #include <limits>
 #include <numeric>
+#include <stdexcept>
 #include <vector>
 
 template <typename T>
@@ -28,21 +33,21 @@ using strcol_wrapper = cudf::test::strings_column_wrapper;
 using CVector        = std::vector<std::unique_ptr<cudf::column>>;
 using Table          = cudf::table;
 
-std::unique_ptr<rmm::device_uvector<cudf::size_type>> get_left_indices(cudf::size_type size)
+auto get_left_indices(cudf::size_type size)
 {
   auto sequence = std::vector<cudf::size_type>(size);
   std::iota(sequence.begin(), sequence.end(), 0);
-  auto indices = cudf::detail::make_device_uvector(
+  auto indices = cudf::detail::make_device_buffer(
     sequence, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
-  return std::make_unique<rmm::device_uvector<cudf::size_type>>(std::move(indices));
+  return std::make_unique<decltype(indices)>(std::move(indices));
 }
 
 struct DistinctJoinTest : public cudf::test::BaseFixture {
+  template <typename LeftIndices, typename RightIndices>
   void compare_to_reference(
     cudf::table_view const& right_table,
     cudf::table_view const& left_table,
-    std::pair<std::unique_ptr<rmm::device_uvector<cudf::size_type>>,
-              std::unique_ptr<rmm::device_uvector<cudf::size_type>>> const& result,
+    std::pair<LeftIndices, RightIndices> const& result,
     cudf::table_view const& expected_table,
     cudf::out_of_bounds_policy oob_policy = cudf::out_of_bounds_policy::DONT_CHECK)
   {
@@ -89,6 +94,72 @@ TEST_F(DistinctJoinTest, IntegerInnerJoin)
   auto constexpr gold_size = size / 2;
   auto gold                = cudf::sequence(gold_size, init, cudf::numeric_scalar<int32_t>{2});
   this->compare_to_reference(right_table, left_table, result, cudf::table_view{{gold->view()}});
+}
+
+TEST_F(DistinctJoinTest, MemoryResource)
+{
+  column_wrapper<int32_t> col0_0{{1, 2, 3, 4, 5}};
+  strcol_wrapper col0_1({"s0", "s0", "s3", "s4", "s5"});
+  column_wrapper<int32_t> col0_2{{9, 9, 9, 9, 9}};
+
+  column_wrapper<int32_t> col1_0{{1, 2, 3, 4, 9}};
+  strcol_wrapper col1_1({"s0", "s0", "s0", "s4", "s4"});
+  column_wrapper<int32_t> col1_2{{9, 9, 9, 0, 9}};
+
+  CVector cols0, cols1;
+  cols0.push_back(col0_0.release());
+  cols0.push_back(col0_1.release());
+  cols0.push_back(col0_2.release());
+  cols1.push_back(col1_0.release());
+  cols1.push_back(col1_1.release());
+  cols1.push_back(col1_2.release());
+
+  Table right(std::move(cols0));
+  Table left(std::move(cols1));
+
+  auto mr = rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
+
+  auto distinct_join = cudf::distinct_hash_join{
+    right.view(), cudf::null_equality::EQUAL, 0.5, cudf::get_default_stream(), mr};
+
+  EXPECT_GT(mr.get_bytes_counter().peak, 0);
+
+  auto result = distinct_join.inner_join(left.view());
+
+  column_wrapper<int32_t> col_gold_0{{1, 2}};
+  strcol_wrapper col_gold_1({"s0", "s0"});
+  column_wrapper<int32_t> col_gold_2{{9, 9}};
+  column_wrapper<int32_t> col_gold_3{{1, 2}};
+  strcol_wrapper col_gold_4({"s0", "s0"});
+  column_wrapper<int32_t> col_gold_5{{9, 9}};
+  CVector cols_gold;
+  cols_gold.push_back(col_gold_0.release());
+  cols_gold.push_back(col_gold_1.release());
+  cols_gold.push_back(col_gold_2.release());
+  cols_gold.push_back(col_gold_3.release());
+  cols_gold.push_back(col_gold_4.release());
+  cols_gold.push_back(col_gold_5.release());
+  Table gold(std::move(cols_gold));
+
+  this->compare_to_reference(right.view(), left.view(), result, gold.view());
+}
+
+TEST_F(DistinctJoinTest, MemoryResources)
+{
+  column_wrapper<int32_t> right_0{{1, 2, 3, 4}, {true, true, false, true}};
+  column_wrapper<int32_t> right_1{{5, 6, 7, 8}, {true, false, true, true}};
+  auto const right = cudf::table_view{{right_0, right_1}};
+
+  auto resources = cudf::test::memory_resource_test_harness{};
+  {
+    auto guard         = resources.fail_on_current_device_resource_use();
+    auto distinct_join = cudf::distinct_hash_join{
+      right, cudf::null_equality::UNEQUAL, 0.5, cudf::get_default_stream(), resources.resources()};
+    resources.synchronize(cudf::get_default_stream());
+    resources.expect_output_allocations_live(cudf::get_default_stream());
+    resources.expect_temporary_allocation_activity(cudf::get_default_stream());
+    resources.expect_temporary_allocations_released(cudf::get_default_stream());
+  }
 }
 
 TEST_F(DistinctJoinTest, InnerJoinNoNulls)
@@ -673,16 +744,21 @@ TEST_F(DistinctJoinTest, InvalidLoadFactor)
   Table t0(std::move(cols0));
 
   // Test load factor of -0.1
-  EXPECT_THROW(cudf::distinct_hash_join(t0, cudf::null_equality::EQUAL, -0.1), cuco::logic_error);
+  EXPECT_THROW(cudf::distinct_hash_join(t0, cudf::null_equality::EQUAL, -0.1),
+               std::invalid_argument);
   // Test load factor of 0
-  EXPECT_THROW(cudf::distinct_hash_join(t0, cudf::null_equality::EQUAL, 0.0), cuco::logic_error);
+  EXPECT_THROW(cudf::distinct_hash_join(t0, cudf::null_equality::EQUAL, 0.0),
+               std::invalid_argument);
 
   // Test load factor > 1
-  EXPECT_THROW(cudf::distinct_hash_join(t0, cudf::null_equality::EQUAL, 1.1), cuco::logic_error);
+  EXPECT_THROW(cudf::distinct_hash_join(t0, cudf::null_equality::EQUAL, 1.1),
+               std::invalid_argument);
 }
 
 TEST_F(DistinctJoinTest, DistinctLargeExtentOverflowPrevention)
 {
+  using namespace cudf::test::literals;
+  CUDF_TEST_REQUIRE_DEVICE_MEMORY_OR_SKIP(24_GiB);
   // Test that validates size_t extent can handle hash table sizes that would
   // overflow int32_t extent when load_factor < 1.0
 

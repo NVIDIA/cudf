@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -9,12 +9,16 @@
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+/**
+ * @file
+ * @brief Strings column APIs for locating and testing substrings within each string.
+ */
+
 namespace CUDF_EXPORT cudf {
 namespace strings {
 /**
  * @addtogroup strings_find
  * @{
- * @file
  */
 
 /**
@@ -40,13 +44,12 @@ namespace strings {
  * @param mr Device memory resource used to allocate the returned column's device memory
  * @return New integer column with character position values
  */
-std::unique_ptr<column> find(
-  strings_column_view const& input,
-  string_scalar const& target,
-  size_type start                   = 0,
-  size_type stop                    = -1,
-  rmm::cuda_stream_view stream      = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+std::unique_ptr<column> find(strings_column_view const& input,
+                             string_scalar const& target,
+                             size_type start           = 0,
+                             size_type stop            = -1,
+                             cuda::stream_ref stream   = cudf::get_default_stream(),
+                             cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns a column of character position values where the target
@@ -71,13 +74,102 @@ std::unique_ptr<column> find(
  * @param mr Device memory resource used to allocate the returned column's device memory
  * @return New integer column with character position values
  */
-std::unique_ptr<column> rfind(
+std::unique_ptr<column> rfind(strings_column_view const& input,
+                              string_scalar const& target,
+                              size_type start           = 0,
+                              size_type stop            = -1,
+                              cuda::stream_ref stream   = cudf::get_default_stream(),
+                              cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Returns a column of byte offsets where the target string is first found
+ * in each string of the provided column.
+ *
+ * This is the same as find() except that `start`, `stop` and the returned values
+ * are byte offsets into each string instead of character positions. No UTF-8
+ * decoding is required, so this is faster than find() for strings containing
+ * multi-byte characters.
+ *
+ * If `target` is not found, -1 is returned for that row entry in the output column.
+ *
+ * The target string is searched within each string in the byte range [start,stop).
+ * The entire target must lie within that range to match. If the stop parameter is -1,
+ * then the end of each string becomes the end of the range.
+ *
+ * An empty target returns `start` for each string with at least `start` bytes and
+ * -1 otherwise.
+ *
+ * Any null string entries return corresponding null output column entries.
+ *
+ * @code{.pseudo}
+ * Example:
+ * s = ["ÄbÇ", "日本b", "abc", "x"]
+ * r = find_bytes(s, "b")
+ * r is now [2, 6, 1, -1]
+ * @endcode
+ *
+ * @throw cudf::logic_error if start position is negative or greater than stop position.
+ *
+ * @param input Strings instance for this operation
+ * @param target UTF-8 encoded string to search for in each string
+ * @param start First byte offset to include in the search
+ * @param stop Last byte offset (exclusive) to include in the search.
+ *             Default of -1 will search to the end of the string.
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Device memory resource used to allocate the returned column's device memory
+ * @return New integer column with byte offset values
+ */
+std::unique_ptr<column> find_bytes(
   strings_column_view const& input,
   string_scalar const& target,
-  size_type start                   = 0,
-  size_type stop                    = -1,
-  rmm::cuda_stream_view stream      = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  size_type start           = 0,
+  size_type stop            = -1,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Returns a column of byte offsets where the target string is first found
+ * searching from the end of each string.
+ *
+ * This is the same as rfind() except that `start`, `stop` and the returned values
+ * are byte offsets into each string instead of character positions.
+ *
+ * If `target` is not found, -1 is returned for that row entry in the output column.
+ *
+ * The target string is searched within each string in the byte range [start,stop).
+ * The entire target must lie within that range to match. If the stop parameter is -1,
+ * then the end of each string becomes the end of the range.
+ *
+ * An empty target returns `stop` for each string when `0 <= stop <= size` and the
+ * string's size in bytes otherwise; -1 is returned if `start` is greater than the size.
+ *
+ * Any null string entries return corresponding null output column entries.
+ *
+ * @code{.pseudo}
+ * Example:
+ * s = ["ÄbÇb", "日本b", "abc", "x"]
+ * r = rfind_bytes(s, "b")
+ * r is now [5, 6, 1, -1]
+ * @endcode
+ *
+ * @throw cudf::logic_error if start position is negative or greater than stop position.
+ *
+ * @param input Strings instance for this operation
+ * @param target UTF-8 encoded string to search for in each string
+ * @param start First byte offset to include in the search
+ * @param stop Last byte offset (exclusive) to include in the search.
+ *             Default of -1 will search starting at the end of the string.
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Device memory resource used to allocate the returned column's device memory
+ * @return New integer column with byte offset values
+ */
+std::unique_ptr<column> rfind_bytes(
+  strings_column_view const& input,
+  string_scalar const& target,
+  size_type start           = 0,
+  size_type stop            = -1,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns a column of character position values where the target
@@ -99,12 +191,11 @@ std::unique_ptr<column> rfind(
  * @param mr Device memory resource used to allocate the returned column's device memory
  * @return New integer column with character position values
  */
-std::unique_ptr<column> find(
-  strings_column_view const& input,
-  strings_column_view const& target,
-  size_type start                   = 0,
-  rmm::cuda_stream_view stream      = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+std::unique_ptr<column> find(strings_column_view const& input,
+                             strings_column_view const& target,
+                             size_type start           = 0,
+                             cuda::stream_ref stream   = cudf::get_default_stream(),
+                             cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns a column of character position values where the index-th target
@@ -135,9 +226,9 @@ std::unique_ptr<column> find(
 std::unique_ptr<column> find_instance(
   strings_column_view const& input,
   string_scalar const& target,
-  size_type instance                = 0,
-  rmm::cuda_stream_view stream      = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  size_type instance        = 0,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns a column of boolean values for each string where true indicates
@@ -157,8 +248,8 @@ std::unique_ptr<column> find_instance(
 std::unique_ptr<column> contains(
   strings_column_view const& input,
   string_scalar const& target,
-  rmm::cuda_stream_view stream      = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns a column of boolean values for each string where true indicates
@@ -182,8 +273,8 @@ std::unique_ptr<column> contains(
 std::unique_ptr<column> contains(
   strings_column_view const& input,
   strings_column_view const& targets,
-  rmm::cuda_stream_view stream      = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns a column of boolean values for each string where true indicates
@@ -204,8 +295,8 @@ std::unique_ptr<column> contains(
 std::unique_ptr<column> starts_with(
   strings_column_view const& input,
   string_scalar const& target,
-  rmm::cuda_stream_view stream      = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns a column of boolean values for each string where true indicates
@@ -230,8 +321,8 @@ std::unique_ptr<column> starts_with(
 std::unique_ptr<column> starts_with(
   strings_column_view const& input,
   strings_column_view const& targets,
-  rmm::cuda_stream_view stream      = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns a column of boolean values for each string where true indicates
@@ -252,8 +343,8 @@ std::unique_ptr<column> starts_with(
 std::unique_ptr<column> ends_with(
   strings_column_view const& input,
   string_scalar const& target,
-  rmm::cuda_stream_view stream      = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns a column of boolean values for each string where true indicates
@@ -278,8 +369,8 @@ std::unique_ptr<column> ends_with(
 std::unique_ptr<column> ends_with(
   strings_column_view const& input,
   strings_column_view const& targets,
-  rmm::cuda_stream_view stream      = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns the number of times the given target string
@@ -303,11 +394,10 @@ std::unique_ptr<column> ends_with(
  * @param mr Device memory resource used to allocate the returned column's device memory
  * @return New column with counts for each row
  */
-std::unique_ptr<column> count(
-  strings_column_view const& input,
-  string_scalar const& target,
-  rmm::cuda_stream_view stream      = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+std::unique_ptr<column> count(strings_column_view const& input,
+                              string_scalar const& target,
+                              cuda::stream_ref stream   = cudf::get_default_stream(),
+                              cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /** @} */  // end of doxygen group
 }  // namespace strings

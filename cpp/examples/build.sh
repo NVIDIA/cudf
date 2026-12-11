@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# SPDX-FileCopyrightText: Copyright (c) 2021-2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 # libcudf examples build script
@@ -28,12 +28,14 @@ while [ : ]; do
   esac
 done
 
+CMAKE_ARGS=("$@")
+
 # Root of examples
 EXAMPLES_DIR=$(dirname "$(realpath "$0")")
 
 # Set up default libcudf build directory and install prefix if conda build
 if [ "${CONDA_BUILD:-"0"}" == "1" ]; then
-  LIB_BUILD_DIR="${LIB_BUILD_DIR:-${SRC_DIR/cpp/build}}"
+  LIB_BUILD_DIR="${LIB_BUILD_DIR:-${SRC_DIR}/cpp/build}"
   INSTALL_PREFIX="${INSTALL_PREFIX:-${PREFIX}}"
 fi
 
@@ -49,7 +51,7 @@ build_example() {
   build_dir="${example_dir}/build"
 
   # Configure
-  cmake -S "${example_dir}" -B "${build_dir}" -Dcudf_ROOT="${LIB_BUILD_DIR}"
+  cmake -S "${example_dir}" -B "${build_dir}" -Dcudf_ROOT="${LIB_BUILD_DIR}" "${CMAKE_ARGS[@]}"
   # Build
   cmake --build "${build_dir}" -j"${PARALLEL_LEVEL}"
   # Install if needed
@@ -58,11 +60,31 @@ build_example() {
   fi
 }
 
-build_example basic
-build_example hybrid_scan_io
-build_example strings
-build_example string_transforms
-build_example nested_types
-build_example parquet_inspect
-build_example parquet_io
-build_example billion_rows
+example_build_pids=()
+
+cleanup_example_builds() {
+  for pid in "${example_build_pids[@]}"; do
+    kill "${pid}" 2>/dev/null || true
+  done
+}
+trap cleanup_example_builds EXIT
+
+for example_name in \
+  basic \
+  billion_rows \
+  hybrid_scan_io \
+  nested_types \
+  pack_unpack \
+  parquet_inspect \
+  parquet_io \
+  strings \
+  string_transforms; do
+  build_example "${example_name}" &
+  example_build_pids+=("$!")
+done
+
+for pid in "${example_build_pids[@]}"; do
+  wait "${pid}"
+done
+
+trap - EXIT

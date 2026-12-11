@@ -1,11 +1,12 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 #include <cudf_test/type_lists.hpp>
 
@@ -260,4 +261,25 @@ TEST_F(OneHotEncodingTest, StructsOfStructs)
   [[maybe_unused]] auto const [res_ptr, got] = cudf::one_hot_encode(input, categories);
 
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected, got);
+}
+
+TEST_F(OneHotEncodingTest, NullableStructMemoryResources)
+{
+  auto child       = cudf::test::fixed_width_column_wrapper<int32_t>{{1, 2}, {true, true}};
+  auto const input = structs_col{{child}, std::vector<bool>{true, true}};
+
+  auto const col0 = bool_col{1, 0};
+  auto const col1 = bool_col{0, 1};
+
+  auto const expected = cudf::table_view{{col0, col1}};
+  auto const stream   = cudf::test::get_default_stream();
+  auto harness        = cudf::test::memory_resource_test_harness{this->mr()};
+  cudf::test::expect_api_uses_memory_resources(
+    harness,
+    [&](auto resources) { return cudf::one_hot_encode(input, input, stream, resources); },
+    [](auto const& result) { return result.first->alloc_size(); },
+    [&](auto const& result) { CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.second); },
+    {cudf::test::output_allocation_expectation::EXACT,
+     cudf::test::temporary_allocation_expectation::SOME},
+    stream);
 }

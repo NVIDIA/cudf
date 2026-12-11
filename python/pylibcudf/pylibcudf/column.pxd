@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from libcpp.memory cimport unique_ptr
@@ -6,6 +6,7 @@ from libcpp.vector cimport vector
 from libc.stdint cimport uint64_t
 
 from rmm.librmm.device_buffer cimport device_buffer
+from rmm.librmm.device_uvector cimport device_uvector
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 from pylibcudf.libcudf.column.column cimport column
 from pylibcudf.libcudf.column.column_view cimport (
@@ -21,7 +22,7 @@ from .types cimport DataType
 from .scalar cimport Scalar
 
 
-cdef class OwnerWithCAI:
+cdef class _OwnerWithCAI:
     cdef object owner
     cdef dict cai
 
@@ -29,7 +30,7 @@ cdef class OwnerWithCAI:
     cdef create(column_view cv, object owner, object stream)
 
 
-cdef class OwnerMaskWithCAI:
+cdef class _OwnerMaskWithCAI:
     cdef object owner
     cdef dict cai
 
@@ -53,9 +54,10 @@ cdef class Column:
         # _children: List[Column]
         list _children
         size_type _num_children
+        object __weakref__
 
-    cdef column_view view(self) nogil
-    cdef mutable_column_view mutable_view(self) nogil
+    cdef column_view view(self)
+    cdef mutable_column_view mutable_view(self)
 
     @staticmethod
     cdef Column from_libcudf(
@@ -83,6 +85,7 @@ cdef class Column:
         object stream=*,
     )
 
+    cpdef list to_pylist(self, object stream=*, DeviceMemoryResource mr=*)
     cpdef Scalar to_scalar(self, object stream=*, DeviceMemoryResource mr=*)
     cpdef DataType type(self)
     cpdef Column child(self, size_type index)
@@ -93,7 +96,7 @@ cdef class Column:
     cpdef size_type offset(self)
     cpdef object data(self)
     cpdef object null_mask(self)
-    cpdef list children(self)
+    cpdef list[Column] children(self)
     cpdef Column copy(self, object stream=*, DeviceMemoryResource mr=*)
     cpdef uint64_t device_buffer_size(self)
     cpdef Column with_mask(self, object, size_type, bint validate=*)
@@ -104,13 +107,20 @@ cdef class Column:
 
 cdef class ListsColumnView:
     cdef Column _column
-    cpdef child(self)
-    cpdef offsets(self)
-    cdef lists_column_view view(self) nogil
+    cpdef Column child(self)
+    cpdef Column offsets(self)
+    cdef lists_column_view view(self)
     cpdef Column get_sliced_child(self, object stream=*)
 
 
 cdef class StructsColumnView:
     cdef Column _column
-    cdef structs_column_view view(self) nogil
+    cdef structs_column_view view(self)
     cpdef Column get_sliced_child(self, int index, object stream=*)
+
+
+cdef Column _column_from_device_uvector(
+    unique_ptr[device_uvector[size_type]] data,
+    object stream,
+    DeviceMemoryResource mr,
+)

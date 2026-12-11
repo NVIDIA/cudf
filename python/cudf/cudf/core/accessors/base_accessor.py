@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -89,6 +89,11 @@ class BaseAccessor(NotIterable):
                 table = new_col
 
                 if isinstance(self._parent, cudf.Index):
+                    # Expanded results map column names to columns.
+                    if len(table) == 0:
+                        raise TypeError(
+                            "Cannot infer number of levels from empty list"
+                        )
                     idx = self._parent._constructor_expanddim._from_data(table)
                     idx.names = None
                     return idx
@@ -98,7 +103,12 @@ class BaseAccessor(NotIterable):
                         index=self._parent.index,  # type: ignore[union-attr]
                         attrs=self._parent.attrs,  # type: ignore[union-attr]
                     )
-                    if len(table) == 0:
+                    keys = (
+                        tuple(table.keys()) if isinstance(table, dict) else ()
+                    )
+                    if len(table) == 0 or (
+                        keys and keys == tuple(range(len(keys)))
+                    ):
                         df._data.rangeindex = True
                     return df
             elif isinstance(self._parent, cudf.Series):

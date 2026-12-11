@@ -1,15 +1,31 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <cudf/ast/ast_operator.hpp>
+#include <cudf/ast/detail/operator_functor.cuh>
 #include <cudf/ast/detail/operators.cuh>
 #include <cudf/ast/detail/operators.hpp>
+#include <cudf/detail/operators/arithmetic.cuh>
+#include <cudf/detail/operators/bitwise.cuh>
+#include <cudf/detail/operators/casts.cuh>
+#include <cudf/detail/operators/comparison.cuh>
+#include <cudf/detail/operators/identity.cuh>
+#include <cudf/detail/operators/logic.cuh>
+#include <cudf/detail/operators/math.cuh>
+#include <cudf/detail/operators/null_handling.cuh>
+#include <cudf/detail/operators/trigonometric.cuh>
+#include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda/std/type_traits>
 
-#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace cudf {
@@ -21,8 +37,7 @@ struct arity_functor {
   template <ast_operator op>
   void operator()(cudf::size_type& result)
   {
-    // Arity is not dependent on null handling, so just use the false implementation here.
-    result = operator_functor<op, false>::arity;
+    result = operator_functor<op>::arity;
   }
 };
 
@@ -156,7 +171,7 @@ struct type_dispatch_binary_op {
     type_dispatcher(
       lhs_type,
       // Always dispatch to the non-null operator for the purpose of type determination.
-      detail::single_dispatch_binary_operator_types<operator_functor<op, false>>{},
+      detail::single_dispatch_binary_operator_types<operator_functor<op>>{},
       std::forward<F>(f),
       std::forward<Ts>(args)...);
   }
@@ -225,7 +240,7 @@ struct type_dispatch_unary_op {
     type_dispatcher(
       input_type,
       // Always dispatch to the non-null operator for the purpose of type determination.
-      detail::dispatch_unary_operator_types<operator_functor<op, false>>{},
+      detail::dispatch_unary_operator_types<operator_functor<op>>{},
       std::forward<F>(f),
       std::forward<Ts>(args)...);
   }
@@ -259,6 +274,13 @@ inline constexpr void unary_operator_dispatcher(ast_operator op,
 cudf::data_type ast_operator_return_type(ast_operator op,
                                          std::vector<cudf::data_type> const& operand_types)
 {
+  if (op == ast_operator::RESCALE) {
+    CUDF_EXPECTS(operand_types.size() == 1 && cudf::is_fixed_point(operand_types.front()),
+                 "RESCALE requires one fixed-point operand.",
+                 cudf::data_type_error);
+    // This is the input scale; callers must apply the operation's target scale.
+    return operand_types.front();
+  }
   cudf::data_type result{cudf::type_id::EMPTY};
   switch (operand_types.size()) {
     case 1: {
@@ -274,6 +296,13 @@ cudf::data_type ast_operator_return_type(ast_operator op,
     default: CUDF_FAIL("Unsupported operator return type."); break;
   }
   return result;
+}
+
+bool is_comparison_operator(ast_operator op)
+{
+  return op == ast_operator::EQUAL || op == ast_operator::NULL_EQUAL ||
+         op == ast_operator::NOT_EQUAL || op == ast_operator::LESS || op == ast_operator::GREATER ||
+         op == ast_operator::LESS_EQUAL || op == ast_operator::GREATER_EQUAL;
 }
 
 cudf::size_type ast_operator_arity(ast_operator op)
@@ -336,6 +365,18 @@ std::string_view ast_operator_string(ast_operator op)
     case ast_operator::CAST_TO_INT64: return "CAST_TO_INT64";
     case ast_operator::CAST_TO_UINT64: return "CAST_TO_UINT64";
     case ast_operator::CAST_TO_FLOAT64: return "CAST_TO_FLOAT64";
+    case ast_operator::CAST_TO_BOOL8: return "CAST_TO_BOOL8";
+    case ast_operator::CAST_TO_INT8: return "CAST_TO_INT8";
+    case ast_operator::CAST_TO_INT16: return "CAST_TO_INT16";
+    case ast_operator::CAST_TO_INT32: return "CAST_TO_INT32";
+    case ast_operator::CAST_TO_UINT8: return "CAST_TO_UINT8";
+    case ast_operator::CAST_TO_UINT16: return "CAST_TO_UINT16";
+    case ast_operator::CAST_TO_UINT32: return "CAST_TO_UINT32";
+    case ast_operator::CAST_TO_FLOAT32: return "CAST_TO_FLOAT32";
+    case ast_operator::CAST_TO_DECIMAL32: return "CAST_TO_DECIMAL32";
+    case ast_operator::CAST_TO_DECIMAL64: return "CAST_TO_DECIMAL64";
+    case ast_operator::CAST_TO_DECIMAL128: return "CAST_TO_DECIMAL128";
+    case ast_operator::RESCALE: return "RESCALE";
     default: CUDF_FAIL("Unrecognized operator type.");
   }
 }

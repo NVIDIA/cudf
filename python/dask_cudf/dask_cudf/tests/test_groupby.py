@@ -1,7 +1,6 @@
-# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import warnings
 
 import numpy as np
 import pandas as pd
@@ -12,7 +11,7 @@ from dask import dataframe as dd
 from dask.utils_test import hlg_layer
 
 import cudf
-from cudf.core._compat import PANDAS_CURRENT_SUPPORTED_VERSION, PANDAS_VERSION
+from cudf.testing import assert_eq
 
 import dask_cudf
 from dask_cudf._expr.groupby import OPTIMIZED_AGGS, _aggs_optimized
@@ -48,6 +47,23 @@ def pdf(request):
         pdf = pdf.mask(rng.choice([True, False], size=pdf.shape))
 
     return pdf
+
+
+def test_groupby_apply_return_input_frame():
+    pdf = pd.DataFrame({"a": [1, 2, 3, 1, 2, 3], "b": [1, 2, 3, 4, 5, 6]})
+    ddf = dd.from_pandas(pdf, npartitions=2).to_backend("cudf")
+
+    actual = ddf.groupby("a").apply(
+        lambda group: group,
+        meta=ddf._meta.drop(columns=["a"]),
+        include_groups=False,
+    )
+    expected = pdf.groupby("a").apply(
+        lambda group: group, include_groups=False
+    )
+
+    result = actual.compute(scheduler="single-threaded")
+    assert_eq(expected.sort_index(), result.sort_index())
 
 
 # NOTE: We only want to test aggregation "methods" here,
@@ -308,10 +324,6 @@ def test_groupby_dropna_cudf(dropna, by):
         (None, ["a", "d"]),
     ],
 )
-@pytest.mark.skipif(
-    PANDAS_VERSION < PANDAS_CURRENT_SUPPORTED_VERSION,
-    reason="Fails in older versions of pandas",
-)
 def test_groupby_dropna_dask(dropna, by):
     # NOTE: This test is borrowed from upstream dask
     #       (dask/dask/dataframe/tests/test_groupby.py)
@@ -517,7 +529,7 @@ def test_groupby_reset_index_string_name():
 
 
 def test_groupby_categorical_key():
-    # See https://github.com/rapidsai/cudf/issues/4608
+    # See https://github.com/NVIDIA/cudf/issues/4608
     df = dask.datasets.timeseries(seed=1)
     gddf = df.to_backend("cudf")
     gddf["name"] = gddf["name"].astype("category")
@@ -629,14 +641,9 @@ def test_groupby_agg_params(
         1 if split_out == "use_dask_default" else split_out
     )
 
-    with warnings.catch_warnings():
-        # dask<=2025.7.0 uses a deprecated "grouper" attribute
-        # in some of these computations. We'll silence the warning
-        # here and fix it upstream.
-        warnings.filterwarnings("ignore", category=FutureWarning)
-        # Compute for easier multiindex handling
-        gf = gr.compute()
-        pf = pr.compute()
+    # Compute for easier multiindex handling
+    gf = gr.compute()
+    pf = pr.compute()
 
     # Reset index and sort by groupby columns
     if as_index:

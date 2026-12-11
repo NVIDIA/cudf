@@ -1,6 +1,6 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2019-2024, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
@@ -893,24 +893,34 @@ public class JCudfSerialization {
 
   private static ColumnBufferProvider[] providersFrom(ColumnVector[] columns) {
     HostColumnVector[] onHost = new HostColumnVector[columns.length];
-    boolean success = false;
     try {
       for (int i = 0; i < columns.length; i++) {
         onHost[i] = columns[i].copyToHostAsync(Cuda.DEFAULT_STREAM);
       }
       Cuda.DEFAULT_STREAM.sync();
-      ColumnBufferProvider[] ret = providersFrom(onHost, true);
-      success = true;
-      return ret;
-    } finally {
-      if (!success) {
+      return providersFrom(onHost, true);
+    } catch (Throwable t) {
+      // Async D->H copies may still be in flight into these host buffers;
+      // sync before closing to avoid a use-after-free on pinned memory.
+      // Preserve the original cause; record secondary failures as suppressed.
+      boolean drained = false;
+      try {
+        Cuda.DEFAULT_STREAM.sync();
+        drained = true;
+      } catch (Throwable syncFailure) {
+        t.addSuppressed(syncFailure);
+      }
+      // If the recovery sync threw, the CUDA stream is in an error state
+      // and pending DMA writes into the host buffers may not have completed.
+      // Closing them now risks the DMA engine writing into freed memory.
+      // Leak instead — the process is already in a broken state (sticky CUDA
+      // error usually requires a restart), and a leak beats silent corruption.
+      if (drained) {
         for (int i = 0; i < onHost.length; i++) {
-          if (onHost[i] != null) {
-            onHost[i].close();
-            onHost[i] = null;
-          }
+          CleanupHelpers.closeAndSuppress(onHost[i], t);
         }
       }
+      throw t;
     }
   }
 
@@ -1034,34 +1044,64 @@ public class JCudfSerialization {
 
   /**
    * Calculate the new header for a concatenated set of columns.
+   * Visible for testing so serialization tests can exercise the concatenated
+   * header without writing a full stream.
+   * @param tableHeaders the headers of the tables being concatenated.
    * @param providersPerColumn first index is the column, second index is the table.
    * @return the new header.
    */
-  private static SerializedTableHeader calcConcatHeader(ColumnBufferProvider[][] providersPerColumn) {
+  static SerializedTableHeader calcConcatHeader(SerializedTableHeader[] tableHeaders,
+                                                ColumnBufferProvider[][] providersPerColumn) {
     int numColumns = providersPerColumn.length;
+    // Take the row count from the tables, so that tables with no columns keep it
     long rowCount = 0;
+    for (SerializedTableHeader tableHeader : tableHeaders) {
+      rowCount += tableHeader.getNumRows();
+    }
+    if (rowCount > Integer.MAX_VALUE) {
+      throw new IllegalArgumentException("Cannot build a batch larger than " + Integer.MAX_VALUE + " rows");
+    }
     long totalDataSize = 0;
     ArrayList<SerializedColumnHeader> headers = new ArrayList<>(numColumns);
     for (int columnIdx = 0; columnIdx < numColumns; columnIdx++) {
-      totalDataSize += calcConcatColumnHeaderAndSize(headers, providersPerColumn[columnIdx]);
-      if (columnIdx == 0) {
-        rowCount = headers.get(0).getRowCount();
-      } else {
-        assert rowCount == headers.get(columnIdx).getRowCount();
-      }
+      String columnDescriptor = "column " + columnIdx;
+      totalDataSize += calcConcatColumnHeaderAndSize(headers, providersPerColumn[columnIdx], columnDescriptor);
+      assert rowCount == headers.get(columnIdx).getRowCount();
     }
     SerializedColumnHeader[] columnHeaders = headers.toArray(new SerializedColumnHeader[0]);
     return new SerializedTableHeader(columnHeaders, (int)rowCount, totalDataSize);
   }
 
   /**
+   * Throws when the summed string character-data bytes of one concatenated
+   * STRING column exceed what 32-bit offsets can represent. Runs before any
+   * offset adjustment or output buffer is written, so an oversized
+   * concatenation fails without writing or allocating anything.
+   *
+   * @param size the summed character-data bytes across all providers of the column
+   * @param columnDescriptor identifies the concatenated column in the error message
+   * @throws IllegalArgumentException if {@code size} does not fit in 32-bit offsets
+   */
+  private static void checkConcatOffsetsFit(long size, String columnDescriptor) {
+    // Serialized offsets are 32-bit, so the summed quantity must stay within int range
+    final long maxConcatOffsets = Integer.MAX_VALUE;
+    if (size > maxConcatOffsets) {
+      throw new IllegalArgumentException("Concatenated STRING " + columnDescriptor
+          + " offsets are too large to serialize: " + size + " bytes"
+          + ", maximum supported is " + maxConcatOffsets);
+    }
+  }
+
+  /**
    * Calculate a column header describing all of the columns concatenated together
    * @param outHeaders list that will be appended with the new column header
    * @param providers columns to be concatenated
+   * @param columnDescriptor identifies this column in the error message; includes child path
    * @return total bytes needed to store the data for the result column and its children
    */
   private static long calcConcatColumnHeaderAndSize(ArrayList<SerializedColumnHeader> outHeaders,
-                                                    ColumnBufferProvider[] providers) {
+                                                    ColumnBufferProvider[] providers,
+                                                    String columnDescriptor) {
     long totalSize = 0;
     int numTables = providers.length;
     long rowCount = 0;
@@ -1079,7 +1119,8 @@ public class JCudfSerialization {
     }
 
     if (rowCount > Integer.MAX_VALUE) {
-      throw new IllegalArgumentException("Cannot build a batch larger than " + Integer.MAX_VALUE + " rows");
+      throw new IllegalArgumentException("Cannot build a batch larger than "
+          + Integer.MAX_VALUE + " rows: " + columnDescriptor);
     }
 
     if (needsValidityBuffer(nullCount)) {
@@ -1096,6 +1137,7 @@ public class JCudfSerialization {
           for (ColumnBufferProvider provider : providers) {
             stringDataLen += getRawStringDataLength(provider, 0, provider.getRowCount());
           }
+          checkConcatOffsetsFit(stringDataLen, columnDescriptor);
           totalSize += padFor64byteAlignment(stringDataLen);
         }
       }
@@ -1113,7 +1155,8 @@ public class JCudfSerialization {
         for (int tableIdx = 0; tableIdx < numTables; tableIdx++) {
           childColumnProviders[tableIdx] = providers[tableIdx].getChildProviders()[childIdx];
         }
-        totalSize += calcConcatColumnHeaderAndSize(childHeaders, childColumnProviders);
+        totalSize += calcConcatColumnHeaderAndSize(childHeaders, childColumnProviders,
+            columnDescriptor + "." + childIdx);
       }
       children = childHeaders.toArray(new SerializedColumnHeader[0]);
     }
@@ -1643,7 +1686,7 @@ public class JCudfSerialization {
                                          OutputStream out) throws IOException {
     ColumnBufferProvider[][] providersPerColumn = providersFrom(headers, dataBuffers);
     try {
-      SerializedTableHeader combined = calcConcatHeader(providersPerColumn);
+      SerializedTableHeader combined = calcConcatHeader(headers, providersPerColumn);
       DataWriter writer = writerFrom(out);
       combined.writeTo(writer);
       try (NvtxRange range = new NvtxRange("Concat Host Side", NvtxColor.GREEN)) {
@@ -1765,7 +1808,7 @@ public class JCudfSerialization {
           vectors[i] = ColumnVector.fromViewWithContiguousAllocation(columnView, combinedBuffer);
         }
         assert columnOffsets.isEmpty();
-        return new Table(vectors);
+        return new Table(header.getNumRows(), vectors);
       } finally {
         for (ColumnVector cv: vectors) {
           if (cv != null) {
@@ -1809,7 +1852,7 @@ public class JCudfSerialization {
                                                     ) throws IOException {
     ColumnBufferProvider[][] providersPerColumn = providersFrom(headers, dataBuffers);
     try {
-      SerializedTableHeader combined = calcConcatHeader(providersPerColumn);
+      SerializedTableHeader combined = calcConcatHeader(headers, providersPerColumn);
       HostMemoryBuffer hostBuffer = hostMemoryAllocator.allocate(combined.dataLen);
       try {
         try (NvtxRange range = new NvtxRange("Concat Host Side", NvtxColor.GREEN)) {

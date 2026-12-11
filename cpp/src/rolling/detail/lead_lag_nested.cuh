@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -13,23 +13,21 @@
 #include <cudf/detail/algorithms/copy_if.cuh>
 #include <cudf/detail/gather.hpp>
 #include <cudf/detail/scatter.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_checks.hpp>
 
-#include <rmm/exec_policy.hpp>
-
+#include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/std/iterator>
-#include <thrust/binary_search.h>
 #include <thrust/transform.h>
 
 #include <vector>
 
 namespace cudf::detail {
-namespace {
 
 /**
  * @brief Predicate to find indices at which LEAD/LAG evaluated to null.
@@ -59,8 +57,6 @@ is_null_index_predicate_impl<GatherMapIter> is_null_index_predicate(size_type in
   return is_null_index_predicate_impl<GatherMapIter>{input_size, gather};
 }
 
-}  // namespace
-
 /**
  * @brief Helper function to calculate LEAD/LAG for nested-type input columns.
  *
@@ -84,8 +80,8 @@ std::unique_ptr<column> compute_lead_lag_for_nested(aggregation::Kind op,
                                                     PrecedingIter preceding,
                                                     FollowingIter following,
                                                     size_type row_offset,
-                                                    rmm::cuda_stream_view stream,
-                                                    rmm::device_async_resource_ref mr)
+                                                    cuda::stream_ref stream,
+                                                    cudf::memory_resources mr)
 {
   CUDF_EXPECTS(op == aggregation::LEAD || op == aggregation::LAG,
                "Unexpected aggregation type in compute_lead_lag_for_nested");
@@ -123,17 +119,14 @@ std::unique_ptr<column> compute_lead_lag_for_nested(aggregation::Kind op,
 
   auto static constexpr size_data_type = data_type{type_to_id<size_type>()};
 
-  auto gather_map_column = make_numeric_column(size_data_type,
-                                               input.size(),
-                                               mask_state::UNALLOCATED,
-                                               stream,
-                                               cudf::get_current_device_resource_ref());
-  auto gather_map        = gather_map_column->mutable_view();
+  auto gather_map_column = make_numeric_column(
+    size_data_type, input.size(), mask_state::UNALLOCATED, stream, mr.as_temporary());
+  auto gather_map = gather_map_column->mutable_view();
 
   auto const input_size = input.size();
   auto const null_index = input.size();
   if (op == aggregation::LEAD) {
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       cuda::counting_iterator<size_type>{0},
                       cuda::counting_iterator<size_type>{input.size()},
                       gather_map.begin<size_type>(),
@@ -142,7 +135,7 @@ std::unique_ptr<column> compute_lead_lag_for_nested(aggregation::Kind op,
                           return (row_offset > following[i]) ? null_index : (i + row_offset);
                         }));
   } else {
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       cuda::counting_iterator<size_type>{0},
                       cuda::counting_iterator<size_type>{input.size()},
                       gather_map.begin<size_type>(),
@@ -162,19 +155,24 @@ std::unique_ptr<column> compute_lead_lag_for_nested(aggregation::Kind op,
   if (default_outputs.is_empty()) { return std::move(output_with_nulls->release()[0]); }
 
   // Must scatter defaults.
-  auto scatter_map = rmm::device_uvector<size_type>(input.size(), stream);
+  // TODO: Use a resizable buffer when available: https://github.com/NVIDIA/cccl/issues/12051
+  auto scatter_map_storage =
+    cuda::device_buffer<size_type>(stream, mr.get_temporary_mr(), input.size(), cuda::no_init);
 
   // Find all indices at which LEAD/LAG computed nulls previously.
   auto scatter_map_end =
     cudf::detail::copy_if(cuda::counting_iterator<size_type>{0},
                           cuda::counting_iterator<size_type>{input.size()},
-                          scatter_map.begin(),
+                          scatter_map_storage.begin(),
                           is_null_index_predicate(input.size(), gather_map.begin<size_type>()),
-                          stream);
+                          stream,
+                          mr.as_temporary());
 
-  scatter_map.resize(cuda::std::distance(scatter_map.begin(), scatter_map_end), stream);
+  auto scatter_map = cudf::device_span<size_type>{
+    scatter_map_storage.data(),
+    static_cast<std::size_t>(cuda::std::distance(scatter_map_storage.begin(), scatter_map_end))};
   // Bail early, if all LEAD/LAG computations succeeded. No defaults need be substituted.
-  if (scatter_map.is_empty()) { return std::move(output_with_nulls->release()[0]); }
+  if (scatter_map.empty()) { return std::move(output_with_nulls->release()[0]); }
 
   // Gather only those default values that are to be substituted.
   auto gathered_defaults =
@@ -183,7 +181,7 @@ std::unique_ptr<column> compute_lead_lag_for_nested(aggregation::Kind op,
                          out_of_bounds_policy::DONT_CHECK,
                          cudf::negative_index_policy::NOT_ALLOWED,
                          stream,
-                         cudf::get_current_device_resource_ref());
+                         mr.as_temporary());
 
   // Scatter defaults into locations where LEAD/LAG computed nulls.
   auto scattered_results = cudf::detail::scatter(

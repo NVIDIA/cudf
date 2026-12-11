@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <cudf/column/column.hpp>
@@ -8,7 +8,9 @@
 #include <cudf/detail/copy_if_else.cuh>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/operators/math.cuh>
 #include <cudf/detail/replace.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/replace.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/utilities/default_stream.hpp>
@@ -16,26 +18,22 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-#include <rmm/exec_policy.hpp>
-
 #include <cuda/iterator>
-#include <cuda/std/limits>
+#include <cuda/std/concepts>
+#include <cuda/stream>
 #include <thrust/transform.h>
-#include <thrust/transform_scan.h>
 
 namespace cudf {
 namespace detail {
 namespace {
 
 struct replace_nans_functor {
-  template <typename T, typename Replacement>
+  template <cuda::std::floating_point T, typename Replacement>
   std::unique_ptr<column> operator()(column_view const& input,
                                      Replacement const& replacement,
                                      bool replacement_nullable,
-                                     rmm::cuda_stream_view stream,
-                                     rmm::device_async_resource_ref mr)
-    requires(std::is_floating_point_v<T>)
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
   {
     CUDF_EXPECTS(input.type() == replacement.type(),
                  "Input and replacement must be of the same type");
@@ -46,7 +44,7 @@ struct replace_nans_functor {
     size_type size         = input.size();
 
     auto predicate = [dinput = *input_device_view] __device__(auto i) {
-      return dinput.is_null(i) or !std::isnan(dinput.element<T>(i));
+      return dinput.is_null(i) or cudf::detail::ops::is_not_nan(dinput.element<T>(i));
     };
 
     auto input_iterator =
@@ -65,7 +63,7 @@ struct replace_nans_functor {
 
   template <typename T, typename... Args>
   std::unique_ptr<column> operator()(Args&&...)
-    requires(!std::is_floating_point_v<T>)
+    requires(not cuda::std::floating_point<T>)
   {
     CUDF_FAIL("NAN is not supported in a Non-floating point type column");
   }
@@ -75,8 +73,8 @@ struct replace_nans_functor {
 
 std::unique_ptr<column> replace_nans(column_view const& input,
                                      column_view const& replacement,
-                                     rmm::cuda_stream_view stream,
-                                     rmm::device_async_resource_ref mr)
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
 {
   CUDF_EXPECTS(input.size() == replacement.size(),
                "Input and replacement must be of the same size");
@@ -92,8 +90,8 @@ std::unique_ptr<column> replace_nans(column_view const& input,
 
 std::unique_ptr<column> replace_nans(column_view const& input,
                                      scalar const& replacement,
-                                     rmm::cuda_stream_view stream,
-                                     rmm::device_async_resource_ref mr)
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
 {
   return type_dispatcher(
     input.type(), replace_nans_functor{}, input, replacement, true, stream, mr);
@@ -103,8 +101,8 @@ std::unique_ptr<column> replace_nans(column_view const& input,
 
 std::unique_ptr<column> replace_nans(column_view const& input,
                                      column_view const& replacement,
-                                     rmm::cuda_stream_view stream,
-                                     rmm::device_async_resource_ref mr)
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::replace_nans(input, replacement, stream, mr);
@@ -112,8 +110,8 @@ std::unique_ptr<column> replace_nans(column_view const& input,
 
 std::unique_ptr<column> replace_nans(column_view const& input,
                                      scalar const& replacement,
-                                     rmm::cuda_stream_view stream,
-                                     rmm::device_async_resource_ref mr)
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::replace_nans(input, replacement, stream, mr);
@@ -128,10 +126,7 @@ struct normalize_nans_and_zeros_lambda {
   cudf::column_device_view in;
   T __device__ operator()(cudf::size_type i)
   {
-    auto e = in.element<T>(i);
-    if (isnan(e)) { return cuda::std::numeric_limits<T>::quiet_NaN(); }
-    if (T{0.0} == e) { return T{0.0}; }
-    return e;
+    return cudf::detail::ops::normalize_nans_and_zeros(in.element<T>(i));
   }
 };
 
@@ -141,13 +136,13 @@ struct normalize_nans_and_zeros_lambda {
  */
 struct normalize_nans_and_zeros_kernel_forwarder {
   // floats and doubles. what we really care about.
-  template <typename T>
+  template <cuda::std::floating_point T>
   void operator()(cudf::column_device_view in,
                   cudf::mutable_column_device_view out,
-                  rmm::cuda_stream_view stream)
-    requires(std::is_floating_point_v<T>)
+                  cuda::stream_ref stream,
+                  cudf::memory_resources mr)
   {
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       cuda::counting_iterator<cudf::size_type>{0},
                       cuda::counting_iterator{in.size()},
                       out.head<T>(),
@@ -157,7 +152,7 @@ struct normalize_nans_and_zeros_kernel_forwarder {
   // if we get in here for anything but a float or double, that's a problem.
   template <typename T, typename... Args>
   void operator()(Args&&...)
-    requires(not std::is_floating_point_v<T>)
+    requires(not cuda::std::floating_point<T>)
   {
     CUDF_FAIL("Unexpected non floating-point type.");
   }
@@ -167,7 +162,9 @@ struct normalize_nans_and_zeros_kernel_forwarder {
 
 namespace cudf {
 namespace detail {
-void normalize_nans_and_zeros(mutable_column_view in_out, rmm::cuda_stream_view stream)
+void normalize_nans_and_zeros(mutable_column_view in_out,
+                              cuda::stream_ref stream,
+                              cudf::memory_resources mr)
 {
   if (in_out.is_empty()) { return; }
   CUDF_EXPECTS(
@@ -179,26 +176,26 @@ void normalize_nans_and_zeros(mutable_column_view in_out, rmm::cuda_stream_view 
   column_view input = in_out;
 
   // to device. unique_ptr which gets automatically cleaned up when we leave
-  auto device_in = column_device_view::create(input, stream);
+  auto device_in = column_device_view::create(input, stream, mr.as_temporary());
 
   // from device. unique_ptr which gets automatically cleaned up when we leave.
-  auto device_out = mutable_column_device_view::create(in_out, stream);
+  auto device_out = mutable_column_device_view::create(in_out, stream, mr.as_temporary());
 
   // invoke the actual kernel.
   cudf::type_dispatcher(
-    input.type(), normalize_nans_and_zeros_kernel_forwarder{}, *device_in, *device_out, stream);
+    input.type(), normalize_nans_and_zeros_kernel_forwarder{}, *device_in, *device_out, stream, mr);
 }
 
 std::unique_ptr<column> normalize_nans_and_zeros(column_view const& input,
-                                                 rmm::cuda_stream_view stream,
-                                                 rmm::device_async_resource_ref mr)
+                                                 cuda::stream_ref stream,
+                                                 cudf::memory_resources mr)
 {
   // output. copies the input
   auto out = std::make_unique<column>(input, stream, mr);
 
   // from device. unique_ptr which gets automatically cleaned up when we leave.
   auto out_view = out->mutable_view();
-  detail::normalize_nans_and_zeros(out_view, stream);
+  detail::normalize_nans_and_zeros(out_view, stream, mr);
   out->set_null_count(input.null_count());
 
   return out;
@@ -217,8 +214,8 @@ std::unique_ptr<column> normalize_nans_and_zeros(column_view const& input,
  * @param mr Device memory resource used to allocate the returned column's device memory.
  */
 std::unique_ptr<column> normalize_nans_and_zeros(column_view const& input,
-                                                 rmm::cuda_stream_view stream,
-                                                 rmm::device_async_resource_ref mr)
+                                                 cuda::stream_ref stream,
+                                                 cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::normalize_nans_and_zeros(input, stream, mr);
@@ -234,11 +231,14 @@ std::unique_ptr<column> normalize_nans_and_zeros(column_view const& input,
  * @throws cudf::logic_error if column does not have floating point data type.
  * @param[in, out] in_out mutable_column_view representing input data. data is processed in-place
  * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Memory resources used for temporary allocations
  */
-void normalize_nans_and_zeros(mutable_column_view& in_out, rmm::cuda_stream_view stream)
+void normalize_nans_and_zeros(mutable_column_view& in_out,
+                              cuda::stream_ref stream,
+                              cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  detail::normalize_nans_and_zeros(in_out, stream);
+  detail::normalize_nans_and_zeros(in_out, stream, mr);
 }
 
 }  // namespace cudf

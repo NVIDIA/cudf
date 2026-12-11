@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -23,9 +23,13 @@
 #include <cudf_test/testing_main.hpp>
 #include <cudf_test/type_lists.hpp>
 
+#include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/lists/extract.hpp>
+#include <cudf/null_mask.hpp>
 
+#include <string>
 #include <vector>
 
 struct ListsExtractTest : public cudf::test::BaseFixture {};
@@ -43,7 +47,7 @@ TYPED_TEST(ListsExtractNumericsTest, ExtractElement)
   auto validity = cudf::detail::make_counting_transform_iterator(cudf::size_type{0},
                                                                  [](auto i) { return i != 1; });
   using LCW     = cudf::test::lists_column_wrapper<TypeParam>;
-  LCW input({LCW{3, 2, 1}, LCW{}, LCW{30, 20, 10, 50}, LCW{100, 120}, LCW{0}}, validity);
+  LCW input({{3, 2, 1}, {}, {30, 20, 10, 50}, {100, 120}, {0}}, validity);
 
   {
     auto result = cudf::lists::extract_list_element(cudf::lists_column_view(input), 0);
@@ -102,9 +106,8 @@ TEST_F(ListsExtractTest, ExtractElementStrings)
   auto validity = cudf::detail::make_counting_transform_iterator(cudf::size_type{0},
                                                                  [](auto i) { return i != 1; });
   using LCW     = cudf::test::lists_column_wrapper<cudf::string_view>;
-  LCW input(
-    {LCW{"", "Héllo", "thesé"}, LCW{}, LCW{"are", "some", "", "z"}, LCW{"tést", "String"}, LCW{""}},
-    validity);
+  LCW input({{"", "Héllo", "thesé"}, {}, {"are", "some", "", "z"}, {"tést", "String"}, {""}},
+            validity);
 
   {
     auto result = cudf::lists::extract_list_element(cudf::lists_column_view(input), 0);
@@ -163,48 +166,48 @@ TYPED_TEST(ListsExtractNumericsTest, ExtractElementNestedLists)
 {
   std::vector<int32_t> validity{1, 0, 1, 1};
   using LCW = cudf::test::lists_column_wrapper<TypeParam>;
-  LCW list({LCW{LCW{2, 3}, LCW{4, 5}},
-            LCW{LCW{}},
-            LCW{LCW{6, 7, 8}, LCW{9, 10, 11}, LCW{12, 13, 14}},
-            LCW{LCW{15, 16}, LCW{17, 18}, LCW{19, 20}, LCW{21, 22}, LCW{23, 24}}},
+  LCW list({{{2, 3}, {4, 5}},
+            {{}},
+            {{6, 7, 8}, {9, 10, 11}, {12, 13, 14}},
+            {{15, 16}, {17, 18}, {19, 20}, {21, 22}, {23, 24}}},
            validity.begin());
 
   {
     auto result = cudf::lists::extract_list_element(cudf::lists_column_view(list), 0);
-    LCW expected({LCW{2, 3}, LCW{}, LCW{6, 7, 8}, LCW{15, 16}}, validity.begin());
+    LCW expected({{2, 3}, {}, {6, 7, 8}, {15, 16}}, validity.begin());
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *result);
   }
   {
     auto result = cudf::lists::extract_list_element(cudf::lists_column_view(list), 1);
-    LCW expected({LCW{4, 5}, LCW{}, LCW{9, 10, 11}, LCW{17, 18}}, validity.begin());
+    LCW expected({{4, 5}, {}, {9, 10, 11}, {17, 18}}, validity.begin());
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *result);
   }
   {
     auto result = cudf::lists::extract_list_element(cudf::lists_column_view(list), 2);
     std::vector<int32_t> expected_validity{0, 0, 1, 1};
-    LCW expected({LCW{}, LCW{}, LCW{12, 13, 14}, LCW{19, 20}}, expected_validity.begin());
+    LCW expected({{}, {}, {12, 13, 14}, {19, 20}}, expected_validity.begin());
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *result);
   }
   {
     auto result = cudf::lists::extract_list_element(cudf::lists_column_view(list), 3);
     std::vector<int32_t> expected_validity{0, 0, 0, 1};
-    LCW expected({LCW{}, LCW{}, LCW{}, LCW{21, 22}}, expected_validity.begin());
+    LCW expected({{}, {}, {}, {21, 22}}, expected_validity.begin());
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *result);
   }
   {
     auto result = cudf::lists::extract_list_element(cudf::lists_column_view(list), -1);
-    LCW expected({LCW{4, 5}, LCW{}, LCW{12, 13, 14}, LCW{23, 24}}, validity.begin());
+    LCW expected({{4, 5}, {}, {12, 13, 14}, {23, 24}}, validity.begin());
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *result);
   }
   {
     auto result = cudf::lists::extract_list_element(cudf::lists_column_view(list), -2);
-    LCW expected({LCW{2, 3}, LCW{}, LCW{9, 10, 11}, LCW{21, 22}}, validity.begin());
+    LCW expected({{2, 3}, {}, {9, 10, 11}, {21, 22}}, validity.begin());
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *result);
   }
   {
     auto result = cudf::lists::extract_list_element(cudf::lists_column_view(list), -3);
     std::vector<int32_t> expected_validity{0, 0, 1, 1};
-    LCW expected({LCW{}, LCW{}, LCW{6, 7, 8}, LCW{19, 20}}, expected_validity.begin());
+    LCW expected({{}, {}, {6, 7, 8}, {19, 20}}, expected_validity.begin());
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *result);
   }
 }
@@ -218,12 +221,12 @@ TEST_F(ListsExtractTest, ExtractElementEmpty)
   EXPECT_EQ(cudf::data_type{cudf::type_id::STRING}, result->type());
   EXPECT_EQ(0, result->size());
 
-  LCW empty_strings({LCW{"", "", ""}});
+  LCW empty_strings({{"", "", ""}});
   result = cudf::lists::extract_list_element(cudf::lists_column_view(empty_strings), 1);
   cudf::test::strings_column_wrapper expected({""});
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
 
-  LCW null_strings({LCW{"", "", ""}}, cuda::make_constant_iterator<int32_t>(0));
+  LCW null_strings({{"", "", ""}}, cuda::make_constant_iterator<int32_t>(0));
   result = cudf::lists::extract_list_element(cudf::lists_column_view(null_strings), 1);
   cudf::test::strings_column_wrapper expected_null({""}, {0});
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_null, *result);
@@ -254,6 +257,73 @@ TEST_F(ListsExtractTest, ExtractElementWithNulls)
   }
 }
 
+TEST_F(ListsExtractTest, SlicedInputWithNonEmptyNulls)
+{
+  // Row i has (1 + i % 3) elements: {"i_0", "i_1", ...}.
+  // Every 5th row (starting at row 2) is null without being purged so its elements remain.
+  constexpr cudf::size_type num_rows = 100;
+  auto const row_size                = [](cudf::size_type i) { return 1 + (i % 3); };
+  auto const is_valid                = [](cudf::size_type i) { return (i % 5) != 2; };
+  auto const element                 = [](cudf::size_type i, cudf::size_type k) {
+    return std::to_string(i) + "_" + std::to_string(k);
+  };
+
+  std::vector<std::string> elements;
+  std::vector<cudf::size_type> offsets{0};
+  for (cudf::size_type i = 0; i < num_rows; ++i) {
+    for (cudf::size_type k = 0; k < row_size(i); ++k) {
+      elements.push_back(element(i, k));
+    }
+    offsets.push_back(static_cast<cudf::size_type>(elements.size()));
+  }
+  auto offsets_column =
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>(offsets.begin(), offsets.end())
+      .release();
+  auto child_column =
+    cudf::test::strings_column_wrapper(elements.begin(), elements.end()).release();
+  auto validity                = cudf::detail::make_counting_transform_iterator(0, is_valid);
+  auto [null_mask, null_count] = cudf::test::detail::make_null_mask(validity, validity + num_rows);
+  auto input                   = cudf::make_lists_column(num_rows,
+                                       std::move(offsets_column),
+                                       std::move(child_column),
+                                       0,
+                                       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  // set_null_mask does not purge the elements of the null rows
+  input->set_null_mask(std::move(null_mask), null_count);
+  ASSERT_TRUE(cudf::has_nonempty_nulls(input->view()));
+
+  constexpr cudf::size_type slice_size = 40;
+  // offsets within and across bitmask word boundaries
+  for (auto const start : {0, 1, 7, 31, 32, 33, 59}) {
+    auto const sliced = cudf::slice(input->view(), {start, start + slice_size}).front();
+    for (auto const index : {0, 1, -1}) {
+      SCOPED_TRACE("start=" + std::to_string(start) + " index=" + std::to_string(index));
+
+      std::vector<std::string> expected_values;
+      std::vector<bool> expected_validity;
+      for (auto i = start; i < start + slice_size; ++i) {
+        auto const k     = index < 0 ? row_size(i) + index : index;
+        auto const valid = is_valid(i) && k < row_size(i);
+        expected_values.push_back(valid ? element(i, k) : std::string{});
+        expected_validity.push_back(valid);
+      }
+      auto const expected = cudf::test::strings_column_wrapper(
+        expected_values.begin(), expected_values.end(), expected_validity.begin());
+
+      auto const result = cudf::lists::extract_list_element(cudf::lists_column_view(sliced), index);
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *result);
+      EXPECT_FALSE(cudf::has_nonempty_nulls(*result));
+
+      auto const indices = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+        cuda::make_constant_iterator(index), cuda::make_constant_iterator(index) + slice_size);
+      auto const column_result =
+        cudf::lists::extract_list_element(cudf::lists_column_view(sliced), indices);
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *column_result);
+      EXPECT_FALSE(cudf::has_nonempty_nulls(*column_result));
+    }
+  }
+}
+
 struct ListsExtractColumnIndicesTest : ListsExtractTest {};
 
 template <typename T>
@@ -267,9 +337,9 @@ TYPED_TEST(ListsExtractColumnIndicesTypedTest, ExtractElement)
   using FWCW    = cudf::test::fixed_width_column_wrapper<TypeParam, int32_t>;
   using indices = cudf::test::fixed_width_column_wrapper<cudf::size_type>;
 
-  auto input_column = LCW({LCW{3, 2, 1}, LCW{}, LCW{30, 20, 10, 50}, LCW{100, 120}, LCW{0}, LCW{}},
-                          cudf::test::iterators::null_at(1));
-  auto input        = cudf::lists_column_view(input_column);
+  auto input_column =
+    LCW({{3, 2, 1}, {}, {30, 20, 10, 50}, {100, 120}, {0}, {}}, cudf::test::iterators::null_at(1));
+  auto input = cudf::lists_column_view(input_column);
 
   {
     // Test fetching first element.
@@ -329,19 +399,17 @@ TYPED_TEST(ListsExtractColumnIndicesTypedTest, FailureCases)
 
   {
     // Non-empty input, with mismatched size of indices.
-    auto input_column =
-      LCW({LCW{3, 2, 1}, LCW{}, LCW{30, 20, 10, 50}, LCW{100, 120}, LCW{0}, LCW{}},
-          cudf::test::iterators::null_at(1));
-    auto input = cudf::lists_column_view(input_column);
+    auto input_column = LCW({{3, 2, 1}, {}, {30, 20, 10, 50}, {100, 120}, {0}, {}},
+                            cudf::test::iterators::null_at(1));
+    auto input        = cudf::lists_column_view(input_column);
 
     EXPECT_THROW(cudf::lists::extract_list_element(input, indices{0, 1, 2}), cudf::logic_error);
   }
   {
     // Non-empty input, with empty indices.
-    auto input_column =
-      LCW({LCW{3, 2, 1}, LCW{}, LCW{30, 20, 10, 50}, LCW{100, 120}, LCW{0}, LCW{}},
-          cudf::test::iterators::null_at(1));
-    auto input = cudf::lists_column_view(input_column);
+    auto input_column = LCW({{3, 2, 1}, {}, {30, 20, 10, 50}, {100, 120}, {0}, {}},
+                            cudf::test::iterators::null_at(1));
+    auto input        = cudf::lists_column_view(input_column);
 
     EXPECT_THROW(cudf::lists::extract_list_element(input, indices{}), cudf::logic_error);
   }
@@ -359,9 +427,9 @@ TEST_F(ListsExtractColumnIndicesTest, ExtractStrings)
   using strings = cudf::test::strings_column_wrapper;
   using indices = cudf::test::fixed_width_column_wrapper<cudf::size_type>;
 
-  auto input_column = LCW(
-    {LCW{"3", "2", "1"}, LCW{}, LCW{"30", "20", "10", "50"}, LCW{"100", "120"}, LCW{"0"}, LCW{}},
-    cudf::test::iterators::null_at(1));
+  auto input_column =
+    LCW({{"3", "2", "1"}, {}, {"30", "20", "10", "50"}, {"100", "120"}, {"0"}, {}},
+        cudf::test::iterators::null_at(1));
   auto input = cudf::lists_column_view(input_column);
 
   {

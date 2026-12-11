@@ -1,15 +1,19 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
 #include <cudf/column/column_device_view.cuh>
+#include <cudf/detail/utilities/device_operators.cuh>
 #include <cudf/dictionary/dictionary_column_view.hpp>
+#include <cudf/strings/string_view.cuh>
 #include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
+
+#include <cuda/std/type_traits>
 
 #include <type_traits>
 
@@ -19,7 +23,9 @@ namespace detail {
 /**
  * @brief Binary `argmin`/`argmax` operator
  *
- * @tparam T Type of the underlying column. Must support '<' operator.
+ * Equal values select the smaller row index, independently of reduction order.
+ *
+ * @tparam T Type of the underlying column. Must support '<' and '==' operators.
  */
 template <typename T>
 struct element_argminmax_fn {
@@ -29,7 +35,7 @@ struct element_argminmax_fn {
 
   __device__ inline bool out_of_bounds_or_null(size_type idx) const
   {
-    // The extra bounds checking is due to issue github.com/rapidsai/cudf/9156 and
+    // The extra bounds checking is due to issue github.com/NVIDIA/cudf/9156 and
     // github.com/NVIDIA/thrust/issues/1525
     // where invalid random values may be passed here by thrust::reduce_by_key
     return idx < 0 || idx >= d_col.size() || (has_nulls && d_col.is_null_nocheck(idx));
@@ -50,11 +56,25 @@ struct element_argminmax_fn {
                            .element<T>(d_col.element<dictionary32>(rhs_idx).value())
                        : d_col.element<T>(rhs_idx);
 
-    // Return `lhs_idx` iff:
-    //   row(lhs_idx) <  row(rhs_idx) and finding ArgMin, or
-    //   row(lhs_idx) >= row(rhs_idx) and finding ArgMax.
-    auto const less = lhs < rhs;
-    return less == arg_min ? lhs_idx : rhs_idx;
+    if constexpr (std::is_same_v<T, string_view>) {
+      // Ordering and equality share one comparison, including for dictionary keys.
+      auto const comparison = lhs.compare(rhs);
+      if (comparison == 0) { return lhs_idx < rhs_idx ? lhs_idx : rhs_idx; }
+      return (comparison < 0) == arg_min ? lhs_idx : rhs_idx;
+    } else if constexpr (cuda::std::is_floating_point_v<T>) {
+      // Select the row holding the DeviceMin/DeviceMax result: the first NaN row for both argmin
+      // and argmax, with -0 less than +0 (see ieee_extremum_precedes).
+      auto const precedes = [&](T a, T b) {
+        return arg_min ? cudf::detail::ieee_extremum_precedes<true>(a, b)
+                       : cudf::detail::ieee_extremum_precedes<false>(a, b);
+      };
+      if (precedes(lhs, rhs)) { return lhs_idx; }
+      if (precedes(rhs, lhs)) { return rhs_idx; }
+      return lhs_idx < rhs_idx ? lhs_idx : rhs_idx;
+    } else {
+      if (lhs == rhs) { return lhs_idx < rhs_idx ? lhs_idx : rhs_idx; }
+      return (lhs < rhs) == arg_min ? lhs_idx : rhs_idx;
+    }
   }
 };
 

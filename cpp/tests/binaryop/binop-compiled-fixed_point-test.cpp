@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -9,6 +9,7 @@
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/binaryop.hpp>
+#include <cudf/detail/binaryop.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
@@ -16,6 +17,7 @@
 #include <cudf/unary.hpp>
 
 #include <cuda/iterator>
+#include <cuda/std/type_traits>
 
 template <typename T>
 struct FixedPointCompiledTest : public cudf::test::BaseFixture {};
@@ -490,6 +492,44 @@ TYPED_TEST(FixedPointCompiledTest, FixedPointBinaryOpNullEqualsSimple)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
 }
 
+TYPED_TEST(FixedPointCompiledTest, FixedPointBinaryOpNullMaxColumnScalar)
+{
+  using namespace numeric;
+  using decimalXX = TypeParam;
+  using RepType   = cudf::device_storage_type_t<decimalXX>;
+
+  // DECIMAL scale -2: column {1.00, 5.00, 3.00}, scalar 5.00 -> greatest is 5.00.
+  // NULL_MAX always produces a nullable output, so the expected column is nullable (all valid).
+  auto const col      = fp_wrapper<RepType>{{100, 500, 300}, scale_type{-2}};
+  auto const scalar   = cudf::make_fixed_point_scalar<decimalXX>(500, scale_type{-2});
+  auto const expected = fp_wrapper<RepType>{{500, 500, 500}, {1, 1, 1}, scale_type{-2}};
+
+  auto const type = cudf::binary_operation_fixed_point_output_type(
+    cudf::binary_operator::NULL_MAX, static_cast<cudf::column_view>(col).type(), scalar->type());
+  auto const result = cudf::binary_operation(col, *scalar, cudf::binary_operator::NULL_MAX, type);
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
+}
+
+TYPED_TEST(FixedPointCompiledTest, FixedPointBinaryOpNullEqualsNullColumnScalar)
+{
+  using namespace numeric;
+  using decimalXX = TypeParam;
+  using RepType   = cudf::device_storage_type_t<decimalXX>;
+
+  auto const col = fp_wrapper<RepType>{{100, 500, 300}, {1, 0, 1}, scale_type{-2}};
+
+  // A null scalar compared with NULL_EQUALS yields true only where the column value is also null.
+  auto scalar = cudf::make_fixed_point_scalar<decimalXX>(500, scale_type{-2});
+  scalar->set_valid_async(false);
+  auto const expected = wrapper<bool>{{0, 1, 0}, {true, true, true}};
+
+  auto const result = cudf::binary_operation(
+    col, *scalar, cudf::binary_operator::NULL_EQUALS, cudf::data_type{cudf::type_id::BOOL8});
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
+}
+
 TYPED_TEST(FixedPointCompiledTest, FixedPointBinaryOp_Div)
 {
   using namespace numeric;
@@ -662,6 +702,51 @@ TYPED_TEST(FixedPointCompiledTest, FixedPointBinaryOpThrows)
   auto const non_bool_type = cudf::data_type{cudf::type_to_id<decimalXX>(), -2};
   EXPECT_THROW(cudf::binary_operation(col, col, cudf::binary_operator::LESS, non_bool_type),
                cudf::data_type_error);
+}
+
+TYPED_TEST(FixedPointCompiledTest, UnsupportedOperationsAreRejectedBeforeLaunch)
+{
+  using decimalXX = TypeParam;
+  using RepType   = cudf::device_storage_type_t<decimalXX>;
+  using OtherRep =
+    cuda::std::conditional_t<cuda::std::is_same_v<RepType, int32_t>, int64_t, int32_t>;
+  auto const scalar = cudf::make_fixed_point_scalar<decimalXX>(1, numeric::scale_type{-1});
+  for (bool nullable : {false, true}) {
+    std::vector<int> const validity{true, false};
+    auto const input = nullable
+                         ? fp_wrapper<RepType>{{1, 0}, validity.begin(), numeric::scale_type{-1}}
+                         : fp_wrapper<RepType>{{1, 0}, numeric::scale_type{-1}};
+    auto const mixed_input =
+      nullable ? fp_wrapper<OtherRep>{{1, 0}, validity.begin(), numeric::scale_type{-1}}
+               : fp_wrapper<OtherRep>{{1, 0}, numeric::scale_type{-1}};
+    for (auto op : {cudf::binary_operator::LOGICAL_AND,
+                    cudf::binary_operator::LOGICAL_OR,
+                    cudf::binary_operator::NULL_LOGICAL_AND,
+                    cudf::binary_operator::NULL_LOGICAL_OR,
+                    cudf::binary_operator::TRUE_DIV}) {
+      auto const output = cudf::data_type{
+        op == cudf::binary_operator::TRUE_DIV ? cudf::type_id::FLOAT64 : cudf::type_id::BOOL8};
+      // The mixed-width inputs must cover the independent-input dispatch as well.
+      EXPECT_FALSE(cudf::binops::compiled::detail::get_common_type(
+                     output,
+                     static_cast<cudf::column_view>(input).type(),
+                     static_cast<cudf::column_view>(mixed_input).type())
+                     .has_value());
+      for (auto const& rhs :
+           {static_cast<cudf::column_view>(input), static_cast<cudf::column_view>(mixed_input)}) {
+        // TRUE_DIV already fails the support query, before fixed-point validation.
+        if (op == cudf::binary_operator::TRUE_DIV) {
+          EXPECT_THROW(cudf::binary_operation(input, rhs, op, output), cudf::data_type_error);
+          EXPECT_THROW(cudf::binary_operation(*scalar, rhs, op, output), cudf::data_type_error);
+          EXPECT_THROW(cudf::binary_operation(rhs, *scalar, op, output), cudf::data_type_error);
+        } else {
+          EXPECT_THROW(cudf::binary_operation(input, rhs, op, output), cudf::logic_error);
+          EXPECT_THROW(cudf::binary_operation(*scalar, rhs, op, output), cudf::logic_error);
+          EXPECT_THROW(cudf::binary_operation(rhs, *scalar, op, output), cudf::logic_error);
+        }
+      }
+    }
+  }
 }
 
 TYPED_TEST(FixedPointCompiledTest, FixedPointBinaryOpModSimple)

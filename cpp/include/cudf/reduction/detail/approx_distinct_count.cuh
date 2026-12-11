@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -9,13 +9,13 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
-
-#include <rmm/cuda_stream_view.hpp>
-#include <rmm/device_uvector.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
 #include <cuco/hyperloglog_ref.cuh>
+#include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/std/span>
+#include <cuda/stream>
 
 #include <cstddef>
 #include <cstdint>
@@ -28,17 +28,20 @@ namespace detail {
  * @brief HyperLogLog-based approximate distinct count sketch for use by the public API
  *
  * This detail implementation provides the core HyperLogLog functionality used by the
- * public `cudf::approx_distinct_count` class. It supports both owning and non-owning
- * storage modes:
+ * public `cudf::approx_distinct_count` class. In the HLL literature, "sketch" refers to
+ * the register array that summarizes the input. This class supports both owning and
+ * non-owning sketch storage modes:
  *
- * - **Owning mode**: Allocates and manages its own `rmm::device_uvector<int32_t>` storage.
- *   Used when constructing from a table or when copying from a span.
+ * - **Owning mode**: Allocates and manages its own sketch storage as an
+ *   `cuda::device_buffer<int32_t>`. Used when constructing from a table or when copying
+ *   from a span.
  *
- * - **Non-owning mode**: Operates on user-provided `cuda::std::span<int32_t>` storage.
- *   Enables zero-copy operations on pre-existing buffers.
+ * - **Non-owning mode**: Operates on user-provided `cuda::std::span<int32_t>` sketch
+ *   storage. Enables zero-copy operations on pre-existing buffers.
  *
- * Internally, storage uses `int32_t` for efficient 32-bit GPU atomics. The public API
- * exposes storage as `cuda::std::byte` spans for generic serialization.
+ * Internally, the sketch uses `int32_t` registers for efficient 32-bit GPU atomics. The
+ * public API exposes the sketch storage as `cuda::std::byte` spans for generic
+ * serialization.
  *
  * @tparam Hasher The hash function template to use for hashing table rows. Must be compatible
  *                with cudf's row_hasher device_hasher interface (a template taking a Key type).
@@ -75,12 +78,14 @@ class approx_distinct_count {
    * @param null_handling `INCLUDE` or `EXCLUDE` rows with nulls
    * @param nan_handling `NAN_IS_VALID` or `NAN_IS_NULL`
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Device memory resource used to allocate the sketch storage
    */
   approx_distinct_count(table_view const& input,
                         std::int32_t precision,
                         null_policy null_handling,
                         nan_policy nan_handling,
-                        rmm::cuda_stream_view stream);
+                        cuda::stream_ref stream,
+                        cuda::mr::any_resource<cuda::mr::device_accessible> mr);
 
   /**
    * @brief Constructs an owning approximate distinct count sketch from a table with standard
@@ -99,12 +104,14 @@ class approx_distinct_count {
    * @param null_handling `INCLUDE` or `EXCLUDE` rows with nulls
    * @param nan_handling `NAN_IS_VALID` or `NAN_IS_NULL`
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Device memory resource used to allocate the sketch storage
    */
   approx_distinct_count(table_view const& input,
                         cudf::approx_distinct_count::desired_standard_error error,
                         null_policy null_handling,
                         nan_policy nan_handling,
-                        rmm::cuda_stream_view stream);
+                        cuda::stream_ref stream,
+                        cuda::mr::any_resource<cuda::mr::device_accessible> mr);
 
   /**
    * @brief Constructs a non-owning approximate distinct count sketch from user-allocated storage
@@ -143,8 +150,9 @@ class approx_distinct_count {
    *
    * @param input Table whose rows will be added
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
    */
-  void add(table_view const& input, rmm::cuda_stream_view stream);
+  void add(table_view const& input, cuda::stream_ref stream, cudf::memory_resources mr);
 
   /**
    * @brief Merges another sketch into this sketch
@@ -158,7 +166,7 @@ class approx_distinct_count {
    * @param other The sketch to merge into this sketch
    * @param stream CUDA stream used for device memory operations and kernel launches
    */
-  void merge(approx_distinct_count const& other, rmm::cuda_stream_view stream);
+  void merge(approx_distinct_count const& other, cuda::stream_ref stream);
 
   /**
    * @brief Merges a sketch from raw bytes into this sketch
@@ -173,7 +181,7 @@ class approx_distinct_count {
    * @param sketch_span The sketch bytes to merge into this sketch
    * @param stream CUDA stream used for device memory operations and kernel launches
    */
-  void merge(cuda::std::span<cuda::std::byte const> sketch_span, rmm::cuda_stream_view stream);
+  void merge(cuda::std::span<cuda::std::byte const> sketch_span, cuda::stream_ref stream);
 
   /**
    * @brief Estimates the approximate number of distinct rows in the sketch
@@ -181,7 +189,7 @@ class approx_distinct_count {
    * @param stream CUDA stream used for device memory operations and kernel launches
    * @return Approximate number of distinct rows
    */
-  [[nodiscard]] std::size_t estimate(rmm::cuda_stream_view stream) const;
+  [[nodiscard]] std::size_t estimate(cuda::stream_ref stream) const;
 
   /**
    * @brief Gets the raw sketch bytes
@@ -250,13 +258,13 @@ class approx_distinct_count {
   /**
    * @brief Storage type supporting both owning and non-owning modes
    *
-   * - Owning: `device_uvector<register_type>` - allocates and manages storage
+   * - Owning: `device_buffer<register_type>` - allocates and manages storage
    * - Non-owning: `span<byte>` - operates on user-provided storage
    *
    * The public API always exposes storage as `span<byte>` via `sketch()`.
    */
   using storage_type =
-    std::variant<rmm::device_uvector<register_type>,  ///< Owning storage (allocated internally)
+    std::variant<cuda::device_buffer<register_type>,  ///< Owning storage (allocated internally)
                  cuda::std::span<cuda::std::byte>     ///< Non-owning storage (user-provided)
                  >;
 

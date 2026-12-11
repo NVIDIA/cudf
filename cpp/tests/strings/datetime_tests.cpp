@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -13,7 +13,7 @@
 #include <cudf/wrappers/durations.hpp>
 #include <cudf/wrappers/timestamps.hpp>
 
-#include <thrust/iterator/transform_iterator.h>
+#include <cuda/iterator>
 
 #include <vector>
 
@@ -30,9 +30,9 @@ TEST_F(StringsDatetimeTest, ToTimestamp)
                                      "1921-01-07T14:32:07Z",
                                      "1969-12-31T23:59:45Z"};
   cudf::test::strings_column_wrapper strings(
-    h_strings.begin(),
-    h_strings.end(),
-    thrust::make_transform_iterator(h_strings.begin(), [](auto str) { return str != nullptr; }));
+    h_strings.begin(), h_strings.end(), cuda::transform_iterator(h_strings.begin(), [](auto str) {
+      return str != nullptr;
+    }));
   std::vector<cudf::timestamp_s::rep> h_expected{
     131246625, 1563399277, 0, 0, 1553085296, 1582934400, -1545730073, -15};
 
@@ -41,9 +41,9 @@ TEST_F(StringsDatetimeTest, ToTimestamp)
     strings_view, cudf::data_type{cudf::type_id::TIMESTAMP_SECONDS}, "%Y-%m-%dT%H:%M:%SZ");
 
   cudf::test::fixed_width_column_wrapper<cudf::timestamp_s, cudf::timestamp_s::rep> expected(
-    h_expected.begin(),
-    h_expected.end(),
-    thrust::make_transform_iterator(h_strings.begin(), [](auto str) { return str != nullptr; }));
+    h_expected.begin(), h_expected.end(), cuda::transform_iterator(h_strings.begin(), [](auto str) {
+      return str != nullptr;
+    }));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
 
   results = cudf::strings::is_timestamp(strings_view, "%Y-%m-%dT%H:%M:%SZ");
@@ -229,16 +229,52 @@ TEST_F(StringsDatetimeTest, ToTimestampYear)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, is_expected);
 }
 
+TEST_F(StringsDatetimeTest, ToTimestampNegativeYear)
+{
+  cudf::test::strings_column_wrapper input{"-1970-02-01 00:00:00",
+                                           "-0001-12-31 23:59:59",
+                                           "-0044-03-15 12:30:00",
+                                           "-9999-01-01 00:00:00",
+                                           "0000-02-29 00:00:00",
+                                           "-0004-02-29 06:00:00",
+                                           "1970-01-01 00:00:00"};
+  auto const sv     = cudf::strings_column_view(input);
+  auto const format = std::string("%Y-%m-%d %H:%M:%S");
+
+  auto results =
+    cudf::strings::to_timestamps(sv, cudf::data_type{cudf::type_id::TIMESTAMP_SECONDS}, format);
+  auto expected = cudf::test::fixed_width_column_wrapper<cudf::timestamp_s, cudf::timestamp_s::rep>{
+    -124331673600L, -62167219201L, -63549315000L, -377705116800L, -62162121600L, -62288330400L, 0L};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+
+  results = cudf::strings::to_timestamps(
+    sv, cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, std::string("%Y-%m-%d"));
+  auto expected_days =
+    cudf::test::fixed_width_column_wrapper<cudf::timestamp_D, cudf::timestamp_D::rep>{
+      -1439024, -719529, -735525, -4371587, -719469, -720930, 0};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_days);
+
+  results          = cudf::strings::is_timestamp(sv, format);
+  auto is_expected = cudf::test::fixed_width_column_wrapper<bool>({1, 1, 1, 1, 1, 1, 1});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, is_expected);
+
+  cudf::test::strings_column_wrapper invalid{
+    "-", "--1970-02-01", "-1970-02-29", "+1970-02-01", "-abcd-02-01", "-0003-02-29", "-0004-02-29"};
+  results     = cudf::strings::is_timestamp(cudf::strings_column_view(invalid), "%Y-%m-%d");
+  is_expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 0, 0, 0, 0, 1});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, is_expected);
+}
+
 TEST_F(StringsDatetimeTest, ToTimestampWeeks)
 {
   cudf::test::strings_column_wrapper input{
-    "2012-01/3", "2012-04/4", "2023-01/1", "2012-52/5", "2020-44/2", "1960-20/0", "1986-04/6"};
+    "2012-01/3", "2012-04/4", "2018-01/3", "2012-52/5", "2020-44/2", "1960-20/0", "1986-04/6"};
 
   auto format  = std::string("%Y-%W/%w");
   auto results = cudf::strings::to_timestamps(
     cudf::strings_column_view(input), cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, format);
   auto expected = cudf::test::fixed_width_column_wrapper<cudf::timestamp_D, cudf::timestamp_D::rep>{
-    15343, 15365, 19359, 15702, 18569, -3511, 5875};
+    15343, 15365, 17534, 15702, 18569, -3511, 5875};
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
 
   results          = cudf::strings::is_timestamp(cudf::strings_column_view(input), format);
@@ -246,13 +282,13 @@ TEST_F(StringsDatetimeTest, ToTimestampWeeks)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, is_expected);
 
   cudf::test::strings_column_wrapper input_iso{
-    "2012-01/3", "2012-04/4", "2023-01/1", "2012-52/5", "2020-44/2", "1960-20/7", "1986-04/6"};
+    "2012-01/3", "2012-04/4", "2018-01/3", "2012-52/5", "2020-44/2", "1960-20/7", "1986-04/6"};
 
   format  = std::string("%Y-%U/%u");
   results = cudf::strings::to_timestamps(
     cudf::strings_column_view(input_iso), cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, format);
   expected = cudf::test::fixed_width_column_wrapper<cudf::timestamp_D, cudf::timestamp_D::rep>{
-    15342, 15364, 19358, 15701, 18568, -3512, 5874};
+    15343, 15365, 17541, 15702, 18569, -3518, 5875};
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
 
   results = cudf::strings::is_timestamp(cudf::strings_column_view(input_iso), format);
@@ -331,14 +367,14 @@ TEST_F(StringsDatetimeTest, FromTimestamp)
   cudf::test::fixed_width_column_wrapper<cudf::timestamp_s, cudf::timestamp_s::rep> timestamps(
     h_timestamps.begin(),
     h_timestamps.end(),
-    thrust::make_transform_iterator(h_expected.begin(), [](auto str) { return str != nullptr; }));
+    cuda::transform_iterator(h_expected.begin(), [](auto str) { return str != nullptr; }));
 
   auto results = cudf::strings::from_timestamps(timestamps);
 
   cudf::test::strings_column_wrapper expected(
     h_expected.begin(),
     h_expected.end(),
-    thrust::make_transform_iterator(h_expected.begin(), [](auto str) { return str != nullptr; }));
+    cuda::transform_iterator(h_expected.begin(), [](auto str) { return str != nullptr; }));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
 }
 
@@ -593,6 +629,53 @@ TEST_F(StringsDatetimeTest, FromTimestampAllSpecifiers)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
 }
 
+TEST_F(StringsDatetimeTest, FromTimestampNegativeYear)
+{
+  cudf::test::fixed_width_column_wrapper<cudf::timestamp_s, cudf::timestamp_s::rep> input{
+    -124331673600L,  // -1970-02-01
+    -62167219201L,   // -0001-12-31
+    -63549315000L,   // -0044-03-15
+    -62167219200L,   //  0000-01-01
+    -62198755200L,   // -0001-01-01
+    -62135596800L,   //  0001-01-01
+    -1L,
+    1719709323L};
+
+  auto results = cudf::strings::from_timestamps(input, "%Y-%m-%d %H:%M:%S %y %V %G");
+
+  cudf::test::strings_column_wrapper expected({"-1970-02-01 00:00:00 30 05 -1970",
+                                               "-0001-12-31 23:59:59 99 52 -0001",
+                                               "-0044-03-15 12:30:00 56 11 -0044",
+                                               "0000-01-01 00:00:00 00 52 -0001",
+                                               "-0001-01-01 00:00:00 99 53 -0002",
+                                               "0001-01-01 00:00:00 01 01 0001",
+                                               "1969-12-31 23:59:59 69 01 1970",
+                                               "2024-06-30 01:02:03 24 26 2024"});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+
+  cudf::test::fixed_width_column_wrapper<cudf::timestamp_D, cudf::timestamp_D::rep> input_days{
+    -1439024, -719529, -735525, -719528, 0};
+  results  = cudf::strings::from_timestamps(input_days, "%Y-%m-%d");
+  expected = cudf::test::strings_column_wrapper(
+    {"-1970-02-01", "-0001-12-31", "-0044-03-15", "0000-01-01", "1970-01-01"});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+}
+
+TEST_F(StringsDatetimeTest, FromTimestampYearOutOfRange)
+{
+  // years beyond the cuda::std::chrono::year range may wrap to the opposite sign;
+  // the output is undefined but must not be larger than the computed size
+  cudf::test::fixed_width_column_wrapper<cudf::timestamp_D, cudf::timestamp_D::rep> input{
+    14000000, -14000000};
+  auto results = cudf::strings::from_timestamps(input, "%Y %G");
+  auto const h = cudf::test::to_host<std::string>(*results).first;
+  for (auto const& str : h) {
+    EXPECT_EQ(str.size(), 9);
+    EXPECT_EQ(str[4], ' ');
+    EXPECT_EQ(str.find('-'), std::string::npos);
+  }
+}
+
 TEST_F(StringsDatetimeTest, ZeroSizeStringsColumn)
 {
   auto const zero_size_column = cudf::make_empty_column(cudf::type_id::TIMESTAMP_SECONDS)->view();
@@ -632,4 +715,15 @@ TEST_F(StringsDatetimeTest, Errors)
   EXPECT_THROW(cudf::strings::is_timestamp(view, "%D"), std::invalid_argument);
   EXPECT_THROW(cudf::strings::is_timestamp(view, "%p %"), std::invalid_argument);
   EXPECT_THROW(cudf::strings::from_timestamps(timestamps, "%Y:%H", view), std::invalid_argument);
+}
+
+TEST_F(StringsDatetimeTest, IsTimestampLiteralOverrun)
+{
+  auto input = cudf::test::strings_column_wrapper{"2021-01-01 02:00:00"};
+  cudf::strings_column_view sv(input);
+
+  auto format   = "%Y-%m-%d %H:%M:%S_";  // extra literal at the end
+  auto result   = cudf::strings::is_timestamp(sv, format);
+  auto expected = cudf::test::fixed_width_column_wrapper<bool>({0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->view(), expected);
 }

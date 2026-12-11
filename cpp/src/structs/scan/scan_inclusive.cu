@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -9,13 +9,12 @@
 #include <cudf/detail/gather.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/utilities/device_operators.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-#include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
-
+#include <cuda/buffer>
 #include <cuda/iterator>
+#include <cuda/stream>
 #include <thrust/scan.h>
 
 #include <vector>
@@ -29,14 +28,16 @@ namespace {
 
 template <typename Op>
 std::unique_ptr<column> scan_inclusive(column_view const& input,
-                                       rmm::cuda_stream_view stream,
-                                       rmm::device_async_resource_ref mr)
+                                       cuda::stream_ref stream,
+                                       cudf::memory_resources mr)
 {
   // Create a gather map containing indices of the prefix min/max elements.
-  auto gather_map = rmm::device_uvector<size_type>(input.size(), stream);
-  auto const binop_generator =
-    cudf::reduction::detail::arg_minmax_binop_generator::create<Op>(input, stream);
-  thrust::inclusive_scan(rmm::exec_policy_nosync(stream),
+  cuda::device_buffer<size_type> gather_map(
+    stream, mr.get_temporary_mr(), input.size(), cuda::no_init);
+  cudf::memory_resources mrs(mr);
+  auto const binop_generator = cudf::reduction::detail::arg_minmax_binop_generator::create<Op>(
+    input, stream, mrs.as_temporary());
+  thrust::inclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                          cuda::counting_iterator<size_type>{0},
                          cuda::counting_iterator<size_type>{input.size()},
                          gather_map.begin(),
@@ -44,9 +45,10 @@ std::unique_ptr<column> scan_inclusive(column_view const& input,
 
   // Gather the children columns of the input column. Must use `get_sliced_child` to properly
   // handle input in case it is a sliced view.
+  auto const structs_view   = structs_column_view{input};
   auto const input_children = [&] {
     auto const it = cudf::detail::make_counting_transform_iterator(
-      0, [structs_view = structs_column_view{input}, &stream](auto const child_idx) {
+      0, [&structs_view, &stream](auto const child_idx) {
         return structs_view.get_sliced_child(child_idx, stream);
       });
     return std::vector<column_view>(it, it + input.num_children());
@@ -62,17 +64,21 @@ std::unique_ptr<column> scan_inclusive(column_view const& input,
                             ->release();
 
   // Don't need to set a null mask because that will be handled at the caller.
-  return make_structs_column(
-    input.size(), std::move(scanned_children), 0, rmm::device_buffer{0, stream, mr}, stream, mr);
+  return make_structs_column(input.size(),
+                             std::move(scanned_children),
+                             0,
+                             cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+                             stream,
+                             mr);
 }
 
 template std::unique_ptr<column> scan_inclusive<DeviceMin>(column_view const& input_view,
-                                                           rmm::cuda_stream_view stream,
-                                                           rmm::device_async_resource_ref mr);
+                                                           cuda::stream_ref stream,
+                                                           cudf::memory_resources mr);
 
 template std::unique_ptr<column> scan_inclusive<DeviceMax>(column_view const& input_view,
-                                                           rmm::cuda_stream_view stream,
-                                                           rmm::device_async_resource_ref mr);
+                                                           cuda::stream_ref stream,
+                                                           cudf::memory_resources mr);
 
 }  // namespace detail
 }  // namespace structs

@@ -1,10 +1,10 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "strings/count_matches.hpp"
-#include "strings/regex/regex_program_impl.h"
+#include "strings/regex/regex_program_impl.hpp"
 #include "strings/regex/utilities.cuh"
 
 #include <cudf/column/column_device_view.cuh>
@@ -18,11 +18,9 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-#include <rmm/exec_policy.hpp>
-
+#include <cuda/buffer>
 #include <cuda/functional>
-#include <thrust/transform_scan.h>
+#include <cuda/stream>
 
 namespace cudf {
 namespace strings {
@@ -58,7 +56,8 @@ struct extract_fn {
 
     auto itr = d_str.begin();
 
-    while (itr.position() < nchars) {
+    // this loop must find the same matches as count_fn in count_matches.cu
+    while (itr.position() <= nchars) {
       // first, match the regex
       auto const match = d_prog.find(prog_idx, d_str, itr);
       if (!match) { break; }
@@ -72,13 +71,14 @@ struct extract_fn {
           auto const d_result = string_from_match(*extracted, d_str, last_pos);
           d_output[group_idx + output_idx] =
             string_index_pair{d_result.data(), d_result.size_bytes()};
+          last_pos += (extracted->second - last_pos.position());
         } else {
           d_output[group_idx + output_idx] = string_index_pair{nullptr, 0};
         }
-        last_pos += (extracted->second - last_pos.position());
       }
       // point to the end of this match to start the next match
-      itr += (match->second - itr.position());
+      // +1 if the match was empty so the search always advances
+      itr += (match->second - itr.position()) + (match->first == match->second);
       output_idx += groups;
     }
   }
@@ -93,31 +93,36 @@ struct extract_fn {
  */
 std::unique_ptr<column> extract_all_record(strings_column_view const& input,
                                            regex_program const& prog,
-                                           rmm::cuda_stream_view stream,
-                                           rmm::device_async_resource_ref mr)
+                                           cuda::stream_ref stream,
+                                           cudf::memory_resources mr)
 {
   auto const strings_count = input.size();
-  auto const d_strings     = column_device_view::create(input.parent(), stream);
+  if (strings_count == 0) {
+    return cudf::lists::detail::make_empty_lists_column(data_type{type_id::STRING});
+  }
+  auto const d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
 
   // create device object from regex_program
-  auto d_prog = regex_device_builder::create_prog_device(prog, stream);
+  auto d_prog = regex_device_builder::create_prog_device(prog, stream, mr.as_temporary());
 
   // The extract pattern should always include groups.
   auto const groups = d_prog->group_counts();
   CUDF_EXPECTS(groups > 0, "extract_all requires group indicators in the regex pattern.");
 
-  // Get the match counts for each string.
+  // Get the match counts for each string, reusing the device program built above
+  // instead of building a second one.
   // This column will become the output lists child offsets column.
-  auto counts   = count_matches(*d_strings, *d_prog, stream, mr);
+  auto counts   = count_matches(*d_strings, *d_prog, strings_count, stream, mr);
   auto d_counts = counts->mutable_view().data<size_type>();
 
   // Compute null output rows
   auto [null_mask, null_count] = cudf::detail::valid_if(
     d_counts, d_counts + strings_count, [] __device__(auto v) { return v > 0; }, stream, mr);
 
-  // Return an empty lists column if there are no valid rows
-  if (strings_count == null_count) {
-    return cudf::lists::detail::make_empty_lists_column(data_type{type_id::STRING});
+  // Return all null rows if there are no matches
+  if (null_count == strings_count) {
+    return cudf::lists::detail::make_all_nulls_lists_column(
+      strings_count, data_type{type_id::STRING}, stream, mr);
   }
 
   // Convert counts into offsets.
@@ -130,12 +135,17 @@ std::unique_ptr<column> extract_all_record(strings_column_view const& input,
     cudf::detail::make_offsets_child_column(sizes_itr, sizes_itr + strings_count, stream, mr);
   auto d_offsets = offsets->view().data<size_type>();
 
-  rmm::device_uvector<string_index_pair> indices(total_strings, stream);
+  cuda::device_buffer<string_index_pair> indices(
+    stream, mr.get_temporary_mr(), total_strings, cuda::no_init);
 
-  launch_for_each_kernel(
-    extract_fn{*d_strings, d_offsets, indices.data()}, *d_prog, strings_count, stream);
+  launch_for_each_kernel(extract_fn{*d_strings, d_offsets, indices.data()},
+                         *d_prog,
+                         strings_count,
+                         stream,
+                         mr.as_temporary());
 
-  auto strings_output = make_strings_column(indices.begin(), indices.end(), stream, mr);
+  auto strings_output = cudf::make_strings_column(
+    cudf::device_span<string_index_pair const>{indices.data(), indices.size()}, stream, mr);
 
   // Build the lists column from the offsets and the strings.
   return make_lists_column(
@@ -148,8 +158,8 @@ std::unique_ptr<column> extract_all_record(strings_column_view const& input,
 
 std::unique_ptr<column> extract_all_record(strings_column_view const& input,
                                            regex_program const& prog,
-                                           rmm::cuda_stream_view stream,
-                                           rmm::device_async_resource_ref mr)
+                                           cuda::stream_ref stream,
+                                           cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::extract_all_record(input, prog, stream, mr);

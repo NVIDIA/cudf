@@ -9,15 +9,14 @@ such as shuffles, all-gathers, and joins to produce a globally correct result.
 The entry point in all cases is the Polars `GPUEngine` with `executor="streaming"`.
 The `cluster` option selects the execution model:
 
-| `cluster`       | Description                                          | Status            |
-| --------------- | ---------------------------------------------------- | ----------------- |
-| `"single"`      | Single-GPU, in-process execution                     | Stable (legacy)   |
-| `"distributed"` | Multi-GPU via [Dask Distributed][dask-distributed]   | Stable (legacy)   |
-| `"ray"`         | Multi-GPU via [Ray][ray-docs] actors                 | Preview (new API) |
-| `"dask"`        | Multi-GPU via [Dask Distributed][dask-distributed]   | Preview (new API) |
-| `"spmd"`        | Multi-GPU via [SPMD][spmd-wiki] launched with `rrun` | Preview (new API) |
+| `cluster`             | Description                                          |
+| --------------------- | ---------------------------------------------------- |
+| `"default_singleton"` | Single-GPU, in-process execution                     |
+| `"ray"`               | Multi-GPU via [Ray][ray-docs] actors                 |
+| `"dask"`              | Multi-GPU via [Dask Distributed][dask-distributed]   |
+| `"spmd"`              | Multi-GPU via [SPMD][spmd-wiki] launched with `rrun` |
 
-Three preview execution modes are available:
+Three multi-GPU execution modes are available:
 
 * **Ray mode** — a single-client model where a driver program coordinates GPU
   workers implemented as Ray actors.
@@ -54,7 +53,7 @@ environment variable if set, otherwise let the underlying library apply its
 own built-in default.
 
 ```python
-from cudf_polars.experimental.rapidsmpf.frontend.options import StreamingOptions
+from cudf_polars.engine.options import StreamingOptions
 
 opts = StreamingOptions(
     num_streaming_threads=8,
@@ -68,9 +67,9 @@ Pass the options object to `from_options()` on any engine — this is the
 recommended constructor for typical use:
 
 ```python
-from cudf_polars.experimental.rapidsmpf.frontend.dask import DaskEngine
-from cudf_polars.experimental.rapidsmpf.frontend.ray import RayEngine
-from cudf_polars.experimental.rapidsmpf.frontend.spmd import SPMDEngine
+from cudf_polars.engine.dask import DaskEngine
+from cudf_polars.engine.ray import RayEngine
+from cudf_polars.engine.spmd import SPMDEngine
 
 with RayEngine.from_options(opts) as engine:
     result = df.lazy().collect(engine=engine)
@@ -90,10 +89,12 @@ with SPMDEngine.from_options(opts) as engine:
 raise `TypeError`; `None` values are treated as `UNSPECIFIED`:
 
 ```python
-opts = StreamingOptions.from_dict({
-    "num_streaming_threads": 8,
-    "fallback_mode": "silent",
-})
+opts = StreamingOptions.from_dict(
+    {
+        "num_streaming_threads": 8,
+        "fallback_mode": "silent",
+    }
+)
 ```
 
 ### Memory resource configuration
@@ -132,7 +133,9 @@ When no `memory_resource_config` is provided:
 - **SPMDEngine** uses `rmm.mr.get_current_device_resource()` (the in-process
   default — useful when user code has already configured a resource).
 - **DaskEngine** and **RayEngine** default to `rmm.mr.CudaAsyncMemoryResource()`
-  (workers start in a fresh process with no pre-configured resource).
+  (workers start in a fresh process with no pre-configured resource). The initial
+  pool size is null and the release threshold is set to 90% of the device's
+  memory.
 
 ### Hardware binding
 
@@ -146,7 +149,7 @@ Binding is controlled by the `hardware_binding` executor option, which accepts
 a `HardwareBindingPolicy` instance:
 
 ```python
-from cudf_polars.experimental.rapidsmpf.frontend.hardware_binding import (
+from cudf_polars.engine.hardware_binding import (
     HardwareBindingPolicy,
 )
 ```
@@ -240,7 +243,7 @@ broadcasts it to all actors, so every rank always executes the same query.
 
 ### Running in Ray mode
 
-`RayEngine` is imported from `cudf_polars.experimental.rapidsmpf.frontend.ray`. On construction it:
+`RayEngine` is imported from `cudf_polars.engine.ray`. On construction it:
 
 1. Calls `ray.init()` if Ray is not already running
 2. Creates one `RankActor` per GPU
@@ -253,8 +256,8 @@ The recommended way to construct a `RayEngine` is via `from_options()`:
 
 ```python
 import polars as pl
-from cudf_polars.experimental.rapidsmpf.frontend.options import StreamingOptions
-from cudf_polars.experimental.rapidsmpf.frontend.ray import RayEngine
+from cudf_polars.engine.options import StreamingOptions
+from cudf_polars.engine.ray import RayEngine
 
 opts = StreamingOptions(num_streaming_threads=8, fallback_mode="silent")
 
@@ -285,7 +288,7 @@ does not call `ray.shutdown()` on exit.
 ```python
 import ray
 import polars as pl
-from cudf_polars.experimental.rapidsmpf.frontend.ray import RayEngine
+from cudf_polars.engine.ray import RayEngine
 
 ray.init(address="auto")
 
@@ -382,7 +385,7 @@ Conceptually the system looks like this:
 
 ### Running in Dask mode
 
-`DaskEngine` is imported from `cudf_polars.experimental.rapidsmpf.frontend.dask`. On construction it:
+`DaskEngine` is imported from `cudf_polars.engine.dask`. On construction it:
 
 1. If `dask_client` is `None`, creates a `distributed.LocalCluster` (one worker per visible GPU) and a `distributed.Client`
 2. Bootstraps a UCXX communicator across all workers
@@ -391,7 +394,7 @@ Conceptually the system looks like this:
 
 ```python
 import polars as pl
-from cudf_polars.experimental.rapidsmpf.frontend.dask import DaskEngine
+from cudf_polars.engine.dask import DaskEngine
 
 with DaskEngine() as engine:
     result = (
@@ -417,7 +420,7 @@ Bring-your-own-client variant:
 ```python
 from distributed import Client
 import polars as pl
-from cudf_polars.experimental.rapidsmpf.frontend.dask import DaskEngine
+from cudf_polars.engine.dask import DaskEngine
 
 with Client("scheduler-address:8786") as dc:
     with DaskEngine(dask_client=dc) as engine:
@@ -442,8 +445,8 @@ sets `CUDA_VISIBLE_DEVICES` per worker — disable the built-in binding to
 avoid conflicts:
 
 ```python
-from cudf_polars.experimental.rapidsmpf.frontend.dask import DaskEngine
-from cudf_polars.experimental.rapidsmpf.frontend.hardware_binding import (
+from cudf_polars.engine.dask import DaskEngine
+from cudf_polars.engine.hardware_binding import (
     HardwareBindingPolicy,
 )
 
@@ -465,14 +468,14 @@ built-in nanny preload to assign one GPU per worker. The preload sets
 ```bash
 # On each node — launch one worker per GPU with a single thread each:
 dask worker SCHEDULER:8786 --nworkers N --nthreads 1 \
-    --preload-nanny cudf_polars.experimental.rapidsmpf.frontend.dask
+    --preload-nanny cudf_polars.engine.dask
 ```
 
 Then connect from the client:
 
 ```python
 from distributed import Client
-from cudf_polars.experimental.rapidsmpf.frontend.dask import DaskEngine
+from cudf_polars.engine.dask import DaskEngine
 
 with Client("SCHEDULER:8786") as dc:
     with DaskEngine(dask_client=dc) as engine:
@@ -582,7 +585,7 @@ every rank, call `allgather_polars_dataframe()`.
 ### Running in SPMD mode
 
 `SPMDEngine` is the primary entry point for SPMD execution. It is a context
-manager imported from `cudf_polars.experimental.rapidsmpf.frontend.spmd`. On construction it:
+manager imported from `cudf_polars.engine.spmd`. On construction it:
 
 1. Bootstraps a communicator: UCXX when running under `rrun`, otherwise a
    single-rank communicator that requires no external library.
@@ -599,9 +602,9 @@ The recommended way to construct an `SPMDEngine` is via `from_options()`:
 # multi-GPU launch: rrun -n 4 python my_script.py
 # single-GPU (no rrun needed): python my_script.py
 import polars as pl
-from cudf_polars.experimental.rapidsmpf.collectives.common import reserve_op_id
-from cudf_polars.experimental.rapidsmpf.frontend.options import StreamingOptions
-from cudf_polars.experimental.rapidsmpf.frontend.spmd import (
+from cudf_polars.streaming.collectives.common import reserve_op_id
+from cudf_polars.engine.options import StreamingOptions
+from cudf_polars.engine.spmd import (
     SPMDEngine,
     allgather_polars_dataframe,
 )
@@ -673,7 +676,7 @@ with SPMDEngine() as engine:
 # The collective IDs go out of sync → deadlock.
 with SPMDEngine() as engine:
     df = pl.scan_parquet("/data/*.parquet")
-    if engine.rank == 0:        # DON'T DO THIS
+    if engine.rank == 0:  # DON'T DO THIS
         df = df.group_by("customer_id").agg(pl.col("amount").sum())
     result = df.collect(engine=engine)
 ```
@@ -684,8 +687,8 @@ with SPMDEngine() as engine:
 `allgather_polars_dataframe()` to gather all fragments:
 
 ```python
-from cudf_polars.experimental.rapidsmpf.collectives.common import reserve_op_id
-from cudf_polars.experimental.rapidsmpf.frontend.spmd import (
+from cudf_polars.streaming.collectives.common import reserve_op_id
+from cudf_polars.engine.spmd import (
     SPMDEngine,
     allgather_polars_dataframe,
 )
@@ -721,7 +724,7 @@ retains ownership and can reuse it across multiple `SPMDEngine` lifetimes.
 ```python
 from rapidsmpf import bootstrap
 from rapidsmpf.progress_thread import ProgressThread
-from cudf_polars.experimental.rapidsmpf.frontend.spmd import SPMDEngine
+from cudf_polars.engine.spmd import SPMDEngine
 
 # Bootstrap once.
 comm = bootstrap.create_ucxx_comm(progress_thread=ProgressThread())
@@ -747,7 +750,7 @@ with SPMDEngine(
     rapidsmpf_options=Options(num_streaming_threads=8),
     executor_options={"num_py_executors": 2},
     executor_options={"max_rows_per_partition": 500_000},
-    engine_options={"parquet_options": {"use_rapidsmpf_native": True}},
+    engine_options={"parquet_options": {}},
 ) as engine:
     ...
 ```
@@ -769,16 +772,14 @@ to `None` (uses RapidsMPF defaults).
 `executor_options` is forwarded directly to `pl.GPUEngine` as its `executor_options`
 argument; user-supplied keys are merged with reserved entries set by `SPMDEngine`.
 
-`engine_options` is forwarded as keyword arguments to `pl.GPUEngine`. For example,
-pass `engine_options={"parquet_options": {"use_rapidsmpf_native": True}}` to enable
-native Parquet reads.
+`engine_options` is forwarded as keyword arguments to `pl.GPUEngine`.
 
 <!-- Reference links -->
 [dask-cli]: https://docs.dask.org/en/latest/deploying-cli.html
-[dask-distributed]: https://distributed.dask.org/
+[dask-distributed]: https://distributed.dask.org/en/stable/
 [spmd-wiki]: https://en.wikipedia.org/wiki/Single_program,_multiple_data
-[ray-docs]: https://docs.ray.io/
+[ray-docs]: https://docs.ray.io/en/latest/
 [ray-actors]: https://docs.ray.io/en/latest/ray-core/actors.html
-[rapidsmpf-communicator]: https://docs.rapids.ai/api/rapidsmpf/stable/api/communicator/
-[rapidsmpf-context]: https://docs.rapids.ai/api/rapidsmpf/stable/api/streaming/context/
+[rapidsmpf-communicator]: https://docs.nvidia.com/rapidsmpf/latest/glossary/#term-Communicator
+[rapidsmpf-context]: https://docs.nvidia.com/rapidsmpf/latest/glossary/#term-Context
 [polars-gpuengine]: https://docs.pola.rs/api/python/stable/reference/api/polars.GPUEngine.html

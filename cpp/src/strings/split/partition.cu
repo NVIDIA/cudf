@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -7,6 +7,7 @@
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/split/partition.hpp>
 #include <cudf/strings/string_view.cuh>
@@ -15,12 +16,11 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-#include <rmm/exec_policy.hpp>
-
+#include <cuda/buffer>
 #include <cuda/iterator>
-#include <cuda/std/algorithm>
+#include <cuda/std/algorithm.min.h>
 #include <cuda/std/utility>
+#include <cuda/stream>
 #include <thrust/for_each.h>
 
 #include <vector>
@@ -56,9 +56,9 @@ struct partition_fn {
 
   partition_fn(column_device_view const& d_strings,
                string_view const& d_delimiter,
-               rmm::device_uvector<string_index_pair>& indices_left,
-               rmm::device_uvector<string_index_pair>& indices_delim,
-               rmm::device_uvector<string_index_pair>& indices_right)
+               cuda::device_buffer<string_index_pair>& indices_left,
+               cuda::device_buffer<string_index_pair>& indices_delim,
+               cuda::device_buffer<string_index_pair>& indices_right)
     : d_strings(d_strings),
       d_delimiter(d_delimiter),
       d_indices_left(indices_left.data()),
@@ -141,9 +141,9 @@ struct partition_fn {
 struct rpartition_fn : public partition_fn {
   rpartition_fn(column_device_view const& d_strings,
                 string_view const& d_delimiter,
-                rmm::device_uvector<string_index_pair>& indices_left,
-                rmm::device_uvector<string_index_pair>& indices_delim,
-                rmm::device_uvector<string_index_pair>& indices_right)
+                cuda::device_buffer<string_index_pair>& indices_left,
+                cuda::device_buffer<string_index_pair>& indices_delim,
+                cuda::device_buffer<string_index_pair>& indices_right)
     : partition_fn(d_strings, d_delimiter, indices_left, indices_delim, indices_right)
   {
   }
@@ -174,21 +174,24 @@ struct rpartition_fn : public partition_fn {
 
 std::unique_ptr<table> partition(strings_column_view const& strings,
                                  string_scalar const& delimiter,
-                                 rmm::cuda_stream_view stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
 {
   CUDF_EXPECTS(delimiter.is_valid(stream), "Parameter delimiter must be valid");
   auto strings_count = strings.size();
   if (strings_count == 0) return std::make_unique<table>(std::vector<std::unique_ptr<column>>());
-  auto strings_column = column_device_view::create(strings.parent(), stream);
+  auto strings_column = column_device_view::create(strings.parent(), stream, mr.as_temporary());
   string_view d_delimiter(delimiter.data(), delimiter.size());
-  auto left_indices  = rmm::device_uvector<string_index_pair>(strings_count, stream);
-  auto delim_indices = rmm::device_uvector<string_index_pair>(strings_count, stream);
-  auto right_indices = rmm::device_uvector<string_index_pair>(strings_count, stream);
+  auto left_indices = cuda::device_buffer<string_index_pair>(
+    stream, mr.get_temporary_mr(), strings_count, cuda::no_init);
+  auto delim_indices = cuda::device_buffer<string_index_pair>(
+    stream, mr.get_temporary_mr(), strings_count, cuda::no_init);
+  auto right_indices = cuda::device_buffer<string_index_pair>(
+    stream, mr.get_temporary_mr(), strings_count, cuda::no_init);
   partition_fn partitioner(
     *strings_column, d_delimiter, left_indices, delim_indices, right_indices);
 
-  thrust::for_each_n(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::for_each_n(cudf::detail::exec_policy_nosync(stream, mr),
                      cuda::counting_iterator<size_type>{0},
                      strings_count,
                      partitioner);
@@ -201,20 +204,23 @@ std::unique_ptr<table> partition(strings_column_view const& strings,
 
 std::unique_ptr<table> rpartition(strings_column_view const& strings,
                                   string_scalar const& delimiter,
-                                  rmm::cuda_stream_view stream,
-                                  rmm::device_async_resource_ref mr)
+                                  cuda::stream_ref stream,
+                                  cudf::memory_resources mr)
 {
   CUDF_EXPECTS(delimiter.is_valid(stream), "Parameter delimiter must be valid");
   auto strings_count = strings.size();
   if (strings_count == 0) return std::make_unique<table>(std::vector<std::unique_ptr<column>>());
-  auto strings_column = column_device_view::create(strings.parent(), stream);
+  auto strings_column = column_device_view::create(strings.parent(), stream, mr.as_temporary());
   string_view d_delimiter(delimiter.data(), delimiter.size());
-  auto left_indices  = rmm::device_uvector<string_index_pair>(strings_count, stream);
-  auto delim_indices = rmm::device_uvector<string_index_pair>(strings_count, stream);
-  auto right_indices = rmm::device_uvector<string_index_pair>(strings_count, stream);
+  auto left_indices = cuda::device_buffer<string_index_pair>(
+    stream, mr.get_temporary_mr(), strings_count, cuda::no_init);
+  auto delim_indices = cuda::device_buffer<string_index_pair>(
+    stream, mr.get_temporary_mr(), strings_count, cuda::no_init);
+  auto right_indices = cuda::device_buffer<string_index_pair>(
+    stream, mr.get_temporary_mr(), strings_count, cuda::no_init);
   rpartition_fn partitioner(
     *strings_column, d_delimiter, left_indices, delim_indices, right_indices);
-  thrust::for_each_n(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::for_each_n(cudf::detail::exec_policy_nosync(stream, mr),
                      cuda::counting_iterator<size_type>{0},
                      strings_count,
                      partitioner);
@@ -232,8 +238,8 @@ std::unique_ptr<table> rpartition(strings_column_view const& strings,
 
 std::unique_ptr<table> partition(strings_column_view const& input,
                                  string_scalar const& delimiter,
-                                 rmm::cuda_stream_view stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::partition(input, delimiter, stream, mr);
@@ -241,8 +247,8 @@ std::unique_ptr<table> partition(strings_column_view const& input,
 
 std::unique_ptr<table> rpartition(strings_column_view const& input,
                                   string_scalar const& delimiter,
-                                  rmm::cuda_stream_view stream,
-                                  rmm::device_async_resource_ref mr)
+                                  cuda::stream_ref stream,
+                                  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::rpartition(input, delimiter, stream, mr);

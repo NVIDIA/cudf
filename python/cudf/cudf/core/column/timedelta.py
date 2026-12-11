@@ -506,8 +506,10 @@ class TimeDeltaColumn(TemporalBaseColumn):
     ) -> pd.Timedelta:
         values = self.astype(self._UNDERLYING_DTYPE)
         valid_count = len(self) - self.null_count
-        if valid_count >= max(min_count, 1) and (
-            skipna or not self.has_nulls()
+        if (
+            PANDAS_GE_31
+            and valid_count >= max(min_count, 1)
+            and (skipna or not self.has_nulls())
         ):
             lower, upper = np.iinfo(np.int64).min + 1, np.iinfo(np.int64).max
             lo, hi = values.minmax()

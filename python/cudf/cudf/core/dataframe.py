@@ -7650,13 +7650,16 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             )
             if (
                 PANDAS_GE_31
-                and isinstance(common_dtype, np.dtype)
+                and common_dtype is not None
                 and common_dtype.kind == "M"
                 and method in {"std", "nanstd"}
             ):
-                result_dtype = np.dtype(
-                    f"timedelta64[{np.datetime_data(common_dtype)[0]}]"
+                unit = (
+                    common_dtype.unit
+                    if isinstance(common_dtype, pd.DatetimeTZDtype)
+                    else np.datetime_data(common_dtype)[0]
                 )
+                result_dtype = np.dtype(f"timedelta64[{unit}]")
 
             if result_dtype is None and is_pandas_nullable_extension_dtype(
                 common_dtype

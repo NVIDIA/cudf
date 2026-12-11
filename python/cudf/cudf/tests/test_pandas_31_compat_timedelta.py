@@ -10,6 +10,9 @@ from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 
 
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="checked timedelta reduction starts in pandas 3.1"
+)
 @pytest.mark.parametrize("klass", [cudf.Series, cudf.DataFrame])
 def test_timedelta_sum_overflow(klass):
     half = np.iinfo(np.int64).max // 2
@@ -37,3 +40,18 @@ def test_total_seconds_scalar_precision(unit):
     expected = pd.Series(values).iloc[1:].dt.total_seconds()
     result = cudf.Series(values).iloc[1:].dt.total_seconds()
     assert_eq(expected, result, check_exact=True)
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_timedelta_sum_nat_boundary(unit):
+    values = np.array([2**62, 2**62], dtype=f"timedelta64[{unit}]")
+    ps, gs = pd.Series(values), cudf.Series(values)
+    if PANDAS_GE_31:
+        for series in (ps, gs):
+            with pytest.raises(
+                pd.errors.OutOfBoundsTimedelta, match="overflow"
+            ):
+                series.sum()
+    else:
+        with np.errstate(invalid="ignore"):
+            assert gs.sum() is ps.sum() is pd.NaT

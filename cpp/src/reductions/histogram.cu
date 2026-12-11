@@ -95,12 +95,14 @@ std::unique_ptr<column> make_empty_histogram_like(column_view const& values)
   std::vector<std::unique_ptr<column>> struct_children;
   struct_children.emplace_back(empty_like(values));
   struct_children.emplace_back(make_empty_column(type_id::INT64));
-  return std::make_unique<column>(data_type{type_id::STRUCT},
-                                  0,
-                                  rmm::device_buffer{},
-                                  cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
-                                  0,
-                                  std::move(struct_children));
+  return std::make_unique<column>(
+    data_type{type_id::STRUCT},
+    0,
+    cuda::device_buffer<std::byte>{cudf::get_default_stream(),
+                                   cudf::get_current_device_resource_ref()},
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+    0,
+    std::move(struct_children));
 }
 
 std::pair<std::unique_ptr<cuda::device_buffer<size_type>>, std::unique_ptr<column>>
@@ -118,7 +120,7 @@ compute_row_frequencies(table_view const& input,
                "Nested types are not yet supported in histogram aggregation.",
                std::invalid_argument);
 
-  auto const temp_mr = cudf::get_current_device_resource_ref();
+  auto const temp_mr = mr.get_temporary_mr();
   auto const preprocessed_input =
     cudf::detail::row::hash::preprocessed_table::create(input, stream, temp_mr);
   auto const has_nulls = nullate::DYNAMIC{cudf::has_nested_nulls(input)};
@@ -141,7 +143,7 @@ compute_row_frequencies(table_view const& input,
 
   // Construct a vector to store reduced counts and init to zero
   cuda::device_buffer<histogram_count_type> reduction_results(
-    stream, mr.get_output_mr(), num_rows, cuda::no_init);
+    stream, mr.get_temporary_mr(), num_rows, cuda::no_init);
   thrust::uninitialized_fill(rmm::exec_policy_nosync(stream, temp_mr),
                              reduction_results.begin(),
                              reduction_results.end(),

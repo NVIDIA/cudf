@@ -22,6 +22,8 @@ import java.math.RoundingMode;
 import java.nio.ByteBuffer;
 import java.util.*;
 
+import static ai.rapids.cudf.References.reachabilityFence;
+
 /**
  * Class to represent a collection of ColumnVectors and operations that can be performed on them
  * collectively.
@@ -238,6 +240,14 @@ public final class Table implements AutoCloseable {
                                              int numberOfPartitions,
                                              int seed,
                                              int[] outputOffsets) throws CudfException;
+
+  private static native long hashPartitionIndices(long inputTable,
+                                                  int[] columnsToHash,
+                                                  int hashTypeId,
+                                                  int numberOfPartitions,
+                                                  boolean stable,
+                                                  int seed,
+                                                  int[] outputOffsets) throws CudfException;
 
   private static native long[] roundRobinPartition(long inputTable,
                                                    int numberOfPartitions,
@@ -934,17 +944,21 @@ public final class Table implements AutoCloseable {
     if (schema.hasNestedChildren()) {
       throw new IllegalArgumentException("CSV does not support nested types");
     }
-    return fromRowCountAndColumns(readCSV(schema.getFlattenedColumnNames(), schema.getFlattenedTypeIds(), schema.getFlattenedTypeScales(),
-        opts.getIncludeColumnNames(), null,
-        buffer.getAddress() + offset, len,
-        opts.getHeaderRow(),
-        opts.getDelim(),
-        opts.getQuoteStyle().nativeId,
-        opts.getQuote(),
-        opts.getComment(),
-        opts.getNullValues(),
-        opts.getTrueValues(),
-        opts.getFalseValues()));
+    try {
+      return fromRowCountAndColumns(readCSV(schema.getFlattenedColumnNames(), schema.getFlattenedTypeIds(), schema.getFlattenedTypeScales(),
+          opts.getIncludeColumnNames(), null,
+          buffer.getAddress() + offset, len,
+          opts.getHeaderRow(),
+          opts.getDelim(),
+          opts.getQuoteStyle().nativeId,
+          opts.getQuote(),
+          opts.getComment(),
+          opts.getNullValues(),
+          opts.getTrueValues(),
+          opts.getFalseValues()));
+    } finally {
+      reachabilityFence(buffer);
+    }
   }
 
   public static Table readCSV(Schema schema, CSVOptions opts, DataSource ds) {
@@ -983,16 +997,20 @@ public final class Table implements AutoCloseable {
                                             String outputPath) throws CudfException;
 
   public void writeCSVToFile(CSVWriterOptions options, String outputPath) {
-    writeCSVToFile(nativeHandle,
-                   options.getColumnNames(),
-                   options.getIncludeHeader(),
-                   options.getRowDelimiter(),
-                   options.getFieldDelimiter(),
-                   options.getNullValue(),
-                   options.getTrueValue(),
-                   options.getFalseValue(),
-                   options.getQuoteStyle().nativeId,
-                   outputPath);
+    try {
+      writeCSVToFile(nativeHandle,
+                     options.getColumnNames(),
+                     options.getIncludeHeader(),
+                     options.getRowDelimiter(),
+                     options.getFieldDelimiter(),
+                     options.getNullValue(),
+                     options.getTrueValue(),
+                     options.getFalseValue(),
+                     options.getQuoteStyle().nativeId,
+                     outputPath);
+    } finally {
+      reachabilityFence(this);
+    }
   }
 
   private static native long startWriteCSVToBuffer(String[] columnNames,
@@ -1033,7 +1051,11 @@ public final class Table implements AutoCloseable {
       if (writerHandle == 0) {
         throw new IllegalStateException("Writer was already closed");
       }
-      writeCSVChunkToBuffer(writerHandle, table.nativeHandle);
+      try {
+        writeCSVChunkToBuffer(writerHandle, table.nativeHandle);
+      } finally {
+        reachabilityFence(table);
+      }
     }
 
     @Override
@@ -1192,18 +1214,22 @@ public final class Table implements AutoCloseable {
     assert len > 0;
     assert len <= buffer.length - offset;
     assert offset >= 0 && offset < buffer.length;
-    return new TableWithMeta(readAndInferJSON(buffer.getAddress() + offset, len,
-        opts.isDayFirst(), opts.isLines(), opts.isRecoverWithNull(),
-        opts.isNormalizeSingleQuotes(),
-        opts.isNormalizeWhitespace(),
-        opts.isMixedTypesAsStrings(),
-        opts.keepStringQuotes(),
-        opts.strictValidation(),
-        opts.leadingZerosAllowed(),
-        opts.nonNumericNumbersAllowed(),
-        opts.unquotedControlChars(),
-        opts.experimental(),
-        opts.getLineDelimiter()));
+    try {
+      return new TableWithMeta(readAndInferJSON(buffer.getAddress() + offset, len,
+          opts.isDayFirst(), opts.isLines(), opts.isRecoverWithNull(),
+          opts.isNormalizeSingleQuotes(),
+          opts.isNormalizeWhitespace(),
+          opts.isMixedTypesAsStrings(),
+          opts.keepStringQuotes(),
+          opts.strictValidation(),
+          opts.leadingZerosAllowed(),
+          opts.nonNumericNumbersAllowed(),
+          opts.unquotedControlChars(),
+          opts.experimental(),
+          opts.getLineDelimiter()));
+    } finally {
+      reachabilityFence(buffer);
+    }
   }
 
   /**
@@ -1289,6 +1315,8 @@ public final class Table implements AutoCloseable {
             opts.experimental(),
             opts.getLineDelimiter()))) {
       return twm.releaseTable();
+    } finally {
+      reachabilityFence(buffer);
     }
   }
 
@@ -1431,8 +1459,12 @@ public final class Table implements AutoCloseable {
     assert len <= buffer.getLength() - offset;
     assert offset >= 0 && offset < buffer.length;
     long[] addrsSizes = new long[]{ buffer.getAddress() + offset, len };
-    return fromRowCountAndColumns(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
-        null, addrsSizes, opts.timeUnit().typeId.getNativeId()));
+    try {
+      return fromRowCountAndColumns(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
+          null, addrsSizes, opts.timeUnit().typeId.getNativeId()));
+    } finally {
+      reachabilityFence(buffer);
+    }
   }
 
   /**
@@ -1449,8 +1481,12 @@ public final class Table implements AutoCloseable {
       addrsSizes[i * 2] = buffers[i].getAddress();
       addrsSizes[(i * 2) + 1] = buffers[i].getLength();
     }
-    return fromRowCountAndColumns(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
-        null, addrsSizes, opts.timeUnit().typeId.getNativeId()));
+    try {
+      return fromRowCountAndColumns(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
+          null, addrsSizes, opts.timeUnit().typeId.getNativeId()));
+    } finally {
+      reachabilityFence(buffers);
+    }
   }
 
   /**
@@ -1549,8 +1585,12 @@ public final class Table implements AutoCloseable {
     assert len <= buffer.length - offset;
     len = len > 0 ? len : buffer.length - offset;
 
-    return fromRowCountAndColumns(readAvro(opts.getIncludeColumnNames(),
-        null, buffer.getAddress() + offset, len));
+    try {
+      return fromRowCountAndColumns(readAvro(opts.getIncludeColumnNames(),
+          null, buffer.getAddress() + offset, len));
+    } finally {
+      reachabilityFence(buffer);
+    }
   }
 
   public static Table readAvro(AvroOptions opts, DataSource ds) {
@@ -1649,11 +1689,15 @@ public final class Table implements AutoCloseable {
     assert len > 0;
     assert len <= buffer.getLength() - offset;
     assert offset >= 0 && offset < buffer.length;
-    return fromRowCountAndColumns(readORC(opts.getIncludeColumnNames(),
-        null, buffer.getAddress() + offset, len,
-        opts.usingNumPyTypes(), opts.timeUnit().typeId.getNativeId(),
-        opts.getDecimal128Columns(), opts.ignoreTimezoneInStripeFooter(),
-        opts.convertDatesToProleptic()));
+    try {
+      return fromRowCountAndColumns(readORC(opts.getIncludeColumnNames(),
+          null, buffer.getAddress() + offset, len,
+          opts.usingNumPyTypes(), opts.timeUnit().typeId.getNativeId(),
+          opts.getDecimal128Columns(), opts.ignoreTimezoneInStripeFooter(),
+          opts.convertDatesToProleptic()));
+    } finally {
+      reachabilityFence(buffer);
+    }
   }
 
   public static Table readORC(ORCOptions opts, DataSource ds) {
@@ -1739,6 +1783,7 @@ public final class Table implements AutoCloseable {
       }
     } finally {
       deleteCudfTable(nativeHandle);
+      reachabilityFence(columnViews);
     }
   }
 
@@ -1791,7 +1836,11 @@ public final class Table implements AutoCloseable {
       if (writerHandle == 0) {
         throw new IllegalStateException("Writer was already closed");
       }
-      writeORCChunk(writerHandle, table.nativeHandle, table.getDeviceMemorySize());
+      try {
+        writeORCChunk(writerHandle, table.nativeHandle, table.getDeviceMemorySize());
+      } finally {
+        reachabilityFence(table);
+      }
     }
 
     @Override
@@ -1859,7 +1908,12 @@ public final class Table implements AutoCloseable {
       if (writerHandle == 0) {
         throw new IllegalStateException("Writer was already closed");
       }
-      long arrowHandle = convertCudfToArrowTable(writerHandle, table.nativeHandle);
+      long arrowHandle;
+      try {
+        arrowHandle = convertCudfToArrowTable(writerHandle, table.nativeHandle);
+      } finally {
+        reachabilityFence(table);
+      }
       try {
         callback.doneWithTheGpu(table);
         writeArrowIPCArrowChunk(writerHandle, arrowHandle, maxChunkSize);
@@ -2067,7 +2121,11 @@ public final class Table implements AutoCloseable {
       tableHandles[i] = tables[i].nativeHandle;
       assert tables[i].getNumberOfColumns() == numColumns : "all tables must have the same schema";
     }
-    return fromRowCountAndColumns(concatenate(tableHandles));
+    try {
+      return fromRowCountAndColumns(concatenate(tableHandles));
+    } finally {
+      reachabilityFence(tables);
+    }
   }
 
   /**
@@ -2083,7 +2141,11 @@ public final class Table implements AutoCloseable {
    */
   public ColumnVector interleaveColumns() {
     assert this.getNumberOfColumns() >= 2 : ".interleaveColumns() operation requires at least 2 columns";
-    return new ColumnVector(interleaveColumns(this.nativeHandle));
+    try {
+      return new ColumnVector(interleaveColumns(this.nativeHandle));
+    } finally {
+      reachabilityFence(this);
+    }
   }
 
   /**
@@ -2092,7 +2154,11 @@ public final class Table implements AutoCloseable {
    * @return the new Table.
    */
   public Table repeat(int count) {
-    return fromRowCountAndColumns(repeatStaticCount(this.nativeHandle, count));
+    try {
+      return fromRowCountAndColumns(repeatStaticCount(this.nativeHandle, count));
+    } finally {
+      reachabilityFence(this);
+    }
   }
 
   /**
@@ -2104,7 +2170,12 @@ public final class Table implements AutoCloseable {
    * @throws CudfException on any error.
    */
   public Table repeat(ColumnView counts) {
-    return fromRowCountAndColumns(repeatColumnCount(this.nativeHandle, counts.getNativeView()));
+    try {
+      return fromRowCountAndColumns(repeatColumnCount(this.nativeHandle, counts.getNativeView()));
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(counts);
+    }
   }
 
   /**
@@ -2118,11 +2189,16 @@ public final class Table implements AutoCloseable {
    */
   public PartitionedTable partition(ColumnView partitionMap, int numberOfPartitions) {
     int[] partitionOffsets = new int[numberOfPartitions + 1];
-    return new PartitionedTable(fromRowCountAndColumns(partition(
-        getNativeView(),
-        partitionMap.getNativeView(),
-        numberOfPartitions,
-        partitionOffsets)), partitionOffsets);
+    try {
+      return new PartitionedTable(fromRowCountAndColumns(partition(
+          getNativeView(),
+          partitionMap.getNativeView(),
+          numberOfPartitions,
+          partitionOffsets)), partitionOffsets);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(partitionMap);
+    }
   }
 
   /**
@@ -2155,8 +2231,13 @@ public final class Table implements AutoCloseable {
   public ColumnVector lowerBound(boolean[] areNullsSmallest,
       Table valueTable, boolean[] descFlags) {
     assertForBounds(valueTable);
-    return new ColumnVector(bound(this.nativeHandle, valueTable.nativeHandle,
-      descFlags, areNullsSmallest, false));
+    try {
+      return new ColumnVector(bound(this.nativeHandle, valueTable.nativeHandle,
+        descFlags, areNullsSmallest, false));
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(valueTable);
+    }
   }
 
   /**
@@ -2215,8 +2296,13 @@ public final class Table implements AutoCloseable {
   public ColumnVector upperBound(boolean[] areNullsSmallest,
       Table valueTable, boolean[] descFlags) {
     assertForBounds(valueTable);
-    return new ColumnVector(bound(this.nativeHandle, valueTable.nativeHandle,
-      descFlags, areNullsSmallest, true));
+    try {
+      return new ColumnVector(bound(this.nativeHandle, valueTable.nativeHandle,
+        descFlags, areNullsSmallest, true));
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(valueTable);
+    }
   }
 
   /**
@@ -2261,7 +2347,12 @@ public final class Table implements AutoCloseable {
    * right columns.
    */
   public Table crossJoin(Table right) {
-    return fromRowCountAndColumns(Table.crossJoin(this.nativeHandle, right.nativeHandle));
+    try {
+      return fromRowCountAndColumns(Table.crossJoin(this.nativeHandle, right.nativeHandle));
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(right);
+    }
   }
 
   /////////////////////////////////////////////////////////////////////////////
@@ -2288,7 +2379,11 @@ public final class Table implements AutoCloseable {
       sortKeys[i] = columns[index].getNativeView();
     }
 
-    return new ColumnVector(sortOrder(nativeHandle, sortKeys, isDescending, areNullsSmallest));
+    try {
+      return new ColumnVector(sortOrder(nativeHandle, sortKeys, isDescending, areNullsSmallest));
+    } finally {
+      reachabilityFence(this);
+    }
   }
 
   /**
@@ -2313,7 +2408,11 @@ public final class Table implements AutoCloseable {
       sortKeys[i] = columns[index].getNativeView();
     }
 
-    return fromRowCountAndColumns(orderBy(nativeHandle, sortKeys, isDescending, areNullsSmallest));
+    try {
+      return fromRowCountAndColumns(orderBy(nativeHandle, sortKeys, isDescending, areNullsSmallest));
+    } finally {
+      reachabilityFence(this);
+    }
   }
 
   /**
@@ -2348,7 +2447,11 @@ public final class Table implements AutoCloseable {
       sortKeyIndexes[i] = index;
     }
 
-    return fromRowCountAndColumns(merge(tableHandles, sortKeyIndexes, isDescending, areNullsSmallest));
+    try {
+      return fromRowCountAndColumns(merge(tableHandles, sortKeyIndexes, isDescending, areNullsSmallest));
+    } finally {
+      reachabilityFence(tables);
+    }
   }
 
   /**
@@ -2405,9 +2508,13 @@ public final class Table implements AutoCloseable {
    */
   public PartitionedTable roundRobinPartition(int numberOfPartitions, int startPartition) {
     int[] partitionOffsets = new int[numberOfPartitions + 1];
-    return new PartitionedTable(fromRowCountAndColumns(Table.roundRobinPartition(nativeHandle,
-        numberOfPartitions, startPartition,
-        partitionOffsets)), partitionOffsets);
+    try {
+      return new PartitionedTable(fromRowCountAndColumns(Table.roundRobinPartition(nativeHandle,
+          numberOfPartitions, startPartition,
+          partitionOffsets)), partitionOffsets);
+    } finally {
+      reachabilityFence(this);
+    }
   }
 
   public TableOperation onColumns(int... indices) {
@@ -2446,7 +2553,12 @@ public final class Table implements AutoCloseable {
   public Table filter(ColumnView mask) {
     assert mask.getType().equals(DType.BOOL8) : "Mask column must be of type BOOL8";
     assert getRowCount() == 0 || getRowCount() == mask.getRowCount() : "Mask column has incorrect size";
-    return fromRowCountAndColumns(filter(nativeHandle, mask.getNativeView()));
+    try {
+      return fromRowCountAndColumns(filter(nativeHandle, mask.getNativeView()));
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(mask);
+    }
   }
 
   /**
@@ -2481,7 +2593,11 @@ public final class Table implements AutoCloseable {
    */
   public Table dropDuplicates(int[] keyColumns, DuplicateKeepOption keep, boolean nullsEqual) {
     assert keyColumns.length >= 1 : "Input keyColumns must contain indices of at least one column";
-    return fromRowCountAndColumns(dropDuplicates(nativeHandle, keyColumns, keep.keepValue, nullsEqual));
+    try {
+      return fromRowCountAndColumns(dropDuplicates(nativeHandle, keyColumns, keep.keepValue, nullsEqual));
+    } finally {
+      reachabilityFence(this);
+    }
   }
 
   /**
@@ -2489,7 +2605,11 @@ public final class Table implements AutoCloseable {
    * @param nullsEqual if nulls should be considered equal to each other or not.
    */
   public int distinctCount(NullEquality nullsEqual) {
-    return distinctCount(nativeHandle, nullsEqual.nullsEqual);
+    try {
+      return distinctCount(nativeHandle, nullsEqual.nullsEqual);
+    } finally {
+      reachabilityFence(this);
+    }
   }
 
   /**
@@ -2497,7 +2617,11 @@ public final class Table implements AutoCloseable {
    * Nulls are considered to be equal to one another.
    */
   public int distinctCount() {
-    return distinctCount(nativeHandle, true);
+    try {
+      return distinctCount(nativeHandle, true);
+    } finally {
+      reachabilityFence(this);
+    }
   }
 
   /**
@@ -2519,7 +2643,11 @@ public final class Table implements AutoCloseable {
    * the buffer and the table must be closed for the memory to be released.
    */
   public ContiguousTable[] contiguousSplit(int... indices) {
-    return contiguousSplit(nativeHandle, indices);
+    try {
+      return contiguousSplit(nativeHandle, indices);
+    } finally {
+      reachabilityFence(this);
+    }
   }
 
   /**
@@ -2530,6 +2658,7 @@ public final class Table implements AutoCloseable {
    * to pre-allocate all scratch and temporary space required for the state of `cudf::chunked_pack`.
    *
    * The caller is responsible for calling close on the returned `ChunkedPack` object.
+   * This table and `tempMemoryResource` must stay open until the `ChunkedPack` is closed.
    *
    * @param bounceBufferSize The size of bounce buffer that will be utilized to pack into
    * @param tempMemoryResource A memory resource that is used to satisfy allocations for
@@ -2539,8 +2668,13 @@ public final class Table implements AutoCloseable {
   public ChunkedPack makeChunkedPack(
       long bounceBufferSize, RmmDeviceMemoryResource tempMemoryResource) {
     long tempMemoryResourceHandle = tempMemoryResource.getHandle();
-    return new ChunkedPack(
-      makeChunkedPack(nativeHandle, bounceBufferSize, tempMemoryResourceHandle));
+    try {
+      return new ChunkedPack(
+        makeChunkedPack(nativeHandle, bounceBufferSize, tempMemoryResourceHandle));
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(tempMemoryResource);
+    }
   }
 
   /**
@@ -2551,13 +2685,18 @@ public final class Table implements AutoCloseable {
    * for scratch and temporary space required for the state of `cudf::chunked_pack`.
    *
    * The caller is responsible for calling close on the returned `ChunkedPack` object.
+   * This table must stay open until the `ChunkedPack` is closed.
    *
    * @param bounceBufferSize The size of bounce buffer that will be utilized to pack into
    * @return An instance of `ChunkedPack` that the caller must use to finish the operation.
    */
   public ChunkedPack makeChunkedPack(long bounceBufferSize) {
-    return new ChunkedPack(
-      makeChunkedPack(nativeHandle, bounceBufferSize, 0));
+    try {
+      return new ChunkedPack(
+        makeChunkedPack(nativeHandle, bounceBufferSize, 0));
+    } finally {
+      reachabilityFence(this);
+    }
   }
 
   /**
@@ -2599,7 +2738,11 @@ public final class Table implements AutoCloseable {
   public Table explode(int index) {
     assert 0 <= index && index < columns.length : "Column index is out of range";
     assert columns[index].getType().equals(DType.LIST) : "Column to explode must be of type LIST";
-    return fromRowCountAndColumns(explode(nativeHandle, index));
+    try {
+      return fromRowCountAndColumns(explode(nativeHandle, index));
+    } finally {
+      reachabilityFence(this);
+    }
   }
 
   /**
@@ -2641,7 +2784,11 @@ public final class Table implements AutoCloseable {
   public Table explodePosition(int index) {
     assert 0 <= index && index < columns.length : "Column index is out of range";
     assert columns[index].getType().equals(DType.LIST) : "Column to explode must be of type LIST";
-    return fromRowCountAndColumns(explodePosition(nativeHandle, index));
+    try {
+      return fromRowCountAndColumns(explodePosition(nativeHandle, index));
+    } finally {
+      reachabilityFence(this);
+    }
   }
 
   /**
@@ -2684,7 +2831,11 @@ public final class Table implements AutoCloseable {
   public Table explodeOuter(int index) {
     assert 0 <= index && index < columns.length : "Column index is out of range";
     assert columns[index].getType().equals(DType.LIST) : "Column to explode must be of type LIST";
-    return fromRowCountAndColumns(explodeOuter(nativeHandle, index));
+    try {
+      return fromRowCountAndColumns(explodeOuter(nativeHandle, index));
+    } finally {
+      reachabilityFence(this);
+    }
   }
 
   /**
@@ -2731,7 +2882,11 @@ public final class Table implements AutoCloseable {
   public Table explodeOuterPosition(int index) {
     assert 0 <= index && index < columns.length : "Column index is out of range";
     assert columns[index].getType().equals(DType.LIST) : "Column to explode must be of type LIST";
-    return fromRowCountAndColumns(explodeOuterPosition(nativeHandle, index));
+    try {
+      return fromRowCountAndColumns(explodeOuterPosition(nativeHandle, index));
+    } finally {
+      reachabilityFence(this);
+    }
   }
 
   /**
@@ -2753,7 +2908,11 @@ public final class Table implements AutoCloseable {
    * @return INT32 column of bit size per row of the table
    */
   public ColumnVector rowBitCount() {
-    return new ColumnVector(rowBitCount(getNativeView()));
+    try {
+      return new ColumnVector(rowBitCount(getNativeView()));
+    } finally {
+      reachabilityFence(this);
+    }
   }
 
   /**
@@ -2787,7 +2946,12 @@ public final class Table implements AutoCloseable {
    */
   public Table gather(ColumnView gatherMap, OutOfBoundsPolicy outOfBoundsPolicy) {
     boolean checkBounds = outOfBoundsPolicy == OutOfBoundsPolicy.NULLIFY;
-    return fromRowCountAndColumns(gather(nativeHandle, gatherMap.getNativeView(), checkBounds));
+    try {
+      return fromRowCountAndColumns(gather(nativeHandle, gatherMap.getNativeView(), checkBounds));
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(gatherMap);
+    }
   }
 
   /**
@@ -2810,7 +2974,13 @@ public final class Table implements AutoCloseable {
    *         target table.
    */
   public Table scatter(ColumnView scatterMap, Table target) {
-    return fromRowCountAndColumns(scatterTable(nativeHandle, scatterMap.getNativeView(), target.getNativeView()));
+    try {
+      return fromRowCountAndColumns(scatterTable(nativeHandle, scatterMap.getNativeView(), target.getNativeView()));
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(scatterMap);
+      reachabilityFence(target);
+    }
   }
 
   /**
@@ -2839,8 +3009,14 @@ public final class Table implements AutoCloseable {
       assert source[i] != null : "Scalar vectors passed in should not contain null";
       srcScalarHandles[i] = source[i].getScalarHandle();
     }
-    return fromRowCountAndColumns(scatterScalars(srcScalarHandles, scatterMap.getNativeView(),
-        target.getNativeView()));
+    try {
+      return fromRowCountAndColumns(scatterScalars(srcScalarHandles, scatterMap.getNativeView(),
+          target.getNativeView()));
+    } finally {
+      reachabilityFence(source);
+      reachabilityFence(scatterMap);
+      reachabilityFence(target);
+    }
   }
 
   static GatherMap[] buildJoinGatherMaps(long[] gatherMapData) {
@@ -2904,12 +3080,20 @@ public final class Table implements AutoCloseable {
     if (leftLength != rightLength) {
       throw new IllegalArgumentException("left and right gather maps must have the same length");
     }
-    long[] gatherMapData = filterJoinGatherMaps(
-        leftGatherMap.getBufferAddress(), leftLength,
-        rightGatherMap.getBufferAddress(), rightLength,
-        leftTable.getNativeView(), rightTable.getNativeView(),
-        condition.getNativeHandle(), joinKind.nativeId);
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData = filterJoinGatherMaps(
+          leftGatherMap.getBufferAddress(), leftLength,
+          rightGatherMap.getBufferAddress(), rightLength,
+          leftTable.getNativeView(), rightTable.getNativeView(),
+          condition.getNativeHandle(), joinKind.nativeId);
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(leftGatherMap);
+      reachabilityFence(rightGatherMap);
+      reachabilityFence(leftTable);
+      reachabilityFence(rightTable);
+      reachabilityFence(condition);
+    }
   }
 
   /**
@@ -2930,9 +3114,14 @@ public final class Table implements AutoCloseable {
       throw new IllegalArgumentException("column count mismatch, this: " + getNumberOfColumns() +
           "rightKeys: " + rightKeys.getNumberOfColumns());
     }
-    long[] gatherMapData =
-        leftJoinGatherMaps(getNativeView(), rightKeys.getNativeView(), compareNullsEqual);
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData =
+          leftJoinGatherMaps(getNativeView(), rightKeys.getNativeView(), compareNullsEqual);
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightKeys);
+    }
   }
 
   /**
@@ -2957,9 +3146,14 @@ public final class Table implements AutoCloseable {
       throw new IllegalArgumentException("Column count mismatch, this: " + getNumberOfColumns() +
           "rightKeys: " + rightKeys.getNumberOfColumns());
     }
-    long[] gatherMapData =
-        leftDistinctJoinGatherMap(getNativeView(), rightKeys.getNativeView(), compareNullsEqual);
-    return buildSingleJoinGatherMap(gatherMapData);
+    try {
+      long[] gatherMapData =
+          leftDistinctJoinGatherMap(getNativeView(), rightKeys.getNativeView(), compareNullsEqual);
+      return buildSingleJoinGatherMap(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightKeys);
+    }
   }
 
   /**
@@ -2984,9 +3178,14 @@ public final class Table implements AutoCloseable {
       throw new IllegalArgumentException("Column count mismatch, this: " + getNumberOfColumns() +
           "rightKeys: " + rightHash.getNumberOfColumns());
     }
-    long[] gatherMapData =
-        leftDistinctHashJoinGatherMap(getNativeView(), rightHash.getNativeView());
-    return buildSingleJoinGatherMap(gatherMapData);
+    try {
+      long[] gatherMapData =
+          leftDistinctHashJoinGatherMap(getNativeView(), rightHash.getNativeView());
+      return buildSingleJoinGatherMap(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightHash);
+    }
   }
 
   /**
@@ -3001,7 +3200,12 @@ public final class Table implements AutoCloseable {
       throw new IllegalArgumentException("column count mismatch, this: " + getNumberOfColumns() +
           "rightKeys: " + rightHash.getNumberOfColumns());
     }
-    return leftJoinRowCount(getNativeView(), rightHash.getNativeView());
+    try {
+      return leftJoinRowCount(getNativeView(), rightHash.getNativeView());
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightHash);
+    }
   }
 
   /**
@@ -3021,8 +3225,13 @@ public final class Table implements AutoCloseable {
       throw new IllegalArgumentException("column count mismatch, this: " + getNumberOfColumns() +
           "rightKeys: " + rightHash.getNumberOfColumns());
     }
-    long[] gatherMapData = leftHashJoinGatherMaps(getNativeView(), rightHash.getNativeView());
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData = leftHashJoinGatherMaps(getNativeView(), rightHash.getNativeView());
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightHash);
+    }
   }
 
   /**
@@ -3050,9 +3259,14 @@ public final class Table implements AutoCloseable {
       throw new IllegalArgumentException("column count mismatch, this: " + getNumberOfColumns() +
           "rightKeys: " + rightHash.getNumberOfColumns());
     }
-    long[] gatherMapData = leftHashJoinGatherMapsWithCount(getNativeView(),
-        rightHash.getNativeView(), outputRowCount);
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData = leftHashJoinGatherMapsWithCount(getNativeView(),
+          rightHash.getNativeView(), outputRowCount);
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightHash);
+    }
   }
 
   /**
@@ -3075,8 +3289,14 @@ public final class Table implements AutoCloseable {
    * @return row count for the join result
    */
   public long conditionalLeftJoinRowCount(Table rightTable, CompiledExpression condition) {
-    return conditionalLeftJoinRowCount(getNativeView(), rightTable.getNativeView(),
-            condition.getNativeHandle());
+    try {
+      return conditionalLeftJoinRowCount(getNativeView(), rightTable.getNativeView(),
+              condition.getNativeHandle());
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightTable);
+      reachabilityFence(condition);
+    }
   }
 
   /**
@@ -3094,10 +3314,16 @@ public final class Table implements AutoCloseable {
    */
   public GatherMap[] conditionalLeftJoinGatherMaps(Table rightTable,
                                                    CompiledExpression condition) {
-    long[] gatherMapData =
-        conditionalLeftJoinGatherMaps(getNativeView(), rightTable.getNativeView(),
-            condition.getNativeHandle());
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData =
+          conditionalLeftJoinGatherMaps(getNativeView(), rightTable.getNativeView(),
+              condition.getNativeHandle());
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightTable);
+      reachabilityFence(condition);
+    }
   }
 
   /**
@@ -3123,10 +3349,16 @@ public final class Table implements AutoCloseable {
   public GatherMap[] conditionalLeftJoinGatherMaps(Table rightTable,
                                                    CompiledExpression condition,
                                                    long outputRowCount) {
-    long[] gatherMapData =
-        conditionalLeftJoinGatherMapsWithCount(getNativeView(), rightTable.getNativeView(),
-            condition.getNativeHandle(), outputRowCount);
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData =
+          conditionalLeftJoinGatherMapsWithCount(getNativeView(), rightTable.getNativeView(),
+              condition.getNativeHandle(), outputRowCount);
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightTable);
+      reachabilityFence(condition);
+    }
   }
 
   /**
@@ -3147,14 +3379,22 @@ public final class Table implements AutoCloseable {
                                                 Table leftConditional, Table rightConditional,
                                                 CompiledExpression condition,
                                                 NullEquality nullEquality) {
-    long[] mixedSizeInfo = mixedLeftJoinSize(
-            leftKeys.getNativeView(), rightKeys.getNativeView(),
-            leftConditional.getNativeView(), rightConditional.getNativeView(),
-            condition.getNativeHandle(), nullEquality == NullEquality.EQUAL);
-    assert mixedSizeInfo.length == 2;
-    long outputRowCount = mixedSizeInfo[0];
-    long matchesColumnHandle = mixedSizeInfo[1];
-    return new MixedJoinSize(outputRowCount, new ColumnVector(matchesColumnHandle));
+    try {
+      long[] mixedSizeInfo = mixedLeftJoinSize(
+              leftKeys.getNativeView(), rightKeys.getNativeView(),
+              leftConditional.getNativeView(), rightConditional.getNativeView(),
+              condition.getNativeHandle(), nullEquality == NullEquality.EQUAL);
+      assert mixedSizeInfo.length == 2;
+      long outputRowCount = mixedSizeInfo[0];
+      long matchesColumnHandle = mixedSizeInfo[1];
+      return new MixedJoinSize(outputRowCount, new ColumnVector(matchesColumnHandle));
+    } finally {
+      reachabilityFence(leftKeys);
+      reachabilityFence(rightKeys);
+      reachabilityFence(leftConditional);
+      reachabilityFence(rightConditional);
+      reachabilityFence(condition);
+    }
   }
 
   /**
@@ -3178,12 +3418,20 @@ public final class Table implements AutoCloseable {
                                                     Table leftConditional, Table rightConditional,
                                                     CompiledExpression condition,
                                                     NullEquality nullEquality) {
-    long[] gatherMapData = mixedLeftJoinGatherMaps(
-            leftKeys.getNativeView(), rightKeys.getNativeView(),
-            leftConditional.getNativeView(), rightConditional.getNativeView(),
-            condition.getNativeHandle(),
-            nullEquality == NullEquality.EQUAL);
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData = mixedLeftJoinGatherMaps(
+              leftKeys.getNativeView(), rightKeys.getNativeView(),
+              leftConditional.getNativeView(), rightConditional.getNativeView(),
+              condition.getNativeHandle(),
+              nullEquality == NullEquality.EQUAL);
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(leftKeys);
+      reachabilityFence(rightKeys);
+      reachabilityFence(leftConditional);
+      reachabilityFence(rightConditional);
+      reachabilityFence(condition);
+    }
   }
 
   /**
@@ -3213,13 +3461,22 @@ public final class Table implements AutoCloseable {
                                                     CompiledExpression condition,
                                                     NullEquality nullEquality,
                                                     MixedJoinSize joinSize) {
-    long[] gatherMapData = mixedLeftJoinGatherMapsWithSize(
-            leftKeys.getNativeView(), rightKeys.getNativeView(),
-            leftConditional.getNativeView(), rightConditional.getNativeView(),
-            condition.getNativeHandle(),
-            nullEquality == NullEquality.EQUAL,
-            joinSize.getOutputRowCount(), joinSize.getMatches().getNativeView());
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData = mixedLeftJoinGatherMapsWithSize(
+              leftKeys.getNativeView(), rightKeys.getNativeView(),
+              leftConditional.getNativeView(), rightConditional.getNativeView(),
+              condition.getNativeHandle(),
+              nullEquality == NullEquality.EQUAL,
+              joinSize.getOutputRowCount(), joinSize.getMatches().getNativeView());
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(leftKeys);
+      reachabilityFence(rightKeys);
+      reachabilityFence(leftConditional);
+      reachabilityFence(rightConditional);
+      reachabilityFence(condition);
+      reachabilityFence(joinSize);
+    }
   }
 
   /**
@@ -3240,9 +3497,14 @@ public final class Table implements AutoCloseable {
       throw new IllegalArgumentException("Column count mismatch, this: " + getNumberOfColumns() +
           "rightKeys: " + rightKeys.getNumberOfColumns());
     }
-    long[] gatherMapData =
-        innerJoinGatherMaps(getNativeView(), rightKeys.getNativeView(), compareNullsEqual);
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData =
+          innerJoinGatherMaps(getNativeView(), rightKeys.getNativeView(), compareNullsEqual);
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightKeys);
+    }
   }
 
   /**
@@ -3264,9 +3526,14 @@ public final class Table implements AutoCloseable {
       throw new IllegalArgumentException("Column count mismatch, this: " + getNumberOfColumns() +
           "rightKeys: " + rightKeys.getNumberOfColumns());
     }
-    long[] gatherMapData =
-        innerDistinctJoinGatherMaps(getNativeView(), rightKeys.getNativeView(), compareNullsEqual);
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData =
+          innerDistinctJoinGatherMaps(getNativeView(), rightKeys.getNativeView(), compareNullsEqual);
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightKeys);
+    }
   }
 
   /**
@@ -3287,9 +3554,14 @@ public final class Table implements AutoCloseable {
       throw new IllegalArgumentException("Column count mismatch, this: " + getNumberOfColumns() +
           "rightKeys: " + rightHash.getNumberOfColumns());
     }
-    long[] gatherMapData =
-        innerDistinctHashJoinGatherMaps(getNativeView(), rightHash.getNativeView());
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData =
+          innerDistinctHashJoinGatherMaps(getNativeView(), rightHash.getNativeView());
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightHash);
+    }
   }
 
   /**
@@ -3319,9 +3591,14 @@ public final class Table implements AutoCloseable {
     if (capacity < 0) {
       throw new IllegalArgumentException("capacity must not be negative: " + capacity);
     }
-    long[] gatherMapData =
-        directInnerJoinGatherMaps(leftKeys.getNativeView(), rightKeys.getNativeView(), capacity);
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData =
+          directInnerJoinGatherMaps(leftKeys.getNativeView(), rightKeys.getNativeView(), capacity);
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(leftKeys);
+      reachabilityFence(rightKeys);
+    }
   }
 
   /**
@@ -3334,7 +3611,12 @@ public final class Table implements AutoCloseable {
       throw new IllegalArgumentException("Column count mismatch, this: " + getNumberOfColumns() +
           "otherKeys: " + otherHash.getNumberOfColumns());
     }
-    return innerJoinRowCount(getNativeView(), otherHash.getNativeView());
+    try {
+      return innerJoinRowCount(getNativeView(), otherHash.getNativeView());
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(otherHash);
+    }
   }
 
   /**
@@ -3354,8 +3636,13 @@ public final class Table implements AutoCloseable {
       throw new IllegalArgumentException("Column count mismatch, this: " + getNumberOfColumns() +
           "rightKeys: " + rightHash.getNumberOfColumns());
     }
-    long[] gatherMapData = innerHashJoinGatherMaps(getNativeView(), rightHash.getNativeView());
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData = innerHashJoinGatherMaps(getNativeView(), rightHash.getNativeView());
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightHash);
+    }
   }
 
   /**
@@ -3383,9 +3670,14 @@ public final class Table implements AutoCloseable {
       throw new IllegalArgumentException("Column count mismatch, this: " + getNumberOfColumns() +
           "rightKeys: " + rightHash.getNumberOfColumns());
     }
-    long[] gatherMapData = innerHashJoinGatherMapsWithCount(getNativeView(),
-        rightHash.getNativeView(), outputRowCount);
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData = innerHashJoinGatherMapsWithCount(getNativeView(),
+          rightHash.getNativeView(), outputRowCount);
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightHash);
+    }
   }
 
   /**
@@ -3409,8 +3701,14 @@ public final class Table implements AutoCloseable {
    */
   public long conditionalInnerJoinRowCount(Table rightTable,
                                            CompiledExpression condition) {
-    return conditionalInnerJoinRowCount(getNativeView(), rightTable.getNativeView(),
-        condition.getNativeHandle());
+    try {
+      return conditionalInnerJoinRowCount(getNativeView(), rightTable.getNativeView(),
+          condition.getNativeHandle());
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightTable);
+      reachabilityFence(condition);
+    }
   }
 
   /**
@@ -3428,10 +3726,16 @@ public final class Table implements AutoCloseable {
    */
   public GatherMap[] conditionalInnerJoinGatherMaps(Table rightTable,
                                                     CompiledExpression condition) {
-    long[] gatherMapData =
-        conditionalInnerJoinGatherMaps(getNativeView(), rightTable.getNativeView(),
-            condition.getNativeHandle());
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData =
+          conditionalInnerJoinGatherMaps(getNativeView(), rightTable.getNativeView(),
+              condition.getNativeHandle());
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightTable);
+      reachabilityFence(condition);
+    }
   }
 
   /**
@@ -3457,10 +3761,16 @@ public final class Table implements AutoCloseable {
   public GatherMap[] conditionalInnerJoinGatherMaps(Table rightTable,
                                                     CompiledExpression condition,
                                                     long outputRowCount) {
-    long[] gatherMapData =
-        conditionalInnerJoinGatherMapsWithCount(getNativeView(), rightTable.getNativeView(),
-            condition.getNativeHandle(), outputRowCount);
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData =
+          conditionalInnerJoinGatherMapsWithCount(getNativeView(), rightTable.getNativeView(),
+              condition.getNativeHandle(), outputRowCount);
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightTable);
+      reachabilityFence(condition);
+    }
   }
 
   /**
@@ -3481,14 +3791,22 @@ public final class Table implements AutoCloseable {
                                                  Table leftConditional, Table rightConditional,
                                                  CompiledExpression condition,
                                                  NullEquality nullEquality) {
-    long[] mixedSizeInfo = mixedInnerJoinSize(
-        leftKeys.getNativeView(), rightKeys.getNativeView(),
-        leftConditional.getNativeView(), rightConditional.getNativeView(),
-        condition.getNativeHandle(), nullEquality == NullEquality.EQUAL);
-    assert mixedSizeInfo.length == 2;
-    long outputRowCount = mixedSizeInfo[0];
-    long matchesColumnHandle = mixedSizeInfo[1];
-    return new MixedJoinSize(outputRowCount, new ColumnVector(matchesColumnHandle));
+    try {
+      long[] mixedSizeInfo = mixedInnerJoinSize(
+          leftKeys.getNativeView(), rightKeys.getNativeView(),
+          leftConditional.getNativeView(), rightConditional.getNativeView(),
+          condition.getNativeHandle(), nullEquality == NullEquality.EQUAL);
+      assert mixedSizeInfo.length == 2;
+      long outputRowCount = mixedSizeInfo[0];
+      long matchesColumnHandle = mixedSizeInfo[1];
+      return new MixedJoinSize(outputRowCount, new ColumnVector(matchesColumnHandle));
+    } finally {
+      reachabilityFence(leftKeys);
+      reachabilityFence(rightKeys);
+      reachabilityFence(leftConditional);
+      reachabilityFence(rightConditional);
+      reachabilityFence(condition);
+    }
   }
 
   /**
@@ -3512,12 +3830,20 @@ public final class Table implements AutoCloseable {
                                                      Table leftConditional, Table rightConditional,
                                                      CompiledExpression condition,
                                                      NullEquality nullEquality) {
-    long[] gatherMapData = mixedInnerJoinGatherMaps(
-        leftKeys.getNativeView(), rightKeys.getNativeView(),
-        leftConditional.getNativeView(), rightConditional.getNativeView(),
-        condition.getNativeHandle(),
-        nullEquality == NullEquality.EQUAL);
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData = mixedInnerJoinGatherMaps(
+          leftKeys.getNativeView(), rightKeys.getNativeView(),
+          leftConditional.getNativeView(), rightConditional.getNativeView(),
+          condition.getNativeHandle(),
+          nullEquality == NullEquality.EQUAL);
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(leftKeys);
+      reachabilityFence(rightKeys);
+      reachabilityFence(leftConditional);
+      reachabilityFence(rightConditional);
+      reachabilityFence(condition);
+    }
   }
 
   /**
@@ -3547,13 +3873,22 @@ public final class Table implements AutoCloseable {
                                                      CompiledExpression condition,
                                                      NullEquality nullEquality,
                                                      MixedJoinSize joinSize) {
-    long[] gatherMapData = mixedInnerJoinGatherMapsWithSize(
-        leftKeys.getNativeView(), rightKeys.getNativeView(),
-        leftConditional.getNativeView(), rightConditional.getNativeView(),
-        condition.getNativeHandle(),
-        nullEquality == NullEquality.EQUAL,
-        joinSize.getOutputRowCount(), joinSize.getMatches().getNativeView());
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData = mixedInnerJoinGatherMapsWithSize(
+          leftKeys.getNativeView(), rightKeys.getNativeView(),
+          leftConditional.getNativeView(), rightConditional.getNativeView(),
+          condition.getNativeHandle(),
+          nullEquality == NullEquality.EQUAL,
+          joinSize.getOutputRowCount(), joinSize.getMatches().getNativeView());
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(leftKeys);
+      reachabilityFence(rightKeys);
+      reachabilityFence(leftConditional);
+      reachabilityFence(rightConditional);
+      reachabilityFence(condition);
+      reachabilityFence(joinSize);
+    }
   }
 
   /**
@@ -3574,9 +3909,14 @@ public final class Table implements AutoCloseable {
       throw new IllegalArgumentException("Column count mismatch, this: " + getNumberOfColumns() +
           "rightKeys: " + rightKeys.getNumberOfColumns());
     }
-    long[] gatherMapData =
-        fullJoinGatherMaps(getNativeView(), rightKeys.getNativeView(), compareNullsEqual);
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData =
+          fullJoinGatherMaps(getNativeView(), rightKeys.getNativeView(), compareNullsEqual);
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightKeys);
+    }
   }
 
   /**
@@ -3594,7 +3934,12 @@ public final class Table implements AutoCloseable {
       throw new IllegalArgumentException("Column count mismatch, this: " + getNumberOfColumns() +
           "rightKeys: " + rightHash.getNumberOfColumns());
     }
-    return fullJoinRowCount(getNativeView(), rightHash.getNativeView());
+    try {
+      return fullJoinRowCount(getNativeView(), rightHash.getNativeView());
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightHash);
+    }
   }
 
   /**
@@ -3614,8 +3959,13 @@ public final class Table implements AutoCloseable {
       throw new IllegalArgumentException("Column count mismatch, this: " + getNumberOfColumns() +
           "rightKeys: " + rightHash.getNumberOfColumns());
     }
-    long[] gatherMapData = fullHashJoinGatherMaps(getNativeView(), rightHash.getNativeView());
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData = fullHashJoinGatherMaps(getNativeView(), rightHash.getNativeView());
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightHash);
+    }
   }
 
   /**
@@ -3642,9 +3992,14 @@ public final class Table implements AutoCloseable {
       throw new IllegalArgumentException("Column count mismatch, this: " + getNumberOfColumns() +
           "rightKeys: " + rightHash.getNumberOfColumns());
     }
-    long[] gatherMapData = fullHashJoinGatherMapsWithCount(getNativeView(),
-        rightHash.getNativeView(), outputRowCount);
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData = fullHashJoinGatherMapsWithCount(getNativeView(),
+          rightHash.getNativeView(), outputRowCount);
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightHash);
+    }
   }
 
   /**
@@ -3675,10 +4030,16 @@ public final class Table implements AutoCloseable {
    */
   public GatherMap[] conditionalFullJoinGatherMaps(Table rightTable,
                                                    CompiledExpression condition) {
-    long[] gatherMapData =
-        conditionalFullJoinGatherMaps(getNativeView(), rightTable.getNativeView(),
-            condition.getNativeHandle());
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData =
+          conditionalFullJoinGatherMaps(getNativeView(), rightTable.getNativeView(),
+              condition.getNativeHandle());
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightTable);
+      reachabilityFence(condition);
+    }
   }
 
   /**
@@ -3702,12 +4063,20 @@ public final class Table implements AutoCloseable {
                                                     Table leftConditional, Table rightConditional,
                                                     CompiledExpression condition,
                                                     NullEquality nullEquality) {
-    long[] gatherMapData = mixedFullJoinGatherMaps(
-            leftKeys.getNativeView(), rightKeys.getNativeView(),
-            leftConditional.getNativeView(), rightConditional.getNativeView(),
-            condition.getNativeHandle(),
-            nullEquality == NullEquality.EQUAL);
-    return buildJoinGatherMaps(gatherMapData);
+    try {
+      long[] gatherMapData = mixedFullJoinGatherMaps(
+              leftKeys.getNativeView(), rightKeys.getNativeView(),
+              leftConditional.getNativeView(), rightConditional.getNativeView(),
+              condition.getNativeHandle(),
+              nullEquality == NullEquality.EQUAL);
+      return buildJoinGatherMaps(gatherMapData);
+    } finally {
+      reachabilityFence(leftKeys);
+      reachabilityFence(rightKeys);
+      reachabilityFence(leftConditional);
+      reachabilityFence(rightConditional);
+      reachabilityFence(condition);
+    }
   }
 
   private static GatherMap buildSingleJoinGatherMap(long[] gatherMapData) {
@@ -3733,9 +4102,14 @@ public final class Table implements AutoCloseable {
       throw new IllegalArgumentException("Column count mismatch, this: " + getNumberOfColumns() +
           "rightKeys: " + rightKeys.getNumberOfColumns());
     }
-    long[] gatherMapData =
-        leftSemiJoinGatherMap(getNativeView(), rightKeys.getNativeView(), compareNullsEqual);
-    return buildSingleJoinGatherMap(gatherMapData);
+    try {
+      long[] gatherMapData =
+          leftSemiJoinGatherMap(getNativeView(), rightKeys.getNativeView(), compareNullsEqual);
+      return buildSingleJoinGatherMap(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightKeys);
+    }
   }
 
   /**
@@ -3753,9 +4127,14 @@ public final class Table implements AutoCloseable {
       throw new IllegalArgumentException("Column count mismatch, this: " + getNumberOfColumns() +
           " rightKeys: " + rightFilter.getNumberOfColumns());
     }
-    long[] gatherMapData =
-        leftSemiFilteredJoinGatherMap(getNativeView(), rightFilter.getNativeView());
-    return buildSingleJoinGatherMap(gatherMapData);
+    try {
+      long[] gatherMapData =
+          leftSemiFilteredJoinGatherMap(getNativeView(), rightFilter.getNativeView());
+      return buildSingleJoinGatherMap(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightFilter);
+    }
   }
 
   /**
@@ -3768,8 +4147,14 @@ public final class Table implements AutoCloseable {
    */
   public long conditionalLeftSemiJoinRowCount(Table rightTable,
                                               CompiledExpression condition) {
-    return conditionalLeftSemiJoinRowCount(getNativeView(), rightTable.getNativeView(),
-        condition.getNativeHandle());
+    try {
+      return conditionalLeftSemiJoinRowCount(getNativeView(), rightTable.getNativeView(),
+          condition.getNativeHandle());
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightTable);
+      reachabilityFence(condition);
+    }
   }
 
   /**
@@ -3785,10 +4170,16 @@ public final class Table implements AutoCloseable {
    */
   public GatherMap conditionalLeftSemiJoinGatherMap(Table rightTable,
                                                     CompiledExpression condition) {
-    long[] gatherMapData =
-        conditionalLeftSemiJoinGatherMap(getNativeView(), rightTable.getNativeView(),
-            condition.getNativeHandle());
-    return buildSingleJoinGatherMap(gatherMapData);
+    try {
+      long[] gatherMapData =
+          conditionalLeftSemiJoinGatherMap(getNativeView(), rightTable.getNativeView(),
+              condition.getNativeHandle());
+      return buildSingleJoinGatherMap(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightTable);
+      reachabilityFence(condition);
+    }
   }
 
   /**
@@ -3810,10 +4201,16 @@ public final class Table implements AutoCloseable {
   public GatherMap conditionalLeftSemiJoinGatherMap(Table rightTable,
                                                     CompiledExpression condition,
                                                     long outputRowCount) {
-    long[] gatherMapData =
-        conditionalLeftSemiJoinGatherMapWithCount(getNativeView(), rightTable.getNativeView(),
-            condition.getNativeHandle(), outputRowCount);
-    return buildSingleJoinGatherMap(gatherMapData);
+    try {
+      long[] gatherMapData =
+          conditionalLeftSemiJoinGatherMapWithCount(getNativeView(), rightTable.getNativeView(),
+              condition.getNativeHandle(), outputRowCount);
+      return buildSingleJoinGatherMap(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightTable);
+      reachabilityFence(condition);
+    }
   }
 
   /**
@@ -3837,12 +4234,20 @@ public final class Table implements AutoCloseable {
                                                      Table leftConditional, Table rightConditional,
                                                      CompiledExpression condition,
                                                      NullEquality nullEquality) {
-    long[] gatherMapData = mixedLeftSemiJoinGatherMap(
-        leftKeys.getNativeView(), rightKeys.getNativeView(),
-        leftConditional.getNativeView(), rightConditional.getNativeView(),
-        condition.getNativeHandle(),
-        nullEquality == NullEquality.EQUAL);
-    return buildSingleJoinGatherMap(gatherMapData);
+    try {
+      long[] gatherMapData = mixedLeftSemiJoinGatherMap(
+          leftKeys.getNativeView(), rightKeys.getNativeView(),
+          leftConditional.getNativeView(), rightConditional.getNativeView(),
+          condition.getNativeHandle(),
+          nullEquality == NullEquality.EQUAL);
+      return buildSingleJoinGatherMap(gatherMapData);
+    } finally {
+      reachabilityFence(leftKeys);
+      reachabilityFence(rightKeys);
+      reachabilityFence(leftConditional);
+      reachabilityFence(rightConditional);
+      reachabilityFence(condition);
+    }
   }
 
   /**
@@ -3861,9 +4266,14 @@ public final class Table implements AutoCloseable {
       throw new IllegalArgumentException("Column count mismatch, this: " + getNumberOfColumns() +
           "rightKeys: " + rightKeys.getNumberOfColumns());
     }
-    long[] gatherMapData =
-        leftAntiJoinGatherMap(getNativeView(), rightKeys.getNativeView(), compareNullsEqual);
-    return buildSingleJoinGatherMap(gatherMapData);
+    try {
+      long[] gatherMapData =
+          leftAntiJoinGatherMap(getNativeView(), rightKeys.getNativeView(), compareNullsEqual);
+      return buildSingleJoinGatherMap(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightKeys);
+    }
   }
 
   /**
@@ -3881,9 +4291,14 @@ public final class Table implements AutoCloseable {
       throw new IllegalArgumentException("Column count mismatch, this: " + getNumberOfColumns() +
           " rightKeys: " + rightFilter.getNumberOfColumns());
     }
-    long[] gatherMapData =
-        leftAntiFilteredJoinGatherMap(getNativeView(), rightFilter.getNativeView());
-    return buildSingleJoinGatherMap(gatherMapData);
+    try {
+      long[] gatherMapData =
+          leftAntiFilteredJoinGatherMap(getNativeView(), rightFilter.getNativeView());
+      return buildSingleJoinGatherMap(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightFilter);
+    }
   }
 
   /**
@@ -3896,8 +4311,14 @@ public final class Table implements AutoCloseable {
    */
   public long conditionalLeftAntiJoinRowCount(Table rightTable,
                                               CompiledExpression condition) {
-    return conditionalLeftAntiJoinRowCount(getNativeView(), rightTable.getNativeView(),
-        condition.getNativeHandle());
+    try {
+      return conditionalLeftAntiJoinRowCount(getNativeView(), rightTable.getNativeView(),
+          condition.getNativeHandle());
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightTable);
+      reachabilityFence(condition);
+    }
   }
 
   /**
@@ -3913,10 +4334,16 @@ public final class Table implements AutoCloseable {
    */
   public GatherMap conditionalLeftAntiJoinGatherMap(Table rightTable,
                                                     CompiledExpression condition) {
-    long[] gatherMapData =
-        conditionalLeftAntiJoinGatherMap(getNativeView(), rightTable.getNativeView(),
-            condition.getNativeHandle());
-    return buildSingleJoinGatherMap(gatherMapData);
+    try {
+      long[] gatherMapData =
+          conditionalLeftAntiJoinGatherMap(getNativeView(), rightTable.getNativeView(),
+              condition.getNativeHandle());
+      return buildSingleJoinGatherMap(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightTable);
+      reachabilityFence(condition);
+    }
   }
 
   /**
@@ -3938,10 +4365,16 @@ public final class Table implements AutoCloseable {
   public GatherMap conditionalLeftAntiJoinGatherMap(Table rightTable,
                                                     CompiledExpression condition,
                                                     long outputRowCount) {
-    long[] gatherMapData =
-        conditionalLeftAntiJoinGatherMapWithCount(getNativeView(), rightTable.getNativeView(),
-            condition.getNativeHandle(), outputRowCount);
-    return buildSingleJoinGatherMap(gatherMapData);
+    try {
+      long[] gatherMapData =
+          conditionalLeftAntiJoinGatherMapWithCount(getNativeView(), rightTable.getNativeView(),
+              condition.getNativeHandle(), outputRowCount);
+      return buildSingleJoinGatherMap(gatherMapData);
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(rightTable);
+      reachabilityFence(condition);
+    }
   }
 
   /**
@@ -3965,12 +4398,20 @@ public final class Table implements AutoCloseable {
                                                      Table leftConditional, Table rightConditional,
                                                      CompiledExpression condition,
                                                      NullEquality nullEquality) {
-    long[] gatherMapData = mixedLeftAntiJoinGatherMap(
-        leftKeys.getNativeView(), rightKeys.getNativeView(),
-        leftConditional.getNativeView(), rightConditional.getNativeView(),
-        condition.getNativeHandle(),
-        nullEquality == NullEquality.EQUAL);
-    return buildSingleJoinGatherMap(gatherMapData);
+    try {
+      long[] gatherMapData = mixedLeftAntiJoinGatherMap(
+          leftKeys.getNativeView(), rightKeys.getNativeView(),
+          leftConditional.getNativeView(), rightConditional.getNativeView(),
+          condition.getNativeHandle(),
+          nullEquality == NullEquality.EQUAL);
+      return buildSingleJoinGatherMap(gatherMapData);
+    } finally {
+      reachabilityFence(leftKeys);
+      reachabilityFence(rightKeys);
+      reachabilityFence(leftConditional);
+      reachabilityFence(rightConditional);
+      reachabilityFence(condition);
+    }
   }
 
   /**
@@ -4046,7 +4487,11 @@ public final class Table implements AutoCloseable {
    * @return Table containing samples
    */
   public Table sample(long n, boolean replacement, long seed) {
-    return fromRowCountAndColumns(sample(nativeHandle, n, replacement, seed));
+    try {
+      return fromRowCountAndColumns(sample(nativeHandle, n, replacement, seed));
+    } finally {
+      reachabilityFence(this);
+    }
   }
 
   /////////////////////////////////////////////////////////////////////////////
@@ -4219,6 +4664,7 @@ public final class Table implements AutoCloseable {
         }
       } finally {
         Aggregation.close(aggOperationInstances);
+        reachabilityFence(operation.table);
       }
     }
 
@@ -4355,6 +4801,8 @@ public final class Table implements AutoCloseable {
         }
       } finally {
         Aggregation.close(aggInstances);
+        reachabilityFence(operation.table);
+        reachabilityFence(windowAggregates);
       }
     }
 
@@ -4580,6 +5028,8 @@ public final class Table implements AutoCloseable {
         }
       } finally {
         Aggregation.close(aggInstances);
+        reachabilityFence(operation.table);
+        reachabilityFence(windowAggregates);
       }
     }
 
@@ -4645,6 +5095,7 @@ public final class Table implements AutoCloseable {
         }
       } finally {
         Aggregation.close(aggOperationInstances);
+        reachabilityFence(operation.table);
       }
     }
 
@@ -4662,15 +5113,19 @@ public final class Table implements AutoCloseable {
         columnIndexes[index] = replacements[index].column;
       }
 
-      return fromRowCountAndColumns(groupByReplaceNulls(
-          operation.table.nativeHandle,
-          operation.indices,
-          columnIndexes,
-          isPreceding,
-          groupByOptions.getIgnoreNullKeys(),
-          groupByOptions.getKeySorted(),
-          groupByOptions.getKeysDescending(),
-          groupByOptions.getKeysNullSmallest()));
+      try {
+        return fromRowCountAndColumns(groupByReplaceNulls(
+            operation.table.nativeHandle,
+            operation.indices,
+            columnIndexes,
+            isPreceding,
+            groupByOptions.getIgnoreNullKeys(),
+            groupByOptions.getKeySorted(),
+            groupByOptions.getKeysDescending(),
+            groupByOptions.getKeysNullSmallest()));
+      } finally {
+        reachabilityFence(operation.table);
+      }
     }
 
     /**
@@ -4718,6 +5173,8 @@ public final class Table implements AutoCloseable {
       ) {
         // take the ownership of the `groups` in ContigSplitGroupByResult
         return ret.releaseGroups();
+      } finally {
+        reachabilityFence(operation.table);
       }
     }
 
@@ -4738,15 +5195,19 @@ public final class Table implements AutoCloseable {
      */
     public ContigSplitGroupByResult contiguousSplitGroupsAndGenUniqKeys() {
       int[] defaultProjectColumnsIndices = null;
-      return Table.contiguousSplitGroups(
-              operation.table.nativeHandle,
-              operation.indices, // keyIndices
-              defaultProjectColumnsIndices,
-              groupByOptions.getIgnoreNullKeys(),
-              groupByOptions.getKeySorted(),
-              groupByOptions.getKeysDescending(),
-              groupByOptions.getKeysNullSmallest(),
-              true); // generate uniq key table
+      try {
+        return Table.contiguousSplitGroups(
+                operation.table.nativeHandle,
+                operation.indices, // keyIndices
+                defaultProjectColumnsIndices,
+                groupByOptions.getIgnoreNullKeys(),
+                groupByOptions.getKeySorted(),
+                groupByOptions.getKeysDescending(),
+                groupByOptions.getKeysNullSmallest(),
+                true); // generate uniq key table
+      } finally {
+        reachabilityFence(operation.table);
+      }
     }
 
     /**
@@ -4772,15 +5233,19 @@ public final class Table implements AutoCloseable {
         throw new IllegalArgumentException("value indices is empty!");
       }
 
-      return Table.contiguousSplitGroups(
-          operation.table.nativeHandle,
-          operation.indices,
-          projectionColumnIndices,
-          groupByOptions.getIgnoreNullKeys(),
-          groupByOptions.getKeySorted(),
-          groupByOptions.getKeysDescending(),
-          groupByOptions.getKeysNullSmallest(),
-          true); // generate uniq key table
+      try {
+        return Table.contiguousSplitGroups(
+            operation.table.nativeHandle,
+            operation.indices,
+            projectionColumnIndices,
+            groupByOptions.getIgnoreNullKeys(),
+            groupByOptions.getKeySorted(),
+            groupByOptions.getKeysDescending(),
+            groupByOptions.getKeysNullSmallest(),
+            true); // generate uniq key table
+      } finally {
+        reachabilityFence(operation.table);
+      }
     }
   }
 
@@ -4828,11 +5293,51 @@ public final class Table implements AutoCloseable {
      */
     public PartitionedTable hashPartition(HashType type, int numberOfPartitions, int seed) {
       int[] partitionOffsets = new int[numberOfPartitions + 1];
-      return new PartitionedTable(fromRowCountAndColumns(Table.hashPartition(
+      try {
+        return new PartitionedTable(fromRowCountAndColumns(Table.hashPartition(
+            operation.table.nativeHandle,
+            operation.indices,
+            type.nativeId,
+            numberOfPartitions,
+            seed,
+            partitionOffsets)), partitionOffsets);
+      } finally {
+        reachabilityFence(operation.table);
+      }
+    }
+
+    /**
+     * Compute a gather map that groups the rows of the table by hash partition, without
+     * materializing the partitioned table. Uses the default MURMUR3 hashing and seed.
+     * @param numberOfPartitions number of partitions to use (must be positive)
+     * @param stable if true, row indices within each partition are in increasing order
+     * @return the gather map and partition offsets
+     */
+    public HashPartitionIndices hashPartitionIndices(int numberOfPartitions, boolean stable) {
+      final int DEFAULT_HASH_SEED = 0;
+      return hashPartitionIndices(HashType.MURMUR3, numberOfPartitions, stable, DEFAULT_HASH_SEED);
+    }
+
+    /**
+     * Compute a gather map that groups the rows of the table by hash partition, without
+     * materializing the partitioned table.
+     * @param type the type of hash to use. Depending on the type of hash different restrictions
+     *             on the hash column(s) may exist. Not all hash functions are guaranteed to work
+     *             besides IDENTITY and MURMUR3.
+     * @param numberOfPartitions number of partitions to use (must be positive)
+     * @param stable if true, row indices within each partition are in increasing order
+     * @param seed the seed value for hashing
+     * @return the gather map and partition offsets
+     */
+    public HashPartitionIndices hashPartitionIndices(HashType type, int numberOfPartitions,
+                                                     boolean stable, int seed) {
+      int[] partitionOffsets = new int[numberOfPartitions + 1];
+      return new HashPartitionIndices(new ColumnVector(Table.hashPartitionIndices(
           operation.table.nativeHandle,
           operation.indices,
           type.nativeId,
           numberOfPartitions,
+          stable,
           seed,
           partitionOffsets)), partitionOffsets);
     }

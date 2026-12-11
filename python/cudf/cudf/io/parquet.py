@@ -1448,10 +1448,10 @@ def _read_parquet(
         if get_option("io.parquet.low_memory"):
             # If filters are used, we can't rely on a RangeIndex
             # (row count may be reduced)
-            allow_range_index = (
-                filters is None
-                and columns is not None
-                and (len(columns) != 0 or PYARROW_GE_26)
+            allow_range_index = filters is None and (
+                len(filepaths_or_buffers) > 1
+                if columns is None
+                else len(columns) != 0 or PYARROW_GE_26
             )
 
             options = (
@@ -1485,13 +1485,24 @@ def _read_parquet(
             column_names = tbl_w_meta.column_names(include_children=False)
             child_names = tbl_w_meta.child_names
             per_file_user_data = tbl_w_meta.per_file_user_data
+            rows_per_file = tbl_w_meta.num_rows_per_source
             concatenated_columns = tbl_w_meta.tbl.release()
 
             # save memory
             del tbl_w_meta
 
             while reader.has_next():
-                columns = reader.read_chunk().tbl.release()
+                chunk = reader.read_chunk()
+                if rows_per_file:
+                    rows_per_file = [
+                        prev + count
+                        for prev, count in zip(
+                            rows_per_file,
+                            chunk.num_rows_per_source,
+                            strict=True,
+                        )
+                    ]
+                columns = chunk.tbl.release()
                 # Iterate in reverse to avoid O(n²) cost from popping
                 for i in range(len(concatenated_columns) - 1, -1, -1):
                     concatenated_columns[i] = plc.concatenate.concatenate(
@@ -1510,6 +1521,7 @@ def _read_parquet(
                 df,
                 column_names,
                 per_file_user_data,
+                rows_per_file,
                 row_groups,
                 filepaths_or_buffers,
                 allow_range_index,
@@ -1563,6 +1575,7 @@ def _read_parquet(
                 df,
                 tbl_w_meta.column_names(include_children=False),
                 tbl_w_meta.per_file_user_data,
+                tbl_w_meta.num_rows_per_source,
                 row_groups,
                 filepaths_or_buffers,
                 allow_range_index,
@@ -2883,10 +2896,48 @@ def _num_rows(
     return num_rows if nrows < 0 else min(num_rows, nrows)
 
 
+def _parquet_file_ranges(descriptors, sources, rows_per_file):
+    if len(descriptors) != len(sources) or not any(
+        d["start"] != 0 or d["step"] != 1 or d["name"] is not None
+        for d in descriptors
+    ):
+        return None
+
+    ranges = [range(d["start"], d["stop"], d["step"]) for d in descriptors]
+    if rows_per_file is None:
+        # Partial reads report only selected rows; empty projections report none.
+        metadata = plc.io.parquet_metadata.read_parquet_metadata(
+            plc.io.SourceInfo(sources)
+        )
+        groups = iter(metadata.rowgroup_metadata())
+        rows_per_file = [
+            sum(g["num_rows"] for g in itertools.islice(groups, n))
+            for n in metadata.num_rowgroups_per_file()
+        ]
+    # Some dataset writers copy the full input range into every fragment.
+    return ranges if [len(r) for r in ranges] == rows_per_file else None
+
+
+def _slice_parquet_ranges(ranges, skip_rows, nrows):
+    selected = []
+    for r in ranges:
+        start = min(skip_rows, len(r))
+        skip_rows -= start
+        part = r[start : start + nrows if nrows >= 0 else None]
+        if part:
+            selected.append(RangeIndex(part))
+        if nrows >= 0:
+            nrows -= len(part)
+        if nrows == 0:
+            break
+    return concat(selected) if selected else RangeIndex(0)
+
+
 def _process_metadata(
     df: DataFrame,
     names: Sequence[Hashable],
     per_file_user_data: list,
+    rows_per_file: list[int],
     row_groups,
     filepaths_or_buffers,
     allow_range_index: bool,
@@ -2896,6 +2947,7 @@ def _process_metadata(
 ) -> DataFrame:
     index_col = None
     is_range_index = True
+    range_descriptors = []
     column_index_type = None
     index_col_names = None
     meta = None
@@ -2908,6 +2960,8 @@ def _process_metadata(
             meta
         )
         is_range_index &= file_is_range_index
+        if file_is_range_index:
+            range_descriptors.append(index_col[0])
 
         if (
             not file_is_range_index
@@ -2948,19 +3002,10 @@ def _process_metadata(
             if not allow_range_index:
                 return df
 
-            if len(per_file_user_data) > 1:
-                # Rows before skip_rows were not read, so the range covers
-                # them too before it is sliced below
-                range_index_meta = {
-                    "kind": "range",
-                    "name": None,
-                    "start": 0,
-                    "stop": skip_rows + len(df),
-                    "step": 1,
-                }
-            else:
-                range_index_meta = index_col[0]
-
+            file_ranges = None
+            combine_ranges = (
+                len(per_file_user_data) > 1 and use_pandas_metadata
+            )
             if row_groups is not None:
                 import pyarrow.parquet as pq
 
@@ -2972,6 +3017,12 @@ def _process_metadata(
                     for s in filepaths_or_buffers
                 ]
 
+                if combine_ranges:
+                    file_ranges = _parquet_file_ranges(
+                        range_descriptors,
+                        filepaths_or_buffers,
+                        [meta.num_rows for meta in per_file_metadata],
+                    )
                 filtered_idx = []
                 for i, file_meta in enumerate(per_file_metadata):
                     row_groups_i = []
@@ -2984,18 +3035,33 @@ def _process_metadata(
                     # Index the selected row groups by their row
                     # positions in the file
                     for rg in row_groups[i]:
-                        filtered_idx.append(
-                            RangeIndex(
-                                start=row_groups_i[rg][0],
-                                stop=row_groups_i[rg][1],
-                            )
+                        lo, hi = row_groups_i[rg]
+                        selected = (
+                            file_ranges[i][lo:hi]
+                            if file_ranges is not None
+                            else range(lo, hi)
                         )
+                        filtered_idx.append(RangeIndex(selected))
 
                 if len(filtered_idx) > 0:
                     idx = concat(filtered_idx)
                 else:
                     idx = Index._from_column(column_empty(0))
+            elif len(per_file_user_data) > 1:
+                if combine_ranges:
+                    file_ranges = _parquet_file_ranges(
+                        range_descriptors,
+                        filepaths_or_buffers,
+                        None
+                        if skip_rows or nrows >= 0 or not any(rows_per_file)
+                        else rows_per_file,
+                    )
+                if file_ranges is None:
+                    idx = RangeIndex(skip_rows, skip_rows + len(df))
+                else:
+                    idx = _slice_parquet_ranges(file_ranges, skip_rows, nrows)
             else:
+                range_index_meta = index_col[0]
                 idx = RangeIndex(
                     start=range_index_meta["start"],
                     stop=range_index_meta["stop"],
@@ -3007,6 +3073,10 @@ def _process_metadata(
                     skip_rows : skip_rows + nrows if nrows > -1 else None
                 ]
 
+            if file_ranges is not None:
+                name = range_descriptors[0]["name"]
+                if all(d["name"] == name for d in range_descriptors):
+                    idx.name = name
             df.index = idx
         elif set(index_col).issubset(names):
             index_data = df[index_col]

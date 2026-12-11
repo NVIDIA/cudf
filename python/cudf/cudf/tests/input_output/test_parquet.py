@@ -6483,3 +6483,66 @@ def test_pyarrow_partition_append_rejects_data_using_existing_index_field(
         10,
         11,
     ]
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("selection", ["all", "window", "row_groups"])
+@pytest.mark.parametrize("columns", [None, []])
+def test_read_multiple_parquet_range_indexes(
+    tmp_path, low_memory, selection, columns
+):
+    first = pd.DataFrame(
+        {"value": [1, 2, 3]}, index=pd.RangeIndex(10, 16, 2, name="rows")
+    )
+    second = pd.DataFrame(
+        {"value": [4, 5]}, index=pd.RangeIndex(30, 26, -2, name="rows")
+    )
+    for label, frame in (("a", first), ("b", second)):
+        cudf.from_pandas(frame).to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            basename_template=label + "-{i}.parquet",
+            row_group_size=1,
+        )
+    expected = pd.concat([first, second])
+    kwargs = {}
+    if selection == "window":
+        kwargs = {"skip_rows": 2, "nrows": 2}
+        expected = expected.iloc[2:4]
+    elif selection == "row_groups":
+        kwargs = {"row_groups": [[2, 0], [1]]}
+        expected = expected.iloc[[2, 0, 4]]
+    if low_memory:
+        kwargs["_chunk_read_limit"] = 1
+    if columns is not None:
+        expected = expected[columns]
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(
+            sorted(tmp_path.glob("*.parquet")), columns=columns, **kwargs
+        )
+    if columns == []:
+        if PYARROW_GE_26:
+            assert result.shape == expected.shape
+            pd.testing.assert_index_equal(
+                result.to_pandas().index, expected.index, exact="equiv"
+            )
+        else:
+            assert result.shape == (0, 0)
+    else:
+        pd.testing.assert_frame_equal(result.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_read_dataset_ignores_copied_full_range_metadata(tmp_path, low_memory):
+    frame = pd.DataFrame(
+        {"value": [0, 1, 2, 3]}, index=pd.RangeIndex(10, 14, name="rows")
+    )
+    table = pa.Table.from_pandas(frame)
+    paths = [tmp_path / "a.parquet", tmp_path / "b.parquet"]
+    pq.write_table(table.slice(0, 2), paths[0])
+    pq.write_table(table.slice(2, 2), paths[1])
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(paths)
+    pd.testing.assert_frame_equal(
+        result.to_pandas(), frame.reset_index(drop=True)
+    )

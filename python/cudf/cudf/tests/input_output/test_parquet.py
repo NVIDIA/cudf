@@ -6680,3 +6680,40 @@ def test_pyarrow_append_rejects_incompatible_metadata_range_layout(
     with pytest.raises(ValueError, match="metadata-only RangeIndex"):
         frame.to_parquet(tmp_path, engine="pyarrow", **kwargs)
     assert {p: p.read_bytes() for p in tmp_path.rglob("*.parquet")} == original
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_pyarrow_local_range_dataset_works_without_fsspec(
+    tmp_path, monkeypatch, relative
+):
+    import builtins
+
+    monkeypatch.chdir(tmp_path)
+    path = "data" if relative else str(tmp_path / "data")
+    frame = cudf.DataFrame(
+        {"v": [1, 2]}, index=cudf.RangeIndex(10, 14, 2, name="rows")
+    )
+    append = cudf.DataFrame(
+        {"v": [3, 4, 5, 6]}, index=cudf.RangeIndex(20, 28, 2, name="rows")
+    )
+    original_import = builtins.__import__
+
+    def without_fsspec(name, *args, **kwargs):
+        if name == "fsspec" or name.startswith("fsspec."):
+            raise ModuleNotFoundError(name)
+        return original_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "__import__", without_fsspec)
+        for batch, label in [(frame, "a"), (append, "b")]:
+            batch.to_parquet(
+                path,
+                engine="pyarrow",
+                basename_template=label + "-{i}.parquet",
+                max_rows_per_file=2,
+                row_group_size=2,
+            )
+    parts = sorted((tmp_path / "data").glob("*.parquet"))
+    assert [
+        pq.ParquetFile(p).read().to_pandas().index.tolist() for p in parts
+    ] == [[10, 12], [20, 22], [24, 26]]

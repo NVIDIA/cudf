@@ -282,10 +282,11 @@ index : bool, default None
     when ``max_rows_per_file`` splits a frame across files. Use ``index=True``
     to request a physical RangeIndex for projection. The writer chooses the
     first unused name ``__index_level_0__``, ``__index_level_1__``, and so on.
-    Appends retain the existing layout and require read access to the
-    Parquet schema. When appending to a metadata-only dataset, size-split
-    fragments store their own ranges. To switch to a partitioned or physical
-    index layout, write a new dataset.
+    To retain the existing layout, the append identity needs permission to
+    discover a fragment and read its Parquet schema (stored in the footer).
+    When appending to a metadata-only dataset, size-split fragments store their
+    own ranges. To switch to a partitioned or physical index layout, write a
+    new dataset.
 partition_cols : list, optional, default None
     Column names by which to partition the dataset
     Columns are partitioned in the order they are given.

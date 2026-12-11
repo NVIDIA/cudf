@@ -3760,6 +3760,14 @@ class DatetimeIndex(Index):
         # just make sure we handle np.datetime64 arrays
         # and then just dispatch upstream
         was_pd_index = isinstance(data, pd.DatetimeIndex)
+        # An existing index already validated its calendar offset. Its
+        # unequal month lengths cannot be checked as fixed nanosecond steps.
+        source_freq = (
+            data.freq
+            if isinstance(data, type(self))
+            and (dtype is None or dtype == data.dtype)
+            else no_default
+        )
 
         if tz is not no_default and tz is not None:
             raise NotImplementedError("tz is not yet supported")
@@ -3839,7 +3847,8 @@ class DatetimeIndex(Index):
             self._freq = freq
         else:
             self._freq = _validate_freq(freq)
-            self._validate_freq_against_data(self._freq)
+            if self._freq != source_freq:
+                self._validate_freq_against_data(self._freq)
         for keyword, value in (
             ("dayfirst", dayfirst),
             ("yearfirst", yearfirst),

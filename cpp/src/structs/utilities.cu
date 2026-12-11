@@ -501,7 +501,7 @@ std::unique_ptr<column> superimpose_and_sanitize_nulls_impl(bitmask_type const* 
     input = superimpose_nulls(null_mask, mask_offset, null_count, std::move(input), stream, mr);
   }
 
-  nvtxRangePushA("purging");
+  cudf::scoped_range purging{"purging"};
   if (auto const input_view = input->view();
       cudf::detail::has_nonempty_nulls(input_view, stream, mr.as_temporary())) {
     // We can't call `purge_nonempty_nulls` for individual child column(s) that need to be
@@ -511,8 +511,6 @@ std::unique_ptr<column> superimpose_and_sanitize_nulls_impl(bitmask_type const* 
     // also different from the parent column, causing data corruption.
     return cudf::detail::purge_nonempty_nulls(input_view, stream, mr);
   }
-  nvtxRangePop();
-
   return std::move(input);
 }
 }  // namespace

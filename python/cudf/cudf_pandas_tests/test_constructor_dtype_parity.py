@@ -192,11 +192,14 @@ def test_frame_projection_skips_non_native_series(
         pd.RangeIndex(6, 10, 2, name="rows"),
         pd.Index([9, 3], name="rows"),
         pd.Index([9, 3]),
+        pd.Index([True, False], name="rows"),
     ],
 )
 def test_from_arrow_numeric_index_metadata(index, monkeypatch):
     with disable_module_accelerator():
-        source = pd.DataFrame({"value": [1.5, 2.5]}, index=index)
+        source = pd.DataFrame(
+            {"value": [1.5, 2.5], "flag": [True, False]}, index=index
+        )
         source.columns.name = "columns"
         table = pa.Table.from_pandas(source)
         expected = pd.DataFrame.from_arrow(data=table)
@@ -212,6 +215,8 @@ def test_from_arrow_numeric_index_metadata(index, monkeypatch):
     "source",
     [
         pd.DataFrame({"a": pd.array([1, None], dtype="Int64")}),
+        pd.DataFrame({"a": pd.array([True, False], dtype="boolean")}),
+        pd.DataFrame({"a": pd.array([True, None], dtype="boolean")}),
         pd.DataFrame({4: [1, 2]}),
     ],
 )

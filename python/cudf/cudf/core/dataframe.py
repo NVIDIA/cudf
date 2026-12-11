@@ -698,8 +698,26 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
                     row, name, value
                 )
             indexing_utils.warn_at_expansion(frame, staged)
-            with indexing_utils._skip_delivered_deprecations(staged):
-                self._set_expanding_value(row, name, value)
+            while True:
+                candidate = frame.copy(deep=False)
+                with (
+                    indexing_utils._skip_delivered_deprecations(staged),
+                    indexing_utils._defer_pandas_31_deprecations() as pending,
+                ):
+                    type(self)(candidate)._set_expanding_value(
+                        row, name, value
+                    )
+                if not pending:
+                    frame._data, frame._index = (
+                        candidate._data,
+                        candidate._index,
+                    )
+                    break
+                # A warning hook can change another column or the index.
+                # Rebuild from the live frame after delivering new warnings.
+                for message in pending:
+                    indexing_utils._warn_pandas_31_deprecation(message)
+                staged.extend(pending)
         else:
             self._set_expanding_value(row, name, value)
 

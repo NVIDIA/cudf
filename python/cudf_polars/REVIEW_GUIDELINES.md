@@ -166,10 +166,30 @@ table = chunk.make_available_and_spill(br, allow_overbooking=True)
 
 # Good
 with opaque_memory_usage(
-    await reserve_memory(context, size=input_bytes, net_memory_delta=0)
+    await reserve_memory(
+        context,
+        size=input_bytes,
+        net_memory_delta=0,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.EVALUATE_CHUNK
+        ),
+    )
 ):
     df = await ir_context.to_thread(ir.do_evaluate, *args, *dfs, context=ir_context)
 ```
+
+### Attribute reservations to the actor and site
+
+Get the token from the actor-bound `IRExecutionContext` (the one returned by
+`actor_scope.require_ir_context()`). Call `ir_context.maybe_reservation_context(site)`
+with the [`ReservationSite`](cudf_polars/quent/_reservation_sites.py) that describes
+the operation. Pass the result explicitly as `reservation_context`, even when it
+is `None` because Quent tracing is off. If a helper has no `IRExecutionContext`,
+pass the token from its caller and forward it to the reservation API.
+
+For data-channel sends, use `ir_context.channel_reservation_context()`. It selects
+`ReservationSite.CHANNEL_BUFFER` so a later spill is attributed to the sender,
+separately from the reservation that produced or reloaded the chunk.
 
 ### Do not defeat spilling
 

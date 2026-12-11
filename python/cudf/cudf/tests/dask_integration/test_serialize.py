@@ -415,6 +415,19 @@ def test_serialize_selected_resampler(selection, legacy):
         assert restored.sum().index.freq == child.sum().index.freq
 
 
+def test_select_column_after_resampler_deserialization():
+    frame = cudf.DataFrame(
+        {"when": cudf.to_datetime(["2025-01-01", "2025-01-03"]), "x": [1, 3]}
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        resampler = frame.resample("D", on="when")
+        header, frames = resampler.device_serialize()
+        header = msgpack.loads(msgpack.dumps(header), use_list=False)
+        restored = type(resampler).device_deserialize(header, frames)
+        assert restored["x"].sum().equals(resampler["x"].sum())
+        assert restored.sum().equals(resampler.sum())
+
+
 def test_serialize_string_check_buffer_sizes():
     df = cudf.DataFrame({"a": ["a", "b", "cd", None]})
     expect = df.memory_usage(deep=True).loc["a"]

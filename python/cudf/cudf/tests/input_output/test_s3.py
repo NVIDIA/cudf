@@ -234,8 +234,9 @@ def test_csv_categories_from_rerouted_file(
     not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
 )
 @pytest.mark.parametrize("supports_fallocate", [False, True])
+@pytest.mark.parametrize("grows", [False, True])
 def test_csv_spools_large_rerouted_prefix(
-    s3_bucket_public, tmp_path, monkeypatch, supports_fallocate
+    s3_bucket_public, tmp_path, monkeypatch, supports_fallocate, grows
 ):
     import errno
     import os
@@ -257,6 +258,8 @@ def test_csv_spools_large_rerouted_prefix(
     second = first.replace(b"100,1.2-", b"901,9.2-").replace(
         b"200,001", b"902,009"
     )
+    if grows:
+        second += b"500,003\n"
     s3_bucket_public.put_object(Key=name, Body=first)
     monkeypatch.setenv("LIBCUDF_MMAP_ENABLED", "OFF")
     monkeypatch.setenv("LIBCUDF_IO_REROUTE_LOCAL_DIR_PATTERN", str(tmp_path))
@@ -294,8 +297,53 @@ def test_csv_spools_large_rerouted_prefix(
         expected = cudf.read_csv(BytesIO(second), **options)
         monkeypatch.setattr(tempfile, "TemporaryFile", open_scratch)
         monkeypatch.setattr(plc.io.csv, "read_csv", replace_after_probe)
-        actual = cudf.read_csv(path, **options)
-    assert_eq(expected, actual)
+        if grows:
+            with pytest.raises(OSError, match="CSV source size changed"):
+                cudf.read_csv(path, **options)
+        else:
+            assert_eq(expected, cudf.read_csv(path, **options))
+    assert len(files) == 1
+    assert files[0].closed
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+def test_csv_spools_unlimited_rerouted_skiprows(
+    s3_bucket_public, tmp_path, monkeypatch
+):
+    import tempfile
+
+    name = "full.csv"
+    path = tmp_path / name
+    path.write_bytes(b"local file")
+    skiprows = 120_000
+    data = b"999,skipped\n" * skiprows + b"1,001\n2,1.2-\n"
+    s3_bucket_public.put_object(Key=name, Body=data)
+    monkeypatch.setenv("LIBCUDF_MMAP_ENABLED", "OFF")
+    monkeypatch.setenv("LIBCUDF_IO_REROUTE_LOCAL_DIR_PATTERN", str(tmp_path))
+    monkeypatch.setenv(
+        "LIBCUDF_IO_REROUTE_REMOTE_DIR_PATTERN",
+        f"s3://{s3_bucket_public.name}",
+    )
+    options = {
+        "header": None,
+        "dtype": [int, "category"],
+        "skiprows": skiprows,
+    }
+    files = []
+    temporary = tempfile.TemporaryFile
+
+    def open_scratch(**kwargs):
+        file = temporary(**kwargs)
+        if kwargs.get("buffering") == 0:
+            files.append(file)
+        return file
+
+    with cudf.option_context("mode.pandas_compatible", True):
+        expected = cudf.read_csv(BytesIO(data), **options)
+        monkeypatch.setattr(tempfile, "TemporaryFile", open_scratch)
+        assert_eq(expected, cudf.read_csv(path, **options))
     assert len(files) == 1
     assert files[0].closed
 

@@ -11,6 +11,7 @@ from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from subprocess import TimeoutExpired
 from unittest.mock import Mock, call, patch
+from urllib.parse import parse_qs, urlsplit
 
 from triage import (
     apply_triage_duty,
@@ -335,14 +336,27 @@ class RoutingEvidenceTests(unittest.TestCase):
             {"expert", "other"},
         )
         self.assertFalse(unavailable)
-        self.assertEqual(search.get.call_count, 2)
-        self.assertTrue(
-            all(
-                call.args[0].startswith("search/issues?")
-                for call in search.get.call_args_list
-            )
+        urls = [
+            urlsplit(request.args[0]) for request in search.get.call_args_list
+        ]
+        self.assertEqual([url.path for url in urls], ["search/issues"] * 2)
+        self.assertEqual(
+            [parse_qs(url.query)["q"][0] for url in urls],
+            [
+                f'repo:{REPOSITORY} is:pr is:merged merged:2026-05-15..2026-11-11 "{term}" in:title,body'
+                for term in ("columnview", "getdata")
+            ],
         )
-        self.assertEqual(github.get.call_count, 4)
+        endpoint = f"repos/{REPOSITORY}/pulls"
+        self.assertEqual(
+            github.get.call_args_list,
+            [
+                call(f"{endpoint}/2", timeout=6),
+                call(f"{endpoint}/1", timeout=6),
+                call(f"{endpoint}/1/files?per_page=30", timeout=6),
+                call(f"{endpoint}/1/reviews?per_page=100", timeout=6),
+            ],
+        )
         self.assertEqual(
             (match["login"], match["number"], match["role"]),
             ("expert", 1, "reviewed"),
@@ -507,7 +521,7 @@ class DiagnosticsTests(unittest.TestCase):
         )
         self.assertNotIn("private-", output.getvalue())
 
-    def test_diagnostic_mode_only_reads_quota_and_never_posts(self):
+    def test_quota_only_succeeds_when_only_core_quota_is_available(self):
         quota = {"limit": 30, "remaining": 15, "used": 15, "reset": 1797000000}
         core_quota = {**quota, "limit": 5000}
         output = io.StringIO()
@@ -527,7 +541,7 @@ class DiagnosticsTests(unittest.TestCase):
                     "search": "unused",
                 }
             }
-            search_github.get.return_value = {"resources": {"search": quota}}
+            search_github.get.side_effect = RuntimeError("HTTP 403")
             stack.enter_context(
                 patch("sys.argv", ["triage.py", "--diagnostics"])
             )
@@ -542,8 +556,11 @@ class DiagnosticsTests(unittest.TestCase):
         github.get.assert_called_once_with("rate_limit", timeout=10)
         search_github.get.assert_called_once_with("rate_limit", timeout=10)
         self.assertEqual(
-            json.loads(output.getvalue()),
-            {"triage_quota": {"core": core_quota, "search": quota}},
+            [json.loads(line) for line in output.getvalue().splitlines()],
+            [
+                {"triage_quota_error": "http_403", "credential": "workflow"},
+                {"triage_quota": {"core": core_quota}},
+            ],
         )
 
     def test_replay_uses_search_after_workflow_quota_fails(self):
@@ -595,9 +612,29 @@ class DiagnosticsTests(unittest.TestCase):
             main()
 
         post.assert_not_called()
-        self.assertEqual(search.get.call_count, 3)
-        self.assertTrue(
-            search.get.call_args_list[1].args[0].startswith("search/issues?")
+        self.assertEqual(
+            github.get.call_args_list,
+            [
+                call("rate_limit", timeout=10),
+                call(f"repos/{REPOSITORY}/issues/42", timeout=30),
+                call(
+                    "orgs/NVIDIA/teams/cudf-cpp-codeowners/members?per_page=100",
+                    paginate=True,
+                    timeout=30,
+                ),
+                call("rate_limit", timeout=10),
+            ],
+        )
+        before, query, after = search.get.call_args_list
+        self.assertEqual(before, call("rate_limit", timeout=10))
+        self.assertEqual(after, before)
+        url = urlsplit(query.args[0])
+        self.assertEqual(url.path, "search/issues")
+        self.assertEqual(
+            parse_qs(url.query)["q"],
+            [
+                f'repo:{REPOSITORY} is:pr is:merged merged:2026-06-14..2026-12-11 "direct_inner_join" in:title,body'
+            ],
         )
         failure = {"triage_quota_error": "http_403", "credential": "workflow"}
         available = {"triage_quota": {"core": core}}

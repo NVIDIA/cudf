@@ -559,9 +559,9 @@ def main():
             )
         if args.probe_issue is not None and args.probe_issue < 1:
             parser.error("--probe-issue must be a positive issue number")
-        quota_available = log_quota(github, search_github=search_github)
+        core_quota_available = log_quota(github, search_github=search_github)
         if args.probe_issue is None:
-            if not quota_available:
+            if not core_quota_available:
                 raise SystemExit(1)
             return
         numbers = [args.probe_issue]

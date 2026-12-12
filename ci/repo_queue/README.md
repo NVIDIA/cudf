@@ -469,7 +469,8 @@ responses, or credentials. For a read-only check using the same credentials,
 manually run the issue triage workflow from the default branch. Leave the
 optional issue number blank for quotas only, or pass an open issue number to
 replay its lookups even if a quota check fails. Quota errors identify the
-credential, and available counters are still reported. The manual check does
+credential, and available counters are still reported. A quota-only check
+succeeds when core counters are available. The manual check does
 not load the Slack token or send a DM. Quota reset times are Unix timestamps.
 
 ## Repository-wide PR trial

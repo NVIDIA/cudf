@@ -113,7 +113,7 @@ def log_quota(github, *, search_github=None):
             )
     if quota:
         print(json.dumps({"triage_quota": quota}))
-    return len(quota) == 2
+    return "core" in quota
 
 
 class RoutingEvidence:

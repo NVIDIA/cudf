@@ -502,12 +502,8 @@ std::vector<size_type> batch_count_set_bits(host_span<bitmask_type const* const>
     std::any_of(bitmasks.begin(), bitmasks.end(), [](auto p) { return p != nullptr; });
   if (!has_bitmask) { return output; }
 
-  // Keep the copy source alive in stream order, including when a later allocation throws.
-  auto h_bitmasks =
-    cudf::detail::make_pinned_vector_async<bitmask_type const*>(num_bitmasks, stream);
-  std::copy(bitmasks.begin(), bitmasks.end(), h_bitmasks.begin());
   auto const tmp_mr     = mr.get_temporary_mr();
-  auto const d_bitmasks = cudf::detail::make_device_buffer_async(h_bitmasks, stream, tmp_mr);
+  auto const d_bitmasks = cudf::detail::make_device_buffer(bitmasks, stream, tmp_mr);
   auto const num_words  = num_bitmask_words(num_bits_to_count);
   auto d_non_zero_count =
     cudf::detail::make_zeroed_device_buffer_async<size_type>(num_bitmasks, stream, tmp_mr);

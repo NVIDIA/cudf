@@ -1445,7 +1445,7 @@ TEST_F(FromArrowDeviceTest, UnknownNullCountInvalidRange)
 
   auto constexpr max_offset = std::numeric_limits<int64_t>::max();
   for (auto const& [offset, length] :
-       {std::pair<int64_t, int64_t>{-1, 1}, {0, -1}, {max_offset, 1}, {max_offset, max_offset}}) {
+       {std::pair<int64_t, int64_t>{-1, 1}, {0, -1}, {max_offset, 1}, {max_offset, 0}}) {
     SCOPED_TRACE(offset);
     SCOPED_TRACE(length);
     input.array.offset = offset;

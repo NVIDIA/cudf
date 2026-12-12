@@ -194,6 +194,23 @@ def test_reset_updates_executor_options(reset_engine: DaskEngine) -> None:
     assert isinstance(opts["dask_context"], DaskContext)
 
 
+def test_reset_rejected_options_leave_engine_unchanged(
+    reset_engine: DaskEngine, clean_rapidsmpf_env: pytest.MonkeyPatch
+) -> None:
+    """A ``_reset`` that rejects the rapidsmpf options changes nothing."""
+    config_before = dict(reset_engine.config)
+    options_before = reset_engine.rapidsmpf_options.get_strings()
+    clean_rapidsmpf_env.setenv("RAPIDSMPF_NOT_A_REAL_OPTION", "x")
+    clean_rapidsmpf_env.setenv("CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE", "raise")
+
+    with pytest.raises(ValueError, match="RAPIDSMPF_NOT_A_REAL_OPTION"):
+        reset_engine._reset(engine_options={"allow_gpu_sharing": False})
+
+    assert reset_engine._allow_gpu_sharing is True
+    assert reset_engine.config == config_before
+    assert reset_engine.rapidsmpf_options.get_strings() == options_before
+
+
 def test_reset_collects_after_options_change(reset_engine: DaskEngine) -> None:
     """The engine still drives a real query after ``_reset``."""
     reset_engine._reset(executor_options={"max_rows_per_partition": 3})

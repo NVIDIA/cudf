@@ -823,7 +823,11 @@ class RunConfig:
             "timestamp": self.timestamp,
             "command_line": self.command_line,
             "streaming_options": {
-                "rapidsmpf": opts.to_rapidsmpf_options().get_strings(),
+                # Record the options without applying unknown_rapidsmpf_env_mode,
+                # so a finished run always gets its report.
+                "rapidsmpf": opts.to_rapidsmpf_options(
+                    unknown_rapidsmpf_env_mode="forward"
+                ).get_strings(),
                 "executor": opts.to_executor_options(),
                 "engine": {k: str(v) for k, v in opts.to_engine_options().items()},
             },

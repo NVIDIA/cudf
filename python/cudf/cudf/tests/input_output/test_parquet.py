@@ -6081,75 +6081,62 @@ def test_pyarrow_empty_columns_dataset_option_preserves_file(tmp_path, buffer):
     ) == b"existing"
 
 
-@pytest.mark.parametrize(
-    "writer_options", [{}, {"basename_template": "part-{i}.parquet"}]
-)
-def test_pyarrow_empty_columns_partition_by_named_rangeindex(
-    tmp_path, writer_options
-):
-    frame = pd.DataFrame(index=pd.RangeIndex(10, 25, 5, name="row"))
-    path = tmp_path / "dataset"
-    with cudf.option_context("mode.pandas_compatible", True):
-        actual = cudf.from_pandas(frame)
-        actual.to_parquet(
-            path, engine="pyarrow", partition_cols=["row"], **writer_options
-        )
-        with pytest.raises(KeyError, match="row"):
-            actual.to_parquet(
-                tmp_path / "without-index",
-                engine="pyarrow",
-                index=False,
-                partition_cols=["row"],
-                **writer_options,
-            )
-    parts = sorted(path.glob("row=*/*.parquet"))
-    assert [part.parent.name for part in parts] == [
-        f"row={i}" for i in frame.index
-    ]
-    if writer_options:
-        assert all(part.name == "part-0.parquet" for part in parts)
-    reference = tmp_path / "reference"
-    pq.write_to_dataset(
-        pa.Table.from_pandas(frame, preserve_index=True),
-        reference,
-        partition_cols=["row"],
-        **writer_options,
-    )
-    assert pq.read_table(path).equals(
-        pq.read_table(reference), check_metadata=True
-    )
-
-
+@pytest.mark.parametrize("field", ["row", "__index_level_0__"])
 @pytest.mark.parametrize(
     "argument", ["partition_cols", "partitioning", "hive"]
 )
-def test_pyarrow_empty_named_range_partition_by_legacy_field(
-    tmp_path, argument
+def test_pyarrow_rejects_partitioning_all_index_fields(
+    tmp_path, field, argument
 ):
     import pyarrow.dataset as ds
 
-    field = "__index_level_0__"
     if argument == "hive":
         options = {
             "partitioning": ds.partitioning(
-                pa.schema([(field, pa.int64())]), flavor="hive"
+                pa.schema([(field, pa.int64()), ("absent", pa.int64())]),
+                flavor="hive",
             )
         }
     elif argument == "partitioning":
         options = {"partitioning": [field], "partitioning_flavor": "hive"}
     else:
         options = {"partition_cols": [field]}
+    path = tmp_path / "dataset"
+    old = path / f"{field}=10" / "previous.parquet"
+    old.parent.mkdir(parents=True)
+    pq.write_table(pa.table({"v": [8]}), old)
+    original = old.read_bytes()
     with cudf.option_context("mode.pandas_compatible", True):
         frame = cudf.DataFrame(index=cudf.RangeIndex(10, 25, 5, name="row"))
-        frame.to_parquet(
-            tmp_path,
-            engine="pyarrow",
-            basename_template="part-{i}.parquet",
-            **options,
+        with pytest.raises(
+            ValueError, match="at least one non-partition field"
+        ):
+            frame.to_parquet(
+                path,
+                engine="pyarrow",
+                existing_data_behavior="delete_matching",
+                **options,
+            )
+        assert list(path.rglob("*.parquet")) == [old]
+        assert old.read_bytes() == original
+        frame.head(0).to_parquet(
+            tmp_path / "empty", engine="pyarrow", **options
         )
-    assert sorted(
-        p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*.parquet")
-    ) == [f"{field}={value}/part-0.parquet" for value in (10, 15, 20)]
+        assert not list((tmp_path / "empty").rglob("*.parquet"))
+        if argument == "partition_cols":
+            with pytest.raises(KeyError):
+                frame.to_parquet(
+                    tmp_path / "without-index",
+                    engine="pyarrow",
+                    index=False,
+                    **options,
+                )
+            with pytest.raises(KeyError):
+                frame.to_parquet(
+                    tmp_path / "invalid",
+                    engine="pyarrow",
+                    partition_cols=[field, "absent"],
+                )
 
 
 @pytest.mark.parametrize("partition_spec", ["columns", "arrow"])
@@ -6172,6 +6159,10 @@ def test_pyarrow_empty_columns_write_named_partition(tmp_path, partition_spec):
     )
     with cudf.option_context("mode.pandas_compatible", True):
         cudf.from_pandas(frame).to_parquet(path, engine="pyarrow", **kwargs)
+    assert sum(
+        pq.ParquetFile(fragment).metadata.num_rows
+        for fragment in path.rglob("*.parquet")
+    ) == len(rows)
     table = pq.read_table(path)
     assert (
         sorted(
@@ -6459,6 +6450,17 @@ def test_pyarrow_unnamed_index_only_partition_field(tmp_path, compatible, key):
                     tmp_path, partitioning=partitioning, **options
                 )
             assert list(tmp_path.rglob("*.parquet")) == [file]
+            assert file.read_bytes() == before
+            return
+        if compatible:
+            (file,) = partition.glob("*.parquet")
+            before = file.read_bytes()
+            with pytest.raises(
+                ValueError, match="at least one non-partition field"
+            ):
+                incoming.to_parquet(
+                    tmp_path, partitioning=partitioning, **options
+                )
             assert file.read_bytes() == before
             return
         incoming.to_parquet(tmp_path, partitioning=partitioning, **options)

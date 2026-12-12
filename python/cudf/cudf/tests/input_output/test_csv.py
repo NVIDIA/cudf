@@ -1948,12 +1948,29 @@ def test_csv_writer_rejects_ambiguous_unquoted_header(
         )
 
 
-def test_csv_writer_unquoted_header_with_harmless_terminator_prefix():
-    frame = cudf.DataFrame({"left<": ["value"]})
-    assert (
-        frame.to_csv(index=False, quoting=csv.QUOTE_NONE, lineterminator="<>")
-        == "left<<>value<>"
-    )
+@pytest.mark.parametrize(
+    "label, terminator", [("left<", "<>"), ("和日", "前日")]
+)
+def test_csv_writer_unquoted_header_with_partial_terminator(label, terminator):
+    pdf = pd.DataFrame({label: ["value"]})
+    kwargs = {
+        "index": False,
+        "quoting": csv.QUOTE_NONE,
+        "lineterminator": terminator,
+    }
+    with cudf.option_context("mode.pandas_compatible", False):
+        assert (
+            cudf.from_pandas(pdf).to_csv(**kwargs)
+            == f"{label}{terminator}value{terminator}"
+        )
+    with pytest.raises(csv.Error, match="need to escape") as expected:
+        pdf.to_csv(**kwargs)
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(csv.Error) as got,
+    ):
+        cudf.from_pandas(pdf).to_csv(**kwargs)
+    assert str(got.value) == str(expected.value)
 
 
 def test_csv_writer_datetime_data(tmp_path):

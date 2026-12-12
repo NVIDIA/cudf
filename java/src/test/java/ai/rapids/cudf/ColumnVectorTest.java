@@ -8161,4 +8161,153 @@ void testGetJSONObjectWithInvalidQueries() {
         assertColumnsAreEqual(expected, actual);
     }
   }
+
+  private static HostColumnVector copyToHostAsyncVerifyingPreAllocation(
+      ColumnView cv, int expectedAllocations, Cuda.Stream stream) {
+    final byte sentinel = (byte) 0x5A;
+    final List<HostMemoryBuffer> allocated = new ArrayList<>();
+    HostMemoryAllocator verifyingAllocator = new HostMemoryAllocator() {
+      @Override
+      public HostMemoryBuffer allocate(long bytes, boolean preferPinned) {
+        return allocate(bytes);
+      }
+
+      @Override
+      public HostMemoryBuffer allocate(long bytes) {
+        // Sync the stream before allocating the next buffer: if any earlier buffer
+        // already had a DMA copy queued on `stream`, its sentinel bytes would be
+        // overwritten here.
+        stream.sync();
+        for (int i = 0; i < allocated.size(); i++) {
+          HostMemoryBuffer prev = allocated.get(i);
+          for (long offset = 0; offset < prev.getLength(); offset++) {
+            assertEquals(sentinel, prev.getByte(offset),
+                "Buffer " + i + " was overwritten before allocation " + allocated.size());
+          }
+        }
+        HostMemoryBuffer buf = HostMemoryBuffer.allocate(bytes, false);
+        if (bytes > 0) {
+          buf.setMemory(0, bytes, sentinel);
+        }
+        allocated.add(buf);
+        return buf;
+      }
+    };
+    HostColumnVector actual = cv.copyToHostAsync(stream, verifyingAllocator);
+    stream.sync();
+    try {
+      assertEquals(expectedAllocations, allocated.size(),
+          "Unexpected number of host buffer allocations for " + cv.getType());
+      return actual;
+    } catch (Throwable t) {
+      actual.close();
+      throw t;
+    }
+  }
+
+  private static void assertAllocationFailureCleansUpAllBuffers(
+      ColumnView cv, int totalAllocations) {
+    for (int failAt = 1; failAt <= totalAllocations; failAt++) {
+      final int targetFailure = failAt;
+      final List<HostMemoryBuffer> allocated = new ArrayList<>();
+      final AtomicInteger callCount = new AtomicInteger(0);
+      HostMemoryAllocator failingAllocator = new HostMemoryAllocator() {
+        @Override
+        public HostMemoryBuffer allocate(long bytes, boolean preferPinned) {
+          return allocate(bytes);
+        }
+
+        @Override
+        public HostMemoryBuffer allocate(long bytes) {
+          int current = callCount.incrementAndGet();
+          if (current == targetFailure) {
+            throw new RuntimeException("Injected allocation failure at call " + current);
+          }
+          HostMemoryBuffer buf = HostMemoryBuffer.allocate(bytes, false);
+          allocated.add(buf);
+          return buf;
+        }
+      };
+      RuntimeException ex = assertThrows(RuntimeException.class,
+          () -> cv.copyToHostAsync(Cuda.DEFAULT_STREAM, failingAllocator));
+      assertEquals("Injected allocation failure at call " + targetFailure, ex.getMessage());
+      assertEquals(0, ex.getSuppressed().length,
+          "Unexpected suppressed exceptions on failAt=" + targetFailure);
+      assertEquals(targetFailure - 1, allocated.size(),
+          "Unexpected allocation count before failure on failAt=" + targetFailure);
+      for (int i = 0; i < allocated.size(); i++) {
+        assertTrue(allocated.get(i).closed,
+            "Host buffer " + i + " leaked on failAt=" + targetFailure);
+      }
+    }
+  }
+
+  @Test
+  public void testCopyToHostAsyncPreAllocatesBeforeCopying() {
+    // Nullable STRING: valid + offsets + data = 3 buffers
+    try (HostColumnVector expectedStr = HostColumnVector.fromStrings("hello", null, "world", "cudf");
+         ColumnVector devStr = expectedStr.copyToDevice();
+         HostColumnVector actualStr = copyToHostAsyncVerifyingPreAllocation(
+             devStr, 3, Cuda.DEFAULT_STREAM)) {
+      assertColumnsAreEqual(expectedStr, actualStr, "nullable_string");
+    }
+
+    // All-null STRING: valid + offsets (no data buffer) = 2 buffers
+    try (HostColumnVector expectedAllNullStr = HostColumnVector.fromStrings(null, null, null);
+         ColumnVector devAllNullStr = expectedAllNullStr.copyToDevice();
+         HostColumnVector actualAllNullStr = copyToHostAsyncVerifyingPreAllocation(
+             devAllNullStr, 2, Cuda.DEFAULT_STREAM)) {
+      assertColumnsAreEqual(expectedAllNullStr, actualAllNullStr, "all_null_string");
+    }
+
+    // Nullable LIST<INT32>: list valid + list offsets + child data + child valid = 4 buffers
+    ListType listType = new ListType(true, new BasicType(true, DType.INT32));
+    try (HostColumnVector expectedList = HostColumnVector.fromLists(listType,
+             Arrays.asList(1, null, 2), null, Collections.singletonList(3), Arrays.asList(4, 5));
+         ColumnVector devList = expectedList.copyToDevice();
+         HostColumnVector actualList = copyToHostAsyncVerifyingPreAllocation(
+             devList, 4, Cuda.DEFAULT_STREAM)) {
+      assertColumnsAreEqual(expectedList, actualList, "nullable_list");
+    }
+
+    // Deeply nested nullable STRUCT<STRING, LIST<INT32>>:
+    // struct valid (1) + string data/valid/offsets (3) + list valid/offsets (2) + int32 data/valid (2) = 8 buffers
+    StructType structType = new StructType(true,
+        new BasicType(true, DType.STRING),
+        new ListType(true, new BasicType(true, DType.INT32)));
+    try (HostColumnVector expectedStruct = HostColumnVector.fromStructs(structType,
+             new StructData("alpha", Arrays.asList(10, null, 20)),
+             null,
+             new StructData(null, Collections.singletonList(30)),
+             new StructData("omega", null));
+         ColumnVector devStruct = expectedStruct.copyToDevice();
+         HostColumnVector actualStruct = copyToHostAsyncVerifyingPreAllocation(
+             devStruct, 8, Cuda.DEFAULT_STREAM)) {
+      assertColumnsAreEqual(expectedStruct, actualStruct, "nullable_struct");
+    }
+  }
+
+  @Test
+  public void testCopyToHostAsyncAllocationFailureCleansUpBuffers() {
+    try (ColumnVector devStr = ColumnVector.fromStrings("hello", null, "world", "cudf")) {
+      assertAllocationFailureCleansUpAllBuffers(devStr, 3);
+    }
+
+    ListType listType = new ListType(true, new BasicType(true, DType.INT32));
+    try (ColumnVector devList = ColumnVector.fromLists(listType,
+             Arrays.asList(1, null, 2), null, Collections.singletonList(3), Arrays.asList(4, 5))) {
+      assertAllocationFailureCleansUpAllBuffers(devList, 4);
+    }
+
+    StructType structType = new StructType(true,
+        new BasicType(true, DType.STRING),
+        new ListType(true, new BasicType(true, DType.INT32)));
+    try (ColumnVector devStruct = ColumnVector.fromStructs(structType,
+             new StructData("alpha", Arrays.asList(10, null, 20)),
+             null,
+             new StructData(null, Collections.singletonList(30)),
+             new StructData("omega", null))) {
+      assertAllocationFailureCleansUpAllBuffers(devStruct, 8);
+    }
+  }
 }

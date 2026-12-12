@@ -26,7 +26,7 @@ public final class PinnedMemoryPool implements AutoCloseable {
   // Do NOT use singleton_ directly!  Use the getSingleton accessor instead.
   private static volatile PinnedMemoryPool singleton_ = null;
   private static volatile Future<PinnedMemoryPool> initFuture = null;
-  private long poolHandle;
+  private volatile long poolHandle;
   private long poolSize;
 
   private static final class PinnedHostBufferCleaner extends MemoryBuffer.MemoryBufferCleaner {
@@ -184,8 +184,16 @@ public final class PinnedMemoryPool implements AutoCloseable {
   /**
    * Factory method to create a pinned host memory buffer.
    *
+   * <p>Returns {@code null} when the pinned pool is not initialized or cannot satisfy the
+   * allocation (pool exhaustion / {@code std::bad_alloc}). Non-allocation CUDA errors
+   * (including stream synchronization errors) are thrown as exceptions rather than returning
+   * {@code null}.
+   *
    * @param bytes size in bytes to allocate
-   * @return newly created buffer or null if insufficient pinned memory
+   * @return newly created buffer, or {@code null} if the pool is uninitialized or has insufficient
+   *         pinned memory
+   * @throws CudaException if a CUDA error (including stream synchronization failure) occurs
+   * @throws CudfException if a native cuDF error occurs
    */
   public static HostMemoryBuffer tryAllocate(long bytes) {
     HostMemoryBuffer result = null;
@@ -197,11 +205,17 @@ public final class PinnedMemoryPool implements AutoCloseable {
   }
 
   /**
-   * Factory method to create a host buffer but preferably pointing to pinned memory.
-   * It is not guaranteed that the returned buffer will be pointer to pinned memory.
+   * Factory method to create a host buffer, preferably backed by pinned memory.
+   * It is not guaranteed that the returned buffer will be backed by pinned memory: if the pinned
+   * pool is uninitialized or exhausted, this method falls back to {@code hostMemoryAllocator}.
+   * Non-allocation CUDA errors from {@link #tryAllocate(long)} (including stream synchronization
+   * errors) propagate as exceptions rather than falling back to off-heap memory.
    *
    * @param bytes size in bytes to allocate
+   * @param hostMemoryAllocator fallback allocator used when pinned memory is unavailable
    * @return newly created buffer
+   * @throws CudaException if a CUDA error (including stream synchronization failure) occurs
+   * @throws CudfException if a native cuDF error occurs
    */
   public static HostMemoryBuffer allocate(long bytes, HostMemoryAllocator hostMemoryAllocator) {
     HostMemoryBuffer result = tryAllocate(bytes);
@@ -212,11 +226,17 @@ public final class PinnedMemoryPool implements AutoCloseable {
   }
 
   /**
-   * Factory method to create a host buffer but preferably pointing to pinned memory.
-   * It is not guaranteed that the returned buffer will be pointer to pinned memory.
+   * Factory method to create a host buffer, preferably backed by pinned memory.
+   * It is not guaranteed that the returned buffer will be backed by pinned memory: if the pinned
+   * pool is uninitialized or exhausted, this method falls back to
+   * {@link DefaultHostMemoryAllocator#get()}. Non-allocation CUDA errors from
+   * {@link #tryAllocate(long)} (including stream synchronization errors) propagate as exceptions
+   * rather than falling back to off-heap memory.
    *
    * @param bytes size in bytes to allocate
    * @return newly created buffer
+   * @throws CudaException if a CUDA error (including stream synchronization failure) occurs
+   * @throws CudfException if a native cuDF error occurs
    */
   public static HostMemoryBuffer allocate(long bytes) {
     return allocate(bytes, DefaultHostMemoryAllocator.get());
@@ -258,10 +278,11 @@ public final class PinnedMemoryPool implements AutoCloseable {
   }
 
   /**
-   * This makes an attempt to allocate pinned memory, and if the pinned memory allocation fails
-   * it will return null, instead of throw.
+   * Attempts to allocate pinned memory from the pool, returning {@code null} on pool exhaustion
+   * ({@code std::bad_alloc}). Non-allocation CUDA or native errors (including stream
+   * synchronization errors) are thrown as exceptions instead of returning {@code null}.
    */
-  private synchronized HostMemoryBuffer tryAllocateInternal(long bytes) {
+  private HostMemoryBuffer tryAllocateInternal(long bytes) {
     long allocated = Rmm.allocFromPinnedPool(this.poolHandle, bytes);
     if (allocated == -1) {
       return null;
@@ -271,7 +292,7 @@ public final class PinnedMemoryPool implements AutoCloseable {
     }
   }
 
-  private synchronized void free(long address, long size) {
+  private void free(long address, long size) {
     Rmm.freeFromPinnedPool(this.poolHandle, address, size);
   }
 

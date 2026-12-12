@@ -1858,7 +1858,8 @@ def _get_groups_and_offsets(
     )._grouped()
     if not preserve_index:
         grouped_df = grouped_df.reset_index(drop=True)
-    grouped_df = grouped_df.drop(columns=partition_cols)
+    for name in dict.fromkeys(partition_cols):
+        grouped_df._drop_column(name)
     # Copy the entire keys df in one operation rather than using iloc
     part_names = (
         part_keys.take(part_offsets[:-1])
@@ -2774,7 +2775,8 @@ def _process_metadata(
                 idx = MultiIndex.from_frame(
                     index_data, names=list(actual_index_names)
                 )
-            df = df.drop(columns=index_col)
+            for name in dict.fromkeys(index_col):
+                df._drop_column(name)
             df.index = idx
         else:
             if use_pandas_metadata:

@@ -949,7 +949,6 @@ TEST_F(MixedInnerJoinTest2, UnsupportedColumnType)
   std::string jit_pred = "equal_int32_t";
 
   // JIT filter (compiled predicate) — struct in left table
-
   EXPECT_THROW(cudf::filter_join_indices_jit(struct_table,
                                              valid_table,
                                              span,
@@ -2385,6 +2384,44 @@ TEST_F(FilteredFullJoinTest, EmptyMapsWithNonemptyTables)
 TEST_F(FilteredFullJoinTest, ManyToManyMixedMatches)
 {
   test({1, 1, 1, 2, 3}, {1, 10, 20, 30, 40}, {1, 1, 1, 2, 4}, {5, 15, 25, 35, 45});
+}
+
+TEST_F(FilteredFullJoinTest, StringUdf)
+{
+  cudf::test::strings_column_wrapper left{"apple", "banana", "cherry", "date"};
+  cudf::test::strings_column_wrapper right{"pp", "x", "err", "d"};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> indices{0, 1, 2, 3};
+  cudf::column_view const index_view = indices;
+  cudf::device_span<cudf::size_type const> const maps{index_view.data<cudf::size_type>(), 4};
+  EXPECT_EQ(to_pairs(cudf::filter_join_indices_jit(cudf::table_view{{left}},
+                                                   cudf::table_view{{right}},
+                                                   maps,
+                                                   maps,
+                                                   cudf::test::get_udf("string_contains"),
+                                                   cudf::join_kind::INNER_JOIN)),
+            (std::vector<index_pair>{{0, 0}, {2, 2}, {3, 3}}));
+}
+
+TEST_F(FilteredFullJoinTest, NullAwareUdfWithUserData)
+{
+  cudf::test::fixed_width_column_wrapper<int> fallback{7};
+  cudf::column_view const fallback_view = fallback;
+  std::vector<cudf::transform_input> const extra_inputs{
+    cudf::user_data{const_cast<int*>(fallback_view.data<int>())}};
+  cudf::test::fixed_width_column_wrapper<int> left{{1, 0, 3, 0}, {true, false, true, false}};
+  cudf::test::fixed_width_column_wrapper<int> right{{1, 7, 4, 0}, {true, true, true, false}};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> indices{0, 1, 2, 3};
+  cudf::column_view const index_view = indices;
+  cudf::device_span<cudf::size_type const> const maps{index_view.data<cudf::size_type>(), 4};
+  EXPECT_EQ(to_pairs(cudf::filter_join_indices_jit(
+              cudf::table_view{{left}},
+              cudf::table_view{{right}},
+              maps,
+              maps,
+              cudf::test::get_udf("join_null_aware_equal_or", cudf::null_aware::YES),
+              cudf::join_kind::INNER_JOIN,
+              extra_inputs)),
+            (std::vector<index_pair>{{0, 0}, {1, 1}, {3, 3}}));
 }
 
 struct FilterJoinJitErrorTest : public FilteredFullJoinTest,

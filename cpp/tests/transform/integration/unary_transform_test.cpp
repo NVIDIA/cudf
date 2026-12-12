@@ -1090,4 +1090,53 @@ TEST_F(UnaryOperationIntegrationTest, Transform_ErrorHandling)
   }
 }
 
+struct TransformUdfTest : public cudf::test::BaseFixture {};
+
+TEST_F(TransformUdfTest, CompileUdfWithIncludes)
+{
+  constexpr char source[] = R"CUDA(
+#include <cudf/udf_includes.hpp>
+#include "scale.cuh"
+extern "C" __device__ cudf::errc transform(float* output, float input)
+{
+  *output = scale * input;
+  return cudf::errc::SUCCESS;
+}
+)CUDA";
+  cudf::test::fixed_width_column_wrapper<float> input{{1, 2, 4}};
+  cudf::transform_input inputs[]{input};
+  cudf::transform_output outputs[]{
+    {cudf::data_type{cudf::type_id::FLOAT32}, cudf::output_nullability::ALL_VALID}};
+  std::pair<char const*, float> const cases[]{{"inline constexpr float scale = 3.0f;", 3},
+                                              {"inline constexpr float scale = 3.0f;", 3},
+                                              {"inline constexpr float scale = 5.0f;", 5}};
+  for (auto const& [header, factor] : cases) {
+    SCOPED_TRACE(header);
+    char const* names[]{"scale.cuh"};
+    char const* headers[]{header};
+    // Header contents change under the same include name, so disable PCH reuse.
+    auto fragment   = cudf::compile_cuda_to_lto_ir(source, names, headers, {}, false);
+    auto const view = fragment.view();
+    auto result     = cudf::transform(
+      cudf::transform_udf{"transform", {&view, 1}}, inputs, outputs, {}, std::nullopt);
+    cudf::test::fixed_width_column_wrapper<float> expected{{factor, 2 * factor, 4 * factor}};
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->get_column(0), expected);
+  }
+}
+
+TEST_F(TransformUdfTest, NullableDictionary)
+{
+  cudf::test::dictionary_column_wrapper<int32_t> input{{1, 2, 3}, {true, false, true}};
+  cudf::transform_input inputs[]{input};
+  cudf::transform_output outputs[]{
+    {cudf::data_type{cudf::type_id::INT32}, cudf::output_nullability::PRESERVE}};
+  auto result = cudf::transform(cudf::test::get_udf("nullable_int_identity", cudf::null_aware::YES),
+                                inputs,
+                                outputs,
+                                {},
+                                std::nullopt);
+  cudf::test::fixed_width_column_wrapper<int32_t> expected{{1, 2, 3}, {true, false, true}};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->get_column(0), expected);
+}
+
 }  // namespace transformation

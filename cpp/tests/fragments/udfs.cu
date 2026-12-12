@@ -281,28 +281,6 @@ __device__ errc lerp(float* out, float a, float b, float t)
   return errc::SUCCESS;
 }
 
-__device__ errc add_f32(float* out, float a, float b)
-{
-  *out = a * a * a + b;
-  return errc::SUCCESS;
-}
-
-__device__ errc add_i32(int64_t* out, int32_t a, int32_t b)
-{
-  auto const value = static_cast<int64_t>(a);
-  *out             = value * value * value + b;
-  return errc::SUCCESS;
-}
-
-__device__ errc add_i32_i64(int64_t* out, int32_t a, int64_t b)
-{
-  auto const value = static_cast<int64_t>(a);
-  *out             = value * value * value + b * b;
-  return errc::SUCCESS;
-}
-
-__device__ errc division_by_zero(int32_t*, int32_t, int32_t) { return errc::DIVISION_BY_ZERO; }
-
 }  // extern "C"
 
 __device__ unsigned long long issued_ids = 0;
@@ -557,14 +535,6 @@ __device__ errc xor_popcount(bool* output, int32_t left_val, int32_t right_val)
   return errc::SUCCESS;
 }
 
-__device__ errc checked_greater_equal(bool* output, int a, int b)
-{
-  if (a < 0) { return errc::ARITHMETIC_OVERFLOW; }
-  if (b == 0) { return errc::DIVISION_BY_ZERO; }
-  *output = a >= b;
-  return errc::SUCCESS;
-}
-
 __device__ errc join_overflow_filter(uint8_t* output, int32_t a, int32_t b, int32_t limit)
 {
   *output = 0;
@@ -590,6 +560,17 @@ __device__ errc join_null_aware_filter(optional<uint8_t>* output,
     return errc::SUCCESS;
   }
   *output = !a.has_value() || *a + *offset >= *b;
+  return errc::SUCCESS;
+}
+
+__device__ errc join_null_aware_equal_or(optional<bool>* output,
+                                         optional<int32_t> a,
+                                         optional<int32_t> b,
+                                         void* user_data)
+{
+  // Null inputs compare as the fallback value in user data.
+  auto const fallback = *static_cast<int32_t const*>(user_data);
+  *output             = a.value_or(fallback) == b.value_or(fallback);
   return errc::SUCCESS;
 }
 

@@ -96,12 +96,15 @@ rtcx_embed(
 # This function takes in a benchmark name and benchmark source for nvbench benchmarks and handles
 # setting all of the associated properties and linking to build the benchmark
 function(ConfigureNVBench CMAKE_BENCH_NAME)
-  add_executable(${CMAKE_BENCH_NAME} ${ARGN} fixture/nvbench_main.cpp)
-  target_sources(
-    ${CMAKE_BENCH_NAME} PRIVATE ${cudf_benchmark_fragments_SOURCE_DIR}/cudf_benchmark_fragments.s
-  )
-  target_include_directories(${CMAKE_BENCH_NAME} PRIVATE ${cudf_benchmark_fragments_SOURCE_DIR})
-  add_dependencies(${CMAKE_BENCH_NAME} cudf_benchmark_fragments)
+  cmake_parse_arguments(_CUDF_BENCH "UDF_FRAGMENTS" "" "" ${ARGN})
+  add_executable(${CMAKE_BENCH_NAME} ${_CUDF_BENCH_UNPARSED_ARGUMENTS} fixture/nvbench_main.cpp)
+  if(_CUDF_BENCH_UDF_FRAGMENTS)
+    target_sources(
+      ${CMAKE_BENCH_NAME} PRIVATE ${cudf_benchmark_fragments_SOURCE_DIR}/cudf_benchmark_fragments.s
+    )
+    target_include_directories(${CMAKE_BENCH_NAME} PRIVATE ${cudf_benchmark_fragments_SOURCE_DIR})
+    add_dependencies(${CMAKE_BENCH_NAME} cudf_benchmark_fragments)
+  endif()
   set_target_properties(
     ${CMAKE_BENCH_NAME}
     PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<BUILD_INTERFACE:${CUDF_BINARY_DIR}/benchmarks>"
@@ -147,12 +150,12 @@ ConfigureNVBench(TRANSPOSE_NVBENCH transpose/transpose.cpp)
 ConfigureNVBench(NDSH_Q01_NVBENCH ndsh/q01.cpp ndsh/utilities.cpp)
 ConfigureNVBench(NDSH_Q05_NVBENCH ndsh/q05.cpp ndsh/utilities.cpp)
 ConfigureNVBench(NDSH_Q06_NVBENCH ndsh/q06.cpp ndsh/utilities.cpp)
-ConfigureNVBench(NDSH_Q09_NVBENCH ndsh/q09.cpp ndsh/utilities.cpp)
+ConfigureNVBench(NDSH_Q09_NVBENCH ndsh/q09.cpp ndsh/utilities.cpp UDF_FRAGMENTS)
 ConfigureNVBench(NDSH_Q10_NVBENCH ndsh/q10.cpp ndsh/utilities.cpp)
 
 # ##################################################################################################
 # * filter benchmark -------------------------------------------------------------------
-ConfigureNVBench(FILTER_NVBENCH filter/minmax_filter.cpp)
+ConfigureNVBench(FILTER_NVBENCH filter/minmax_filter.cpp UDF_FRAGMENTS)
 
 # ##################################################################################################
 # * stream_compaction benchmark -------------------------------------------------------------------
@@ -186,6 +189,7 @@ ConfigureNVBench(
   join/sort_merge_join.cpp
   join/streaming_hash_join.cpp
   join/streaming_join.cpp
+  UDF_FRAGMENTS
 )
 
 # ##################################################################################################
@@ -435,6 +439,7 @@ ConfigureNVBench(AST_NVBENCH ast/polynomials.cpp ast/transform.cpp ast/transform
 # * binaryop benchmark ----------------------------------------------------------------------------
 ConfigureNVBench(
   BINARYOP_NVBENCH binaryop/binaryop.cpp binaryop/compiled_binaryop.cpp binaryop/polynomials.cpp
+  UDF_FRAGMENTS
 )
 
 # ##################################################################################################

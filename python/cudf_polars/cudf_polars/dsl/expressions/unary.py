@@ -349,7 +349,6 @@ class UnaryFunction(Expr):
             "as_struct",
             "clip",
             "fill_null",
-            "fill_null_with_strategy",
             "hash",
             "mask_nans",
             "reinterpret",
@@ -370,7 +369,10 @@ class UnaryFunction(Expr):
         self.name = name
         self.options = options
         self.children = children
-        self.is_pointwise = self.name in UnaryFunction._pointwise_fns
+        self.is_pointwise = self.name in UnaryFunction._pointwise_fns or (
+            self.name == "fill_null_with_strategy"
+            and (self.options[0] in {"zero", "one"} or self.options[1] == 0)
+        )
 
         if self.name not in UnaryFunction._supported_fns:
             raise NotImplementedError(f"Unary function {name=}")  # pragma: no cover
@@ -814,7 +816,7 @@ class UnaryFunction(Expr):
             column = self.children[0].evaluate(df, context=context)
             obj = column.obj
             if column.dtype != self.dtype:
-                obj = plc.unary.bit_cast(obj, self.dtype.plc_type, stream=df.stream)
+                obj = plc.unary.bit_cast(obj, self.dtype.plc_type)
             return Column(
                 obj,
                 dtype=self.dtype,

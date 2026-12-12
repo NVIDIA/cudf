@@ -93,11 +93,13 @@ kernel build_join_filter_kernel(transform_udf const& udf,
     cudf::jit::reflect_udf_signature(is_null_aware, specs, outputs, true, index_count);
   auto kernel_fragment = cudf::jit::get_udf_kernel_fragment(
     "cudf/cpp/src/join/jit/filter_join_kernel.cu", name, udf_signature, udf.indexed);
-  auto adapter = get_udf_adapter(
-    udf.symbol, "__cudf_transform", is_null_aware, specs, outputs, true, index_count);
+  auto const fragment_name = jit::udf_kernel_fragment_name(name, udf_signature, udf.indexed);
+  auto adapter             = get_udf_adapter(
+    udf.symbol, jit::udf_entry_point, is_null_aware, specs, outputs, true, index_count);
 
-  std::vector<rtcx::memory_fragment> fragments{
-    {.data = kernel_fragment->view(), .type = rtcx::binary_type::LTO_IR, .name = nullptr}};
+  std::vector<rtcx::memory_fragment> fragments{{.data = kernel_fragment->view(),
+                                                .type = rtcx::binary_type::LTO_IR,
+                                                .name = fragment_name.c_str()}};
 
   if (adapter) {
     fragments.push_back(jit::as_rtcx_fragment({lto_binary_type::LTO_IR, adapter->view()}));
@@ -131,10 +133,8 @@ void launch_join_filter_kernel(kernel const& kernel,
     if (auto const* data = std::get_if<user_data>(&input)) {
       host_views.push_back(column_device_view_core{*data});
     } else {
-      auto column = std::holds_alternative<column_view>(input)
-                      ? std::get<column_view>(input)
-                      : std::get<scalar_column_view>(input).as_column_view();
-      auto handle = column_device_view::create(column, stream, mr.get_temporary_mr());
+      auto handle =
+        column_device_view::create(jit::as_column_view(input), stream, mr.get_temporary_mr());
       host_views.push_back(*handle);
       handles.push_back(std::move(handle));
     }
@@ -336,10 +336,7 @@ void validate_filter_inputs(cudf::table_view const& left,
 
   for (auto const& input : extra_inputs) {
     if (std::holds_alternative<user_data>(input)) { continue; }
-    auto const column = std::holds_alternative<column_view>(input)
-                          ? std::get<column_view>(input)
-                          : std::get<scalar_column_view>(input).as_column_view();
-    validate_column_type(column, "extra inputs");
+    validate_column_type(jit::as_column_view(input), "extra inputs");
     auto const* col = std::get_if<column_view>(&input);
     CUDF_EXPECTS(col == nullptr || std::cmp_equal(col->size(), left_indices.size()),
                  "Extra input columns must have one row per index pair",
@@ -403,6 +400,9 @@ filter_join_indices_jit(cudf::table_view const& left,
 {
   CUDF_FUNC_RANGE();
 
+  CUDF_EXPECTS(!predicate.symbol.empty() && !predicate.fragments.empty(),
+               "A join predicate requires an exported symbol and device modules",
+               std::invalid_argument);
   validate_filter_inputs(left, right, left_indices, right_indices, join_kind, extra_inputs);
 
   if (left_indices.empty()) { return make_empty_result(stream, mr); }
@@ -452,7 +452,7 @@ filter_join_indices_jit(cudf::table_view const& left,
                                                      fragments,
                                                      left,
                                                      right,
-                                                     "__cudf_transform",
+                                                     jit::udf_entry_point,
                                                      stream,
                                                      mr.get_temporary_mr());
   auto compiled = get_user_fragment("cudf_row_ir.cu", filter_result.udf.c_str(), {}, {}, {}, true);

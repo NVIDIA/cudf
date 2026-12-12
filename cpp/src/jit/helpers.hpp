@@ -39,6 +39,21 @@ inline column_view as_column_view(scalar_column_view const& scalar)
 
 inline column_view as_column_view(column_view const& column) { return column; }
 
+/// @brief Returns the column view of a column or scalar-column input.
+inline column_view as_column_view(transform_input const& input)
+{
+  if (auto const* column = std::get_if<column_view>(&input)) { return *column; }
+  return std::get<scalar_column_view>(input).as_column_view();
+}
+
+/// @brief The UDF symbol the transform and join kernels call.
+inline constexpr std::string_view udf_entry_point = "__cudf_transform";
+
+/// @brief Names a kernel fragment by its instance, UDF type, and indexing for kernel lookups.
+std::string udf_kernel_fragment_name(std::string_view kernel_name,
+                                     std::string_view udf_type,
+                                     bool indexed);
+
 size_type get_projection_size(std::span<transform_input const> inputs);
 
 template <typename DeviceView, typename ColumnView>

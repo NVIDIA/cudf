@@ -15,8 +15,11 @@
 #include <rtcx/rtcx.hpp>
 
 #include <algorithm>
+#include <array>
 #include <format>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 namespace cudf {
 namespace jit {
@@ -54,12 +57,17 @@ CUDF_EXPORT rtcx::blob get_udf_kernel_fragment(std::string const& source_file,
                                             kernel_name,
                                             udf_type,
                                             indexed ? 1 : 0);
-  char const* include_names[] =  // NOLINT(modernize-avoid-c-arrays)
-    {"cudf/detail/kernel_instance.cuh"};
-  char const* include_headers[] =  // NOLINT(modernize-avoid-c-arrays)
-    {kernel_instance_source.c_str()};
+  std::array include_names{"cudf/detail/kernel_instance.cuh"};
+  std::array include_headers{kernel_instance_source.c_str()};
 
   return get_kernel_fragment(source_file, source_file, include_names, include_headers, kernel_name);
+}
+
+std::string udf_kernel_fragment_name(std::string_view kernel_name,
+                                     std::string_view udf_type,
+                                     bool indexed)
+{
+  return std::format("{}\n{}\nindexed={}", kernel_name, udf_type, indexed);
 }
 
 rtcx::binary_type as_rtcx_binary_type(lto_binary_type type)

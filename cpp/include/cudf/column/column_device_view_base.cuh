@@ -864,20 +864,6 @@ class alignas(16) mutable_column_device_view_core : public detail::column_device
   }
 
   /**
-   * @brief Returns the raw user-data pointer, independently of the row.
-   *
-   * @tparam T User-data type tag
-   * @param element_index Unused row index
-   * @return Raw user-data pointer
-   */
-  template <cudf::concepts::user_data T>
-  [[nodiscard]] __device__ voidptr_t
-  element([[maybe_unused]] size_type element_index) const noexcept
-  {
-    return const_cast<void*>(_data);
-  }
-
-  /**
    * @brief Returns a nullable element at the specified index. If the element is null, returns
    * `nullopt`.
    *
@@ -892,20 +878,6 @@ class alignas(16) mutable_column_device_view_core : public detail::column_device
     using value_type = cuda::std::remove_cvref_t<decltype(element<T>(element_index))>;
     if (is_null(element_index)) { return cuda::std::optional<value_type>{}; }
     return cuda::std::optional<value_type>{element<T>(element_index)};
-  }
-
-  /**
-   * @brief Returns the raw user-data pointer, independently of the row.
-   *
-   * @tparam T User-data type tag
-   * @param element_index Unused row index
-   * @return Raw user-data pointer
-   */
-  template <cudf::concepts::user_data T>
-  [[nodiscard]] __device__ voidptr_t
-  nullable_element([[maybe_unused]] size_type element_index) const noexcept
-  {
-    return element<T>(element_index);
   }
 
   /**

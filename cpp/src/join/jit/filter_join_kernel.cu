@@ -118,7 +118,7 @@ __global__ void __cudf_kernel(thread_index_type num_pairs,
 #if CUDF_TRANSFORM_UDF_INDEXED
                          return __cudf_transform(left_index, right_index, args...);
 #else
-      return __cudf_transform(args...);
+                         return __cudf_transform(args...);
 #endif
                        });
 }

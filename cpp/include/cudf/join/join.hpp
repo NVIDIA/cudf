@@ -500,9 +500,9 @@ filter_join_indices_output_size(
  * auto [filtered_left, filtered_right] = cudf::filter_join_indices_jit(
  *   left_conditional_table,   // Table with columns referenced by predicate
  *   right_conditional_table,  // Table with columns referenced by predicate
- *   *left_indices,           // Indices from hash join
- *   *right_indices,          // Indices from hash join
- *   predicate,          // JIT-compiled predicate function
+ *   *left_indices,            // Indices from hash join
+ *   *right_indices,           // Indices from hash join
+ *   predicate,                // JIT-compiled predicate function
  *   cudf::join_kind::INNER_JOIN);
  * @endcode
  *
@@ -515,7 +515,6 @@ filter_join_indices_output_size(
  * When `predicate.is_null_aware` is `null_aware::NO`, a candidate with any null input is a nonmatch
  * and its predicate is not called.
  *
- * Extra inputs follow the left and right table columns in the predicate argument list.
  * Extra scalars are broadcast; extra columns are read at the candidate pair's position in the
  * index maps and must have one row per pair. User-data inputs are raw `void*` values, including
  * for null-aware predicates. Extra inputs do not contribute rows or columns to join semantics.

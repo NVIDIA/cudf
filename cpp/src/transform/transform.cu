@@ -30,6 +30,7 @@
 #include <cudf/strings/detail/strings_column_factories.cuh>
 #include <cudf/strings/detail/utilities.hpp>
 #include <cudf/utilities/bit.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 #include <cudf/utilities/traits.hpp>
@@ -84,6 +85,7 @@ using handle = std::variant<
 
 struct fragment_t {
   lto_fragment fragment;
+  std::string name;  ///< Identifies the fragment's bytes in kernel lookups
   rtcx::blob owner{};
 };
 
@@ -118,13 +120,15 @@ kernel get_kernel(transform_udf const& udf,
     auto blob = jit::get_udf_kernel_fragment(
       "cudf/cpp/src/transform/jit/kernel.cu", name, udf_signature, udf.indexed);
     fragment = fragment_t{.fragment = {.type = lto_binary_type::LTO_IR, .data = blob->view()},
-                          .owner    = std::move(blob)};
+                          .name  = jit::udf_kernel_fragment_name(name, udf_signature, udf.indexed),
+                          .owner = std::move(blob)};
   }
 
   auto adapter = get_udf_adapter(
-    udf.symbol, "__cudf_transform", is_null_aware, inputs, outputs, true, index_count);
+    udf.symbol, jit::udf_entry_point, is_null_aware, inputs, outputs, true, index_count);
 
   std::vector<rtcx::memory_fragment> fragments{jit::as_rtcx_fragment(fragment.fragment)};
+  fragments.front().name = fragment.name.c_str();
 
   if (adapter) {
     fragments.push_back(jit::as_rtcx_fragment({lto_binary_type::LTO_IR, adapter->view()}));
@@ -341,7 +345,7 @@ auto get_null_transformation(null_aware is_null_aware,
   auto any_input_nullable = std::any_of(inputs.begin(), inputs.end(), [](auto& in) {
     return std::visit(
       [](auto const& value) {
-        if constexpr (std::is_same_v<std::decay_t<decltype(value)>, user_data>) {
+        if constexpr (cudf::concepts::user_data<std::decay_t<decltype(value)>>) {
           return false;
         } else {
           return value.nullable();
@@ -388,7 +392,7 @@ void perform_checks(null_aware is_null_aware,
   static constexpr auto is_supported_input_type = [&](auto const& input) {
     return std::visit(
       [&](auto const& value) {
-        if constexpr (std::is_same_v<std::decay_t<decltype(value)>, user_data>) {
+        if constexpr (cudf::concepts::user_data<std::decay_t<decltype(value)>>) {
           return true;
         } else {
           auto col = jit::as_column_view(value);
@@ -769,7 +773,7 @@ std::unique_ptr<table> compute_table_jit(
                                                            fragments,
                                                            table,
                                                                {},
-                                                           "__cudf_transform",
+                                                           jit::udf_entry_point,
                                                            stream,
                                                            mr);
   auto compiled = get_user_fragment("cudf_row_ir.cu", args.udf.c_str(), {}, {}, {}, true);
@@ -821,7 +825,10 @@ std::optional<fragment_t> dispatch_lto_kernel_fragment(
     auto instance   = strip_whitespace(cudf_fragments::transform_kernel_INSTANCE[i]);
     if (target == instance) {
       return fragment_t{
-        .fragment = {.type = lto_binary_type::FATBIN, .data = cudf_fragments::get(file_index)}};
+        .fragment = {.type = lto_binary_type::FATBIN, .data = cudf_fragments::get(file_index)},
+        .name     = std::format("precompiled\n{}\n{}",
+                            rtcx::hash128_hex_string::make(cudf_fragments::hash).view(),
+                            target)};
     }
   }
 
@@ -895,7 +902,7 @@ transform_program::transform_program(
                                                            fragments,
                                                            table,
                                                                {},
-                                                           "__cudf_transform",
+                                                           jit::udf_entry_point,
                                                            stream,
                                                            mr);
   auto compiled = get_user_fragment("cudf_row_ir.cu", args.udf.c_str(), {}, {}, {}, true);
@@ -912,9 +919,7 @@ transform_program::transform_program(
     CUDF_EXPECTS(
       args.input_column_indices[i].has_value() == std::holds_alternative<column_view>(input),
       "AST transform inputs must be table columns or scalar literals");
-    auto view = std::holds_alternative<column_view>(input)
-                  ? std::get<column_view>(input)
-                  : std::get<scalar_column_view>(input).as_column_view();
+    auto view = jit::as_column_view(input);
     impl_->ast_input_types_.push_back(view.type());
     impl_->ast_input_nullable_.push_back(view.nullable());
     if (auto const* scalar = std::get_if<scalar_column_view>(&input)) {

@@ -525,6 +525,7 @@ rtcx::blob get_udf_adapter(std::string_view symbol,
   auto source = std::format(R"CUDA(
 #include <cudf/udf_includes.hpp>
 #pragma nv_hdrstop
+#undef {0}
 
 namespace adapted {{
 extern "C" __device__ cudf::errc {0}({1});
@@ -537,19 +538,6 @@ extern "C" __device__ cudf::errc {3}({1}) {{ return adapted::{0}({2}); }}
                             arguments,
                             target_symbol);
   return get_user_fragment("cudf_udf_adapter.cu", source.c_str(), {}, {}, {}, true);
-}
-
-rtcx::binary_type as_rtcx_binary_type(lto_binary_type type)
-{
-  switch (type) {
-    case lto_binary_type::LTO_IR: return rtcx::binary_type::LTO_IR;
-    case lto_binary_type::FATBIN: return rtcx::binary_type::FATBIN;
-    case lto_binary_type::PTX: return rtcx::binary_type::PTX;
-    default:
-      CUDF_FAIL(
-        std::format("Unrecognized LTO binary type {} for LTO transform", static_cast<int>(type)),
-        std::invalid_argument);
-  }
 }
 
 rtcx::blob get_kernel_fragment(std::string const& name,

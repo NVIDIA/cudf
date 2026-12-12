@@ -14,7 +14,7 @@
 #include <cooperative_groups.h>
 #include <cuda/barrier>
 #include <cuda/cmath>
-#include <cuda/std/algorithm>
+#include <cuda/std/algorithm.upper_bound.h>
 #include <cuda/std/iterator>
 #include <cuda/std/memory>
 #include <cuda/std/span>
@@ -225,6 +225,9 @@ struct rle_stream {
   int fill_index;
   int decode_index;
 
+  // Values of the next run already skipped by `skip_runs`
+  int first_run_skip;
+
   // Optional shared-memory staging of the encoded byte stream. When init() is
   // given a scratch buffer large enough to hold [start, end), the stream is
   // copied into it once (block-cooperatively) and cur/end are rebased into
@@ -278,10 +281,11 @@ struct rle_stream {
 
     output_pos = 0;
 
-    total_values = _total_values;
-    cur_values   = 0;
-    fill_index   = 0;
-    decode_index = -1;  // signals the first iteration. Nothing to decode.
+    total_values   = _total_values;
+    cur_values     = 0;
+    fill_index     = 0;
+    decode_index   = -1;  // signals the first iteration. Nothing to decode.
+    first_run_skip = 0;
 
     cudf_assert(stage_capacity >= 0 and stage_capacity <= smem_stage_size);
 
@@ -345,8 +349,10 @@ struct rle_stream {
       auto& run           = runs[rolling_index<run_buffer_size>(fill_index)];
       int const run_bytes = get_rle_run_info(run);
 
-      run.remaining  = run.size;
+      // the first run may start partway through, after values skipped by `skip_runs`
+      run.remaining  = run.size - first_run_skip;
       run.output_pos = output_pos;
+      first_run_skip = 0;
 
       cur += run_bytes;
       output_pos += run.size;
@@ -582,7 +588,7 @@ struct rle_stream {
 
       if (chunk_runs == 0) { break; }
 
-      int const per = cudf::util::div_rounding_up_safe(chunk_total, num_warps);
+      int const per = cudf::detail::div_rounding_up_safe(chunk_total, num_warps);
       int const lo  = warp_id * per;
       int const hi  = min(lo + per, chunk_total);
       if (lo < hi) {
@@ -734,7 +740,9 @@ struct rle_stream {
       int run_bytes = get_rle_run_info(run);
 
       if ((output_pos + run.size) > target_count) {
-        return output_pos;  // bail! we've reached the starting run
+        // bail! we've reached the starting run. Its first values are skipped when it is decoded
+        first_run_skip = target_count - output_pos;
+        return target_count;
       }
 
       // skip this run

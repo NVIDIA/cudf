@@ -47,10 +47,13 @@ struct TypedColumnTest : public cudf::test::BaseFixture {
   cudf::data_type type() { return cudf::data_type{cudf::type_to_id<T>()}; }
 
   TypedColumnTest(cuda::stream_ref stream = cudf::get_default_stream())
-    : data{_num_elements * sizeof(T), stream},
+    : data{stream,
+           cudf::get_current_device_resource_ref(),
+           _num_elements * sizeof(T),
+           cuda::no_init},
       mask{cudf::create_null_mask(_num_elements, cudf::mask_state::UNINITIALIZED, stream)}
   {
-    auto typed_data = static_cast<char*>(data.data());
+    auto typed_data = reinterpret_cast<char*>(data.data());
     auto typed_mask = mask.data();
     std::vector<char> h_data(data.size());
     std::iota(h_data.begin(), h_data.end(), char{0});
@@ -74,7 +77,8 @@ struct TypedColumnTest : public cudf::test::BaseFixture {
   std::default_random_engine generator{r()};
   std::uniform_int_distribution<cudf::size_type> distribution{200, 1000};
   cudf::size_type _num_elements{distribution(generator)};
-  rmm::device_buffer data{};
+  cuda::device_buffer<std::byte> data{cudf::get_default_stream(),
+                                      cudf::get_current_device_resource_ref()};
   cuda::device_buffer<cudf::bitmask_type> mask =
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED);
   cudf::size_type _null_count{};
@@ -389,10 +393,11 @@ TEST_F(OverflowTest, OverflowTest)
 
     // try and concatenate 6 string columns of with 1 billion chars in each
     auto offsets    = cudf::test::fixed_width_column_wrapper<int32_t>{0, size};
-    auto many_chars = rmm::device_uvector<char>(size, cudf::get_default_stream());
-    auto col        = cudf::make_strings_column(1,
+    auto many_chars = cuda::device_buffer<char>(
+      cudf::get_default_stream(), cudf::get_current_device_resource_ref(), size, cuda::no_init);
+    auto col = cudf::make_strings_column(1,
                                          offsets.release(),
-                                         many_chars.release(),
+                                         std::move(many_chars),
                                          0,
                                          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
@@ -408,10 +413,11 @@ TEST_F(OverflowTest, OverflowTest)
     // try and concatenate 6 string columns 1 billion rows each
     auto many_offsets =
       cudf::make_fixed_width_column(cudf::data_type{cudf::type_id::INT32}, size + 1);
-    auto chars = rmm::device_uvector<char>(3, cudf::get_default_stream());
-    auto col   = cudf::make_strings_column(size,
+    auto chars = cuda::device_buffer<char>(
+      cudf::get_default_stream(), cudf::get_current_device_resource_ref(), 3, cuda::no_init);
+    auto col = cudf::make_strings_column(size,
                                          std::move(many_offsets),
-                                         chars.release(),
+                                         std::move(chars),
                                          0,
                                          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
@@ -531,10 +537,13 @@ TEST_F(OverflowTest, Presliced)
     auto offset_gen = cudf::detail::make_counting_transform_iterator(
       0, [](cudf::size_type index) { return index * string_size; });
     cudf::test::fixed_width_column_wrapper<int> offsets(offset_gen, offset_gen + num_rows + 1);
-    auto many_chars = rmm::device_uvector<char>(total_chars_size, cudf::get_default_stream());
+    auto many_chars = cuda::device_buffer<char>(cudf::get_default_stream(),
+                                                cudf::get_current_device_resource_ref(),
+                                                total_chars_size,
+                                                cuda::no_init);
     auto col        = cudf::make_strings_column(num_rows,
                                          offsets.release(),
-                                         many_chars.release(),
+                                         std::move(many_chars),
                                          0,
                                          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
@@ -560,10 +569,13 @@ TEST_F(OverflowTest, Presliced)
     auto offsets    = cudf::sequence(num_rows + 1,
                                   cudf::numeric_scalar<cudf::size_type>(0),
                                   cudf::numeric_scalar<cudf::size_type>(string_size));
-    auto many_chars = rmm::device_uvector<char>(total_chars_size, cudf::get_default_stream());
+    auto many_chars = cuda::device_buffer<char>(cudf::get_default_stream(),
+                                                cudf::get_current_device_resource_ref(),
+                                                total_chars_size,
+                                                cuda::no_init);
     auto col        = cudf::make_strings_column(num_rows,
                                          std::move(offsets),
-                                         many_chars.release(),
+                                         std::move(many_chars),
                                          0,
                                          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
@@ -737,10 +749,13 @@ TEST_F(OverflowTest, BigColumnsSmallSlices)
     auto offsets    = cudf::sequence(num_rows + 1,
                                   cudf::numeric_scalar<cudf::size_type>(0),
                                   cudf::numeric_scalar<cudf::size_type>(string_size));
-    auto many_chars = rmm::device_uvector<char>(inner_size, cudf::get_default_stream());
+    auto many_chars = cuda::device_buffer<char>(cudf::get_default_stream(),
+                                                cudf::get_current_device_resource_ref(),
+                                                inner_size,
+                                                cuda::no_init);
     auto col        = cudf::make_strings_column(num_rows,
                                          std::move(offsets),
-                                         many_chars.release(),
+                                         std::move(many_chars),
                                          0,
                                          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
@@ -1753,9 +1768,22 @@ TEST_F(DictionaryConcatTest, AllEmptyViews)
   auto empty1      = cudf::slice(dictionary1->view(), {0, 0}).front();
   auto empty2      = cudf::slice(dictionary2->view(), {1, 1}).front();
   auto result      = cudf::concatenate(std::vector<cudf::column_view>{empty1, empty2});
-  // all-empty inputs short-circuit to an empty (childless) dictionary column
   EXPECT_EQ(result->size(), 0);
   EXPECT_EQ(result->type().id(), cudf::type_id::DICTIONARY32);
+  ASSERT_EQ(result->num_children(), 2);
+  EXPECT_EQ(cudf::dictionary_column_view(result->view()).keys().type().id(), cudf::type_id::INT32);
+}
+
+TEST_F(DictionaryConcatTest, EmptyGatherResult)
+{
+  cudf::test::strings_column_wrapper strings({"aaa", "ddd", "bbb"});
+  auto dictionary = cudf::dictionary::encode(strings);
+  cudf::test::fixed_width_column_wrapper<int32_t> empty_map{};
+  auto empty = cudf::gather(cudf::table_view{{dictionary->view()}}, empty_map)->release();
+  auto result =
+    cudf::concatenate(std::vector<cudf::column_view>{empty.front()->view(), dictionary->view()});
+  auto decoded = cudf::dictionary::decode(result->view());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*decoded, strings);
 }
 
 TEST_F(DictionaryConcatTest, ErrorsTest)
@@ -1780,7 +1808,8 @@ TEST_F(EmptyColumnTest, SimpleTest)
   for (auto i = 0; i < num_copies; ++i) {
     columns.emplace_back(cudf::data_type(cudf::type_id::EMPTY),
                          num_rows,
-                         rmm::device_buffer{},
+                         cuda::device_buffer<std::byte>{cudf::get_default_stream(),
+                                                        cudf::get_current_device_resource_ref()},
                          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
                          0);
   }
@@ -1807,12 +1836,13 @@ TEST_F(TableOfEmptyColumnsTest, SimpleTest)
   for (auto i = 0; i < num_copies; ++i) {
     std::vector<std::unique_ptr<cudf::column>> columns;
     for (auto j = 0; j < num_columns; ++j) {
-      columns.push_back(
-        std::make_unique<cudf::column>(cudf::data_type(cudf::type_id::EMPTY),
-                                       num_rows,
-                                       rmm::device_buffer{},
-                                       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
-                                       0));
+      columns.push_back(std::make_unique<cudf::column>(
+        cudf::data_type(cudf::type_id::EMPTY),
+        num_rows,
+        cuda::device_buffer<std::byte>{cudf::get_default_stream(),
+                                       cudf::get_current_device_resource_ref()},
+        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+        0));
     }
     tables.emplace_back(std::move(columns));
   }

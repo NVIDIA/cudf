@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import asyncio
 
 import pytest
 
@@ -13,37 +13,34 @@ import polars as pl
 
 import pylibcudf as plc
 from cudf_streaming.channel_metadata import (
+    ChannelMetadata,
     OrderKey,
     OrderScheme,
     Ordering,
+    Partitioning,
+    RowOrdering,
+    RowOrderingScope,
 )
 from cudf_streaming.table_chunk import TableChunk
+from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars import Translator
 from cudf_polars.containers import DataFrame
-from cudf_polars.dsl.ir import Cache, Join
+from cudf_polars.dsl.ir import Join
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.streaming.actor_graph.core import evaluate_logical_plan
 from cudf_polars.streaming.actor_graph.join import (
+    _forward_join_partitioning,
     _make_ordered_strategy,
     _ordered_join_decision,
     _use_pwise_join,
 )
-from cudf_polars.streaming.actor_graph.utils import NormalizedPartitioning
-from cudf_polars.streaming.base import PartitionInfo
-from cudf_polars.streaming.parallel import lower_ir_graph
-from cudf_polars.streaming.shuffle import Shuffle
-from cudf_polars.streaming.statistics import collect_statistics
+from cudf_polars.streaming.actor_graph.partitioning import NormalizedPartitioning
+from cudf_polars.streaming.actor_graph.utils import ChunkSampler, gather_in_task_group
 from cudf_polars.testing.asserts import assert_gpu_result_equal
 from cudf_polars.testing.engine_utils import warns_on_spmd
-from cudf_polars.utils.config import ConfigOptions, StreamingExecutor
-from cudf_polars.utils.versions import POLARS_VERSION_LT_138
-
-if TYPE_CHECKING:
-    import concurrent.futures
-
-    from cudf_streaming.channel_metadata import ChannelMetadata
+from cudf_polars.utils.config import ConfigOptions
 
 
 @pytest.fixture
@@ -130,7 +127,7 @@ def test_join_with_underestimated_broadcast_input(tmp_path, streaming_engine_fac
             broadcast_limit=1_024,
             target_partition_size=1 << 20,
             max_rows_per_partition=2 * right_row_count,
-            dynamic_planning={"sample_chunk_count": 1},
+            dynamic_planning={"sample_byte_count": 1},
         )
     )
     left = pl.scan_parquet(left_path / "*.parquet")
@@ -145,6 +142,43 @@ def test_join_with_underestimated_broadcast_input(tmp_path, streaming_engine_fac
         engine=engine,
         check_row_order=False,
     )
+
+
+def test_chunk_sampler_exceeds_chunk_estimate(spmd_engine):
+    context = spmd_engine.context
+    stream = context.br().stream_pool.get_stream()
+    chunks = [
+        TableChunk.from_pylibcudf_table(
+            DataFrame.from_polars(pl.DataFrame({"x": list(range(n))}), stream).table,
+            stream,
+            exclusive_view=True,
+            br=context.br(),
+        )
+        for n in (1, 1, 1, 100)
+    ]
+    ch_in = context.create_channel()
+    sampler = ChunkSampler(
+        context,
+        ch_in,
+        max_bytes=sum(chunk.data_alloc_size() for chunk in chunks[:3]) + 1,
+        ch_in_chunk_count=2,
+    )
+
+    async def produce():
+        for i, chunk in enumerate(chunks):
+            await ch_in.send(context, Message(i, chunk))
+        await ch_in.drain(context)
+
+    _, sample = asyncio.run(
+        gather_in_task_group(
+            produce(),
+            sampler.sample(reservation_context=None, channel_reservation_context=None),
+        )
+    )
+    assert len(sample.local_sample.chunks) == sample.total_chunks == 4
+    assert sample.total_size == sample.local_sample.size
+    assert sample.total_rows == sample.local_sample.rows == 103
+    sample.local_sample.chunks.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -256,9 +290,6 @@ def _set_sorted_join_metadata(spmd_engine_factory) -> ChannelMetadata:
     return metadata_collector[0]
 
 
-@pytest.mark.skipif(
-    POLARS_VERSION_LT_138, reason="set_sorted lowers to unsupported hint ir"
-)
 def test_ordered_join_after_set_sorted_inputs(spmd_engine_factory):
     metadata = _set_sorted_join_metadata(spmd_engine_factory)
 
@@ -268,7 +299,61 @@ def test_ordered_join_after_set_sorted_inputs(spmd_engine_factory):
     (ordering,) = metadata.partitioning.inter_rank.orderings
     assert tuple(key.column_index for key in ordering.keys) == (0,)
     assert ordering.strict_boundaries is True
-    assert ordering.locally_ordered is False
+    assert metadata.partitioning.row_orderings == ()
+
+
+@pytest.mark.parametrize(
+    "how,maintain_order,expected_column",
+    [
+        ("inner", "left", "left_value"),
+        ("inner", "right", "right_value"),
+        ("cross", "left", "left_value"),
+        ("cross", "right", None),
+        ("semi", "left", None),
+        ("anti", "left", None),
+    ],
+)
+def test_partitionwise_join_preserves_maintained_side_ordering(
+    spmd_engine, how, maintain_order, expected_column
+) -> None:
+    left = pl.LazyFrame({"k": [1], "left_value": [2]})
+    right = pl.LazyFrame({"k": [1], "right_value": [3]})
+    q = (
+        left.join(right, how=how, maintain_order=maintain_order)
+        if how == "cross"
+        else left.join(right, on="k", how=how, maintain_order=maintain_order)
+    )
+    join = _join_ir(q)
+    child_metadatas = []
+    for child, column in zip(join.children, ("left_value", "right_value"), strict=True):
+        ordering_column = column if column in child.schema else "k"
+        key = OrderKey(
+            tuple(child.schema).index(ordering_column),
+            plc.types.Order.ASCENDING,
+            plc.types.NullOrder.BEFORE,
+        )
+        child_metadatas.append(
+            ChannelMetadata(
+                local_count=1,
+                partitioning=Partitioning(
+                    row_orderings=(RowOrdering((key,), RowOrderingScope.GLOBAL),)
+                ),
+            )
+        )
+
+    result = _forward_join_partitioning(
+        join,
+        child_metadatas,
+        spmd_engine.context,
+    )
+
+    if expected_column is None:
+        assert result is None or result.row_orderings == ()
+        return
+    assert result is not None
+    (row_ordering,) = result.row_orderings
+    (key,) = row_ordering.order_keys
+    assert tuple(join.schema)[key.column_index] == expected_column
 
 
 def test_ordered_join_strategy_matches_exact_ordering_width(spmd_engine):
@@ -278,6 +363,17 @@ def test_ordered_join_strategy_matches_exact_ordering_width(spmd_engine):
     partitioning = _order_partitioning(spmd_engine, (0, 1))
 
     assert _make_ordered_strategy(join_ir, partitioning, partitioning) is None
+
+
+def test_ordered_join_requires_flat_input_partitioning(spmd_engine):
+    left = pl.LazyFrame({"k": [1], "x": [2]})
+    right = pl.LazyFrame({"k": [1], "y": [3]})
+    join_ir = _join_ir(left.join(right, on="k", how="inner"))
+    flat = _order_partitioning(spmd_engine, (0,))
+    rank_only = NormalizedPartitioning(flat.inter_rank_scheme, None)
+
+    assert _make_ordered_strategy(join_ir, rank_only, flat) is None
+    assert _make_ordered_strategy(join_ir, flat, rank_only) is None
 
 
 def test_ordered_join_strategy_checks_order_key_semantics(spmd_engine):
@@ -331,7 +427,6 @@ def assert_conditional_join(reverse, max_rows_per_partition, streaming_engine_fa
         StreamingOptions(
             max_rows_per_partition=max_rows_per_partition,
             fallback_mode="warn",
-            dynamic_planning=None,
         ),
     )
     left = pl.LazyFrame({"x": range(15), "y": [1, 2, 3] * 5})
@@ -531,22 +626,14 @@ def test_join_maintain_order_fallback_streaming(
 
 @pytest.mark.parametrize("broadcast_limit", [1, 48, 128, 1024])
 def test_broadcast_limit(
-    left,
-    right,
     broadcast_limit,
-    parquet_stats_executor: concurrent.futures.ThreadPoolExecutor,
+    streaming_engine_factory,
 ):
-    engine = pl.GPUEngine(
-        raise_on_fail=True,
-        executor="streaming",
-        executor_options={
-            "max_rows_per_partition": 3,
-            # target_partition_size=1 makes broadcast_limit/1 = broadcast_limit
-            # partitions, giving a clean partition-count threshold for this test.
-            "target_partition_size": 1,
-            "broadcast_limit": broadcast_limit,
-            "dynamic_planning": None,  # Requires static planning
-        },
+    engine = streaming_engine_factory(
+        StreamingOptions(
+            target_partition_size=128,
+            broadcast_limit=broadcast_limit,
+        )
     )
     left = pl.LazyFrame(
         {
@@ -564,42 +651,14 @@ def test_broadcast_limit(
     )
 
     q = left.join(right, on="y", how="inner")
-    ir = Translator(q._ldf.visit(), engine).translate_ir()
-    config_options = ConfigOptions.from_polars_engine(engine)
-    lowering = lower_ir_graph(
-        ir,
-        config_options,
-        collect_statistics(
-            ir,
-            config_options,
-            parquet_stats_executor,
-        ),
-    )
-    shuffle_nodes = [
-        type(node) for node in lowering.partition_info if isinstance(node, Shuffle)
-    ]
-
-    # NOTE: Expect small table to have 3 partitions (9 / 3).
-    # Therefore, we will get a shuffle-based join if our
-    # "broadcast_limit" config is less than 3 (with target_partition_size=1).
-    if broadcast_limit < 3:
-        # Expect shuffle-based join
-        assert len(shuffle_nodes) == 2
-    else:
-        # Expect broadcast join
-        assert len(shuffle_nodes) == 0
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
 
 
-def test_shared_join_preserves_partitioning(
-    parquet_stats_executor: concurrent.futures.ThreadPoolExecutor,
-):
-    engine = pl.GPUEngine(
-        raise_on_fail=True,
-        executor="streaming",
-        executor_options={
-            "max_rows_per_partition": 3,
-            "dynamic_planning": None,  # Requires static planning
-        },
+def test_shared_join_correctness(streaming_engine_factory):
+    engine = streaming_engine_factory(
+        StreamingOptions(
+            max_rows_per_partition=3, target_partition_size=128, broadcast_limit=1
+        )
     )
 
     left = pl.LazyFrame({"key": list(range(20)) * 5, "val_a": range(100)})
@@ -609,38 +668,12 @@ def test_shared_join_preserves_partitioning(
     # Use joined result twice to trigger Cache (CSE)
     q = pl.concat(
         [
-            joined.group_by("key").agg(pl.col("val_a").sum()),
-            joined.group_by("key").agg(pl.col("val_b").sum()),
+            joined.group_by("key").agg(pl.col("val_a").sum().alias("value")),
+            joined.group_by("key").agg(pl.col("val_b").sum().alias("value")),
         ]
     )
 
-    config_options = ConfigOptions.from_polars_engine(engine)
-    ir = Translator(q._ldf.visit(), engine).translate_ir()
-    lowering = lower_ir_graph(
-        ir,
-        config_options,
-        collect_statistics(ir, config_options, parquet_stats_executor),
-    )
-    lowered_ir = lowering.lowered
-    partition_info = lowering.partition_info
-
-    assert not any(isinstance(node, Cache) for node in traversal([lowered_ir]))
-
-    # Removing Cache should preserve the shared join's partitioning on 'key'.
-    join_partitioning = [
-        [ne.name for ne in partition_info[node].partitioned_on]
-        for node in traversal([lowered_ir])
-        if isinstance(node, Join)
-    ]
-    assert join_partitioning == [["key"]], (
-        f"Shared join should be partitioned on 'key', got {join_partitioning}"
-    )
-
-    # Only 2 shuffles needed (for join sides, not for groupby)
-    num_shuffles = sum(
-        1 for node in traversal([lowered_ir]) if isinstance(node, Shuffle)
-    )
-    assert num_shuffles == 2, f"Expected 2 shuffles, got {num_shuffles}"
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
 
 
 def test_dynamic_planning_skips_compile_time_partition_wise_join():
@@ -653,14 +686,7 @@ def test_dynamic_planning_skips_compile_time_partition_wise_join():
     )
     ir = Translator(q._ldf.visit(), engine).translate_ir()
     join_ir = next(n for n in traversal([ir]) if isinstance(n, Join))
-    left_ir, right_ir = join_ir.children
-    executor = StreamingExecutor(dynamic_planning={})
-    partition_info = {
-        join_ir: PartitionInfo(1, partitioned_on=()),
-        left_ir: PartitionInfo(1, partitioned_on=()),
-        right_ir: PartitionInfo(1, partitioned_on=()),
-    }
-    assert not _use_pwise_join(executor, partition_info, join_ir)
+    assert not _use_pwise_join(join_ir)
 
 
 def test_join_computed_expr_right_key(streaming_engine_factory) -> None:

@@ -33,8 +33,6 @@
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
-#include <rmm/exec_policy.hpp>
-
 #include <cuda/stream>
 
 #include <memory>
@@ -196,7 +194,7 @@ struct rolling_postprocessor {
   FollowingWindowIterator following_window_begin;
   int min_periods;
   cuda::stream_ref stream;
-  rmm::device_async_resource_ref mr;
+  cudf::memory_resources mr;
 
   // Default case: pass through the intermediate result unchanged
   template <aggregation::Kind k>
@@ -253,7 +251,7 @@ struct rolling_postprocessor {
                                                      min_periods,
                                                      collect_agg._null_handling,
                                                      stream,
-                                                     cudf::get_current_device_resource_ref());
+                                                     mr.as_temporary());
 
     return lists::detail::distinct(lists_column_view{collected_list->view()},
                                    collect_agg._nulls_equal,
@@ -420,7 +418,7 @@ struct rolling_window_launcher {
                                      int min_periods,
                                      [[maybe_unused]] rolling_aggregation const& agg,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr)
+                                     cudf::memory_resources mr)
     requires(corresponding_rolling_operator<InputType, op>::type::is_supported())
   {
     auto const do_rolling = [&](auto const& device_op) {
@@ -438,8 +436,7 @@ struct rolling_window_launcher {
       auto const d_inp_ptr         = column_device_view::create(input, stream);
       auto const d_default_out_ptr = column_device_view::create(default_outputs, stream);
       auto const d_out_ptr = mutable_column_device_view::create(output->mutable_view(), stream);
-      auto d_valid_count =
-        cudf::detail::device_scalar<size_type>{0, stream, cudf::get_current_device_resource_ref()};
+      auto d_valid_count = cudf::detail::device_scalar<size_type>{0, stream, mr.get_temporary_mr()};
 
       auto constexpr block_size = 256;
       auto const grid           = cudf::detail::grid_1d(input.size(), block_size);
@@ -466,8 +463,9 @@ struct rolling_window_launcher {
 
     if constexpr (is_arg_minmax && std::is_same_v<InputType, cudf::struct_view>) {
       // Using comp_generator to create a LESS operator for finding ARGMIN/ARGMAX of structs.
-      auto const comp_generator =
-        cudf::reduction::detail::arg_minmax_binop_generator::create<op>(input, stream);
+      cudf::memory_resources mrs(mr);
+      auto const comp_generator = cudf::reduction::detail::arg_minmax_binop_generator::create<op>(
+        input, stream, mrs.as_temporary());
       auto const device_op =
         create_rolling_operator<InputType, op>{}(min_periods, comp_generator.binop());
       return do_rolling(device_op);
@@ -487,7 +485,7 @@ struct rolling_window_launcher {
                                      int,
                                      rolling_aggregation const&,
                                      cuda::stream_ref,
-                                     rmm::device_async_resource_ref)
+                                     cudf::memory_resources)
     requires(!corresponding_rolling_operator<InputType, op>::type::is_supported())
   {
     CUDF_FAIL("Invalid aggregation type/pair");
@@ -512,7 +510,7 @@ struct dispatch_rolling {
                                      size_type min_periods,
                                      rolling_aggregation const& agg,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr)
+                                     cudf::memory_resources mr)
   {
     // do any preprocessing of aggregations (eg, MIN -> ARGMIN, COLLECT_LIST -> nothing)
     auto preprocessed_aggs =
@@ -555,7 +553,7 @@ struct dispatch_rolling {
  *                               FollowingWindowIterator following_window_begin,
  *                               size_type min_periods,
  *                               rolling_aggregation const& agg,
- *                               rmm::device_async_resource_ref mr)
+ *                               cudf::memory_resources mr)
  *
  * @param stream CUDA stream used for device memory operations and kernel launches.
  */
@@ -567,7 +565,7 @@ std::unique_ptr<column> rolling_window(column_view const& input,
                                        size_type min_periods,
                                        rolling_aggregation const& agg,
                                        cuda::stream_ref stream,
-                                       rmm::device_async_resource_ref mr)
+                                       cudf::memory_resources mr)
 {
   static_assert(warp_size == cudf::detail::size_in_bits<cudf::bitmask_type>(),
                 "bitmask_type size does not match CUDA warp size");

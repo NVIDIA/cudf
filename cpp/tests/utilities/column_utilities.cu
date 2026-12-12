@@ -19,16 +19,19 @@
 #include <cudf/lists/list_view.hpp>
 #include <cudf/structs/struct_view.hpp>
 #include <cudf/table/table_device_view.cuh>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/type_checks.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/std/bit>
 #include <cuda/std/cmath>
+#include <cuda/std/concepts>
 #include <cuda/std/iterator>
 #include <cuda/std/limits>
 #include <cuda/std/type_traits>
@@ -280,12 +283,11 @@ struct column_property_comparator {
                   debug_output_level verbosity,
                   cuda::stream_ref stream,
                   cudf::memory_resources mr)
-    requires(!std::is_same_v<T, cudf::list_view> && !std::is_same_v<T, cudf::struct_view>)
   {
     return compare_common(lhs, rhs, lhs_row_indices, rhs_row_indices, verbosity, stream, mr);
   }
 
-  template <typename T>
+  template <cudf::concepts::list_view T>
   bool operator()(cudf::column_view const& lhs,
                   cudf::column_view const& rhs,
                   cudf::column_view const& lhs_row_indices,
@@ -293,7 +295,6 @@ struct column_property_comparator {
                   debug_output_level verbosity,
                   cuda::stream_ref stream,
                   cudf::memory_resources mr)
-    requires(std::is_same_v<T, cudf::list_view>)
   {
     if (!compare_common(lhs, rhs, lhs_row_indices, rhs_row_indices, verbosity, stream, mr)) {
       return false;
@@ -326,7 +327,7 @@ struct column_property_comparator {
     return true;
   }
 
-  template <typename T>
+  template <cudf::concepts::struct_view T>
   bool operator()(cudf::column_view const& lhs,
                   cudf::column_view const& rhs,
                   cudf::column_view const& lhs_row_indices,
@@ -334,7 +335,6 @@ struct column_property_comparator {
                   debug_output_level verbosity,
                   cuda::stream_ref stream,
                   cudf::memory_resources mr)
-    requires(std::is_same_v<T, cudf::struct_view>)
   {
     if (!compare_common(lhs, rhs, lhs_row_indices, rhs_row_indices, verbosity, stream, mr)) {
       return false;
@@ -434,13 +434,12 @@ class corresponding_rows_not_equivalent {
   }
 
   struct typed_element_not_equivalent {
-    template <typename T>
+    template <cuda::std::floating_point T>
     __device__ bool operator()(column_device_view const& lhs,
                                column_device_view const& rhs,
                                size_type lhs_index,
                                size_type rhs_index,
                                size_type fp_ulps)
-      requires(std::is_floating_point_v<T>)
     {
       if (lhs.is_valid(lhs_index) and rhs.is_valid(rhs_index)) {
         T const x = lhs.element<T>(lhs_index);
@@ -461,7 +460,7 @@ class corresponding_rows_not_equivalent {
 
     template <typename T, typename... Args>
     __device__ bool operator()(Args...)
-      requires(not std::is_floating_point_v<T>)
+      requires(not cuda::std::floating_point<T>)
     {
       // Non-floating point inequality is checked already
       return true;
@@ -567,14 +566,16 @@ struct column_comparator_impl {
                          corresponding_rows_unequal<decltype(device_comparator)>,
                          corresponding_rows_not_equivalent<decltype(device_comparator)>>;
 
-    auto differences =
-      rmm::device_uvector<int>(lhs_row_indices.size(),
-                               stream,
-                               mr.get_temporary_mr());  // worst case: everything different
-    auto input_iter = cuda::counting_iterator<cudf::size_type>{0};
+    auto differences_storage =
+      cuda::device_buffer<int>(stream,
+                               mr.get_temporary_mr(),
+                               lhs_row_indices.size(),
+                               cuda::no_init);  // worst case: everything different
+    cudf::device_span<int> differences = differences_storage;
+    auto input_iter                    = cuda::counting_iterator<cudf::size_type>{0};
 
-    auto diff_map =
-      rmm::device_uvector<bool>(lhs_row_indices.size(), stream, mr.get_temporary_mr());
+    auto diff_map = cuda::device_buffer<bool>(
+      stream, mr.get_temporary_mr(), lhs_row_indices.size(), cuda::no_init);
 
     thrust::transform(
       rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
@@ -591,10 +592,10 @@ struct column_comparator_impl {
                                      differences.begin(),
                                      cuda::std::identity{});
 
-    differences.resize(cuda::std::distance(differences.begin(), diff_iter),
-                       stream);  // shrink back down
+    // TODO: Use resize() once https://github.com/NVIDIA/cccl/issues/12051 is resolved.
+    differences = differences.first(cuda::std::distance(differences.begin(), diff_iter));
 
-    if (not differences.is_empty()) {
+    if (not differences.empty()) {
       if (verbosity != debug_output_level::QUIET) {
         // GTEST_FAIL() does a return that conflicts with our return type. so hide it in a lambda.
         [&]() {
@@ -632,7 +633,9 @@ struct column_comparator_impl<list_view, check_exact_equality> {
     if (lhs_row_indices.is_empty()) { return true; }
 
     // worst case - everything is different
-    rmm::device_uvector<int> differences(lhs_row_indices.size(), stream, mr.get_temporary_mr());
+    cuda::device_buffer<int> differences_storage(
+      stream, mr.get_temporary_mr(), lhs_row_indices.size(), cuda::no_init);
+    cudf::device_span<int> differences = differences_storage;
 
     // compare offsets, taking slicing into account
 
@@ -715,10 +718,10 @@ struct column_comparator_impl<list_view, check_exact_equality> {
         return false;
       });
 
-    differences.resize(cuda::std::distance(differences.begin(), diff_iter),
-                       stream);  // shrink back down
+    // TODO: Use resize() once https://github.com/NVIDIA/cccl/issues/12051 is resolved.
+    differences = differences.first(cuda::std::distance(differences.begin(), diff_iter));
 
-    if (not differences.is_empty()) {
+    if (not differences.empty()) {
       if (verbosity != debug_output_level::QUIET) {
         // GTEST_FAIL() does a return that conflicts with our return type. so hide it in a lambda.
         [&]() {
@@ -825,10 +828,13 @@ struct column_comparator {
   }
 };
 
-void check_non_empty_nulls(column_view const& lhs, column_view const& rhs, cuda::stream_ref stream)
+void check_non_empty_nulls(column_view const& lhs,
+                           column_view const& rhs,
+                           cuda::stream_ref stream,
+                           cudf::memory_resources mr)
 {
-  auto check_column_nulls = [stream](column_view const& col, char const* col_name) {
-    if (cudf::detail::has_nonempty_nulls(col, stream)) {
+  auto check_column_nulls = [stream, mr](column_view const& col, char const* col_name) {
+    if (cudf::detail::has_nonempty_nulls(col, stream, mr.as_temporary())) {
       throw std::invalid_argument(col_name + std::string(" column has non-empty nulls"));
     }
   };
@@ -849,7 +855,7 @@ bool expect_column_properties_equal(column_view const& lhs,
                                     cuda::stream_ref stream,
                                     cudf::memory_resources mr)
 {
-  check_non_empty_nulls(lhs, rhs, stream);
+  check_non_empty_nulls(lhs, rhs, stream, mr);
   auto lhs_indices = generate_all_row_indices(lhs.size(), stream, mr);
   auto rhs_indices = generate_all_row_indices(rhs.size(), stream, mr);
   return cudf::type_dispatcher(lhs.type(),
@@ -872,7 +878,7 @@ bool expect_column_properties_equivalent(column_view const& lhs,
                                          cuda::stream_ref stream,
                                          cudf::memory_resources mr)
 {
-  check_non_empty_nulls(lhs, rhs, stream);
+  check_non_empty_nulls(lhs, rhs, stream, mr);
   auto lhs_indices = generate_all_row_indices(lhs.size(), stream, mr);
   auto rhs_indices = generate_all_row_indices(rhs.size(), stream, mr);
   return cudf::type_dispatcher(lhs.type(),
@@ -895,10 +901,7 @@ bool expect_columns_equal(cudf::column_view const& lhs,
                           cuda::stream_ref stream,
                           cudf::memory_resources mr)
 {
-  // TODO: check_non_empty_nulls (via has_nonempty_nulls) still allocates temporaries from the
-  // current device resource. Once it accepts a memory resource, callers can guard comparisons
-  // with fail_on_current_device_resource_use().
-  check_non_empty_nulls(lhs, rhs, stream);
+  check_non_empty_nulls(lhs, rhs, stream, mr);
   auto lhs_indices = generate_all_row_indices(lhs.size(), stream, mr);
   auto rhs_indices = generate_all_row_indices(rhs.size(), stream, mr);
   return cudf::type_dispatcher(lhs.type(),
@@ -924,7 +927,7 @@ bool expect_columns_equivalent(cudf::column_view const& lhs,
                                cuda::stream_ref stream,
                                cudf::memory_resources mr)
 {
-  check_non_empty_nulls(lhs, rhs, stream);
+  check_non_empty_nulls(lhs, rhs, stream, mr);
   auto lhs_indices = generate_all_row_indices(lhs.size(), stream, mr);
   auto rhs_indices = generate_all_row_indices(rhs.size(), stream, mr);
   return cudf::type_dispatcher(lhs.type(),
@@ -1014,7 +1017,7 @@ bool validate_host_masks(std::vector<bitmask_type> const& expected_mask,
                      });
 }
 
-template <typename T, std::enable_if_t<cudf::is_fixed_point<T>()>*>
+template <cudf::concepts::fixed_point T>
 std::pair<thrust::host_vector<T>, std::vector<bitmask_type>> to_host(column_view c,
                                                                      cuda::stream_ref stream,
                                                                      cudf::memory_resources mr)
@@ -1048,7 +1051,7 @@ struct strings_to_host_fn {
                   char const* chars,
                   cudf::column_view const& offsets,
                   cuda::stream_ref stream)
-    requires(std::is_same_v<OffsetType, int32_t> || std::is_same_v<OffsetType, int64_t>)
+    requires(cuda::std::same_as<OffsetType, int32_t> or cuda::std::same_as<OffsetType, int64_t>)
   {
     auto const h_offsets = cudf::detail::make_std_vector(
       cudf::device_span<OffsetType const>(offsets.data<OffsetType>(), offsets.size()), stream);
@@ -1065,7 +1068,6 @@ struct strings_to_host_fn {
                   char const*,
                   cudf::column_view const&,
                   cuda::stream_ref)
-    requires(!std::is_same_v<OffsetType, int32_t> && !std::is_same_v<OffsetType, int64_t>)
   {
     CUDF_FAIL("invalid offsets type");
   }

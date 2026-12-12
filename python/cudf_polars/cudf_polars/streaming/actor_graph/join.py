@@ -15,6 +15,7 @@ from cudf_streaming.channel_metadata import (
     OrderKey,
     OrderScheme,
     Partitioning,
+    RowOrderingScope,
 )
 from cudf_streaming.table_chunk import (
     TableChunk,
@@ -29,8 +30,10 @@ from rapidsmpf.streaming.core.memory_reserve_or_wait import (
 from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars.containers import DataFrame
+from cudf_polars.dsl.cpu_evaluate import evaluate_ir
 from cudf_polars.dsl.ir import IR, Join, Projection
 from cudf_polars.dsl.utils.naming import names_to_indices
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.collectives.allgather import (
     AllGatherManager,
 )
@@ -45,6 +48,12 @@ from cudf_polars.streaming.actor_graph.dispatch import (
 )
 from cudf_polars.streaming.actor_graph.join_planning import JoinPlanningState
 from cudf_polars.streaming.actor_graph.nodes import default_node_multi
+from cudf_polars.streaming.actor_graph.partitioning import (
+    NormalizedPartitioning,
+    is_row_ordered_by,
+    maybe_remap_partitioning,
+    remap_ordering_keys,
+)
 from cudf_polars.streaming.actor_graph.prefilter import (
     JoinPrefilterExecution,
     RuntimePrefilterStatistics,
@@ -58,17 +67,13 @@ from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
     ChunkSampler,
     ChunkStore,
-    NormalizedPartitioning,
     TableSample,
     TableSizeStats,
-    _update_ordering_indices,
     allgather_reduce,
     chunk_to_frame,
-    clear_local_ordering,
+    concat_batch,
     empty_table_chunk,
     gather_in_task_group,
-    join_preserves_side_order,
-    maybe_remap_partitioning,
     process_children,
     recv_metadata,
     replay_buffered_channel,
@@ -85,10 +90,12 @@ from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.utils import _concat, partition_range
 
 if TYPE_CHECKING:
-    from collections.abc import MutableMapping, Sequence
+    from collections.abc import Sequence
 
     from cudf_streaming.channel_metadata import Ordering
+    from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
 
@@ -101,13 +108,51 @@ if TYPE_CHECKING:
         PrefilterExecution,
     )
     from cudf_polars.streaming.actor_graph.tracing import ActorTracer
-    from cudf_polars.streaming.base import PartitionInfo
     from cudf_polars.streaming.filter_hint import (
         JoinSide,
         Prefilter,
         PushdownFilterHint,
     )
     from cudf_polars.utils.config import StreamingExecutor
+
+
+def _join_preserves_side_order(
+    how: Literal["Inner", "Left", "Right", "Full", "Semi", "Anti", "Cross"],
+    maintain_order: Literal["none", "left", "right", "left_right", "right_left"],
+    side: Literal["left", "right"],
+) -> bool:
+    """Return whether a join preserves one input's row order."""
+    return maintain_order.startswith(side) and (
+        how == "Inner"
+        or (side == "left" and how in ("Left", "Cross"))
+        or (side == "right" and how == "Right")
+    )
+
+
+def _preserved_join_side(ir: Join) -> Literal["left", "right"] | None:
+    """Return the input side whose row order the join preserves."""
+    how, maintain_order = ir.options[0], ir.options[5]
+    for side in ("left", "right"):
+        if _join_preserves_side_order(how, maintain_order, side):
+            return side
+    return None
+
+
+def _remap_join_partitioning(
+    ir: Join,
+    metadata: ChannelMetadata,
+    child_index: int,
+    context: Context,
+) -> Partitioning | None:
+    """Remap one join input's metadata to the output schema."""
+    side: Literal["left", "right"] = "left" if child_index == 0 else "right"
+    return maybe_remap_partitioning(
+        ir,
+        metadata.partitioning,
+        child_index=child_index,
+        context=context,
+        preserves_row_order=_preserved_join_side(ir) == side,
+    )
 
 
 @dataclass(frozen=True)
@@ -159,6 +204,10 @@ class OrderedJoinStrategy:
     """Aligned output ordering for the right side."""
     output_ordering: Ordering
     """Join-output ordering metadata."""
+    left_input_rows_ordered: bool
+    """Whether left input rows follow ``left_input_ordering``."""
+    right_input_rows_ordered: bool
+    """Whether right input rows follow ``right_input_ordering``."""
 
 
 type JoinStrategy = BroadcastJoinStrategy | ShuffleJoinStrategy | OrderedJoinStrategy
@@ -186,7 +235,7 @@ class JoinCollectiveIds:
                 "Dynamic join requires 3 reserved collective IDs "
                 "(allgather + left shuffle + right shuffle); got "
                 f"{len(collective_ids)} for this Join. "
-                "Ensure ReserveOpIDs is run with dynamic_planning enabled."
+                "Ensure ReserveOpIDs is run before actor dispatch."
             )
         return cls(*collective_ids[:3])
 
@@ -217,69 +266,6 @@ class JoinCollectiveIds:
         return self.shuffle(target_side)
 
 
-@define_actor()
-async def broadcast_join_actor(
-    context: Context,
-    comm: Communicator,
-    ir: Join,
-    ir_context: IRExecutionContext,
-    ch_out: Channel[TableChunk],
-    ch_left: Channel[TableChunk],
-    ch_right: Channel[TableChunk],
-    broadcast_side: Literal["left", "right"],
-    collective_id: int,
-    target_partition_size: int,
-) -> None:
-    """
-    Broadcast-join actor for rapidsmpf.
-
-    Parameters
-    ----------
-    context
-        The rapidsmpf context.
-    comm
-        The communicator.
-    ir
-        The Join IR node.
-    ir_context
-        The execution context for the IR node.
-    ch_out
-        The output Channel[TableChunk].
-    ch_left
-        The left input Channel[TableChunk].
-    ch_right
-        The right input Channel[TableChunk].
-    broadcast_side
-        The side to broadcast.
-    collective_id
-        Pre-allocated collective ID for this operation.
-    target_partition_size
-        The target partition size in bytes.
-    """
-    async with shutdown_on_error(
-        context,
-        chs_in=(ch_left, ch_right),
-        chs_out=(ch_out,),
-        trace_ir=ir,
-        ir_context=ir_context,
-    ) as actor_scope:
-        tracer = actor_scope.tracer
-        ir_context = actor_scope.require_ir_context()
-        await broadcast_join(
-            context,
-            comm,
-            ir,
-            ir_context,
-            ch_out,
-            ch_left,
-            ch_right,
-            BroadcastJoinStrategy(side=broadcast_side),
-            collective_id,
-            target_partition_size,
-            tracer=tracer,
-        )
-
-
 async def _collect_small_side_for_broadcast(
     context: Context,
     comm: Communicator,
@@ -305,13 +291,22 @@ async def _collect_small_side_for_broadcast(
 
     dfs: list[DataFrame] = []
     if need_allgather:
-        allgather = AllGatherManager(context, comm, collective_id)
-        with allgather.inserting() as inserter:
-            for s_id in range(len(chunks)):
-                await inserter.insert(s_id, chunks.pop(0))
         stream = ir_context.get_cuda_stream()
-        # TODO: if we can't concatenate and we needn't then this spuriously fails.
-        gathered = await allgather.extract_concatenated(stream, ir_context=ir_context)
+        async with AllGatherManager(
+            context,
+            comm,
+            collective_id,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.BROADCAST_ALLGATHER
+            ),
+        ) as allgather:
+            with allgather.inserting() as inserter:
+                for s_id in range(len(chunks)):
+                    await inserter.insert(s_id, chunks.pop(0))
+            # TODO: if we can't concatenate and we needn't then this spuriously fails.
+            gathered = await allgather.extract_concatenated(
+                stream, ir_context=ir_context
+            )
         # When every rank inserted zero chunks, the AllGather has no schema
         # to infer and returns a 0 column table. Substitute a properly typed
         # empty table for the small side so downstream joins still match the
@@ -335,21 +330,8 @@ async def _collect_small_side_for_broadcast(
             raise RuntimeError(
                 "Broadcast join selected but broadcast side cannot be constructed"
             )
-        if can_concatenate:
-            chunks, extra = await make_table_chunks_available_or_wait(
-                context,
-                chunks,
-                reserve_extra=0 if len(chunks) == 1 else size,
-                net_memory_delta=0,
-            )
-            with opaque_memory_usage(extra):
-                dfs = [
-                    _concat(
-                        *[chunk_to_frame(chunk, ir) for chunk in chunks],
-                        context=ir_context,
-                    )
-                ]
-        else:
+        groups = [chunks]
+        if not can_concatenate:
             # Group greedily ensuring that only single-chunk groups can be
             # above MAX_ROWS_PER_PARTITION.
             groups = []
@@ -365,22 +347,19 @@ async def _collect_small_side_for_broadcast(
                 rows += chunk_rows
             if group:
                 groups.append(group)
-            del chunks
-            for group in groups:
-                group_size = sum(chunk.data_alloc_size() for chunk in group)
-                group, extra = await make_table_chunks_available_or_wait(  # noqa: PLW2901
-                    context,
+        dfs = [
+            chunk_to_frame(
+                await concat_batch(
                     group,
-                    reserve_extra=0 if len(group) == 1 else group_size,
-                    net_memory_delta=0,
-                )
-                with opaque_memory_usage(extra):
-                    dfs.append(
-                        _concat(
-                            *[chunk_to_frame(chunk, ir) for chunk in group],
-                            context=ir_context,
-                        )
-                    )
+                    context,
+                    ir.schema,
+                    ir_context,
+                    site=ReservationSite.BROADCAST_COLLECT,
+                ),
+                ir,
+            )
+            for group in groups
+        ]
 
     return dfs, size
 
@@ -389,18 +368,14 @@ async def _broadcast_join_large_chunk(
     context: Context,
     ir: Join,
     ir_context: IRExecutionContext,
-    ch_out: Channel[TableChunk],
     small_dfs: list[DataFrame],
     small_child: IR,
-    large_chunk: TableChunk,
+    large_chunk: AvailableTableChunk,
     large_child: IR,
-    seq_num: int,
     small_size: int,
     broadcast_side: Literal["left", "right"],
-    *,
-    tracer: ActorTracer | None,
-) -> int:
-    """Join one large-side chunk with the small DataFrame(s) and send the result."""
+) -> TableChunk:
+    """Join one large-side chunk with the small DataFrame(s)."""
     large_df = chunk_to_frame(large_chunk, large_child)
     large_chunk_size = large_chunk.data_alloc_size()
 
@@ -413,27 +388,31 @@ async def _broadcast_join_large_chunk(
     join_results: list[DataFrame] = []
     input_bytes = large_chunk_size + small_size
     with opaque_memory_usage(
-        await reserve_memory(context, size=input_bytes, net_memory_delta=0)
+        await reserve_memory(
+            context,
+            size=input_bytes,
+            net_memory_delta=0,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.BROADCAST_EVALUATE
+            ),
+        )
     ):
         for sdf in dfs_to_join:
             result = await ir_context.to_thread(
-                ir.do_evaluate,
-                *ir._non_child_args,
+                evaluate_ir,
+                ir,
                 *([large_df, sdf] if broadcast_side == "right" else [sdf, large_df]),
                 context=ir_context,
             )
             join_results.append(result)
+            del result
 
         df = _concat(*join_results, context=ir_context)
         del join_results
 
-    output_chunk = TableChunk.from_pylibcudf_table(
+    return TableChunk.from_pylibcudf_table(
         df.table, df.stream, exclusive_view=True, br=context.br()
     )
-    output_rows = output_chunk.shape[0]
-    await send_chunk(context, ch_out, output_chunk, seq_num, tracer=tracer)
-    del df, large_df
-    return output_rows
 
 
 async def broadcast_join(
@@ -446,7 +425,6 @@ async def broadcast_join(
     ch_right: Channel[TableChunk],
     strategy: BroadcastJoinStrategy,
     collective_id: int,
-    target_partition_size: int | None,
     *,
     tracer: ActorTracer | None,
     prefilter_statistics: RuntimePrefilterStatistics | None = None,
@@ -473,31 +451,13 @@ async def broadcast_join(
         small_child, large_child = right, left
         small_metadata, large_metadata = right_metadata, left_metadata
         local_count = left_metadata.local_count
-        partitioning = maybe_remap_partitioning(
-            ir,
-            left_metadata.partitioning,
-            child_ir=ir.children[0],
-            context=context,
-        )
-        if not join_preserves_side_order(ir.options[5], "left"):
-            partitioning = clear_local_ordering(partitioning)
+        partitioning = _remap_join_partitioning(ir, left_metadata, 0, context)
     else:
         small_ch, large_ch = ch_left, ch_right
         small_child, large_child = left, right
         small_metadata, large_metadata = left_metadata, right_metadata
         local_count = right_metadata.local_count
-        partitioning = (
-            maybe_remap_partitioning(
-                ir,
-                right_metadata.partitioning,
-                child_ir=ir.children[1],
-                context=context,
-            )
-            if ir.options[0] == "Right"
-            else None
-        )
-        if not join_preserves_side_order(ir.options[5], "right"):
-            partitioning = clear_local_ordering(partitioning)
+        partitioning = _remap_join_partitioning(ir, right_metadata, 1, context)
 
     small_duplicated = small_metadata.duplicated
     need_allgather = comm.nranks > 1 and not small_duplicated
@@ -539,20 +499,30 @@ async def broadcast_join(
             TableChunk.from_message(msg, br=context.br()),
             reserve_extra=0,
             net_memory_delta=missing_net_memory_delta,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.BROADCAST_LARGE
+            ),
         )
         input_rows += large_chunk.shape[0]
-        output_rows += await _broadcast_join_large_chunk(
+        output_chunk = await _broadcast_join_large_chunk(
             context,
             ir,
             ir_context,
-            ch_out,
             small_dfs,
             small_child,
             large_chunk,
             large_child,
-            msg.sequence_number,
             small_size,
             broadcast_side,
+        )
+        del large_chunk
+        output_rows += output_chunk.shape[0]
+        await send_chunk(
+            context,
+            ch_out,
+            output_chunk,
+            msg.sequence_number,
+            reservation_context=ir_context.channel_reservation_context(),
             tracer=tracer,
         )
 
@@ -593,6 +563,10 @@ def add_prefilter(
             ch_filtered,
             collective_id,
             prefilter_statistics,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.PREFILTER_BLOOM
+            ),
+            channel_reservation_context=ir_context.channel_reservation_context(),
         )
     elif decision.method == "broadcast_semi_join":
         domain_schema = {key.name: key.value.dtype for key in spec.domain_on}
@@ -603,6 +577,7 @@ def add_prefilter(
             spec.target_on,
             spec.domain_on,
             ("Semi", spec.nulls_equal, None, "", False, "none"),
+            None,
             target,
             Projection(domain_schema, domain),
         )
@@ -617,7 +592,6 @@ def add_prefilter(
                 ch_domain_keys,
                 BroadcastJoinStrategy(side="right"),
                 collective_id,
-                target_partition_size=None,
                 tracer=None,
                 prefilter_statistics=prefilter_statistics,
             )
@@ -629,7 +603,6 @@ def add_prefilter(
 def make_prefilter_execution(
     context: Context,
     comm: Communicator,
-    ir: Join,
     ir_context: IRExecutionContext,
     strategy: JoinStrategy,
     ch_left: Channel[TableChunk],
@@ -638,7 +611,15 @@ def make_prefilter_execution(
     collective_ids: JoinCollectiveIds,
 ) -> JoinPrefilterExecution:
     """Create the actors and channels that realize selected prefilters."""
-    execution = JoinPrefilterExecution(context, ch_left, ch_right)
+    execution = JoinPrefilterExecution(
+        context,
+        ch_left,
+        ch_right,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.PREFILTER_PROJECT_KEYS
+        ),
+        channel_reservation_context=ir_context.channel_reservation_context(),
+    )
 
     # Prepare every required domain before connecting target-side filters. This
     # is important for opposing direct filters: each filter must consume the
@@ -670,7 +651,7 @@ def make_prefilter_execution(
                     candidate.domain.channel,
                     sample.local_sample.chunks,
                     candidate.domain.metadata,
-                    trace_ir=ir,
+                    reservation_context=ir_context.channel_reservation_context(),
                 )
             )
 
@@ -764,20 +745,19 @@ def _make_ordered_strategy(
     ir: Join,
     left_partitioning: NormalizedPartitioning,
     right_partitioning: NormalizedPartitioning,
+    *,
+    left_input_rows_ordered: bool = False,
+    right_input_rows_ordered: bool = False,
 ) -> OrderedJoinStrategy | None:
     """Make an ordered strategy when both sides can align to strict boundaries."""
     if ir.options[0] not in ("Inner", "Left", "Semi", "Anti"):
         return None
 
-    left_scheme = left_partitioning.inter_rank_scheme
-    right_scheme = right_partitioning.inter_rank_scheme
-    if not isinstance(left_scheme, OrderScheme) or not isinstance(
-        right_scheme, OrderScheme
-    ):
+    left_ordering = left_partitioning.get_ordering(level="flat")
+    right_ordering = right_partitioning.get_ordering(level="flat")
+    if left_ordering is None or right_ordering is None:
         return None
 
-    left_ordering = left_scheme.orderings[0]
-    right_ordering = right_scheme.orderings[0]
     # adjust_ordering needs a strict target partitioning. Prefer the left side
     # for output metadata, then fall back to the right side if only it is strict.
     reference = left_ordering if left_ordering.strict_boundaries else right_ordering
@@ -804,17 +784,8 @@ def _make_ordered_strategy(
     if not _ordering_prefix_matches(right_ordering, reference, right_key_indices):
         return None
 
-    left_output_ordering = _update_ordering_indices(reference, left_key_indices)
-    output_ordering = _update_ordering_indices(reference, output_key_indices)
-    if not (
-        left_ordering.locally_ordered
-        and join_preserves_side_order(ir.options[5], "left")
-    ):
-        left_output_ordering = left_output_ordering.with_locally_ordered(
-            locally_ordered=False
-        )
-        output_ordering = output_ordering.with_locally_ordered(locally_ordered=False)
-
+    left_output_ordering = remap_ordering_keys(reference, left_key_indices)
+    output_ordering = remap_ordering_keys(reference, output_key_indices)
     return OrderedJoinStrategy(
         output_indices=output_key_indices,
         left_indices=left_key_indices,
@@ -824,10 +795,10 @@ def _make_ordered_strategy(
         left_input_ordering=left_ordering,
         right_input_ordering=right_ordering,
         left_output_ordering=left_output_ordering,
-        right_output_ordering=_update_ordering_indices(
-            reference, right_key_indices
-        ).with_locally_ordered(locally_ordered=False),
+        right_output_ordering=remap_ordering_keys(reference, right_key_indices),
         output_ordering=output_ordering,
+        left_input_rows_ordered=left_input_rows_ordered,
+        right_input_rows_ordered=right_input_rows_ordered,
     )
 
 
@@ -876,6 +847,9 @@ async def _join_chunks(
             ],
             reserve_extra=0,
             net_memory_delta=missing_net_memory_delta,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.CHUNK_COLLECTION
+            ),
         )
 
         input_bytes = sum(
@@ -886,28 +860,38 @@ async def _join_chunks(
             )
         )
         with opaque_memory_usage(
-            await reserve_memory(context, size=input_bytes, net_memory_delta=0)
+            await reserve_memory(
+                context,
+                size=input_bytes,
+                net_memory_delta=0,
+                reservation_context=ir_context.maybe_reservation_context(
+                    ReservationSite.EVALUATE_MAIN
+                ),
+            )
         ):
             df = await ir_context.to_thread(
-                ir.do_evaluate,
-                *ir._non_child_args,
-                chunk_to_frame(left_chunk, left),
-                chunk_to_frame(right_chunk, right),
-                context=ir_context,
+                partial(
+                    evaluate_ir,
+                    ir,
+                    chunk_to_frame(left_chunk, left),
+                    chunk_to_frame(right_chunk, right),
+                    context=ir_context,
+                )
             )
             del left_chunk, right_chunk
 
         output_chunk = TableChunk.from_pylibcudf_table(
             df.table, df.stream, exclusive_view=True, br=context.br()
         )
+        del df
         await send_chunk(
             context,
             ch_out,
             output_chunk,
             left_msg.sequence_number,
+            reservation_context=ir_context.channel_reservation_context(),
             tracer=tracer,
         )
-        del df
 
     await ch_out.drain(context)
 
@@ -970,13 +954,12 @@ async def _shuffle_join(
     # Construct a shuffle-shuffle-join pipeline.
     # The shuffle operations will pass chunks through unchanged
     # if the data is already partitioned correctly.
-    ch_left_shuffle = context.create_channel()
-    ch_right_shuffle = context.create_channel()
+    ch_left_shuffle: Channel[TableChunk] = context.create_channel()
+    ch_right_shuffle: Channel[TableChunk] = context.create_channel()
     # note: this is an actor inside of an actor. How should we log that in our traces?
     async with shutdown_on_error(
         context,
         chs_aux=(ch_left_shuffle, ch_right_shuffle),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         ir_context = actor_scope.require_ir_context()
@@ -1046,6 +1029,7 @@ async def _adjust_ordered_join_side(
     input_ordering: Ordering,
     output_ordering: Ordering,
     *,
+    input_rows_ordered: bool,
     already_aligned: bool,
     collective_id: int,
 ) -> None:
@@ -1065,7 +1049,7 @@ async def _adjust_ordered_join_side(
             ch_in,
             ChunkStore(context),
             output_metadata,
-            trace_ir=schema_ir,
+            reservation_context=ir_context.channel_reservation_context(),
         )
         return
 
@@ -1079,6 +1063,7 @@ async def _adjust_ordered_join_side(
         ch_in,
         input_ordering,
         output_ordering,
+        input_rows_ordered=input_rows_ordered,
         collective_id=collective_id,
     )
 
@@ -1133,12 +1118,11 @@ async def _ordered_join(
         tracer.decision = _ordered_join_decision(
             left_aligned=left_aligned, right_aligned=right_aligned
         )
-    ch_left_adjusted = context.create_channel()
-    ch_right_adjusted = context.create_channel()
+    ch_left_adjusted: Channel[TableChunk] = context.create_channel()
+    ch_right_adjusted: Channel[TableChunk] = context.create_channel()
     async with shutdown_on_error(
         context,
         chs_aux=(ch_left_adjusted, ch_right_adjusted),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         ir_context = actor_scope.require_ir_context()
@@ -1152,6 +1136,7 @@ async def _ordered_join(
                 ch_left,
                 strategy.left_input_ordering,
                 strategy.left_output_ordering,
+                input_rows_ordered=strategy.left_input_rows_ordered,
                 collective_id=collective_ids.shuffle("left"),
                 already_aligned=left_aligned,
             ),
@@ -1164,6 +1149,7 @@ async def _ordered_join(
                 ch_right,
                 strategy.right_input_ordering,
                 strategy.right_output_ordering,
+                input_rows_ordered=strategy.right_input_rows_ordered,
                 collective_id=collective_ids.shuffle("right"),
                 already_aligned=right_aligned,
             ),
@@ -1242,7 +1228,7 @@ def _can_join_build_chunks_separately(
 ) -> bool:
     """Return whether broadcast execution may retain separate build chunks."""
     need_allgather = comm.nranks > 1 and not metadata.duplicated
-    return not need_allgather and ir.options[0] == "Inner"
+    return not need_allgather and ir.options[0] == "Inner" and ir.options[5] == "none"
 
 
 def _allow_decomposed_broadcast(
@@ -1487,9 +1473,10 @@ async def collect_samples(
     comm: Communicator,
     join_state: JoinPlanningState,
     inputs: tuple[JoinInput, ...],
-    sample_chunk_count: int,
-    target_partition_size: int,
+    sample_byte_count: int,
     collective_id: int,
+    *,
+    ir_context: IRExecutionContext,
 ) -> None:
     """Sample inputs and attach aggregate estimates to their planning state."""
     if not inputs:
@@ -1526,8 +1513,7 @@ async def collect_samples(
             ChunkSampler(
                 context=context,
                 ch_in=input_.channel,
-                max_chunks=sample_chunk_count,
-                max_bytes=target_partition_size,
+                max_bytes=sample_byte_count,
                 ch_in_chunk_count=input_.metadata.local_count,
                 cardinality_estimator=cardinality_estimator,
                 cardinality_columns=cardinality_columns,
@@ -1538,6 +1524,10 @@ async def collect_samples(
         comm,
         samplers,
         collective_id,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.PLANNING_COLLECTIVE
+        ),
+        channel_reservation_context=ir_context.channel_reservation_context(),
     )
     for (input_, _), sample in zip(sampling_inputs, samples, strict=True):
         input_.sample = sample
@@ -1571,6 +1561,8 @@ async def resolve_prefilters(
     right_partitioning: NormalizedPartitioning,
     executor: StreamingExecutor,
     collective_id: int,
+    *,
+    ir_context: IRExecutionContext,
 ) -> None:
     """Resolve optional prefilters after selecting the join strategy."""
     config = executor.join_filter_pushdown
@@ -1585,7 +1577,6 @@ async def resolve_prefilters(
         executor.broadcast_limit,
         config.bloom_filter_max_size,
     )
-    assert executor.dynamic_planning is not None
     await collect_samples(
         context,
         comm,
@@ -1596,9 +1587,9 @@ async def resolve_prefilters(
             if isinstance(candidate.spec.domain, ExternalDomain)
             and candidate.decision is None
         ),
-        executor.dynamic_planning.sample_chunk_count,
-        executor.target_partition_size,
+        executor.dynamic_planning.sample_byte_count,
         collective_id,
+        ir_context=ir_context,
     )
     choose_prefilters(
         join_state,
@@ -1619,6 +1610,7 @@ async def _validate_broadcast_candidate(
     collective_id: int,
     *,
     can_join_build_chunks_separately: bool,
+    reservation_context: ReservationContext | None,
 ) -> bool:
     """Buffer a candidate until exhausted or proven too large to broadcast."""
     sample = input_.sample
@@ -1661,6 +1653,7 @@ async def _validate_broadcast_candidate(
         local_rows,
         int(local_is_complete),
         int(local_fits),
+        reservation_context=reservation_context,
     )
     is_complete = complete_rank_count == comm.nranks
 
@@ -1695,6 +1688,7 @@ async def choose_strategy(
     collective_ids: JoinCollectiveIds,
     *,
     tracer: ActorTracer | None,
+    ir_context: IRExecutionContext,
 ) -> JoinStrategy:
     """Collect any required samples and choose broadcast vs shuffle."""
     left, right = ir.children[:2]
@@ -1717,7 +1711,18 @@ async def choose_strategy(
     chunkwise = hash_chunkwise and left_partitioning.is_aligned_with(
         right_partitioning, context.br()
     )
-
+    left_ordering = left_partitioning.get_ordering()
+    right_ordering = right_partitioning.get_ordering()
+    left_rows_ordered = left_ordering is not None and is_row_ordered_by(
+        left_metadata.partitioning,
+        left_ordering.keys,
+        scope=RowOrderingScope.RANK_LOCAL,
+    )
+    right_rows_ordered = right_ordering is not None and is_row_ordered_by(
+        right_metadata.partitioning,
+        right_ordering.keys,
+        scope=RowOrderingScope.RANK_LOCAL,
+    )
     if chunkwise:
         join_state.left.sample = TableSizeStats(
             local_sample=TableSample(ChunkStore(context)),
@@ -1735,6 +1740,8 @@ async def choose_strategy(
                 ir,
                 left_partitioning,
                 right_partitioning,
+                left_input_rows_ordered=left_rows_ordered,
+                right_input_rows_ordered=right_rows_ordered,
             )
         )
         is not None
@@ -1758,18 +1765,18 @@ async def choose_strategy(
             right_partitioning,
             executor,
             collective_ids.size_estimate,
+            ir_context=ir_context,
         )
         return ordered_strategy
     else:
-        assert executor.dynamic_planning is not None
         await collect_samples(
             context,
             comm,
             join_state,
             (join_state.left, join_state.right),
-            executor.dynamic_planning.sample_chunk_count,
-            executor.target_partition_size,
+            executor.dynamic_planning.sample_byte_count,
             collective_ids.size_estimate,
+            ir_context=ir_context,
         )
 
     left_sample = join_state.left.sample
@@ -1802,6 +1809,9 @@ async def choose_strategy(
             collective_ids.size_estimate,
             can_join_build_chunks_separately=_allow_decomposed_broadcast(
                 comm, ir, candidate_input.metadata
+            ),
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.PLANNING_COLLECTIVE
             ),
         ):
             strategy: JoinStrategy = broadcast_candidate
@@ -1845,6 +1855,7 @@ async def choose_strategy(
         right_partitioning,
         executor,
         collective_ids.size_estimate,
+        ir_context=ir_context,
     )
     return strategy
 
@@ -1897,7 +1908,6 @@ async def join_actor(
         chs_in=(ch_left, ch_right),
         chs_out=(ch_out,),
         chs_aux=ch_prefilter_domains,
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
@@ -1931,6 +1941,7 @@ async def join_actor(
             executor,
             collective_ids,
             tracer=tracer,
+            ir_context=ir_context,
         )
         for candidate in join_state.candidates:
             if candidate.decision is None:
@@ -1946,12 +1957,11 @@ async def join_actor(
         right_sample = join_state.right.sample
         if left_sample is None or right_sample is None:
             raise ValueError("Join inputs have not been sampled")
-        ch_left_replay = context.create_channel()
-        ch_right_replay = context.create_channel()
+        ch_left_replay: Channel[TableChunk] = context.create_channel()
+        ch_right_replay: Channel[TableChunk] = context.create_channel()
         prefilter_execution = make_prefilter_execution(
             context,
             comm,
-            ir,
             ir_context,
             strategy,
             ch_left_replay,
@@ -1962,7 +1972,6 @@ async def join_actor(
         async with shutdown_on_error(
             context,
             chs_aux=(ch_left_replay, ch_right_replay, *prefilter_execution.channels),
-            trace_ir=ir,
             ir_context=ir_context,
         ) as inner_actor_scope:
             ir_context = inner_actor_scope.require_ir_context()
@@ -1973,7 +1982,7 @@ async def join_actor(
                     ch_left,
                     left_sample.local_sample.chunks,
                     left_metadata,
-                    trace_ir=ir,
+                    reservation_context=ir_context.channel_reservation_context(),
                 ),
                 replay_buffered_channel(
                     context,
@@ -1981,7 +1990,7 @@ async def join_actor(
                     ch_right,
                     right_sample.local_sample.chunks,
                     right_metadata,
-                    trace_ir=ir,
+                    reservation_context=ir_context.channel_reservation_context(),
                 ),
                 *prefilter_execution.tasks,
             ]
@@ -2000,7 +2009,6 @@ async def join_actor(
                         ch_right,
                         strategy,
                         collective_ids.broadcast,
-                        executor.target_partition_size,
                         tracer=tracer,
                     )
                 )
@@ -2040,35 +2048,9 @@ async def join_actor(
             await gather_in_task_group(*actor_tasks)
 
 
-def _use_pwise_join(
-    executor: StreamingExecutor,
-    partition_info: MutableMapping[IR, PartitionInfo],
-    ir: Join,
-) -> bool:
-    """Whether to use a static-planning partition-wise join."""
-    left, right = ir.children[:2]
-    output_count = partition_info[ir].count
-    if (
-        output_count == 1
-        and isinstance(left, Repartition)
-        and isinstance(right, Repartition)
-    ):
-        # We fell back to single-partition behavior at lowering time
-        return True
-
-    if executor.name == "streaming" and executor.dynamic_planning is not None:
-        return False
-
-    left_count = partition_info[left].count
-    right_count = partition_info[right].count
-    left_partitioned = (
-        partition_info[left].partitioned_on == ir.left_on and left_count == output_count
-    )
-    right_partitioned = (
-        partition_info[right].partitioned_on == ir.right_on
-        and right_count == output_count
-    )
-    return left_partitioned and right_partitioned
+def _use_pwise_join(ir: Join) -> bool:
+    """Whether lowering explicitly requested a single-partition join."""
+    return all(isinstance(child, Repartition) for child in ir.children[:2])
 
 
 def _forward_join_partitioning(
@@ -2077,17 +2059,16 @@ def _forward_join_partitioning(
     context: Context,
 ) -> Partitioning | None:
     """Build partitioning metadata for a partition-wise join."""
-    child_index = 1 if ir.options[0] == "Right" else 0
-    side: Literal["left", "right"] = "left" if child_index == 0 else "right"
-    partitioning = maybe_remap_partitioning(
-        ir,
-        child_metadatas[child_index].partitioning,
-        child_ir=ir.children[child_index],
-        context=context,
+    preserved_side = _preserved_join_side(ir)
+    child_index = (
+        1
+        if preserved_side == "right"
+        or (preserved_side is None and ir.options[0] == "Right")
+        else 0
     )
-    if not join_preserves_side_order(ir.options[5], side):
-        partitioning = clear_local_ordering(partitioning)
-    return partitioning
+    return _remap_join_partitioning(
+        ir, child_metadatas[child_index], child_index, context
+    )
 
 
 @generate_ir_sub_network.register(Join)
@@ -2097,11 +2078,8 @@ def _(
 ) -> tuple[dict[IR, list[Any]], dict[IR, ChannelManager]]:
     # Join operation.
     left, right, *prefilter_domains = ir.children
-    partition_info = rec.state["partition_info"]
-    left_count = partition_info[left].count
-    right_count = partition_info[right].count
     executor = rec.state["config_options"].executor
-    pwise_join = _use_pwise_join(executor, partition_info, ir)
+    pwise_join = _use_pwise_join(ir)
 
     if pwise_join and isinstance(ir, JoinWithPrefilter):
         raise AssertionError(
@@ -2132,58 +2110,28 @@ def _(
         ]
         return actors, channels
 
-    elif (
-        executor.name == "streaming"
-        and executor.dynamic_planning is not None
-        and ir.options[0] in ("Inner", "Left", "Right", "Full", "Semi", "Anti")
-    ):
-        # Dynamic join - decide strategy at runtime
-        collective_ids = JoinCollectiveIds.from_reserved(
-            rec.state["collective_id_map"].get(ir, [])
+    # Dynamic join - decide strategy at runtime
+    collective_ids = JoinCollectiveIds.from_reserved(
+        rec.state["collective_id_map"].get(ir, [])
+    )
+    # Join uses up to 3 collective IDs. Cardinality allreduces complete
+    # before the size allgather and join collectives. Runtime prefilters
+    # reuse the collective ID of the target-side join redistribution, with
+    # their filtered output channel providing the ordering barrier.
+    actors[ir] = [
+        join_actor(
+            rec.state["context"],
+            rec.state["comm"],
+            ir,
+            ir_context,
+            channels[ir].reserve_input_slot(),
+            channels[left].reserve_output_slot(),
+            channels[right].reserve_output_slot(),
+            tuple(
+                channels[domain].reserve_output_slot() for domain in prefilter_domains
+            ),
+            executor,
+            collective_ids,
         )
-        # Join uses up to 3 collective IDs. Cardinality allreduces complete
-        # before the size allgather and join collectives. Runtime prefilters
-        # reuse the collective ID of the target-side join redistribution, with
-        # their filtered output channel providing the ordering barrier.
-        actors[ir] = [
-            join_actor(
-                rec.state["context"],
-                rec.state["comm"],
-                ir,
-                ir_context,
-                channels[ir].reserve_input_slot(),
-                channels[left].reserve_output_slot(),
-                channels[right].reserve_output_slot(),
-                tuple(
-                    channels[domain].reserve_output_slot()
-                    for domain in prefilter_domains
-                ),
-                executor,
-                collective_ids,
-            )
-        ]
-        return actors, channels
-
-    else:
-        # Broadcast join (use broadcast_join_actor)
-        broadcast_side: Literal["left", "right"]
-        if left_count >= right_count:
-            # Broadcast right, stream left
-            broadcast_side = "right"
-        else:
-            broadcast_side = "left"
-        actors[ir] = [
-            broadcast_join_actor(
-                rec.state["context"],
-                rec.state["comm"],
-                ir,
-                ir_context,
-                channels[ir].reserve_input_slot(),
-                channels[left].reserve_output_slot(),
-                channels[right].reserve_output_slot(),
-                broadcast_side=broadcast_side,
-                collective_id=rec.state["collective_id_map"][ir][0],
-                target_partition_size=executor.target_partition_size,
-            )
-        ]
-        return actors, channels
+    ]
+    return actors, channels

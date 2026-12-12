@@ -12,6 +12,7 @@
 #include <cudf/detail/get_value.cuh>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/cuda.hpp>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
@@ -27,8 +28,6 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_checks.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cuda/iterator>
 #include <cuda/std/iterator>
@@ -55,7 +54,9 @@ constexpr bool use_fused_kernel_heuristic(bool const has_nulls, size_t const num
   return has_nulls || num_columns > 4;
 }
 
-auto create_device_views(host_span<column_view const> views, cuda::stream_ref stream)
+auto create_device_views(host_span<column_view const> views,
+                         cuda::stream_ref stream,
+                         cudf::memory_resources mr)
 {
   // Create device views for each input view
   using CDViewPtr         = decltype(column_device_view::create(std::declval<column_view>(),
@@ -73,8 +74,7 @@ auto create_device_views(host_span<column_view const> views, cuda::stream_ref st
                  std::back_inserter(device_views),
                  [](auto const& col) { return *col; });
 
-  auto d_views =
-    make_device_uvector_async(device_views, stream, cudf::get_current_device_resource_ref());
+  auto d_views = make_device_buffer_async(device_views, stream, mr);
 
   // Compute the partition offsets
   auto offsets = cudf::detail::make_pinned_vector_async<size_t>(views.size() + 1, stream);
@@ -85,8 +85,7 @@ auto create_device_views(host_span<column_view const> views, cuda::stream_ref st
     std::next(offsets.begin()),
     [](auto const& col) { return col.size(); },
     cuda::std::plus{});
-  auto d_offsets =
-    make_device_uvector_async(offsets, stream, cudf::get_current_device_resource_ref());
+  auto d_offsets         = make_device_buffer_async(offsets, stream, mr);
   auto const output_size = offsets.back();
   cudf::detail::sync_stream(stream);
 
@@ -153,10 +152,10 @@ size_type concatenate_masks(device_span<column_device_view const> d_views,
                             device_span<size_t const> d_offsets,
                             bitmask_type* dest_mask,
                             size_type output_size,
-                            cuda::stream_ref stream)
+                            cuda::stream_ref stream,
+                            cudf::memory_resources mr)
 {
-  cudf::detail::device_scalar<size_type> d_valid_count(
-    0, stream, cudf::get_current_device_resource_ref());
+  cudf::detail::device_scalar<size_type> d_valid_count(0, stream, mr.get_temporary_mr());
   constexpr size_type block_size{256};
   cudf::detail::grid_1d config(output_size, block_size);
   concatenate_masks_kernel<block_size>
@@ -173,15 +172,16 @@ size_type concatenate_masks(device_span<column_device_view const> d_views,
 
 size_type concatenate_masks(host_span<column_view const> views,
                             bitmask_type* dest_mask,
-                            cuda::stream_ref stream)
+                            cuda::stream_ref stream,
+                            cudf::memory_resources mr)
 {
   // Preprocess and upload inputs to device memory
-  auto const device_views = create_device_views(views, stream);
+  auto const device_views = create_device_views(views, stream, mr.get_temporary_mr());
   auto const& d_views     = std::get<1>(device_views);
   auto const& d_offsets   = std::get<2>(device_views);
   auto const output_size  = std::get<3>(device_views);
 
-  return concatenate_masks(d_views, d_offsets, dest_mask, output_size, stream);
+  return concatenate_masks(d_views, d_offsets, dest_mask, output_size, stream, mr);
 }
 
 namespace {
@@ -240,12 +240,12 @@ template <typename T>
 std::unique_ptr<column> fused_concatenate(host_span<column_view const> views,
                                           bool const has_nulls,
                                           cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr)
+                                          cudf::memory_resources mr)
 {
   using mask_policy = cudf::mask_allocation_policy;
 
   // Preprocess and upload inputs to device memory
-  auto const device_views = create_device_views(views, stream);
+  auto const device_views = create_device_views(views, stream, mr.get_temporary_mr());
   auto const& d_views     = std::get<1>(device_views);
   auto const& d_offsets   = std::get<2>(device_views);
   auto const output_size  = std::get<3>(device_views);
@@ -260,8 +260,7 @@ std::unique_ptr<column> fused_concatenate(host_span<column_view const> views,
   auto out_view     = out_col->mutable_view();
   auto d_out_view   = mutable_column_device_view::create(out_view, stream);
 
-  cudf::detail::device_scalar<size_type> d_valid_count(
-    0, stream, cudf::get_current_device_resource_ref());
+  cudf::detail::device_scalar<size_type> d_valid_count(0, stream, mr.get_temporary_mr());
 
   // Launch kernel
   constexpr size_type block_size{256};
@@ -289,7 +288,7 @@ template <typename T>
 std::unique_ptr<column> for_each_concatenate(host_span<column_view const> views,
                                              bool const has_nulls,
                                              cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr)
+                                             cudf::memory_resources mr)
 {
   size_type const total_element_count =
     std::accumulate(views.begin(), views.end(), 0, [](auto accumulator, auto const& v) {
@@ -319,7 +318,7 @@ std::unique_ptr<column> for_each_concatenate(host_span<column_view const> views,
   // If concatenated column is nullable, proceed to calculate it
   if (has_nulls) {
     col->set_null_count(
-      cudf::detail::concatenate_masks(views, (col->mutable_view()).null_mask(), stream));
+      cudf::detail::concatenate_masks(views, (col->mutable_view()).null_mask(), stream, mr));
   } else {
     col->set_null_count(0);  // prevent null count from being materialized
   }
@@ -330,7 +329,7 @@ std::unique_ptr<column> for_each_concatenate(host_span<column_view const> views,
 struct concatenate_dispatch {
   host_span<column_view const> views;
   cuda::stream_ref stream;
-  rmm::device_async_resource_ref mr;
+  cudf::memory_resources mr;
 
   // fixed width
   template <typename T>
@@ -503,7 +502,7 @@ void bounds_and_type_check(host_span<column_view const> cols, cuda::stream_ref s
 // Concatenates the elements from a vector of column_views
 std::unique_ptr<column> concatenate(std::span<column_view const> columns_to_concat,
                                     cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
+                                    cudf::memory_resources mr)
 {
   CUDF_EXPECTS(not columns_to_concat.empty(), "Unexpected empty list of columns to concatenate.");
 
@@ -527,7 +526,7 @@ std::unique_ptr<column> concatenate(std::span<column_view const> columns_to_conc
       });
     return std::make_unique<column>(data_type(type_id::EMPTY),
                                     length,
-                                    rmm::device_buffer{},
+                                    cuda::device_buffer<std::byte>{stream, mr.get_output_mr()},
                                     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
                                     length);
   }
@@ -537,7 +536,7 @@ std::unique_ptr<column> concatenate(std::span<column_view const> columns_to_conc
 
 std::unique_ptr<table> concatenate(std::span<table_view const> tables_to_concat,
                                    cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr)
+                                   cudf::memory_resources mr)
 {
   if (tables_to_concat.empty()) { return std::make_unique<table>(); }
 
@@ -580,7 +579,7 @@ std::unique_ptr<table> concatenate(std::span<table_view const> tables_to_concat,
 
 cuda::device_buffer<cudf::bitmask_type> concatenate_masks(std::span<column_view const> views,
                                                           cuda::stream_ref stream,
-                                                          rmm::device_async_resource_ref mr)
+                                                          cudf::memory_resources mr)
 {
   bool const has_nulls =
     std::any_of(views.begin(), views.end(), [](column_view const col) { return col.has_nulls(); });
@@ -594,7 +593,7 @@ cuda::device_buffer<cudf::bitmask_type> concatenate_masks(std::span<column_view 
       cudf::detail::create_null_mask(total_element_count, mask_state::UNINITIALIZED, stream, mr);
 
     detail::concatenate_masks(
-      host_span<column_view const>{views.data(), views.size()}, null_mask.data(), stream);
+      host_span<column_view const>{views.data(), views.size()}, null_mask.data(), stream, mr);
 
     return null_mask;
   }
@@ -606,7 +605,7 @@ cuda::device_buffer<cudf::bitmask_type> concatenate_masks(std::span<column_view 
 
 cuda::device_buffer<cudf::bitmask_type> concatenate_masks(std::span<column_view const> views,
                                                           cuda::stream_ref stream,
-                                                          rmm::device_async_resource_ref mr)
+                                                          cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::concatenate_masks(views, stream, mr);
@@ -615,7 +614,7 @@ cuda::device_buffer<cudf::bitmask_type> concatenate_masks(std::span<column_view 
 // Concatenates the elements from a vector of column_views
 std::unique_ptr<column> concatenate(std::span<column_view const> columns_to_concat,
                                     cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
+                                    cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::concatenate(columns_to_concat, stream, mr);
@@ -623,7 +622,7 @@ std::unique_ptr<column> concatenate(std::span<column_view const> columns_to_conc
 
 std::unique_ptr<table> concatenate(std::span<table_view const> tables_to_concat,
                                    cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr)
+                                   cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::concatenate(tables_to_concat, stream, mr);

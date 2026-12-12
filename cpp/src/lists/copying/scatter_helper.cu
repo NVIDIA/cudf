@@ -6,10 +6,12 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/get_value.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/valid_if.cuh>
 #include <cudf/lists/detail/copying.hpp>
 #include <cudf/lists/detail/scatter_helper.cuh>
 #include <cudf/strings/detail/strings_children.cuh>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
@@ -28,7 +30,7 @@ namespace detail {
 /**
  * @brief Constructs null mask for a scattered list's child column
  *
- * @param parent_list_vector Vector of unbound_list_view, for parent lists column
+ * @param parent_list_span Span of unbound_list_view, for parent lists column
  * @param parent_list_offsets List column offsets for parent lists column
  * @param source_lists Source lists column for scatter operation
  * @param target_lists Target lists column for scatter operation
@@ -39,15 +41,15 @@ namespace detail {
  * and null row count
  */
 std::pair<cuda::device_buffer<cudf::bitmask_type>, size_type> construct_child_nullmask(
-  rmm::device_uvector<unbound_list_view> const& parent_list_vector,
+  device_span<unbound_list_view const> parent_list_span,
   column_view const& parent_list_offsets,
   cudf::lists_column_device_view const& source_lists,
   cudf::lists_column_device_view const& target_lists,
   size_type num_child_rows,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
-  auto is_valid_predicate = [d_list_vector  = parent_list_vector.begin(),
+  auto is_valid_predicate = [d_list_vector  = parent_list_span.begin(),
                              d_offsets      = parent_list_offsets.template data<int32_t>(),
                              d_offsets_size = parent_list_offsets.size(),
                              source_lists,
@@ -75,7 +77,7 @@ std::pair<cuda::device_buffer<cudf::bitmask_type>, size_type> construct_child_nu
  * The protocol is as follows:
  *
  * Inputs:
- *  1. list_vector:  A device_uvector of unbound_list_view, with each element
+ *  1. list_vector:  A span of unbound_list_view, with each element
  *                   indicating the position, size, and which column the list
  *                   row came from.
  *  2. list_offsets: The offsets column for the (outer) lists column, each offset
@@ -120,23 +122,11 @@ std::pair<cuda::device_buffer<cudf::bitmask_type>, size_type> construct_child_nu
  *    element sizes.
  */
 struct list_child_constructor {
- private:
-  /**
-   * @brief Determine whether the child column type is supported with scattering lists.
-   *
-   * @tparam T The data type of the child column of the list being scattered.
-   */
-  template <typename T>
-  struct is_supported_child_type {
-    static bool const value = cudf::is_fixed_width<T>() || std::is_same_v<T, string_view> ||
-                              std::is_same_v<T, list_view> || std::is_same_v<T, struct_view>;
-  };
-
- public:
-  // SFINAE catch-all, for unsupported child column types.
+  // Catch-all for unsupported child column types.
   template <typename T, typename... Args>
   std::unique_ptr<column> operator()(Args&&... args)
-    requires(!is_supported_child_type<T>::value)
+    requires(not(cudf::concepts::fixed_width<T> or cudf::concepts::string_view<T> or
+                 cudf::concepts::nested<T>))
   {
     CUDF_FAIL("list_child_constructor unsupported!");
   }
@@ -144,14 +134,13 @@ struct list_child_constructor {
   /**
    * @brief Implementation for fixed_width child column types.
    */
-  template <typename T>
-  std::unique_ptr<column> operator()(rmm::device_uvector<unbound_list_view> const& list_vector,
+  template <cudf::concepts::fixed_width T>
+  std::unique_ptr<column> operator()(device_span<unbound_list_view const> list_vector,
                                      cudf::column_view const& list_offsets,
                                      cudf::lists_column_view const& source_lists_column_view,
                                      cudf::lists_column_view const& target_lists_column_view,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr) const
-    requires(cudf::is_fixed_width<T>())
+                                     cudf::memory_resources mr) const
   {
     auto source_column_device_view =
       column_device_view::create(source_lists_column_view.parent(), stream);
@@ -177,7 +166,7 @@ struct list_child_constructor {
                                                       mr);
 
     thrust::transform(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      cudf::detail::exec_policy_nosync(stream, mr),
       cuda::counting_iterator<cudf::size_type>{0},
       cuda::counting_iterator{child_column->size()},
       child_column->mutable_view().begin<T>(),
@@ -203,14 +192,13 @@ struct list_child_constructor {
   /**
    * @brief Implementation for list child columns that contain strings.
    */
-  template <typename T>
-  std::unique_ptr<column> operator()(rmm::device_uvector<unbound_list_view> const& list_vector,
+  template <cudf::concepts::string_view T>
+  std::unique_ptr<column> operator()(device_span<unbound_list_view const> list_vector,
                                      cudf::column_view const& list_offsets,
                                      cudf::lists_column_view const& source_lists_column_view,
                                      cudf::lists_column_view const& target_lists_column_view,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr) const
-    requires(std::is_same_v<T, string_view>)
+                                     cudf::memory_resources mr) const
   {
     auto source_column_device_view =
       column_device_view::create(source_lists_column_view.parent(), stream);
@@ -225,12 +213,12 @@ struct list_child_constructor {
     if (num_child_rows == 0) { return make_empty_column(type_id::STRING); }
 
     auto string_views = cuda::device_buffer<string_view>(
-      stream, cudf::get_current_device_resource_ref(), num_child_rows, cuda::no_init);
+      stream, mr.get_temporary_mr(), num_child_rows, cuda::no_init);
 
     auto const null_string_view = string_view{nullptr, 0};  // placeholder for factory function
 
     thrust::transform(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      cudf::detail::exec_policy_nosync(stream, mr),
       cuda::counting_iterator<size_type>{0},
       cuda::counting_iterator{static_cast<size_type>(string_views.size())},
       string_views.begin(),
@@ -248,9 +236,8 @@ struct list_child_constructor {
         auto row_index         = d_list_vector[list_index].row_index();
         auto actual_list_row = d_list_vector[list_index].bind_to_column(source_lists, target_lists);
         auto lists_column    = actual_list_row.get_column();
-        auto lists_offsets_ptr    = lists_column.offsets().template data<int32_t>();
         auto child_strings_column = lists_column.child();
-        auto strings_offset       = lists_offsets_ptr[row_index] + intra_index;
+        auto strings_offset       = lists_column.offset_at(row_index) + intra_index;
 
         if (child_strings_column.is_null(strings_offset)) { return null_string_view; }
         auto const d_str = child_strings_column.template element<string_view>(strings_offset);
@@ -267,14 +254,13 @@ struct list_child_constructor {
   /**
    * @brief (Recursively) Constructs a child column that is itself a list column.
    */
-  template <typename T>
-  std::unique_ptr<column> operator()(rmm::device_uvector<unbound_list_view> const& list_vector,
+  template <cudf::concepts::list_view T>
+  std::unique_ptr<column> operator()(device_span<unbound_list_view const> list_vector,
                                      cudf::column_view const& list_offsets,
                                      cudf::lists_column_view const& source_lists_column_view,
                                      cudf::lists_column_view const& target_lists_column_view,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr) const
-    requires(std::is_same_v<T, list_view>)
+                                     cudf::memory_resources mr) const
   {
     auto source_column_device_view =
       column_device_view::create(source_lists_column_view.parent(), stream);
@@ -291,13 +277,14 @@ struct list_child_constructor {
       return empty_like(source_lists_column_view.child());
     }
 
-    auto child_list_views = rmm::device_uvector<unbound_list_view>(num_child_rows, stream, mr);
+    auto child_list_views = cuda::device_buffer<unbound_list_view>(
+      stream, mr.get_temporary_mr(), num_child_rows, cuda::no_init);
 
     // Convert from parent list_device_view instances to child list_device_views.
     // For instance, if a parent list_device_view has 3 elements, it should have 3 corresponding
     // child list_device_view instances.
     thrust::transform(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      cudf::detail::exec_policy_nosync(stream, mr),
       cuda::counting_iterator<size_type>{0},
       cuda::counting_iterator{static_cast<size_type>(child_list_views.size())},
       child_list_views.begin(),
@@ -316,11 +303,10 @@ struct list_child_constructor {
         auto actual_list_row = d_list_vector[list_index].bind_to_column(source_lists, target_lists);
         auto lists_column    = actual_list_row.get_column();
         auto child_lists_column = lists_column.child();
-        auto lists_offsets_ptr  = lists_column.offsets().template data<int32_t>();
         auto child_lists_offsets_ptr =
           child_lists_column.child(lists_column_view::offsets_column_index)
             .template data<int32_t>();
-        auto child_row_index = lists_offsets_ptr[row_index] + intra_index;
+        auto child_row_index = lists_column.offset_at(row_index) + intra_index;
         auto size =
           child_lists_offsets_ptr[child_row_index + 1] - child_lists_offsets_ptr[child_row_index];
         return unbound_list_view{label, child_row_index, size};
@@ -361,14 +347,13 @@ struct list_child_constructor {
   /**
    * @brief (Recursively) constructs child columns that are structs.
    */
-  template <typename T>
-  std::unique_ptr<column> operator()(rmm::device_uvector<unbound_list_view> const& list_vector,
+  template <cudf::concepts::struct_view T>
+  std::unique_ptr<column> operator()(device_span<unbound_list_view const> list_vector,
                                      cudf::column_view const& list_offsets,
                                      cudf::lists_column_view const& source_lists_column_view,
                                      cudf::lists_column_view const& target_lists_column_view,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr) const
-    requires(std::is_same_v<T, struct_view>)
+                                     cudf::memory_resources mr) const
   {
     auto const source_column_device_view =
       column_device_view::create(source_lists_column_view.parent(), stream);
@@ -392,13 +377,14 @@ struct list_child_constructor {
                                           cudf::size_type const& structs_list_num_rows,
                                           column_view const& structs_list_offsets,
                                           bitmask_type const* structs_list_nullmask,
-                                          cudf::size_type const& structs_list_null_count) {
+                                          cudf::size_type const& structs_list_null_count,
+                                          cudf::size_type const& structs_list_offset) {
       return lists_column_view(column_view(data_type{type_id::LIST},
                                            structs_list_num_rows,
                                            nullptr,
                                            structs_list_nullmask,
                                            structs_list_null_count,
-                                           0,
+                                           structs_list_offset,
                                            {structs_list_offsets, structs_member}));
     };
 
@@ -408,7 +394,8 @@ struct list_child_constructor {
                                            source_lists_column_view.size(),
                                            source_lists_column_view.offsets(),
                                            source_lists_column_view.null_mask(),
-                                           source_lists_column_view.null_count());
+                                           source_lists_column_view.null_count(),
+                                           source_lists_column_view.offset());
       });
 
     auto const iter_target_member_as_list =
@@ -417,7 +404,8 @@ struct list_child_constructor {
                                            target_lists_column_view.size(),
                                            target_lists_column_view.offsets(),
                                            target_lists_column_view.null_mask(),
-                                           target_lists_column_view.null_count());
+                                           target_lists_column_view.null_count(),
+                                           target_lists_column_view.offset());
       });
 
     std::transform(iter_source_member_as_list,
@@ -453,12 +441,12 @@ struct list_child_constructor {
 
 std::unique_ptr<column> build_lists_child_column_recursive(
   data_type child_column_type,
-  rmm::device_uvector<unbound_list_view> const& list_vector,
+  cuda::device_buffer<unbound_list_view> const& list_vector,
   cudf::column_view const& list_offsets,
   cudf::lists_column_view const& source_lists_column_view,
   cudf::lists_column_view const& target_lists_column_view,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   return cudf::type_dispatcher<dispatch_storage_type>(child_column_type,
                                                       list_child_constructor{},

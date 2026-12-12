@@ -9,13 +9,13 @@
 #include <cudf_test/type_list_utilities.hpp>
 #include <cudf_test/type_lists.hpp>
 
-#include <cudf/detail/utilities/vector_factories.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
+#include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
-
-#include <rmm/device_uvector.hpp>
 
 struct DispatcherTest : public cudf::test::BaseFixture {};
 
@@ -47,6 +47,28 @@ TYPED_TEST(TypedDispatcherTest, TypeToId)
                                     type_tester<TypeParam>{}));
 }
 
+TYPED_TEST(TypedDispatcherTest, AlignOf)
+{
+  auto const type = cudf::data_type{cudf::type_to_id<TypeParam>()};
+  if constexpr (cudf::is_fixed_point<TypeParam>()) {
+    EXPECT_EQ(cudf::align_of(type), alignof(typename TypeParam::rep));
+    EXPECT_EQ(cudf::align_of(cudf::data_type{type.id(), -2}), alignof(typename TypeParam::rep));
+  } else {
+    EXPECT_EQ(cudf::align_of(type), alignof(TypeParam));
+  }
+}
+
+TEST_F(DispatcherTest, AlignOfNonFixedWidth)
+{
+  for (auto const id : {cudf::type_id::EMPTY,
+                        cudf::type_id::STRING,
+                        cudf::type_id::LIST,
+                        cudf::type_id::STRUCT,
+                        cudf::type_id::DICTIONARY32}) {
+    EXPECT_THROW(cudf::align_of(cudf::data_type{id}), cudf::logic_error);
+  }
+}
+
 namespace {
 struct verify_dispatched_type {
   cudf::type_id expected_id;
@@ -67,12 +89,15 @@ CUDF_KERNEL void dispatch_test_kernel(cudf::type_id id, bool* d_result)
 
 TYPED_TEST(TypedDispatcherTest, DeviceDispatch)
 {
-  auto result = cudf::detail::make_zeroed_device_uvector<bool>(
+  auto result = cudf::detail::make_zeroed_device_buffer<bool>(
     1, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   dispatch_test_kernel<<<1, 1, 0, cudf::get_default_stream().get()>>>(cudf::type_to_id<TypeParam>(),
                                                                       result.data());
   CUDF_CUDA_TRY(cudaDeviceSynchronize());
-  EXPECT_EQ(true, result.front_element(cudf::get_default_stream()));
+  bool host_result{};
+  cudf::detail::cuda_memcpy<bool>(
+    cudf::host_span<bool>{&host_result, 1}, result, cudf::get_default_stream());
+  EXPECT_TRUE(host_result);
 }
 
 struct IdDispatcherTest : public DispatcherTest,
@@ -134,12 +159,15 @@ CUDF_KERNEL void double_dispatch_test_kernel(cudf::type_id id1, cudf::type_id id
 
 TYPED_TEST(TypedDoubleDispatcherTest, DeviceDoubleDispatch)
 {
-  auto result = cudf::detail::make_zeroed_device_uvector<bool>(
+  auto result = cudf::detail::make_zeroed_device_buffer<bool>(
     1, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   double_dispatch_test_kernel<<<1, 1, 0, cudf::get_default_stream().get()>>>(
     cudf::type_to_id<TypeParam>(), cudf::type_to_id<TypeParam>(), result.data());
   CUDF_CUDA_TRY(cudaDeviceSynchronize());
-  EXPECT_EQ(true, result.front_element(cudf::get_default_stream()));
+  bool host_result{};
+  cudf::detail::cuda_memcpy<bool>(
+    cudf::host_span<bool>{&host_result, 1}, result, cudf::get_default_stream());
+  EXPECT_TRUE(host_result);
 }
 
 struct IdDoubleDispatcherTest : public DispatcherTest,

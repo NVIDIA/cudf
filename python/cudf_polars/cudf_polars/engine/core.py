@@ -43,15 +43,15 @@ from cudf_polars.streaming.actor_graph.collectives import (
 )
 from cudf_polars.streaming.actor_graph.collectives.common import reserve_op_id
 from cudf_polars.streaming.actor_graph.core import generate_network
-from cudf_polars.streaming.actor_graph.utils import empty_table_chunk
+from cudf_polars.streaming.actor_graph.utils import chunk_to_frame, empty_table_chunk
 from cudf_polars.streaming.base import StatsCollector
 from cudf_polars.streaming.parallel import lower_ir_graph_with_node_map
 from cudf_polars.streaming.statistics import collect_statistics
 from cudf_polars.streaming.utils import _concat
-from cudf_polars.utils.config import get_total_device_memory
+from cudf_polars.utils.config import RankLocalCPUComputeMode, get_total_device_memory
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, MutableMapping
+    from collections.abc import Callable, Iterator, MutableMapping
     from concurrent.futures import Executor, ThreadPoolExecutor
     from pathlib import Path
 
@@ -311,16 +311,14 @@ class StreamingEngine(pl.GPUEngine):
     singleton, this overrides mutable prior ``kvikio.defaults.set(...)`` calls
     made in the process. The ``MULTI_POLL`` reactor settings are process-lifetime
     values: after the first remote I/O, subsequent engines must use the same
-    values. When the backend is ``EASY_THREADPOOL``, engine creation
-    also configures kvikio's thread pool (default 256 threads), which blocks
-    any concurrent kvikio IO in the process until in-flight IO completes. Use
-    the ``kvikio_nthreads`` executor option or the ``KVIKIO_NTHREADS``
-    environment variable to control the thread count. Under ``MULTI_POLL``,
-    cudf-polars does not resolve a thread-pool size at all (kvikio itself may
-    still honor ``KVIKIO_NTHREADS`` via its own deferred default); remote I/O
-    concurrency is instead controlled by the ``kvikio_reactor_count``,
-    ``kvikio_reactor_dispatch``, and ``kvikio_request_ceiling`` executor
-    options.
+    values. Engine creation also configures kvikio's thread pool (default 16
+    threads under ``MULTI_POLL``, where it serves only local file I/O, and 256
+    under ``EASY_THREADPOOL``), which blocks any concurrent kvikio IO in the
+    process until in-flight IO completes. Use the ``kvikio_nthreads`` executor
+    option or the ``KVIKIO_NTHREADS`` environment variable to control the
+    thread count. Under ``MULTI_POLL``, remote I/O concurrency is instead
+    controlled by the ``kvikio_reactor_count`` and ``kvikio_request_ceiling``
+    executor options.
 
     Parameters
     ----------
@@ -465,7 +463,7 @@ class StreamingEngine(pl.GPUEngine):
         -------
         A :class:`kvikio.Summary` per rank, keyed by rank index and in rank
         order. A rank that is not counting is absent, so the result is empty
-        unless the ``statistics`` option is enabled.
+        unless the ``kvikio_statistics`` option is enabled.
 
         Examples
         --------
@@ -539,12 +537,6 @@ class StreamingEngine(pl.GPUEngine):
         existing_executor_options = self.config.get("executor_options", {})
         if not isinstance(existing_executor_options, dict):
             existing_executor_options = {}
-        existing_quent_context = existing_executor_options.get("quent_context")
-        if (
-            "quent_context" in executor_options
-            and executor_options["quent_context"] != existing_quent_context
-        ):
-            raise ValueError("quent_context cannot be changed during reset")
 
         _disallowed_exec = {"num_py_executors"} & executor_options.keys()
         if _disallowed_exec:
@@ -588,6 +580,27 @@ class StreamingEngine(pl.GPUEngine):
     def __exit__(self, *_: object) -> None:
         """Exit the context manager, calling :meth:`shutdown`."""
         self.shutdown()
+
+    def _set_quent(self, quent_context: QuentConfig | None) -> QuentConfig | None:
+        """
+        Replace this engine's Quent runtimes.
+
+        Closes any running Quent runtimes (on all ranks), then starts new ones for
+        ``quent_context`` unless it is ``None``.
+
+        Parameters
+        ----------
+        quent_context
+            Quent configuration to start, or ``None`` to only close.
+
+        Returns
+        -------
+        The effective Quent configuration, which may differ from
+        ``quent_context``, or ``None`` if Quent is disabled.
+        """
+        raise NotImplementedError(  # pragma: no cover
+            f"{type(self).__name__} does not implement _set_quent"
+        )
 
     def _run(self, func: Callable[..., T], *args: Any, **kwargs: Any) -> list[T]:
         """
@@ -693,9 +706,17 @@ def execute_ir_on_rank(
     except (MemoryError, BaseExceptionGroup) as e:
         if (mem_error := _find_memory_error(e)) is not None:
             target_partition_size = config_options.executor.target_partition_size
+            cpu_hint = (
+                ' Setting `rank_local_cpu_compute="on_oom"` may help if the error '
+                "comes from an operation that supports evaluation on the CPU."
+                if config_options.executor.rank_local_cpu_compute
+                == RankLocalCPUComputeMode.NEVER
+                else ""
+            )
             hint = (
                 f"Try lowering `target_partition_size` (current {target_partition_size}) "
                 f"and/or RAPIDSMPF_SPILL_DEVICE_LIMIT (default '80%') to reduce peak memory."
+                f"{cpu_hint}"
                 f"\nSee https://docs.nvidia.com/cudf/latest/cudf_polars/memory_errors/ "
                 f"for troubleshooting guidance."
                 f"\nOriginal error:\n{mem_error}"
@@ -712,25 +733,12 @@ def execute_ir_on_rank(
         for msg in messages
     ]
     if chunks:
-        dfs = [
-            DataFrame.from_table(
-                chunk.table_view(),
-                list(ir.schema.keys()),
-                list(ir.schema.values()),
-                chunk.stream,
-            )
-            for chunk in chunks
-        ]
+        dfs = [chunk_to_frame(chunk, ir) for chunk in chunks]
         df = _concat(*dfs, context=ir_context)
     else:
         stream = ir_context.get_cuda_stream()
         chunk = empty_table_chunk(ir, ctx, stream)
-        df = DataFrame.from_table(
-            chunk.table_view(),
-            list(ir.schema.keys()),
-            list(ir.schema.values()),
-            stream,
-        )
+        df = chunk_to_frame(chunk, ir)
     return df, metadata_collector
 
 
@@ -869,8 +877,7 @@ def evaluate_on_rank(
     ir: IR,
     config_options: ConfigOptions[StreamingExecutor],
     *,
-    collect_metadata: bool = False,
-    quent_query_worker_state: QuentQueryWorkerState | None = None,
+    quent_worker_runtime: cudf_polars.quent._runtime.QuentWorkerRuntime | None = None,
     query_id: uuid.UUID,
 ) -> tuple[DataFrame, list[ChannelMetadata]]:
     """
@@ -896,11 +903,9 @@ def evaluate_on_rank(
         Root of the **pre-lowered** IR graph.
     config_options
         Executor configuration forwarded from the client.
-    collect_metadata
-        Whether to collect channel metadata during execution.
-    quent_query_worker_state
-        The Quent query-worker state for this rank, or ``None`` when tracing is
-        disabled.
+    quent_worker_runtime
+        Worker-local Quent runtime, required when tracing is enabled in
+        ``config_options``.
     query_id
         A unique identifier for the query.
 
@@ -911,19 +916,49 @@ def evaluate_on_rank(
     metadata
         Collected channel metadata.
     """
-    # Each query reserves its collective IDs from its own pool, so that the
-    # IDs agree across ranks even if this process concurrently takes part in
-    # other queries (possibly on other communicators).
-    with collective_id_scope():
-        return _evaluate_on_rank(
-            ctx,
-            comm,
-            py_executor,
-            ir,
-            config_options,
-            quent_query_worker_state=quent_query_worker_state,
-            query_id=query_id,
-        )
+    with _evaluate_on_rank_context(
+        ctx,
+        comm,
+        py_executor,
+        ir,
+        config_options,
+        quent_worker_runtime=quent_worker_runtime,
+        query_id=query_id,
+    ) as result:
+        return result
+
+
+@contextlib.contextmanager
+def _evaluate_on_rank_context(
+    ctx: Context,
+    comm: Communicator,
+    py_executor: ThreadPoolExecutor,
+    ir: IR,
+    config_options: ConfigOptions[StreamingExecutor],
+    *,
+    quent_worker_runtime: cudf_polars.quent._runtime.QuentWorkerRuntime | None,
+    query_id: uuid.UUID,
+) -> Iterator[tuple[DataFrame, list[ChannelMetadata]]]:
+    """Evaluate on this rank and keep the Quent scope open for result handling."""
+    quent_query: contextlib.AbstractContextManager[QuentQueryWorkerState | None] = (
+        contextlib.nullcontext()
+    )
+    if config_options.executor.quent_context is not None:
+        assert quent_worker_runtime is not None
+        quent_query = quent_worker_runtime.query(query_id, ctx.br())
+    with quent_query as quent_query_worker_state:
+        # Each query uses its own ID pool so concurrent queries agree across ranks.
+        with collective_id_scope():
+            result = _evaluate_on_rank(
+                ctx,
+                comm,
+                py_executor,
+                ir,
+                config_options,
+                quent_query_worker_state=quent_query_worker_state,
+                query_id=query_id,
+            )
+        yield result
 
 
 def _evaluate_on_rank(
@@ -986,7 +1021,11 @@ def _evaluate_on_rank(
         )
         quent_operator_map = build_quent_operator_map(ir, physical_op_by_id)
     ir_context = IRExecutionContext(
-        py_executor, get_cuda_stream=ctx.br().stream_pool.get_stream, query_id=query_id
+        py_executor,
+        get_cuda_stream=ctx.br().stream_pool.get_stream,
+        query_id=query_id,
+        rank_local_cpu_compute=config_options.executor.rank_local_cpu_compute,
+        statistics=ctx.statistics(),
     )
 
     prefetch_file_metadata = config_options.parquet_options.prefetch_file_metadata
@@ -999,7 +1038,7 @@ def _evaluate_on_rank(
         )
         attach_cached_parquet_metadata(ir, cached_parquet_info_map)
 
-    with ReserveOpIDs(ir, config_options) as collective_id_map:
+    with ReserveOpIDs(ir) as collective_id_map:
         return execute_ir_on_rank(
             ctx,
             comm,

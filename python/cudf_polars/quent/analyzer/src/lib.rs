@@ -5,15 +5,16 @@ mod actor;
 mod analyzer;
 mod evaluate;
 mod model;
+mod reservation;
+mod reservation_metrics;
 mod resource;
+#[cfg(feature = "filesystem")]
 mod viewer;
 
-mod generated {
-    #![allow(dead_code, unused_imports)]
-    include!(concat!(env!("OUT_DIR"), "/cudfpolars.rs"));
-}
+pub(crate) use cudf_polars_quent_store as generated;
 
 pub use analyzer::CudfPolarsUiAnalyzer;
+#[cfg(feature = "filesystem")]
 pub use viewer::Viewer;
 
 #[cfg(test)]

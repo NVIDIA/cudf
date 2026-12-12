@@ -14,13 +14,12 @@
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/dictionary/update_keys.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
-#include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
-#include <rmm/exec_policy.hpp>
 #include <rmm/mr/polymorphic_allocator.hpp>
 
 #include <cuco/static_set.cuh>
@@ -39,22 +38,23 @@ namespace detail {
 namespace {
 
 struct unique_keys_dispatch_fn {
-  template <typename T>
+  template <cudf::concepts::dictionary_key T>
   std::unique_ptr<cudf::column> operator()(cudf::column_view const& all_keys,
                                            cuda::stream_ref stream,
-                                           rmm::device_async_resource_ref mr)
-    requires(cudf::is_dictionary_key<T>())
+                                           cudf::memory_resources mr)
   {
     using probe_t = cuco::linear_probing<
       1,
       cudf::detail::row::hash::device_row_hasher<cudf::hashing::detail::default_hash,
                                                  cudf::nullate::DYNAMIC>>;
 
-    auto const has_nulls  = nullate::DYNAMIC{false};
-    auto const keys_tv    = table_view({all_keys});
-    auto const temp_mr    = cudf::get_current_device_resource_ref();
-    auto const row_hash   = cudf::detail::row::hash::row_hasher(keys_tv, stream, temp_mr);
-    auto const row_equal  = cudf::detail::row::equality::self_comparator(keys_tv, stream, temp_mr);
+    auto const has_nulls = nullate::DYNAMIC{false};
+    auto const keys_tv   = table_view({all_keys});
+    auto const temp_mr   = mr.get_temporary_mr();
+    auto const preprocessed =
+      cudf::detail::row::equality::preprocessed_table::create(keys_tv, stream, mr.as_temporary());
+    auto const row_hash   = cudf::detail::row::hash::row_hasher(preprocessed);
+    auto const row_equal  = cudf::detail::row::equality::self_comparator(preprocessed);
     auto const comparator = cudf::detail::row::equality::nan_equal_physical_equality_comparator{};
     auto const d_equal    = row_equal.equal_to<false>(has_nulls, null_equality::EQUAL, comparator);
     auto const empty_key  = cuco::empty_key{cudf::detail::CUDF_SIZE_TYPE_SENTINEL};
@@ -87,8 +87,7 @@ struct unique_keys_dispatch_fn {
   template <typename T>
   std::unique_ptr<cudf::column> operator()(cudf::column_view const&,
                                            cuda::stream_ref,
-                                           rmm::device_async_resource_ref)
-    requires(not cudf::is_dictionary_key<T>())
+                                           cudf::memory_resources)
   {
     CUDF_UNREACHABLE("invalid dictionary key type");
   }
@@ -96,19 +95,16 @@ struct unique_keys_dispatch_fn {
 }  // namespace
 
 std::vector<std::unique_ptr<column>> match_dictionaries(
-  std::span<dictionary_column_view const> input,
-  cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  std::span<dictionary_column_view const> input, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   CUDF_EXPECTS(not input.empty(), "expect at least one dictionary", std::invalid_argument);
 
-  auto temp_mr = cudf::get_current_device_resource_ref();
   std::vector<cudf::column_view> keys(input.size());
   std::transform(input.begin(), input.end(), keys.begin(), [](auto& col) { return col.keys(); });
-  auto all_keys = cudf::detail::concatenate(keys, stream, temp_mr);
+  auto all_keys = cudf::detail::concatenate(keys, stream, mr.as_temporary());
 
   auto new_keys = cudf::type_dispatcher(
-    keys.front().type(), unique_keys_dispatch_fn{}, all_keys->view(), stream, temp_mr);
+    keys.front().type(), unique_keys_dispatch_fn{}, all_keys->view(), stream, mr.as_temporary());
   auto keys_view = new_keys->view();
 
   std::vector<std::unique_ptr<column>> result(input.size());
@@ -119,7 +115,7 @@ std::vector<std::unique_ptr<column>> match_dictionaries(
 }
 
 std::pair<std::vector<std::unique_ptr<column>>, std::vector<table_view>> match_dictionaries(
-  std::vector<table_view> tables, cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+  std::vector<table_view> tables, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   // Make a copy of all the column views from each table_view
   std::vector<std::vector<column_view>> updated_columns;
@@ -164,19 +160,16 @@ std::pair<std::vector<std::unique_ptr<column>>, std::vector<table_view>> match_d
 }
 
 std::vector<std::unique_ptr<column>> match_dictionaries_to_indices(
-  std::span<dictionary_column_view const> input,
-  cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  std::span<dictionary_column_view const> input, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   CUDF_EXPECTS(not input.empty(), "expect at least one dictionary", std::invalid_argument);
 
-  auto temp_mr = cudf::get_current_device_resource_ref();
   std::vector<cudf::column_view> keys(input.size());
   std::transform(input.begin(), input.end(), keys.begin(), [](auto& col) { return col.keys(); });
-  auto all_keys = cudf::detail::concatenate(keys, stream, temp_mr);
+  auto all_keys = cudf::detail::concatenate(keys, stream, mr.as_temporary());
 
   auto new_keys = cudf::type_dispatcher(
-    keys.front().type(), unique_keys_dispatch_fn{}, all_keys->view(), stream, temp_mr);
+    keys.front().type(), unique_keys_dispatch_fn{}, all_keys->view(), stream, mr.as_temporary());
   auto keys_view = new_keys->view();
 
   std::vector<std::unique_ptr<column>> result(input.size());
@@ -189,7 +182,7 @@ std::vector<std::unique_ptr<column>> match_dictionaries_to_indices(
 std::pair<std::vector<std::unique_ptr<column>>, std::vector<table_view>>
 match_dictionaries_to_indices(std::vector<table_view> tables,
                               cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr)
+                              cudf::memory_resources mr)
 {
   CUDF_EXPECTS(not tables.empty(), "expect at least one table", std::invalid_argument);
 
@@ -240,9 +233,7 @@ match_dictionaries_to_indices(std::vector<table_view> tables,
 // external API
 
 std::vector<std::unique_ptr<column>> match_dictionaries(
-  std::span<dictionary_column_view const> input,
-  cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  std::span<dictionary_column_view const> input, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::match_dictionaries(input, stream, mr);

@@ -134,7 +134,7 @@ void copy_range(SourceValueIterator source_value_begin,
   CUDF_EXPECTS(type_id_matches_device_storage_type<T>(target.type().id()), "data type mismatch");
 
   auto warp_aligned_begin_lower_bound = cuda::round_down(target_begin, warp_size);
-  auto warp_aligned_end_upper_bound   = cudf::util::round_up_safe<int64_t>(target_end, warp_size);
+  auto warp_aligned_end_upper_bound   = cudf::detail::round_up_safe<int64_t>(target_end, warp_size);
   auto num_items = warp_aligned_end_upper_bound - warp_aligned_begin_lower_bound;
 
   constexpr size_type block_size{256};
@@ -151,7 +151,7 @@ void copy_range(SourceValueIterator source_value_begin,
     kernel<<<grid.num_blocks, block_size, 0, stream.get()>>>(
       source_value_begin,
       source_validity_begin,
-      *mutable_column_device_view::create(target, stream, temp_mr),
+      *mutable_column_device_view::create(target, stream, mr.as_temporary()),
       target_begin,
       target_end,
       null_count.data());
@@ -163,7 +163,7 @@ void copy_range(SourceValueIterator source_value_begin,
     kernel<<<grid.num_blocks, block_size, 0, stream.get()>>>(
       source_value_begin,
       source_validity_begin,
-      *mutable_column_device_view::create(target, stream, temp_mr),
+      *mutable_column_device_view::create(target, stream, mr.as_temporary()),
       target_begin,
       target_end,
       nullptr);
@@ -194,6 +194,6 @@ std::unique_ptr<column> copy_range(column_view const& source,
                                    size_type source_end,
                                    size_type target_begin,
                                    cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr);
+                                   cudf::memory_resources mr);
 
 }  // namespace cudf::detail

@@ -41,11 +41,11 @@ from cudf_polars.utils.config import (
     MaxConcurrentIOTasks,
     MemoryResourceConfig,
     ParquetOptions,
+    RankLocalCPUComputeMode,
     StreamingExecutor,
     configure_kvikio,
     resolve_kvikio_bounce_buffer_bytes,
     resolve_kvikio_nthreads,
-    resolve_kvikio_reactor_dispatch,
     resolve_kvikio_remote_io_backend,
     resolve_kvikio_task_size,
     resolve_quent_context,
@@ -315,6 +315,43 @@ def test_validate_fallback_mode() -> None:
         )
 
 
+def test_validate_rank_local_cpu_compute(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE", raising=False)
+    config = ConfigOptions.from_polars_engine(pl.GPUEngine(executor="streaming"))
+    assert config.executor.rank_local_cpu_compute == RankLocalCPUComputeMode.NEVER
+
+    with monkeypatch.context() as m:
+        m.setenv("CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE", "always")
+        config = ConfigOptions.from_polars_engine(pl.GPUEngine(executor="streaming"))
+        assert config.executor.rank_local_cpu_compute == RankLocalCPUComputeMode.ALWAYS
+
+    config = ConfigOptions.from_polars_engine(
+        pl.GPUEngine(
+            executor="streaming",
+            executor_options={"rank_local_cpu_compute": "always"},
+        )
+    )
+    assert config.executor.rank_local_cpu_compute == RankLocalCPUComputeMode.ALWAYS
+
+    config = ConfigOptions.from_polars_engine(
+        pl.GPUEngine(
+            executor="streaming",
+            executor_options={"rank_local_cpu_compute": "on_oom"},
+        )
+    )
+    assert config.executor.rank_local_cpu_compute == RankLocalCPUComputeMode.ON_OOM
+
+    with pytest.raises(
+        ValueError, match="'foo' is not a valid RankLocalCPUComputeMode"
+    ):
+        ConfigOptions.from_polars_engine(
+            pl.GPUEngine(
+                executor="streaming",
+                executor_options={"rank_local_cpu_compute": "foo"},
+            )
+        )
+
+
 def test_validate_cluster() -> None:
     config = ConfigOptions.from_polars_engine(
         pl.GPUEngine(
@@ -385,12 +422,6 @@ def test_kvikio_resolvers_accept_enum_values(
     )
     assert resolve_kvikio_nthreads({}) == 32
     assert resolve_kvikio_task_size({}) == 64 * 1024 * 1024
-    assert (
-        resolve_kvikio_reactor_dispatch(
-            {"kvikio_reactor_dispatch": kvikio.RemoteReactorDispatch.PER_CHUNK}
-        )
-        == kvikio.RemoteReactorDispatch.PER_CHUNK
-    )
 
 
 @pytest.mark.parametrize(
@@ -427,10 +458,8 @@ def test_streaming_executor_normalizes_kvikio_enum_strings() -> None:
     executor = StreamingExecutor(
         cluster=Cluster.DEFAULT_SINGLETON,
         kvikio_remote_io_backend="EASY_THREADPOOL",
-        kvikio_reactor_dispatch="PER_CHUNK",
     )
     assert executor.kvikio_remote_io_backend == kvikio.RemoteIOBackend.EASY_THREADPOOL
-    assert executor.kvikio_reactor_dispatch == kvikio.RemoteReactorDispatch.PER_CHUNK
 
 
 def test_executor_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -529,7 +558,7 @@ def test_max_concurrent_io_tasks_local_remote_env(
         m.setenv("CUDF_POLARS__EXECUTOR__MAX_CONCURRENT_IO_TASKS", '{"remote": 7}')
         config = ConfigOptions.from_polars_engine(pl.GPUEngine(executor="streaming"))
         assert config.executor.max_concurrent_io_tasks == MaxConcurrentIOTasks(
-            local=2, remote=7
+            local=4, remote=7
         )
 
 
@@ -802,7 +831,7 @@ def test_parquet_options_default_dict_factory() -> None:
     assert config.parquet_options.prefetch_file_metadata is False
     result = dataclasses.asdict(config, dict_factory=ConfigOptions.dict_factory)
     assert result["parquet_options"]["prefetch_file_metadata"] is False
-    assert result["executor"]["max_concurrent_io_tasks"] == {"local": 2, "remote": 8}
+    assert result["executor"]["max_concurrent_io_tasks"] == {"local": 4, "remote": 8}
 
 
 def test_validate_raise_on_fail() -> None:
@@ -908,12 +937,13 @@ def test_ir_execution_context() -> None:
     context.get_cuda_stream()  # no exception
 
 
-def test_validate_dynamic_planning() -> None:
-    with pytest.raises(TypeError, match="sample_chunk_count must be"):
+@pytest.mark.parametrize("value", [object(), True, False])
+def test_validate_dynamic_planning(value: object) -> None:
+    with pytest.raises(TypeError, match="sample_byte_count must be"):
         ConfigOptions.from_polars_engine(
             pl.GPUEngine(
                 executor="streaming",
-                executor_options={"dynamic_planning": {"sample_chunk_count": object()}},
+                executor_options={"dynamic_planning": {"sample_byte_count": value}},
             )
         )
     with pytest.raises(TypeError, match="infer_ordering must be"):
@@ -925,12 +955,12 @@ def test_validate_dynamic_planning() -> None:
         )
 
 
-def test_dynamic_planning_sample_chunk_count_min() -> None:
-    with pytest.raises(ValueError, match="sample_chunk_count must be at least 1"):
+def test_dynamic_planning_sample_byte_count_min() -> None:
+    with pytest.raises(ValueError, match="sample_byte_count must be at least 0"):
         ConfigOptions.from_polars_engine(
             pl.GPUEngine(
                 executor="streaming",
-                executor_options={"dynamic_planning": {"sample_chunk_count": 0}},
+                executor_options={"dynamic_planning": {"sample_byte_count": -1}},
             )
         )
 
@@ -940,30 +970,24 @@ def test_dynamic_planning_defaults() -> None:
     assert config.executor.name == "streaming"
     # Dynamic planning is enabled by default
     assert config.executor.dynamic_planning is not None
-    assert config.executor.dynamic_planning.sample_chunk_count == 2
+    assert (
+        config.executor.dynamic_planning.sample_byte_count
+        == config.executor.target_partition_size
+    )
     assert config.executor.dynamic_planning.infer_ordering is True
     assert config.executor.join_filter_pushdown is None
 
 
-def test_dynamic_planning_disabled_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Test that env var can disable dynamic planning
-    monkeypatch.setenv("CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING", "0")
-    config = ConfigOptions.from_polars_engine(pl.GPUEngine())
-    assert config.executor.name == "streaming"
-    assert config.executor.dynamic_planning is None
-
-
-def test_dynamic_planning_sample_chunk_count_from_env(
+def test_dynamic_planning_sample_byte_count_from_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Test that sample_chunk_count_reduce can be configured via env var
     monkeypatch.setenv(
-        "CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__SAMPLE_CHUNK_COUNT", "3"
+        "CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__SAMPLE_BYTE_COUNT", "3"
     )
     config = ConfigOptions.from_polars_engine(pl.GPUEngine())
     assert config.executor.name == "streaming"
     assert config.executor.dynamic_planning is not None
-    assert config.executor.dynamic_planning.sample_chunk_count == 3
+    assert config.executor.dynamic_planning.sample_byte_count == 3
 
 
 def test_dynamic_planning_infer_ordering_from_options() -> None:
@@ -1093,7 +1117,10 @@ def test_dynamic_planning_from_instance() -> None:
     )
     assert config.executor.name == "streaming"
     assert config.executor.dynamic_planning is not None
-    assert config.executor.dynamic_planning.sample_chunk_count == 2  # default
+    assert (
+        config.executor.dynamic_planning.sample_byte_count
+        == config.executor.target_partition_size
+    )  # default
 
 
 def test_parse_memory_resource_config() -> None:
@@ -1163,7 +1190,7 @@ def test_kvikio_nthreads_default(monkeypatch: pytest.MonkeyPatch) -> None:
         m.delenv("CUDF_POLARS__EXECUTOR__KVIKIO_NTHREADS", raising=False)
         m.delenv("KVIKIO_NTHREADS", raising=False)
         config = ConfigOptions.from_polars_engine(pl.GPUEngine(executor="streaming"))
-        assert config.executor.kvikio_nthreads is None
+        assert config.executor.kvikio_nthreads == 16
 
     with monkeypatch.context() as m:
         m.delenv("CUDF_POLARS__EXECUTOR__KVIKIO_NTHREADS", raising=False)
@@ -1212,13 +1239,11 @@ def test_kvikio_nthreads_from_env(
 def test_kvikio_nthreads_from_kvikio_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Under MULTI_POLL, KVIKIO_NTHREADS is still honored, but via kvikio's own
-    # deferred default rather than cudf-polars resolving it to a concrete int.
     with monkeypatch.context() as m:
         m.delenv("CUDF_POLARS__EXECUTOR__KVIKIO_NTHREADS", raising=False)
-        m.setenv("KVIKIO_NTHREADS", "32")
+        m.setenv("KVIKIO_NTHREADS", "16")
         config = ConfigOptions.from_polars_engine(pl.GPUEngine(executor="streaming"))
-        assert config.executor.kvikio_nthreads is None
+        assert config.executor.kvikio_nthreads == 16
 
         config = ConfigOptions.from_polars_engine(
             pl.GPUEngine(
@@ -1228,7 +1253,7 @@ def test_kvikio_nthreads_from_kvikio_env(
                 },
             )
         )
-        assert config.executor.kvikio_nthreads == 32
+        assert config.executor.kvikio_nthreads == 16
 
 
 def test_kvikio_nthreads_cudf_polars_env_takes_precedence(
@@ -1306,7 +1331,6 @@ def test_configure_kvikio_multi_poll_defaults(
     configure_kvikio(42)
     reactor_settings = {
         "remote_io_num_reactors": 24,
-        "remote_io_reactor_dispatch": kvikio.RemoteReactorDispatch.PER_CHUNK,
         "remote_io_max_concurrent_requests": 256,
     }
     assert all(
@@ -1322,13 +1346,22 @@ def test_configure_kvikio_multi_poll_defaults(
             assert (key, value) in calls
     assert kvikio.defaults.get("remote_io_backend") == kvikio.RemoteIOBackend.MULTI_POLL
     assert kvikio.defaults.get("remote_io_num_reactors") == 24
-    assert (
-        kvikio.defaults.get("remote_io_reactor_dispatch")
-        == kvikio.RemoteReactorDispatch.PER_CHUNK
-    )
     assert kvikio.defaults.get("remote_io_max_concurrent_requests") == 256
     assert kvikio.defaults.get("bounce_buffer_size") == 16 * 1024 * 1024
     assert kvikio.defaults.get("task_size") == 16 * 1024 * 1024
+    assert kvikio.defaults.get("num_threads") == 42
+
+
+def test_configure_kvikio_multi_poll_resolves_default_threads(
+    monkeypatch: pytest.MonkeyPatch,
+    kvikio_defaults_guard: None,
+) -> None:
+    monkeypatch.delenv("KVIKIO_NTHREADS", raising=False)
+    monkeypatch.setattr(
+        cudf_polars.utils.config.pylibcudf.utils, "_set_up_kvikio", lambda _: None
+    )
+    configure_kvikio(None)
+    assert kvikio.defaults.get("num_threads") == 16
 
 
 def test_configure_kvikio_multi_poll_does_not_reset_reactor_settings(

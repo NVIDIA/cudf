@@ -8,6 +8,7 @@
 #include <cudf/hashing/detail/hashing.hpp>
 #include <cudf/hashing/detail/xxhash_32.cuh>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
 #include <cub/device/device_for.cuh>
 #include <cuda/stream>
@@ -19,7 +20,7 @@ namespace detail {
 std::unique_ptr<column> xxhash_32(table_view const& input,
                                   uint32_t seed,
                                   cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr)
+                                  cudf::memory_resources mr)
 {
   auto output = make_numeric_column(data_type(type_to_id<hash_value_type>()),
                                     input.num_rows(),
@@ -29,9 +30,9 @@ std::unique_ptr<column> xxhash_32(table_view const& input,
 
   if (input.num_rows() == 0) { return output; }
 
-  bool const nullable = has_nulls(input);
-  auto const row_hasher =
-    cudf::detail::row::hash::row_hasher(input, stream, cudf::get_current_device_resource_ref());
+  bool const nullable   = has_nulls(input);
+  auto const row_hasher = cudf::detail::row::hash::row_hasher(
+    cudf::detail::row::hash::preprocessed_table::create(input, stream, mr.as_temporary()));
   auto output_view = output->mutable_view();
 
   // Compute the hash value for each row
@@ -51,7 +52,7 @@ std::unique_ptr<column> xxhash_32(table_view const& input,
 std::unique_ptr<column> xxhash_32(table_view const& input,
                                   uint32_t seed,
                                   cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr)
+                                  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::xxhash_32(input, seed, stream, mr);

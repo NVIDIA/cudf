@@ -6,6 +6,7 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/default_stream.hpp>
+#include <cudf_test/testing_main.hpp>
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/column/column_view.hpp>
@@ -21,7 +22,10 @@ struct TypedColumnTest : public cudf::test::BaseFixture {
   cudf::data_type type() { return cudf::data_type{cudf::type_to_id<T>()}; }
 
   TypedColumnTest(cuda::stream_ref stream = cudf::test::get_default_stream())
-    : data{_num_elements * sizeof(T), stream},
+    : data{stream,
+           cudf::get_current_device_resource_ref(),
+           _num_elements * sizeof(T),
+           cuda::no_init},
       mask{cudf::create_null_mask(_num_elements, cudf::mask_state::UNINITIALIZED, stream)}
   {
     std::vector<char> h_data(std::max(data.size(), mask.size() * sizeof(cudf::bitmask_type)));
@@ -41,7 +45,8 @@ struct TypedColumnTest : public cudf::test::BaseFixture {
   std::default_random_engine generator{r()};
   std::uniform_int_distribution<cudf::size_type> distribution{200, 1000};
   cudf::size_type _num_elements{distribution(generator)};
-  rmm::device_buffer data{};
+  cuda::device_buffer<std::byte> data{cudf::get_default_stream(),
+                                      cudf::get_current_device_resource_ref()};
   cuda::device_buffer<cudf::bitmask_type> mask =
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED);
   cuda::device_buffer<cudf::bitmask_type> all_valid_mask =
@@ -95,3 +100,5 @@ TYPED_TEST(TypedColumnTest, CopyConstructorWithMask)
   EXPECT_NE(original_view.head(), copy_view.head());
   EXPECT_NE(original_view.null_mask(), copy_view.null_mask());
 }
+
+CUDF_TEST_PROGRAM_MAIN()

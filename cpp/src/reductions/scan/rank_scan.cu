@@ -10,6 +10,7 @@
 #include <cudf/detail/scan.hpp>
 #include <cudf/detail/structs/utilities.hpp>
 #include <cudf/detail/utilities/device_operators.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/exec_policy.hpp>
@@ -57,10 +58,10 @@ std::unique_ptr<column> rank_generator(column_view const& order_by,
                                        value_resolver resolver,
                                        scan_operator scan_op,
                                        cuda::stream_ref stream,
-                                       rmm::device_async_resource_ref mr)
+                                       cudf::memory_resources mr)
 {
   auto const order_by_tview = table_view{{order_by}};
-  auto const temp_mr        = cudf::get_current_device_resource_ref();
+  auto const temp_mr        = mr.get_temporary_mr();
   auto comp = cudf::detail::row::equality::self_comparator(order_by_tview, stream, temp_mr);
 
   auto ranks = make_fixed_width_column(
@@ -98,7 +99,7 @@ std::unique_ptr<column> rank_generator(column_view const& order_by,
 
 std::unique_ptr<column> inclusive_dense_rank_scan(column_view const& order_by,
                                                   cuda::stream_ref stream,
-                                                  rmm::device_async_resource_ref mr)
+                                                  cudf::memory_resources mr)
 {
   return rank_generator(
     order_by,
@@ -110,7 +111,7 @@ std::unique_ptr<column> inclusive_dense_rank_scan(column_view const& order_by,
 
 std::unique_ptr<column> inclusive_rank_scan(column_view const& order_by,
                                             cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr)
+                                            cudf::memory_resources mr)
 {
   CUDF_EXPECTS(!cudf::structs::detail::is_or_has_nested_lists(order_by),
                "Unsupported list type in rank scan.");
@@ -122,19 +123,19 @@ std::unique_ptr<column> inclusive_rank_scan(column_view const& order_by,
     mr);
 }
 
-std::unique_ptr<column> inclusive_one_normalized_percent_rank_scan(
-  column_view const& order_by, cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+std::unique_ptr<column> inclusive_one_normalized_percent_rank_scan(column_view const& order_by,
+                                                                   cuda::stream_ref stream,
+                                                                   cudf::memory_resources mr)
 {
-  auto const rank_column =
-    inclusive_rank_scan(order_by, stream, cudf::get_current_device_resource_ref());
-  auto const rank_view = rank_column->view();
+  auto const rank_column = inclusive_rank_scan(order_by, stream, mr.as_temporary());
+  auto const rank_view   = rank_column->view();
 
   // Result type for min 0-index percent rank is independent of input type.
   using result_type        = double;
   auto percent_rank_result = cudf::make_fixed_width_column(
     data_type{type_to_id<result_type>()}, rank_view.size(), mask_state::UNALLOCATED, stream, mr);
 
-  thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     rank_view.begin<size_type>(),
                     rank_view.end<size_type>(),
                     percent_rank_result->mutable_view().begin<result_type>(),

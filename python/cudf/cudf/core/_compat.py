@@ -5,6 +5,5 @@ import pandas as pd
 import pyarrow as pa
 from packaging import version
 
-PANDAS_CURRENT_SUPPORTED_VERSION = version.parse("3.0.2")
-PANDAS_VERSION = version.parse(pd.__version__)
+PANDAS_GE_31 = version.parse(pd.__version__) >= version.parse("3.1.0")
 PYARROW_GE_26 = version.parse(pa.__version__) >= version.parse("26.0.0")

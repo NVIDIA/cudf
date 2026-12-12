@@ -140,12 +140,9 @@ struct stripe_size_limits {
  *
  */
 struct intermediate_statistics {
-  explicit intermediate_statistics(cuda::stream_ref stream)
-    : stripe_stat_chunks(stream, cudf::get_current_device_resource_ref(), 0, cuda::no_init)
-  {
-  }
-
-  intermediate_statistics(orc_table_view const& table, cuda::stream_ref stream);
+  intermediate_statistics(orc_table_view const& table,
+                          cuda::stream_ref stream,
+                          cudf::memory_resources mr);
 
   intermediate_statistics(std::vector<col_stats_blob> rb,
                           cuda::device_buffer<statistics_chunk> sc,
@@ -184,10 +181,24 @@ struct persisted_statistics {
     num_rows = 0;
   }
 
+  /**
+   * @brief Persists the intermediate statistics until the file footer is written.
+   *
+   * String min/max values are copied into an owned pool unless they reference user input that is
+   * guaranteed to outlive the writer (single-write mode without writer-owned input copies).
+   *
+   * @param num_table_rows Number of rows in the written table
+   * @param write_mode Whether this is a single-write (one-shot) or chunked writer
+   * @param has_owned_input Whether the statistics may reference input data owned by the writer
+   * @param intermediate_stats Statistics to persist
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   */
   void persist(uint64_t num_table_rows,
                single_write_mode write_mode,
+               bool has_owned_input,
                intermediate_statistics&& intermediate_stats,
-               cuda::stream_ref stream);
+               cuda::stream_ref stream,
+               cudf::memory_resources mr);
 
   std::vector<cuda::device_buffer<statistics_chunk>> stripe_stat_chunks;
   std::vector<cudf::detail::hostdevice_vector<statistics_merge_group>> stripe_stat_merge;
@@ -217,6 +228,27 @@ struct writer_timezone {
   duration_s const base_epoch;
 
   /**
+   * @brief Returns this timezone's offsets from UT over time, reading them on the first call.
+   *
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
+   * @return Transition table, as returned by `make_timezone_transition_table`; empty when writing
+   * UTC, where the wall clock and the input instants coincide
+   */
+  table_view ut_offsets(cuda::stream_ref stream, cudf::memory_resources mr) const;
+
+  /**
+   * @brief Returns whether this timezone's wall clock coincides with the instants it is given.
+   *
+   * True for UTC and for aliases whose offset from UT is zero throughout, which have no transition
+   * to apply.
+   *
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
+   */
+  [[nodiscard]] bool is_utc(cuda::stream_ref stream, cudf::memory_resources mr) const;
+
+  /**
    * @brief Resolves a timezone name into the epoch that timestamps are encoded relative to.
    *
    * Uses `base_epoch_in_timezone`, so the writer and the reader resolve the epoch the same way.
@@ -229,6 +261,8 @@ struct writer_timezone {
 
  private:
   [[nodiscard]] static duration_s compute_base_epoch(std::string_view timezone);
+
+  mutable std::unique_ptr<cudf::table> transitions;
 };
 
 enum class writer_state {
@@ -255,11 +289,13 @@ class writer::impl {
    * @param options Settings for controlling behavior
    * @param mode Option to write at once or in chunks
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
    */
   explicit impl(std::unique_ptr<data_sink> sink,
                 orc_writer_options const& options,
                 single_write_mode mode,
-                cuda::stream_ref stream);
+                cuda::stream_ref stream,
+                cudf::memory_resources mr);
 
   /**
    * @brief Constructor with chunked writer options.
@@ -268,11 +304,13 @@ class writer::impl {
    * @param options Settings for controlling behavior
    * @param mode Option to write at once or in chunks
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
    */
   explicit impl(std::unique_ptr<data_sink> sink,
                 chunked_orc_writer_options const& options,
                 single_write_mode mode,
-                cuda::stream_ref stream);
+                cuda::stream_ref stream,
+                cudf::memory_resources mr);
 
   /**
    * @brief Destructor to complete any incomplete write and release resources.
@@ -337,6 +375,7 @@ class writer::impl {
  private:
   // CUDA stream.
   cuda::stream_ref const _stream;
+  cudf::memory_resources const _mr;
 
   // Writer options.
   stripe_size_limits const _max_stripe_size;

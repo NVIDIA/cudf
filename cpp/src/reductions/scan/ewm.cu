@@ -9,13 +9,17 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
 
+#include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/std/cmath>
+#include <cuda/std/concepts>
 #include <cuda/std/utility>
 #include <cuda/stream>
 #include <thrust/scan.h>
@@ -46,7 +50,7 @@ class recurrence_functor {
 template <typename T>
 struct ewma_functor_base {
   T beta;
-  pair_type<T> const IDENTITY{1.0, 0.0};
+  pair_type<T> const IDENTITY{T{1}, T{0}};
 };
 
 template <typename T, bool is_numerator>
@@ -61,7 +65,7 @@ struct ewma_adjust_nulls_functor : public ewma_functor_base<T> {
     // The value is non-null, but nulls preceding it
     // must adjust the second element of the pair
     T const beta = this->beta;
-    return {beta * ((exp != 0) ? pow(beta, exp) : 1), input};
+    return {beta * ((exp != 0) ? cuda::std::pow(beta, static_cast<T>(exp)) : T{1}), input};
   }
 };
 
@@ -73,7 +77,7 @@ struct ewma_adjust_no_nulls_functor : public ewma_functor_base<T> {
     if constexpr (is_numerator) {
       return {beta, data};
     } else {
-      return {beta, 1.0};
+      return {beta, T{1}};
     }
   }
 };
@@ -102,10 +106,11 @@ struct ewma_noadjust_nulls_functor : public ewma_functor_base<T> {
     } else {
       if (!valid) { return this->IDENTITY; }
       // preceding value is valid, return normal pair
-      if (nullcnt == 0) { return {beta, (1.0 - beta) * input}; }
+      if (nullcnt == 0) { return {beta, (T{1} - beta) * input}; }
       // one or more preceding values is null, adjust by how many
-      T const factor = (1.0 - beta) + pow(beta, nullcnt + 1);
-      return {(beta * (pow(beta, nullcnt)) / factor), ((1.0 - beta) * input) / factor};
+      T const factor = (T{1} - beta) + cuda::std::pow(beta, static_cast<T>(nullcnt + 1));
+      return {(beta * cuda::std::pow(beta, static_cast<T>(nullcnt))) / factor,
+              ((T{1} - beta) * input) / factor};
     }
   }
 };
@@ -119,7 +124,7 @@ struct ewma_noadjust_no_nulls_functor : public ewma_functor_base<T> {
     if (index == 0) {
       return {beta, input};
     } else {
-      return {beta, (1.0 - beta) * input};
+      return {beta, (T{1} - beta) * input};
     }
   }
 };
@@ -130,9 +135,12 @@ struct ewma_noadjust_no_nulls_functor : public ewma_functor_base<T> {
 * Example: {1, NULL, 3, 4, NULL, NULL, 7}
         -> {0, 0     1, 0, 0,    1,    2}
 */
-rmm::device_uvector<cudf::size_type> null_roll_up(column_view const& input, cuda::stream_ref stream)
+cuda::device_buffer<cudf::size_type> null_roll_up(column_view const& input,
+                                                  cuda::stream_ref stream,
+                                                  cudf::memory_resources mr)
 {
-  rmm::device_uvector<cudf::size_type> output(input.size(), stream);
+  cuda::device_buffer<cudf::size_type> output(
+    stream, mr.get_output_mr(), input.size(), cuda::no_init);
 
   auto device_view = column_device_view::create(input, stream);
   auto invalid_it  = cuda::transform_iterator(
@@ -140,78 +148,74 @@ rmm::device_uvector<cudf::size_type> null_roll_up(column_view const& input, cuda
     cuda::proclaim_return_type<int>([] __device__(int valid) -> int { return 1 - valid; }));
 
   // valid mask {1, 0, 1, 0, 0, 1} leads to output array {0, 0, 1, 0, 1, 2}
-  thrust::inclusive_scan_by_key(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-    invalid_it,
-    invalid_it + input.size() - 1,
-    invalid_it,
-    std::next(output.begin()));
+  thrust::inclusive_scan_by_key(cudf::detail::exec_policy_nosync(stream, mr),
+                                invalid_it,
+                                invalid_it + input.size() - 1,
+                                invalid_it,
+                                std::next(output.begin()));
   return output;
 }
 
 template <typename T>
-rmm::device_uvector<T> compute_ewma_adjust(column_view const& input,
+cuda::device_buffer<T> compute_ewma_adjust(column_view const& input,
                                            T const beta,
                                            cuda::stream_ref stream,
-                                           rmm::device_async_resource_ref mr)
+                                           cudf::memory_resources mr)
 {
-  rmm::device_uvector<T> output(input.size(), stream);
-  rmm::device_uvector<pair_type<T>> pairs(input.size(), stream);
+  cuda::device_buffer<T> output(stream, mr.get_output_mr(), input.size(), cuda::no_init);
+  cuda::device_buffer<pair_type<T>> pairs(
+    stream, mr.get_temporary_mr(), input.size(), cuda::no_init);
 
   if (input.has_nulls()) {
-    rmm::device_uvector<cudf::size_type> nullcnt = null_roll_up(input, stream);
+    cuda::device_buffer<cudf::size_type> nullcnt = null_roll_up(input, stream, mr.as_temporary());
     auto device_view                             = column_device_view::create(input, stream);
     auto valid_it = cudf::detail::make_validity_iterator(*device_view);
     auto data =
       cuda::make_zip_iterator(cuda::std::make_tuple(valid_it, nullcnt.begin(), input.begin<T>()));
 
-    thrust::transform_inclusive_scan(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-      data,
-      data + input.size(),
-      pairs.begin(),
-      ewma_adjust_nulls_functor<T, true>{beta},
-      recurrence_functor<T>{});
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::transform_inclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
+                                     data,
+                                     data + input.size(),
+                                     pairs.begin(),
+                                     ewma_adjust_nulls_functor<T, true>{beta},
+                                     recurrence_functor<T>{});
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       pairs.begin(),
                       pairs.end(),
                       output.begin(),
                       [] __device__(pair_type<T> pair) -> T { return pair.second; });
 
-    thrust::transform_inclusive_scan(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-      data,
-      data + input.size(),
-      pairs.begin(),
-      ewma_adjust_nulls_functor<T, false>{beta},
-      recurrence_functor<T>{});
+    thrust::transform_inclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
+                                     data,
+                                     data + input.size(),
+                                     pairs.begin(),
+                                     ewma_adjust_nulls_functor<T, false>{beta},
+                                     recurrence_functor<T>{});
 
   } else {
-    thrust::transform_inclusive_scan(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-      input.begin<T>(),
-      input.end<T>(),
-      pairs.begin(),
-      ewma_adjust_no_nulls_functor<T, true>{beta},
-      recurrence_functor<T>{});
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::transform_inclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
+                                     input.begin<T>(),
+                                     input.end<T>(),
+                                     pairs.begin(),
+                                     ewma_adjust_no_nulls_functor<T, true>{beta},
+                                     recurrence_functor<T>{});
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       pairs.begin(),
                       pairs.end(),
                       output.begin(),
                       [] __device__(pair_type<T> pair) -> T { return pair.second; });
     auto itr = cuda::counting_iterator<size_type>{0};
 
-    thrust::transform_inclusive_scan(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-      itr,
-      itr + input.size(),
-      pairs.begin(),
-      ewma_adjust_no_nulls_functor<T, false>{beta},
-      recurrence_functor<T>{});
+    thrust::transform_inclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
+                                     itr,
+                                     itr + input.size(),
+                                     pairs.begin(),
+                                     ewma_adjust_no_nulls_functor<T, false>{beta},
+                                     recurrence_functor<T>{});
   }
 
   thrust::transform(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    cudf::detail::exec_policy_nosync(stream, mr),
     pairs.begin(),
     pairs.end(),
     output.begin(),
@@ -222,19 +226,21 @@ rmm::device_uvector<T> compute_ewma_adjust(column_view const& input,
 }
 
 template <typename T>
-rmm::device_uvector<T> compute_ewma_noadjust(column_view const& input,
+cuda::device_buffer<T> compute_ewma_noadjust(column_view const& input,
                                              T const beta,
                                              cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr)
+                                             cudf::memory_resources mr)
 {
-  rmm::device_uvector<T> output(input.size(), stream);
-  rmm::device_uvector<pair_type<T>> pairs(input.size(), stream);
-  rmm::device_uvector<cudf::size_type> nullcnt =
-    [&input, stream]() -> rmm::device_uvector<cudf::size_type> {
+  cuda::device_buffer<T> output(stream, mr.get_output_mr(), input.size(), cuda::no_init);
+  cuda::device_buffer<pair_type<T>> pairs(
+    stream, mr.get_temporary_mr(), input.size(), cuda::no_init);
+  cuda::device_buffer<cudf::size_type> nullcnt =
+    [&input, stream, &mr]() -> cuda::device_buffer<cudf::size_type> {
     if (input.has_nulls()) {
-      return null_roll_up(input, stream);
+      return null_roll_up(input, stream, mr.as_temporary());
     } else {
-      return rmm::device_uvector<cudf::size_type>(input.size(), stream);
+      return cuda::device_buffer<cudf::size_type>(
+        stream, mr.get_temporary_mr(), input.size(), cuda::no_init);
     }
   }();
   // denominators are all 1 and do not need to be computed
@@ -243,13 +249,12 @@ rmm::device_uvector<T> compute_ewma_noadjust(column_view const& input,
   if (!input.has_nulls()) {
     auto data = cuda::make_zip_iterator(
       cuda::std::make_tuple(input.begin<T>(), cuda::counting_iterator<size_type>{0}));
-    thrust::transform_inclusive_scan(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-      data,
-      data + input.size(),
-      pairs.begin(),
-      ewma_noadjust_no_nulls_functor<T>{beta},
-      recurrence_functor<T>{});
+    thrust::transform_inclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
+                                     data,
+                                     data + input.size(),
+                                     pairs.begin(),
+                                     ewma_noadjust_no_nulls_functor<T>{beta},
+                                     recurrence_functor<T>{});
 
   } else {
     auto device_view = column_device_view::create(input, stream);
@@ -258,17 +263,16 @@ rmm::device_uvector<T> compute_ewma_noadjust(column_view const& input,
     auto data = cuda::make_zip_iterator(cuda::std::make_tuple(
       input.begin<T>(), cuda::counting_iterator<size_type>{0}, valid_it, nullcnt.begin()));
 
-    thrust::transform_inclusive_scan(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-      data,
-      data + input.size(),
-      pairs.begin(),
-      ewma_noadjust_nulls_functor<T>{beta},
-      recurrence_functor<T>());
+    thrust::transform_inclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
+                                     data,
+                                     data + input.size(),
+                                     pairs.begin(),
+                                     ewma_noadjust_nulls_functor<T>{beta},
+                                     recurrence_functor<T>());
   }
 
   // copy the second elements to the output for now
-  thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     pairs.begin(),
                     pairs.end(),
                     output.begin(),
@@ -277,20 +281,20 @@ rmm::device_uvector<T> compute_ewma_noadjust(column_view const& input,
 }
 
 struct ewma_functor {
-  template <typename T, CUDF_ENABLE_IF(!std::is_floating_point<T>::value)>
+  template <typename T>
   std::unique_ptr<column> operator()(scan_aggregation const& agg,
                                      column_view const& input,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr)
+                                     cudf::memory_resources mr)
   {
     CUDF_FAIL("Unsupported type for EWMA.");
   }
 
-  template <typename T, CUDF_ENABLE_IF(std::is_floating_point<T>::value)>
+  template <cuda::std::floating_point T>
   std::unique_ptr<column> operator()(scan_aggregation const& agg,
                                      column_view const& input,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr)
+                                     cudf::memory_resources mr)
   {
     auto const ewma_agg       = dynamic_cast<ewma_aggregation const*>(&agg);
     auto const history        = ewma_agg->history;
@@ -309,7 +313,7 @@ struct ewma_functor {
     }();
     return std::make_unique<column>(cudf::data_type(cudf::type_to_id<T>()),
                                     input.size(),
-                                    result.release(),
+                                    std::move(result).template as_bytes<std::byte>(),
                                     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
                                     0);
   }
@@ -318,7 +322,7 @@ struct ewma_functor {
 std::unique_ptr<column> exponentially_weighted_moving_average(column_view const& input,
                                                               scan_aggregation const& agg,
                                                               cuda::stream_ref stream,
-                                                              rmm::device_async_resource_ref mr)
+                                                              cudf::memory_resources mr)
 {
   return type_dispatcher(input.type(), ewma_functor{}, agg, input, stream, mr);
 }

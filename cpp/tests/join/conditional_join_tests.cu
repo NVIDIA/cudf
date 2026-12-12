@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -15,9 +15,11 @@
 #include <cudf/join/join.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/utilities/default_stream.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/buffer>
 #include <thrust/equal.h>
 #include <thrust/sort.h>
 #include <thrust/transform.h>
@@ -32,9 +34,9 @@
 #include <vector>
 
 namespace {
-using PairJoinReturn   = std::pair<std::unique_ptr<rmm::device_uvector<cudf::size_type>>,
-                                   std::unique_ptr<rmm::device_uvector<cudf::size_type>>>;
-using SingleJoinReturn = std::unique_ptr<rmm::device_uvector<cudf::size_type>>;
+using PairJoinReturn   = std::pair<std::unique_ptr<cuda::device_buffer<cudf::size_type>>,
+                                   std::unique_ptr<cuda::device_buffer<cudf::size_type>>>;
+using SingleJoinReturn = std::unique_ptr<cuda::device_buffer<cudf::size_type>>;
 using NullMaskVector   = std::vector<bool>;
 
 template <typename T>
@@ -114,7 +116,7 @@ gen_random_nullable_repeated_columns(unsigned int N = 10000, unsigned int num_re
                    std::pair(std::move(right), std::move(right_nulls)));
 }
 
-// `rmm::device_uvector<T>` requires that T be trivially copyable. `thrust::pair` does
+// `cuda::device_buffer<T>` requires that T be trivially copyable. `thrust::pair` does
 // not satisfy this requirement because it defines nontrivial copy/move
 // constructors. Therefore, we need a simple, trivially copyable pair-like
 // object. `index_pair` is a minimal implementation suitable for use in the
@@ -265,10 +267,14 @@ struct ConditionalJoinPairReturnTest : public ConditionalJoinTest<T> {
    */
   void _compare_to_hash_join(PairJoinReturn const& result, PairJoinReturn const& reference)
   {
-    auto result_pairs =
-      rmm::device_uvector<index_pair>(result.first->size(), cudf::get_default_stream());
-    auto reference_pairs =
-      rmm::device_uvector<index_pair>(reference.first->size(), cudf::get_default_stream());
+    auto result_pairs    = cuda::device_buffer<index_pair>(cudf::get_default_stream(),
+                                                        cudf::get_current_device_resource_ref(),
+                                                        result.first->size(),
+                                                        cuda::no_init);
+    auto reference_pairs = cuda::device_buffer<index_pair>(cudf::get_default_stream(),
+                                                           cudf::get_current_device_resource_ref(),
+                                                           reference.first->size(),
+                                                           cuda::no_init);
 
     thrust::transform(rmm::exec_policy_nosync(cudf::get_default_stream()),
                       result.first->begin(),
@@ -730,8 +736,8 @@ struct ConditionalJoinSingleReturnTest : public ConditionalJoinTest<T> {
                            expected_outputs.end()));
   }
 
-  void _compare_to_hash_join(std::unique_ptr<rmm::device_uvector<cudf::size_type>> const& result,
-                             std::unique_ptr<rmm::device_uvector<cudf::size_type>> const& reference)
+  void _compare_to_hash_join(std::unique_ptr<cuda::device_buffer<cudf::size_type>> const& result,
+                             std::unique_ptr<cuda::device_buffer<cudf::size_type>> const& reference)
   {
     thrust::sort(
       rmm::exec_policy_nosync(cudf::get_default_stream()), result->begin(), result->end());

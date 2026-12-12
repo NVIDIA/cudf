@@ -30,7 +30,8 @@ void filtered_join::query_right_table_nested(
   cudf::table_view const& left,
   std::shared_ptr<cudf::detail::row::equality::preprocessed_table> const& preprocessed_left,
   cudf::device_span<bool> contains_map,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   auto const comparator =
     cudf::detail::row::equality::two_table_comparator{_preprocessed_right, preprocessed_left}
@@ -47,12 +48,12 @@ void filtered_join::query_right_table_nested(
                                               left.num_rows(),
                                               hashing::detail::DEFAULT_ALGORITHM_HASH_SEED,
                                               stream,
-                                              cudf::get_current_device_resource_ref());
+                                              mr.as_temporary());
   auto const hasher = precomputed_hash{hashes->view().data<hash_value_type>()};
   auto const iter   = cudf::detail::make_counting_transform_iterator(
     size_type{0}, key_pair_fn<rhs_index_type, decltype(hasher)>{hasher});
   query_right_table<nested_probing_scheme::cg_size>(
-    left, iter, set_ref.rebind_operators(cuco::op::contains), contains_map, stream);
+    left, iter, set_ref.rebind_operators(cuco::op::contains), contains_map, stream, mr);
 }
 
 }  // namespace cudf::detail

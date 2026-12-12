@@ -15,8 +15,6 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/mr/aligned_resource_adaptor.hpp>
-
 #include <vector>
 
 using cudf::io::parquet::experimental::hybrid_scan_reader;
@@ -64,7 +62,7 @@ auto apply_hybrid_scan_filters(cudf::io::datasource& datasource,
                                hybrid_scan_reader& reader,
                                cudf::io::parquet_reader_options const& options,
                                cuda::stream_ref stream,
-                               rmm::device_async_resource_ref mr)
+                               cudf::memory_resources mr)
 {
   // Get all row groups from the reader
   auto input_row_group_indices = reader.all_row_groups(options);
@@ -113,18 +111,13 @@ auto apply_hybrid_scan_filters(cudf::io::datasource& datasource,
   std::vector<cudf::size_type> bloom_filtered_row_group_indices;
   bloom_filtered_row_group_indices.reserve(current_row_group_indices.size());
   if (bloom_filter_byte_ranges.size()) {
-    // Fetch 32 byte aligned bloom filter data buffers from the input file buffer
-    auto aligned_mr = rmm::mr::aligned_resource_adaptor(cudf::get_current_device_resource_ref(),
-                                                        bloom_filter_alignment);
-
-    auto [bloom_filter_buffers, bloom_filter_data, bloom_read_tasks] =
-      cudf::io::parquet::fetch_byte_ranges_to_device_async(
+    // Fetch the header-stripped, 32-byte aligned bloom filter bitsets from the input file
+    auto [bloom_filter_buffers, bloom_filter_data] =
+      cudf::io::parquet::fetch_bloom_filters_to_device(
         datasource,
         bloom_filter_byte_ranges,
         cudf::io::parquet::io_submission_policy::SERIALIZE,
-        stream,
-        aligned_mr);
-    bloom_read_tasks.get();
+        stream);
 
     // Filter row groups with bloom filters
     bloom_filtered_row_group_indices = reader.filter_row_groups_with_bloom_filters(
@@ -145,14 +138,15 @@ std::tuple<std::unique_ptr<cudf::table>, std::unique_ptr<cudf::table>> hybrid_sc
   cudf::ast::operation const& filter_expression,
   std::optional<std::vector<std::string>> const& payload_column_names,
   bool case_sensitive_names,
+  bool use_jit_filter,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
-  rmm::mr::aligned_resource_adaptor& aligned_mr)
+  cudf::memory_resources mr)
 {
   // Create reader options with empty source info
   cudf::io::parquet_reader_options options = cudf::io::parquet_reader_options::builder()
                                                .filter(filter_expression)
-                                               .case_sensitive_names(case_sensitive_names);
+                                               .case_sensitive_names(case_sensitive_names)
+                                               .use_jit_filter(use_jit_filter);
 
   // Set payload column names if provided
   if (payload_column_names.has_value()) { options.set_column_names(payload_column_names.value()); }
@@ -230,8 +224,7 @@ std::tuple<std::unique_ptr<cudf::table>, std::unique_ptr<cudf::table>> chunked_h
   std::optional<std::vector<std::string>> const& payload_column_names,
   bool case_sensitive_names,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
-  rmm::mr::aligned_resource_adaptor& aligned_mr)
+  cudf::memory_resources mr)
 {
   // Create reader options with empty source info
   cudf::io::parquet_reader_options options = cudf::io::parquet_reader_options::builder()
@@ -352,13 +345,15 @@ std::unique_ptr<cudf::table> hybrid_scan_single_step(
   cudf::ast::operation const& filter_expression,
   std::optional<std::vector<std::string>> const& column_names,
   bool case_sensitive_names,
+  bool use_jit_filter,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   // Create reader options with empty source info
   cudf::io::parquet_reader_options options = cudf::io::parquet_reader_options::builder()
                                                .filter(filter_expression)
                                                .case_sensitive_names(case_sensitive_names)
+                                               .use_jit_filter(use_jit_filter)
                                                .build();
 
   if (column_names.has_value()) { options.set_column_names(column_names.value()); }
@@ -398,7 +393,7 @@ std::unique_ptr<cudf::table> chunked_hybrid_scan_single_step(
   std::optional<std::vector<std::string>> const& column_names,
   bool case_sensitive_names,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   // Create reader options with empty source info
   cudf::io::parquet_reader_options options = cudf::io::parquet_reader_options::builder()

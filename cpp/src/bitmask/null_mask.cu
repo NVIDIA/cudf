@@ -7,6 +7,7 @@
 #include <cudf/detail/null_mask.cuh>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
@@ -25,6 +26,7 @@
 #include <cub/block/block_reduce.cuh>
 #include <cuda/atomic>
 #include <cuda/bit>
+#include <cuda/buffer>
 #include <cuda/memory_resource>
 #include <cuda/numeric>
 #include <cuda/std/execution>
@@ -58,7 +60,7 @@ std::size_t bitmask_allocation_size_words(size_type number_of_bits, std::size_t 
 {
   CUDF_EXPECTS(padding_boundary > 0, "Invalid padding boundary");
   auto necessary_words = num_bitmask_words(number_of_bits);
-  auto padded_words    = padding_boundary * cudf::util::div_rounding_up_safe<size_type>(
+  auto padded_words    = padding_boundary * cudf::detail::div_rounding_up_safe<size_type>(
                                            necessary_words, padding_boundary);
   return padded_words;
 }
@@ -66,8 +68,8 @@ std::size_t bitmask_allocation_size_words(size_type number_of_bits, std::size_t 
 // Computes number of *actual* bitmask_type elements needed
 size_type num_bitmask_words(size_type number_of_bits)
 {
-  return cudf::util::div_rounding_up_safe<size_type>(number_of_bits,
-                                                     detail::size_in_bits<bitmask_type>());
+  return cudf::detail::div_rounding_up_safe<size_type>(number_of_bits,
+                                                       detail::size_in_bits<bitmask_type>());
 }
 
 namespace detail {
@@ -196,7 +198,8 @@ void set_null_masks(cudf::host_span<bitmask_type*> bitmasks,
                     cudf::host_span<size_type const> begin_bits,
                     cudf::host_span<size_type const> end_bits,
                     cudf::host_span<bool const> valids,
-                    cuda::stream_ref stream)
+                    cuda::stream_ref stream,
+                    cudf::memory_resources mr)
 {
   auto const num_bitmasks = bitmasks.size();
 
@@ -224,7 +227,7 @@ void set_null_masks(cudf::host_span<bitmask_type*> bitmasks,
       // Handle overflow if any
       if (cuda::add_overflow<size_t>(cumulative_null_mask_words, num_words).overflow) {
         average_nullmask_words +=
-          cudf::util::div_rounding_up_safe<size_t>(cumulative_null_mask_words, num_bitmasks);
+          cudf::detail::div_rounding_up_safe<size_t>(cumulative_null_mask_words, num_bitmasks);
         cumulative_null_mask_words = 0;
       }
       // Add to cumulative null mask words
@@ -234,16 +237,16 @@ void set_null_masks(cudf::host_span<bitmask_type*> bitmasks,
 
   // Add the last cumulative null mask words to average
   average_nullmask_words +=
-    cudf::util::div_rounding_up_safe<size_t>(cumulative_null_mask_words, num_bitmasks);
+    cudf::detail::div_rounding_up_safe<size_t>(cumulative_null_mask_words, num_bitmasks);
 
-  // Create device vectors from host spans
-  auto const mr           = cudf::get_current_device_resource_ref();
-  auto destinations       = cudf::detail::make_device_uvector_async(bitmasks, stream, mr);
-  auto const d_begin_bits = cudf::detail::make_device_uvector_async(begin_bits, stream, mr);
-  auto const d_end_bits   = cudf::detail::make_device_uvector_async(end_bits, stream, mr);
-  auto const d_valids     = cudf::detail::make_device_uvector_async(valids, stream, mr);
+  // Create device buffers from host spans
+  auto const temp_mr      = mr.get_temporary_mr();
+  auto destinations       = cudf::detail::make_device_buffer_async(bitmasks, stream, temp_mr);
+  auto const d_begin_bits = cudf::detail::make_device_buffer_async(begin_bits, stream, temp_mr);
+  auto const d_end_bits   = cudf::detail::make_device_buffer_async(end_bits, stream, temp_mr);
+  auto const d_valids     = cudf::detail::make_device_buffer_async(valids, stream, temp_mr);
   auto const number_of_mask_words =
-    cudf::detail::make_device_uvector_async(h_number_of_mask_words, stream, mr);
+    cudf::detail::make_device_buffer_async(h_number_of_mask_words, stream, temp_mr);
 
   // Compute block size using heuristic and launch kernel
   constexpr size_t max_words_per_thread  = 64;
@@ -310,11 +313,12 @@ void set_null_masks_safe(cudf::host_span<bitmask_type*> bitmasks,
                          cudf::host_span<size_type const> begin_bits,
                          cudf::host_span<size_type const> end_bits,
                          cudf::host_span<bool const> valids,
-                         cuda::stream_ref stream)
+                         cuda::stream_ref stream,
+                         cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::set_null_masks<detail::mask_set_mode::SAFE>(
-    bitmasks, begin_bits, end_bits, valids, stream);
+    bitmasks, begin_bits, end_bits, valids, stream, mr);
 }
 
 // Bulk set pre-allocated null masks to corresponding valid state without handling intra-word
@@ -323,11 +327,12 @@ void set_null_masks_unsafe(cudf::host_span<bitmask_type*> bitmasks,
                            cudf::host_span<size_type const> begin_bits,
                            cudf::host_span<size_type const> end_bits,
                            cudf::host_span<bool const> valids,
-                           cuda::stream_ref stream)
+                           cuda::stream_ref stream,
+                           cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::set_null_masks<detail::mask_set_mode::UNSAFE>(
-    bitmasks, begin_bits, end_bits, valids, stream);
+    bitmasks, begin_bits, end_bits, valids, stream, mr);
 }
 
 namespace detail {
@@ -482,7 +487,8 @@ CUDF_KERNEL void count_set_bits_kernel(device_span<bitmask_type const* const> bi
 std::vector<size_type> batch_count_set_bits(host_span<bitmask_type const* const> bitmasks,
                                             size_type start,
                                             size_type stop,
-                                            cuda::stream_ref stream)
+                                            cuda::stream_ref stream,
+                                            cudf::memory_resources mr)
 {
   CUDF_EXPECTS(start >= 0 and start <= stop, "Invalid bit range.", std::invalid_argument);
 
@@ -496,11 +502,11 @@ std::vector<size_type> batch_count_set_bits(host_span<bitmask_type const* const>
     std::any_of(bitmasks.begin(), bitmasks.end(), [](auto p) { return p != nullptr; });
   if (!has_bitmask) { return output; }
 
-  auto const tmp_mr     = cudf::get_current_device_resource_ref();
-  auto const d_bitmasks = cudf::detail::make_device_uvector_async(bitmasks, stream, tmp_mr);
+  auto const tmp_mr     = mr.get_temporary_mr();
+  auto const d_bitmasks = cudf::detail::make_device_buffer_async(bitmasks, stream, tmp_mr);
   auto const num_words  = num_bitmask_words(num_bits_to_count);
   auto d_non_zero_count =
-    cudf::detail::make_zeroed_device_uvector_async<size_type>(num_bitmasks, stream, tmp_mr);
+    cudf::detail::make_zeroed_device_buffer_async<size_type>(num_bitmasks, stream, tmp_mr);
 
   constexpr size_type block_size{256};
   // We use a 2D grid to launch the kernel, where the first dimension is to access elements in each
@@ -528,20 +534,22 @@ std::vector<size_type> batch_count_set_bits(host_span<bitmask_type const* const>
 size_type count_set_bits(bitmask_type const* bitmask,
                          size_type start,
                          size_type stop,
-                         cuda::stream_ref stream)
+                         cuda::stream_ref stream,
+                         cudf::memory_resources mr)
 {
   CUDF_EXPECTS(bitmask != nullptr, "Invalid bitmask.");
   auto const bitmasks = std::vector<bitmask_type const*>{bitmask};
-  return detail::batch_count_set_bits(bitmasks, start, stop, stream).front();
+  return detail::batch_count_set_bits(bitmasks, start, stop, stream, mr).front();
 }
 
 // Count zero bits in the specified range
 size_type count_unset_bits(bitmask_type const* bitmask,
                            size_type start,
                            size_type stop,
-                           cuda::stream_ref stream)
+                           cuda::stream_ref stream,
+                           cudf::memory_resources mr)
 {
-  auto const num_set_bits   = detail::count_set_bits(bitmask, start, stop, stream);
+  auto const num_set_bits   = detail::count_set_bits(bitmask, start, stop, stream, mr);
   auto const total_num_bits = stop - start;
   return total_num_bits - num_set_bits;
 }
@@ -550,22 +558,24 @@ size_type count_unset_bits(bitmask_type const* bitmask,
 size_type valid_count(bitmask_type const* bitmask,
                       size_type start,
                       size_type stop,
-                      cuda::stream_ref stream)
+                      cuda::stream_ref stream,
+                      cudf::memory_resources mr)
 {
   if (bitmask == nullptr) {
     CUDF_EXPECTS(start >= 0 and start <= stop, "Invalid bit range.");
     return stop - start;
   }
-  return detail::count_set_bits(bitmask, start, stop, stream);
+  return detail::count_set_bits(bitmask, start, stop, stream, mr);
 }
 
 // Count null elements in the specified range of a validity bitmask
 size_type null_count(bitmask_type const* bitmask,
                      size_type start,
                      size_type stop,
-                     cuda::stream_ref stream)
+                     cuda::stream_ref stream,
+                     cudf::memory_resources mr)
 {
-  auto const valid_count = detail::valid_count(bitmask, start, stop, stream);
+  auto const valid_count = detail::valid_count(bitmask, start, stop, stream, mr);
   auto const size        = stop - start;
   return size - valid_count;
 }
@@ -573,33 +583,37 @@ size_type null_count(bitmask_type const* bitmask,
 // Count non-zero bits in the specified ranges of a bitmask
 std::vector<size_type> segmented_count_set_bits(bitmask_type const* bitmask,
                                                 host_span<size_type const> indices,
-                                                cuda::stream_ref stream)
+                                                cuda::stream_ref stream,
+                                                cudf::memory_resources mr)
 {
-  return detail::segmented_count_set_bits(bitmask, indices.begin(), indices.end(), stream);
+  return detail::segmented_count_set_bits(bitmask, indices.begin(), indices.end(), stream, mr);
 }
 
 // Count zero bits in the specified ranges of a bitmask
 std::vector<size_type> segmented_count_unset_bits(bitmask_type const* bitmask,
                                                   host_span<size_type const> indices,
-                                                  cuda::stream_ref stream)
+                                                  cuda::stream_ref stream,
+                                                  cudf::memory_resources mr)
 {
-  return segmented_count_unset_bits(bitmask, indices.begin(), indices.end(), stream);
+  return segmented_count_unset_bits(bitmask, indices.begin(), indices.end(), stream, mr);
 }
 
 // Count valid elements in the specified ranges of a validity bitmask
 std::vector<size_type> segmented_valid_count(bitmask_type const* bitmask,
                                              std::span<size_type const> indices,
-                                             cuda::stream_ref stream)
+                                             cuda::stream_ref stream,
+                                             cudf::memory_resources mr)
 {
-  return segmented_valid_count(bitmask, indices.begin(), indices.end(), stream);
+  return segmented_valid_count(bitmask, indices.begin(), indices.end(), stream, mr);
 }
 
 // Count null elements in the specified ranges of a validity bitmask
 std::vector<size_type> segmented_null_count(bitmask_type const* bitmask,
                                             std::span<size_type const> indices,
-                                            cuda::stream_ref stream)
+                                            cuda::stream_ref stream,
+                                            cudf::memory_resources mr)
 {
-  return segmented_null_count(bitmask, indices.begin(), indices.end(), stream);
+  return segmented_null_count(bitmask, indices.begin(), indices.end(), stream, mr);
 }
 
 // Inplace Bitwise AND of the masks
@@ -607,9 +621,10 @@ cudf::size_type inplace_bitmask_and(device_span<bitmask_type> dest_mask,
                                     host_span<bitmask_type const* const> masks,
                                     host_span<size_type const> begin_bits,
                                     size_type mask_size,
-                                    cuda::stream_ref stream)
+                                    cuda::stream_ref stream,
+                                    cudf::memory_resources mr)
 {
-  auto const temp_mr = cudf::get_current_device_resource_ref();
+  auto const temp_mr = mr.get_temporary_mr();
   return inplace_bitmask_binop(
     [] __device__(bitmask_type left, bitmask_type right) { return left & right; },
     dest_mask,
@@ -667,6 +682,53 @@ std::pair<cuda::device_buffer<cudf::bitmask_type>, size_type> bitmask_and(table_
   }
 
   return std::pair(std::move(null_mask), 0);
+}
+
+namespace {
+
+// Struct children are not sliced with their parent, so their rows also start at `begin_bit`
+void append_row_masks(column_view const& col,
+                      size_type begin_bit,
+                      std::vector<bitmask_type const*>& masks,
+                      std::vector<size_type>& begin_bits)
+{
+  if (col.has_nulls()) {
+    masks.push_back(col.null_mask());
+    begin_bits.push_back(begin_bit);
+  }
+  if (col.type().id() == type_id::STRUCT) {
+    std::for_each(col.child_begin(), col.child_end(), [&](auto const& child) {
+      append_row_masks(child, begin_bit, masks, begin_bits);
+    });
+  }
+}
+
+}  // namespace
+
+std::pair<cuda::device_buffer<cudf::bitmask_type>, bitmask_type const*> build_row_bitmask(
+  table_view const& input, cuda::stream_ref stream, cudf::memory_resources mr)
+{
+  std::vector<bitmask_type const*> masks;
+  std::vector<size_type> begin_bits;
+  masks.reserve(input.num_columns());
+  begin_bits.reserve(input.num_columns());
+  // The unsliced fields of a struct can have nulls even when the table has no rows
+  if (input.num_rows() > 0) {
+    for (auto const& col : input) {
+      append_row_masks(col, col.offset(), masks, begin_bits);
+    }
+  }
+
+  // A single mask starting at its first bit is the row bitmask
+  if (masks.empty() || (masks.size() == 1 && begin_bits.front() == 0)) {
+    return {cudf::create_null_mask(0, mask_state::UNALLOCATED, stream, mr),
+            masks.empty() ? nullptr : masks.front()};
+  }
+
+  auto row_bitmask =
+    cudf::detail::bitmask_and(masks, begin_bits, input.num_rows(), stream, mr).first;
+  auto const row_bitmask_ptr = row_bitmask.data();
+  return {std::move(row_bitmask), row_bitmask_ptr};
 }
 
 // Identity of bitwise AND, used to seed each segment's reduction
@@ -815,7 +877,8 @@ CUDF_KERNEL void find_first_set_bit_kernel(bitmask_type const* __restrict__ bitm
 size_type index_of_first_set_bit(bitmask_type const* bitmask,
                                  size_type start,
                                  size_type stop,
-                                 cuda::stream_ref stream)
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
 {
   CUDF_EXPECTS(
     start >= 0 and start <= stop and start != stop, "Invalid bit range.", std::invalid_argument);
@@ -824,8 +887,7 @@ size_type index_of_first_set_bit(bitmask_type const* bitmask,
   auto const bit_count  = stop - start;
   auto const mask_words = num_bitmask_words(bit_count);
 
-  auto d_index =
-    cudf::detail::device_scalar<size_type>(stream, cudf::get_current_device_resource_ref());
+  auto d_index = cudf::detail::device_scalar<size_type>(stream, mr.get_temporary_mr());
   d_index.set_value_async(bit_count, stream);  // init to no set bits found
 
   constexpr size_type block_size = 256;
@@ -913,20 +975,22 @@ std::pair<cuda::device_buffer<cudf::bitmask_type>, size_type> bitmask_or(table_v
 cudf::size_type null_count(bitmask_type const* bitmask,
                            size_type start,
                            size_type stop,
-                           cuda::stream_ref stream)
+                           cuda::stream_ref stream,
+                           cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  return detail::null_count(bitmask, start, stop, stream);
+  return detail::null_count(bitmask, start, stop, stream, mr);
 }
 
 std::vector<size_type> batch_null_count(host_span<bitmask_type const* const> bitmasks,
                                         size_type start,
                                         size_type stop,
-                                        cuda::stream_ref stream)
+                                        cuda::stream_ref stream,
+                                        cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
-  auto counts                  = detail::batch_count_set_bits(bitmasks, start, stop, stream);
+  auto counts                  = detail::batch_count_set_bits(bitmasks, start, stop, stream, mr);
   auto const num_bits_to_count = stop - start;
   for (std::size_t i = 0; i < bitmasks.size(); ++i) {
     if (bitmasks[i] != nullptr) { counts[i] = num_bits_to_count - counts[i]; }
@@ -936,27 +1000,30 @@ std::vector<size_type> batch_null_count(host_span<bitmask_type const* const> bit
 
 std::vector<size_type> segmented_valid_count(bitmask_type const* bitmask,
                                              std::span<size_type const> indices,
-                                             cuda::stream_ref stream)
+                                             cuda::stream_ref stream,
+                                             cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  return detail::segmented_valid_count(bitmask, indices, stream);
+  return detail::segmented_valid_count(bitmask, indices, stream, mr);
 }
 
 std::vector<size_type> segmented_null_count(bitmask_type const* bitmask,
                                             std::span<size_type const> indices,
-                                            cuda::stream_ref stream)
+                                            cuda::stream_ref stream,
+                                            cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  return detail::segmented_null_count(bitmask, indices, stream);
+  return detail::segmented_null_count(bitmask, indices, stream, mr);
 }
 
 size_type index_of_first_set_bit(bitmask_type const* bitmask,
                                  size_type start,
                                  size_type stop,
-                                 cuda::stream_ref stream)
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  return detail::index_of_first_set_bit(bitmask, start, stop, stream);
+  return detail::index_of_first_set_bit(bitmask, start, stop, stream, mr);
 }
 
 }  // namespace cudf

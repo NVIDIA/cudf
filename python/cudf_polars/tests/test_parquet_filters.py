@@ -99,11 +99,103 @@ def test_parquet_filter_ne_missing(tmp_path):
     )
 
 
+@pytest.mark.parametrize("use_sql", [False, True])
+def test_parquet_filter_is_in_list_literal(engine: pl.GPUEngine, tmp_path, use_sql):
+    df = pl.DataFrame({"l_shipmode": ["MAIL", "SHIP", "AIR"]})
+    df.write_parquet(tmp_path / "df.parquet")
+    q = pl.scan_parquet(tmp_path / "df.parquet")
+    if use_sql:
+        q = q.sql("SELECT * FROM self WHERE l_shipmode IN ('MAIL', 'SHIP')")
+    else:
+        q = q.filter(pl.col("l_shipmode").is_in(pl.Series(["MAIL", "SHIP"]).implode()))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize("negate", [False, True])
+def test_parquet_filter_is_in_empty_list_literal(
+    engine: pl.GPUEngine, tmp_path, negate
+):
+    df = pl.DataFrame({"l_shipmode": ["MAIL", "SHIP", "AIR"]})
+    df.write_parquet(tmp_path / "df.parquet")
+    predicate = pl.col("l_shipmode").is_in(pl.Series([], dtype=pl.String).implode())
+    q = pl.scan_parquet(tmp_path / "df.parquet").filter(
+        ~predicate if negate else predicate
+    )
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize("negate", [False, True])
+@pytest.mark.parametrize("nulls_equal", [False, True])
+@pytest.mark.parametrize(
+    "values",
+    [
+        ["a"],
+        ["a", None],
+        pl.Series([None, None], dtype=pl.String).implode(),
+        ["a", *(f"x{i}" for i in range(20))],
+        ["a", None, *(f"x{i}" for i in range(20))],
+    ],
+    ids=[
+        "value",
+        "value-and-null",
+        "only-nulls",
+        "many-values",
+        "many-values-and-null",
+    ],
+)
+def test_parquet_filter_is_in_nulls_equal(
+    engine: pl.GPUEngine, tmp_path, negate, nulls_equal, values
+):
+    df = pl.DataFrame({"id": [1, 2, 3], "p": ["a", None, "b"]})
+    df.write_parquet(tmp_path / "df.parquet")
+    predicate = pl.col("p").is_in(values, nulls_equal=nulls_equal)
+    q = pl.scan_parquet(tmp_path / "df.parquet").filter(
+        ~predicate if negate else predicate
+    )
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize("negate", [False, True])
+@pytest.mark.parametrize("nulls_equal", [False, True])
+@pytest.mark.parametrize(
+    "values",
+    [[float("nan"), 1.0], [float("nan"), *map(float, range(20))]],
+    ids=["few-values", "many-values"],
+)
+def test_parquet_filter_is_in_nan(
+    engine: pl.GPUEngine, tmp_path, negate, nulls_equal, values
+):
+    df = pl.DataFrame({"x": [1.0, float("nan"), None, 2.0]})
+    df.write_parquet(tmp_path / "df.parquet")
+    predicate = pl.col("x").is_in(values, nulls_equal=nulls_equal)
+    q = pl.scan_parquet(tmp_path / "df.parquet").filter(
+        ~predicate if negate else predicate
+    )
+    assert_gpu_result_equal(q, engine=engine)
+
+
 def test_parquet_filter_boolean_column(engine: pl.GPUEngine, tmp_path):
     df = pl.DataFrame({"x": [1, 2, 3], "y": [True, False, True]})
     df.write_parquet(tmp_path / "df.parquet")
     q = pl.scan_parquet(tmp_path / "df.parquet").filter(pl.col("y"))
     assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [[None, {"a": None}, {"a": 2}, None], [None, [], [None, 1], None]],
+    ids=["struct", "list"],
+)
+@pytest.mark.parametrize("negate", [False, True])
+def test_scan_nested_null_filter(engine, tmp_path, values, negate):
+    path = tmp_path / "nested.parquet"
+    pl.DataFrame({"id": range(len(values)), "nested": values}).write_parquet(
+        path, row_group_size=2
+    )
+    col = pl.col("nested")
+    predicate = col.is_not_null() if negate else col.is_null()
+    query = pl.scan_parquet(path).filter(predicate).select("id")
+    assert_gpu_result_equal(query, engine=engine)
 
 
 def test_jit_filter(pq_file):

@@ -76,6 +76,16 @@ template <typename T>
 concept integral_not_bool = cuda::std::integral<T> && !boolean<T>;
 
 /**
+ * @brief Satisfied if elements of type `T` can be used to index into a column.
+ *
+ * Index types are integral types other than `bool`.
+ *
+ * @tparam T The type to verify
+ */
+template <typename T>
+concept index_type = integral_not_bool<T>;
+
+/**
  * @brief Satisfied if `T` is a cudf timestamp type.
  *
  * @tparam T The type to verify
@@ -175,6 +185,15 @@ concept dictionary_key = !dictionary<T> && cuda::std::totally_ordered<T>;
  */
 template <typename T>
 concept string_view = cuda::std::same_as<cuda::std::remove_cv_t<T>, cudf::string_view>;
+
+/**
+ * @brief Satisfied if `T` is the cudf mutable string type, `cudf::mutable_string_view`.
+ *
+ * @tparam T The type to verify
+ */
+template <typename T>
+concept mutable_string_view =
+  cuda::std::same_as<cuda::std::remove_cv_t<T>, cudf::mutable_string_view>;
 
 /**
  * @brief Satisfied if `T` is the cudf list type, `cudf::list_view`.

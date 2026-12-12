@@ -85,18 +85,33 @@ def test_select_reduce_fallback(df, spmd_engine_factory, fallback_mode):
         assert_gpu_result_equal(query, engine=engine)
 
 
-def test_select_fill_null_with_strategy(df, streaming_engine_factory):
-    engine = streaming_engine_factory(
-        StreamingOptions(max_rows_per_partition=3, fallback_mode="warn"),
-    )
-    q = df.select(pl.col("a").forward_fill())
+@pytest.mark.parametrize("method", ["select", "with_columns"])
+@pytest.mark.parametrize(
+    "strategy", ["forward", "backward", "min", "max", "mean", "zero", "one"]
+)
+def test_select_fill_null_with_strategy(engine, method, strategy):
+    df = pl.LazyFrame({"a": [1, 2, None, None, 5, None, None]})
+    q = getattr(df, method)(pl.col("a").fill_null(strategy=strategy))
 
     with warns_on_spmd(
         engine,
         UserWarning,
         match="fill_null with strategy other than 'zero' or 'one' is not supported for multiple partitions",
+        when=strategy not in {"zero", "one"},
     ):
         assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize("method", ["select", "with_columns"])
+def test_select_fill_null_with_zero_limit_stays_streaming(
+    streaming_engine_factory, method
+):
+    engine = streaming_engine_factory(
+        StreamingOptions(max_rows_per_partition=3, fallback_mode="raise"),
+    )
+    df = pl.LazyFrame({"a": [1, 2, None, None, 5, None, None]})
+    q = getattr(df, method)(pl.col("a").forward_fill(limit=0))
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_select_scan_fill_null_with_strategy_fallback(tmp_path, spmd_engine_factory):

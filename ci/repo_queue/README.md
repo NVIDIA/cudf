@@ -459,6 +459,15 @@ The workflow reuses the tracking bot token and the Project GitHub token.
 The latter needs to be able to read the component codeowner rosters. If a
 roster lookup fails, the DM explains the lookup failure and uses triage duty.
 
+When an evidence lookup fails in an issue-open run, the workflow logs the
+lookup stage and a fixed failure category, plus the GitHub core and search
+quota counters. It does not log queries, responses, or credentials. For a
+read-only check using the same Actions credential, manually run the issue
+triage workflow from the default branch. Leave the optional issue number blank
+for quotas only, or use an open issue number to check its lookups too. The
+manual check does not load the Slack token or send a DM. Quota reset times
+are Unix timestamps.
+
 ## Repository-wide PR trial
 
 The full trial discovers all open `NVIDIA/cudf` PRs, including drafts, PRs

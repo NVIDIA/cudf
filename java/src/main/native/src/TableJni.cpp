@@ -50,6 +50,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
+#include <cuda/buffer>
 #include <cuda/memory_resource>
 
 #include <arrow/api.h>
@@ -58,6 +59,7 @@
 #include <arrow/ipc/api.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <span>
 
 namespace cudf {
@@ -628,20 +630,25 @@ std::vector<cudf::null_order> resolve_null_precedence(JNIEnv* env,
   return null_precedence;
 }
 
+static std::unique_ptr<cuda::device_buffer<std::byte>> to_bytes(
+  cuda::device_buffer<cudf::size_type>&& buffer)
+{
+  return std::make_unique<cuda::device_buffer<std::byte>>(std::move(buffer).as_bytes<std::byte>());
+}
+
 jlongArray gather_maps_to_java(
   JNIEnv* env,
-  std::pair<std::unique_ptr<rmm::device_uvector<cudf::size_type>>,
-            std::unique_ptr<rmm::device_uvector<cudf::size_type>>> maps)
+  std::pair<std::unique_ptr<cuda::device_buffer<cudf::size_type>>,
+            std::unique_ptr<cuda::device_buffer<cudf::size_type>>> maps)
 {
-  // release the underlying device buffer to Java
-  auto left_map_buffer  = std::make_unique<rmm::device_buffer>(maps.first->release());
-  auto right_map_buffer = std::make_unique<rmm::device_buffer>(maps.second->release());
+  auto left_bytes  = to_bytes(std::move(*maps.first));
+  auto right_bytes = to_bytes(std::move(*maps.second));
   cudf::jni::native_jlongArray result(env, 5);
-  result[0] = static_cast<jlong>(left_map_buffer->size());
-  result[1] = ptr_as_jlong(left_map_buffer->data());
-  result[2] = release_as_jlong(left_map_buffer);
-  result[3] = ptr_as_jlong(right_map_buffer->data());
-  result[4] = release_as_jlong(right_map_buffer);
+  result[0] = static_cast<jlong>(left_bytes->size());
+  result[1] = ptr_as_jlong(left_bytes->data());
+  result[2] = release_as_jlong(left_bytes);
+  result[3] = ptr_as_jlong(right_bytes->data());
+  result[4] = release_as_jlong(right_bytes);
   return result.get_jArray();
 }
 
@@ -782,16 +789,15 @@ bool valid_window_parameters(native_jintArray const& values,
 // The resulting Java long array contains the following at each index:
 //   0: Size of the gather map in bytes
 //   1: Device address of the gather map
-//   2: Host address of the rmm::device_buffer instance that owns the gather map data
+//   2: Host address of the cuda::device_buffer<std::byte> that owns the gather map data
 jlongArray gather_map_to_java(JNIEnv* env,
-                              std::unique_ptr<rmm::device_uvector<cudf::size_type>> map)
+                              std::unique_ptr<cuda::device_buffer<cudf::size_type>> map)
 {
-  // release the underlying device buffer to Java
+  auto bytes = to_bytes(std::move(*map));
   cudf::jni::native_jlongArray result(env, 3);
-  result[0]              = static_cast<jlong>(map->size() * sizeof(cudf::size_type));
-  auto gather_map_buffer = std::make_unique<rmm::device_buffer>(map->release());
-  result[1]              = ptr_as_jlong(gather_map_buffer->data());
-  result[2]              = release_as_jlong(gather_map_buffer);
+  result[0] = static_cast<jlong>(bytes->size());
+  result[1] = ptr_as_jlong(bytes->data());
+  result[2] = release_as_jlong(bytes);
   return result.get_jArray();
 }
 

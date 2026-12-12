@@ -8,11 +8,10 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
 #include <rmm/mr/polymorphic_allocator.hpp>
 
 #include <cuco/static_set.cuh>
-#include <cuda/memory_resource>
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <cstddef>
@@ -135,8 +134,8 @@ class distinct_hash_join {
   /**
    * @copydoc cudf::distinct_hash_join::inner_join
    */
-  std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-            std::unique_ptr<rmm::device_uvector<size_type>>>
+  std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+            std::unique_ptr<cuda::device_buffer<size_type>>>
   inner_join(cudf::table_view const& left,
              cuda::stream_ref stream,
              cudf::memory_resources mr) const;
@@ -144,7 +143,7 @@ class distinct_hash_join {
   /**
    * @copydoc cudf::distinct_hash_join::left_join
    */
-  std::unique_ptr<rmm::device_uvector<size_type>> left_join(cudf::table_view const& left,
+  std::unique_ptr<cuda::device_buffer<size_type>> left_join(cudf::table_view const& left,
                                                             cuda::stream_ref stream,
                                                             cudf::memory_resources mr) const;
 

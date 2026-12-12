@@ -31,7 +31,7 @@ namespace {
 constexpr int DEFAULT_CACHE_SIZE = 128;
 }
 
-std::unique_ptr<rmm::device_uvector<size_type>> conditional_join_anti_semi(
+std::unique_ptr<cuda::device_buffer<size_type>> conditional_join_anti_semi(
   table_view const& left,
   table_view const& right,
   ast::expression const& binary_predicate,
@@ -45,14 +45,14 @@ std::unique_ptr<rmm::device_uvector<size_type>> conditional_join_anti_semi(
       case join_kind::LEFT_ANTI_JOIN:
         return get_trivial_left_join_indices(left, 0, stream, mr).first;
       case join_kind::LEFT_SEMI_JOIN:
-        return std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr());
+        return std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr());
       default: CUDF_FAIL("Invalid join kind."); break;
     }
   } else if (left.num_rows() == 0) {
     switch (join_type) {
       case join_kind::LEFT_ANTI_JOIN: [[fallthrough]];
       case join_kind::LEFT_SEMI_JOIN:
-        return std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr());
+        return std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr());
       default: CUDF_FAIL("Invalid join kind."); break;
     }
   }
@@ -94,8 +94,8 @@ std::unique_ptr<rmm::device_uvector<size_type>> conditional_join_anti_semi(
 
   cudf::detail::device_scalar<std::size_t> write_index(0, stream, mr.get_temporary_mr());
 
-  auto left_indices =
-    std::make_unique<rmm::device_uvector<size_type>>(join_size, stream, mr.get_output_mr());
+  auto left_indices = std::make_unique<cuda::device_buffer<size_type>>(
+    stream, mr.get_output_mr(), join_size, cuda::no_init);
 
   auto const& join_output_l = left_indices->data();
 
@@ -125,8 +125,8 @@ std::unique_ptr<rmm::device_uvector<size_type>> conditional_join_anti_semi(
   return left_indices;
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 conditional_join(table_view const& left,
                  table_view const& right,
                  ast::expression const& binary_predicate,
@@ -149,8 +149,8 @@ conditional_join(table_view const& left,
       case join_kind::INNER_JOIN:
       case join_kind::LEFT_SEMI_JOIN:
         return std::pair(
-          std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()),
-          std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()));
+          std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()),
+          std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()));
       default: CUDF_FAIL("Invalid join kind."); break;
     }
   } else if (left.num_rows() == 0) {
@@ -161,8 +161,8 @@ conditional_join(table_view const& left,
       case join_kind::INNER_JOIN:
       case join_kind::LEFT_SEMI_JOIN:
         return std::pair(
-          std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()),
-          std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()));
+          std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()),
+          std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()));
       // Full joins need to return the trivial complement.
       case join_kind::FULL_JOIN: {
         auto ret_flipped = get_trivial_left_join_indices(right, 0, stream, mr);
@@ -233,17 +233,16 @@ conditional_join(table_view const& left,
   // all other cases (inner, left semi, and left anti joins) if we reach this
   // point we can safely return an empty result.
   if (join_size == 0) {
-    return std::pair(
-      std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()),
-      std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()));
+    return std::pair(std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()),
+                     std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()));
   }
 
   cudf::detail::device_scalar<std::size_t> write_index(0, stream, mr.get_temporary_mr());
 
-  auto left_indices =
-    std::make_unique<rmm::device_uvector<size_type>>(join_size, stream, mr.get_output_mr());
-  auto right_indices =
-    std::make_unique<rmm::device_uvector<size_type>>(join_size, stream, mr.get_output_mr());
+  auto left_indices = std::make_unique<cuda::device_buffer<size_type>>(
+    stream, mr.get_output_mr(), join_size, cuda::no_init);
+  auto right_indices = std::make_unique<cuda::device_buffer<size_type>>(
+    stream, mr.get_output_mr(), join_size, cuda::no_init);
 
   auto const& join_output_l = left_indices->data();
   auto const& join_output_r = right_indices->data();
@@ -383,8 +382,8 @@ std::size_t compute_conditional_join_output_size(table_view const& left,
 
 }  // namespace detail
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 conditional_inner_join(table_view const& left,
                        table_view const& right,
                        ast::expression const& binary_predicate,
@@ -397,8 +396,8 @@ conditional_inner_join(table_view const& left,
     left, right, binary_predicate, join_kind::INNER_JOIN, output_size, stream, mr);
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 conditional_left_join(table_view const& left,
                       table_view const& right,
                       ast::expression const& binary_predicate,
@@ -411,8 +410,8 @@ conditional_left_join(table_view const& left,
     left, right, binary_predicate, join_kind::LEFT_JOIN, output_size, stream, mr);
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 conditional_full_join(table_view const& left,
                       table_view const& right,
                       ast::expression const& binary_predicate,
@@ -424,7 +423,7 @@ conditional_full_join(table_view const& left,
     left, right, binary_predicate, join_kind::FULL_JOIN, {}, stream, mr);
 }
 
-std::unique_ptr<rmm::device_uvector<size_type>> conditional_left_semi_join(
+std::unique_ptr<cuda::device_buffer<size_type>> conditional_left_semi_join(
   table_view const& left,
   table_view const& right,
   ast::expression const& binary_predicate,
@@ -437,7 +436,7 @@ std::unique_ptr<rmm::device_uvector<size_type>> conditional_left_semi_join(
     left, right, binary_predicate, join_kind::LEFT_SEMI_JOIN, output_size, stream, mr);
 }
 
-std::unique_ptr<rmm::device_uvector<size_type>> conditional_left_anti_join(
+std::unique_ptr<cuda::device_buffer<size_type>> conditional_left_anti_join(
   table_view const& left,
   table_view const& right,
   ast::expression const& binary_predicate,

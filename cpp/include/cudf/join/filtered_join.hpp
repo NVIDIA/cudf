@@ -11,9 +11,7 @@
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
-
-#include <cuda/memory_resource>
+#include <cuda/buffer>
 #include <cuda/stream>
 
 /**
@@ -123,7 +121,7 @@ class filtered_join {
    * @return A vector `left_indices` that can be used to construct
    * the result of performing a left semi join
    */
-  [[nodiscard]] std::unique_ptr<rmm::device_uvector<size_type>> semi_join(
+  [[nodiscard]] std::unique_ptr<cuda::device_buffer<size_type>> semi_join(
     cudf::table_view const& left,
     cuda::stream_ref stream   = cudf::get_default_stream(),
     cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
@@ -148,7 +146,7 @@ class filtered_join {
    * @return A vector `left_indices` that can be used to construct
    * the result of performing a left anti join
    */
-  [[nodiscard]] std::unique_ptr<rmm::device_uvector<size_type>> anti_join(
+  [[nodiscard]] std::unique_ptr<cuda::device_buffer<size_type>> anti_join(
     cudf::table_view const& left,
     cuda::stream_ref stream   = cudf::get_default_stream(),
     cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;

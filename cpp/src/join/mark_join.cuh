@@ -16,7 +16,6 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
 #include <rmm/mr/polymorphic_allocator.hpp>
 
 #include <cuco/bloom_filter.cuh>
@@ -25,6 +24,7 @@
 #include <cuco/pair.cuh>
 #include <cuco/probing_scheme.cuh>
 #include <cuco/types.cuh>
+#include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/memory_resource>
 #include <cuda/std/limits>
@@ -193,11 +193,11 @@ class mark_join {
             cuda::stream_ref stream,
             cudf::memory_resources mr);
 
-  std::unique_ptr<rmm::device_uvector<cudf::size_type>> semi_join(cudf::table_view const& right,
+  std::unique_ptr<cuda::device_buffer<cudf::size_type>> semi_join(cudf::table_view const& right,
                                                                   cuda::stream_ref stream,
                                                                   cudf::memory_resources mr);
 
-  std::unique_ptr<rmm::device_uvector<cudf::size_type>> anti_join(cudf::table_view const& right,
+  std::unique_ptr<cuda::device_buffer<cudf::size_type>> anti_join(cudf::table_view const& right,
                                                                   cuda::stream_ref stream,
                                                                   cudf::memory_resources mr);
 
@@ -219,7 +219,7 @@ class mark_join {
 
   [[nodiscard]] cudf::size_type num_left_inserted() const { return _num_left_inserted; }
 
-  std::unique_ptr<rmm::device_uvector<cudf::size_type>> semi_anti_join(
+  std::unique_ptr<cuda::device_buffer<cudf::size_type>> semi_anti_join(
     cudf::table_view const& right,
     join_kind kind,
     cuda::stream_ref stream,
@@ -244,7 +244,7 @@ class mark_join {
                                             cudf::memory_resources mr);
 
   template <typename Comparator>
-  std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_probe_and_retrieve(
+  std::unique_ptr<cuda::device_buffer<cudf::size_type>> mark_probe_and_retrieve(
     cudf::table_view const& right,
     std::shared_ptr<cudf::detail::row::equality::preprocessed_table> preprocessed_right,
     join_kind kind,

@@ -11,8 +11,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_uvector.hpp>
-
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <cstddef>
@@ -36,8 +35,8 @@ constexpr int DEFAULT_JOIN_CG_SIZE = 2;
  * @param output_size Optional precomputed number of output rows; computed internally if not
  * provided
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 filter_join_indices(table_view const& left,
                     table_view const& right,
                     device_span<size_type const> left_indices,

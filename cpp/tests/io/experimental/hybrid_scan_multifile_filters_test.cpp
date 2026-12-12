@@ -123,7 +123,7 @@ TEST_F(HybridScanMultifileFiltersTest, Metadata)
   cudf::io::parquet_reader_options options =
     cudf::io::parquet_reader_options::builder().filter(filter_expression).build();
   auto const reader = std::make_unique<cudf::io::parquet::experimental::hybrid_scan_multifile>(
-    cudf::host_span<cudf::host_span<uint8_t const> const>{inputs.footer_byte_spans}, options);
+    inputs.footer_byte_spans, options);
 
   // Get parquet metadata and check
   auto parquet_metadata = reader->parquet_metadatas();
@@ -142,7 +142,7 @@ TEST_F(HybridScanMultifileFiltersTest, Metadata)
                           [](auto const& range) { return not range.is_empty(); }));
 
   std::vector<std::unique_ptr<cudf::io::datasource::buffer>> page_index_buffers;
-  std::vector<cudf::host_span<uint8_t const>> page_index_byte_spans;
+  std::vector<std::span<uint8_t const>> page_index_byte_spans;
   page_index_buffers.reserve(num_sources);
   page_index_byte_spans.reserve(num_sources);
 
@@ -154,8 +154,7 @@ TEST_F(HybridScanMultifileFiltersTest, Metadata)
     page_index_byte_spans.emplace_back(*page_index_buffers.back());
   });
 
-  reader->setup_page_indexes(
-    cudf::host_span<cudf::host_span<uint8_t const> const>{page_index_byte_spans});
+  reader->setup_page_indexes(page_index_byte_spans);
 
   // Check if page index is now present in each parquet metadata
   parquet_metadata = reader->parquet_metadatas();
@@ -923,7 +922,7 @@ TEST_F(HybridScanMultifileFiltersTest, MismatchedSchemaDictionaryPruningCollisio
                    .build();
 
   auto const reader = std::make_unique<cudf::io::parquet::experimental::hybrid_scan_multifile>(
-    cudf::host_span<cudf::host_span<uint8_t const> const>{inputs.footer_byte_spans}, options);
+    inputs.footer_byte_spans, options);
 
   // Ensure the reorder genuinely differs the per-source schemas
   auto const metadatas = reader->parquet_metadatas();

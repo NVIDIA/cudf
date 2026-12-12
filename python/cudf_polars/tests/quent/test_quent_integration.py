@@ -16,7 +16,9 @@ from unittest.mock import MagicMock
 import pytest
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
+from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.utils.config import ConfigOptions
 
 pytest.importorskip("cudf_polars_quent")
@@ -28,7 +30,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from cudf_polars.engine.core import StreamingEngine
-    from cudf_polars.engine.options import StreamingOptions
     from cudf_polars.quent import QuentConfig
 
 
@@ -136,7 +137,7 @@ def test_quent_worker_cleanup_continues_after_handle_failure() -> None:
         config=MagicMock(),
         session=session,
         worker_resources=MagicMock(),
-        _worker_handle=worker_handle,
+        worker_handle=worker_handle,
     )
 
     with pytest.raises(ExceptionGroup, match="Quent worker shutdown failed"):
@@ -162,6 +163,60 @@ def test_quent_controller_cleanup_continues_after_handle_failure() -> None:
 
     session.close.assert_called_once_with()
     collector.close.assert_called_once_with(timeout=10.0)
+
+
+# Distributed collectives can fill the recorder before the scan's grant.
+@pytest.mark.engine_params(["spmd"])
+def test_reservation_recording_and_balances_are_query_scoped(
+    tmp_path: Path,
+    quent_context: QuentConfig,
+    streaming_engine_factory: Callable[[StreamingOptions], StreamingEngine],
+) -> None:
+    expected = pl.DataFrame({"x": [1, 2, 3]})
+    path = tmp_path / "input.parquet"
+    expected.write_parquet(path)
+    query = pl.scan_parquet(path)
+
+    # Artificially low max_reservation_events to ensure that we drop events
+    # during query execution.
+    engine = streaming_engine_factory(
+        StreamingOptions(max_reservation_events=1, quent_context=quent_context)
+    )
+    try:
+        root = engine._quent_output_root
+        assert root is not None
+        for _ in range(2):
+            assert_frame_equal(query.collect(engine=engine), expected)
+    finally:
+        # Flush Quent without closing the shared engine.
+        streaming_engine_factory(StreamingOptions(quent_context=None))
+
+    events = _stored_events(root)
+    occupancies = _of_type(events, "ReservationOccupancy")
+    created = [e for e in occupancies if "Created" in e["data"]["ReservationOccupancy"]]
+    completed = [
+        e for e in _of_type(events, "Query") if "Completed" in e["data"]["Query"]
+    ]
+    assert len({e["id"] for e in created}) == len(created) == 2
+    for start, end in zip(created, completed, strict=True):
+        assert start["data"]["ReservationOccupancy"]["Created"]["site"] == "scan.read"
+        trace = [e for e in occupancies if e["id"] == start["id"]]
+        assert [next(iter(e["data"]["ReservationOccupancy"])) for e in trace] == [
+            "Created",
+            "Held",
+            "Released",
+        ]
+        _, held, released = trace
+        held_memory = held["data"]["ReservationOccupancy"]["Held"]["memory"]
+        assert held_memory["data"]["bytes"] > 0
+        assert released["timestamp"] <= end["timestamp"]
+
+    [exit_event] = [
+        e["data"]["Worker"]["Exit"]
+        for e in _of_type(events, "Worker")
+        if "Exit" in e["data"]["Worker"]
+    ]
+    assert exit_event["dropped_reservation_event_count"] == 2
 
 
 def test_quent_lifecycle(
@@ -243,6 +298,10 @@ def test_quent_lifecycle(
     ]
     exited = [event for event in worker_events if "Exit" in event["data"]["Worker"]]
     assert {event["id"] for event in initialized} == {event["id"] for event in exited}
+    assert all(
+        event["data"]["Worker"]["Exit"]["dropped_reservation_event_count"] == 0
+        for event in exited
+    )
 
     query_group_events = _of_type(events, "QueryGroup")
     assert len(query_group_events) == 1
@@ -295,7 +354,44 @@ def test_quent_lifecycle(
         for terminal in terminal_actor_events
     )
     assert _of_type(events, "DeviceMemory")
+    reservable_memory_events = _of_type(events, "ReservableMemory")
+    assert reservable_memory_events
+    assert all(
+        event["data"]["ReservableMemory"]["Declared"]["limits"]["bytes"] >= 0
+        for event in reservable_memory_events
+        if "Declared" in event["data"]["ReservableMemory"]
+    )
     assert _of_type(events, "Storage")
+    occupancy_events = _of_type(events, "ReservationOccupancy")
+    assert occupancy_events
+    occupancy_states: dict[str, list[str]] = {}
+    attributed_occupancy_ids: set[str] = set()
+    held_bytes_by_occupancy: dict[str, int] = {}
+    for event in occupancy_events:
+        state, values = next(iter(event["data"]["ReservationOccupancy"].items()))
+        occupancy_states.setdefault(event["id"], []).append(state)
+        if state == "Created" and values["actor"] is not None:
+            assert values["actor"]["target"] in actor_states
+            assert values["site"] is not None
+            attributed_occupancy_ids.add(event["id"])
+        if state == "Held":
+            held_bytes = values["memory"]["data"]["bytes"]
+            assert held_bytes >= 0
+            held_bytes_by_occupancy[event["id"]] = (
+                held_bytes_by_occupancy.get(event["id"], 0) + held_bytes
+            )
+    assert all(
+        states[0] == "Created" and states[1] == "Held" and states[-1] == "Released"
+        for states in occupancy_states.values()
+    )
+    assert (
+        sum(
+            held_bytes
+            for occupancy_id, held_bytes in held_bytes_by_occupancy.items()
+            if occupancy_id in attributed_occupancy_ids
+        )
+        > 0
+    )
     evaluate_events = _of_type(events, "Evaluate")
     assert evaluate_events
     evaluate_states: dict[str, list[str]] = {}

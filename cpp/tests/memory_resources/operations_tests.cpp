@@ -25,7 +25,7 @@
 #include <cudf/unary.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
-#include <rmm/device_uvector.hpp>
+#include <cuda/buffer>
 
 #include <algorithm>
 #include <memory>
@@ -231,8 +231,8 @@ TEST_F(OperationsMemoryResourcesTest, DISABLED_InnerJoin)
   auto right_keys            = cudf::test::fixed_width_column_wrapper<int32_t>{2, 4, 6, 0, 2};
   auto const left            = cudf::table_view{{left_keys}};
   auto const right           = cudf::table_view{{right_keys}};
-  using index_vector         = std::unique_ptr<rmm::device_uvector<cudf::size_type>>;
-  using join_result          = std::pair<index_vector, index_vector>;
+  using index_buffer         = std::unique_ptr<cuda::device_buffer<cudf::size_type>>;
+  using join_result          = std::pair<index_buffer, index_buffer>;
   auto const to_sorted_pairs = [](join_result const& result) {
     auto const stream = cudf::test::get_default_stream();
     auto const lhs    = cudf::detail::make_std_vector(*result.first, stream);

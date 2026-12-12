@@ -16,10 +16,10 @@ from pylibcudf.libcudf.types cimport null_equality, size_type
 from cuda.bindings.cyruntime cimport cudaStream_t
 from pylibcudf.libcudf.utilities.memory_resource cimport device_resource_ref
 
-from rmm.librmm.device_uvector cimport device_uvector
+from pylibcudf.libcudf.utilities.device_buffer cimport device_buffer
 from pylibcudf.libcudf.utilities.span cimport device_span
 
-ctypedef unique_ptr[device_uvector[size_type]] gather_map_type
+ctypedef unique_ptr[device_buffer[size_type]] gather_map_type
 ctypedef pair[gather_map_type, gather_map_type] gather_map_pair_type
 ctypedef optional[pair[size_t, device_span[const size_type]]] output_size_data_type
 

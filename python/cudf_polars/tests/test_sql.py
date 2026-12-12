@@ -53,6 +53,18 @@ def test_scalar_subquery_is_broadcast(engine: pl.GPUEngine, frames):
     assert_gpu_result_equal(q, engine=engine)
 
 
+def test_in_subquery_combined_with_or(engine: pl.GPUEngine):
+    frames = {
+        "t": pl.LazyFrame({"a": [1, 2, 3, 4], "b": [10, 20, 30, 40]}),
+        "u": pl.LazyFrame({"b": [10, 20, 99]}),
+    }
+    q = sql(
+        frames,
+        "SELECT a FROM t WHERE a IN (1, 2) OR b IN (SELECT b FROM u)",
+    )
+    assert_gpu_result_equal(q, engine=engine)
+
+
 def test_union_all_with_null_string_key(engine: pl.GPUEngine):
     t = pl.LazyFrame({"g": ["x", "x", "y"], "v": [1.0, 2.0, 3.0]})
     q = sql(

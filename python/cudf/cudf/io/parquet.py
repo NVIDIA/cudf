@@ -1657,10 +1657,12 @@ def _parquet_partition_sizes(df, partitioning, flavor):
         elif not explicit:
             # Arrow validates every requested column before it opens any output.
             return None
-    # An explicit Partitioning uses only fields present in the output. With
-    # no such fields, Arrow writes to (and clears) the unpartitioned root.
     if not keys:
-        return {(".", ""): len(df)}
+        # FilenamePartitioning adds a prefix even for an empty partition key.
+        directory, prefix = (
+            partitioning.format(ds.scalar(True)) if explicit else ("", "")
+        )
+        return {(posixpath.normpath(directory), prefix): len(df)}
     counts = (
         DataFrame._from_data(keys)
         .groupby(list(keys), dropna=False, sort=False, observed=True)

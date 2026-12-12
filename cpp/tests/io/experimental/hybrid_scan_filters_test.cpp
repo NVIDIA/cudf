@@ -617,7 +617,7 @@ TEST_F(HybridScanFiltersTest, FilterColumnSelection)
     options.set_column_names({});
     test_filter_column_selection(options);
 
-    options = cudf::io::parquet_reader_options::builder().filter(filter_expression).build();
+    options.set_column_names(std::nullopt);
     options.set_column_indices({0, 1, 2});
     test_filter_column_selection(options);
     options.set_column_indices({0, 1});
@@ -645,7 +645,7 @@ TEST_F(HybridScanFiltersTest, FilterColumnSelection)
     options.set_column_names({});
     EXPECT_ANY_THROW(test_filter_column_selection(options));
 
-    options = cudf::io::parquet_reader_options::builder().filter(filter_expression).build();
+    options.set_column_names(std::nullopt);
     options.set_column_indices({0, 1, 2});
     test_filter_column_selection(options);
     options.set_column_indices({2});
@@ -686,7 +686,7 @@ TEST_F(HybridScanFiltersTest, FilterColumnSelection)
     options.set_column_names({});
     EXPECT_ANY_THROW(test_filter_column_selection(options));
 
-    options = cudf::io::parquet_reader_options::builder().filter(filter_expression).build();
+    options.set_column_names(std::nullopt);
     options.set_column_indices({0, 1, 2});
     test_filter_column_selection(options);
     options.set_column_indices({2});
@@ -712,10 +712,8 @@ TEST_F(HybridScanFiltersTest, FilterColumnSelection)
                      .column_indices({1, 2, 0})
                      .build();
     test_filter_column_selection(options);
-    options = cudf::io::parquet_reader_options::builder()
-                .filter(filter_expression)
-                .column_names({"col1", "col2", "col0"})
-                .build();
+    options.set_column_indices(std::nullopt);
+    options.set_column_names({"col1", "col2", "col0"});
     test_filter_column_selection(options);
   }
 }

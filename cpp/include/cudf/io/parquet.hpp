@@ -427,6 +427,11 @@ class parquet_reader_options {
   }
 
   /**
+   * @brief Unsets the names of columns to be read so that all columns are read.
+   */
+  void set_column_names(std::nullopt_t) { _column_names = std::nullopt; }
+
+  /**
    * @brief Sets the indices of top-level columns to be read from all input sources.
    *
    * Applies the same list of top-level column indices across all sources. Unlike `set_row_groups`,
@@ -450,6 +455,11 @@ class parquet_reader_options {
   }
 
   /**
+   * @brief Unsets the indices of top-level columns to be read so that all columns are read.
+   */
+  void set_column_indices(std::nullopt_t) { _column_indices = std::nullopt; }
+
+  /**
    * @brief Sets the Parquet field IDs of columns/fields to be read from all input sources.
    *
    * @param column_field_ids A vector of Parquet field IDs to attempt to read from each input
@@ -463,6 +473,11 @@ class parquet_reader_options {
                  "Cannot select columns by field IDs and indices simultaneously");
     _column_field_ids = std::move(column_field_ids);
   }
+
+  /**
+   * @brief Unsets the Parquet field IDs of columns to be read so that all columns are read.
+   */
+  void set_column_field_ids(std::nullopt_t) { _column_field_ids = std::nullopt; }
 
   /**
    * @brief Specifies which row groups to read from each input source.
@@ -542,6 +557,11 @@ class parquet_reader_options {
   void set_filter(ast::expression const&&) = delete;
 
   /**
+   * @brief Unsets the AST based filter so that no predicate pushdown is applied.
+   */
+  void set_filter(std::nullopt_t) { _filter = std::nullopt; }
+
+  /**
    * @brief Sets to enable/disable conversion of strings to categories.
    *
    * @param val Boolean value to enable/disable conversion of string columns to categories
@@ -597,6 +617,11 @@ class parquet_reader_options {
   }
 
   /**
+   * @brief Unsets the reader column schema.
+   */
+  void set_column_schema(std::nullopt_t) { _reader_column_schema = std::nullopt; }
+
+  /**
    * @brief Sets number of rows to skip.
    *
    * @param val Number of rows to skip from start
@@ -614,6 +639,11 @@ class parquet_reader_options {
   void set_num_rows(int64_t val);
 
   /**
+   * @brief Unsets the number of rows to read so that the file is read until the end.
+   */
+  void set_num_rows(std::nullopt_t) { _num_rows = std::nullopt; }
+
+  /**
    * @brief Sets bytes to skip before starting reading row groups.
    *
    * @param val Bytes to skip before starting reading row groups
@@ -626,6 +656,11 @@ class parquet_reader_options {
    * @param val Number of bytes after skipping to end reading row groups at
    */
   void set_num_bytes(size_t val);
+
+  /**
+   * @brief Unsets the number of bytes to read so that row groups are read until the end.
+   */
+  void set_num_bytes(std::nullopt_t) { _num_bytes = std::nullopt; }
 
   /**
    * @brief Sets timestamp_type used to cast timestamp columns.
@@ -742,6 +777,17 @@ class parquet_reader_options_builder {
   }
 
   /**
+   * @brief Unsets the names of columns to be read so that all columns are read.
+   *
+   * @return this for chaining
+   */
+  parquet_reader_options_builder& column_names(std::nullopt_t)
+  {
+    options.set_column_names(std::nullopt);
+    return *this;
+  }
+
+  /**
    * @brief Sets the indices of top-level columns to be read from all input sources.
    *
    * @param col_indices A vector of column indices to attempt to read from each input source.
@@ -750,6 +796,17 @@ class parquet_reader_options_builder {
   parquet_reader_options_builder& column_indices(std::vector<cudf::size_type> col_indices)
   {
     options.set_column_indices(std::move(col_indices));
+    return *this;
+  }
+
+  /**
+   * @brief Unsets the indices of top-level columns to be read so that all columns are read.
+   *
+   * @return this for chaining
+   */
+  parquet_reader_options_builder& column_indices(std::nullopt_t)
+  {
+    options.set_column_indices(std::nullopt);
     return *this;
   }
 
@@ -763,6 +820,17 @@ class parquet_reader_options_builder {
   parquet_reader_options_builder& column_field_ids(std::vector<int32_t> column_field_ids)
   {
     options.set_column_field_ids(std::move(column_field_ids));
+    return *this;
+  }
+
+  /**
+   * @brief Unsets the Parquet field IDs of columns to be read so that all columns are read.
+   *
+   * @return this for chaining
+   */
+  parquet_reader_options_builder& column_field_ids(std::nullopt_t)
+  {
+    options.set_column_field_ids(std::nullopt);
     return *this;
   }
 
@@ -792,6 +860,17 @@ class parquet_reader_options_builder {
    * @return this for chaining
    */
   parquet_reader_options_builder& filter(ast::expression const&&) = delete;
+
+  /**
+   * @brief Unsets the AST based filter so that no predicate pushdown is applied.
+   *
+   * @return this for chaining
+   */
+  parquet_reader_options_builder& filter(std::nullopt_t)
+  {
+    options.set_filter(std::nullopt);
+    return *this;
+  }
 
   /**
    * @brief Sets enable/disable conversion of strings to categories.
@@ -870,6 +949,17 @@ class parquet_reader_options_builder {
   }
 
   /**
+   * @brief Unsets the reader column schema.
+   *
+   * @return this for chaining
+   */
+  parquet_reader_options_builder& set_column_schema(std::nullopt_t)
+  {
+    options.set_column_schema(std::nullopt);
+    return *this;
+  }
+
+  /**
    * @brief Sets number of rows to skip.
    *
    * @param val Number of rows to skip from start
@@ -897,6 +987,17 @@ class parquet_reader_options_builder {
   }
 
   /**
+   * @brief Unsets the number of rows to read so that the file is read until the end.
+   *
+   * @return this for chaining
+   */
+  parquet_reader_options_builder& num_rows(std::nullopt_t)
+  {
+    options.set_num_rows(std::nullopt);
+    return *this;
+  }
+
+  /**
    * @brief Sets bytes to skip before starting reading row groups.
    *
    * @param val Bytes to skip before starting reading row groups
@@ -917,6 +1018,17 @@ class parquet_reader_options_builder {
   parquet_reader_options_builder& num_bytes(size_t val)
   {
     options.set_num_bytes(val);
+    return *this;
+  }
+
+  /**
+   * @brief Unsets the number of bytes to read so that row groups are read until the end.
+   *
+   * @return this for chaining
+   */
+  parquet_reader_options_builder& num_bytes(std::nullopt_t)
+  {
+    options.set_num_bytes(std::nullopt);
     return *this;
   }
 

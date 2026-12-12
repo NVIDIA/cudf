@@ -544,6 +544,10 @@ def to_csv(
 
     rows_per_chunk = chunksize if chunksize else len(df)
 
+    if format_datetimes and quoting == csv.QUOTE_NONE:
+        _validate_unquoted_datetimes(
+            df, index, rows_per_chunk, sep, lineterminator, na_rep
+        )
     chunks = _csv_column_chunks(df, index, rows_per_chunk, format_datetimes)
     # Prepare the first chunk before a local or remote writer can replace
     # its destination. Subsequent chunks reuse the same open sink.
@@ -613,6 +617,34 @@ def _csv_categorical_values(col, na_rep):
         if not pd.isna(replacement):
             values = values.fillna(replacement)
     return values
+
+
+def _validate_unquoted_datetimes(
+    table, index, rows_per_chunk, sep, terminator, na_rep
+):
+    special = set(sep + str(terminator) + "\r\n")
+    # ISO timestamps contain only digits, date/clock punctuation and UTC offsets.
+    # Ordinary CSV delimiters never need a second formatting pass.
+    timestamp_chars = special.intersection("0123456789- :.+")
+    columns = [*(table.index._columns if index else ()), *table._columns]
+    positions = [
+        i for i, col in enumerate(columns) if isinstance(col, DatetimeColumn)
+    ]
+    if special.intersection(na_rep) and any(
+        columns[i].null_count for i in positions
+    ):
+        raise csv.Error("need to escape, but no escapechar set")
+    if timestamp_chars:
+        # Use the same chunk/level precision as the writer. A collision in
+        # a later chunk must be detected before the destination is opened.
+        for chunk in _csv_column_chunks(table, index, rows_per_chunk, True):
+            if any(
+                chunk[i].str_contains(char).any()
+                for i in positions
+                for char in timestamp_chars
+            ):
+                raise csv.Error("need to escape, but no escapechar set")
+            del chunk
 
 
 def _csv_column_chunks(table, index, rows_per_chunk, format_datetimes):

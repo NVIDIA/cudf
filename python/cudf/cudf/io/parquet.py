@@ -2350,6 +2350,8 @@ def to_parquet(
             )
 
         if use_dataset_writer:
+            import pyarrow.dataset as ds
+
             path = ioutils.stringify_pathlike(path)
             if not isinstance(path, str):
                 raise ValueError(

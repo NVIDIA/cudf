@@ -36,6 +36,7 @@ from rapidsmpf.streaming.core.memory_reserve_or_wait import reserve_memory
 from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars.containers import DataFrame, DataType
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
 from cudf_polars.streaming.actor_graph.partitioning import add_row_ordering
 from cudf_polars.streaming.actor_graph.utils import (
@@ -58,6 +59,7 @@ if TYPE_CHECKING:
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.memory.buffer_resource import BufferResource
     from rapidsmpf.memory.packed_data import PackedData
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
     from rmm.pylibrmm.stream import Stream
@@ -293,6 +295,9 @@ async def extract_orderscheme_partitioning(
             TableChunk.from_message(msg, br=context.br()),
             reserve_extra=0,
             net_memory_delta=0,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.ENDPOINTS_LOCAL
+            ),
         )
         tbl = chunk.table_view()
         key_tbl = plc.Table([tbl.columns()[index] for index in key_indices])
@@ -333,7 +338,14 @@ async def extract_orderscheme_partitioning(
                 br=context.br(),
             )
         )
-        async with AllGatherManager(context, comm, collective_id) as allgather:
+        async with AllGatherManager(
+            context,
+            comm,
+            collective_id,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.ENDPOINTS_ALLGATHER
+            ),
+        ) as allgather:
             with allgather.inserting() as inserter:
                 await inserter.insert(comm.rank, local_chunk)
             endpoint_table = await allgather.extract_concatenated(
@@ -421,12 +433,13 @@ async def ensure_ordering_metadata(
             buffered_chunks = result.chunks
 
     await send_metadata(ch_out, context, metadata)
+    reservation_context = ir_context.channel_reservation_context()
     if buffered_chunks is None:
         while (msg := await ch_in.recv(context)) is not None:
-            await ch_out.send(context, msg)
+            await ch_out.send(context, msg, reservation_context=reservation_context)
     else:
         for msg in buffered_chunks:
-            await ch_out.send(context, msg)
+            await ch_out.send(context, msg, reservation_context=reservation_context)
     await ch_out.drain(context)
 
 
@@ -695,6 +708,8 @@ async def _unpack_remote_partition(
     context: Context,
     packed: PackedData,
     stream: Stream,
+    *,
+    reservation_context: ReservationContext | None,
 ) -> AvailableTableChunk:
     """Unpack one remote output-partition payload."""
     br = context.br()
@@ -707,9 +722,15 @@ async def _unpack_remote_partition(
         context,
         unpack_and_concat_cost(partitions),
         net_memory_delta=0,
+        reservation_context=reservation_context,
     )
     return TableChunk.from_pylibcudf_table(
-        unpack_and_concat(partitions, stream=stream, br=br, reservation=reservation),
+        unpack_and_concat(
+            partitions,
+            stream=stream,
+            br=br,
+            reservation=reservation,
+        ),
         stream,
         exclusive_view=True,
         br=br,
@@ -749,6 +770,7 @@ class _OutputPartitionBuffer:
         output_ordering: Ordering,
         *,
         input_rows_ordered: bool,
+        reservation_context: ReservationContext | None,
     ) -> None:
         self.context = context
         self.ir_context = ir_context
@@ -757,6 +779,7 @@ class _OutputPartitionBuffer:
         self.input_ordering = input_ordering
         self.output_ordering = output_ordering
         self.input_rows_ordered = input_rows_ordered
+        self.reservation_context = reservation_context
         self.pending: dict[int, ChunkStore] = {}
         self.input_done = False
 
@@ -796,6 +819,7 @@ class _OutputPartitionBuffer:
                 chunk,
                 reserve_extra=copy_bytes + sort_bytes,
                 net_memory_delta=0,
+                reservation_context=self.reservation_context,
             )
             with (
                 opaque_memory_usage(extra),
@@ -886,6 +910,8 @@ async def _send_remote_partition(
     npartitions: int,
     pid: int,
     store: ChunkStore | None,
+    *,
+    reservation_context: ReservationContext | None,
 ) -> None:
     """Send one packed payload for one remote-owned output partition."""
     chunks = (
@@ -901,7 +927,11 @@ async def _send_remote_partition(
     )
     # A single stored piece is returned as is and may be spilled.
     chunk, _ = await make_table_chunks_available_or_wait(
-        context, chunk, reserve_extra=0, net_memory_delta=0
+        context,
+        chunk,
+        reserve_extra=0,
+        net_memory_delta=0,
+        reservation_context=reservation_context,
     )
     stream = chunk.stream
     table = chunk.table_view()
@@ -910,7 +940,12 @@ async def _send_remote_partition(
     )
     # The packed copy replaces the chunk, which is freed on return.
     with opaque_memory_usage(
-        await reserve_memory(context, size=pack_bytes, net_memory_delta=0)
+        await reserve_memory(
+            context,
+            size=pack_bytes,
+            net_memory_delta=0,
+            reservation_context=reservation_context,
+        )
     ):
         packed = pack(table, stream, mr=context.br().device_mr)
     exchange.insert(
@@ -939,7 +974,11 @@ async def _emit_partition(
         ir_context,
         chunks,
     )
-    await ch_out.send(context, Message(pid, chunk))
+    await ch_out.send(
+        context,
+        Message(pid, chunk),
+        reservation_context=ir_context.channel_reservation_context(),
+    )
 
 
 async def _adjust_ordering_impl(
@@ -968,6 +1007,9 @@ async def _adjust_ordering_impl(
         input_ordering,
         output_ordering,
         input_rows_ordered=input_rows_ordered,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.PARTITION_OUTPUT
+        ),
     )
     first_blocked_pid = next(
         (
@@ -991,6 +1033,9 @@ async def _adjust_ordering_impl(
     pieces_by_source: dict[int, dict[int, ChunkStore]] = {comm.rank: {}}
     local_pieces = pieces_by_source[comm.rank]
     owed_remote_pid_set = set(plan.owed_remote_pids)
+    remote_context = ir_context.maybe_reservation_context(
+        ReservationSite.PARTITION_REMOTE
+    )
     async with (
         SparseAlltoall(
             context,
@@ -998,6 +1043,7 @@ async def _adjust_ordering_impl(
             collective_id,
             srcs=plan.remote_sources,
             dsts=plan.remote_destinations,
+            reservation_context=remote_context,
         )
         if plan.remote_sources or plan.remote_destinations
         else nullcontext()
@@ -1015,6 +1061,7 @@ async def _adjust_ordering_impl(
                     plan.npartitions,
                     pid,
                     piece,
+                    reservation_context=remote_context,
                 )
             elif owner == comm.rank and piece is not None:
                 local_pieces[pid] = piece
@@ -1040,7 +1087,12 @@ async def _adjust_ordering_impl(
                     exchange.extract(source_rank),
                     strict=True,
                 ):
-                    chunk = await _unpack_remote_partition(context, packed, stream)
+                    chunk = await _unpack_remote_partition(
+                        context,
+                        packed,
+                        stream,
+                        reservation_context=remote_context,
+                    )
                     if chunk.table_view().num_rows() > 0:
                         _store_chunk(context, remote_pieces, pid, chunk)
                 pieces_by_source[source_rank] = remote_pieces
@@ -1069,7 +1121,11 @@ async def _adjust_ordering_impl(
             ir_context,
             chunks,
         )
-        await ch_out.send(context, Message(pid, partition))
+        await ch_out.send(
+            context,
+            Message(pid, partition),
+            reservation_context=ir_context.channel_reservation_context(),
+        )
     await buffer.assert_input_drained()
     await ch_out.drain(context)
 

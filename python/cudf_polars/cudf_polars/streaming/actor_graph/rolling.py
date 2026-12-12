@@ -17,6 +17,7 @@ from rapidsmpf.streaming.core.actor import define_actor
 from rapidsmpf.streaming.core.memory_reserve_or_wait import reserve_memory
 
 from cudf_polars.dsl.ir import IR, Rolling
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.collectives.overlap import (
     BufferedChunk,
     OverlapInput,
@@ -153,7 +154,11 @@ class RollingManager[BufferedChunkT: BufferedChunk]:
                 )
         assert pieces
         result = await evaluate_batch(
-            pieces, self.context, self.ir, ir_context=self.ir_context
+            pieces,
+            self.context,
+            self.ir,
+            ir_context=self.ir_context,
+            concat_site=ReservationSite.CONCATENATE_INPUTS,
         )
         (table,) = plc.copying.slice(
             result.table_view(),
@@ -162,7 +167,12 @@ class RollingManager[BufferedChunkT: BufferedChunk]:
         )
         with opaque_memory_usage(
             await reserve_memory(
-                self.context, size=result.data_alloc_size(), net_memory_delta=0
+                self.context,
+                size=result.data_alloc_size(),
+                net_memory_delta=0,
+                reservation_context=self.ir_context.maybe_reservation_context(
+                    ReservationSite.EVALUATE_TRIM_COPY
+                ),
             )
         ):
             table = table.copy(result.stream, self.context.br().device_mr)
@@ -206,6 +216,7 @@ class RollingManager[BufferedChunkT: BufferedChunk]:
                         ch_out,
                         result,
                         output_sequence_number,
+                        reservation_context=self.ir_context.channel_reservation_context(),
                         tracer=tracer,
                     )
                     output_sequence_number += 1
@@ -234,6 +245,7 @@ class RollingManager[BufferedChunkT: BufferedChunk]:
                         ch_out,
                         result,
                         output_sequence_number,
+                        reservation_context=self.ir_context.channel_reservation_context(),
                         tracer=tracer,
                     )
                     output_sequence_number += 1
@@ -293,13 +305,24 @@ async def rolling_actor(
                 ) as rolling_input:
                     await manager.execute(ch_out, tracer, rolling_input)
 
+        reservation_context = ir_context.maybe_reservation_context(
+            ReservationSite.OVERLAP_RESERVE
+        )
         if isinstance(ir, Rolling):
             await _execute_policy(
-                RangeOverlapPolicy.from_ir(ir, ir_context.get_cuda_stream())
+                RangeOverlapPolicy.from_ir(
+                    ir,
+                    ir_context.get_cuda_stream(),
+                    reservation_context=reservation_context,
+                )
             )
         else:
             await _execute_policy(
-                RowCountOverlapPolicy(ir.preceding_overlap, ir.following_overlap)
+                RowCountOverlapPolicy(
+                    ir.preceding_overlap,
+                    ir.following_overlap,
+                    reservation_context=reservation_context,
+                )
             )
 
 

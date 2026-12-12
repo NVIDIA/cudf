@@ -26,7 +26,6 @@
 #include <cuco/types.cuh>
 #include <cuda/buffer>
 #include <cuda/functional>
-#include <cuda/memory_resource>
 #include <cuda/std/limits>
 #include <cuda/stream>
 

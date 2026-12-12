@@ -22,7 +22,6 @@
 
 #include <cub/device/device_scan.cuh>
 #include <cuda/buffer>
-#include <cuda/memory_resource>
 #include <cuda/std/cstdint>
 
 #include <algorithm>

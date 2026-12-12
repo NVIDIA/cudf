@@ -9,6 +9,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/detail/copy.hpp>
 #include <cudf/detail/interop.hpp>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
@@ -354,11 +355,18 @@ std::unique_ptr<column> dispatch_copy_from_arrow_host::operator()<cudf::list_vie
                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr)),
                            0};
 
-  return make_lists_column(static_cast<size_type>(input->length),
-                           std::move(offsets_column),
-                           std::move(child_column),
-                           null_count,
-                           std::move(*out_mask));
+  auto result = make_lists_column(static_cast<size_type>(input->length),
+                                  std::move(offsets_column),
+                                  std::move(child_column),
+                                  null_count,
+                                  std::move(*out_mask));
+  // Arrow lets a null list span child values, and a null fixed-size list always does. libcudf
+  // requires null lists to be empty.
+  if (auto const result_view = result->view();
+      null_count > 0 && cudf::detail::has_nonempty_nulls(result_view, stream, mr.as_temporary())) {
+    return cudf::detail::purge_nonempty_nulls(result_view, stream, mr);
+  }
+  return result;
 }
 
 /**

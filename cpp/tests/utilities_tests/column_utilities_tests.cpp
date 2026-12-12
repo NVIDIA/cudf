@@ -20,6 +20,7 @@
 #include <cuda/iterator>
 
 #include <cmath>
+#include <initializer_list>
 #include <limits>
 #include <sstream>
 
@@ -157,8 +158,8 @@ TYPED_TEST(ColumnUtilitiesTestFloatingPoint, ULPDistance)
   };
   auto const equiv = [stream, mr](T x, T y, cudf::size_type ulps) {
     return cudf::test::detail::expect_columns_equivalent(
-      cudf::test::fixed_width_column_wrapper<T>{{x}, stream, mr},
-      cudf::test::fixed_width_column_wrapper<T>{{y}, stream, mr},
+      cudf::test::fixed_width_column_wrapper<T>(std::initializer_list<T>{x}, stream, mr),
+      cudf::test::fixed_width_column_wrapper<T>(std::initializer_list<T>{y}, stream, mr),
       cudf::test::debug_output_level::QUIET,
       ulps,
       stream,

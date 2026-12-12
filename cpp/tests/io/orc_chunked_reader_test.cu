@@ -1084,12 +1084,8 @@ TEST_F(OrcChunkedReaderTest, TestChunkedReadNullCount)
 
 namespace {
 
-// ZSTD yields a very small decompression size, can be much smaller than SNAPPY.
-// However, ORC reader typically over-estimates the decompression size of data
-// compressed by ZSTD to be very large, can be much larger than that of SNAPPY.
-// That is because ZSTD may use a lot of scratch space at decode time
-// (2.5x the total decompressed buffer size).
-// As such, we may see smaller output chunks for the input data compressed by ZSTD.
+// The reader over-estimates the decompressed size of ZSTD data, so ZSTD files may be read in
+// smaller chunks than the other codecs.
 std::vector<cudf::io::compression_type> const input_limit_codecs{
   cudf::io::compression_type::NONE,
   cudf::io::compression_type::ZSTD,

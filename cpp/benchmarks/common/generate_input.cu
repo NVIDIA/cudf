@@ -896,14 +896,18 @@ std::unique_ptr<cudf::column> create_sequence_column(cudf::data_type type, cudf:
     CUDF_EXPECTS(num_rows - 1 <= (int64_t{1} << std::numeric_limits<Rep>::digits),
                  "Too many rows for distinct values of this element type");
   }
-  rmm::device_uvector<Rep> data(num_rows, cudf::get_default_stream());
+  cuda::device_buffer<Rep> data(
+    cudf::get_default_stream(), cudf::get_current_device_resource_ref(), num_rows, cuda::no_init);
   thrust::tabulate(
     thrust::device,
     data.begin(),
     data.end(),
     cuda::proclaim_return_type<Rep>([] __device__(auto i) { return static_cast<Rep>(i); }));
-  return std::make_unique<cudf::column>(
-    type, num_rows, data.release(), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0);
+  return std::make_unique<cudf::column>(type,
+                                        num_rows,
+                                        std::move(data).template as_bytes<std::byte>(),
+                                        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                        0);
 }
 
 /**

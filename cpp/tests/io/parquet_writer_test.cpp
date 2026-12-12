@@ -6,6 +6,7 @@
 #include "compression_common.hpp"
 #include "io_test_utils.hpp"
 #include "parquet_common.hpp"
+#include "parquet_writer_test_utils.hpp"
 
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_wrapper.hpp>
@@ -49,34 +50,6 @@
 using cudf::test::iterators::no_nulls;
 
 namespace {
-
-/**
- * @brief Create a list column with `num_rows` rows of `rows_per_row` values each.
- */
-template <cudf::concepts::integral_not_bool T>
-std::unique_ptr<cudf::column> make_wide_list_column(cudf::size_type num_rows,
-                                                    cudf::size_type rows_per_row)
-{
-  // Compute in int64_t and validate before narrowing to cudf::size_type to avoid overflow
-  auto const total_values = static_cast<int64_t>(num_rows) * static_cast<int64_t>(rows_per_row);
-  CUDF_EXPECTS(total_values <= std::numeric_limits<cudf::size_type>::max(),
-               "Total list values exceeds cudf::size_type");
-  auto const offsets =
-    cudf::detail::make_counting_transform_iterator(cudf::size_type{0}, [rows_per_row](auto row) {
-      return static_cast<cudf::size_type>(static_cast<int64_t>(rows_per_row) * row);
-    });
-  auto child = cudf::sequence(static_cast<cudf::size_type>(total_values),
-                              cudf::numeric_scalar<T>(0),
-                              cudf::numeric_scalar<T>(1));
-
-  return cudf::make_lists_column(
-    num_rows,
-    cudf::test::fixed_width_column_wrapper<cudf::size_type>(offsets, offsets + num_rows + 1)
-      .release(),
-    std::move(child),
-    0,
-    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
-}
 
 // Only the `Nvcomp` instantiation requires device GZIP support (nvCOMP 5.3+). The host
 // instantiations must keep running on older nvCOMP: `LIBCUDF_HOST_COMPRESSION=OFF` cannot force a
@@ -3360,22 +3333,6 @@ TEST_F(ParquetWriterTest, DISABLED_SizeTypeOverflow)
   CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::table_view({col->view()}), result.tbl->view());
 }
 
-TEST_F(ParquetWriterTest, OversizedRowThrows)
-{
-  // A single 2.4GB row cannot be split any further, so report a catchable host error.
-  auto const col      = make_wide_list_column<int32_t>(1, 600'000'000);
-  auto const expected = cudf::table_view{{col->view()}};
-
-  std::vector<char> buffer;
-  cudf::io::parquet_writer_options const out_opts =
-    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
-      .compression(cudf::io::compression_type::NONE)
-      .dictionary_policy(cudf::io::dictionary_policy::NEVER)
-      .stats_level(cudf::io::STATISTICS_NONE);
-
-  EXPECT_THROW(cudf::io::write_parquet(out_opts), std::overflow_error);
-}
-
 struct ParquetWriterSizeLimitsPageModeTest : public ParquetWriterTest,
                                              public ::testing::WithParamInterface<bool> {};
 
@@ -3393,7 +3350,7 @@ TEST_P(ParquetWriterSizeLimitsPageModeTest, DISABLED_WideRowsSplitFragmentsAndRo
   constexpr cudf::size_type num_rows         = 4;
   constexpr cudf::size_type elements_per_row = 250'000'000;
 
-  auto const col      = make_wide_list_column<int32_t>(num_rows, elements_per_row);
+  auto const col = parquet_writer_test::make_wide_list_column<int32_t>(num_rows, elements_per_row);
   auto const expected = cudf::table_view{{col->view()}};
 
   auto const filepath = temp_env->get_temp_filepath("WideRowsSplitFragments.parquet");

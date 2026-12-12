@@ -79,34 +79,41 @@ def failure_category(error):
 
 
 def log_quota(github, *, search_github=None):
-    try:
-        resources = github.get("rate_limit", timeout=10)["resources"]
-        search_resources = resources
-        if search_github is not None and search_github is not github:
-            search_resources = search_github.get("rate_limit", timeout=10)[
-                "resources"
-            ]
-        quota = {
-            name: {
-                field: int(bucket[field])
-                for field in ("limit", "remaining", "used", "reset")
-            }
-            for name, bucket in (
-                ("core", resources["core"]),
-                ("search", search_resources["search"]),
+    if search_github is None or search_github is github:
+        sources = [("default", github, ("core", "search"))]
+    else:
+        sources = [
+            ("project", github, ("core",)),
+            ("workflow", search_github, ("search",)),
+        ]
+
+    quota = {}
+    for credential, client, buckets in sources:
+        try:
+            resources = client.get("rate_limit", timeout=10)["resources"]
+            for bucket in buckets:
+                quota[bucket] = {
+                    field: int(resources[bucket][field])
+                    for field in ("limit", "remaining", "used", "reset")
+                }
+        except (
+            KeyError,
+            TypeError,
+            ValueError,
+            RuntimeError,
+            TimeoutExpired,
+        ) as error:
+            print(
+                json.dumps(
+                    {
+                        "triage_quota_error": failure_category(error),
+                        "credential": credential,
+                    }
+                )
             )
-        }
-    except (
-        KeyError,
-        TypeError,
-        ValueError,
-        RuntimeError,
-        TimeoutExpired,
-    ) as error:
-        print(json.dumps({"triage_quota_error": failure_category(error)}))
-        return False
-    print(json.dumps({"triage_quota": quota}))
-    return True
+    if quota:
+        print(json.dumps({"triage_quota": quota}))
+    return len(quota) == 2
 
 
 class RoutingEvidence:

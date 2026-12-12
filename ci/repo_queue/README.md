@@ -467,10 +467,10 @@ lookup stage and a fixed failure category, plus the core quota for the Project
 token and the search quota for the workflow token. It does not log queries,
 responses, or credentials. For a read-only check using the same credentials,
 manually run the issue triage workflow from the default branch. Leave the
-optional issue number blank
-for quotas only, or use an open issue number to check its lookups too. The
-manual check does not load the Slack token or send a DM. Quota reset times
-are Unix timestamps.
+optional issue number blank for quotas only, or pass an open issue number to
+replay its lookups even if a quota check fails. Quota errors identify the
+credential, and available counters are still reported. The manual check does
+not load the Slack token or send a DM. Quota reset times are Unix timestamps.
 
 ## Repository-wide PR trial
 

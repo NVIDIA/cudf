@@ -546,6 +546,72 @@ class DiagnosticsTests(unittest.TestCase):
             {"triage_quota": {"core": core_quota, "search": quota}},
         )
 
+    def test_replay_uses_search_after_workflow_quota_fails(self):
+        core = {
+            "limit": 5000,
+            "remaining": 5000,
+            "used": 0,
+            "reset": 1797000000,
+        }
+        quota = {"resources": {"core": core}}
+        issue = {
+            "number": 42,
+            "html_url": f"https://github.com/{REPOSITORY}/issues/42",
+            "state": "open",
+            "user": {"login": "reporter"},
+            "title": "libcudf direct_inner_join",
+            "body": "",
+            "labels": [],
+            "created_at": "2026-12-11T22:18:30Z",
+        }
+        github = Mock()
+        github.get.side_effect = [
+            quota,
+            issue,
+            [{"login": "maintainer", "type": "User"}],
+            quota,
+        ]
+        search = Mock()
+        error = RuntimeError("private response (HTTP 403)")
+        search.get.side_effect = [error, {"items": []}, error]
+        output = io.StringIO()
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch("triage.GitHub", side_effect=[github, search])
+            )
+            stack.enter_context(
+                patch.dict(
+                    "os.environ", {"TRIAGE_SEARCH_TOKEN": "search-token"}
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "sys.argv",
+                    ["triage.py", "--diagnostics", "--probe-issue", "42"],
+                )
+            )
+            post = stack.enter_context(patch("triage.post"))
+            stack.enter_context(redirect_stdout(output))
+            main()
+
+        post.assert_not_called()
+        self.assertEqual(search.get.call_count, 3)
+        self.assertTrue(
+            search.get.call_args_list[1].args[0].startswith("search/issues?")
+        )
+        failure = {"triage_quota_error": "http_403", "credential": "workflow"}
+        available = {"triage_quota": {"core": core}}
+        self.assertEqual(
+            [json.loads(line) for line in output.getvalue().splitlines()],
+            [
+                failure,
+                available,
+                {"triage_lookup_attempts": {"search": 1}},
+                failure,
+                available,
+            ],
+        )
+
     def test_quota_failure_redacts_raw_error(self):
         github = Mock()
         github.get.side_effect = RuntimeError("private response (HTTP 403)")
@@ -553,5 +619,6 @@ class DiagnosticsTests(unittest.TestCase):
         with redirect_stdout(output):
             self.assertFalse(log_quota(github))
         self.assertEqual(
-            json.loads(output.getvalue()), {"triage_quota_error": "http_403"}
+            json.loads(output.getvalue()),
+            {"triage_quota_error": "http_403", "credential": "default"},
         )

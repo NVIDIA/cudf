@@ -15,6 +15,7 @@ from pylibcudf.io.parquet_metadata cimport FileMetaData
 from pylibcudf.io.types cimport (
     compression_type,
     dictionary_policy,
+    overflow_policy,
     statistics_freq,
     SinkInfo,
     SourceInfo,
@@ -61,6 +62,9 @@ cdef class ParquetReaderOptions:
     cpdef void enable_prepend_source_index_column(self, bool val)
     cpdef bool is_enabled_output_dict_columns(self)
     cpdef void enable_output_dict_columns(self, bool val)
+    cpdef void set_timestamp_type(self, DataType type_)
+    cpdef overflow_policy get_timestamp_overflow_policy(self)
+    cpdef void set_timestamp_overflow_policy(self, overflow_policy policy)
 
 
 cdef class ParquetReaderOptionsBuilder:
@@ -83,6 +87,10 @@ cdef class ParquetReaderOptionsBuilder:
     cpdef ParquetReaderOptionsBuilder prepend_source_index_column(self, bool val)
     cpdef ParquetReaderOptionsBuilder output_dict_columns(self, bool val)
     cpdef ParquetReaderOptionsBuilder decimal_width(self, type_id width)
+    cpdef ParquetReaderOptionsBuilder timestamp_type(self, DataType type_)
+    cpdef ParquetReaderOptionsBuilder timestamp_overflow_policy(
+        self, overflow_policy policy
+    )
     cpdef ParquetReaderOptions build(self)
 
 

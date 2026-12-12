@@ -58,6 +58,11 @@ cdef extern from "cudf/io/types.hpp" \
         STATISTICS_PAGE
         STATISTICS_COLUMN
 
+    cpdef enum class overflow_policy(int32_t):
+        WRAP
+        SATURATE
+        THROW
+
     cpdef enum class dictionary_policy(int32_t):
         NEVER
         ADAPTIVE

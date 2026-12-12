@@ -43,6 +43,7 @@ from pylibcudf.libcudf.io.parquet_schema cimport FileMetaData as cpp_FileMetaDat
 from pylibcudf.libcudf.io.types cimport (
     compression_type,
     dictionary_policy as dictionary_policy_t,
+    overflow_policy,
     partition_info,
     statistics_freq,
     table_with_metadata,
@@ -400,6 +401,54 @@ cdef class ParquetReaderOptions:
         """
         return self.c_obj.is_enabled_output_dict_columns()
 
+    cpdef void set_timestamp_type(self, DataType type_):
+        """
+        Sets the timestamp type to which all timestamp columns are cast.
+
+        Parameters
+        ----------
+        type_ : DataType
+            The timestamp type to cast all timestamp columns to
+
+        Returns
+        -------
+        None
+        """
+        self.c_obj.set_timestamp_type(type_.c_obj)
+
+    cpdef overflow_policy get_timestamp_overflow_policy(self):
+        """
+        Returns the policy for timestamps that overflow the output timestamp type.
+
+        Returns
+        -------
+        OverflowPolicy
+            The timestamp overflow policy
+        """
+        return self.c_obj.get_timestamp_overflow_policy()
+
+    cpdef void set_timestamp_overflow_policy(
+        self, overflow_policy policy
+    ):
+        """
+        Sets the policy for timestamps that overflow the output timestamp type.
+
+        Applies to INT64 timestamps upscaled to a finer unit and INT96
+        timestamps converted to the output unit (nanoseconds by default).
+
+        Parameters
+        ----------
+        policy : OverflowPolicy
+            ``WRAP`` wraps overflowing values around (default), ``SATURATE``
+            clamps them to the minimum or maximum output value, and ``THROW``
+            throws when an overflowing value is read.
+
+        Returns
+        -------
+        None
+        """
+        self.c_obj.set_timestamp_overflow_policy(policy)
+
 cdef class ParquetReaderOptionsBuilder:
     """Builder to build options for ``read_parquet``."""
 
@@ -663,6 +712,45 @@ cdef class ParquetReaderOptionsBuilder:
         ParquetReaderOptionsBuilder
         """
         self.c_obj.decimal_width(width)
+        return self
+
+    cpdef ParquetReaderOptionsBuilder timestamp_type(self, DataType type_):
+        """
+        Sets the timestamp type to which all timestamp columns are cast.
+
+        Parameters
+        ----------
+        type_ : DataType
+            The timestamp type to cast all timestamp columns to
+
+        Returns
+        -------
+        ParquetReaderOptionsBuilder
+        """
+        self.c_obj.timestamp_type(type_.c_obj)
+        return self
+
+    cpdef ParquetReaderOptionsBuilder timestamp_overflow_policy(
+        self, overflow_policy policy
+    ):
+        """
+        Sets the policy for timestamps that overflow the output timestamp type.
+
+        Applies to INT64 timestamps upscaled to a finer unit and INT96
+        timestamps converted to the output unit (nanoseconds by default).
+
+        Parameters
+        ----------
+        policy : OverflowPolicy
+            ``WRAP`` wraps overflowing values around (default), ``SATURATE``
+            clamps them to the minimum or maximum output value, and ``THROW``
+            throws when an overflowing value is read.
+
+        Returns
+        -------
+        ParquetReaderOptionsBuilder
+        """
+        self.c_obj.timestamp_overflow_policy(policy)
         return self
 
     cpdef ParquetReaderOptions build(self):

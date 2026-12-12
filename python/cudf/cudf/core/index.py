@@ -7,6 +7,7 @@ import datetime
 import itertools
 import operator
 import warnings
+import zoneinfo
 from collections import Counter
 from collections.abc import Hashable, MutableMapping
 from functools import cache, cached_property
@@ -3582,9 +3583,17 @@ class DatetimeIndex(Index):
                     # pandas interprets timezone-naive strings/datetimes as
                     # wall time in the target timezone (numeric data stays
                     # interpreted as UTC epoch values)
+                    # Keep ZoneInfo and timezone.utc as objects; localize
+                    # other tz objects (e.g. pytz) by name as before.
+                    tz = dtype.tz
+                    if not (
+                        isinstance(tz, zoneinfo.ZoneInfo)
+                        or tz is datetime.timezone.utc
+                    ):
+                        tz = str(tz)
                     data = data.astype(
                         np.dtype(f"datetime64[{dtype.unit}]")
-                    ).tz_localize(str(dtype.tz))
+                    ).tz_localize(tz)
                 else:
                     data = data.astype(dtype)
         elif data.dtype.kind != "M":

@@ -900,6 +900,61 @@ def test_convert(from_tz, to_tz):
     assert_eq(expect, got)
 
 
+@pytest.mark.parametrize(
+    "op",
+    [
+        lambda s: s.dt.tz_localize(None).dt.tz_localize("UTC"),
+        lambda s: s.dt.tz_convert("America/Chicago").dt.tz_convert("UTC"),
+        lambda s: s.dt.hour,
+        lambda s: s.sort_values(),
+        lambda s: s < pd.Timestamp("2022-01-01", tz="UTC"),
+    ],
+)
+def test_utc_pandas_compatible(op):
+    ps = pd.Series(
+        pd.to_datetime(
+            [1_700_000_000, None, 1_600_000_000], unit="s", utc=True
+        )
+    )
+    expect = op(ps)
+    with cudf.option_context("mode.pandas_compatible", True):
+        got = op(cudf.from_pandas(ps))
+        if isinstance(expect.dtype, pd.DatetimeTZDtype):
+            assert got.dtype.tz is expect.dtype.tz
+        assert_eq(expect, got)
+
+
+@pytest.mark.parametrize("target", ["UTC", datetime.timezone.utc])
+def test_tz_convert_utc_name_from_zoneinfo_utc_pandas_compatible(target):
+    naive = pd.Series(pd.to_datetime([1_700_000_000, None], unit="s"))
+    expect = naive.dt.tz_localize(zoneinfo.ZoneInfo("UTC")).dt.tz_convert(
+        target
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        localized = cudf.from_pandas(naive).dt.tz_localize(
+            zoneinfo.ZoneInfo("UTC")
+        )
+        got = localized.dt.tz_convert(target)
+        assert got.dtype.tz is expect.dtype.tz
+        assert_eq(expect, got)
+
+
+@pytest.mark.parametrize("method", ["round", "floor", "ceil"])
+@pytest.mark.parametrize(
+    "tz", [zoneinfo.ZoneInfo("UTC"), datetime.timezone.utc]
+)
+def test_round_keeps_utc_tz_object_pandas_compatible(method, tz):
+    naive = pd.Series(
+        pd.to_datetime([1_700_000_123, None, 1_600_000_456], unit="s")
+    )
+    expect = getattr(naive.dt.tz_localize(tz).dt, method)("min")
+    with cudf.option_context("mode.pandas_compatible", True):
+        localized = cudf.from_pandas(naive).dt.tz_localize(tz)
+        got = getattr(localized.dt, method)("min")
+        assert got.dtype.tz is expect.dtype.tz
+        assert_eq(expect, got)
+
+
 @pytest.mark.parametrize("unit", ["us", "ns"])
 @pytest.mark.parametrize("to_tz", ["US/Eastern", "Europe/London", "UTC", None])
 def test_convert_arrow_dtype(unit, to_tz):

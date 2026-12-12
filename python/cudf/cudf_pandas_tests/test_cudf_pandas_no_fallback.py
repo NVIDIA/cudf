@@ -190,3 +190,21 @@ def test_no_fallback_in_named_agg(dataframe):
         min_b=pd.NamedAgg(column="b", aggfunc="min"),
         max_c=pd.NamedAgg(column="c", aggfunc="max"),
     )
+
+
+def test_no_fallback_in_utc_datetime_ops():
+    df = pd.DataFrame(
+        {
+            "a": [1, 2, 1],
+            "b": pd.to_datetime(
+                [1_700_000_000, 1_600_000_000, 1_650_000_000],
+                unit="s",
+                utc=True,
+            ),
+        }
+    )
+    df.sort_values("b")
+    df.b.dt.hour
+    df.groupby("a").b.max()
+    df.b.dt.tz_localize(None).dt.tz_localize("UTC")
+    df.b.dt.tz_convert("America/Chicago").dt.tz_convert("UTC")

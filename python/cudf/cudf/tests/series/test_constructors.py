@@ -1403,6 +1403,38 @@ def test_pandas_compatible_non_zoneinfo_raises(klass):
             cudf.from_pandas(pandas_obj)
 
 
+@pytest.mark.parametrize("klass", ["Series", "DatetimeIndex", "Index"])
+def test_pandas_compatible_utc_round_trip(klass):
+    pandas_obj = getattr(pd, klass)(
+        pd.to_datetime(
+            [1_700_000_000, None, 1_600_000_000], unit="s", utc=True
+        )
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.from_pandas(pandas_obj)
+        assert result.dtype.tz is pandas_obj.dtype.tz
+        assert result[0].tz is pandas_obj[0].tz
+        assert result.min().tz is pandas_obj.min().tz
+        assert_eq(result, pandas_obj)
+
+
+@pytest.mark.parametrize("target_unit", ["s", "ns"])
+@pytest.mark.parametrize(
+    "source_tz",
+    [zoneinfo.ZoneInfo("America/Chicago"), datetime.timezone.utc],
+)
+def test_pandas_compatible_astype_keeps_zoneinfo_utc(source_tz, target_unit):
+    pandas_series = pd.Series(
+        pd.to_datetime([1_700_000_000, None], unit="s", utc=True)
+    ).dt.tz_convert(source_tz)
+    target = pd.DatetimeTZDtype(target_unit, zoneinfo.ZoneInfo("UTC"))
+    expected = pandas_series.astype(target)
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.from_pandas(pandas_series).astype(target)
+        assert result.dtype.tz is expected.dtype.tz
+        assert_eq(result, expected)
+
+
 @pytest.mark.parametrize(
     "klass", ["Series", "DatetimeIndex", "Index", "CategoricalIndex"]
 )

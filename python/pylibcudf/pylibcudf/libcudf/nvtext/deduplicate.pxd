@@ -9,7 +9,7 @@ from pylibcudf.libcudf.column.column_view cimport column_view
 from pylibcudf.libcudf.types cimport size_type
 from pylibcudf.libcudf.utilities.device_buffer cimport device_buffer
 from cuda.bindings.cyruntime cimport cudaStream_t
-from rmm.librmm.memory_resource cimport device_async_resource_ref
+from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
 
 ctypedef unique_ptr[device_buffer[size_type]] suffix_array_type
 
@@ -19,7 +19,7 @@ cdef extern from "nvtext/deduplicate.hpp" namespace "nvtext" nogil:
         column_view source_strings,
         size_type min_width,
         cudaStream_t stream,
-        device_async_resource_ref mr
+        memory_resources mr
     ) except +libcudf_exception_handler
 
     cdef unique_ptr[column] resolve_duplicates(
@@ -27,7 +27,7 @@ cdef extern from "nvtext/deduplicate.hpp" namespace "nvtext" nogil:
         column_view indices,
         size_type min_width,
         cudaStream_t stream,
-        device_async_resource_ref mr
+        memory_resources mr
     ) except +libcudf_exception_handler
 
     cdef unique_ptr[column] resolve_duplicates_pair(
@@ -37,5 +37,5 @@ cdef extern from "nvtext/deduplicate.hpp" namespace "nvtext" nogil:
         column_view indices2,
         size_type min_width,
         cudaStream_t stream,
-        device_async_resource_ref mr
+        memory_resources mr
     ) except +libcudf_exception_handler

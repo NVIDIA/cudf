@@ -11,7 +11,7 @@ from pylibcudf.libcudf.scalar.scalar cimport scalar
 from pylibcudf.libcudf.types cimport data_type, nan_semantics
 
 from cuda.bindings.cyruntime cimport cudaStream_t
-from rmm.librmm.memory_resource cimport device_async_resource_ref
+from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
 
 
 cdef extern from "cudf/binaryop.hpp" namespace "cudf" nogil:
@@ -64,7 +64,7 @@ cdef extern from "cudf/binaryop.hpp" namespace "cudf" nogil:
         data_type output_type,
         nan_semantics semantics,
         cudaStream_t stream,
-        device_async_resource_ref mr
+        memory_resources mr
     ) except +libcudf_exception_handler
 
     cdef unique_ptr[column] binary_operation (
@@ -74,7 +74,7 @@ cdef extern from "cudf/binaryop.hpp" namespace "cudf" nogil:
         data_type output_type,
         nan_semantics semantics,
         cudaStream_t stream,
-        device_async_resource_ref mr
+        memory_resources mr
     ) except +libcudf_exception_handler
 
     cdef unique_ptr[column] binary_operation (
@@ -84,7 +84,7 @@ cdef extern from "cudf/binaryop.hpp" namespace "cudf" nogil:
         data_type output_type,
         nan_semantics semantics,
         cudaStream_t stream,
-        device_async_resource_ref mr
+        memory_resources mr
     ) except +libcudf_exception_handler
 
     cdef unique_ptr[column] binary_operation (
@@ -93,7 +93,7 @@ cdef extern from "cudf/binaryop.hpp" namespace "cudf" nogil:
         const string& op,
         data_type output_type,
         cudaStream_t stream,
-        device_async_resource_ref mr
+        memory_resources mr
     ) except +libcudf_exception_handler
 
 cdef extern from "cudf/binaryop.hpp" namespace "cudf::binops" nogil:

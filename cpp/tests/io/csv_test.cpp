@@ -487,15 +487,25 @@ TEST_F(CsvWriterTest, QuotingDisabled)
 
 TEST_F(CsvWriterTest, RejectAmbiguousUnquotedHeader)
 {
-  auto const strings = cudf::test::strings_column_wrapper{"plain"};
-  auto const table   = cudf::table_view{{strings}};
-  std::vector<char> output;
-  auto options = cudf::io::csv_writer_options::builder(cudf::io::sink_info(&output), table)
+  auto const strings  = cudf::test::strings_column_wrapper{"plain"};
+  auto const table    = cudf::table_view{{strings}};
+  auto const filepath = temp_env->get_temp_filepath("invalid-header.csv");
+  std::string const original{"old,header\n1,2\n"};
+  {
+    std::ofstream output{filepath, std::ios::binary};
+    ASSERT_TRUE(output << original);
+  }
+
+  auto options = cudf::io::csv_writer_options::builder(cudf::io::sink_info(filepath), table)
                    .names({"left,right"})
                    .quoting(cudf::io::quote_style::NONE)
                    .build();
   EXPECT_THROW(cudf::io::write_csv(options), std::invalid_argument);
-  EXPECT_TRUE(output.empty());
+  std::ifstream input{filepath, std::ios::binary};
+  ASSERT_TRUE(input.is_open());
+  std::string const contents{std::istreambuf_iterator<char>{input},
+                             std::istreambuf_iterator<char>{}};
+  EXPECT_EQ(contents, original);
 }
 
 TEST_F(CsvWriterTest, UnquotedGeneratedColumnNames)

@@ -1618,13 +1618,23 @@ def _available_parquet_range_field(df):
             return field
 
 
-def _parquet_partition_sizes(df, partitioning, flavor):
+def _parquet_partition_fields(partitioning):
+    import pyarrow.dataset as ds
+
+    return (
+        partitioning.schema.names
+        if isinstance(partitioning, ds.Partitioning)
+        else partitioning or ()
+    )
+
+
+def _parquet_partition_sizes(df, partitioning, flavor, range_field):
     import pyarrow.dataset as ds
 
     if partitioning is None:
         return {(".", ""): len(df)}
     explicit = isinstance(partitioning, ds.Partitioning)
-    names = partitioning.schema.names if explicit else partitioning
+    names = _parquet_partition_fields(partitioning)
     data = {str(name): column for name, column in df._data.items()}
     if not isinstance(df.index, RangeIndex):
         for level, (name, column) in enumerate(df.index._data.items()):
@@ -1642,10 +1652,7 @@ def _parquet_partition_sizes(df, partitioning, flavor):
     for name in names:
         if name in data:
             keys[name] = data[name]
-        elif isinstance(df.index, RangeIndex) and name in {
-            str(df.index.name),
-            _available_parquet_range_field(df),
-        }:
+        elif isinstance(df.index, RangeIndex) and name == range_field:
             keys[name] = df.index._column
         elif not explicit:
             # Arrow validates every requested column before it opens any output.
@@ -1683,10 +1690,11 @@ def _parquet_partition_sizes(df, partitioning, flavor):
 
 def _surviving_parquet_fragments(
     path,
-    filesystem,
+    files,
     df,
     partitioning,
     flavor,
+    range_field,
     *,
     delete_matching,
     basename_template,
@@ -1694,14 +1702,6 @@ def _surviving_parquet_fragments(
 ):
     from pathlib import PurePosixPath
 
-    import pyarrow as pa
-    import pyarrow.dataset as ds
-
-    # Discover paths without reading a footer from data Arrow will replace.
-    dataset = ds.dataset(
-        path, filesystem=filesystem, format="parquet", schema=pa.schema([])
-    )
-    files = list(dataset.get_fragments())
     if not files:
         return files
     if not delete_matching:
@@ -1723,8 +1723,13 @@ def _surviving_parquet_fragments(
             pattern.fullmatch(posixpath.basename(file.path)) for file in files
         ):
             return files
-    sizes = _parquet_partition_sizes(df, partitioning, flavor)
+    sizes = _parquet_partition_sizes(df, partitioning, flavor, range_field)
     if sizes is None:
+        # A surviving physical schema can supply the logical range name.
+        if isinstance(df.index, RangeIndex) and str(
+            df.index.name
+        ) in _parquet_partition_fields(partitioning):
+            return files
         return []  # Let Arrow report the invalid partition specification.
     if delete_matching:
         directories = {PurePosixPath(directory) for directory, _ in sizes}
@@ -1757,10 +1762,11 @@ def _surviving_parquet_fragments(
     return surviving
 
 
-def _existing_parquet_range_layout(fragments, df):
+def _existing_parquet_range_layout(fragments, df, physical_field=None):
     import pyarrow.parquet as pq
 
-    first = unset = object()
+    unset = object()
+    first = unset if physical_field is None else physical_field
     for fragment in fragments:
         with fragment.open() as source:
             # Basenames can use any extension. Inspect unknown names for the
@@ -2216,6 +2222,8 @@ def to_parquet(
                 and not replaces_root
                 and existing_behavior != "error"
             ):
+                import pyarrow.dataset as ds
+
                 if filesystem is None:
                     filesystem, path = _parquet_fsspec_path(
                         path, storage_options
@@ -2225,11 +2233,31 @@ def to_parquet(
                     existing_behavior == "delete_matching"
                     and kwargs.get("create_dir", True)
                 )
-                surviving = _surviving_parquet_fragments(
+                spec = partition_cols or partitioning
+                keys = _parquet_partition_fields(spec)
+                default_range_field = None
+                if is_range_index and keys:
+                    default_range_field = _available_parquet_range_field(df)
+                    if (
+                        empty_column_frame
+                        and df.index.name is not None
+                        and default_range_field not in keys
+                    ):
+                        default_range_field = str(df.index.name)
+                # Discover paths once without opening any fragment's footer.
+                dataset = ds.dataset(
                     path,
-                    filesystem,
+                    filesystem=filesystem,
+                    format="parquet",
+                    schema=pa.schema([]),
+                )
+                files = list(dataset.get_fragments())
+                get_surviving = partial(
+                    _surviving_parquet_fragments,
+                    path,
+                    files,
                     df,
-                    partition_cols or partitioning,
+                    spec,
                     "hive"
                     if partition_cols
                     else kwargs.get("partitioning_flavor"),
@@ -2237,11 +2265,32 @@ def to_parquet(
                     basename_template=kwargs.get("basename_template"),
                     max_rows_per_file=kwargs.get("max_rows_per_file"),
                 )
+                surviving = get_surviving(default_range_field)
+                layout_frame = (
+                    df if is_range_index or check_unnamed_index else None
+                )
                 layout = _existing_parquet_range_layout(
-                    surviving,
-                    df if is_range_index or check_unnamed_index else None,
+                    surviving, layout_frame
                 )
                 if isinstance(layout, str):
+                    if (
+                        is_range_index
+                        and len(surviving) < len(files)
+                        and layout != default_range_field
+                        and (layout in keys or default_range_field in keys)
+                    ):
+                        # Reusing an existing physical field can change which
+                        # paths Arrow replaces. Inspect newly surviving files.
+                        inspected = {fragment.path for fragment in surviving}
+                        _existing_parquet_range_layout(
+                            (
+                                f
+                                for f in get_surviving(layout)
+                                if f.path not in inspected
+                            ),
+                            df,
+                            physical_field=layout,
+                        )
                     physical_range_field = layout
                 elif isinstance(layout, dict):
                     # Both dataset routes materialize an index-only frame so
@@ -2301,8 +2350,6 @@ def to_parquet(
             )
 
         if use_dataset_writer:
-            import pyarrow.dataset as ds
-
             path = ioutils.stringify_pathlike(path)
             if not isinstance(path, str):
                 raise ValueError(
@@ -2316,9 +2363,7 @@ def to_parquet(
             native_field = (
                 "index" if check_unnamed_index else "__index_level_0__"
             )
-            keys = partition_cols or partitioning
-            if isinstance(keys, ds.Partitioning):
-                keys = keys.schema.names
+            keys = _parquet_partition_fields(partition_cols or partitioning)
             if (
                 is_range_index
                 and index is not False

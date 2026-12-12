@@ -7425,6 +7425,54 @@ def test_pyarrow_overwrite_matching_basename(tmp_path, flavor, basename):
         }
 
 
+@pytest.mark.parametrize(
+    "key, old_directory, survivor_field, replaces",
+    [
+        ("row", "7", None, False),
+        ("__index_level_0__", "7", None, True),
+        ("row", "", "row", False),
+        ("row", "", "__index_level_0__", True),
+    ],
+)
+def test_pyarrow_partition_replacement_uses_physical_range_field(
+    tmp_path, key, old_directory, survivor_field, replaces
+):
+    import pyarrow.dataset as ds
+
+    seed = pd.DataFrame({"v": [1]}, index=pd.RangeIndex(17, 18, name="row"))
+    directory = tmp_path / old_directory
+    directory.mkdir(exist_ok=True)
+    old = directory / "part-0.parquet"
+    pq.write_table(pa.Table.from_pandas(seed), old)
+    if survivor_field is not None:
+        table = (
+            pa.Table.from_pandas(seed, preserve_index=True)
+            if survivor_field == "row"
+            else cudf.from_pandas(seed).to_arrow(preserve_index=True)
+        )
+        pq.write_table(table, tmp_path / "keep.parquet")
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*.parquet")}
+    frame = cudf.DataFrame({"v": [2]}, index=cudf.RangeIndex(7, 8, name="row"))
+    options = {
+        "engine": "pyarrow",
+        "partitioning": ds.partitioning(pa.schema([(key, pa.int64())])),
+        "basename_template": "part-{i}.parquet",
+    }
+    if replaces:
+        frame.to_parquet(tmp_path, **options)
+        assert pq.ParquetFile(old).read()["v"].to_pylist() == [2]
+        assert set(tmp_path.rglob("*.parquet")) == before.keys()
+    else:
+        with pytest.raises(
+            ValueError,
+            match=r"metadata-only RangeIndex|incompatible index layouts",
+        ):
+            frame.to_parquet(tmp_path, **options)
+        assert {
+            p: p.read_bytes() for p in tmp_path.rglob("*.parquet")
+        } == before
+
+
 def test_pyarrow_filename_partition_without_matching_fields(tmp_path):
     import pyarrow.dataset as ds
 

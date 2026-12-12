@@ -1867,6 +1867,73 @@ def test_csv_writer_timezone_categorical_replacement(as_index, na_rep):
             assert frame.to_csv(na_rep=na_rep) == expected
 
 
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize(
+    "placement, sep, terminator, na_rep",
+    [
+        ("column", " ", "\n", ""),
+        ("index", ",", ":|", ""),
+        ("multiindex", ".", "\n", ""),
+        ("arrow", " ", "\n", ""),
+        ("zoned", "+", "\n", ""),
+        ("category", " ", "\n", ""),
+        ("missing", ",", "\n", "NA,NA"),
+    ],
+)
+def test_csv_unquoted_datetime_fields_preserve_destination(
+    tmp_path, remote, placement, sep, terminator, na_rep
+):
+    import fsspec
+
+    fs = fsspec.filesystem("memory" if remote else "file")
+    path = str(tmp_path / "timestamps.csv")
+    times = pd.to_datetime(
+        ["2025-01-01", "2025-01-02 12:30:00.123", None], format="mixed"
+    )
+    if placement == "arrow":
+        times = pd.array(times, dtype="timestamp[us][pyarrow]")
+    elif placement == "zoned":
+        times = times.tz_localize("Asia/Kathmandu")
+    elif placement == "category":
+        times = pd.Categorical(times)
+    pdf = pd.DataFrame({"t": times, "x": [1, 2, 3]})
+    if placement in ("index", "multiindex"):
+        pdf = pdf.set_index(["t", "x"] if placement == "multiindex" else "t")
+    options = dict(
+        index=placement in ("index", "multiindex"),
+        header=False,
+        chunksize=1,
+        quoting=csv.QUOTE_NONE,
+        sep=sep,
+        lineterminator=terminator,
+        na_rep=na_rep,
+    )
+    with pytest.raises(csv.Error, match="need to escape"):
+        pdf.to_csv(**options)
+    fs.pipe(path, b"original")
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pytest.raises(csv.Error, match="need to escape"):
+            cudf.from_pandas(pdf).to_csv(path, filesystem=fs, **options)
+    assert fs.cat(path) == b"original"
+
+
+@pytest.mark.parametrize(
+    "sep, terminator", [(" ", "\n"), (",", ":|"), ("9", "\n")]
+)
+def test_csv_unquoted_datetime_fields_safe_dialect(sep, terminator):
+    pdf = pd.DataFrame({"when": pd.date_range("2025-01-01", periods=3)})
+    options = dict(
+        index=False,
+        sep=sep,
+        lineterminator=terminator,
+        na_rep=sep,
+        quoting=csv.QUOTE_NONE,
+        chunksize=1,
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        assert cudf.from_pandas(pdf).to_csv(**options) == pdf.to_csv(**options)
+
+
 @pytest.mark.parametrize("terminator", ["-", ":|", "日-"])
 @pytest.mark.parametrize("chunksize", [None, 1])
 def test_csv_writer_datetime_custom_terminator(terminator, chunksize):

@@ -10,8 +10,9 @@ import cupy as cp
 import numpy as np
 import pandas as pd
 import pyarrow as pa
-import pylibcudf as plc
 from pandas import testing as tm
+
+import pylibcudf as plc
 
 import cudf
 from cudf.core.column import StringColumn, access_columns
@@ -175,7 +176,10 @@ def assert_arrow_table_equal(left: pa.Table, right: pa.Table) -> None:
 
 def _equal_float_columns_for_approximate_assertion(left, right):
     # Table equality pairs valid NaNs without losing true nulls.
-    with access_columns(left, right, mode="read", scope="internal") as (lcol, rcol):
+    with access_columns(left, right, mode="read", scope="internal") as (
+        lcol,
+        rcol,
+    ):
         return plc.table_equality.tables_equal(
             plc.Table([lcol.plc_column]), plc.Table([rcol.plc_column])
         )

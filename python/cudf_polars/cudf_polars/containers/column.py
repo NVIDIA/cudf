@@ -475,23 +475,19 @@ class Column:
                     f"Unsupported casting from {self.dtype.id()} to {dtype.id()}."
                 )
 
-        type_checker: Callable[[plc.Column, Stream], plc.Column]
         type_caster: Callable[[plc.Column, plc.DataType, Stream], plc.Column]
         if plc.traits.is_floating_point(dtype):
-            type_checker = is_float
+            castable = is_float(self.obj, stream=stream)
             type_caster = to_floats
         elif plc.traits.is_integral_not_bool(dtype):
-            # is_integer has a second optional int_type: plc.DataType | None = None argument
-            # we do not use
-            # unused-ignore for if RMM is missing
-            type_checker = is_integer  # type: ignore[assignment,unused-ignore]
+            # With the target type, out-of-range values are not castable.
+            castable = is_integer(self.obj, dtype, stream=stream)
             type_caster = to_integers
         else:
             raise InvalidOperationError(
                 f"Unsupported casting from {self.dtype.id()} to {dtype.id()}."
             )
 
-        castable = type_checker(self.obj, stream=stream)  # type: ignore[call-arg,unused-ignore]
         if not plc.reduce.reduce(
             castable,
             plc.aggregation.all(),

@@ -118,10 +118,22 @@ def test_allow_double_cast(engine: pl.GPUEngine):
     assert_gpu_result_equal(query, engine=engine)
 
 
-@pytest.mark.parametrize("dtype", [pl.Int64(), pl.Float64()])
+@pytest.mark.parametrize(
+    "dtype, data",
+    [
+        (pl.Int64(), ["1969-12-08 17:00:01", "1", None]),
+        (pl.Float64(), ["1969-12-08 17:00:01", "1", None]),
+        (pl.Int64(), ["9223372036854775807", "9223372036854775808", None]),
+        (pl.Int64(), ["-9223372036854775808", "-9223372036854775809", None]),
+        (pl.Int8(), ["127", "128", "-129", None]),
+        (pl.UInt8(), ["255", "300", "-1", None]),
+    ],
+)
 @pytest.mark.parametrize("strict", [True, False])
-def test_cast_strict_false_string_to_numeric(engine: pl.GPUEngine, dtype, strict):
-    df = pl.LazyFrame({"c0": ["1969-12-08 17:00:01", "1", None]})
+def test_cast_strict_false_string_to_numeric(
+    engine: pl.GPUEngine, dtype, data, strict
+):
+    df = pl.LazyFrame({"c0": data})
     query = df.with_columns(pl.col("c0").cast(dtype, strict=strict))
     if strict:
         message = f"conversion from `str` to `{dtype._string_repr()}` failed"

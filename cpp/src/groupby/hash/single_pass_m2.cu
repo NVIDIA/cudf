@@ -4,11 +4,13 @@
  */
 
 #include "grouped_reductions.cuh"
+#include "merge_m2.cuh"
 #include "single_pass_reductions.hpp"
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/types.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
@@ -20,60 +22,26 @@
 namespace cudf::groupby::detail::hash {
 namespace {
 
-template <typename T>
-concept count_type = cudf::is_integral_not_bool<T>() || cudf::is_floating_point<T>();
-
-template <count_type T>
-struct m2_state {
-  T count;
-  double mean;
-  double m2;
-};
-
 struct m2_value {
   double value;
   bool valid;
 
-  template <count_type T>
+  template <cudf::concepts::arithmetic_not_bool T>
   __device__ operator m2_state<T>() const
   {
-    if (!valid) { return {T{0}, 0.0, 0.0}; }
-    return {T{1},
-            value,
-            cuda::std::isfinite(value) ? 0.0 : cuda::std::numeric_limits<double>::quiet_NaN()};
+    if (!valid) { return {0.0, 0.0, T{0}}; }
+    return {value,
+            cuda::std::isfinite(value) ? 0.0 : cuda::std::numeric_limits<double>::quiet_NaN(),
+            T{1}};
   }
 };
 
-template <count_type T>
-struct merge_m2 {
-  // Merging the intermediate states is expensive: raking avoids the overlapping partial reductions
-  // performed by the default warp-based block algorithm, and benchmarks as more performant.
-  // Although this operator is commutative, cub::BLOCK_REDUCE_RAKING_COMMUTATIVE_ONLY
-  // benchmarked as slower on B200.
-  static constexpr auto block_reduce_algorithm = cub::BLOCK_REDUCE_RAKING;
-
-  __device__ m2_state<T> operator()(m2_state<T> const& a, m2_state<T> const& b) const
-  {
-    // Avoid inf * 0 for empty partials and retain non-finite singleton M2.
-    if (a.count == 0) { return b; }
-    if (b.count == 0) { return a; }
-    // Make non-finite results independent of the order in which states are merged.
-    if (!cuda::std::isfinite(a.mean) || !cuda::std::isfinite(b.mean)) {
-      auto constexpr nan = cuda::std::numeric_limits<double>::quiet_NaN();
-      return {a.count + b.count, nan, nan};
-    }
-    auto const count = a.count + b.count;
-    auto const delta = b.mean - a.mean;
-    // This is the same merge operator as for whole-column reductions of M2. A rounded
-    // reciprocal avoids both full division and a count-dependent lookup, including when
-    // merging partials across chunks.
-    auto const delta_n = delta * __drcp_rn(static_cast<double>(count));
-    return {count, a.mean + delta_n * b.count, a.m2 + b.m2 + delta * delta_n * a.count * b.count};
-  }
+template <cudf::concepts::arithmetic_not_bool T>
+struct single_pass_merge_m2 : merge_m2<T> {
+  using merge_m2<T>::operator();
 
   // Thread-local folds see individual values; collective reductions see full states. This
-  // is a simplification of the above merge for the case where the additional state
-  // b.count == 1.
+  // is a simplification of the base merge for the case where the additional state b.count == 1.
   __device__ m2_state<T> operator()(m2_state<T> const& a, m2_value const& b) const
   {
     if (!b.valid) { return a; }
@@ -83,10 +51,10 @@ struct merge_m2 {
     if (!cuda::std::isfinite(delta)) { return (*this)(a, static_cast<m2_state<T>>(b)); }
     auto const count   = a.count + T{1};
     auto const delta_n = delta * __drcp_rn(static_cast<double>(count));
-    // As well as avoiding some work compared to the full merge, this specialization means
+    // As well as avoiding some work compared to the full merge, this specialization
     // avoids the problem that subtracting the updated mean from b.value would lose small
     // deviations when the rounded mean equals b.value.
-    return {count, a.mean + delta_n, a.m2 + delta * delta_n * a.count};
+    return {a.mean + delta_n, a.m2 + delta * delta_n * a.count, count};
   }
 };
 
@@ -105,7 +73,7 @@ struct grouped_m2 {
   }
 };
 
-template <count_type T>
+template <cudf::concepts::arithmetic_not_bool T>
 struct split_m2 {
   __device__ cuda::std::tuple<double, T> operator()(m2_state<T> const& state) const
   {
@@ -113,7 +81,7 @@ struct split_m2 {
   }
 };
 
-template <count_type CountT>
+template <cudf::concepts::arithmetic_not_bool CountT>
 struct m2_dispatch {
   template <typename T>
   void operator()(reduction_context const& ctx,
@@ -129,8 +97,13 @@ struct m2_dispatch {
           ctx.grouped.rows.data(), value_accessor<T>{ctx.d_values}, ctx.values.has_nulls()});
       auto const output =
         cuda::transform_output_iterator{cuda::make_zip_iterator(m2, count), split_m2<CountT>{}};
-      reduce_groups(
-        ctx.grouped, values, output, merge_m2<CountT>{}, m2_state<CountT>{0, 0.0, 0.0}, stream, mr);
+      reduce_groups(ctx.grouped,
+                    values,
+                    output,
+                    single_pass_merge_m2<CountT>{},
+                    m2_state<CountT>{0.0, 0.0, CountT{0}},
+                    stream,
+                    mr);
     } else {
       CUDF_FAIL("Invalid source type for M2 aggregation.");
     }

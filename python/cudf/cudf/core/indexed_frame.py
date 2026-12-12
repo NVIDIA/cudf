@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import copy
+import datetime
 import itertools
 import textwrap
 import warnings
@@ -32,14 +33,18 @@ import cudf
 from cudf.api.extensions import no_default
 from cudf.api.types import (
     is_dict_like,
+    is_float_dtype,
+    is_integer,
     is_list_like,
     is_scalar,
     is_string_dtype,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import copying
 from cudf.core.column import (
     CategoricalColumn,
     ColumnBase,
+    DecimalColumn,
     access_columns,
     as_column,
     column_empty,
@@ -71,7 +76,10 @@ from cudf.core.window import ExponentialMovingWindow, Rolling
 from cudf.errors import MixedTypeError
 from cudf.utils import docutils, ioutils
 from cudf.utils._numba import _CUDFNumbaConfig
-from cudf.utils._warnings import _warn_pandas_31_deprecation
+from cudf.utils._warnings import (
+    _reindex_promotion_warning,
+    _warn_pandas_31_deprecation,
+)
 from cudf.utils.docutils import copy_docstring
 from cudf.utils.dtypes import (
     SIZE_TYPE_DTYPE,
@@ -152,6 +160,10 @@ doc_binop_template = textwrap.dedent(
     ----------
     other : scalar, sequence, Series, or DataFrame
         Any single or multiple element data structure, or list-like object.
+        In pandas-compatible mode with pandas 3.1 or later, cast a
+        numeric categorical Series with
+        ``other.astype(other.cat.categories.dtype)`` to perform arithmetic
+        on its category values across DataFrame columns.
     axis : int or string
         Only ``0`` is supported for series, ``1`` or ``columns`` supported
         for dataframe
@@ -202,7 +214,12 @@ def _get_unique_drop_labels(array):
 def _indices_from_labels(obj, labels):
     if not isinstance(labels, cudf.MultiIndex):
         labels = as_column(labels)
-        labels = labels.astype(obj.index.dtype)
+        if not (
+            PANDAS_GE_31
+            and labels.dtype.kind == obj.index.dtype.kind == "f"
+            and labels.dtype.itemsize > obj.index.dtype.itemsize
+        ):
+            labels = labels.astype(obj.index.dtype)
         idx_labels = cudf.Index._from_column(labels)
     else:
         idx_labels = labels
@@ -273,53 +290,71 @@ class _FrameIndexer:
     def __init__(self, frame):
         self._frame = frame
 
-    def append_new_row(self, key, value, columns_df=None, column=None):
+    def _index_with_new_label(self, label):
         idx = self._frame.index
-
-        # Normalize key for tuple/list or int
-        key_val = key[0] if isinstance(key, (tuple, list)) else key
-
         if isinstance(idx, RangeIndex):
-            if isinstance(key_val, int) and (key_val == idx[-1] + idx.step):
-                idx_copy = cudf.RangeIndex(
+            if isinstance(label, bool):
+                raise KeyError(
+                    "cannot use a single bool to index into setitem"
+                )
+            if isinstance(label, np.bool_):
+                if not len(idx):
+                    return cudf.Index([label], name=idx.name)
+                raise MixedTypeError(
+                    "Boolean and integer index labels require object storage"
+                )
+            if (
+                len(idx) > 0
+                and is_integer(label)
+                and label == idx[-1] + idx.step
+            ):
+                return cudf.RangeIndex(
                     start=idx.start,
                     stop=idx.stop + idx.step,
                     step=idx.step,
                     name=idx.name,
                 )
-            else:
-                int_idx = idx._as_int_index()
-                new_index_col = _append_new_row(int_idx._column, key_val)
-                idx_copy = cudf.Index._from_column(
-                    new_index_col, name=int_idx.name
-                )
+            idx = idx._as_int_index()
+        return cudf.Index._from_column(
+            _append_new_row(idx._column, label), name=idx.name
+        )
+
+    def append_new_row(self, key, value, columns_df=None):
+        key_val = key[0] if isinstance(key, (tuple, list)) else key
+        idx_copy = self._index_with_new_label(key_val)
+
+        if columns_df is None:
+            columns = [
+                _append_new_row(self._frame._column, value, warn_if_cast=True)
+            ]
         else:
-            new_index_col = _append_new_row(idx._column, key_val)
-            idx_copy = cudf.Index._from_column(new_index_col, name=idx.name)
-
-        # Append value(s) to column(s) without mutating the existing
-        # column object. Column objects can be shared between Series
-        # and DataFrame views, so in-place mutation would corrupt views.
-        # Bypass ColumnAccessor's length-validation by writing to the
-        # underlying mapping directly; both `nrows` and the cached
-        # `columns` tuple are invalidated so the frame's view of its
-        # columns reflects the new lengths.
-        old_ncols = len(self._frame._data)
-        if columns_df is not None:
-            for col in columns_df._column_names:
-                self._frame._data._data[col] = _append_new_row(
-                    self._frame._data[col], value
+            axis = self._frame._data.to_pandas_index
+            positions = axis.get_indexer(columns_df._data.to_pandas_index)
+            items = dict(zip(positions, value, strict=True))
+            partial = len(items) < len(axis)
+            columns = []
+            for position, col in enumerate(self._frame._columns):
+                selected = position in items
+                if (
+                    partial
+                    and isinstance(col.dtype, np.dtype)
+                    and col.dtype.kind in "iu"
+                    and (not PANDAS_GE_31 or not selected)
+                    and _can_promote_expanding_integer(
+                        col, items[position] if selected else None
+                    )
+                ):
+                    # pandas 3.0 inserts an empty row before assigning.
+                    # In 3.1 only unassigned integer columns need a NaN.
+                    col = col.astype(np.dtype("float64"))
+                columns.append(
+                    _append_new_row(col, items[position], warn_if_cast=True)
+                    if selected
+                    else col.append(column_empty(1, dtype=col.dtype))
                 )
-        elif column is not None:
-            new_col = _append_new_row(self._frame._column, value)
-            self._frame._data._data[self._frame.name] = new_col
 
-        try:
-            del self._frame._data.nrows
-        except AttributeError:
-            pass
-        self._frame._data._clear_cache(old_ncols, len(self._frame._data))
-        self._frame._index = idx_copy
+        data = self._frame._data._from_columns_like_self(columns)
+        self._frame._data, self._frame._index = data, idx_copy
 
 
 _LocIndexerClass = TypeVar("_LocIndexerClass", bound="_FrameIndexer")
@@ -1879,6 +1914,11 @@ class IndexedFrame(Frame):
         -------
         Series or scalar
 
+        Notes
+        -----
+        A DataFrame reduction with ``axis=None`` combines the selected
+        numeric columns into one column with at most 2,147,483,647 values.
+
         Examples
         --------
         **Series**
@@ -1924,6 +1964,9 @@ class IndexedFrame(Frame):
 
         Parameters
         ----------
+        axis : {0, None}, default 0
+            For a DataFrame, 0 reduces each column and None reduces all
+            selected values. Row-wise skew (axis=1) is unsupported.
         skipna: bool, default True
             Exclude NA/null values when computing the result.
         numeric_only : bool, default False
@@ -1933,7 +1976,12 @@ class IndexedFrame(Frame):
 
         Returns
         -------
-        Series
+        Series or scalar
+
+        Notes
+        -----
+        A DataFrame reduction with ``axis=None`` combines the selected
+        numeric columns into one column with at most 2,147,483,647 values.
 
         Examples
         --------
@@ -2943,7 +2991,9 @@ class IndexedFrame(Frame):
             elif (ascending and idx.is_monotonic_increasing) or (
                 not ascending and idx.is_monotonic_decreasing
             ):
-                out = self.copy()
+                out = self.copy(deep=not PANDAS_GE_31)
+                if PANDAS_GE_31:
+                    out.attrs = copy.deepcopy(self.attrs)
             else:
                 inds = idx.argsort(
                     ascending=ascending, na_position=na_position
@@ -3203,6 +3253,21 @@ class IndexedFrame(Frame):
         """
         if arg.step == 0:
             raise ValueError("slice step cannot be zero")
+        if (
+            keep_index
+            and arg.step not in (1, None)
+            and isinstance(self.index, cudf.DatetimeIndex)
+            and self.index.freq is not None
+        ):
+            # Slice the index itself so its frequency follows the stride,
+            # including for reversed, singleton and empty selections.
+            result = (
+                self._slice(arg, keep_index=False)
+                if len(self)
+                else self.copy(deep=False)
+            )
+            result.index = self.index[arg]
+            return result
         num_rows = len(self)
         if num_rows == 0:
             return self
@@ -3453,6 +3518,12 @@ class IndexedFrame(Frame):
         4     True
         dtype: bool
         """
+        if PANDAS_GE_31 and isinstance(self, cudf.DataFrame) and self.empty:
+            return cudf.Series._from_column(
+                as_column(False, dtype=np.dtype("bool"), length=len(self)),
+                index=self.index,
+                attrs=self.attrs,
+            )
         subset = self._preprocess_subset(subset)
 
         name = None
@@ -4109,7 +4180,7 @@ class IndexedFrame(Frame):
                 column_names = (
                     column_names
                     if column_names is not None
-                    else list(df._column_names)
+                    else df._data.to_pandas_index
                 )
                 df = cudf.DataFrame()
             else:
@@ -4154,14 +4225,105 @@ class IndexedFrame(Frame):
                 )
                 df.index = joined.index
                 if fill_value is not NA and rows_added:
-                    df.loc[diff] = fill_value
+                    temporal_fill_dtypes = (
+                        {
+                            dtype
+                            for _, dtype in df._dtypes
+                            if isinstance(dtype, np.dtype)
+                            and dtype.kind in "mM"
+                        }
+                        if PANDAS_GE_31 and isinstance(fill_value, str)
+                        else set()
+                    )
+                    if (
+                        PANDAS_GE_31
+                        and fill_value is not pd.NaT
+                        and isinstance(fill_value, datetime.datetime)
+                    ):
+                        for _, dtype in df._dtypes:
+                            if (
+                                isinstance(dtype, pd.ArrowDtype)
+                                and dtype.kind == "M"
+                                and (fill_value.tzinfo is None)
+                                != (dtype.pyarrow_dtype.tz is None)
+                            ):
+                                raise TypeError(
+                                    f"Invalid value '{fill_value}' for dtype '{dtype}'"
+                                )
+                    promotions = {}
+                    temporal_fill_is_nat = False
+                    for dtype in temporal_fill_dtypes:
+                        promoted_dtype = np.dtype("object")
+                        if dtype.kind == "M":
+                            try:
+                                parsed = pd.array(
+                                    [fill_value], dtype="datetime64[ns]"
+                                )[0]
+                            except (TypeError, ValueError, OverflowError):
+                                pass
+                            else:
+                                promoted_dtype = np.dtype("datetime64[ns]")
+                                temporal_fill_is_nat = parsed is pd.NaT
+                        if promoted_dtype != dtype:
+                            promotions[dtype] = promoted_dtype
+                    warn_promotion = _reindex_promotion_warning.get()
+                    for promoted_dtype in promotions.values():
+                        warn_promotion(
+                            "reindexing with a fill_value that cannot be "
+                            "held by the original dtype is deprecated. "
+                            "Explicitly cast to a common dtype "
+                            f"(in this case {promoted_dtype}) instead."
+                        )
+                    if promotions and cudf.get_option(
+                        "mode.pandas_compatible"
+                    ):
+                        if np.dtype("object") in promotions.values():
+                            raise NotImplementedError(
+                                "Temporal string reindex fill requires pandas "
+                                "object storage."
+                            )
+                        for name, col in rhs._column_labels_and_values:
+                            if (
+                                isinstance(col.dtype, np.dtype)
+                                and col.dtype in promotions
+                            ):
+                                target = promotions[col.dtype]
+                                # pandas promotes the source before selecting
+                                # rows, even if an out-of-range row is dropped.
+                                if col.valid_count and not col.can_cast_safely(
+                                    target
+                                ):
+                                    raise pd.errors.OutOfBoundsDatetime(
+                                        "Out of bounds nanosecond timestamp"
+                                    )
+                                df._data[name] = df._data[name].astype(target)
+                    if temporal_fill_is_nat and cudf.get_option(
+                        "mode.pandas_compatible"
+                    ):
+                        # Newly gathered datetime entries are already null. Other
+                        # columns still receive the original string.
+                        other_names = [
+                            name
+                            for name, dtype in df._dtypes
+                            if not (
+                                isinstance(dtype, np.dtype)
+                                and dtype.kind == "M"
+                            )
+                        ]
+                        if other_names:
+                            df.loc[diff, other_names] = fill_value
+                    else:
+                        df.loc[diff] = fill_value
 
         index = index if index is not None else df.index
 
         label_dtype = None
+        level_dtypes = None
+        source_columns = None
         if column_names is None:
             names = list(df._column_names)
             level_names = self._data.level_names
+            level_dtypes = self._data.level_dtypes
             multiindex = self._data.multiindex
             rangeindex = self._data.rangeindex
             label_dtype = self._data.label_dtype
@@ -4169,9 +4331,13 @@ class IndexedFrame(Frame):
             if isinstance(column_names, (pd.MultiIndex, cudf.MultiIndex)):
                 multiindex = True
                 if isinstance(column_names, cudf.MultiIndex):
-                    names = list(iter(column_names.to_pandas()))
+                    source_columns = column_names.to_pandas()
                 else:
-                    names = list(iter(column_names))
+                    source_columns = column_names
+                names = list(source_columns)
+                level_dtypes = tuple(
+                    level.dtype for level in source_columns.levels
+                )
                 rangeindex = False
             else:
                 multiindex = False
@@ -4198,6 +4364,7 @@ class IndexedFrame(Frame):
                 # ``columns[:0]``, preserving the original columns' metadata
                 # (label dtype, names, RangeIndex/MultiIndex-ness).
                 level_names = self._data.level_names
+                level_dtypes = self._data.level_dtypes
                 multiindex = self._data.multiindex
                 rangeindex = self._data.rangeindex
                 label_dtype = self._data.label_dtype
@@ -4295,6 +4462,8 @@ class IndexedFrame(Frame):
                 cols,
                 multiindex=multiindex,
                 level_names=level_names,
+                level_dtypes=level_dtypes,
+                pandas_index=source_columns,
                 rangeindex=rangeindex,
                 label_dtype=label_dtype,
             ),
@@ -4404,12 +4573,7 @@ class IndexedFrame(Frame):
         cols = (
             col.round(decimals[name], how=how)
             if name in decimals
-            and (
-                col.dtype.kind in "fiu"
-                or isinstance(
-                    col.dtype, (cudf.Decimal32Dtype, cudf.Decimal64Dtype)
-                )
-            )
+            and (col.dtype.kind in "fiu" or isinstance(col, DecimalColumn))
             else col.copy(deep=True)
             for name, col in self._column_labels_and_values
         )
@@ -4716,7 +4880,7 @@ class IndexedFrame(Frame):
                 thresh = len(df)
 
         for name, col in df._column_labels_and_values:
-            check_col = col.nans_to_nulls()
+            check_col = col._prepare_for_null_handling()
             no_threshold_valid_count = check_col.valid_count < thresh
             if no_threshold_valid_count:
                 continue
@@ -4744,7 +4908,9 @@ class IndexedFrame(Frame):
         if len(subset) == 0:
             return self.copy(deep=True)
 
-        data_columns = [col.nans_to_nulls() for col in self._columns]
+        data_columns = [
+            col._prepare_for_null_handling() for col in self._columns
+        ]
         columns = [*self.index._columns, *data_columns]
         original_dtypes = [col.dtype for col in columns]
         keys = self._positions_from_column_names(subset)
@@ -5439,9 +5605,9 @@ class IndexedFrame(Frame):
 
         try:
             return super().astype(dtype, copy)
-        except Exception as e:
+        except Exception:
             if errors == "raise":
-                raise e
+                raise
             return self
 
     @_performance_tracking
@@ -7074,7 +7240,6 @@ class IndexedFrame(Frame):
                 and eff_dtype.name in numpy_to_nullable
             ):
                 col_filled = col.fillna(0)
-                as_int = col_filled.astype(np.dtype(np.int64))
                 nan_blocks_int = (
                     pd.options.future.distinguish_nan_and_na
                     and col.nan_count > 0
@@ -7082,7 +7247,16 @@ class IndexedFrame(Frame):
                 if (
                     convert_integer
                     and not nan_blocks_int
-                    and bool(cp.allclose(col_filled, as_int))
+                    and (
+                        col_filled.can_cast_safely(np.dtype(np.int64))
+                        if PANDAS_GE_31
+                        else bool(
+                            cp.allclose(
+                                col_filled,
+                                col_filled.astype(np.dtype(np.int64)),
+                            )
+                        )
+                    )
                 ):
                     selected = True
                     new_col = col.nans_to_nulls().astype(
@@ -7527,6 +7701,58 @@ def _drop_rows_by_labels(
                 attrs=obj.attrs,
             )
 
+    elif (
+        isinstance(obj.index, cudf.DatetimeIndex)
+        and obj.index.freq is not None
+        and obj.index.is_unique
+        and (not len(labels) or labels.dtype.kind in "biufmM")
+    ):
+        if not len(labels):
+            return obj.copy(deep=False)
+
+        index = obj.index
+        target = cudf.Index._from_column(as_column(labels))
+        # Numeric and duration labels cannot match timestamps. A naive
+        # timestamp cannot match a timezone-aware label either.
+        if not isinstance(target, cudf.DatetimeIndex) or (
+            (index.tz is None) != (target.tz is None)
+        ):
+            if errors == "raise":
+                raise KeyError("One or more values not found in axis")
+            return obj.copy(deep=False)
+
+        if index.tz is not None and index.tz != target.tz:
+            # Compare instants across zones without changing either resolution.
+            index = index.tz_convert(None)
+            target = target.tz_convert(None)
+        locations = index.get_indexer(target)
+        if errors == "raise" and (locations < 0).any():
+            raise KeyError("One or more values not found in axis")
+        if errors == "ignore":
+            locations = locations[locations >= 0]
+        if not len(locations):
+            return obj.copy(deep=False)
+
+        # pandas preserves frequency only when the labels delete an ordered
+        # prefix or suffix, including the entire index.
+        start = locations[0].item()
+        if (
+            start in (0, len(obj) - len(locations))
+            and (locations == cp.arange(start, start + len(locations))).all()
+        ):
+            remaining = (
+                slice(len(locations), None) if start == 0 else slice(start)
+            )
+            result = obj._slice(remaining)
+            result.index = obj.index[remaining]
+            return result
+
+        keep = cp.ones(len(obj), dtype=bool)
+        keep[locations] = False
+        result = obj.iloc[keep]
+        result.index._freq = None
+        return result
+
     else:
         orig_index_type = obj.index.dtype
         if errors == "raise" and not labels.isin(obj.index).all():
@@ -7587,17 +7813,79 @@ def _is_same_dtype(lhs_dtype, rhs_dtype):
         return False
 
 
-def _append_new_row(col: ColumnBase, value: ScalarLike) -> ColumnBase:
+def _can_promote_expanding_integer(col: ColumnBase, value: ScalarLike) -> bool:
+    if cudf.get_option("mode.pandas_compatible"):
+        return True
+    # Native cuDF can keep a nullable integer column when a float would
+    # lose either an existing value or the scalar being inserted.
+    if isinstance(value, pa.Scalar) and pa.types.is_integer(value.type):
+        value = value.as_py()
+    if is_integer(value) and int(float(value)) != int(value):
+        return False
+    if col.dtype.itemsize < 8 or col.null_count == len(col):
+        return True
+    lower, upper = map(int, col.minmax())
+    if -(1 << 53) <= lower and upper <= 1 << 53:
+        return True
+    # At the int64/uint64 upper bound a device cast back can saturate.
+    if int(float(upper)) != upper or int(float(lower)) != lower:
+        return False
+    return col.astype(np.dtype("float64")).astype(col.dtype).equals(col)
+
+
+def _warn_incompatible_expansion_dtype(old_dtype, new_dtype):
+    _warn_pandas_31_deprecation(
+        "Setting an item of incompatible dtype is deprecated "
+        "and will raise an error in a future version of pandas. "
+        f"The existing dtype {old_dtype} cannot hold the value being "
+        f"set, so the result has dtype {new_dtype}. Cast the "
+        f"object to {new_dtype} before this operation to "
+        "retain the current behavior."
+    )
+
+
+def _append_new_row(
+    col: ColumnBase, value: ScalarLike, *, warn_if_cast: bool = False
+) -> ColumnBase:
     """Return a new column with a scalar `value` appended to the end of `col`.
     Cast to common type if possible
     """
+    if (
+        PANDAS_GE_31
+        and warn_if_cast
+        and cudf.get_option("mode.pandas_compatible")
+        and col.dtype.kind in "biuf"
+        and not isinstance(col.dtype, pd.ArrowDtype)
+        and (
+            value is pd.NaT
+            or isinstance(value, (np.datetime64, np.timedelta64))
+            and np.isnat(value)
+        )
+    ):
+        # pandas preserves the temporal missing value in an object column.
+        raise MixedTypeError(
+            "Appending NaT to numeric values requires object storage"
+        )
     val_col = as_column(
         value,
         dtype=col.dtype
         if (cudf.utils.utils.is_na_like(value) or value in {None, np.nan})
         else None,
     )
-    if val_col.dtype.kind != "f" and val_col.can_cast_safely(col.dtype):
+    if (
+        PANDAS_GE_31
+        and is_dtype_obj_string(col.dtype)
+        and is_dtype_obj_string(val_col.dtype)
+    ) or (
+        (PANDAS_GE_31 or val_col.dtype.kind != "f")
+        and val_col.can_cast_safely(col.dtype)
+        and (
+            val_col.dtype.kind != "f"
+            or col.dtype.kind != "f"
+            or val_col.dtype.itemsize <= col.dtype.itemsize
+            or val_col.astype(col.dtype).astype(val_col.dtype).equals(val_col)
+        )
+    ):
         # If the value can be cast to the column dtype, do so
         val_col = val_col.astype(col.dtype)
         to_type = col.dtype
@@ -7627,6 +7915,14 @@ def _append_new_row(col: ColumnBase, value: ScalarLike) -> ColumnBase:
             col.dtype
         ) and val_col.can_cast_safely(col.dtype):
             to_type = col.dtype
+    if (
+        col.dtype.kind in "iu"
+        and is_float_dtype(to_type)
+        and not _can_promote_expanding_integer(col, value)
+    ):
+        raise TypeError(
+            "Cannot promote wide integers to floating point during row expansion"
+        )
     val_col = val_col.astype(to_type)
     old_col = col.astype(to_type)
     res_col = ColumnBase.create(
@@ -7641,4 +7937,22 @@ def _append_new_row(col: ColumnBase, value: ScalarLike) -> ColumnBase:
             "Cannot append mixed types: "
             f"Column dtype {col.dtype} is not compatible with {res_col.dtype}"
         )
+    if PANDAS_GE_31 and warn_if_cast and res_col.dtype != col.dtype:
+        if (
+            cudf.get_option("mode.pandas_compatible")
+            and col.dtype.kind == "b"
+            and res_col.dtype.kind != "b"
+        ):
+            raise MixedTypeError(
+                "Appending mixed boolean values requires object storage"
+            )
+        missing_integer_promotion = (
+            isinstance(col.dtype, np.dtype)
+            and col.dtype.kind in "iu"
+            and isinstance(res_col.dtype, np.dtype)
+            and res_col.dtype.kind == "f"
+            and res_col.has_nulls(include_nan=True)
+        )
+        if not missing_integer_promotion:
+            _warn_incompatible_expansion_dtype(col.dtype, res_col.dtype)
     return res_col

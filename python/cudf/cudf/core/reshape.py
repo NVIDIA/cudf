@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import copy
 import itertools
+from collections import Counter
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 
 import cudf
 from cudf.api.extensions import no_default
 from cudf.api.types import is_integer, is_list_like, is_scalar
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.column import (
     ColumnBase,
     as_column,
@@ -28,6 +31,7 @@ from cudf.utils.dtypes import (
     is_pandas_nullable_extension_dtype,
     min_unsigned_type,
 )
+from cudf.utils.utils import _is_same_name
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
@@ -631,6 +635,8 @@ def melt(
     var_name : scalar
         Name to use for the `variable` column.
         default: frame.columns.name or 'variable'
+        Use an explicit name distinct from the identifier and value columns
+        if the column axis name would give the result duplicate labels.
     value_name : str
         Name to use for the `value` column.
         default: 'value'
@@ -677,6 +683,11 @@ def melt(
     1  b         B          3
     2  c         B          5
     """
+    if value_name in frame._data.to_pandas_index:
+        raise ValueError(
+            f"value_name ({value_name}) cannot match an element in "
+            "the DataFrame columns."
+        )
     if col_level is not None:
         raise NotImplementedError("col_level != None is not supported yet.")
 
@@ -737,6 +748,49 @@ def melt(
             f" in 'id_vars': {list(overlap)}"
         )
 
+    if var_name is None:
+        var_name = (
+            frame._data.level_names[0]
+            if frame._data.level_names[0] is not None
+            else "variable"
+        )
+
+        if (
+            not PANDAS_GE_31
+            and not cudf.get_option("mode.pandas_compatible")
+            and any(
+                _is_same_name(var_name, label)
+                for label in (*id_vars, value_name)
+            )
+        ):
+            # Keep the original distinct variable column in native cuDF.
+            var_name = "variable"
+
+    output_names = [*id_vars, var_name, value_name]
+    # Equal NumPy temporal scalars can hash differently across units.
+    # Count those by equality and use hash counts for other labels.
+    counts = Counter(output_names)
+    duplicate_names = [
+        name
+        for name, count in counts.items()
+        if count > 1
+        or (
+            isinstance(name, (np.datetime64, np.timedelta64))
+            and sum(_is_same_name(name, label) for label in output_names) > 1
+        )
+    ]
+    if duplicate_names:
+        if not PANDAS_GE_31:
+            # pandas 3.0 can return duplicate labels, which cuDF cannot store.
+            raise NotImplementedError(
+                "melt output columns must be unique. Use distinct names "
+                "for id_vars, var_name and value_name."
+            )
+        raise ValueError(
+            "melt output columns cannot contain duplicate names: "
+            f"{duplicate_names}"
+        )
+
     N = len(frame)
     K = len(value_vars)
 
@@ -752,9 +806,6 @@ def melt(
     # Step 2: add variable
     nval = len(value_vars)
     dtype = min_unsigned_type(nval)
-
-    if var_name is None:
-        var_name = "variable"
 
     if not value_vars:
         # TODO: Use frame._data.label_dtype when it's more consistently set
@@ -777,7 +828,6 @@ def melt(
     if not ignore_index:
         taker = np.tile(np.arange(len(frame)), frame.shape[1] - len(id_vars))
         result.index = frame.index.take(taker)
-
     return result
 
 
@@ -789,7 +839,7 @@ def get_dummies(
     columns=None,
     sparse=False,
     drop_first=False,
-    dtype="bool",
+    dtype=None,
 ):
     """Returns a dataframe whose columns are the one hot encodings of all
     columns in `df`
@@ -816,8 +866,12 @@ def get_dummies(
         Names of columns to encode. If not provided, will attempt to encode all
         columns. Note this is different from pandas default behavior, which
         encodes all columns with dtype object or categorical
-    dtype : str, optional
-        Output dtype, default 'bool'
+    dtype : dtype, optional
+        Output dtype for the indicator columns. By default, Arrow-backed
+        inputs produce Arrow booleans, pandas strings using ``pd.NA``
+        produce nullable pandas booleans, and other inputs produce NumPy
+        booleans. For categorical inputs, the category dtype determines
+        the default.
 
     Examples
     --------
@@ -871,10 +925,21 @@ def get_dummies(
     if sparse:
         raise NotImplementedError("sparse is not supported yet")
 
-    dtype = cudf_dtype(dtype)
+    if dtype is not None:
+        dtype = cudf_dtype(dtype)
 
     if isinstance(data, cudf.DataFrame):
-        encode_fallback_dtypes = [DEFAULT_STRING_DTYPE, "category"]
+        encode_fallback_dtypes = (
+            [
+                pd.StringDtype,
+                pd.ArrowDtype(pa.string()),
+                pd.ArrowDtype(pa.large_string()),
+                np.dtype("object"),
+                "category",
+            ]
+            if PANDAS_GE_31
+            else [DEFAULT_STRING_DTYPE, np.dtype("object"), "category"]
+        )
 
         if columns is None or len(columns) == 0:
             columns = data.select_dtypes(
@@ -1464,7 +1529,7 @@ def _one_hot_encode_column(
     column: ColumnBase,
     prefix: str | None,
     prefix_sep: str | None,
-    dtype: DtypeObj,
+    dtype: DtypeObj | None,
     drop_first: bool,
     dummy_na: bool,
 ) -> dict[str, ColumnBase]:
@@ -1473,6 +1538,21 @@ def _one_hot_encode_column(
     `prefix`, separated with category name with `prefix_sep`. The encoding
     columns maybe coerced into `dtype`.
     """
+    if dtype is None:
+        input_dtype = (
+            column.dtype.categories.dtype
+            if isinstance(column.dtype, CategoricalDtype)
+            else column.dtype
+        )
+        if isinstance(input_dtype, pd.ArrowDtype):
+            dtype = pd.ArrowDtype(pa.bool_())
+        elif (
+            isinstance(input_dtype, pd.StringDtype)
+            and input_dtype.na_value is pd.NA
+        ):
+            dtype = pd.BooleanDtype()
+        else:
+            dtype = np.dtype("bool")
     if isinstance(column.dtype, CategoricalDtype):
         categories = column.categories  # type: ignore[attr-defined]
     else:

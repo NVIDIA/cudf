@@ -79,15 +79,17 @@ def test_convert_dtypes_explicit_flag_warns_once(flag):
     assert_eq(expected_result, actual_result._fsproxy_slow)
 
 
-def test_numeric_only_and_describe_warn_once():
+def test_numeric_only_and_describe_warn_once(monkeypatch):
     expected = pd.Series([1.0, 2.0, 3.0])
     actual = xpd.Series([1.0, 2.0, 3.0])
     expected_result, expected_warnings = _capture(
         lambda: expected.sum(numeric_only=None)
     )
-    actual_result, actual_warnings = _capture(
-        lambda: actual.sum(numeric_only=None)
-    )
+    with monkeypatch.context() as patch:
+        patch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual_result, actual_warnings = _capture(
+            lambda: actual.sum(numeric_only=None)
+        )
     assert expected_warnings == actual_warnings
     assert_eq(expected_result, actual_result)
     expected_result, expected_warnings = _capture(

@@ -48,6 +48,9 @@ def test_tz_aware_attributes_local():
     assert_eq(result, expected)
 
 
+@pytest.mark.filterwarnings(
+    "ignore:(Series\\.dt|DatetimeIndex)\\.(weekday|dayofweek|dayofyear|daysinmonth) is deprecated:pandas.errors.Pandas4Warning"
+)
 @pytest.mark.parametrize(
     "field",
     [
@@ -70,7 +73,14 @@ def test_dt_index(field):
         [pd.Timestamp(2020, 1, 2, 3, 4, 5, 6, nanosecond=7)]
     )
     gdf_data = cudf.DatetimeIndex(data)
-    assert_eq(getattr(gdf_data, field), getattr(data, field), exact=False)
+    pandas_field = {
+        "weekday": "day_of_week",
+        "dayofweek": "day_of_week",
+        "dayofyear": "day_of_year",
+    }.get(field, field)
+    assert_eq(
+        getattr(gdf_data, field), getattr(data, pandas_field), exact=False
+    )
 
 
 def test_dti_microsecond_includes_milliseconds():
@@ -298,3 +308,13 @@ def test_datetimeindex_inferred_type(dates):
     gidx = cudf.DatetimeIndex(dates)
     pidx = pd.DatetimeIndex(dates)
     assert_eq(gidx.inferred_type, pidx.inferred_type)
+
+
+@pytest.mark.parametrize("zone", ["UTC", "US/Eastern", "Europe/Berlin"])
+def test_datetime_equals_requires_matching_timezone(zone):
+    source = pd.date_range("2024-10-30", periods=3, tz="US/Eastern")
+    other = source.tz_convert(zone)
+    with cudf.option_context("mode.pandas_compatible", True):
+        left, right = cudf.from_pandas(source), cudf.from_pandas(other)
+        assert left.equals(right) == source.equals(other)
+        assert right.equals(left) == other.equals(source)

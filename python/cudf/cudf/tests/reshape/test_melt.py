@@ -6,6 +6,7 @@ import pandas as pd
 import pytest
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 
 _MELT_DTYPES = [
@@ -29,6 +30,30 @@ _MELT_DTYPES = [
     "timedelta64[ms]",
     "timedelta64[s]",
 ]
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="Changed in pandas 3.1")
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"id_vars": "id", "var_name": "id"},
+        {"id_vars": "id", "var_name": "x", "value_name": "x"},
+        {"id_vars": ["id", "variable"], "value_vars": ["a"]},
+        {"id_vars": ["id", "id"], "value_vars": ["a"]},
+    ],
+)
+@pytest.mark.parametrize("empty", [False, True])
+def test_melt_output_name_collision(kwargs, empty):
+    expected = pd.DataFrame(
+        {"id": [1, 2], "variable": [9, 9], "a": [10, 20], "b": [100, 200]}
+    )
+    if empty:
+        expected = expected.iloc[:0]
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        with pytest.raises(ValueError, match="duplicate names"):
+            frame.melt(**kwargs)
+    assert_eq(actual, expected)
 
 
 @pytest.mark.parametrize("num_id_vars", [0, 2])
@@ -144,4 +169,96 @@ def test_melt_falsy_var_name():
     expected = pd.melt(
         df.to_pandas(), id_vars=["A"], value_vars=["B"], var_name=""
     )
+    assert_eq(result, expected)
+
+
+@pytest.mark.parametrize("method", [True, False])
+@pytest.mark.parametrize("var_name", [None, "explicit"])
+@pytest.mark.parametrize("allow_duplicates", [False, True])
+def test_melt_named_columns(var_name, allow_duplicates, method):
+    expected = pd.DataFrame({"x": [1], "y": [2]})
+    expected.columns.name = "measurement"
+    actual = cudf.from_pandas(expected)
+    expected.flags.allows_duplicate_labels = (
+        actual.flags.allows_duplicate_labels
+    ) = allow_duplicates
+    if method:
+        result = actual.melt(var_name=var_name)
+        reference = expected.melt(var_name=var_name)
+    else:
+        result = cudf.melt(actual, var_name=var_name)
+        reference = pd.melt(expected, var_name=var_name)
+    assert (
+        result.flags.allows_duplicate_labels
+        == reference.flags.allows_duplicate_labels
+    )
+    assert_eq(reference, result)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 melt output labels")
+def test_melt_equal_datetime_labels_at_different_resolutions():
+    expected = pd.DataFrame({"x": [1]})
+    for frame in (expected, cudf.from_pandas(expected)):
+        with pytest.raises(ValueError, match="duplicate names"):
+            frame.melt(
+                var_name=np.datetime64("2005", "Y"),
+                value_name=np.datetime64("2005-01-01", "D"),
+            )
+
+
+def test_melt_preserved_index_rejects_duplicate_labels():
+    expected = pd.DataFrame({"x": [1], "y": [2]})
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.flags.allows_duplicate_labels = False
+        with pytest.raises(pd.errors.DuplicateLabelError):
+            frame.melt(ignore_index=False)
+    assert_eq(
+        cudf.melt(actual, ignore_index=False),
+        pd.melt(expected, ignore_index=False),
+    )
+
+
+@pytest.mark.skipif(PANDAS_GE_31, reason="pandas 3.0 duplicate melt labels")
+def test_melt_named_value_axis_keeps_native_source_labels():
+    pdf = pd.DataFrame({"a": [1], "b": [2]})
+    pdf.columns.name = "value"
+    result = cudf.from_pandas(pdf).melt()
+    assert_eq(result, pdf.melt(var_name="variable"))
+
+
+@pytest.mark.skipif(PANDAS_GE_31, reason="pandas 3.0 duplicate melt labels")
+@pytest.mark.parametrize("melt", [cudf.melt, cudf.DataFrame.melt])
+def test_melt_named_value_axis_compatible_mode(melt):
+    pdf = pd.DataFrame({"a": [1], "b": [2]})
+    pdf.columns.name = "value"
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.from_pandas(pdf)
+        with pytest.raises(NotImplementedError, match="Use distinct names"):
+            melt(frame)
+        assert_eq(
+            melt(frame, var_name="variable"), pdf.melt(var_name="variable")
+        )
+
+
+@pytest.mark.parametrize("value_vars", [None, ["other"]])
+def test_melt_rejects_value_name_in_original_columns(value_vars):
+    source = pd.DataFrame({"value": [4], "other": [5]})
+    for frame in (source, cudf.from_pandas(source)):
+        with pytest.raises(ValueError, match=r"value_name.*cannot match"):
+            frame.melt(value_vars=value_vars)
+
+
+@pytest.mark.skipif(
+    PANDAS_GE_31, reason="pandas 3.0 permits missing output labels"
+)
+@pytest.mark.parametrize(
+    "id_label,value_label",
+    [("id", "a"), (pd.Timestamp("2024-01-01"), pd.Timestamp("2024-01-02"))],
+)
+def test_melt_missing_columns_name(id_label, value_label):
+    source = pd.DataFrame({id_label: [4], value_label: [5]})
+    source.columns.name = pd.NA
+    expected = source.melt(id_vars=[id_label])
+    result = cudf.from_pandas(source).melt(id_vars=[id_label])
     assert_eq(result, expected)

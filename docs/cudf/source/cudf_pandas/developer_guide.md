@@ -161,6 +161,8 @@ Arrays are not almost equal to 7 decimals
 ```
 
 Setting the environment variable `CUDF_PANDAS_FAIL_ON_FALLBACK` causes `cudf.pandas` to fail when falling back from cuDF to Pandas.
+An in-place rename of a pandas-backed Index requires fallback because the Index may share its name with a pandas owner, such as a Categorical.
+This also applies to an Index returned by `read_pickle`. An out-of-place rename can use the GPU and returns a separate Index.
 For example,
 ```python
 import cudf.pandas

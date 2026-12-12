@@ -5852,6 +5852,330 @@ def test_parquet_writer_pathlike_explicit_filesystem(tmp_path):
     assert_eq(cudf.read_parquet(str(path), filesystem=fs), df)
 
 
+@pytest.mark.parametrize("use_buffer", [False, True])
+@pytest.mark.parametrize("row_count", [0, 2])
+def test_pyarrow_empty_column_multiindex_writes_parquet(
+    tmp_path, use_buffer, row_count
+):
+    expected = pd.DataFrame(
+        index=pd.RangeIndex(row_count, name="row"),
+        columns=pd.MultiIndex(levels=[["unused"], []], codes=[[], []]),
+    )
+    destination = BytesIO() if use_buffer else tmp_path / "empty.parquet"
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(expected).to_parquet(destination, engine="pyarrow")
+    reference = BytesIO()
+    expected.to_parquet(reference, engine="pyarrow")
+    pd.testing.assert_frame_equal(
+        pq.read_table(destination).to_pandas(),
+        pq.read_table(reference).to_pandas(),
+    )
+
+
+@pytest.mark.parametrize("backend", ["default", "arrow", "fsspec"])
+@pytest.mark.parametrize("index", [None, True])
+def test_pyarrow_empty_columns_write_existing_dataset(
+    tmp_path, backend, index
+):
+    import fsspec
+    from pyarrow import fs as pa_fs
+
+    path = tmp_path / "dataset"
+    if backend == "fsspec":
+        filesystem = fsspec.filesystem("memory")
+        filesystem.makedirs(str(path))
+    else:
+        filesystem = pa_fs.LocalFileSystem() if backend == "arrow" else None
+        path.mkdir()
+    expected = pd.DataFrame(index=pd.Index([10, 20], name="row"))
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(expected).to_parquet(
+            path, engine="pyarrow", filesystem=filesystem, index=index
+        )
+    table = pq.read_table(str(path), filesystem=filesystem)
+    assert table.column("row").to_pylist() == [10, 20]
+    pd.testing.assert_frame_equal(table.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("existing", [True, False])
+@pytest.mark.parametrize("index_name", [None, "row"])
+def test_pyarrow_empty_columns_write_unpartitioned_rangeindex(
+    tmp_path, existing, index_name
+):
+    path = tmp_path / "dataset"
+    if existing:
+        path.mkdir()
+    frame = pd.DataFrame(
+        index=pd.RangeIndex(10, 25, 5, name=index_name),
+        columns=pd.Index([], dtype=object),
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(frame).to_parquet(
+            path, engine="pyarrow", partition_cols=[]
+        )
+    table = pq.read_table(path)
+    assert table.num_rows == len(frame)
+    assert table.column(0).to_pylist() == frame.index.tolist()
+    pd.testing.assert_frame_equal(table.to_pandas(), frame)
+
+
+@pytest.mark.parametrize(
+    "option", ["basename_template", "max_rows_per_file", "file_visitor"]
+)
+def test_pyarrow_empty_columns_create_dataset_from_writer_option(
+    tmp_path, option
+):
+    path = tmp_path / "dataset"
+    visited = []
+    values = {
+        "basename_template": "part-{i}.parquet",
+        "max_rows_per_file": 1,
+        "file_visitor": lambda file: visited.append(file.path),
+    }
+    kwargs = {option: values[option], "row_group_size": 1}
+    frame = pd.DataFrame(index=pd.RangeIndex(10, 25, 5, name="row"))
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(frame).to_parquet(path, engine="pyarrow", **kwargs)
+    files = sorted(str(file) for file in path.glob("*.parquet"))
+    if option == "basename_template":
+        assert files == [str(path / "part-0.parquet")]
+    elif option == "max_rows_per_file":
+        assert len(files) == len(frame)
+    else:
+        assert files == visited
+    pd.testing.assert_frame_equal(
+        pq.read_table(path).to_pandas().sort_index(), frame
+    )
+
+
+@pytest.mark.parametrize("dataset", [False, True])
+@pytest.mark.parametrize("multi", [False, True])
+@pytest.mark.parametrize(
+    "dtype, label",
+    [("int64", 2**53 + 1), ("uint64", 2**64 - 1), ("bool", None)],
+)
+def test_pyarrow_empty_columns_preserve_nullable_index(
+    tmp_path, dataset, multi, dtype, label
+):
+    index = cudf.Index([label, None], dtype=dtype, name="row")
+    rows = (
+        cudf.MultiIndex.from_arrays([index, ["a", "b"]], names=["row", "key"])
+        if multi
+        else index
+    )
+    frame = cudf.DataFrame(index=rows)
+    path = tmp_path / "output"
+    options = {"basename_template": "part-{i}.parquet"} if dataset else {}
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame.to_parquet(path, engine="pyarrow", **options)
+    stored = pq.read_table(path).column("row")
+    assert stored.type == pa.from_numpy_dtype(dtype)
+    assert stored.to_pylist() == [label, None]
+
+
+@pytest.mark.parametrize("dataset", [False, True])
+def test_pyarrow_empty_columns_conflicting_filesystem_options(
+    tmp_path, dataset
+):
+    import fsspec
+
+    destination = tmp_path / "output"
+    options = {"basename_template": "part-{i}.parquet"} if dataset else {}
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(
+            ValueError,
+            match=r"^Cannot combine filesystem and storage_options$",
+        ),
+    ):
+        cudf.DataFrame().to_parquet(
+            destination,
+            engine="pyarrow",
+            filesystem=fsspec.filesystem("file"),
+            storage_options={"token": "dummy"},
+            **options,
+        )
+    assert not destination.exists()
+
+
+def test_pyarrow_empty_columns_dataset_options_on_remote_filesystem(tmp_path):
+    import fsspec
+
+    path = f"/{tmp_path.name}/dataset"
+    frame = pd.DataFrame(index=pd.RangeIndex(1, 5, 2, name="row"))
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(frame).to_parquet(
+            f"memory://{path}",
+            engine="pyarrow",
+            basename_template="part-{i}.parquet",
+            storage_options={},
+        )
+    fs = fsspec.filesystem("memory")
+    assert fs.isfile(f"{path}/part-0.parquet")
+    pd.testing.assert_frame_equal(
+        pq.read_table(path, filesystem=fs).to_pandas(), frame
+    )
+
+
+@pytest.mark.parametrize("chained", [False, True])
+@pytest.mark.parametrize(
+    "storage_options", [None, {"skip_instance_cache": True}]
+)
+def test_pyarrow_literal_dataset_root(tmp_path, chained, storage_options):
+    import fsspec
+
+    root = f"/{tmp_path.name}/batch-*"
+    url = f"memory://{root}"
+    if chained:
+        url = f"simplecache::{url}"
+    fs = fsspec.filesystem("memory")
+    for value in [0, 1]:
+        frame = cudf.DataFrame(
+            {"value": [value]}, index=cudf.RangeIndex(10 + value, 11 + value)
+        )
+        frame.to_parquet(
+            url,
+            engine="pyarrow",
+            basename_template=f"batch{value}-{{i}}.parquet",
+            storage_options=storage_options,
+        )
+    assert not fs.exists(root.replace("*", "0"))
+    for value in [0, 1]:
+        with fs.open(f"{root}/batch{value}-0.parquet", "rb") as f:
+            fragment = pq.ParquetFile(f).read().to_pandas()
+        assert fragment.index.tolist() == [10 + value]
+        assert fragment["value"].tolist() == [value]
+
+
+def test_pyarrow_empty_columns_shared_schema_writes_file(tmp_path):
+    path = tmp_path / "empty.parquet"
+    frame = pd.DataFrame(index=pd.RangeIndex(3, name="row"))
+    metadata = []
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(frame).to_parquet(
+            path,
+            engine="pyarrow",
+            index=True,
+            metadata_collector=metadata,
+            schema=pa.schema([("row", pa.int64())]),
+        )
+    assert len(metadata) == 1
+    assert path.is_file()
+    pd.testing.assert_frame_equal(pq.read_table(path).to_pandas(), frame)
+
+
+@pytest.mark.parametrize("buffer", [True, False])
+def test_pyarrow_empty_columns_dataset_option_preserves_file(tmp_path, buffer):
+    destination = BytesIO(b"existing") if buffer else tmp_path / "file.parquet"
+    if not buffer:
+        destination.write_bytes(b"existing")
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(ValueError if buffer else OSError),
+    ):
+        cudf.DataFrame(index=cudf.RangeIndex(3)).to_parquet(
+            destination, engine="pyarrow", basename_template="part-{i}.parquet"
+        )
+    assert (
+        destination.getvalue() if buffer else destination.read_bytes()
+    ) == b"existing"
+
+
+@pytest.mark.parametrize("field", ["row", "__index_level_0__"])
+@pytest.mark.parametrize(
+    "argument", ["partition_cols", "partitioning", "hive"]
+)
+def test_pyarrow_rejects_partitioning_all_index_fields(
+    tmp_path, field, argument
+):
+    import pyarrow.dataset as ds
+
+    if argument == "hive":
+        options = {
+            "partitioning": ds.partitioning(
+                pa.schema([(field, pa.int64()), ("absent", pa.int64())]),
+                flavor="hive",
+            )
+        }
+    elif argument == "partitioning":
+        options = {"partitioning": [field], "partitioning_flavor": "hive"}
+    else:
+        options = {"partition_cols": [field]}
+    path = tmp_path / "dataset"
+    old = path / f"{field}=10" / "previous.parquet"
+    old.parent.mkdir(parents=True)
+    pq.write_table(pa.table({"v": [8]}), old)
+    original = old.read_bytes()
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame(index=cudf.RangeIndex(10, 25, 5, name="row"))
+        with pytest.raises(
+            ValueError, match="at least one non-partition field"
+        ):
+            frame.to_parquet(
+                path,
+                engine="pyarrow",
+                existing_data_behavior="delete_matching",
+                **options,
+            )
+        assert list(path.rglob("*.parquet")) == [old]
+        assert old.read_bytes() == original
+        frame.head(0).to_parquet(
+            tmp_path / "empty", engine="pyarrow", **options
+        )
+        assert not list((tmp_path / "empty").rglob("*.parquet"))
+        if argument == "partition_cols":
+            with pytest.raises(KeyError):
+                frame.to_parquet(
+                    tmp_path / "without-index",
+                    engine="pyarrow",
+                    index=False,
+                    **options,
+                )
+            with pytest.raises(KeyError):
+                frame.to_parquet(
+                    tmp_path / "invalid",
+                    engine="pyarrow",
+                    partition_cols=[field, "absent"],
+                )
+
+
+@pytest.mark.parametrize("partition_spec", ["columns", "arrow"])
+def test_pyarrow_empty_columns_write_named_partition(tmp_path, partition_spec):
+    import pyarrow.dataset as ds
+
+    path = tmp_path / "dataset"
+    rows = pd.MultiIndex.from_arrays(
+        [["a", "b"], [1, 2]], names=["group", "row"]
+    )
+    frame = pd.DataFrame(index=rows, columns=pd.Index([], dtype=object))
+    kwargs = (
+        {"partition_cols": ["group"]}
+        if partition_spec == "columns"
+        else {
+            "partitioning": ds.partitioning(
+                pa.schema([("group", pa.string())]), flavor="hive"
+            )
+        }
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(frame).to_parquet(path, engine="pyarrow", **kwargs)
+    assert sum(
+        pq.ParquetFile(fragment).metadata.num_rows
+        for fragment in path.rglob("*.parquet")
+    ) == len(rows)
+    table = pq.read_table(path)
+    assert (
+        sorted(
+            zip(
+                table["group"].to_pylist(),
+                table["row"].to_pylist(),
+                strict=True,
+            )
+        )
+        == rows.tolist()
+    )
+
+
 def test_parquet_pyarrow_engine_native_filesystem(tmp_path):
     from pyarrow import fs as pa_fs
 
@@ -5935,3 +6259,1495 @@ def test_dataset_writer_stale_partition(tmp_path):
     got = cudf.read_parquet(path).sort_values("x").reset_index(drop=True)
     got["centroid"] = got["centroid"].astype(df["centroid"].dtype)
     assert_eq(expect, got)
+
+
+@pytest.mark.parametrize("existing_directory", [True, False])
+def test_pyarrow_index_only_subtree_filesystem_uri(
+    tmp_path, existing_directory
+):
+    child = tmp_path / "output"
+    if existing_directory:
+        child.mkdir()
+    expected = pd.DataFrame(index=pd.Index([3, 8], name="label"))
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(expected).to_parquet(
+            "output", filesystem=tmp_path.as_uri(), engine="pyarrow"
+        )
+    assert child.is_dir() == existing_directory
+    pd.testing.assert_frame_equal(pq.read_table(child).to_pandas(), expected)
+
+
+@pytest.mark.parametrize(
+    "options,exception",
+    [
+        ({"root_path": "unused"}, ValueError),
+        ({"invalid_writer_option": 7}, TypeError),
+        ({"compression": "not_a_codec"}, pa.ArrowException),
+    ],
+)
+def test_pyarrow_index_only_preserves_file_on_invalid_setup(
+    tmp_path, options, exception
+):
+    destination = tmp_path / "data.parquet"
+    destination.write_bytes(b"existing file")
+    frame = cudf.DataFrame(index=cudf.Index([10, 20], name="row"))
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(exception),
+    ):
+        frame.to_parquet(destination, engine="pyarrow", **options)
+    assert destination.read_bytes() == b"existing file"
+
+
+@pytest.mark.parametrize("name", ["data", "__index_level_0__"])
+@pytest.mark.parametrize("compatible", [False, True])
+def test_pyarrow_ordinary_dataset_keeps_range_index_in_metadata(
+    tmp_path, name, compatible
+):
+    frame = pd.DataFrame({name: [12, 13]}, index=pd.RangeIndex(5, 9, 2))
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        cudf.from_pandas(frame).to_parquet(tmp_path, engine="pyarrow")
+    table = pq.read_table(tmp_path)
+    assert table.column_names == [name]
+    pd.testing.assert_frame_equal(table.to_pandas(), frame)
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("index", [None, True])
+def test_filtered_pyarrow_range_index(tmp_path, low_memory, index):
+    frame = pd.DataFrame(
+        {"value": [0, 1, 2]}, index=pd.RangeIndex(10, 16, 2, name="rows")
+    )
+    cudf.from_pandas(frame).to_parquet(
+        tmp_path, engine="pyarrow", index=index, row_group_size=1
+    )
+    (fragment,) = tmp_path.glob("*.parquet")
+    filters = [("value", ">", 0)]
+    expected = frame.iloc[1:]
+    if index is None:
+        expected = expected.reset_index(drop=True)
+    pd.testing.assert_frame_equal(
+        pd.read_parquet(fragment, filters=filters), expected
+    )
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(
+            fragment, filters=filters, categorical_partitions=None
+        )
+    pd.testing.assert_frame_equal(result.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("selection", [slice(None), slice(1, 3)])
+def test_read_single_fragment_low_memory_range_index(tmp_path, selection):
+    frame = pd.DataFrame(
+        {"value": [8, 9, 10, 11]},
+        index=pd.RangeIndex(22, 10, -3, name="rows"),
+    )
+    cudf.from_pandas(frame).to_parquet(
+        tmp_path, engine="pyarrow", row_group_size=1
+    )
+    (fragment,) = tmp_path.glob("*.parquet")
+    kwargs = {} if selection.start is None else {"skip_rows": 1, "nrows": 2}
+    with cudf.option_context("io.parquet.low_memory", True):
+        result = cudf.read_parquet(fragment, _chunk_read_limit=1, **kwargs)
+    pd.testing.assert_frame_equal(result.to_pandas(), frame.iloc[selection])
+
+
+@pytest.mark.parametrize("index_name", [None, "rows"])
+def test_pyarrow_native_index_only_dataset(tmp_path, index_name):
+    expected = pd.DataFrame(index=pd.RangeIndex(3, name=index_name))
+    with cudf.option_context("mode.pandas_compatible", False):
+        cudf.from_pandas(expected).to_parquet(tmp_path, engine="pyarrow")
+    table = pq.read_table(tmp_path)
+    assert table.num_rows == 3
+    pd.testing.assert_frame_equal(table.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("index", [None, True])
+@pytest.mark.parametrize("name", [None, "rows"])
+@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("physical", [False, True])
+def test_pyarrow_index_only_range_append_keeps_layout(
+    tmp_path, index, name, compatible, physical
+):
+    first = cudf.DataFrame(
+        {"v": [3, 4]}, index=cudf.RangeIndex(10, 14, 2, name=name)
+    )
+    first.to_parquet(
+        tmp_path,
+        engine="pyarrow",
+        index=True if physical else None,
+        basename_template="a-{i}.parquet",
+    )
+    old = tmp_path / "a-0.parquet"
+    before = old.read_bytes()
+    options = {
+        "engine": "pyarrow",
+        "index": index,
+        "basename_template": "b-{i}.parquet",
+    }
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        incoming = cudf.DataFrame(index=cudf.RangeIndex(21, 25, 2, name=name))
+        if physical:
+            incoming.to_parquet(tmp_path, **options)
+            field = "__index_level_0__"
+            assert pq.read_table(tmp_path, columns=[field]).column(
+                field
+            ).to_pylist() == [10, 12, 21, 23]
+        else:
+            with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+                incoming.to_parquet(tmp_path, **options)
+            # Arrow emits no fragment when the incoming index is empty.
+            incoming.iloc[:0].to_parquet(tmp_path, **options)
+            assert list(tmp_path.iterdir()) == [old]
+    assert old.read_bytes() == before
+
+
+@pytest.mark.parametrize("use_physical_name", [False, True])
+@pytest.mark.parametrize("name", [None, "row"])
+def test_pyarrow_partitioned_append_uses_ordinary_index_field(
+    tmp_path, name, use_physical_name
+):
+    import pyarrow.dataset as ds
+
+    field = "index" if name is None else name
+    key = field if use_physical_name else "__index_level_0__"
+    partitioning = ds.partitioning(pa.schema([(key, pa.int64())]))
+    partition = tmp_path / "7"
+    options = {"engine": "pyarrow", "basename_template": "part-{i}.parquet"}
+    old = cudf.DataFrame({"v": [1]}, index=cudf.RangeIndex(10, 11))
+    old.to_parquet(partition, **options)
+    part = partition / "part-0.parquet"
+    original = part.read_bytes()
+    new = cudf.DataFrame({"v": [8]}, index=cudf.Index([7], name=name))
+    if use_physical_name:
+        new.to_parquet(tmp_path, partitioning=partitioning, **options)
+        assert pq.ParquetFile(part).read()["v"].to_pylist() == [8]
+    else:
+        with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+            new.to_parquet(tmp_path, partitioning=partitioning, **options)
+        assert part.read_bytes() == original
+    assert list(tmp_path.rglob("*.parquet")) == [part]
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("key", ["__index_level_0__", "index"])
+def test_pyarrow_unnamed_index_only_partition_field(tmp_path, compatible, key):
+    import pyarrow.dataset as ds
+
+    field = "__index_level_0__" if compatible else "index"
+    partitioning = ds.partitioning(pa.schema([(key, pa.int64())]))
+    partition = tmp_path / "7"
+    first = cudf.DataFrame({"v": [1]}, index=cudf.RangeIndex(10, 11))
+    options = {"engine": "pyarrow", "basename_template": "part-{i}.parquet"}
+    first.to_parquet(partition, **options)
+    incoming = cudf.DataFrame(index=cudf.Index([7]))
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        if key != field:
+            (file,) = partition.glob("*.parquet")
+            before = file.read_bytes()
+            with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+                incoming.to_parquet(
+                    tmp_path, partitioning=partitioning, **options
+                )
+            assert list(tmp_path.rglob("*.parquet")) == [file]
+            assert file.read_bytes() == before
+            return
+        if compatible:
+            (file,) = partition.glob("*.parquet")
+            before = file.read_bytes()
+            with pytest.raises(
+                ValueError, match="at least one non-partition field"
+            ):
+                incoming.to_parquet(
+                    tmp_path, partitioning=partitioning, **options
+                )
+            assert file.read_bytes() == before
+            return
+        incoming.to_parquet(tmp_path, partitioning=partitioning, **options)
+    (file,) = tmp_path.rglob("*.parquet")
+    assert file == partition / "part-0.parquet"
+    assert pq.read_schema(file).pandas_metadata["index_columns"] == [field]
+
+
+@pytest.mark.parametrize("spec", ["columns", "arrow", "tuple"])
+@pytest.mark.parametrize("data_key", [False, True])
+def test_pyarrow_dataset_partitions_by_generated_index_field(
+    tmp_path, spec, data_key
+):
+    import pyarrow.dataset as ds
+
+    key = "__index_level_0__"
+    frame = pd.DataFrame({"value": [42, 43]}, index=pd.RangeIndex(5, 9, 2))
+    if data_key:
+        frame[key] = [10, 11]
+    if spec == "columns":
+        kwargs = {"partition_cols": [key]}
+    elif spec == "tuple":
+        kwargs = {"partitioning": (key,), "partitioning_flavor": "hive"}
+    else:
+        kwargs = {
+            "partitioning": ds.partitioning(
+                pa.schema([(key, pa.int64())]), flavor="hive"
+            )
+        }
+    storage = tmp_path / "actual"
+    cudf.from_pandas(frame).to_parquet(storage, engine="pyarrow", **kwargs)
+    values_by_partition = {}
+    for part in storage.glob(f"{key}=*/*.parquet"):
+        values = pq.ParquetFile(part).read(columns=["value"])["value"]
+        values_by_partition.setdefault(part.parent.name, []).extend(
+            values.to_pylist()
+        )
+    expected_keys = frame[key] if data_key else frame.index
+    assert values_by_partition == {
+        f"{key}={label}": [value]
+        for label, value in zip(expected_keys, frame["value"], strict=True)
+    }
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize(
+    "writer_options", [{}, {"basename_template": "new-{i}.parquet"}]
+)
+@pytest.mark.parametrize("backend", ["local", "fsspec"])
+def test_pyarrow_append_named_range_index_keeps_physical_field(
+    tmp_path, legacy, writer_options, backend
+):
+    import fsspec
+
+    path = str(tmp_path / "append")
+    fs = fsspec.filesystem("memory" if backend == "fsspec" else "file")
+    old = pd.DataFrame(index=pd.RangeIndex(1, 4, name="rows"))
+    new = pd.DataFrame(index=pd.RangeIndex(4, 7, name="rows"))
+    # Recreate either layout previously emitted by cuDF and pandas.
+    old_table = (
+        cudf.from_pandas(old).to_arrow(preserve_index=True)
+        if legacy
+        else pa.Table.from_pandas(old, preserve_index=True)
+    )
+    pq.write_to_dataset(old_table, path, filesystem=fs)
+    files_before = set(fs.glob(path + "/*.parquet"))
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(new).to_parquet(
+            path, engine="pyarrow", filesystem=fs, **writer_options
+        )
+    files_after = set(fs.glob(path + "/*.parquet"))
+    if "basename_template" in writer_options:
+        assert files_after - files_before == {path + "/new-0.parquet"}
+    (field,) = old_table.column_names
+    for name in files_after:
+        assert pq.read_schema(name, filesystem=fs).names == [field]
+    table = pq.read_table(path, columns=[field], filesystem=fs)
+    assert sorted(table.column(field).to_pylist()) == list(range(1, 7))
+    assert table.to_pandas().index.name == "rows"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("dtype", ["int64", "Int8", "str"])
+def test_empty_frame_append_preserves_unnamed_index_field(
+    tmp_path, legacy, dtype
+):
+    values = ["a", "b", "c", "d"] if dtype == "str" else [7, 11, 19, 3]
+    if dtype == "Int8":
+        values[1] = None
+    index = pd.Index(values, dtype=dtype)
+    old = pd.DataFrame(index=index[:2])
+    table = (
+        cudf.from_pandas(old).to_arrow(preserve_index=True)
+        if legacy
+        else pa.Table.from_pandas(old, preserve_index=True)
+    )
+    pq.write_to_dataset(table, tmp_path, basename_template="a-{i}.parquet")
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(pd.DataFrame(index=index[2:])).to_parquet(
+            tmp_path, engine="pyarrow", basename_template="b-{i}.parquet"
+        )
+    old_part, new_part = sorted(tmp_path.glob("*.parquet"))
+    appended = pq.ParquetFile(new_part).read()
+    assert appended.schema.names == pq.read_schema(old_part).names
+    assert (
+        appended.schema.pandas_metadata["index_columns"] == table.column_names
+    )
+    assert appended.to_pandas().index.tolist() == values[2:]
+    result = pq.read_table([old_part, new_part])
+    assert result.column(0).type == table.column(0).type
+    assert result.column(0).to_pylist() == values
+    assert result.schema.pandas_metadata["index_columns"] == table.column_names
+    assert result.to_pandas().index.name is None
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_pyarrow_explicit_range_index_physical_projection(
+    tmp_path, compatible
+):
+    frame = cudf.DataFrame(
+        {"value": [10, 11]}, index=cudf.RangeIndex(2, 6, 2, name="rows")
+    )
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        frame.to_parquet(tmp_path, engine="pyarrow", index=True)
+    field = "__index_level_0__"
+    assert pq.read_table(tmp_path, columns=[field]).column(
+        field
+    ).to_pylist() == [2, 4]
+
+
+def test_pyarrow_named_range_index_append_with_explicit_schema(tmp_path):
+    field = "__index_level_0__"
+    first = cudf.DataFrame(index=cudf.RangeIndex(3, name="rows"))
+    pq.write_to_dataset(first.to_arrow(preserve_index=True), tmp_path)
+    second = cudf.DataFrame(index=cudf.RangeIndex(3, 6, name="rows"))
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pytest.raises(ValueError, match="existing RangeIndex field"):
+            second.to_parquet(
+                tmp_path,
+                engine="pyarrow",
+                schema=pa.schema([("rows", pa.int64())]),
+            )
+        assert len(list(tmp_path.glob("*.parquet"))) == 1
+        second.to_parquet(
+            tmp_path, engine="pyarrow", schema=pa.schema([(field, pa.int64())])
+        )
+    table = pq.read_table(tmp_path)
+    assert sorted(table.column(field).to_pylist()) == list(range(6))
+    assert table.to_pandas().index.name == "rows"
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("physical", ["legacy", "named"])
+@pytest.mark.parametrize("backend", ["local", "fsspec"])
+def test_pyarrow_append_data_keeps_physical_range_index(
+    tmp_path, compatible, physical, backend
+):
+    import fsspec
+
+    path = str(tmp_path / "append")
+    fs = fsspec.filesystem("memory" if backend == "fsspec" else "file")
+    old = pd.DataFrame(
+        {"value": [10, 20, 30]}, index=pd.RangeIndex(1, 4, name="rows")
+    )
+    new = pd.DataFrame(
+        {"value": [40, 50, 60]}, index=pd.RangeIndex(4, 7, name="rows")
+    )
+    old_table = (
+        cudf.from_pandas(old).to_arrow(preserve_index=True)
+        if physical == "legacy"
+        else pa.Table.from_pandas(old, preserve_index=True)
+    )
+    pq.write_to_dataset(old_table, path, filesystem=fs)
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        cudf.from_pandas(new).to_parquet(path, engine="pyarrow", filesystem=fs)
+    field = "__index_level_0__" if physical == "legacy" else "rows"
+    table = pq.read_table(path, columns=["value", field], filesystem=fs)
+    pd.testing.assert_frame_equal(
+        table.to_pandas().sort_index(), pd.concat([old, new])
+    )
+    assert sorted(table.column(field).to_pylist()) == list(range(1, 7))
+
+
+def test_pyarrow_append_requires_readable_existing_schema(
+    tmp_path, monkeypatch
+):
+    old = cudf.DataFrame(
+        {"value": [10, 20]}, index=cudf.RangeIndex(1, 3, name="rows")
+    )
+    old.to_parquet(tmp_path, engine="pyarrow", index=True)
+    parts = {part: part.read_bytes() for part in tmp_path.iterdir()}
+
+    def deny_schema_read(*args, **kwargs):
+        raise PermissionError("Cannot read the Parquet schema")
+
+    monkeypatch.setattr(pq, "read_schema", deny_schema_read)
+    with pytest.raises(
+        PermissionError, match="Cannot read the Parquet schema"
+    ):
+        old.to_parquet(tmp_path, engine="pyarrow")
+    assert {part: part.read_bytes() for part in tmp_path.iterdir()} == parts
+
+
+@pytest.mark.parametrize("compatible", [True, False])
+@pytest.mark.parametrize("shape", ["partition", "split_files"])
+@pytest.mark.parametrize("collides", [False, True])
+@pytest.mark.parametrize("index", [None, True, False])
+def test_pyarrow_split_range_index_preserves_fragment_row_labels(
+    tmp_path, compatible, shape, collides, index
+):
+    frame = pd.DataFrame(
+        {"key": ["a", "b", "a", "b"], "value": [1, 2, 3, 4]},
+        index=pd.RangeIndex(10, 18, 2, name="rows"),
+    )
+    if collides:
+        frame["__index_level_0__"] = [70, 71, 72, 73]
+    options = (
+        {"partition_cols": ["key"]}
+        if shape == "partition"
+        else {"max_rows_per_file": 2, "row_group_size": 2}
+    )
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        cudf.from_pandas(frame).to_parquet(
+            tmp_path, engine="pyarrow", index=index, **options
+        )
+    parts = list(tmp_path.rglob("*.parquet"))
+    assert len(parts) == 2
+    recovered = pd.concat(
+        [pq.ParquetFile(part).read().to_pandas() for part in parts]
+    ).sort_index()
+    expected = frame.drop(columns="key") if shape == "partition" else frame
+    if index is False:
+        assert recovered.index.name is None
+        recovered = recovered.sort_values("value").reset_index(drop=True)
+        expected = expected.reset_index(drop=True)
+    pd.testing.assert_frame_equal(recovered, expected)
+
+
+def test_pyarrow_partition_append_rejects_data_using_existing_index_field(
+    tmp_path,
+):
+    key = "__index_level_0__"
+    first = cudf.DataFrame(
+        {"part": ["a", "a"], "value": [0, 1]},
+        index=cudf.RangeIndex(10, 12, name="rows"),
+    )
+    pq.write_to_dataset(
+        first.to_arrow(True), tmp_path, partition_cols=["part"]
+    )
+    before = list(tmp_path.rglob("*.parquet"))
+    second = cudf.DataFrame(
+        {"part": ["a", "a"], "value": [2, 3], key: [102, 103]},
+        index=cudf.RangeIndex(12, 14, name="rows"),
+    )
+    with pytest.raises(
+        ValueError, match="conflicts with the existing Parquet index"
+    ):
+        second.to_parquet(tmp_path, engine="pyarrow", partition_cols=["part"])
+    assert list(tmp_path.rglob("*.parquet")) == before
+    assert pq.ParquetFile(before[0]).read().to_pandas().index.tolist() == [
+        10,
+        11,
+    ]
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("selection", ["all", "window", "row_groups"])
+@pytest.mark.parametrize("columns", [None, []])
+def test_read_multiple_parquet_range_indexes(
+    tmp_path, low_memory, selection, columns
+):
+    first = pd.DataFrame(
+        {"value": [1, 2, 3]}, index=pd.RangeIndex(10, 16, 2, name="rows")
+    )
+    second = pd.DataFrame(
+        {"value": [4, 5]}, index=pd.RangeIndex(30, 26, -2, name="rows")
+    )
+    for label, frame in (("a", first), ("b", second)):
+        cudf.from_pandas(frame).to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            basename_template=label + "-{i}.parquet",
+            row_group_size=1,
+        )
+    expected = pd.concat([first, second])
+    kwargs = {}
+    if selection == "window":
+        kwargs = {"skip_rows": 2, "nrows": 2}
+        expected = expected.iloc[2:4]
+    elif selection == "row_groups":
+        kwargs = {"row_groups": [[2, 0], [1]]}
+        expected = expected.iloc[[2, 0, 4]]
+    if low_memory:
+        kwargs["_chunk_read_limit"] = 1
+    if columns is not None:
+        expected = expected[columns]
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(
+            sorted(tmp_path.glob("*.parquet")), columns=columns, **kwargs
+        )
+    assert result.shape == expected.shape
+    pd.testing.assert_index_equal(
+        result.index.to_pandas(), expected.index, exact="equiv"
+    )
+    if columns is None:
+        pd.testing.assert_frame_equal(result.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_cudf_pyarrow_dataset_empty_projection(tmp_path, low_memory):
+    frame = pd.DataFrame(
+        {"value": [1, 2, 3]}, index=pd.RangeIndex(10, 16, 2, name="rows")
+    )
+    cudf.from_pandas(frame).to_parquet(
+        tmp_path, engine="pyarrow", basename_template="part-{i}.parquet"
+    )
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(tmp_path, columns=[])
+    assert result.shape == (3, 0)
+    pd.testing.assert_index_equal(result.index.to_pandas(), frame.index)
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("window", [False, True])
+@pytest.mark.parametrize("columns", [None, []])
+def test_read_one_fragment_ignores_copied_full_range(
+    tmp_path, low_memory, window, columns
+):
+    frame = pd.DataFrame(
+        {"value": [0, 1, 2, 3]}, index=pd.RangeIndex(10, 14, name="rows")
+    )
+    path = tmp_path / "fragment.parquet"
+    pq.write_table(pa.Table.from_pandas(frame).slice(2, 2), path)
+    expected = pd.read_parquet(path)
+    if columns == []:
+        expected = expected[[]]
+    kwargs = {}
+    if window:
+        kwargs = {"skip_rows": 1, "nrows": 1}
+        expected = expected.iloc[1:]
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(path, columns=columns, **kwargs)
+    if columns == []:
+        if PYARROW_GE_26:
+            assert result.shape == expected.shape
+            pd.testing.assert_index_equal(
+                result.index.to_pandas(), expected.index
+            )
+        else:
+            assert result.shape == (0, 0)
+    else:
+        pd.testing.assert_frame_equal(result.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_read_dataset_ignores_copied_full_range_metadata(tmp_path, low_memory):
+    frame = pd.DataFrame(
+        {"value": [0, 1, 2, 3]}, index=pd.RangeIndex(10, 14, name="rows")
+    )
+    table = pa.Table.from_pandas(frame)
+    paths = [tmp_path / "a.parquet", tmp_path / "b.parquet"]
+    pq.write_table(table.slice(0, 2), paths[0])
+    pq.write_table(table.slice(2, 2), paths[1])
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(paths)
+    pd.testing.assert_frame_equal(
+        result.to_pandas(), frame.reset_index(drop=True)
+    )
+
+
+@pytest.mark.parametrize("backend", ["local", "memory"])
+@pytest.mark.parametrize(
+    "callback", [None, "file_visitor", "metadata_collector"]
+)
+@pytest.mark.parametrize("template", [None, "b-{i}.parquet"])
+def test_pyarrow_split_append_preserves_metadata_range(
+    tmp_path, backend, callback, template
+):
+    import fsspec
+
+    path = str(tmp_path / "append")
+    fs = fsspec.filesystem(backend if backend == "memory" else "file")
+    first = pd.DataFrame(
+        {"v": [1, 2]}, index=pd.RangeIndex(10, 14, 2, name="rows")
+    )
+    second = pd.DataFrame(
+        {"v": [3, 4, 5]}, index=pd.RangeIndex(30, 24, -2, name="rows")
+    )
+    cudf.from_pandas(first).to_parquet(
+        path,
+        filesystem=fs,
+        engine="pyarrow",
+        basename_template="a-{i}.parquet",
+    )
+    observed = []
+    kwargs = {"basename_template": template}
+    if callback == "file_visitor":
+        kwargs["schema"] = pa.schema(
+            [("v", pa.int64())], metadata={b"custom": b"yes"}
+        )
+    if callback:
+        kwargs[callback] = (
+            observed.append if callback == "file_visitor" else observed
+        )
+    cudf.from_pandas(second).to_parquet(
+        path,
+        filesystem=fs,
+        engine="pyarrow",
+        max_rows_per_file=2,
+        row_group_size=1,
+        **kwargs,
+    )
+    paths = fs.glob(path + "/*.parquet")
+    assert len(paths) == 3
+    if template:
+        assert {p.rsplit("/", 1)[-1] for p in paths} == {
+            "a-0.parquet",
+            "b-0.parquet",
+            "b-1.parquet",
+        }
+    appended = sorted(p for p in paths if not p.endswith("/a-0.parquet"))
+    assert appended[0].rsplit("-0.parquet", 1)[0] + "-1.parquet" == appended[1]
+    assert [
+        pq.ParquetFile(p, filesystem=fs).read().to_pandas().index.tolist()
+        for p in appended
+    ] == [[30, 28], [26]]
+    if callback:
+        assert len(observed) == 2
+        if callback == "file_visitor":
+            assert all(fs.size(part.path) == part.size for part in observed)
+            observed = [part.metadata for part in observed]
+        assert {
+            path + "/" + meta.row_group(0).column(0).file_path
+            for meta in observed
+        } == set(paths) - {path + "/a-0.parquet"}
+    for part in paths:
+        schema = pq.read_schema(part, filesystem=fs)
+        if callback == "file_visitor" and not part.endswith("/a-0.parquet"):
+            assert schema.metadata[b"custom"] == b"yes"
+        assert schema.names == ["v"]
+        assert schema.pandas_metadata["index_columns"][0]["kind"] == "range"
+    result = (
+        cudf.read_parquet(paths, filesystem=fs).to_pandas().sort_values("v")
+    )
+    pd.testing.assert_frame_equal(result, pd.concat([first, second]))
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"index": True}, {"partition_cols": ["v"]}]
+)
+def test_pyarrow_append_rejects_incompatible_metadata_range_layout(
+    tmp_path, kwargs
+):
+    frame = cudf.DataFrame({"v": [1, 2]}, index=cudf.RangeIndex(10, 14, 2))
+    frame.to_parquet(tmp_path, engine="pyarrow")
+    original = {p: p.read_bytes() for p in tmp_path.glob("*.parquet")}
+    with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+        frame.to_parquet(tmp_path, engine="pyarrow", **kwargs)
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*.parquet")} == original
+
+
+@pytest.mark.parametrize("arrow_seed", [False, True])
+@pytest.mark.parametrize("reverse_names", [False, True])
+def test_pyarrow_range_appends_after_omitting_index(
+    tmp_path, arrow_seed, reverse_names
+):
+    names = ["z", "b", "a"] if reverse_names else ["a", "b", "z"]
+    original = pd.DataFrame({"v": [1, 2]})
+    first = tmp_path / f"{names[0]}-0.parquet"
+    if arrow_seed:
+        pq.write_table(pa.table({"v": original["v"]}), first)
+    else:
+        cudf.from_pandas(original).to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            index=False,
+            basename_template=f"{names[0]}-{{i}}.parquet",
+        )
+    expected = [original]
+    for ordinal, name in enumerate(names[1:], 1):
+        frame = pd.DataFrame(
+            {"v": [2 * ordinal + 1, 2 * ordinal + 2]},
+            index=pd.RangeIndex(
+                10 * ordinal, 10 * ordinal + 4, 2, name="rows"
+            ),
+        )
+        cudf.from_pandas(frame).to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            basename_template=f"{name}-{{i}}.parquet",
+        )
+        path = tmp_path / f"{name}-0.parquet"
+        pd.testing.assert_frame_equal(pq.read_table(path).to_pandas(), frame)
+        assert pq.read_schema(path).names == ["v"]
+        expected.append(frame)
+    files = [tmp_path / f"{name}-0.parquet" for name in names]
+    for order in [1, -1]:
+        combined = pd.concat(expected[::order], ignore_index=True)
+        pd.testing.assert_frame_equal(
+            pd.read_parquet(files[::order]), combined
+        )
+        for low_memory in (False, True):
+            with cudf.option_context("io.parquet.low_memory", low_memory):
+                actual = cudf.read_parquet(files[::order])
+                for selection, rows in (
+                    ({}, 6),
+                    ({"skip_rows": 1, "nrows": 3}, 3),
+                    ({"skip_rows": 7}, 0),
+                    ({"row_groups": [[0], [], [0]]}, 4),
+                ):
+                    projected = cudf.read_parquet(
+                        files[::order], columns=[], **selection
+                    )
+                    assert projected.shape == (rows, 0)
+                    pd.testing.assert_index_equal(
+                        projected.index.to_pandas(), pd.RangeIndex(rows)
+                    )
+            pd.testing.assert_frame_equal(actual.to_pandas(), combined)
+
+
+@pytest.mark.parametrize("multiindex", [False, True])
+def test_pyarrow_range_rejects_unmatched_physical_index(tmp_path, multiindex):
+    physical = (
+        pd.MultiIndex.from_tuples([("a", 2), ("b", 3)], names=["tag", "n"])
+        if multiindex
+        else pd.Index([9, 7], name="previous")
+    )
+    original = pd.DataFrame({"v": [0, 1]}, index=physical)
+    path = tmp_path / "original.parquet"
+    original.to_parquet(path)
+    before = path.read_bytes()
+    incoming = cudf.DataFrame(
+        {"v": [2, 3]}, index=cudf.RangeIndex(9, 11, name="new")
+    )
+    with pytest.raises(
+        ValueError, match="incompatible physical Parquet index"
+    ):
+        incoming.to_parquet(tmp_path, engine="pyarrow")
+    assert list(tmp_path.iterdir()) == [path]
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("name", ["b-0.parquet", "b-0.pq", "b.custom"])
+@pytest.mark.parametrize("metadata_range", [False, True])
+def test_pyarrow_physical_append_checks_every_fragment(
+    tmp_path, name, metadata_range
+):
+    original = cudf.DataFrame({"v": [0, 1]}, index=cudf.RangeIndex(10, 14, 2))
+    original.to_parquet(
+        tmp_path,
+        engine="pyarrow",
+        index=False,
+        basename_template="a-{i}.parquet",
+    )
+    kwargs = {"engine": "pyarrow", "basename_template": "b-{i}.parquet"}
+    original.to_parquet(
+        tmp_path, index=None if metadata_range else True, **kwargs
+    )
+    (tmp_path / "b-0.parquet").rename(tmp_path / name)
+    incoming = cudf.DataFrame(
+        {"v": [2, 3]}, index=cudf.Index([20, 22], name="__index_level_0__")
+    )
+    files = {p: p.read_bytes() for p in tmp_path.iterdir()}
+    kwargs["basename_template"] = "c-{i}.parquet"
+    if metadata_range:
+        with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+            incoming.to_parquet(tmp_path, index=True, **kwargs)
+        assert {p: p.read_bytes() for p in tmp_path.iterdir()} == files
+    else:
+        incoming.to_parquet(tmp_path, index=True, **kwargs)
+        assert pq.read_table(tmp_path / "c-0.parquet").column(
+            "__index_level_0__"
+        ).to_pylist() == [20, 22]
+
+
+@pytest.mark.parametrize(
+    "sidecar, contents, corrupt",
+    [
+        ("README.txt", b"dataset description", False),
+        ("empty.txt", b"", False),
+        ("old.parquet", b"broken footer", True),
+        ("old.bin", b"PAR1broken footer", True),
+    ],
+)
+def test_pyarrow_ordinary_append_directory_sidecars(
+    tmp_path, sidecar, contents, corrupt
+):
+    existing = tmp_path / sidecar
+    existing.write_bytes(contents)
+    frame = cudf.DataFrame({"v": [1, 2]}, index=cudf.Index([7, 9], name="row"))
+    kwargs = {"engine": "pyarrow", "basename_template": "new-{i}.parquet"}
+    if corrupt:
+        with pytest.raises(pa.ArrowInvalid):
+            frame.to_parquet(tmp_path, **kwargs)
+        assert list(tmp_path.iterdir()) == [existing]
+    else:
+        frame.to_parquet(tmp_path, **kwargs)
+        assert pq.read_table(tmp_path / "new-0.parquet").column(
+            "row"
+        ).to_pylist() == [7, 9]
+    assert existing.read_bytes() == contents
+
+
+@pytest.mark.parametrize("index", [True, None])
+@pytest.mark.parametrize("kind", ["named", "unnamed", "multi"])
+def test_pyarrow_physical_append_to_metadata_range(tmp_path, kind, index):
+    first = cudf.DataFrame({"v": [0, 1]}, index=cudf.RangeIndex(10, 14, 2))
+    first.to_parquet(
+        tmp_path, engine="pyarrow", basename_template="a-{i}.parquet"
+    )
+    original = tmp_path / "a-0.parquet"
+    before = original.read_bytes()
+    if kind == "multi":
+        rows = cudf.MultiIndex.from_tuples(
+            [("a", 2), ("b", 3)], names=["tag", "n"]
+        )
+    else:
+        rows = cudf.Index(
+            [20, 22], name="__index_level_0__" if kind == "named" else None
+        )
+    appended = cudf.DataFrame({"v": [2, 3]}, index=rows)
+    with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+        appended.to_parquet(tmp_path, engine="pyarrow", index=index)
+    assert list(tmp_path.glob("*.parquet")) == [original]
+    assert original.read_bytes() == before
+
+
+@pytest.mark.parametrize("index", [True, None])
+def test_pyarrow_physical_append_preserves_existing_index(tmp_path, index):
+    first = cudf.DataFrame({"v": [0, 1]}, index=cudf.RangeIndex(10, 14, 2))
+    second = cudf.DataFrame(
+        {"v": [2, 3]}, index=cudf.Index([20, 22], name="__index_level_0__")
+    )
+    first.to_parquet(
+        tmp_path,
+        engine="pyarrow",
+        index=True,
+        basename_template="a-{i}.parquet",
+    )
+    second.to_parquet(
+        tmp_path,
+        engine="pyarrow",
+        index=index,
+        basename_template="b-{i}.parquet",
+    )
+    table = pq.ParquetDataset(tmp_path).read(columns=["__index_level_0__"])
+    assert table.column(0).to_pylist() == [10, 12, 20, 22]
+
+
+@pytest.mark.parametrize("omit_index", [False, True])
+def test_pyarrow_ordinary_index_new_layout(tmp_path, omit_index):
+    first = cudf.DataFrame({"v": [0, 1]}, index=cudf.RangeIndex(10, 14, 2))
+    second = cudf.DataFrame(
+        {"v": [2, 3]}, index=cudf.Index([20, 22], name="labels")
+    )
+    first.to_parquet(
+        tmp_path, engine="pyarrow", basename_template="a-{i}.parquet"
+    )
+    second.to_parquet(
+        tmp_path,
+        engine="pyarrow",
+        index=not omit_index,
+        existing_data_behavior="overwrite_or_ignore"
+        if omit_index
+        else "delete_matching",
+        basename_template="b-{i}.parquet",
+    )
+    old = tmp_path / "a-0.parquet"
+    assert old.exists() == omit_index
+    table = pq.read_table(tmp_path / "b-0.parquet")
+    if omit_index:
+        assert table.column_names == ["v"]
+    else:
+        assert table.column("labels").to_pylist() == [20, 22]
+
+
+@pytest.mark.parametrize("multiindex", [False, True])
+@pytest.mark.parametrize("surviving_partition", [False, True])
+def test_pyarrow_replacing_index_partition(
+    tmp_path, multiindex, surviving_partition
+):
+    first = cudf.DataFrame({"v": [0, 1]}, index=cudf.RangeIndex(10, 14, 2))
+    first.to_parquet(tmp_path / "tag=a", engine="pyarrow")
+    if surviving_partition:
+        first.to_parquet(tmp_path / "tag=b", engine="pyarrow")
+    rows = (
+        cudf.MultiIndex.from_tuples([("a", 7), ("a", 8)], names=["tag", "n"])
+        if multiindex
+        else cudf.Index(["a", "a"], name="tag")
+    )
+    second = cudf.DataFrame({"v": [2, 3]}, index=rows)
+    kwargs = {
+        "engine": "pyarrow",
+        "index": True,
+        "partition_cols": ["tag"],
+        "existing_data_behavior": "delete_matching",
+    }
+    if surviving_partition:
+        files = {p: p.read_bytes() for p in tmp_path.rglob("*.parquet")}
+        with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+            second.to_parquet(tmp_path, **kwargs)
+        assert {
+            p: p.read_bytes() for p in tmp_path.rglob("*.parquet")
+        } == files
+    else:
+        second.to_parquet(tmp_path, **kwargs)
+        assert pq.read_table(tmp_path).column("v").to_pylist() == [2, 3]
+        if multiindex:
+            (fragment,) = (tmp_path / "tag=a").glob("*.parquet")
+            result = pq.ParquetFile(fragment).read().to_pandas()
+            pd.testing.assert_index_equal(
+                result.index, pd.Index([7, 8], name="n")
+            )
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_pyarrow_local_range_dataset_works_without_fsspec(
+    tmp_path, monkeypatch, relative
+):
+    import builtins
+
+    monkeypatch.chdir(tmp_path)
+    path = "data" if relative else str(tmp_path / "data")
+    frame = cudf.DataFrame(
+        {"v": [1, 2]}, index=cudf.RangeIndex(10, 14, 2, name="rows")
+    )
+    append = cudf.DataFrame(
+        {"v": [3, 4, 5, 6]}, index=cudf.RangeIndex(20, 28, 2, name="rows")
+    )
+    original_import = builtins.__import__
+
+    def without_fsspec(name, *args, **kwargs):
+        if name == "fsspec" or name.startswith("fsspec."):
+            raise ModuleNotFoundError(name)
+        return original_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "__import__", without_fsspec)
+        for batch, label in [(frame, "a"), (append, "b")]:
+            batch.to_parquet(
+                path,
+                engine="pyarrow",
+                basename_template=label + "-{i}.parquet",
+                max_rows_per_file=2,
+                row_group_size=2,
+            )
+    parts = sorted((tmp_path / "data").glob("*.parquet"))
+    assert [
+        pq.ParquetFile(p).read().to_pandas().index.tolist() for p in parts
+    ] == [[10, 12], [20, 22], [24, 26]]
+
+
+@pytest.mark.parametrize(
+    "writer", ["cudf", "pyarrow", "cudf_first", "cudf_last"]
+)
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("select", ["all", "window", "groups"])
+def test_parquet_default_range_scope(tmp_path, writer, low_memory, select):
+    for label, values in (("a", [0, 1]), ("b", [2, 3])):
+        batch = pd.DataFrame({"value": values})
+        options = {
+            "basename_template": label + "-{i}.parquet",
+            "row_group_size": 1,
+        }
+        if writer == "cudf" or (writer, label) in {
+            ("cudf_first", "a"),
+            ("cudf_last", "b"),
+        }:
+            cudf.from_pandas(batch).to_parquet(
+                tmp_path, engine="pyarrow", **options
+            )
+        else:
+            pq.write_to_dataset(
+                pa.Table.from_pandas(batch), tmp_path, **options
+            )
+    paths = sorted(tmp_path.glob("*.parquet"))
+    if select == "groups":
+        kwargs = {"row_groups": [[1], [0]]}
+        expected_values = [1, 2]
+        expected_labels = [1, 0]  # Explicit groups use per-file row offsets.
+    elif select == "window":
+        kwargs = {"skip_rows": 1, "nrows": 2}
+        expected_values = [1, 2]
+        expected_labels = [1, 0] if writer in {"cudf", "cudf_last"} else [1, 2]
+    else:
+        kwargs = {}
+        expected_values = [0, 1, 2, 3]
+        expected_labels = (
+            [0, 1, 0, 1]
+            if writer in {"cudf", "cudf_last"}
+            else expected_values
+        )
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(paths, **kwargs).to_pandas()
+    assert result.index.tolist() == expected_labels
+    assert result["value"].tolist() == expected_values
+    assert pq.ParquetDataset(
+        paths
+    ).read_pandas().to_pandas().index.tolist() == [0, 1, 2, 3]
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("external", ["default", "stale"])
+@pytest.mark.parametrize(
+    "selection", ["all", "prefix", "groups", "external_only"]
+)
+def test_parquet_mixed_range_descriptors(
+    tmp_path, low_memory, external, selection
+):
+    marked = tmp_path / "marked"
+    frame = cudf.DataFrame(
+        {"value": [0, 1]}, index=cudf.RangeIndex(10, 14, 2, name="rows")
+    )
+    frame.to_parquet(marked, engine="pyarrow", row_group_size=1)
+    (first,) = marked.glob("*.parquet")
+    second = tmp_path / "external.parquet"
+    source = pd.DataFrame({"value": [2, 3, 4, 5]})
+    if external == "stale":
+        source.index = pd.RangeIndex(20, 28, 2, name="rows")
+    else:
+        source = source.iloc[:2]
+    pq.write_table(
+        pa.Table.from_pandas(source).slice(0, 2), second, row_group_size=1
+    )
+
+    paths = [first, second]
+    kwargs = {}
+    name = None
+    if selection == "all":
+        labels, values = [10, 12, 2, 3], [0, 1, 2, 3]
+    elif selection == "prefix":
+        kwargs["nrows"] = 2
+        labels, values, name = [10, 12], [0, 1], "rows"
+    elif selection == "groups":
+        kwargs["row_groups"] = [[1], [0]]
+        labels, values = [12, 0], [1, 2]
+    else:
+        paths = [second]
+        labels, values = [0, 1], [2, 3]
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(paths, **kwargs).to_pandas()
+    assert result.index.tolist() == labels
+    assert result.index.name == name
+    assert result["value"].tolist() == values
+
+
+@pytest.mark.parametrize("writer", ["cudf", "pyarrow"])
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_parquet_single_fragment_row_groups_range_scope(
+    tmp_path, writer, low_memory
+):
+    batch = pd.DataFrame(
+        {"value": [1, 2, 3, 4]}, index=pd.RangeIndex(22, 10, -3, name="rows")
+    )
+    if writer == "cudf":
+        cudf.from_pandas(batch).to_parquet(
+            tmp_path, engine="pyarrow", row_group_size=1
+        )
+        (path,) = tmp_path.glob("*.parquet")
+    else:
+        path = tmp_path / "external.parquet"
+        batch.to_parquet(path, row_group_size=1)
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(path, row_groups=[1, 3]).to_pandas()
+    assert result.index.tolist() == ([19, 13] if writer == "cudf" else [1, 3])
+    assert result.index.name == ("rows" if writer == "cudf" else None)
+    assert result["value"].tolist() == [2, 4]
+
+
+def test_parquet_row_groups_ignore_a_copied_fragment_range(tmp_path):
+    frame = cudf.DataFrame(
+        {"v": [0, 1, 2, 3]}, index=cudf.RangeIndex(22, 10, -3)
+    )
+    original = tmp_path / "original"
+    frame.to_parquet(original, engine="pyarrow")
+    table = pq.read_table(original)
+    fragment = tmp_path / "slice.parquet"
+    pq.write_table(table.slice(1, 2), fragment, row_group_size=1)
+    result = cudf.read_parquet(fragment, row_groups=[1]).to_pandas()
+    assert result.index.tolist() == [1]
+    assert result["v"].tolist() == [2]
+
+
+@pytest.mark.parametrize(
+    "behavior, partitioned, replaces_root",
+    [
+        ("delete_matching", False, True),
+        ("delete_matching", True, False),
+        ("overwrite_or_ignore", False, False),
+        ("error", False, False),
+    ],
+)
+def test_pyarrow_range_writer_replacing_unreadable_fragments(
+    tmp_path, behavior, partitioned, replaces_root
+):
+    original = tmp_path / "old.parquet"
+    original.write_bytes(b"invalid footer")
+    frame = cudf.DataFrame(
+        {"v": [0, 1]}, index=cudf.RangeIndex(10, 14, 2, name="rows")
+    )
+    kwargs = {"engine": "pyarrow", "existing_data_behavior": behavior}
+    if partitioned:
+        kwargs["partition_cols"] = ["v"]
+    if replaces_root:
+        frame.to_parquet(tmp_path, **kwargs)
+        assert not original.exists()
+        pd.testing.assert_frame_equal(
+            pq.read_table(tmp_path).to_pandas(), frame.to_pandas()
+        )
+    else:
+        with pytest.raises(pa.ArrowInvalid):
+            frame.to_parquet(tmp_path, **kwargs)
+        assert list(tmp_path.rglob("*.parquet")) == [original]
+        assert original.read_bytes() == b"invalid footer"
+
+
+@pytest.mark.parametrize("flavor", [None, "hive", "filename"])
+@pytest.mark.parametrize(
+    "basename", ["part-0", "part-1", "part-2", "part-01", "other"]
+)
+def test_pyarrow_overwrite_matching_basename(tmp_path, flavor, basename):
+    import pyarrow.dataset as ds
+
+    directory = tmp_path / "region=a" if flavor == "hive" else tmp_path
+    directory.mkdir(exist_ok=True)
+    prefix = "a_" if flavor == "filename" else ""
+    old = directory / f"{prefix}{basename}.parquet"
+    pd.DataFrame({"v": [0]}, index=pd.RangeIndex(10, 12, 2)).to_parquet(old)
+    original = old.read_bytes()
+    data = {"v": [2, 3, 5]}
+    if flavor:
+        data["region"] = ["a", "a", "a"]
+    frame = cudf.DataFrame(data, index=cudf.Index([11, 13, 17], name="labels"))
+    options = {
+        "engine": "pyarrow",
+        "index": True,
+        "basename_template": "part-{i}.parquet",
+        "existing_data_behavior": "overwrite_or_ignore",
+        "max_rows_per_file": 2,
+        "row_group_size": 2,
+    }
+    if flavor:
+        options["partitioning"] = ds.partitioning(
+            pa.schema([("region", pa.string())]), flavor=flavor
+        )
+    if basename in {"part-0", "part-1"}:
+        frame.to_parquet(tmp_path, **options)
+        result = (
+            pq.read_table(directory, partitioning=None)
+            .to_pandas()
+            .sort_index()
+        )
+        expected = pd.DataFrame(
+            {"v": [2, 3, 5]}, index=pd.Index([11, 13, 17], name="labels")
+        )
+        pd.testing.assert_frame_equal(result, expected)
+    else:
+        with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+            frame.to_parquet(tmp_path, **options)
+        assert {part: part.read_bytes() for part in directory.iterdir()} == {
+            old: original
+        }
+
+
+@pytest.mark.parametrize(
+    "key, old_directory, survivor_field, replaces",
+    [
+        ("row", "7", None, False),
+        ("__index_level_0__", "7", None, True),
+        ("row", "", "row", False),
+        ("row", "", "__index_level_0__", True),
+    ],
+)
+def test_pyarrow_partition_replacement_uses_physical_range_field(
+    tmp_path, key, old_directory, survivor_field, replaces
+):
+    import pyarrow.dataset as ds
+
+    seed = pd.DataFrame({"v": [1]}, index=pd.RangeIndex(17, 18, name="row"))
+    directory = tmp_path / old_directory
+    directory.mkdir(exist_ok=True)
+    old = directory / "part-0.parquet"
+    pq.write_table(pa.Table.from_pandas(seed), old)
+    if survivor_field is not None:
+        table = (
+            pa.Table.from_pandas(seed, preserve_index=True)
+            if survivor_field == "row"
+            else cudf.from_pandas(seed).to_arrow(preserve_index=True)
+        )
+        pq.write_table(table, tmp_path / "keep.parquet")
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*.parquet")}
+    frame = cudf.DataFrame({"v": [2]}, index=cudf.RangeIndex(7, 8, name="row"))
+    options = {
+        "engine": "pyarrow",
+        "partitioning": ds.partitioning(pa.schema([(key, pa.int64())])),
+        "basename_template": "part-{i}.parquet",
+    }
+    if replaces:
+        frame.to_parquet(tmp_path, **options)
+        assert pq.ParquetFile(old).read()["v"].to_pylist() == [2]
+        assert set(tmp_path.rglob("*.parquet")) == before.keys()
+    else:
+        with pytest.raises(
+            ValueError,
+            match=r"metadata-only RangeIndex|incompatible index layouts",
+        ):
+            frame.to_parquet(tmp_path, **options)
+        assert {
+            p: p.read_bytes() for p in tmp_path.rglob("*.parquet")
+        } == before
+
+
+def test_pyarrow_filename_partition_without_matching_fields(tmp_path):
+    import pyarrow.dataset as ds
+
+    old = tmp_path / "part-0.parquet"
+    pd.DataFrame({"v": [0]}, index=pd.RangeIndex(10, 12, 2)).to_parquet(old)
+    original = old.read_bytes()
+    frame = cudf.DataFrame({"v": [1]}, index=cudf.Index([7], name="row"))
+    partitioning = ds.partitioning(
+        pa.schema([("absent", pa.int64())]), flavor="filename"
+    )
+    with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+        frame.to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            index=True,
+            partitioning=partitioning,
+            basename_template="part-{i}.parquet",
+        )
+    assert list(tmp_path.iterdir()) == [old]
+    assert old.read_bytes() == original
+
+
+@pytest.mark.parametrize("directory", ["region=b", "region=missing"])
+def test_pyarrow_overwrite_keeps_unwritten_partition_file(tmp_path, directory):
+    location = tmp_path / directory
+    location.mkdir()
+    old = location / "part-1.parquet"
+    pd.DataFrame({"v": [0]}, index=pd.RangeIndex(10, 12, 2)).to_parquet(old)
+    original = old.read_bytes()
+    frame = cudf.DataFrame(
+        {"region": ["a", "a", "a", "b"], "v": [1, 2, 3, 4]},
+        index=cudf.Index([11, 13, 17, 19], name="labels"),
+    )
+    with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+        frame.to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            partition_cols=["region"],
+            basename_template="part-{i}.parquet",
+            max_rows_per_file=2,
+            row_group_size=2,
+        )
+    assert {
+        part: part.read_bytes() for part in tmp_path.rglob("*.parquet")
+    } == {old: original}
+
+
+@pytest.mark.parametrize("physical_index", [False, True])
+def test_pyarrow_range_write_without_directory_creation(
+    tmp_path, physical_index
+):
+    first = cudf.DataFrame({"v": [1, 2]}, index=cudf.RangeIndex(10, 14, 2))
+    second = cudf.DataFrame({"v": [3, 4]}, index=cudf.RangeIndex(20, 24, 2))
+    first.to_parquet(
+        tmp_path, engine="pyarrow", basename_template="a-{i}.parquet"
+    )
+    original = tmp_path / "a-0.parquet"
+    original_contents = original.read_bytes()
+    kwargs = {
+        "engine": "pyarrow",
+        "basename_template": "b-{i}.parquet",
+        "create_dir": False,
+        "existing_data_behavior": "delete_matching",
+    }
+    if physical_index:
+        with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+            second.to_parquet(tmp_path, index=True, **kwargs)
+        assert not (tmp_path / "b-0.parquet").exists()
+    else:
+        second.to_parquet(tmp_path, **kwargs)
+        result = cudf.read_parquet(tmp_path).to_pandas().sort_index()
+        pd.testing.assert_frame_equal(
+            result, pd.concat([first.to_pandas(), second.to_pandas()])
+        )
+    assert original.read_bytes() == original_contents
+
+
+@pytest.mark.parametrize(
+    "fields, survivor, explicit",
+    [
+        (["absent", "tag"], False, True),
+        (["tag", "absent"], True, True),
+        (["absent"], False, True),
+        (["tag", "absent"], False, False),
+    ],
+)
+def test_pyarrow_replace_partition_fields_missing_from_table(
+    tmp_path, fields, survivor, explicit
+):
+    import pyarrow.dataset as ds
+
+    directory = tmp_path / ("tag=b" if survivor else "tag=a")
+    directory.mkdir()
+    old = directory / "old.parquet"
+    pd.DataFrame({"v": [0]}, index=pd.RangeIndex(5, 6)).to_parquet(old)
+    previous = old.read_bytes()
+    frame = cudf.DataFrame(
+        {"tag": ["a"], "v": [4]}, index=cudf.RangeIndex(10, 11)
+    )
+    options = {
+        "engine": "pyarrow",
+        "existing_data_behavior": "delete_matching",
+    }
+    if explicit:
+        options["partitioning"] = ds.partitioning(
+            pa.schema([(field, pa.string()) for field in fields]),
+            flavor="hive",
+        )
+    else:
+        options["partition_cols"] = fields
+    if survivor or not explicit:
+        error = ValueError if survivor else KeyError
+        match = "metadata-only" if survivor else "absent"
+        with pytest.raises(error, match=match):
+            frame.to_parquet(tmp_path, **options)
+        assert old.read_bytes() == previous
+        assert list(tmp_path.rglob("*.parquet")) == [old]
+    else:
+        frame.to_parquet(tmp_path, **options)
+        expected_dir = directory if "tag" in fields else tmp_path
+        (replacement,) = tmp_path.rglob("*.parquet")
+        assert replacement.parent == expected_dir
+        assert not old.exists()
+        assert pq.read_table(replacement, partitioning=None).to_pydict()[
+            "v"
+        ] == [4]
+
+
+@pytest.mark.parametrize(
+    "target", ["part=a%2Fb", "part=other", "part=__HIVE_DEFAULT_PARTITION__"]
+)
+def test_pyarrow_replace_only_matching_partition_footers(tmp_path, target):
+    old = tmp_path / target / "old.parquet"
+    old.parent.mkdir()
+    old.write_bytes(b"unreadable footer")
+    frame = cudf.DataFrame(
+        {"part": ["a/b", None], "v": [1, 2]},
+        index=cudf.RangeIndex(10, 14, 2, name="rows"),
+    )
+    kwargs = {
+        "engine": "pyarrow",
+        "partition_cols": ["part"],
+        "existing_data_behavior": "delete_matching",
+    }
+    if target == "part=other":
+        # A readable surviving file can precede the damaged one.
+        readable = tmp_path / "part=keep" / "valid.parquet"
+        readable.parent.mkdir()
+        pd.DataFrame({"v": [3]}, index=pd.Index([20], name="rows")).to_parquet(
+            readable
+        )
+        original = {part: part.read_bytes() for part in (old, readable)}
+        with pytest.raises(pa.ArrowInvalid):
+            frame.to_parquet(tmp_path, **kwargs)
+        assert {
+            part: part.read_bytes() for part in tmp_path.rglob("*.parquet")
+        } == original
+    else:
+        frame.to_parquet(tmp_path, **kwargs)
+        assert not old.exists()
+        for directory, row, value in (
+            ("part=a%2Fb", 10, 1),
+            ("part=__HIVE_DEFAULT_PARTITION__", 12, 2),
+        ):
+            (fragment,) = (tmp_path / directory).glob("*.parquet")
+            result = pq.ParquetFile(fragment).read().to_pandas()
+            pd.testing.assert_frame_equal(
+                result,
+                pd.DataFrame(
+                    {"v": [value]}, index=pd.Index([row], name="rows")
+                ),
+            )
+
+
+@pytest.mark.parametrize("protocol", ["file", "memory"])
+@pytest.mark.parametrize("hive", [True, False])
+def test_pyarrow_replace_preserves_surviving_partition_layout(
+    tmp_path, hive, protocol
+):
+    import fsspec
+    import pyarrow.dataset as ds
+
+    partitioning = ds.partitioning(
+        pa.schema([("part", pa.string())]),
+        flavor="hive" if hive else None,
+    )
+    fs = fsspec.filesystem(protocol)
+    for part in ("a", "b"):
+        fs.makedirs(str(tmp_path / (f"part={part}" if hive else part)))
+    old_dir = tmp_path / ("part=a" if hive else "a")
+    keep_dir = tmp_path / ("part=b" if hive else "b")
+    fs.pipe(str(old_dir / "old.parquet"), b"unreadable footer")
+    existing = pd.DataFrame(
+        {"v": [3]}, index=pd.RangeIndex(14, 16, 2, name="rows")
+    )
+    existing.to_parquet(
+        str(keep_dir / "keep.parquet"), index=True, filesystem=fs
+    )
+    incoming = cudf.DataFrame(
+        {"part": ["a", "a"], "v": [1, 2]},
+        index=cudf.RangeIndex(10, 14, 2, name="rows"),
+    )
+    incoming.to_parquet(
+        tmp_path,
+        engine="pyarrow",
+        partitioning=partitioning,
+        filesystem=fs,
+        existing_data_behavior="delete_matching",
+    )
+    (replacement,) = fs.glob(str(old_dir / "*.parquet"))
+    assert pq.read_schema(replacement, filesystem=fs).names == ["v", "rows"]
+    recovered = (
+        pq.read_table(str(tmp_path), partitioning=None, filesystem=fs)
+        .to_pandas()
+        .sort_index()
+    )
+    assert list(recovered.index) == [10, 12, 14]
+    assert recovered["v"].tolist() == [1, 2, 3]
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("replace_at", ["after_footer", "after_data"])
+def test_parquet_range_window_uses_open_files(
+    tmp_path, monkeypatch, low_memory, replace_at
+):
+    import pylibcudf as plc
+
+    frames = [
+        pd.DataFrame({"v": [1, 2, 3]}, index=pd.RangeIndex(10, 16, 2)),
+        pd.DataFrame({"v": [4, 5]}, index=pd.RangeIndex(30, 26, -2)),
+    ]
+    files = []
+    for i, frame in enumerate(frames):
+        cudf.from_pandas(frame).to_parquet(
+            tmp_path, engine="pyarrow", basename_template=f"{i}-{{i}}.parquet"
+        )
+        files.append(tmp_path / f"{i}-0.parquet")
+    replacement = tmp_path / "next.parquet"
+    pd.DataFrame({"v": [100, 200]}).to_parquet(replacement)
+    module, name = (
+        (plc.io.parquet_metadata, "read_parquet_footers")
+        if replace_at == "after_footer"
+        else (cudf.io.parquet, "_process_metadata")
+    )
+    original = getattr(module, name)
+
+    def replace(*args, **kwargs):
+        if replace_at == "after_data":
+            replacement.replace(files[0])
+        result = original(*args, **kwargs)
+        if replace_at == "after_footer":
+            replacement.replace(files[0])
+        return result
+
+    monkeypatch.setattr(module, name, replace)
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(files, skip_rows=2, nrows=2)
+    assert not replacement.exists()
+    pd.testing.assert_frame_equal(
+        result.to_pandas(), pd.concat(frames).iloc[2:4]
+    )
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("selection", [{"nrows": 0}, {"row_groups": [[]]}])
+def test_parquet_named_empty_fragment_projection(
+    tmp_path, low_memory, selection
+):
+    frame = pd.DataFrame(
+        {"v": [1, 2, 3]}, index=pd.RangeIndex(10, 16, 2, name="rows")
+    )
+    cudf.from_pandas(frame).to_parquet(
+        tmp_path, engine="pyarrow", basename_template="a-{i}.parquet"
+    )
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(tmp_path, columns=[], **selection)
+    assert result.shape == (0, 0)
+    assert result.index.name == "rows"

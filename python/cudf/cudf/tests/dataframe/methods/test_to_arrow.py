@@ -1,5 +1,7 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -230,3 +232,26 @@ def test_dataframe_roundtrip_arrow_list_dtype(data):
     expected = cudf.DataFrame.from_arrow(table)
 
     assert_eq(gdf, expected)
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_to_arrow_multiindex_columns_keeps_physical_row_index(compatible):
+    source = pd.DataFrame(
+        [[1, 2]],
+        index=pd.Index([3], name="row"),
+        columns=pd.MultiIndex.from_tuples([("a", "u"), ("b", "v")]),
+    )
+    with (
+        cudf.option_context("mode.pandas_compatible", compatible),
+        warnings.catch_warnings(),
+    ):
+        warnings.simplefilter("error", pd.errors.Pandas4Warning)
+        table = cudf.from_pandas(source).to_arrow(preserve_index=True)
+    pd.testing.assert_frame_equal(table.to_pandas(), source)
+
+
+@pytest.mark.parametrize("offset,size", [(0, 3), (1, 2), (0, 0)])
+def test_from_arrow_zero_column_projection(offset, size):
+    table = pa.table({"a": [1, 2, 3]}).select([]).slice(offset, size)
+    result = cudf.DataFrame.from_arrow(table)
+    pd.testing.assert_frame_equal(result.to_pandas(), table.to_pandas())

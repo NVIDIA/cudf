@@ -241,3 +241,33 @@ def test_reindex_numeric_index_int_float(labels):
     pdf = pd.DataFrame({"a": range(5)}, index=[1.5, 2.0, 3.0, 4.0, 5.0])
     gdf = cudf.from_pandas(pdf)
     assert_eq(pdf.reindex(labels), gdf.reindex(labels), check_index_type=False)
+
+
+@pytest.mark.parametrize("rows", [["new"], [0, 2]])
+def test_reindex_preserves_nullable_column_level_dtypes(rows):
+    labels = pd.MultiIndex.from_arrays(
+        [pd.array([1, 2], dtype="Int8"), ["x", "y"]], names=["n", "s"]
+    )
+    expected = pd.DataFrame([[1, 2]], columns=labels, index=[0])
+    actual = cudf.from_pandas(expected).reindex(rows)
+    pd.testing.assert_index_equal(
+        actual.columns, expected.reindex(rows).columns, exact=True
+    )
+
+
+@pytest.mark.parametrize("codes", [[[], []], [[1], [0]]])
+def test_multiindex_reindex_preserves_explicit_unused_levels(codes):
+    columns = pd.MultiIndex.from_tuples([("a", 1), ("b", 2)])
+    frame = pd.DataFrame([[1, 2]], columns=columns)
+    target = pd.MultiIndex(
+        levels=[["unused", "a", "b"], [1, 2, 7]],
+        codes=codes,
+        names=["key", "field"],
+    )
+    expected = frame.reindex(columns=target).columns
+    actual = cudf.from_pandas(frame).reindex(columns=target).columns
+    for a, e in zip(actual.levels, expected.levels, strict=True):
+        pd.testing.assert_index_equal(a, e)
+    assert [code.tolist() for code in actual.codes] == [
+        code.tolist() for code in expected.codes
+    ]

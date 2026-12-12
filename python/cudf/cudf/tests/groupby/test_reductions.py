@@ -6,6 +6,7 @@ import pandas as pd
 import pytest
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq, assert_groupby_results_equal, assert_neq
 from cudf.testing._utils import assert_exceptions_equal
 
@@ -1543,3 +1544,251 @@ def test_groupby_series_reduce_min_count(min_count):
         got = gsr.groupby(gkeys).sum(min_count=min_count)
     expect = psr.groupby(pkeys).sum(min_count=min_count)
     assert_eq(expect, got)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 nullable NaN option")
+@pytest.mark.parametrize(
+    "dtype", ["Float32", "Float64", "float32[pyarrow]", "float64[pyarrow]"]
+)
+@pytest.mark.parametrize("method", ["sum", "prod"])
+@pytest.mark.parametrize("skipna", [True, False])
+def test_groupby_distinguishes_valid_nan_and_null(dtype, method, skipna):
+    with (
+        pd.option_context("future.distinguish_nan_and_na", True),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        values = [1.0, np.nan, 3.0, pd.NA]
+        expected = pd.Series(values, dtype=dtype)
+        actual = cudf.Series(values, dtype=dtype)
+        pd.testing.assert_series_equal(actual.to_pandas(), expected)
+        keys = [0, 0, 1, 1]
+        expected = getattr(expected.groupby(keys), method)(skipna=skipna)
+        actual = getattr(actual.groupby(cudf.Series(keys)), method)(
+            skipna=skipna
+        )
+        if skipna:
+            assert np.isnan(expected.iloc[0])
+            assert expected.iloc[1] == 3.0
+        pd.testing.assert_series_equal(actual.to_pandas(), expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 nullable NaN option")
+@pytest.mark.parametrize(
+    "dtype", ["Float32", "Float64", "float32[pyarrow]", "float64[pyarrow]"]
+)
+@pytest.mark.parametrize("create_with_distinction", [False, True])
+@pytest.mark.parametrize("read_with_distinction", [False, True])
+def test_masked_float_missingness_and_group_count(
+    dtype, create_with_distinction, read_with_distinction
+):
+    with cudf.option_context("mode.pandas_compatible", True):
+        values = [1.0, np.nan, pd.NA]
+        with pd.option_context(
+            "future.distinguish_nan_and_na", create_with_distinction
+        ):
+            expected = pd.Series(values, dtype=dtype)
+            actual = cudf.Series(values, dtype=dtype)
+        with pd.option_context(
+            "future.distinguish_nan_and_na", read_with_distinction
+        ):
+            pd.testing.assert_series_equal(
+                actual.isna().to_pandas(), expected.isna()
+            )
+            pd.testing.assert_series_equal(
+                actual.notna().to_pandas(), expected.notna()
+            )
+            pd.testing.assert_series_equal(
+                actual.groupby(cudf.Series([0, 0, 0])).count().to_pandas(),
+                expected.groupby([0, 0, 0]).count(),
+            )
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 nullable NaN option")
+@pytest.mark.parametrize(
+    "dtype,compatible",
+    [
+        ("Float64", True),
+        ("float64[pyarrow]", True),
+        ("float64[pyarrow]", False),
+    ],
+)
+@pytest.mark.parametrize("dropna", [False, True])
+@pytest.mark.parametrize("external", [False, True])
+@pytest.mark.parametrize("sort", [False, True])
+def test_groupby_key_preserves_float_validity(
+    dtype, compatible, dropna, external, sort
+):
+    with (
+        pd.option_context("future.distinguish_nan_and_na", True),
+        cudf.option_context("mode.pandas_compatible", compatible),
+    ):
+        keys = [np.nan, pd.NA, 1.0, np.nan]
+        expected = pd.DataFrame(
+            {"k": pd.Series(keys, dtype=dtype), "v": [1, 2, 3, 4]}
+        )
+        actual = cudf.DataFrame(
+            {
+                "k": cudf.Series(keys, dtype=dtype, nan_as_null=False),
+                "v": [1, 2, 3, 4],
+            }
+        )
+        expected_key = expected["k"].copy() if external else "k"
+        actual_key = actual["k"].copy() if external else "k"
+        expected = expected.groupby(expected_key, dropna=dropna, sort=sort)[
+            "v"
+        ].sum()
+        actual = (
+            actual.groupby(actual_key, dropna=dropna, sort=sort)["v"]
+            .sum()
+            .to_pandas()
+        )
+        pd.testing.assert_series_equal(actual, expected)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 masked float NaN policy"
+)
+@pytest.mark.parametrize("dtype", ["Float32", "Float64"])
+@pytest.mark.parametrize("distinguish", [False, True])
+def test_groupby_masked_float_output_uses_current_option(dtype, distinguish):
+    keys = [0, 0, 1]
+    with pd.option_context("future.distinguish_nan_and_na", True):
+        expected = pd.Series([np.nan, 2, 3], dtype=dtype)
+        actual = cudf.from_pandas(expected, nan_as_null=False)
+    with (
+        pd.option_context("future.distinguish_nan_and_na", distinguish),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        grouped = actual.groupby(cudf.Series(keys))
+        reference = expected.groupby(keys)
+        for op in ("sum", "prod", "mean", "std", "var", "first", "last"):
+            result = getattr(grouped, op)()
+            want = getattr(reference, op)()
+            pd.testing.assert_series_equal(result.to_pandas(), want)
+            assert result.to_arrow().is_valid().to_pylist() == (
+                want.array.__arrow_array__().is_valid().to_pylist()
+            )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 masked float NaN policy"
+)
+@pytest.mark.parametrize("dtype", ["Float32", "Float64"])
+@pytest.mark.parametrize("distinguish", [False, True])
+def test_groupby_masked_float_extrema_keep_physical_nulls(dtype, distinguish):
+    keys = [0, 0, 0, 1, 1, 2, 3, 3]
+    with pd.option_context("future.distinguish_nan_and_na", True):
+        expected = pd.Series(
+            [np.nan, 2, 3, np.nan, 8, pd.NA, np.nan, np.nan], dtype=dtype
+        )
+        actual = cudf.from_pandas(expected, nan_as_null=False)
+    with (
+        pd.option_context("future.distinguish_nan_and_na", distinguish),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        left = actual.groupby(cudf.Series(keys))
+        right = expected.groupby(keys)
+        # Other aggregations in the same request still see the original NaNs.
+        ops = ["min", "count", "max", "first", "median", "last"]
+        pd.testing.assert_frame_equal(
+            left.agg(ops).to_pandas(), right.agg(ops)
+        )
+        for op in ("cummin", "cummax"):
+            pd.testing.assert_series_equal(
+                getattr(left, op)().to_pandas(), getattr(right, op)()
+            )
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 grouped quantiles")
+@pytest.mark.parametrize(
+    "dtype", ["Float32", "Float64", "float32[pyarrow]", "float64[pyarrow]"]
+)
+@pytest.mark.parametrize("distinguish", [False, True])
+def test_groupby_quantile_excludes_valid_nan(dtype, distinguish):
+    keys = [0, 0, 0, 0, 1, 1]
+    with pd.option_context("future.distinguish_nan_and_na", True):
+        source = pd.Series([np.nan, 2, 4, None, np.nan, None], dtype=dtype)
+        actual = cudf.from_pandas(source, nan_as_null=False)
+    with (
+        pd.option_context("future.distinguish_nan_and_na", distinguish),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        expected = source.groupby(keys)
+        result = actual.groupby(cudf.Series(keys))
+        for q in (0.5, [0.0, 0.5, 1.0]):
+            pd.testing.assert_series_equal(
+                result.quantile(q).to_pandas(), expected.quantile(q)
+            )
+        pd.testing.assert_series_equal(
+            result.count().to_pandas(), expected.count()
+        )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow float reductions"
+)
+@pytest.mark.parametrize("dtype", ["float32[pyarrow]", "float64[pyarrow]"])
+@pytest.mark.parametrize("distinguish", [False, True])
+def test_groupby_arrow_extrema_with_valid_nan(dtype, distinguish):
+    keys = [0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4]
+    with pd.option_context("future.distinguish_nan_and_na", True):
+        source = pd.Series(
+            [
+                np.nan,
+                2,
+                None,
+                np.nan,
+                None,
+                None,
+                None,
+                np.nan,
+                np.nan,
+                3,
+                np.nan,
+            ],
+            dtype=dtype,
+        )
+        actual = cudf.from_pandas(source, nan_as_null=False)
+    with (
+        pd.option_context("future.distinguish_nan_and_na", distinguish),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        expected = source.groupby(keys)
+        result = actual.groupby(cudf.Series(keys))
+        for method in ("min", "max"):
+            for kwargs in ({}, {"skipna": False}, {"min_count": 2}):
+                pd.testing.assert_series_equal(
+                    getattr(result, method)(**kwargs).to_pandas(),
+                    getattr(expected, method)(**kwargs),
+                )
+        only_missing = actual.iloc[3:9]
+        py_missing = source.iloc[3:9]
+        pd.testing.assert_series_equal(
+            only_missing.groupby(
+                cudf.Series(keys[3:9], index=only_missing.index)
+            )
+            .median()
+            .to_pandas(),
+            py_missing.groupby(keys[3:9]).median(),
+        )
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow group medians")
+def test_arrow_group_median_with_separate_nan_and_numeric_groups():
+    with pd.option_context("future.distinguish_nan_and_na", True):
+        frame = pd.DataFrame(
+            {
+                "key": pd.Series([1, 0, 1, 0, None, None], dtype="Int64"),
+                "value": pd.Series(
+                    [np.nan, 2, None, 4, np.nan, 5], dtype="float64[pyarrow]"
+                ),
+            }
+        )
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = (
+            cudf.from_pandas(frame)
+            .groupby("key", sort=True)["value"]
+            .agg(["median", "min", "count"])
+        )
+    expected = frame.groupby("key")["value"].agg(["median", "min", "count"])
+    pd.testing.assert_frame_equal(result.to_pandas(), expected)

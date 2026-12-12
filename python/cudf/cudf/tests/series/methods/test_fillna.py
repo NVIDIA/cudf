@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import decimal
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -8,6 +9,7 @@ import pyarrow as pa
 import pytest
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 from cudf.testing._utils import assert_exceptions_equal
 
@@ -30,6 +32,36 @@ def test_fillna_with_nan(data, nan_as_null, fill_value):
     actual = gs.fillna(fill_value)
 
     assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable float NaN policy"
+)
+@pytest.mark.parametrize("dtype", ["Float32", "Float64", "float32", "float64"])
+@pytest.mark.parametrize("create_distinct", [False, True])
+@pytest.mark.parametrize("fill_distinct", [False, True])
+def test_fillna_float_validity(dtype, create_distinct, fill_distinct):
+    option = "future.distinguish_nan_and_na"
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pd.option_context(option, create_distinct):
+            source = pd.Series([np.nan, None, 3, None, np.nan], dtype=dtype)
+            actual = cudf.from_pandas(source, nan_as_null=False)
+        with pd.option_context(option, fill_distinct):
+            for expected, result in (
+                (source.fillna(0), actual.fillna(0)),
+                (source.fillna(np.nan), actual.fillna(np.nan)),
+                (
+                    source.fillna(np.float32(np.nan)),
+                    actual.fillna(np.float32(np.nan)),
+                ),
+                (source.ffill(), actual.ffill()),
+                (source.bfill(), actual.bfill()),
+            ):
+                assert_eq(result, expected)
+                if isinstance(source.dtype, pd.api.extensions.ExtensionDtype):
+                    assert result.to_arrow().is_valid().to_pylist() == (
+                        expected.array.__arrow_array__().is_valid().to_pylist()
+                    )
 
 
 def test_fillna_categorical_with_non_categorical_raises():
@@ -474,3 +506,34 @@ def test_fillna_nan_and_null():
     result = ser.fillna(2.2)
     expected = cudf.Series([2.2, 2.2, 1.1])
     assert_eq(result, expected)
+
+
+@pytest.mark.parametrize("tz", ["UTC", "Europe/Berlin"])
+@pytest.mark.parametrize("missing", [True, False])
+@pytest.mark.parametrize("millis", [[1000, 2000], [1234, 2000], [1000, 2345]])
+def test_fillna_timezone_resolution(tz, missing, millis):
+    source = (
+        pd.Series(
+            pd.to_datetime([None if missing else 1, 2], unit="s", utc=True)
+        )
+        .dt.as_unit("s")
+        .dt.tz_convert(tz)
+    )
+    fill = (
+        pd.Series(pd.to_datetime(millis, unit="ms", utc=True))
+        .dt.as_unit("ms")
+        .dt.tz_convert(tz)
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        gs, gf = cudf.from_pandas(source), cudf.from_pandas(fill)
+        results = []
+        for original, replacement in ((source, fill), (gs, gf)):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                result = original.fillna(replacement)
+            results.append(
+                (result, [(w.category, str(w.message)) for w in caught])
+            )
+    (expected, pwarnings), (actual, gwarnings) = results
+    assert_eq(expected, actual)
+    assert pwarnings == gwarnings

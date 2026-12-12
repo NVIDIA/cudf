@@ -485,6 +485,103 @@ TEST_F(CsvWriterTest, QuotingDisabled)
   test_quoting_disabled_with_delimiter('\u0001');
 }
 
+TEST_F(CsvWriterTest, RejectAmbiguousUnquotedHeader)
+{
+  auto const strings  = cudf::test::strings_column_wrapper{"plain"};
+  auto const table    = cudf::table_view{{strings}};
+  auto const filepath = temp_env->get_temp_filepath("invalid-header.csv");
+  std::string const original{"old,header\n1,2\n"};
+  {
+    std::ofstream output{filepath, std::ios::binary};
+    ASSERT_TRUE(output << original);
+  }
+
+  auto options = cudf::io::csv_writer_options::builder(cudf::io::sink_info(filepath), table)
+                   .names({"left,right"})
+                   .quoting(cudf::io::quote_style::NONE)
+                   .build();
+  EXPECT_THROW(cudf::io::write_csv(options), std::invalid_argument);
+  std::ifstream input{filepath, std::ios::binary};
+  ASSERT_TRUE(input.is_open());
+  std::string const contents{std::istreambuf_iterator<char>{input},
+                             std::istreambuf_iterator<char>{}};
+  EXPECT_EQ(contents, original);
+}
+
+TEST_F(CsvWriterTest, NullByteHeaderDelimiter)
+{
+  using namespace std::string_literals;
+  auto const strings = cudf::test::strings_column_wrapper{"v"};
+  auto const table   = cudf::table_view{{strings, strings}};
+  for (auto const style : {cudf::io::quote_style::NONE, cudf::io::quote_style::MINIMAL}) {
+    std::vector<char> output;
+    auto options = cudf::io::csv_writer_options::builder(cudf::io::sink_info(&output), table)
+                     .names({"left", "ZaX"})
+                     .inter_column_delimiter('\0')
+                     .line_terminator("aa")
+                     .quoting(style)
+                     .build();
+    cudf::io::write_csv(options);
+    auto const expected =
+      style == cudf::io::quote_style::NONE ? "left\0ZaXaav\0vaa"s : "left\0\"ZaX\"aav\0vaa"s;
+    EXPECT_EQ(std::string(output.begin(), output.end()), expected);
+  }
+}
+
+TEST_F(CsvWriterTest, UnquotedGeneratedColumnNames)
+{
+  auto const strings = cudf::test::strings_column_wrapper{"value"};
+  auto const table   = cudf::table_view{{strings, strings}};
+  std::vector<char> output;
+  auto options = cudf::io::csv_writer_options::builder(cudf::io::sink_info(&output), table)
+                   .inter_column_delimiter('1')
+                   .quoting(cudf::io::quote_style::NONE)
+                   .build();
+  EXPECT_THROW(cudf::io::write_csv(options), std::invalid_argument);
+  EXPECT_TRUE(output.empty());
+
+  options.set_inter_column_delimiter('2');
+  cudf::io::write_csv(options);
+  EXPECT_EQ(std::string(output.begin(), output.end()), "021\nvalue2value\n");
+}
+
+TEST_F(CsvWriterTest, UnquotedHeaderRecordBoundary)
+{
+  auto const values = cudf::test::strings_column_wrapper{"value"};
+  auto const table  = cudf::table_view{{values, values}};
+  std::vector<char> output;
+  auto options = cudf::io::csv_writer_options::builder(cudf::io::sink_info(&output), table)
+                   .names({"first", "tailab"})
+                   .line_terminator("aba")
+                   .quoting(cudf::io::quote_style::NONE)
+                   .build();
+  EXPECT_THROW(cudf::io::write_csv(options), std::invalid_argument);
+  EXPECT_TRUE(output.empty());
+
+  options.set_names({"prefixx", "yrow"});
+  options.set_line_terminator("x,y");
+  EXPECT_THROW(cudf::io::write_csv(options), std::invalid_argument);
+  EXPECT_TRUE(output.empty());
+
+  options.set_names({"", "left<"});
+  options.set_line_terminator("<>");
+  cudf::io::write_csv(options);
+  EXPECT_EQ(std::string(output.begin(), output.end()), ",left<<>value,value<>");
+}
+
+TEST_F(CsvWriterTest, QuoteCustomTerminatorCharacters)
+{
+  auto const strings = cudf::test::strings_column_wrapper{"plain", "left|", "right日", "right明"};
+  auto const table   = cudf::table_view{{strings}};
+  std::vector<char> output;
+  auto options = cudf::io::csv_writer_options::builder(cudf::io::sink_info(&output), table)
+                   .include_header(false)
+                   .line_terminator("|日");
+  cudf::io::write_csv(options.build());
+  EXPECT_EQ(std::string(output.begin(), output.end()),
+            "plain|日\"left|\"|日\"right日\"|日right明|日");
+}
+
 TEST_F(CsvReaderTest, MultiColumn)
 {
   constexpr auto num_rows = 10;
@@ -1396,6 +1493,43 @@ TEST_F(CsvReaderTest, ByteRange)
   ASSERT_EQ(type_id::INT32, view.column(0).type().id());
 
   expect_column_data_equal(std::vector<int32_t>{4000, 5000, 6000}, view.column(0));
+}
+
+TEST_F(CsvReaderTest, ByteRangeSchemaOnly)
+{
+  std::string const input = "a,b\n1,x,third\n2,y,fourth\n";
+  auto const source       = cudf::io::source_info{cudf::host_span<std::byte const>{
+    reinterpret_cast<std::byte const*>(input.data()), input.size()}};
+  for (bool const range_first : {true, false}) {
+    cudf::io::csv_reader_options options = cudf::io::csv_reader_options::builder(source)
+                                             .compression(cudf::io::compression_type::NONE)
+                                             .header(-1);
+    if (range_first) {
+      options.set_byte_range_offset(4);
+      options.set_byte_range_size(12);
+      options.set_nrows(0);
+    } else {
+      options.set_nrows(0);
+      options.set_byte_range_offset(4);
+      options.set_byte_range_size(12);
+    }
+    auto const result = cudf::io::read_csv(options);
+    EXPECT_EQ(result.tbl->num_rows(), 0);
+    EXPECT_EQ(result.tbl->num_columns(), 3);
+  }
+}
+
+TEST_F(CsvReaderTest, SchemaOnlyRecordSpansChunks)
+{
+  // The parser reads at most 64 MiB at a time. The last field of the
+  // first record must be discovered even when it begins in the next chunk.
+  auto const input  = std::string(64 * 1024 * 1024, 'x') + ",second,third\n";
+  auto const source = cudf::io::source_info{cudf::host_span<std::byte const>{
+    reinterpret_cast<std::byte const*>(input.data()), input.size()}};
+  auto const opts   = cudf::io::csv_reader_options::builder(source).header(-1).nrows(0).build();
+  auto const result = cudf::io::read_csv(opts);
+  EXPECT_EQ(result.tbl->num_rows(), 0);
+  EXPECT_EQ(result.tbl->num_columns(), 3);
 }
 
 TEST_F(CsvReaderTest, ByteRangeStrings)

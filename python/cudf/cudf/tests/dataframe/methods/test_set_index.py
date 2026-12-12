@@ -184,3 +184,12 @@ def test_categorical_index():
         pdf.index.codes,
         gdf2.index.codes.astype(pdf.index.codes.dtype).to_numpy(),
     )
+
+
+@ignore_inplace_warning("DataFrame.set_index")
+@pytest.mark.parametrize("inplace", [True, False])
+def test_set_index_repeated_column(inplace):
+    expected = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
+    actual = cudf.from_pandas(expected)
+    result = actual.set_index(["a", "a"], inplace=inplace)
+    assert_eq(expected.set_index(["a", "a"]), actual if inplace else result)

@@ -31,7 +31,9 @@ from cudf.utils.dtypes import (
     dtype_from_pylibcudf_column,
     dtype_to_pylibcudf_type,
     find_common_type,
+    get_dtype_of_same_kind,
     is_mixed_with_object_dtype,
+    is_pandas_nullable_extension_dtype,
     min_signed_type,
     min_unsigned_type,
 )
@@ -230,7 +232,63 @@ class CategoricalColumn(ColumnBase):
             f"does not support reduction 'any'"
         )
 
+    def _compare_numeric(
+        self, other: ColumnBase, op: str, *, categorical_left: bool
+    ) -> ColumnBase:
+        categories_dtype = self.categories.dtype
+        # Categorical comparisons with ndarray operands return a NumPy bool.
+        # Nullable numeric left operands instead retain their Boolean dtype.
+        nullable_left = (
+            not categorical_left
+            and is_pandas_nullable_extension_dtype(other.dtype)
+        )
+        arrow_left = nullable_left and isinstance(other.dtype, pd.ArrowDtype)
+        if (
+            self.has_nulls()
+            and (
+                categories_dtype.kind == "b"
+                or isinstance(categories_dtype, pd.StringDtype)
+                and categories_dtype.na_value is pd.NA
+            )
+            and not arrow_left
+        ) or (
+            categorical_left
+            and other.dtype.kind == "b"
+            and is_pandas_nullable_extension_dtype(other.dtype)
+            and other.has_nulls()
+        ):
+            raise TypeError("boolean value of NA is ambiguous")
+
+        if categories_dtype.kind not in "biuf" or (
+            arrow_left
+            and (categories_dtype.kind == "b") != (other.dtype.kind == "b")
+        ):
+            result = as_column(
+                op == "__ne__", dtype=np.dtype("bool"), length=len(self)
+            )
+            if nullable_left and not arrow_left:
+                result = result.set_mask(
+                    *(self.is_valid() & other.is_valid()).as_mask()
+                )
+        else:
+            values = self._get_decategorized_column()
+            result = other._binaryop(values, op)
+        if nullable_left:
+            return result.astype(
+                get_dtype_of_same_kind(other.dtype, np.dtype("bool"))
+            )
+        return result.fillna(op == "__ne__").astype(np.dtype("bool"))
+
     def _binaryop(self, other: ColumnBinaryOperand, op: str) -> ColumnBase:
+        if (
+            isinstance(other, ColumnBase)
+            and not isinstance(other, CategoricalColumn)
+            and other.dtype.kind in "biuf"
+            and op in {"__eq__", "__ne__"}
+            and cudf.get_option("mode.pandas_compatible")
+            and is_pandas_nullable_extension_dtype(self.categories.dtype)
+        ):
+            return self._compare_numeric(other, op, categorical_left=True)
         if isinstance(other, ColumnBase):
             if isinstance(other, CategoricalColumn):
                 if self.dtype == other.dtype:

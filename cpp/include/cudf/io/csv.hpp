@@ -507,7 +507,8 @@ class csv_reader_options {
    */
   void set_byte_range_offset(std::size_t offset)
   {
-    if ((offset != 0) and ((_skiprows != 0) or (_skipfooter != 0) or (_nrows != -1))) {
+    if ((offset != 0) and
+        ((_skiprows != 0) or (_skipfooter != 0) or (_nrows != -1 and _nrows != 0))) {
       CUDF_FAIL(
         "When there is valid value in skiprows or skipfooter or nrows, offset can't have non-zero "
         "value");
@@ -522,7 +523,8 @@ class csv_reader_options {
    */
   void set_byte_range_size(std::size_t size)
   {
-    if ((size != 0) and ((_skiprows != 0) or (_skipfooter != 0) or (_nrows != -1))) {
+    if ((size != 0) and
+        ((_skiprows != 0) or (_skipfooter != 0) or (_nrows != -1 and _nrows != 0))) {
       CUDF_FAIL(
         "If the value of any of skiprows, skipfooter or nrows is valid, range size cannot be "
         "non-zero.");
@@ -579,9 +581,8 @@ class csv_reader_options {
   void set_nrows(size_type nrows)
   {
     CUDF_EXPECTS((nrows == 0) or (_skipfooter == 0), "Cannot use both `nrows` and `skipfooter`");
-    if ((nrows != -1) and ((_byte_range_offset != 0) or (_byte_range_size != 0))) {
-      CUDF_FAIL(
-        "nrows can't be a non negative value if range offset and/or range size has been set");
+    if ((nrows != -1 and nrows != 0) and ((_byte_range_offset != 0) or (_byte_range_size != 0))) {
+      CUDF_FAIL("Only a zero-row schema read is supported with a byte range");
     }
 
     _nrows = nrows;
@@ -772,14 +773,14 @@ class csv_reader_options {
   void set_parse_hex(std::vector<int> col_indices) { _parse_hex_indexes = std::move(col_indices); }
 
   /**
-   * @brief Sets per-column types
+   * @brief Sets per-column types. Use `type_id::EMPTY` to infer a column.
    *
    * @param types Column name -> data type map specifying the columns' target data types
    */
   void set_dtypes(std::map<std::string, data_type> types) { _dtypes = std::move(types); }
 
   /**
-   * @brief Sets per-column types
+   * @brief Sets per-column types. Use `type_id::EMPTY` to infer a column.
    *
    * @param types Vector specifying the columns' target data types
    */
@@ -1226,7 +1227,7 @@ class csv_reader_options_builder {
   }
 
   /**
-   * @brief Sets per-column types.
+   * @brief Sets per-column types. Use `type_id::EMPTY` to infer a column.
    *
    * @param types Column name -> data type map specifying the columns' target data types
    * @return this for chaining
@@ -1238,7 +1239,7 @@ class csv_reader_options_builder {
   }
 
   /**
-   * @brief Sets per-column types.
+   * @brief Sets per-column types. Use `type_id::EMPTY` to infer a column.
    *
    * @param types Vector of data types in which the column needs to be read
    * @return this for chaining

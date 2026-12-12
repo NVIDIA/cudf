@@ -35,6 +35,14 @@ from cudf.api.types import (
     is_dtype_equal,
     is_scalar,
 )
+from cudf.core._compat import (
+    PANDAS_GE_31,
+    distinguish_arrow_nan,
+    distinguish_masked_float_nan,
+    uses_arrow_validity,
+    uses_float_validity,
+    uses_masked_float_validity,
+)
 from cudf.core._internals import (
     aggregation,
     copying,
@@ -462,7 +470,10 @@ def _wrap_and_validate(col: plc.Column, dtype: DtypeObj) -> plc.Column:
             plc.TypeId.TIMESTAMP_NANOSECONDS,
         }
         if isinstance(dtype, pd.DatetimeTZDtype):
-            if dtype != get_compatible_timezone(dtype):
+            if (
+                dtype.tz is not datetime.timezone.utc
+                and dtype != get_compatible_timezone(dtype)
+            ):
                 raise ValueError(
                     f"DatetimeTZDtype {dtype} has a non-zoneinfo timezone. "
                     "Normalize with get_compatible_timezone before calling "
@@ -703,7 +714,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     }
     plc_column: plc.Column
     _dtype: DtypeObj
-    _distinct_count: dict[bool, int]
+    _distinct_count: dict[tuple[bool, bool], int]
     _has_nulls: dict[bool, bool]
     _exposed_buffers: set[Buffer]
     _CACHED_PROPERTY_NAMES: ClassVar[frozenset[str]] = frozenset()
@@ -748,6 +759,16 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     @cached_property
     def nullable(self) -> bool:
         return self.mask is not None
+
+    @property
+    def _nan_is_null(self) -> bool:
+        return self.dtype.kind == "f" and not (
+            uses_arrow_validity(self.dtype)
+            or (
+                cudf.get_option("mode.pandas_compatible")
+                and uses_masked_float_validity(self.dtype)
+            )
+        )
 
     def has_nulls(self, include_nan: bool = False) -> bool:
         """Check if column has null values.
@@ -1184,7 +1205,19 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             pandas_nullable_dtype = np_dtypes_to_pandas_dtypes.get(
                 self.dtype, self.dtype
             )
-            pandas_array = pandas_nullable_dtype.__from_arrow__(pa_array)
+            if cudf.get_option(
+                "mode.pandas_compatible"
+            ) and uses_masked_float_validity(self.dtype):
+                # This is an existing nullable float array. Its physical mask
+                # survives changes to pandas' NaN construction option.
+                pandas_array = pd.arrays.FloatingArray(
+                    pa_array.to_numpy(zero_copy_only=False, writable=True),
+                    pa_array.is_null().to_numpy(
+                        zero_copy_only=False, writable=True
+                    ),
+                )
+            else:
+                pandas_array = pandas_nullable_dtype.__from_arrow__(pa_array)
             return pd.Index(pandas_array, copy=False)
         else:
             # xref https://github.com/NVIDIA/cudf/issues/21120
@@ -1804,10 +1837,10 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         or the inplace replacement is already performed (fill-in-place).
         """
         start, stop, step = key.indices(len(self))
-        if start >= stop:
-            return None
         rng = range(start, stop, step)
         num_keys = len(rng)
+        if num_keys == 0:
+            return None
 
         self._check_scatter_key_length(num_keys, value)
 
@@ -1957,13 +1990,23 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         self,
         fill_value: ScalarLike | ColumnLike,
         method: plc.replace.ReplacePolicy | None = None,
+        *,
+        include_nan: bool = True,
     ) -> Self:
         """
         Fill null values with ``value``. Supports .fillna, .bfill, .ffill.
 
-        Returns a copy with null filled.
+        Set include_nan=False to fill only masked values.
         """
-        if not self.has_nulls(include_nan=True):
+        nan_fill_is_null = include_nan and not (
+            distinguish_arrow_nan(self.dtype)
+            or (
+                cudf.get_option("mode.pandas_compatible")
+                and distinguish_masked_float_nan(self.dtype)
+            )
+        )
+        include_nan = include_nan and self._nan_is_null
+        if not self.has_nulls(include_nan=include_nan):
             return self.copy()
         elif method is None:
             if (
@@ -1980,8 +2023,9 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                 or (
                     self.dtype.kind == "f"
                     and is_pandas_nullable_extension_dtype(self.dtype)
-                    and isinstance(fill_value, float)
+                    and isinstance(fill_value, (float, np.floating))
                     and np.isnan(fill_value)
+                    and nan_fill_is_null
                 )
             ):
                 return self.copy()
@@ -1994,7 +2038,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         if fill_value and method:
             raise ValueError("Cannot specify both 'value' and 'method'.")
 
-        input_col = self.nans_to_nulls()
+        input_col = self.nans_to_nulls() if include_nan else self
 
         with self.access(mode="read", scope="internal"):
             plc_replace: plc.replace.ReplacePolicy | plc.Scalar | plc.Column
@@ -2315,8 +2359,10 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
 
     def distinct_count(self, dropna: bool = True) -> int:
         """Get the (null-aware) number of distinct values in this column."""
+        nan_is_null = dropna and self._nan_is_null
+        key = (dropna, nan_is_null)
         try:
-            return self._distinct_count[dropna]
+            return self._distinct_count[key]
         except KeyError:
             with self.access(mode="read", scope="internal"):
                 result = plc.reduce.distinct_count(
@@ -2325,10 +2371,10 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                     if dropna
                     else plc.types.NullPolicy.INCLUDE,
                     plc.types.NanPolicy.NAN_IS_NULL
-                    if dropna
+                    if nan_is_null
                     else plc.types.NanPolicy.NAN_IS_VALID,
                 )
-            self._distinct_count[dropna] = result
+            self._distinct_count[key] = result
             return result
 
     def can_cast_safely(self, to_dtype: DtypeObj) -> bool:
@@ -2629,7 +2675,11 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
 
         # Check if size is less than base buffer size
         # Note: Some dtypes (like CategoricalDtype) don't have itemsize
-        if self.data is not None and hasattr(self.dtype, "itemsize"):
+        if (
+            self.data is not None
+            and hasattr(self.dtype, "itemsize")
+            and self.dtype.itemsize > 0
+        ):
             base_size_elements = self.data.size // self.dtype.itemsize
             if self.size < base_size_elements:
                 return True
@@ -2821,6 +2871,10 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             f"Operation {unaryop} not supported for dtype {self.dtype}."
         )
 
+    def _prepare_for_null_handling(self: Self) -> Self:
+        """Normalize missing NaNs before dropping or skipping nulls."""
+        return self.nans_to_nulls() if self._nan_is_null else self
+
     def nans_to_nulls(self: Self) -> Self:
         """Convert NaN to NA."""
         return self
@@ -3007,7 +3061,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             return _get_nan_for_dtype(self.dtype)
 
         # Handle skipna by converting nans to nulls and potentially dropping
-        col = self.nans_to_nulls() if skipna else self
+        col = self._prepare_for_null_handling() if skipna else self
         if col.has_nulls():
             if skipna:
                 col = col.dropna()
@@ -3035,6 +3089,17 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                 return _get_nan_for_dtype(self.dtype)
             return _get_nan_for_dtype(col_dtype)
 
+        if (
+            op in {"min", "max"}
+            and uses_arrow_validity(col.dtype)
+            and col.dtype.kind == "f"
+        ):
+            # Arrow extrema ignore valid NaNs when another value exists.
+            # An all-NaN set still returns NaN rather than a masked scalar.
+            col = col.nans_to_nulls()
+            if col.is_all_null:
+                return np.nan
+
         # Perform the actual reduction
         with col.access(mode="read", scope="internal"):
             plc_scalar = plc.reduce.reduce(
@@ -3049,7 +3114,16 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             result_col = ColumnBase.create(
                 plc.Column.from_scalar(plc_scalar, 1), col_dtype
             )
-        return result_col.element_indexing(0)
+        result = result_col.element_indexing(0)
+        if (
+            uses_masked_float_validity(self.dtype)
+            and not self._nan_is_null
+            and isinstance(result, (float, np.floating))
+            and np.isnan(result)
+        ):
+            # pandas boxes a scalar NaN reduction from a FloatingArray as NA.
+            return pd.NA
+        return result
 
     def _adjust_reduce_result_dtype(
         self,
@@ -3161,7 +3235,14 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                         "Cannot use None or np.nan with non-Pandas nullable dtypes."
                     )
                 return self, pa_scalar_to_plc_scalar(
-                    pa.scalar(None, type=cudf_dtype_to_pa_type(self.dtype))
+                    pa.scalar(
+                        None,
+                        type=(
+                            self.dtype.pyarrow_dtype
+                            if isinstance(self.dtype, pd.ArrowDtype)
+                            else cudf_dtype_to_pa_type(self.dtype)
+                        ),
+                    )
                 )
 
         mixed_err = (
@@ -3203,15 +3284,61 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             other_out: plc.Scalar | ColumnBase
             if other_is_scalar:
                 other_out = pa_scalar_to_plc_scalar(
-                    pa.scalar(other, type=cudf_dtype_to_pa_type(self.dtype))
+                    pa.scalar(
+                        other,
+                        type=(
+                            self.dtype.pyarrow_dtype
+                            if isinstance(self.dtype, pd.ArrowDtype)
+                            else cudf_dtype_to_pa_type(self.dtype)
+                        ),
+                    )
                 )
             else:
                 other_out = other_col.astype(self.dtype)
             return self, other_out
 
-        if is_dtype_obj_numeric(
-            self.dtype, include_decimal=False
-        ) and as_column(other).can_cast_safely(self.dtype):
+        other_col = as_column(other)
+        if (
+            PANDAS_GE_31
+            and isinstance(self.dtype, pd.ArrowDtype)
+            and is_dtype_obj_decimal(self.dtype)
+            and is_dtype_obj_decimal(other_col.dtype)
+        ):
+            target = cast("pa.Decimal128Type", self.dtype.pyarrow_dtype)
+            source = cast(
+                "DecimalDtype | pa.Decimal128Type",
+                other_col.dtype.pyarrow_dtype
+                if isinstance(other_col.dtype, pd.ArrowDtype)
+                else other_col.dtype,
+            )
+            if (
+                source.scale > target.scale
+                or source.precision - source.scale
+                > target.precision - target.scale
+            ):
+                raise NotImplementedError(
+                    "Decimal replacements requiring rounding or wider precision are not supported"
+                )
+            common_dtype = self.dtype
+        elif (
+            PANDAS_GE_31
+            and is_dtype_obj_string(self.dtype)
+            and is_dtype_obj_string(other_col.dtype)
+        ) or (
+            is_dtype_obj_numeric(self.dtype, include_decimal=False)
+            and other_col.can_cast_safely(self.dtype)
+            and (
+                other_col.dtype.kind != "f"
+                or self.dtype.kind != "f"
+                or other_col.dtype.itemsize <= self.dtype.itemsize
+                # Floating casts keep the validity mask. Compare NaN data as
+                # equal when checking that finite values round-trip.
+                or other_col.astype(self.dtype)
+                .astype(other_col.dtype)
+                .nans_to_nulls()
+                .equals(other_col.nans_to_nulls())
+            )
+        ):
             common_dtype = self.dtype
         else:
             common_dtype = find_common_type(
@@ -3223,7 +3350,6 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                     else other.dtype,
                 ]
             )
-        other_col = as_column(other)
         if (
             is_mixed_with_object_dtype(other_col, self)
             or (self.dtype.kind == "b" and common_dtype.kind != "b")
@@ -3233,7 +3359,14 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
 
         if other_is_scalar:
             other_out = pa_scalar_to_plc_scalar(
-                pa.scalar(other, type=cudf_dtype_to_pa_type(common_dtype))
+                pa.scalar(
+                    other,
+                    type=(
+                        common_dtype.pyarrow_dtype
+                        if isinstance(common_dtype, pd.ArrowDtype)
+                        else cudf_dtype_to_pa_type(common_dtype)
+                    ),
+                )
             )
         else:
             other_out = other.astype(common_dtype)
@@ -3460,6 +3593,22 @@ def as_column(
             if isinstance(arbitrary.dtype, pd.DatetimeTZDtype):
                 new_tz = get_compatible_timezone(arbitrary.dtype)
                 arbitrary = arbitrary.astype(new_tz)
+                if isinstance(arbitrary, (pd.Series, pd.Index)):
+                    arbitrary = arbitrary.array
+                # Older PyArrow versions access Series.values even for an
+                # ExtensionArray, which pandas 3.1 deprecates for tz-aware
+                # data. The integer storage and explicit mask preserve both
+                # the UTC values and the timezone without that conversion.
+                return as_column(
+                    pa.array(
+                        arbitrary.asi8,
+                        mask=arbitrary.isna(),
+                        type=pa.timestamp(new_tz.unit, str(new_tz.tz)),
+                    ),
+                    nan_as_null=nan_as_null,
+                    dtype=dtype,
+                    length=length,
+                )
             if isinstance(arbitrary.dtype, pd.CategoricalDtype):
                 if isinstance(
                     arbitrary.dtype.categories.dtype, pd.DatetimeTZDtype
@@ -3471,13 +3620,19 @@ def as_column(
                     new_tz = get_compatible_timezone(
                         arbitrary.dtype.categories.dtype
                     )
-                    pa_arbitrary = pa.array(arbitrary, from_pandas=True)
-                    arbitrary = pa_arbitrary.cast(
-                        pa.dictionary(
-                            pa_arbitrary.type.index_type,
-                            pa.timestamp(new_tz.unit, str(new_tz.tz)),
-                            ordered=pa_arbitrary.type.ordered,
-                        )
+                    categorical = (
+                        arbitrary.array
+                        if isinstance(arbitrary, (pd.Series, pd.Index))
+                        else arbitrary
+                    )
+                    codes = categorical.codes
+                    arbitrary = pa.DictionaryArray.from_arrays(
+                        pa.array(codes, mask=codes == -1),
+                        pa.array(
+                            categorical.categories.asi8,
+                            type=pa.timestamp(new_tz.unit, str(new_tz.tz)),
+                        ),
+                        ordered=categorical.ordered,
                     )
                 elif dtype is None:
                     # Going through Arrow below erases pandas extension dtypes
@@ -3508,8 +3663,40 @@ def as_column(
                 arbitrary = arbitrary.array
             if dtype is None:
                 dtype = arbitrary.dtype
+            if (
+                nan_as_null is not True
+                and dtype.kind == "f"
+                and (
+                    isinstance(arbitrary, pd.arrays.FloatingArray)
+                    or (
+                        uses_arrow_validity(arbitrary.dtype)
+                        and arbitrary.dtype.kind == "f"
+                    )
+                )
+            ):
+                # Import the physical mask before converting floating widths.
+                storage = as_column(
+                    arbitrary.__arrow_array__(), nan_as_null=False
+                )
+                return ColumnBase.create(
+                    storage.plc_column, arbitrary.dtype
+                ).astype(dtype)
+            pa_array = pa.array(arbitrary, from_pandas=True)
+            if (
+                cudf.get_option("mode.pandas_compatible")
+                and isinstance(dtype, pd.ArrowDtype)
+                and pa.types.is_timestamp(pa_array.type)
+                and pa_array.type.tz is not None
+                and pa_array.null_count != len(pa_array)
+            ):
+                # Populated pandas Arrow timestamps require Arrow-specific
+                # formatting and reductions that cuDF does not yet provide.
+                raise NotImplementedError(
+                    "Importing populated timezone-aware pandas Arrow timestamps "
+                    "in pandas-compatible mode is not supported."
+                )
             return as_column(
-                pa.array(arbitrary, from_pandas=True),
+                pa_array,
                 nan_as_null=nan_as_null,
                 dtype=dtype,
                 length=length,
@@ -3553,6 +3740,20 @@ def as_column(
                     and nan_as_null is not False
                 ),
             )
+            if (
+                cudf.get_option("mode.pandas_compatible")
+                and dtype is None
+                and inferred_dtype == "decimal"
+                and any(
+                    isinstance(value, Decimal) and not value.is_finite()
+                    for value in arbitrary
+                )
+            ):
+                # Fixed-point storage cannot preserve Decimal NaN payloads
+                # or infinities from an object column.
+                raise MixedTypeError(
+                    "Non-finite Decimal objects require pandas storage"
+                )
             if inferred_dtype in ("mixed-integer", "mixed-integer-float"):
                 raise MixedTypeError("Cannot create column with mixed types")
             elif dtype is None and inferred_dtype not in (
@@ -3692,7 +3893,16 @@ def as_column(
         elif isinstance(arbitrary, (pd.Timestamp, pd.Timedelta)):
             arbitrary = arbitrary.to_numpy()
         elif isinstance(arbitrary, (np.datetime64, np.timedelta64)):
-            unit = np.datetime_data(arbitrary.dtype)[0]
+            unit, multiplier = np.datetime_data(arbitrary.dtype)
+            if PANDAS_GE_31 and multiplier != 1 and not np.isnat(arbitrary):
+                if dtype is None:
+                    raise ValueError(
+                        f"np.{type(arbitrary).__name__} objects with units containing a multiplier "
+                        "are not supported"
+                    )
+                arbitrary = arbitrary.astype(
+                    np.dtype(f"{arbitrary.dtype.kind}8[{unit}]")
+                )
             if unit not in {"s", "ms", "us", "ns"}:
                 arbitrary = arbitrary.astype(
                     np.dtype(f"{arbitrary.dtype.kind}8[s]")
@@ -3746,6 +3956,13 @@ def as_column(
             return result_column
         elif arbitrary.dtype.kind in "biuf":
             if not arbitrary.dtype.isnative:
+                if cudf.get_option("mode.pandas_compatible") and (
+                    dtype is None
+                    or (isinstance(dtype, np.dtype) and not dtype.isnative)
+                ):
+                    raise NotImplementedError(
+                        "Non-native byte-order dtypes require pandas storage"
+                    )
                 # Not supported by pylibcudf
                 arbitrary = arbitrary.astype(arbitrary.dtype.newbyteorder("="))
             result_column = ColumnBase.create(
@@ -3758,7 +3975,18 @@ def as_column(
             return result_column
         elif arbitrary.dtype.kind in "mM":
             time_unit = np.datetime_data(arbitrary.dtype)[0]
-            if time_unit in ("D", "W", "M", "Y"):
+            if (
+                PANDAS_GE_31
+                and arbitrary.dtype.kind == "m"
+                and time_unit in {"M", "Y"}
+            ):
+                # pandas interprets these host-array units as calendar offsets
+                # from the epoch rather than NumPy's average year/month length.
+                return as_column(
+                    pd.Series(arbitrary, dtype=dtype),
+                    nan_as_null=nan_as_null,
+                )
+            elif time_unit in ("D", "W", "M", "Y"):
                 # TODO: Raise in these cases instead of downcasting to s?
                 new_type = f"{arbitrary.dtype.type.__name__}[s]"
                 arbitrary = arbitrary.astype(new_type)
@@ -3903,6 +4131,15 @@ def as_column(
             )
         except (pa.ArrowInvalid, pa.ArrowTypeError) as err:
             if err.args[0].startswith("Could not convert <NA>"):
+                # Preserve valid NaNs while letting pandas apply its pd.NA mask.
+                if (
+                    uses_float_validity(dtype)
+                    and pd.options.future.distinguish_nan_and_na
+                    and not from_pandas
+                ):
+                    return as_column(
+                        pd.array(arbitrary, dtype=dtype), nan_as_null=False
+                    )
                 # nan_as_null=False, but we want to allow pd.NA values
                 arbitrary = pa.array(
                     arbitrary,
@@ -3941,6 +4178,10 @@ def as_column(
                 isinstance(
                     element,
                     (datetime.datetime, datetime.timedelta, pd.Interval),
+                )
+                or (
+                    PANDAS_GE_31
+                    and isinstance(element, (np.datetime64, np.timedelta64))
                 )
                 or element is pd.NaT
             ):

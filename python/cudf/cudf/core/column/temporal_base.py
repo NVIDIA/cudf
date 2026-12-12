@@ -16,6 +16,7 @@ import pylibcudf as plc
 
 import cudf
 from cudf.api.types import is_scalar
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.column.column import ColumnBase, as_column, column_empty
 from cudf.core.dtype.validators import (
     is_dtype_obj_datetime_tz,
@@ -162,6 +163,12 @@ class TemporalBaseColumn(ColumnBase, Scannable):
                 raise TypeError(
                     f"Invalid value '{value}' for dtype '{self.dtype}'"
                 )
+        if (
+            isinstance(value, pd.arrays.DatetimeArray)
+            and isinstance(self.dtype, pd.DatetimeTZDtype)
+            and value.dtype == self.dtype
+        ):
+            return as_column(value)
         return super()._cast_setitem_value(value)
 
     def _process_values_for_isin(
@@ -363,6 +370,46 @@ class TemporalBaseColumn(ColumnBase, Scannable):
             replacement = as_column(replacement)
             if replacement.can_cast_safely(self.dtype):
                 replacement = replacement.astype(self.dtype)
+        if (
+            PANDAS_GE_31
+            and self.dtype.kind == "M"
+            and self.time_unit == "ns"
+            and isinstance(replacement, type(self))
+            and (
+                replacement.time_unit != "ns"
+                or (
+                    isinstance(to_replace, type(self))
+                    and to_replace.time_unit != "ns"
+                )
+            )
+        ):
+            # Only matched replacements need to fit the existing resolution.
+            # Cast before viewing timestamps as integers so coarse values
+            # cannot silently become unrelated nanosecond timestamps.
+            if (
+                isinstance(to_replace, type(self))
+                and to_replace.time_unit != "ns"
+            ):
+                scale = unit_to_nanoseconds_conversion[to_replace.time_unit]
+                max_tick = np.iinfo(np.int64).max // scale
+                ticks = to_replace.astype(self._UNDERLYING_DTYPE)
+                representable = (
+                    (ticks >= -max_tick) & (ticks <= max_tick)
+                ).fillna(True)
+                to_replace = to_replace.apply_retention_mask(
+                    representable
+                ).astype(self.dtype)
+                replacement = replacement.apply_retention_mask(representable)
+            matches = to_replace.isin(self)
+            to_replace = to_replace.apply_retention_mask(matches)
+            replacement = replacement.apply_retention_mask(matches)
+            try:
+                replacement = replacement.astype(self.dtype)
+            except pd.errors.OutOfBoundsDatetime as err:
+                raise pd.errors.OutOfBoundsDatetime(
+                    f"Incompatible (high-resolution) value for dtype='{self.dtype}'. "
+                    "Explicitly cast before operating."
+                ) from err
         if isinstance(to_replace, type(self)):
             to_replace = to_replace.astype(self._UNDERLYING_DTYPE)
         if isinstance(replacement, type(self)):

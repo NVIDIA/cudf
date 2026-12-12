@@ -8,14 +8,18 @@ import os
 import re
 import shutil
 from io import BytesIO, StringIO
+from itertools import pairwise
+from unittest.mock import patch
 
 import cupy as cp
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import cudf
 from cudf import read_csv
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 from cudf.testing._utils import assert_exceptions_equal
 
@@ -1600,6 +1604,442 @@ def test_csv_writer_numeric_data(numeric_types_as_str, tmp_path):
     assert_eq(expect, got)
 
 
+@pytest.mark.parametrize("chunksize", [None, 1, 2])
+@pytest.mark.parametrize("placement", ["column", "index", "multiindex"])
+def test_csv_writer_naive_datetime_pandas_format(chunksize, placement):
+    times = pd.DatetimeIndex(
+        ["2025-01-01", "2025-01-02 12:34:56.123456789", None],
+        dtype="datetime64[ns]",
+        name="when",
+    )
+    frame = pd.DataFrame({"when": times, "x": [0, 1, 2]})
+    if placement == "index":
+        frame = frame.set_index("when")
+    elif placement == "multiindex":
+        frame = frame.set_index(["when", "x"])
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame).to_csv(
+            chunksize=chunksize, na_rep="missing"
+        )
+    assert actual == frame.to_csv(chunksize=chunksize, na_rep="missing")
+
+
+@pytest.mark.parametrize("codes", [[0], [0, 1]])
+def test_csv_datetime_multiindex_format_uses_referenced_labels(codes):
+    levels = [
+        pd.to_datetime(["2025-01-01", "2025-01-02 12:00:00"], format="mixed"),
+        ["a", "b"],
+    ]
+    labels = [codes, codes]
+    expected = pd.DataFrame(
+        {"x": codes}, index=pd.MultiIndex(levels=levels, codes=labels)
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.DataFrame(
+            {"x": codes}, index=cudf.MultiIndex(levels=levels, codes=labels)
+        )
+        assert actual.to_csv(chunksize=1) == expected.to_csv(chunksize=1)
+
+
+def test_csv_sliced_datetime_multiindex_preserves_validity():
+    dates = pd.to_datetime(
+        ["2025-01-01", None, "2025-01-03 12:00:00.123", None], format="mixed"
+    )
+    idx = pd.MultiIndex.from_arrays([dates, ["a", "b", "c", "d"]])
+    frame = pd.DataFrame({"x": [0, 1, 2, 3]}, index=idx)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = (
+            cudf.from_pandas(frame)
+            .iloc[1:]
+            .to_csv(chunksize=1, na_rep="missing")
+        )
+    assert actual == frame.iloc[1:].to_csv(chunksize=1, na_rep="missing")
+
+
+@pytest.mark.parametrize("compression", [None, "zstd"])
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_csv_datetime_write_prepares_one_chunk_at_a_time(
+    tmp_path, monkeypatch, remote, fail_first, compression
+):
+    import fsspec
+
+    import pylibcudf as plc
+
+    from cudf.core.column.datetime import DatetimeColumn
+
+    fs = fsspec.filesystem("memory" if remote else "file")
+    path = str(tmp_path / "data.csv")
+    fs.pipe(path, b"previous output")
+    frame = pd.DataFrame(
+        {"when": pd.date_range("2025-01-01", periods=3, freq="12h")}
+    )
+    events = []
+    render = DatetimeColumn.as_string_column
+    write = plc.io.csv.write_csv
+
+    def record_render(self, *args, **kwargs):
+        events.append(("render", len(self)))
+        if fail_first:
+            raise MemoryError("formatting failed")
+        return render(self, *args, **kwargs)
+
+    def record_write(options):
+        events.append(("write", None))
+        return write(options)
+
+    monkeypatch.setattr(DatetimeColumn, "as_string_column", record_render)
+    monkeypatch.setattr(plc.io.csv, "write_csv", record_write)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame)
+        if fail_first:
+            with pytest.raises(MemoryError, match="formatting failed"):
+                actual.to_csv(
+                    path, filesystem=fs, chunksize=1, compression=compression
+                )
+            assert fs.cat(path) == b"previous output"
+        else:
+            actual.to_csv(
+                path, filesystem=fs, chunksize=1, compression=compression
+            )
+            assert events == [("render", 1), ("write", None)] * len(frame)
+            data = fs.cat(path)
+            if compression:
+                import zstandard
+
+                with zstandard.ZstdDecompressor().stream_reader(
+                    data
+                ) as reader:
+                    data = reader.read()
+            assert data.decode() == frame.to_csv(chunksize=1)
+
+
+@pytest.mark.parametrize("options", [{"sep": ""}, {"na_rep": object()}])
+@pytest.mark.parametrize("remote", [False, True])
+def test_csv_writer_invalid_options_preserve_destination(
+    tmp_path, remote, options
+):
+    import fsspec
+
+    fs = fsspec.filesystem("memory" if remote else "file")
+    path = str(tmp_path / "existing.csv")
+    fs.pipe(path, b"previous output")
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.from_pandas(
+            pd.DataFrame({"when": pd.date_range("2025-01-01", periods=2)})
+        )
+        with pytest.raises(TypeError):
+            frame.to_csv(path, filesystem=fs, chunksize=1, **options)
+    assert fs.cat(path) == b"previous output"
+
+
+@pytest.mark.parametrize("chunksize,rows", [(1, 3), (None, 50_001)])
+def test_csv_datetime_chunks_reuse_native_file_sink(tmp_path, chunksize, rows):
+    import pylibcudf as plc
+
+    path = tmp_path / "dates.csv"
+    frame = pd.DataFrame(
+        {"when": pd.date_range("2025-01-01", periods=rows, freq="s"), "x": 1}
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame)
+        with patch.object(plc.io, "SinkInfo", wraps=plc.io.SinkInfo) as sinks:
+            actual.to_csv(path, chunksize=chunksize, index=False)
+    sinks.open_file.assert_called_once_with(str(path))
+    assert path.read_text() == frame.to_csv(chunksize=chunksize, index=False)
+
+
+@pytest.mark.parametrize("chunksize", [None, 1])
+@pytest.mark.parametrize("placement", ["column", "index", "multiindex"])
+@pytest.mark.parametrize("arrow", [False, True])
+@pytest.mark.parametrize("tz", ["America/New_York", "Asia/Kathmandu"])
+def test_csv_writer_timezone_offsets(
+    tz, arrow, placement, chunksize, monkeypatch
+):
+    from cudf.core.column.datetime import DatetimeTZColumn
+
+    times = (
+        pd.to_datetime(
+            [
+                "2024-11-03 04:00:00",
+                "2024-11-03 05:30:00.123",
+                "2024-11-03 06:30:00.123456",
+                "2024-11-03 07:00:00.123456789",
+                None,
+            ],
+            utc=True,
+            format="mixed",
+        )
+        .as_unit("ns")
+        .tz_convert(tz)
+    )
+    values = pd.Series(
+        times,
+        dtype=pd.ArrowDtype(pa.timestamp("ns", tz)) if arrow else times.dtype,
+    )
+    frame = pd.DataFrame({"when": values, "value": range(len(times))})
+    with cudf.option_context("mode.pandas_compatible", True):
+        ticks = pa.array(times).cast(pa.int64())
+        actual = cudf.DataFrame(
+            {
+                "when": cudf.Series(ticks).astype(values.dtype),
+                "value": range(len(times)),
+            }
+        )
+        if placement != "column":
+            keys = ["when", "value"] if placement == "multiindex" else ["when"]
+            actual = actual.set_index(keys)
+            frame = frame.set_index(keys)
+        expected = frame.to_csv(chunksize=chunksize, na_rep="missing")
+
+        def unexpected_host_conversion(*args, **kwargs):
+            pytest.fail("the CSV writer materialized timezone data in pandas")
+
+        monkeypatch.setattr(
+            DatetimeTZColumn, "to_pandas", unexpected_host_conversion
+        )
+        assert actual.to_csv(chunksize=chunksize, na_rep="missing") == expected
+
+
+@pytest.mark.parametrize("tz", ["UTC", "Africa/Monrovia", "Asia/Colombo"])
+@pytest.mark.parametrize("quoting", [csv.QUOTE_MINIMAL, csv.QUOTE_NONE])
+def test_csv_writer_timezone_single_field(tz, quoting):
+    times = pd.DatetimeIndex(["1890-01-01", None], tz="UTC").tz_convert(tz)
+    expected = pd.Series(times, name="time").to_frame()
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.from_pandas(expected)
+        if quoting == csv.QUOTE_NONE:
+            with pytest.raises(csv.Error, match="single empty field"):
+                expected.to_csv(index=False, quoting=quoting)
+            with pytest.raises(csv.Error, match="single empty field"):
+                frame.to_csv(index=False, quoting=quoting)
+        else:
+            assert frame.to_csv(
+                index=False, quoting=quoting
+            ) == expected.to_csv(index=False, quoting=quoting)
+
+
+@pytest.mark.parametrize(
+    "ticks, tz",
+    [
+        (np.iinfo("int64").max, "Asia/Kathmandu"),
+        (np.iinfo("int64").min + 1, "America/New_York"),
+    ],
+)
+@pytest.mark.parametrize("arrow", [False, True])
+def test_csv_writer_timezone_out_of_bounds(ticks, tz, arrow):
+    dtype = (
+        pd.ArrowDtype(pa.timestamp("ns", tz))
+        if arrow
+        else pd.DatetimeTZDtype("ns", tz)
+    )
+    # pandas 3.0 wraps these values for Arrow dtypes. Its native dtype
+    # reports the same overflow as either backend on pandas 3.1.
+    expected = pd.DataFrame(
+        {"when": pd.array([ticks], dtype=pd.DatetimeTZDtype("ns", tz))}
+    )
+    with pytest.raises(pd.errors.OutOfBoundsDatetime):
+        expected.to_csv(index=False)
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame(
+            {"when": cudf.Series([ticks], dtype="int64").astype(dtype)}
+        )
+        with pytest.raises(pd.errors.OutOfBoundsDatetime):
+            frame.to_csv(index=False)
+
+
+@pytest.mark.parametrize("as_index", [False, True])
+@pytest.mark.parametrize("na_rep", ["NaT", "2024-01-01", "missing"])
+def test_csv_writer_timezone_categorical_replacement(as_index, na_rep):
+    times = pd.DatetimeIndex(["2024-11-03 08:00", None], tz="America/New_York")
+    source = pd.DataFrame({"when": pd.Categorical(times), "value": [1, 2]})
+    if as_index:
+        source = source.set_index("when")
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.from_pandas(source)
+        try:
+            expected = source.to_csv(na_rep=na_rep)
+        except TypeError as err:
+            with pytest.raises(TypeError) as got:
+                frame.to_csv(na_rep=na_rep)
+            assert str(got.value) == str(err)
+        else:
+            assert frame.to_csv(na_rep=na_rep) == expected
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize(
+    "placement, sep, terminator, na_rep",
+    [
+        ("column", " ", "\n", ""),
+        ("index", ",", ":|", ""),
+        ("multiindex", ".", "\n", ""),
+        ("arrow", " ", "\n", ""),
+        ("zoned", "+", "\n", ""),
+        ("category", " ", "\n", ""),
+        ("missing", ",", "\n", "NA,NA"),
+    ],
+)
+def test_csv_unquoted_datetime_fields_preserve_destination(
+    tmp_path, remote, placement, sep, terminator, na_rep
+):
+    import fsspec
+
+    fs = fsspec.filesystem("memory" if remote else "file")
+    path = str(tmp_path / "timestamps.csv")
+    times = pd.to_datetime(
+        ["2025-01-01", "2025-01-02 12:30:00.123", None], format="mixed"
+    )
+    if placement == "arrow":
+        times = pd.array(times, dtype="timestamp[us][pyarrow]")
+    elif placement == "zoned":
+        times = times.tz_localize("Asia/Kathmandu")
+    elif placement == "category":
+        times = pd.Categorical(times)
+    pdf = pd.DataFrame({"t": times, "x": [1, 2, 3]})
+    if placement in ("index", "multiindex"):
+        pdf = pdf.set_index(["t", "x"] if placement == "multiindex" else "t")
+    options = dict(
+        index=placement in ("index", "multiindex"),
+        header=False,
+        chunksize=1,
+        quoting=csv.QUOTE_NONE,
+        sep=sep,
+        lineterminator=terminator,
+        na_rep=na_rep,
+    )
+    with pytest.raises(csv.Error, match="need to escape"):
+        pdf.to_csv(**options)
+    fs.pipe(path, b"original")
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pytest.raises(csv.Error, match="need to escape"):
+            cudf.from_pandas(pdf).to_csv(path, filesystem=fs, **options)
+    assert fs.cat(path) == b"original"
+
+
+@pytest.mark.parametrize(
+    "sep, terminator", [(" ", "\n"), (",", ":|"), ("9", "\n")]
+)
+def test_csv_unquoted_datetime_fields_safe_dialect(sep, terminator):
+    pdf = pd.DataFrame({"when": pd.date_range("2025-01-01", periods=3)})
+    options = dict(
+        index=False,
+        sep=sep,
+        lineterminator=terminator,
+        na_rep=sep,
+        quoting=csv.QUOTE_NONE,
+        chunksize=1,
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        assert cudf.from_pandas(pdf).to_csv(**options) == pdf.to_csv(**options)
+
+
+@pytest.mark.parametrize("terminator", ["-", ":|", "日-"])
+@pytest.mark.parametrize("chunksize", [None, 1])
+def test_csv_writer_datetime_custom_terminator(terminator, chunksize):
+    pdf = pd.DataFrame(
+        {
+            "時": pd.to_datetime(
+                ["2024-01-01", "2024-01-02 01:30", "2024-01-03"],
+                format="mixed",
+            ),
+            "日:": ["ordinary", 'quoted"日', "前日後"],
+        }
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.from_pandas(pdf).to_csv(
+            index=False,
+            header=True,
+            lineterminator=terminator,
+            chunksize=chunksize,
+        )
+    assert result == pdf.to_csv(
+        index=False,
+        header=True,
+        lineterminator=terminator,
+        chunksize=chunksize,
+    )
+
+
+@pytest.mark.parametrize(
+    "quoting, header",
+    [(csv.QUOTE_MINIMAL, '"right>edge"'), (csv.QUOTE_NONE, "right>edge")],
+)
+def test_csv_writer_custom_terminator_header_quote_style(quoting, header):
+    frame = cudf.DataFrame({"right>edge": ["value"]})
+    assert (
+        frame.to_csv(index=False, lineterminator="<>", quoting=quoting)
+        == f"{header}<>value<>"
+    )
+
+
+@pytest.mark.parametrize(
+    "labels, terminator",
+    [
+        (["left,right"], "<>"),
+        (["first<>second"], "<>"),
+        (["line\nbreak"], "<>"),
+        (["tailab"], "aba"),
+        (["café"], "éé"),
+        (["prefixx", "yrow"], "x,y"),
+    ],
+)
+@pytest.mark.parametrize("chunksize", [None, 1])
+@pytest.mark.parametrize("remote", [False, True])
+def test_csv_writer_rejects_ambiguous_unquoted_header(
+    tmp_path, labels, terminator, chunksize, remote
+):
+    import fsspec
+
+    fs = fsspec.filesystem("memory" if remote else "file")
+    path = str(tmp_path / "existing.csv")
+    fs.pipe(path, b"original")
+    destination = f"memory://{path}" if remote else path
+    pdf = pd.DataFrame(
+        {label: pd.date_range("2024-01-01", periods=2) for label in labels}
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        df = cudf.from_pandas(pdf)
+        kwargs = {
+            "index": False,
+            "quoting": csv.QUOTE_NONE,
+            "lineterminator": terminator,
+            "chunksize": chunksize,
+        }
+        with pytest.raises(csv.Error, match="need to escape"):
+            df.to_csv(destination, **kwargs)
+        assert fs.cat(path) == b"original"
+        rows = pdf.to_csv(index=False, header=False, lineterminator="\n")
+        assert df.to_csv(header=False, **kwargs) == rows.replace(
+            "\n", terminator
+        )
+
+
+@pytest.mark.parametrize(
+    "label, terminator", [("left<", "<>"), ("和日", "前日")]
+)
+def test_csv_writer_unquoted_header_with_partial_terminator(label, terminator):
+    pdf = pd.DataFrame({label: ["value"]})
+    kwargs = {
+        "index": False,
+        "quoting": csv.QUOTE_NONE,
+        "lineterminator": terminator,
+    }
+    with cudf.option_context("mode.pandas_compatible", False):
+        assert (
+            cudf.from_pandas(pdf).to_csv(**kwargs)
+            == f"{label}{terminator}value{terminator}"
+        )
+    with pytest.raises(csv.Error, match="need to escape") as expected:
+        pdf.to_csv(**kwargs)
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(csv.Error) as got,
+    ):
+        cudf.from_pandas(pdf).to_csv(**kwargs)
+    assert str(got.value) == str(expected.value)
+
+
 def test_csv_writer_datetime_data(tmp_path):
     pdf_df_fname = tmp_path / "pdf_df_2.csv"
     gdf_df_fname = tmp_path / "gdf_df_2.csv"
@@ -1662,21 +2102,12 @@ def test_csv_writer_terminator_sep(lineterminator, sep, cudf_mixed_dataframe):
 @pytest.mark.parametrize(
     "lineterminator", ["\r\n", "ABC", "\t\t", np.str_("\r\n")]
 )
-def test_csv_writer_multichar_terminator(lineterminator, cudf_mixed_dataframe):
-    df = cudf_mixed_dataframe
-
-    default_terminator_csv = StringIO()
-    df.to_csv(default_terminator_csv)
-
-    # Need to check manually since readers don't support
-    # multicharacter line terminators
-    expected = default_terminator_csv.getvalue().replace("\n", lineterminator)
-
-    buffer = StringIO()
-    df.to_csv(buffer, lineterminator=lineterminator)
-    got = buffer.getvalue()
-
-    assert_eq(expected, got)
+def test_csv_writer_multichar_terminator(
+    lineterminator, cudf_mixed_dataframe, pd_mixed_dataframe
+):
+    result = cudf_mixed_dataframe.to_csv(lineterminator=lineterminator)
+    expected = pd_mixed_dataframe.to_csv(lineterminator=lineterminator)
+    assert result == expected
 
 
 @pytest.mark.parametrize(
@@ -2008,7 +2439,8 @@ def test_csv_reader_category(dtype):
     df = cudf.DataFrame({"a": [1, 2, 3, None], "b": ["a", "b", None, "c"]})
     csv_buf = df.to_csv()
 
-    actual = cudf.read_csv(StringIO(csv_buf), dtype=dtype)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(StringIO(csv_buf), dtype=dtype)
     expected = pd.read_csv(StringIO(csv_buf), dtype=dtype)
 
     assert_eq(expected, actual, check_dtype=True)
@@ -2473,3 +2905,1053 @@ def test_to_csv_quoting_empty_dataframe(quoting):
     pandas_output = pdf.to_csv(quoting=quoting)
 
     assert cudf_output == pandas_output
+
+
+@pytest.mark.parametrize("dtype", ["category", {"a": "category"}])
+@pytest.mark.parametrize("options", [{"decimal": ","}, {"thousands": "."}])
+def test_csv_category_numeric_separators(dtype, options):
+    data = "a\n001\n1\nNA\n"
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(StringIO(data), sep=";", dtype=dtype, **options)
+    assert_eq(
+        pd.read_csv(StringIO(data), sep=";", dtype=dtype, **options), actual
+    )
+    classic = cudf.read_csv(StringIO(data), dtype=dtype)
+    assert classic["a"].cat.categories.to_arrow().to_pylist() == ["001", "1"]
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("names", [None, ["a", "b", "c"]])
+@pytest.mark.parametrize("usecols", [None, ["b", "c"]])
+def test_csv_positional_category_inference(names, usecols):
+    data = "a;b;c\n001;001;01\n1;01;02\n"
+    options = {"sep": ";", "header": 0, "names": names, "usecols": usecols}
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(
+            StringIO(data), dtype=["category", str, "category"], **options
+        )
+        expected = cudf.read_csv(
+            StringIO(data),
+            dtype={"a": "category", "b": str, "c": "category"},
+            **options,
+        )
+        assert_eq(expected, actual)
+        assert actual["b"].to_arrow().to_pylist() == ["001", "01"]
+        assert actual["c"].cat.categories.to_arrow().to_pylist() == [1, 2]
+        single = cudf.read_csv(StringIO("a\n001\n1\n"), dtype=["category"])
+        assert single["a"].cat.categories.to_arrow().to_pylist() == [1]
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("dtype", ["category", {"a": "category"}])
+@pytest.mark.parametrize(
+    "rows", ["9007199254740992\n9007199254740993", "NA\nNA", ""]
+)
+@pytest.mark.parametrize("quoting", [csv.QUOTE_MINIMAL, csv.QUOTE_NONNUMERIC])
+def test_csv_category_inference_quoting(dtype, rows, quoting):
+    data = f"a\n{rows}\n"
+    expected = pd.read_csv(StringIO(data), dtype=dtype, quoting=quoting)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(StringIO(data), dtype=dtype, quoting=quoting)
+    assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("name", ["data.csv", ".gz", ".GZ"])
+def test_csv_category_from_local_symlink(tmp_path, name):
+    data = b"key,cat\n100,1.2-\n200,001\n"
+    target = tmp_path / "source"
+    target.write_bytes(data if name == "data.csv" else gzip.compress(data))
+    path = tmp_path / name
+    path.symlink_to(target)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(path, dtype=[int, "category"])
+    assert_eq(pd.read_csv(BytesIO(data), dtype={"cat": "category"}), actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("rule", ["nonmatching", "identity"])
+@pytest.mark.parametrize("nrows", [None, 2])
+def test_csv_category_keeps_local_source(tmp_path, monkeypatch, rule, nrows):
+    data = b"key,cat\n100,1.2-\n200,001\n300,002\n"
+    path = tmp_path / "data.csv"
+    path.write_bytes(data)
+    pattern, replacement = (
+        ("unmatched-directory", "s3://unused")
+        if rule == "nonmatching"
+        else (str(tmp_path), "$&")
+    )
+    monkeypatch.setenv("LIBCUDF_MMAP_ENABLED", "OFF")
+    monkeypatch.setenv("LIBCUDF_IO_REROUTE_LOCAL_DIR_PATTERN", pattern)
+    monkeypatch.setenv("LIBCUDF_IO_REROUTE_REMOTE_DIR_PATTERN", replacement)
+
+    def fail_if_buffered(*args):
+        pytest.fail("Reading a local CSV should not buffer a remote snapshot")
+
+    monkeypatch.setattr("cudf.io.csv._snapshot_csv_windows", fail_if_buffered)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(path, dtype=[int, "category"], nrows=nrows)
+    expected = pd.read_csv(
+        BytesIO(data), dtype={"cat": "category"}, nrows=nrows
+    )
+    assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("stage", ["header", "category"])
+@pytest.mark.parametrize("change", ["replace", "rewrite", "preserve-mtime"])
+def test_csv_category_detects_changed_file(
+    tmp_path, monkeypatch, stage, change
+):
+    import pylibcudf as plc
+
+    path = tmp_path / "data.csv"
+    original = "key,cat\n100,1.2-\n200,001\n"
+    updated = "key,cat\n300,2.1-\n400,002\n"
+    path.write_text(original)
+    reader = plc.io.csv.read_csv
+    monkeypatch.setenv("LIBCUDF_IO_REROUTE_LOCAL_DIR_PATTERN", "unmatched")
+    monkeypatch.setenv("LIBCUDF_IO_REROUTE_REMOTE_DIR_PATTERN", "s3://unused")
+
+    def read_and_change(options):
+        result = reader(options)
+        if path.read_text() == original:
+            if change == "replace":
+                new_path = tmp_path / "new.csv"
+                new_path.write_text(updated)
+                new_path.replace(path)
+            else:
+                stat = path.stat()
+                path.write_text(updated)
+                if change == "preserve-mtime":
+                    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        return result
+
+    monkeypatch.setattr(plc.io.csv, "read_csv", read_and_change)
+    dtype = [int, "category"] if stage == "header" else {"cat": "category"}
+    with cudf.option_context("mode.pandas_compatible", True):
+        if change != "replace":
+            with pytest.raises(OSError, match="CSV source changed"):
+                cudf.read_csv(path, dtype=dtype)
+        else:
+            actual = cudf.read_csv(path, dtype=dtype)
+            assert_eq(
+                pd.read_csv(StringIO(original), dtype={"cat": "category"}),
+                actual,
+            )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize(
+    "phase", ["header", "recovery", "new-schema", "one-pass"]
+)
+def test_csv_category_uses_one_s3_object(
+    tmp_path, monkeypatch, phase, compressed
+):
+    import pylibcudf as plc
+
+    s3fs = pytest.importorskip("s3fs")
+    fs = s3fs.S3FileSystem(anon=True)
+    monkeypatch.setattr("cudf.io.csv._kvikio_s3_filesystem", lambda path: fs)
+    if hasattr(fs, "max_concurrency"):
+        monkeypatch.setattr(fs, "max_concurrency", 8)
+    original = b"key,cat\n100,1.2-\n200,001\n"
+    replacement = b"key,cat\n300,2.1-\n400,002\n"
+    if phase == "one-pass":
+        original = b"key,cat\n100,1\n200,2\n"
+    elif phase == "new-schema":
+        replacement = b"key,changed\n300,7\n"
+    path = tmp_path / ("data.csv.gz" if compressed else "data.csv")
+    uri = f"s3://bucket/{path.name}"
+    encode = gzip.compress if compressed else bytes
+    original_bytes, replacement_bytes = encode(original), encode(replacement)
+    path.write_bytes(original_bytes)
+    requests = []
+
+    # Model an unversioned object that changes from A to B and back to A.
+    # libcudf reads a real local file for the direct KvikIO path.
+    source_info = plc.io.SourceInfo
+    monkeypatch.setattr(
+        plc.io,
+        "SourceInfo",
+        lambda sources: source_info([path] if sources == [uri] else sources),
+    )
+    reader = plc.io.csv.read_csv
+    parses = 0
+
+    def read_csv(options):
+        nonlocal parses
+        result = reader(options)
+        parses += 1
+        path.write_bytes(replacement_bytes if parses == 1 else original_bytes)
+        return result
+
+    monkeypatch.setattr(plc.io.csv, "read_csv", read_csv)
+
+    def call_s3(method, **kwargs):
+        assert method == "get_object" and "Range" not in kwargs
+        requests.append(method)
+        body = _CsvResponseBody(path.read_bytes())
+        path.write_bytes(
+            replacement_bytes if phase == "header" else original_bytes
+        )
+        return {"Body": body}
+
+    monkeypatch.setattr(fs, "call_s3", call_s3)
+    monkeypatch.setattr(fs, "info", lambda *args, **kwargs: {"ETag": "A"})
+    expected_bytes = (
+        original if phase in {"header", "one-pass"} else replacement
+    )
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        actual = cudf.read_csv(
+            uri,
+            filesystem=fs,
+            dtype=[int, "category"]
+            if phase == "header"
+            else {"cat": "category"},
+        )
+    assert_eq(
+        pd.read_csv(BytesIO(expected_bytes), dtype={"cat": "category"}), actual
+    )
+    assert requests == ([] if phase == "one-pass" else ["get_object"])
+    assert (
+        parses
+        == {"header": 3, "recovery": 3, "new-schema": 2, "one-pass": 1}[phase]
+    )
+
+
+class _CsvResponseBody(BytesIO):
+    async def read(self, size):
+        return super().read(size)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("positional", [False, True])
+@pytest.mark.parametrize("values", ["1.2-\n001", "1\n2"])
+def test_csv_compressed_category_row_limit_one_get(
+    tmp_path, monkeypatch, positional, values
+):
+    import pylibcudf as plc
+
+    s3fs = pytest.importorskip("s3fs")
+    fs = s3fs.S3FileSystem(anon=True, skip_instance_cache=True)
+    data = ("id,cat\n1," + values.replace("\n", "\n2,") + "\n3,3\n").encode()
+    compressed = gzip.compress(data)
+    path = tmp_path / "input.csv.gz"
+    path.write_bytes(compressed)
+    uri = "s3://bucket/input.csv.gz"
+    info = plc.io.SourceInfo
+    monkeypatch.setattr(
+        plc.io, "SourceInfo", lambda src: info([path] if src == [uri] else src)
+    )
+    monkeypatch.setattr("cudf.io.csv._kvikio_s3_filesystem", lambda _: fs)
+    events = []
+
+    def get_object(method, **kwargs):
+        assert method == "get_object" and "Range" not in kwargs
+        events.append("download")
+        return {"Body": _CsvResponseBody(compressed)}
+
+    reader = plc.io.csv.read_csv
+
+    def read(options):
+        events.append("parse")
+        return reader(options)
+
+    monkeypatch.setattr(fs, "call_s3", get_object)
+    monkeypatch.setattr(plc.io.csv, "read_csv", read)
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        actual = cudf.read_csv(
+            uri,
+            nrows=2,
+            filesystem=fs,
+            dtype=[int, "category"] if positional else {"cat": "category"},
+        )
+    assert_eq(
+        pd.read_csv(BytesIO(data), nrows=2, dtype={"cat": "category"}), actual
+    )
+    assert events[0] == "download" and events.count("download") == 1
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize(
+    "complete,large", [(True, False), (True, True), (False, False)]
+)
+def test_csv_s3_category_single_get(tmp_path, monkeypatch, complete, large):
+    import pylibcudf as plc
+
+    s3fs = pytest.importorskip("s3fs")
+    fs = s3fs.S3FileSystem(anon=True, skip_instance_cache=True)
+    monkeypatch.setattr("cudf.io.csv._kvikio_s3_filesystem", lambda _: fs)
+    data = b"id,cat\n100,1.2-\n200,001\n"
+    if large:
+        # Leave a short final block after the response rolls over to disk.
+        data = b"#" + b"x" * ((2 << 20) - 2) + b"\n" + data
+    path = tmp_path / "input.csv"
+    path.write_bytes(data)
+    uri = "s3://bucket/input.csv"
+    info = plc.io.SourceInfo
+    monkeypatch.setattr(
+        plc.io, "SourceInfo", lambda src: info([path] if src == [uri] else src)
+    )
+
+    body = _CsvResponseBody(data)
+
+    def get_object(method, **kwargs):
+        assert method == "get_object"
+        assert kwargs == {"Bucket": "bucket", "Key": "input.csv"}
+        return {
+            "Body": body,
+            "ContentLength": len(data) if complete else len(data) + 1,
+        }
+
+    monkeypatch.setattr(fs, "call_s3", get_object)
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        if complete:
+            actual = cudf.read_csv(
+                uri, filesystem=fs, dtype=[int, "category"], comment="#"
+            )
+            assert_eq(
+                pd.read_csv(
+                    BytesIO(data), dtype={"cat": "category"}, comment="#"
+                ),
+                actual,
+            )
+        else:
+            with pytest.raises(OSError, match="Incomplete S3 object read"):
+                cudf.read_csv(
+                    uri, filesystem=fs, dtype=[int, "category"], comment="#"
+                )
+    assert body.closed
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("positional", [False, True])
+@pytest.mark.parametrize(
+    "selection",
+    [
+        "rows",
+        "max-rows",
+        "skipped-prefix",
+        "stalled-write",
+        "parser-error",
+        "offset",
+        "initial",
+        "empty",
+        "changed",
+        "blank-tail",
+        "comment-tail",
+    ],
+)
+def test_csv_s3_category_bounded_reads(
+    tmp_path, monkeypatch, selection, positional
+):
+    import pylibcudf as plc
+
+    s3fs = pytest.importorskip("s3fs")
+    fs = s3fs.S3FileSystem(anon=True, skip_instance_cache=True)
+    monkeypatch.setattr("cudf.io.csv._kvikio_s3_filesystem", lambda path: fs)
+    rows = b"100,1.2-\n200,001\n" * (1 << 17)
+    options = {
+        "dtype": [str, "category"] if positional else {"cat": "category"}
+    }
+    if selection == "max-rows":
+        data = b"key,cat\n" + rows[: 17 * 8192]
+        options["nrows"] = np.iinfo(np.int32).max
+    elif selection == "skipped-prefix":
+        data = rows * 5
+        options.update(
+            nrows=2, skiprows=160000, names=["key", "cat"], header=None
+        )
+    elif selection in {
+        "rows",
+        "changed",
+        "empty",
+        "stalled-write",
+        "parser-error",
+    }:
+        data = (
+            b'key,cat\n"' + b"q" * 66000 + b'\nblank",1.2-\n200,001\n' + rows
+        )
+        options["nrows"] = 0 if selection == "empty" else 2
+    else:
+        data = rows
+        if selection in {"blank-tail", "comment-tail"}:
+            tail = b"\n" if selection == "blank-tail" else b"# note\n"
+            data = rows[: 17 * 8] + tail * (1 << 20)
+            options["comment"] = "#"
+        offset = len(rows) // 2 + 5 if selection == "offset" else 0
+        options.update(header=None, byte_range=(offset, 145))
+        if not positional:
+            options["names"] = ["key", "cat"]
+    path = tmp_path / "data.csv"
+    path.write_bytes(data)
+    uri = "s3://bucket/data.csv"
+    info = plc.io.SourceInfo
+    monkeypatch.setattr(
+        plc.io,
+        "SourceInfo",
+        lambda sources: info([path] if sources == [uri] else sources),
+    )
+    requests = []
+    scratch_files = []
+    scratch_descriptors = []
+    if selection in {
+        "skipped-prefix",
+        "stalled-write",
+        "changed",
+        "parser-error",
+    }:
+        import tempfile
+
+        temp_file = tempfile.TemporaryFile
+
+        class ShortWriter:
+            def __init__(self, **kwargs):
+                self.file = temp_file(**kwargs)
+                scratch_files.append(self.file)
+                scratch_descriptors.append(os.fstat(self.file.fileno()))
+
+            def fileno(self):
+                return self.file.fileno()
+
+            def close(self):
+                self.file.close()
+
+            def write(self, data):
+                if selection == "stalled-write" and self.file.tell():
+                    return 0
+                return self.file.write(data[:8192])
+
+        monkeypatch.setattr("cudf.io.csv.tempfile.TemporaryFile", ShortWriter)
+    monkeypatch.setattr(
+        fs,
+        "info",
+        lambda *a, **k: {
+            "name": "bucket/data.csv",
+            "ETag": '"A"',
+            "size": len(data),
+            "type": "file",
+        },
+    )
+
+    class Body(BytesIO):
+        async def read(self):
+            return super().read()
+
+    async def call_s3(method, **kwargs):
+        assert method == "get_object" and kwargs["IfMatch"] == '"A"'
+        if selection == "changed" and requests:
+            raise PermissionError("ETag changed")
+        first, last = map(
+            int, kwargs["Range"].removeprefix("bytes=").split("-")
+        )
+        requests.append((first, last))
+        return {"Body": Body(data[first : last + 1]), "ETag": '"A"'}
+
+    monkeypatch.setattr(fs, "_call_s3", call_s3)
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        expected = cudf.read_csv(BytesIO(data), **options)
+        if selection == "parser-error":
+            original_parser = plc.io.csv.read_csv
+            snapshot_reads = 0
+
+            def fail_after_probe(options):
+                nonlocal snapshot_reads
+                if len(requests) > 1:
+                    snapshot_reads += 1
+                    if snapshot_reads == 2:
+                        raise ValueError("CSV parse failed")
+                return original_parser(options)
+
+            monkeypatch.setattr(plc.io.csv, "read_csv", fail_after_probe)
+        failures = {
+            "stalled-write": (OSError, "snapshot write made no progress"),
+            "changed": (PermissionError, "ETag changed"),
+            "parser-error": (ValueError, "CSV parse failed"),
+        }
+        if selection in failures:
+            exception_type, message = failures[selection]
+            with pytest.raises(exception_type, match=message) as exc:
+                cudf.read_csv(uri, filesystem=fs, **options)
+            assert exc.traceback
+            assert len(scratch_files) == 1 and scratch_files[0].closed
+            # The traceback still holds the parser frame and its native options.
+            for fd in os.listdir("/proc/self/fd"):
+                try:
+                    stat = os.fstat(int(fd))
+                except OSError:
+                    continue
+                assert not os.path.samestat(stat, scratch_descriptors[0])
+            return
+        actual = cudf.read_csv(uri, filesystem=fs, **options)
+    assert_eq(expected, actual)
+    if selection == "skipped-prefix":
+        assert len(scratch_files) == 1
+        assert scratch_files[0].closed
+    if selection == "max-rows":
+        assert requests == [(0, len(data) - 1)]
+    elif selection == "empty" and not positional:
+        assert requests == []
+    else:
+        assert (
+            0
+            < sum(last - first + 1 for first, last in requests)
+            < len(data) // 4
+        )
+        if selection in {"rows", "skipped-prefix"}:
+            assert len(requests) > 1
+            assert max(last - first + 1 for first, last in requests) <= 1 << 20
+            assert all(
+                first == previous + 1
+                for (_, previous), (first, _) in pairwise(requests)
+            )
+        if selection in {"blank-tail", "comment-tail"}:
+            padding = (
+                plc.io.csv.CsvReaderOptions.builder(info([b""]))
+                .build()
+                ._get_byte_range_padding()
+            )
+            assert sum(last - first + 1 for first, last in requests) <= (
+                options["byte_range"][1] + padding + 1
+            )
+        if selection == "offset":
+            assert all(
+                first >= options["byte_range"][0] - 1 for first, _ in requests
+            )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize(
+    "compression,filename",
+    [
+        ("infer", "test.csv.gz"),
+        ("infer", ".gz"),
+        ("infer", ".ZsT"),
+        ("gzip", "test.csv"),
+    ],
+)
+@pytest.mark.parametrize("byte_range", [(0, 20), (5, 0)])
+def test_csv_compressed_s3_range_rejected_before_category_discovery(
+    monkeypatch, compression, filename, byte_range
+):
+    import pylibcudf as plc
+
+    s3fs = pytest.importorskip("s3fs")
+    fs = s3fs.S3FileSystem(anon=True)
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("compressed ranges must be rejected before reading")
+
+    monkeypatch.setattr(plc.io.csv, "read_csv", unexpected_read)
+    monkeypatch.setattr(s3fs.S3FileSystem, "call_s3", unexpected_read)
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        with pytest.raises(
+            RuntimeError,
+            match="Reading compressed data using `byte range` is unsupported",
+        ):
+            cudf.read_csv(
+                f"s3://bucket/{filename}",
+                header=None,
+                filesystem=fs,
+                dtype=[int, "category"],
+                compression=compression,
+                byte_range=byte_range,
+            )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("header", ["infer", 0, 2])
+@pytest.mark.parametrize(
+    "offset,error,message",
+    [
+        (1, RuntimeError, "byte_range offset with header not supported"),
+        (100, ValueError, "Invalid byte range offset"),
+    ],
+)
+@pytest.mark.parametrize("size", [0, 20])
+def test_csv_s3_header_offset_rejected_before_snapshot(
+    tmp_path, monkeypatch, header, offset, error, message, size
+):
+    import pylibcudf as plc
+
+    source = tmp_path / "data.csv"
+    source.write_bytes(b"i,c\n1,x\n")
+    info = plc.io.SourceInfo
+    monkeypatch.setattr(plc.io, "SourceInfo", lambda sources: info([source]))
+    s3fs = pytest.importorskip("s3fs")
+    fs = s3fs.S3FileSystem(anon=True)
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail(
+            "invalid header and offset must be rejected before snapshot"
+        )
+
+    monkeypatch.setattr("cudf.io.csv._kvikio_s3_filesystem", unexpected_read)
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        with pytest.raises(error, match=message):
+            cudf.read_csv(
+                "s3://bucket/data.csv",
+                filesystem=fs,
+                dtype=[int, "category"],
+                byte_range=(offset, size),
+                header=header,
+            )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+def test_csv_s3_discovery_requires_native_remote_io(monkeypatch):
+    import pylibcudf as plc
+
+    s3fs = pytest.importorskip("s3fs")
+    fs = s3fs.S3FileSystem(anon=True)
+    calls = []
+
+    class NativeUnavailable:
+        def _open_file(self):
+            calls.append("native")
+            raise RuntimeError("native remote I/O unavailable")
+
+    def unexpected_snapshot(*args, **kwargs):
+        pytest.fail("snapshot attempted before native source validation")
+
+    monkeypatch.setattr(
+        plc.io, "SourceInfo", lambda sources: NativeUnavailable()
+    )
+    monkeypatch.setattr(
+        "cudf.io.csv._kvikio_s3_filesystem", unexpected_snapshot
+    )
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        with pytest.raises(
+            RuntimeError, match="native remote I/O unavailable"
+        ):
+            cudf.read_csv(
+                "s3://bucket/data.csv", filesystem=fs, dtype=[int, "category"]
+            )
+    assert calls == ["native"]
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+def test_csv_category_uses_buffer_snapshot(monkeypatch):
+    import pylibcudf as plc
+
+    original = b"key,cat\n100,1.2-\n200,001\n"
+    updated = b"key,cat\n300,2.1-\n400,002\n"
+    source = BytesIO(original)
+    reader = plc.io.csv.read_csv
+
+    def read_and_change(options):
+        result = reader(options)
+        source.seek(0)
+        source.write(updated)
+        return result
+
+    monkeypatch.setattr(plc.io.csv, "read_csv", read_and_change)
+    dtype = {"cat": "category"}
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(source, dtype=dtype)
+    assert_eq(pd.read_csv(BytesIO(original), dtype=dtype), actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("spec", ["scalar", "mapping", "positional"])
+@pytest.mark.parametrize("usecols", [None, [1, 2]])
+@pytest.mark.parametrize(
+    "rows", ["1.2-,NA\n001,002", "1.2-,NA", "NA,NA\n001,002"]
+)
+def test_csv_category_preserves_unparseable_numeric_tokens(
+    spec, usecols, rows
+):
+    data = (
+        "n,a,b\n" + "\n".join("99," + row for row in rows.splitlines()) + "\n"
+    )
+    expected_dtype = (
+        "category" if spec == "scalar" else {"a": "category", "b": "category"}
+    )
+    actual_dtype = (
+        [int, "category", "category"]
+        if spec == "positional"
+        else expected_dtype
+    )
+    expected = pd.read_csv(
+        StringIO(data), dtype=expected_dtype, usecols=usecols
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(
+            StringIO(data), dtype=actual_dtype, usecols=usecols
+        )
+    assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("dtype", ["category", {"a": "category"}])
+@pytest.mark.parametrize("rows", ["10,NA\n20,001\n", "10,1.2-\n20,001\n"])
+def test_csv_category_recovery_respects_partial_names_and_positions(
+    dtype, rows
+):
+    options = {"names": ["a"], "usecols": [1], "dtype": dtype}
+    expected = pd.read_csv(StringIO(rows), **options)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(StringIO(rows), **options)
+    assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("usecols", [[1, 2], [2, 1], [2, 1, 2]])
+def test_csv_positional_dtype_selected_names(usecols):
+    data = BytesIO(b"9,1.2-,01\n8,003,02\n")
+    options = {"names": ["cat", "n"], "header": None, "usecols": usecols}
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(
+            data, **options, dtype=["int64", "category", "int32"]
+        )
+        data.seek(0)
+        with pytest.raises(
+            ValueError, match="Specify data types for all columns"
+        ):
+            cudf.read_csv(data, **options, dtype=["category", "int32"])
+    expected = pd.DataFrame(
+        {
+            "cat": pd.Categorical(["1.2-", "003"]),
+            "n": np.array([1, 2], dtype="int32"),
+        }
+    )
+    assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("header", [None, 0])
+def test_csv_positional_dtype_empty_names(header):
+    data = b"a,b\n1.2-,1\n003,2\n" if header == 0 else b"1.2-,1\n003,2\n"
+    options = {"names": [], "usecols": [0], "header": header}
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(
+            BytesIO(data), dtype=["category", int], **options
+        )
+        expected = cudf.read_csv(BytesIO(data), dtype="category", **options)
+    assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+def test_csv_positional_dtype_uses_ranged_schema(tmp_path):
+    path = tmp_path / "part.csv"
+    # Only the selected data has three columns.
+    path.write_bytes(b"x,zz\n9,1.2-,01\n8,003,02\n1,2,3\n")
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(
+            path,
+            header=None,
+            byte_range=(5, 60),
+            dtype=["int64", "category", "int32"],
+        )
+        expected = cudf.read_csv(
+            path,
+            header=None,
+            byte_range=(5, 60),
+            dtype={"0": "int64", "1": "category", "2": "int32"},
+        )
+    assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("size", [0, 1024])
+def test_csv_ranged_positional_schema_does_not_decode_values(
+    tmp_path, monkeypatch, size
+):
+    import pylibcudf as plc
+
+    path = tmp_path / "data.csv"
+    prefix = b"prefix,only\n"
+    row = b"42,text," + b"x" * 600 + b"\n"
+    path.write_bytes(prefix + row * 100)
+    original = plc.io.csv.read_csv
+    shapes = []
+
+    def record(options):
+        parsed = original(options)
+        shapes.append((parsed.tbl.num_rows(), parsed.tbl.num_columns()))
+        return parsed
+
+    monkeypatch.setattr(plc.io.csv, "read_csv", record)
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.read_csv(
+            path,
+            header=None,
+            usecols=[0, 1],
+            byte_range=(len(prefix) - 1, size),
+            dtype=["int64", "category", str],
+        )
+    assert shapes[0] == (0, 3)
+    assert shapes[1:] == [(len(result), 2)]
+    assert result[0].to_arrow().to_pylist() == [42] * len(result)
+    assert len(result) == (2 if size else 100)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("outcome", ["success", "schema-error", "changed"])
+def test_csv_categorical_releases_local_source(tmp_path, monkeypatch, outcome):
+    import pylibcudf as plc
+
+    process = pytest.importorskip("psutil").Process()
+    path = tmp_path / "data.csv"
+    path.write_bytes(b"x,y\n1,abc\n")
+    reader = plc.io.csv.read_csv
+    owners = []
+
+    class Source(plc.io.SourceInfo):
+        def _open_file(self, *args, **kwargs):
+            opened = super()._open_file(*args, **kwargs)
+            owners.append(opened)
+            return opened
+
+    def rewrite(options):
+        result = reader(options)
+        path.write_bytes(b"x,y\n2,newer\n")
+        return result
+
+    monkeypatch.setattr(plc.io, "SourceInfo", Source)
+    if outcome == "changed":
+        monkeypatch.setattr(plc.io.csv, "read_csv", rewrite)
+    with cudf.option_context("mode.pandas_compatible", True):
+        if outcome == "success":
+            assert len(cudf.read_csv(path, dtype=[int, "category"])) == 1
+        else:
+            error = OSError if outcome == "changed" else ValueError
+            types = (
+                [int, "category"]
+                if outcome == "changed"
+                else [int, "category", str]
+            )
+            with pytest.raises(error) as exc:
+                cudf.read_csv(path, dtype=types)
+            assert exc.traceback
+    assert len(owners) == 1
+    assert str(path) not in {file.path for file in process.open_files()}
+    with pytest.raises(ValueError, match="closed file"):
+        owners[0].read(0, 1)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("usecols", [None, [0], [1], [1, 2]])
+def test_csv_duplicate_header_positional_dtype(usecols):
+    data = BytesIO(b"a,a,c\n1,1.2-,001\n2,003,002\n")
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.read_csv(
+            data,
+            usecols=usecols,
+            mangle_dupe_cols=False,
+            dtype=["int16", "category", "int32"],
+        )
+    expected = {}
+    if usecols is None or 0 in usecols:
+        expected["a"] = np.array([1, 2], dtype="int16")
+    else:
+        expected["a"] = pd.Categorical(["1.2-", "003"])
+    if usecols is None or 2 in usecols:
+        expected["c"] = np.array([1, 2], dtype="int32")
+    assert_eq(pd.DataFrame(expected), result)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize(
+    "separators", [{}, {"decimal": ","}, {"thousands": "_"}]
+)
+@pytest.mark.parametrize(
+    "rows,tokens",
+    [
+        ("True\nFaLsE\nNA", {}),
+        ("TrUe\nFalse\nNA", {"false_values": ["TrUe"]}),
+        ("True\nTrUe\nTRUE", {"false_values": ["True", "TrUe"]}),
+        ("False\nFaLsE\nfalse", {"true_values": ["false"]}),
+        (
+            "shared\nTrUe\nFaLsE",
+            {"true_values": ["shared"], "false_values": ["shared"]},
+        ),
+        ("T\nF\nNA", {"true_values": ["T"], "false_values": ["F"]}),
+        ("01\n02", {}),
+        ("nonboolean\n1_000", {}),
+    ],
+)
+def test_csv_category_booleans_with_numeric_separators(
+    separators, rows, tokens
+):
+    data = f"flag\n{rows}\n"
+    kwargs = {"sep": ";", "dtype": "category", **separators, **tokens}
+    expected = pd.read_csv(StringIO(data), **kwargs)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(StringIO(data), **kwargs)
+    assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("rows", ["1\n2", "1.5\n2.5\nNA", "T\nF", "T\n2"])
+def test_csv_category_numeric_precedence_over_boolean_tokens(rows):
+    data = f"flag\n{rows}\n"
+    kwargs = {
+        "dtype": {"flag": "category"},
+        "true_values": ["1", "1.5", "T"],
+        "false_values": ["2", "2.5", "F"],
+    }
+    expected = pd.read_csv(StringIO(data), **kwargs)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(StringIO(data), **kwargs)
+    assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize(
+    "dtype", [["category", int], {"0": "category", "1": int}]
+)
+def test_csv_category_byte_range_preserves_dtype_width(dtype):
+    value = "x" * 1200
+    contents = f"{value},7\n" + "next,8\n" * 40
+    kwargs = {"header": None, "byte_range": (0, 100)}
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.read_csv(StringIO(contents), dtype=dtype, **kwargs)
+    assert result.iloc[0, 0] == value
+    assert result.iloc[0, 1] == 7
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("usecols", [[1], ["flag"], [2, 1]])
+@pytest.mark.parametrize("options", [{"decimal": ","}, {"thousands": "_"}])
+def test_csv_projected_categories_with_separators(
+    usecols, options, monkeypatch
+):
+    import pylibcudf as plc
+
+    parsed = []
+    native_read = plc.io.csv.read_csv
+
+    def read(opts):
+        parsed.append(opts)
+        return native_read(opts)
+
+    monkeypatch.setattr(plc.io.csv, "read_csv", read)
+    data = b"id;flag;other\n1;True;040\n2;False;050\n"
+    kwargs = {"sep": ";", "usecols": usecols, **options}
+    expected = pd.read_csv(
+        BytesIO(data),
+        dtype={"id": int, "flag": "category", "other": str},
+        **kwargs,
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.read_csv(
+            BytesIO(data), dtype=[int, "category", str], **kwargs
+        )
+    if isinstance(usecols[0], int):
+        assert len(parsed) == 1
+    assert_eq(expected, result)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+def test_csv_empty_schema_with_positional_categories(tmp_path):
+    path = tmp_path / "empty.csv"
+    path.write_bytes(b"")
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pytest.raises(pd.errors.EmptyDataError):
+            cudf.read_csv(path, dtype=[int, "category"])
+        path.write_text("one\n")
+        with pytest.raises(
+            ValueError, match="Specify data types for all columns"
+        ):
+            cudf.read_csv(path, dtype=[int, "category"])
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize("chunksize", [None, 1])
+@pytest.mark.parametrize("placement", ["column", "index", "multiindex"])
+def test_csv_writer_arrow_timestamps_use_scalar_precision(
+    unit, chunksize, placement
+):
+    values = pd.to_datetime(
+        [
+            "2025-01-01",
+            "2025-01-02 12:00:01.123",
+            "2025-01-03 12:00:02.000001",
+            "2025-01-04 12:00:03.000000001",
+            None,
+        ],
+        format="mixed",
+    ).as_unit(unit)
+    frame = pd.DataFrame(
+        {
+            "arrow": pd.array(values, dtype=pd.ArrowDtype(pa.timestamp(unit))),
+            "numpy": values,
+        }
+    )
+    if placement == "index":
+        frame = frame.set_index("arrow")
+    elif placement == "multiindex":
+        frame = frame.set_index(["arrow", "numpy"])
+    kwargs = {"chunksize": chunksize, "na_rep": "missing"}
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame).to_csv(**kwargs)
+    assert actual == frame.to_csv(**kwargs)

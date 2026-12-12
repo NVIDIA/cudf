@@ -6,10 +6,16 @@ import copyreg
 import datetime
 import functools
 import inspect
+import operator
 import os
 import pickle
+import re
+from collections import deque
+from functools import cached_property
 
+import numpy as np
 import pandas as pd
+import pyarrow as pa
 
 # cuGraph third party integration test, test_cugraph_from_pandas_adjacency,
 # fails without this pyarrow.dataset import
@@ -18,6 +24,7 @@ import pandas as pd
 import pyarrow.dataset as ds  # noqa: F401
 from pandas._libs.tslibs import offsets as liboffsets
 from pandas._testing import at, getitem, iat, iloc, loc, setitem
+from pandas.api.extensions import no_default
 from pandas.compat._optional import import_optional_dependency
 from pandas.io.excel._openpyxl import OpenpyxlWriter as pd_OpenpyxlWriter
 from pandas.io.excel._xlsxwriter import XlsxWriter as pd_XlsxWriter
@@ -39,6 +46,9 @@ from pandas.tseries.holiday import (
 
 import cudf
 from cudf.core._compat import PANDAS_GE_31
+from cudf.core.dataframe import _resolve_join_suffixes
+from cudf.options import _env_get_bool
+from cudf.utils._warnings import _reindex_promotion_warning
 
 from ... import testing as cudf_testing
 from ..annotation import nvtx
@@ -49,9 +59,11 @@ from ..fast_slow_proxy import (
     _FastSlowAttribute,
     _FunctionProxy,
     _maybe_wrap_result,
+    _raise_fallback_error,
     _setattr_fsproxy_no_mirror,
     _State,
     _Unusable,
+    get_final_type_map,
     is_proxy_object,
     make_final_proxy_type as _make_final_proxy_type,
     make_intermediate_proxy_type as _make_intermediate_proxy_type,
@@ -143,11 +155,17 @@ def Timestamp_Timedelta__new__(cls, *args, **kwargs):
     return self
 
 
+def _timestamp_rsub(self, other):
+    # Wide pandas timestamps cannot use our Python datetime base, so they
+    # remain raw scalars. Unwrap a proxied right operand before subtracting.
+    return _fast_slow_function_call(operator.sub, other, self)[0]
+
+
 Timedelta = make_final_proxy_type(
     "Timedelta",
     _Unusable,
     pd.Timedelta,
-    bases=(datetime.timedelta,),
+    bases=(pd.Timedelta,),
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
@@ -169,6 +187,7 @@ Timestamp = make_final_proxy_type(
     additional_attributes={
         "__hash__": _FastSlowAttribute("__hash__"),
         "__new__": Timestamp_Timedelta__new__,
+        "__rsub__": _timestamp_rsub,
         "__init__": _DELETE,
         "__array_priority__": 100,
     },
@@ -192,10 +211,43 @@ CombinedDatetimelikeProperties = make_intermediate_proxy_type(
     pd.core.indexes.accessors.CombinedDatetimelikeProperties,
 )
 
+_string_contains = _FunctionProxy(
+    cudf.core.accessors.string.StringMethods.contains,
+    pd.core.strings.accessor.StringMethods.contains,
+)
+
+
+@functools.wraps(pd.core.strings.accessor.StringMethods.contains)
+def _StringMethods_contains(
+    self, pat, case=True, flags=0, na=pd.api.extensions.no_default, regex=True
+):
+    if (
+        regex
+        and isinstance(pat, str)
+        and "\\" in pat
+        and self._fsproxy_parents
+    ):
+        try:
+            re.compile(pat)
+        except re.error:
+            # A retained accessor can still wrap pandas after its parent has
+            # moved back to the GPU. Read the current parent's dtype in place.
+            parent = self._fsproxy_parents[0]._fsproxy_wrapped
+            if isinstance(parent, (cudf.Series, cudf.Index)):
+                sample = pd.Series(
+                    [""] if len(parent) else [], dtype=parent.dtype
+                )
+                sample.str.contains(
+                    pat, case=case, flags=flags, na=na, regex=regex
+                )
+    return _string_contains(self, pat, case, flags, na, regex)
+
+
 StringMethods = make_intermediate_proxy_type(
     "StringMethods",
     cudf.core.accessors.string.StringMethods,
     pd.core.strings.accessor.StringMethods,
+    additional_attributes={"contains": _StringMethods_contains},
 )
 
 ListMethods = make_intermediate_proxy_type(
@@ -220,6 +272,91 @@ _CategoricalAccessor = make_intermediate_proxy_type(
     cudf.core.accessors.categorical.CategoricalAccessor,
     pd.core.arrays.categorical.CategoricalAccessor,
 )
+
+
+def _fast_reindex(obj, *args, **kwargs):
+    if (
+        not PANDAS_GE_31
+        or not isinstance(kwargs.get("fill_value"), str)
+        or _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False)
+    ):
+        return obj.reindex(*args, **kwargs)
+    # pandas emits promotion warnings itself on fallback. Delay only these
+    # warnings until the GPU operation succeeds.
+    messages = []
+    token = _reindex_promotion_warning.set(messages.append)
+    try:
+        result = obj.reindex(*args, **kwargs)
+    finally:
+        _reindex_promotion_warning.reset(token)
+    warn_promotion = _reindex_promotion_warning.get()
+    for message in messages:
+        warn_promotion(message)
+    return result
+
+
+def _check_arrow_timezone_cast(result):
+    # Populated Arrow timezone arrays need pandas' Arrow-specific formatting
+    # and reductions. All-null timestamp arrays can stay on the GPU.
+    for col in result._columns:
+        if (
+            isinstance(col.dtype, pd.ArrowDtype)
+            and getattr(col.dtype.pyarrow_dtype, "tz", None) is not None
+            and col.null_count != len(col)
+        ):
+            raise NotImplementedError(
+                "Populated pandas Arrow timezone arrays require "
+                "Arrow-specific formatting and reductions"
+            )
+    return result
+
+
+def _fast_astype(frame, dtype, copy=no_default, errors="raise"):
+    if not PANDAS_GE_31:
+        # The older native parser accepts a restricted strptime format and
+        # can silently parse other Arrow duration strings as zero.
+        mapping = cudf.api.types.is_dict_like(dtype)
+        targets = dtype.items() if mapping else ((None, dtype),)
+        for name, target in targets:
+            target = cudf.dtype(target)
+            if isinstance(target, pd.ArrowDtype) and target.kind == "m":
+                columns = (frame._data[name],) if mapping else frame._columns
+                if any(
+                    isinstance(col, cudf.core.column.StringColumn)
+                    and not col._can_parse_arrow_duration_clock(target)
+                    for col in columns
+                ):
+                    raise NotImplementedError(
+                        "Use the pandas Arrow duration parser"
+                    )
+    # Let pandas apply "ignore" if the GPU cannot complete the cast. This
+    # also lets pandas handle partially convertible DataFrame dtype mappings.
+    result = frame.astype(
+        dtype, errors="raise" if errors == "ignore" else errors
+    )
+    _check_arrow_timezone_cast(result)
+    pd.DataFrame._check_copy_deprecation(copy)
+    return result
+
+
+_pandas_astype = _FunctionProxy(_fast_astype, pd.DataFrame.astype)
+
+
+@functools.wraps(pd.DataFrame.astype)
+def _astype(self, *args, **kwargs):
+    return _pandas_astype(self, *args, **kwargs)
+
+
+def _index_astype(self, *args, **kwargs):
+    def astype(index, *args, **kwargs):
+        result = index.astype(*args, **kwargs)
+        if isinstance(result, cudf.DatetimeIndex):
+            _check_arrow_timezone_cast(result)
+        return result
+
+    return _fast_slow_function_call(
+        operator.call, astype, self, *args, **kwargs
+    )[0]
 
 
 def _DataFrame__dir__(self):
@@ -302,13 +439,175 @@ def _ExcelWriter__init__(self, *args, **kwargs):
     pass
 
 
+# Importing values explicitly is safe. An implicit transfer can change the
+# result of a later pandas operation that relies on frequency or UTC storage.
+def _check_pandas_datetime_dtype(dtype):
+    if isinstance(dtype, pd.CategoricalDtype) and dtype.categories is not None:
+        dtype = dtype.categories.dtype
+    if (
+        isinstance(dtype, pd.DatetimeTZDtype)
+        and dtype.tz is datetime.timezone.utc
+    ):
+        raise NotImplementedError(
+            "Pandas-backed UTC arrays require pandas semantics"
+        )
+
+
+def _check_pandas_datetime_axis(axis):
+    if isinstance(axis, pd.MultiIndex):
+        for level in axis.levels:
+            _check_pandas_datetime_axis(level)
+    elif isinstance(axis, pd.DatetimeIndex) and axis.freq is not None:
+        # A reduction can return this axis, e.g. DataFrame.sum returns the
+        # columns as a Series index. Keep its pandas offset on implicit calls.
+        raise NotImplementedError(
+            "Pandas-backed index operations must retain frequency"
+        )
+    else:
+        _check_pandas_datetime_dtype(axis.dtype)
+
+
+def _slow_to_fast_dataframe(slow, *, explicit=False):
+    if not explicit:
+        _check_pandas_datetime_axis(slow.index)
+        _check_pandas_datetime_axis(slow.columns)
+    for dtype in slow.dtypes:
+        if isinstance(dtype, np.dtype) and not dtype.isnative:
+            raise AttributeError(
+                "Non-native byte-order DataFrames cannot use GPU storage. Cast non-native columns to native byte order first."
+            )
+        if not explicit:
+            _check_pandas_datetime_dtype(dtype)
+    return cudf.from_pandas(slow)
+
+
+def _as_gpu_object(self):
+    if self._fsproxy_state is _State.FAST:
+        return self._fsproxy_wrapped
+    source = self._fsproxy_wrapped
+    if isinstance(source, pd.Index):
+        return cudf.from_pandas(source)
+    if isinstance(source, pd.Series):
+        dtype = source.dtype
+        if isinstance(dtype, np.dtype) and not dtype.isnative:
+            source = source.astype(dtype.newbyteorder("="))
+        return _slow_to_fast_series(source, explicit=True)
+    native = {
+        name: dtype.newbyteorder("=")
+        for name, dtype in source.dtypes.items()
+        if isinstance(dtype, np.dtype) and not dtype.isnative
+    }
+    if native:
+        source = source.astype(native)
+    return _slow_to_fast_dataframe(source, explicit=True)
+
+
+def _supports_arrow_index_metadata(data, metadata):
+    axes = metadata.get("column_indexes", [])
+    columns = metadata.get("columns", [])
+    index = metadata.get("index_columns", [])
+    if (
+        metadata.get("attributes")
+        or len(axes) != 1
+        or axes[0].get("pandas_type") != "unicode"
+        or len(columns) != data.num_columns
+        or len(index) > 1
+    ):
+        return False
+    for col, field, info in zip(
+        data.columns, data.schema, columns, strict=True
+    ):
+        # Check that pandas requested the native field dtype and axis names.
+        if (
+            not (
+                pa.types.is_integer(col.type)
+                or pa.types.is_floating(col.type)
+                or pa.types.is_boolean(col.type)
+                or pa.types.is_timestamp(col.type)
+                and col.type.tz is None
+                and not (
+                    info.get("pandas_type") == "datetimetz"
+                    and (info.get("metadata") or {}).get("timezone")
+                )
+            )
+            or info.get("numpy_type")
+            != np.dtype(col.type.to_pandas_dtype()).name
+            or info.get("field_name") != field.name
+            or info.get("name") != field.name
+            and not (info.get("name") is None and index == [field.name])
+            or index == [field.name]
+            and col.null_count
+        ):
+            return False
+    return True
+
+
+def _dataframe_from_arrow(data):
+    if not isinstance(data, pa.Table) or (
+        (metadata := data.schema.pandas_metadata) is not None
+        and not _supports_arrow_index_metadata(data, metadata)
+    ):
+        raise NotImplementedError(
+            "Arrow conversion requires pandas schema handling"
+        )
+    if len(set(data.column_names)) != data.num_columns:
+        raise NotImplementedError(
+            "Arrow conversion requires unique column names"
+        )
+    for col in data.columns:
+        typ = col.type
+        if (
+            pa.types.is_floating(typ)
+            or pa.types.is_integer(typ)
+            or pa.types.is_boolean(typ)
+            and not col.null_count
+            or (pa.types.is_string(typ) or pa.types.is_large_string(typ))
+            and isinstance(cudf.api.types.pandas_dtype(str), pd.StringDtype)
+            or pa.types.is_timestamp(typ)
+            and typ.tz is None
+            or pa.types.is_duration(typ)
+        ):
+            continue
+        raise NotImplementedError(
+            "Arrow conversion requires pandas dtype handling"
+        )
+    result = cudf.DataFrame.from_arrow(data)
+    # pandas promotes plain Arrow integer columns containing nulls to float.
+    for name, col in zip(data.column_names, data.columns, strict=True):
+        if pa.types.is_integer(col.type) and col.null_count:
+            result._data[name] = result._data[name].astype(np.dtype("float64"))
+    return result
+
+
+@functools.wraps(pd.DataFrame.join)
+def _DataFrame_join(
+    self,
+    other,
+    on=None,
+    how="left",
+    lsuffix=no_default,
+    rsuffix=no_default,
+    sort=False,
+    validate=None,
+    *,
+    suffixes=no_default,
+):
+    # Resolve deprecated arguments once, even when pandas must retry the join.
+    suffixes = _resolve_join_suffixes(lsuffix, rsuffix, suffixes)
+    return _FastSlowAttribute("join").__get__(self, type(self))(
+        other, on=on, how=how, sort=sort, validate=validate, suffixes=suffixes
+    )
+
+
 DataFrame = make_final_proxy_type(
     "DataFrame",
     cudf.DataFrame,
     pd.DataFrame,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=cudf.from_pandas,
+    slow_to_fast=_slow_to_fast_dataframe,
     additional_attributes={
+        **({"join": _DataFrame_join} if PANDAS_GE_31 else {}),
+        "as_gpu_object": _as_gpu_object,
         "__array__": array_method,
         "__dir__": _DataFrame__dir__,
         "__arrow_c_stream__": _FastSlowAttribute("__arrow_c_stream__"),
@@ -325,6 +624,11 @@ DataFrame = make_final_proxy_type(
         "_mgr": _FastSlowAttribute("_mgr", private=True),
         "plot": _FastSlowAttribute("plot", private=True),
         "sparse": _FastSlowAttribute("sparse", private=True),
+        "from_arrow": staticmethod(
+            _FunctionProxy(_dataframe_from_arrow, pd.DataFrame.from_arrow)
+        )
+        if PANDAS_GE_31
+        else _FastSlowAttribute("from_arrow"),
         "expanding": _FastSlowAttribute("expanding", private=True),
         "_AXIS_LEN": _FastSlowAttribute("_AXIS_LEN", private=True),
         "_AXIS_TO_AXIS_NUMBER": _FastSlowAttribute(
@@ -335,6 +639,8 @@ DataFrame = make_final_proxy_type(
         "memory_usage": _FastSlowAttribute("memory_usage"),
         "__sizeof__": _FastSlowAttribute("__sizeof__"),
         "to_xarray": _to_xarray,
+        "astype": _astype,
+        "reindex": _FastSlowAttribute("reindex", fast=_fast_reindex),
     },
 )
 
@@ -370,7 +676,24 @@ def _Series_dtype(self):
     return _maybe_wrap_result(dtype, None)
 
 
-def _slow_to_fast_series(slow):
+_series_where = _FunctionProxy(cudf.Series.where, pd.Series.where)
+
+
+@functools.wraps(pd.Series.where)
+def _Series_where(self, *args, **kwargs):
+    result = _series_where(self, *args, **kwargs)
+    # pandas returns the original object after an inplace update.
+    return self if kwargs.get("inplace") else result
+
+
+def _slow_to_fast_series(slow, *, explicit=False):
+    if not explicit:
+        _check_pandas_datetime_axis(slow.index)
+        _check_pandas_datetime_dtype(slow.dtype)
+    if isinstance(slow.dtype, np.dtype) and not slow.dtype.isnative:
+        raise AttributeError(
+            "Non-native byte-order Series cannot use GPU storage"
+        )
     # Series.array would wrap ordinary NumPy storage just to check this flag.
     if PANDAS_GE_31 and getattr(slow._values, "_readonly", False):
         # Even a read can replace the proxy's backing Series with a writable
@@ -403,6 +726,8 @@ Series = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=_slow_to_fast_series,
     additional_attributes={
+        "as_gpu_object": _as_gpu_object,
+        "where": _Series_where,
         "__array__": array_method,
         "__array_function__": array_function_method,
         "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),
@@ -423,6 +748,8 @@ Series = make_final_proxy_type(
         "_accessors": set(),
         "dtype": property(_Series_dtype),
         "to_xarray": _to_xarray,
+        "astype": _astype,
+        "reindex": _FastSlowAttribute("reindex", fast=_fast_reindex),
         "attrs": _FastSlowAttribute("attrs"),
         "_mgr": _FastSlowAttribute("_mgr", private=True),
         "array": _FastSlowAttribute("array", private=True),
@@ -456,13 +783,32 @@ def _Index_values(self):
     return _fast_slow_function_call(getattr, self, "values")[0]
 
 
+def _construct_index(cls, args, kwargs):
+    if PANDAS_GE_31 and cls is cudf.Index:
+        data = args[0] if args else kwargs.get("data")
+        dtype = args[1] if len(args) > 1 else kwargs.get("dtype")
+        if (
+            dtype is None
+            and isinstance(data, (list, tuple))
+            and any(isinstance(value, datetime.date) for value in data)
+            and cudf.api.types.infer_dtype(data, skipna=True) == "date"
+        ):
+            # pandas keeps Python dates in an object Index. Inferring GPU
+            # datetimes here would lose that dtype and suppress subsequent
+            # indexing/coercion deprecation warnings.
+            raise NotImplementedError(
+                "An object Index of Python dates requires pandas"
+            )
+    return cls(*args, **kwargs)
+
+
 def Index__new__(cls, *args, **kwargs):
     # Call fast/slow constructor
     # This takes care of running __init__ as well, but must be paired
     # with a removal of the defaulted __init__ that
     # make_final_proxy_type provides.
     self, _ = _fast_slow_function_call(
-        lambda cls, args, kwargs: cls(*args, **kwargs),
+        _construct_index,
         cls,
         args,
         kwargs,
@@ -483,6 +829,41 @@ def Index__setattr__(self, name, value):
     )
 
 
+@functools.wraps(pd.Index.rename)
+def _Index_rename(self, name, inplace=False):
+    # A slow Index can be shared with a Categorical or another pandas owner.
+    # Mutating a GPU copy would leave that original owner's name unchanged.
+    wrapped = self._fsproxy_wrapped
+    if inplace and isinstance(wrapped, pd.Index):
+        return _FunctionProxy(_Unusable(), wrapped.rename)(name, inplace=True)
+    return _FastSlowAttribute("rename").__get__(self, type(self))(
+        name, inplace=inplace
+    )
+
+
+@functools.wraps(pd.Index.join)
+def _Index_join(self, other, *args, **kwargs):
+    result = _FastSlowAttribute("join").__get__(self, type(self))(
+        other, *args, **kwargs
+    )
+
+    def original_proxy(index):
+        if is_proxy_object(index):
+            wrapped = object.__getattribute__(index, "_fsproxy_wrapped")
+            for original in (self, other):
+                if is_proxy_object(
+                    original
+                ) and wrapped is object.__getattribute__(
+                    original, "_fsproxy_wrapped"
+                ):
+                    return original
+        return index
+
+    if isinstance(result, tuple):
+        return original_proxy(result[0]), result[1], result[2]
+    return original_proxy(result)
+
+
 Index = make_final_proxy_type(
     "Index",
     cudf.Index,
@@ -490,6 +871,7 @@ Index = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=cudf.from_pandas,
     additional_attributes={
+        "astype": _index_astype,
         "__array__": array_method,
         "__array_function__": array_function_method,
         "__arrow_array__": arrow_array_method,
@@ -506,6 +888,8 @@ Index = make_final_proxy_type(
         "__init__": _DELETE,
         "__new__": Index__new__,
         "__setattr__": Index__setattr__,
+        "rename": _Index_rename,
+        "join": _Index_join,
         "_constructor": _FastSlowAttribute("_constructor"),
         "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),
         "_accessors": set(),
@@ -530,6 +914,8 @@ RangeIndex = make_final_proxy_type(
     additional_attributes={
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
+        "rename": _Index_rename,
+        "join": _Index_join,
         "name": _FastSlowAttribute("name"),
         "nbytes": _FastSlowAttribute("nbytes", private=True),
         "array": _FastSlowAttribute("array", private=True),
@@ -591,6 +977,7 @@ CategoricalIndex = make_final_proxy_type(
     additional_attributes={
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
+        "rename": _Index_rename,
         "name": _FastSlowAttribute("name"),
         "nbytes": _FastSlowAttribute("nbytes", private=True),
         "array": _FastSlowAttribute("array", private=True),
@@ -624,16 +1011,134 @@ CategoricalDtype = make_final_proxy_type(
     },
 )
 
+
+def _is_consecutive_month_end(index, offset):
+    if not isinstance(offset, pd.offsets.MonthEnd) or abs(offset.n) != 1:
+        return False
+    col = index._column
+    if not col.is_month_end.all() or not (
+        col.is_monotonic_increasing
+        if offset.n > 0
+        else col.is_monotonic_decreasing
+    ):
+        return False
+    # Adjacent calendar month ends at the same time are 28 to 31 whole
+    # days apart, including around a leap day.
+    ticks = col.astype(np.dtype("int64"))
+    step = ticks.slice(1, len(col)) - ticks.slice(0, len(col) - 1)
+    day = (
+        int(np.timedelta64(1, "D") // np.timedelta64(1, col.time_unit))
+        * offset.n
+    )
+    return (
+        (step % day == 0) & (step // day >= 28) & (step // day <= 31)
+    ).all()
+
+
+def _inferred_freq(self):
+    index = self._fsproxy_wrapped
+    if self._fsproxy_state is _State.FAST:
+        if len(index) < 3 or index._column.null_count:
+            return None
+        try:
+            if (
+                not isinstance(index, cudf.DatetimeIndex)
+                or index.tz is not None
+            ):
+                raise NotImplementedError(
+                    "Frequency inference requires pandas"
+                )
+            if not (
+                index.is_monotonic_increasing or index.is_monotonic_decreasing
+            ):
+                return None
+            inferred = index.inferred_freq
+            month_end = _is_consecutive_month_end(index, inferred)
+            if not month_end and not isinstance(
+                inferred, (pd.offsets.Tick, pd.offsets.Day)
+            ):
+                raise NotImplementedError("Cannot infer a fixed interval")
+            sample = pd.DatetimeIndex(
+                index[:3]._column.to_arrow().to_pandas(), freq="infer"
+            )
+            # Uniform ticks determine daily and weekly aliases. A calendar
+            # alias in the prefix can change (e.g. month starts versus 31D).
+            if (
+                len(index) > len(sample)
+                and not month_end
+                and not isinstance(
+                    sample.freq,
+                    (pd.offsets.Tick, pd.offsets.Day, pd.offsets.Week),
+                )
+            ):
+                raise NotImplementedError(
+                    "Calendar frequency requires the complete index"
+                )
+            index = sample
+        except NotImplementedError as err:
+            if _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False):
+                _raise_fallback_error(err, "inferred_freq")
+            # A warning promoted to an error must leave the receiver fast.
+            index = self._fsproxy_fast_to_slow()
+    return _maybe_wrap_result(index.inferred_freq, None)
+
+
+def _datetime_index_tz_localize(
+    self, tz, ambiguous="raise", nonexistent="raise"
+):
+    def localize(index, tz, ambiguous, nonexistent):
+        raise_ambiguous = isinstance(ambiguous, str) and ambiguous == "raise"
+        raise_nonexistent = (
+            isinstance(nonexistent, str) and nonexistent == "raise"
+        )
+        result = index.tz_localize(
+            tz,
+            ambiguous="NaT" if raise_ambiguous else ambiguous,
+            nonexistent="NaT" if raise_nonexistent else nonexistent,
+        )
+        if (
+            raise_ambiguous or raise_nonexistent
+        ) and result._column.null_count > index._column.null_count:
+            if raise_ambiguous != raise_nonexistent:
+                # The other transition policy may explicitly allow these nulls.
+                fold, gap = index._column._find_ambiguous_and_nonexistent(
+                    str(result.tz)
+                )
+                rejected = fold if raise_ambiguous else gap
+                if rejected is False or not rejected.any():
+                    return result
+            raise NotImplementedError(
+                "Use pandas to report the offending local timestamp"
+            )
+        return result
+
+    return _FunctionProxy(localize, pd.DatetimeIndex.tz_localize)(
+        self, tz, ambiguous=ambiguous, nonexistent=nonexistent
+    )
+
+
+def _slow_to_fast_index(index):
+    _check_pandas_datetime_axis(index)
+    return cudf.from_pandas(index)
+
+
 DatetimeIndex = make_final_proxy_type(
     "DatetimeIndex",
     cudf.DatetimeIndex,
     pd.DatetimeIndex,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=cudf.from_pandas,
+    slow_to_fast=_slow_to_fast_index,
     bases=(Index,),
     additional_attributes={
+        "astype": _index_astype,
+        "inferred_freq": cached_property(_inferred_freq)
+        if PANDAS_GE_31
+        else _FastSlowAttribute("inferred_freq"),
+        "as_gpu_object": _as_gpu_object,
         "__init__": _DELETE,
+        "tz_localize": _datetime_index_tz_localize,
         "__setattr__": Index__setattr__,
+        "rename": _Index_rename,
         "_data": _FastSlowAttribute("_data", private=True),
         "_mask": _FastSlowAttribute("_mask", private=True),
         "_engine": _FastSlowAttribute("_engine", private=True),
@@ -681,8 +1186,12 @@ TimedeltaIndex = make_final_proxy_type(
     slow_to_fast=cudf.from_pandas,
     bases=(Index,),
     additional_attributes={
+        "inferred_freq": cached_property(_inferred_freq)
+        if PANDAS_GE_31
+        else _FastSlowAttribute("inferred_freq"),
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
+        "rename": _Index_rename,
         "_data": _FastSlowAttribute("_data", private=True),
         "_mask": _FastSlowAttribute("_mask", private=True),
         "_engine": _FastSlowAttribute("_engine", private=True),
@@ -845,9 +1354,10 @@ MultiIndex = make_final_proxy_type(
     cudf.MultiIndex,
     pd.MultiIndex,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=cudf.from_pandas,
+    slow_to_fast=_slow_to_fast_index,
     bases=(Index,),
     additional_attributes={
+        "as_gpu_object": _as_gpu_object,
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
         "names": _FastSlowAttribute("names"),
@@ -1127,6 +1637,7 @@ IntervalIndex = make_final_proxy_type(
     additional_attributes={
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
+        "rename": _Index_rename,
         "_data": _FastSlowAttribute("_data", private=True),
         "_mask": _FastSlowAttribute("_mask", private=True),
         "_engine": _FastSlowAttribute("_engine", private=True),
@@ -1258,16 +1769,45 @@ RollingGroupBy = make_intermediate_proxy_type(
     else pd.core.window.rolling.RollingGroupby,
 )
 
+
+_PandasIlocIndexer = type(pd.DataFrame().iloc)
+
+
+def _set_dataframe_iloc_item(method, indexer, key, value):
+    if (
+        PANDAS_GE_31
+        and isinstance(indexer, _PandasIlocIndexer)
+        and isinstance(key, tuple)
+    ):
+        # pandas needs explicit sequences to select a rectangle when falling
+        # back on datetimelike blocks. cuDF can consume ranges directly.
+        key = tuple(
+            list(item) if isinstance(item, range) else item for item in key
+        )
+    return method(indexer, key, value)
+
+
+@functools.wraps(
+    _PandasIlocIndexer.__setitem__, assigned=("__name__", "__doc__")
+)
+def _DataFrameIlocIndexer__setitem__(self, key, value):
+    method = _FastSlowAttribute("__setitem__").__get__(None, type(self))
+    return _fast_slow_function_call(
+        _set_dataframe_iloc_item, method, self, key, value
+    )[0]
+
+
 _SeriesIlocIndexer = make_intermediate_proxy_type(
     "_SeriesIlocIndexer",
     cudf.core.series._SeriesIlocIndexer,
-    pd.core.indexing._iLocIndexer,
+    _PandasIlocIndexer,
 )
 
 _DataFrameIlocIndexer = make_intermediate_proxy_type(
     "_SeriesIlocIndexer",
     cudf.core.dataframe._DataFrameIlocIndexer,
-    pd.core.indexing._iLocIndexer,
+    _PandasIlocIndexer,
+    additional_attributes={"__setitem__": _DataFrameIlocIndexer__setitem__},
 )
 
 _SeriesLocIndexer = make_intermediate_proxy_type(
@@ -1384,10 +1924,25 @@ Resampler = make_intermediate_proxy_type(
     "Resampler", cudf.core.resample._Resampler, pd.api.typing.Resampler
 )
 
+
+_resampler_getitem = _FunctionProxy(
+    cudf.core.resample.DataFrameResampler.__getitem__,
+    pd.api.typing.Resampler.__getitem__,
+)
+
+
+def _DataFrameResampler_getitem(self, key):
+    if PANDAS_GE_31 and cudf.get_option("mode.pandas_compatible"):
+        # Normalize once so both backends see the same list when a call replays.
+        key = cudf.core.resample._resampler_selection_key(key)
+    return _resampler_getitem(self, key)
+
+
 DataFrameResampler = make_intermediate_proxy_type(
     "DataFrameResampler",
     cudf.core.resample.DataFrameResampler,
     pd.api.typing.Resampler,
+    additional_attributes={"__getitem__": _DataFrameResampler_getitem},
 )
 
 SeriesResampler = make_intermediate_proxy_type(
@@ -1631,6 +2186,18 @@ def _find_user_frame(level=0):
             skip += 1
         frame = frame.f_back
     raise RuntimeError("Could not find the user's frame.")
+
+
+class _ConcatProxy(_FunctionProxy):
+    def __call__(self, objs, *args, **kwargs):
+        # Unwrap deque elements only for concat. A deque captured by a user
+        # callback must retain its identity, elements and mutations.
+        if type(objs) is deque:
+            objs = list(objs)
+        return super().__call__(objs, *args, **kwargs)
+
+
+register_proxy_func(pd.concat)(_ConcatProxy(cudf.concat, pd.concat))
 
 
 _eval_func = _FunctionProxy(_Unusable(), pd.eval)
@@ -2003,6 +2570,7 @@ FY5253 = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2014,6 +2582,7 @@ BDay = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2025,6 +2594,7 @@ BHalfYearBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2036,6 +2606,7 @@ BHalfYearEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2047,6 +2618,7 @@ BMonthBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2058,6 +2630,7 @@ BMonthEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2069,6 +2642,7 @@ BQuarterBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2080,6 +2654,7 @@ BQuarterEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2091,6 +2666,7 @@ BusinessDay = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2102,6 +2678,7 @@ BusinessHour = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2113,6 +2690,7 @@ BusinessMonthBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2124,6 +2702,7 @@ BusinessMonthEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2135,6 +2714,7 @@ BYearBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2146,6 +2726,7 @@ BYearEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2157,6 +2738,7 @@ CBMonthBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2168,6 +2750,7 @@ CBMonthEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2179,6 +2762,7 @@ CDay = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2190,6 +2774,7 @@ CustomBusinessDay = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2201,6 +2786,7 @@ CustomBusinessHour = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2212,6 +2798,7 @@ CustomBusinessMonthBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2223,6 +2810,7 @@ CustomBusinessMonthEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2247,6 +2835,7 @@ DateOffset = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
         **_DATEOFFSET_INSTANCE_ATTRS,
     },
@@ -2259,6 +2848,7 @@ BaseOffset = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
         **_DATEOFFSET_INSTANCE_ATTRS,
     },
@@ -2271,6 +2861,7 @@ Day = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2282,6 +2873,7 @@ Easter = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2293,6 +2885,7 @@ FY5253Quarter = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2304,6 +2897,7 @@ HalfYearBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2315,6 +2909,7 @@ HalfYearEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2326,6 +2921,7 @@ Hour = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2337,6 +2933,7 @@ LastWeekOfMonth = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2348,6 +2945,7 @@ Micro = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2359,6 +2957,7 @@ Milli = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2370,6 +2969,7 @@ Minute = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2382,6 +2982,7 @@ MonthBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2393,6 +2994,7 @@ MonthEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2404,6 +3006,7 @@ Nano = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2415,6 +3018,7 @@ QuarterBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2426,6 +3030,7 @@ QuarterEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2437,6 +3042,7 @@ Second = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2448,6 +3054,7 @@ SemiMonthBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2459,6 +3066,7 @@ SemiMonthEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2470,6 +3078,7 @@ Tick = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2481,6 +3090,7 @@ Week = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2492,6 +3102,7 @@ WeekOfMonth = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2503,6 +3114,7 @@ YearBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2514,6 +3126,7 @@ YearEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2526,6 +3139,9 @@ Flags = make_final_proxy_type(
     slow_to_fast=_Unusable(),
     additional_attributes={
         "__hash__": _FastSlowAttribute("__hash__"),
+        "_allows_duplicate_labels": _FastSlowAttribute(
+            "_allows_duplicate_labels", private=True
+        ),
     },
 )
 
@@ -2744,6 +3360,7 @@ for typ in _PANDAS_OBJ_INTERMEDIATE_TYPES:
 # Save the original __init__ methods
 _original_Series_init = cudf.Series.__init__
 _original_DataFrame_init = cudf.DataFrame.__init__
+_original_proxy_dataframe_init = DataFrame.__init__
 _original_Index_init = cudf.Index.__init__
 _original_from_pandas = cudf.from_pandas
 
@@ -2840,10 +3457,31 @@ def wrap_from_pandas_multiindex(original_call):
     return wrapped_from_pandas_multiindex
 
 
+def _dataframe_constructor_data(data, columns, dtype):
+    if (
+        (columns is not None or dtype is not None)
+        and is_proxy_object(data)
+        and isinstance(data._fsproxy_wrapped, (pd.Series, pd.DataFrame))
+    ):
+        # Apply projection and casting before requiring GPU-representable data.
+        return data._fsproxy_wrapped
+    return data
+
+
+@functools.wraps(pd.DataFrame.__init__)
+def _proxy_dataframe_init(
+    self, data=None, index=None, columns=None, dtype=None, copy=None
+):
+    data = _dataframe_constructor_data(data, columns, dtype)
+    _original_proxy_dataframe_init(self, data, index, columns, dtype, copy)
+
+
 @functools.wraps(_original_DataFrame_init)
 def DataFrame_init_(
     self, data=None, index=None, columns=None, *args, **kwargs
 ):
+    dtype = args[0] if args else kwargs.get("dtype")
+    data = _dataframe_constructor_data(data, columns, dtype)
     data_is_proxy = is_proxy_object(data)
 
     if data_is_proxy:
@@ -2875,6 +3513,7 @@ def initial_setup():
     """
     cudf.Series.__init__ = wrap_init(_original_Series_init)
     cudf.Index.__init__ = wrap_init(_original_Index_init)
+    DataFrame.__init__ = _proxy_dataframe_init
     cudf.DataFrame.__init__ = DataFrame_init_
     cudf.from_pandas = wrap_from_pandas(_original_from_pandas)
     cudf.set_option("mode.pandas_compatible", True)
@@ -3010,6 +3649,11 @@ for _offset_cls in vars(pd.tseries.offsets).values():
         and _offset_cls is not pd.DateOffset
     ):
         copyreg.dispatch_table.setdefault(_offset_cls, _reduce_obj)
+        _offset_proxy = get_final_type_map().get(_offset_cls)
+        if _offset_proxy is not None:
+            copyreg.dispatch_table.setdefault(
+                _offset_proxy, _reduce_proxied_td_obj
+            )
 
 
 def _unpickle_NaT():

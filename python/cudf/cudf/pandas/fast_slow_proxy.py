@@ -992,9 +992,17 @@ class _FinalProxy(_FastSlowProxy):
         elif base_class is ProxyNDarrayBase:
             proxy = base_class.__new__(cls, value)
         elif base_class is datetime.datetime:
+            try:
+                year = value.year
+            except (OverflowError, ValueError):
+                return value
+            if not datetime.MINYEAR <= year <= datetime.MAXYEAR:
+                # pandas Timestamp supports a wider range than its Python
+                # datetime base class. Keep those scalars on the slow side.
+                return value
             proxy = base_class.__new__(
                 cls,
-                year=value.year,
+                year=year,
                 month=value.month,
                 day=value.day,
                 hour=value.hour,
@@ -1005,11 +1013,12 @@ class _FinalProxy(_FastSlowProxy):
                 fold=value.fold,
             )
         elif base_class is datetime.timedelta:
-            proxy = base_class.__new__(
-                cls,
-                days=value.days,
-                seconds=value.seconds,
-                microseconds=value.microseconds,
+            # Preserve pandas' resolution and tick value in the C-level
+            # scalar that unproxied timestamps use for arithmetic.
+            # Timedelta.__new__ calls this factory on cls. Looking it up on
+            # the proxy would dispatch back here and recursively wrap it.
+            proxy = cls._fsproxy_slow_type._from_value_and_reso.__func__(
+                cls, value._value, value._creso
             )
         else:
             raise TypeError(
@@ -1304,9 +1313,12 @@ class _FastSlowAttribute:
 
     _attr: Any
 
-    def __init__(self, name: str, *, private: bool = False):
+    def __init__(
+        self, name: str, *, private: bool = False, fast: Callable | None = None
+    ):
         self._name = name
         self._private = private
+        self._fast = fast
         self._attr = None
         self._doc = None
         self._dir = None
@@ -1315,8 +1327,11 @@ class _FastSlowAttribute:
         from .module_accelerator import disable_module_accelerator
 
         if self._attr is None:
+            fast_attr: Any
             if self._private:
                 fast_attr = _Unusable()
+            elif self._fast is not None:
+                fast_attr = self._fast
             else:
                 fast_attr = getattr(
                     owner._fsproxy_fast, self._name, _Unusable()
@@ -1567,6 +1582,8 @@ def _fast_slow_function_call(
                             "Pandas debugging mode failed. "
                             f"The exception was {e}."
                         )
+    except cudf.errors._PandasArgumentError as err:
+        raise ValueError(*err.args) from None
     except Exception as err:
         if type(err) is cudf.errors.MixedTypeError:
             block_transfer_to_fast = True
@@ -1575,9 +1592,21 @@ def _fast_slow_function_call(
             color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],
             domain="cudf_pandas",
         ):
-            slow_args, slow_kwargs = _slow_arg(args), _slow_arg(kwargs)
             if _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False):
-                _raise_fallback_error(err, slow_args[0].__name__)
+                # Function and constructor proxies already store the pandas
+                # callable. Naming the error does not need the receiver's data.
+                caller = (
+                    args[0]._fsproxy_slow
+                    if args
+                    and isinstance(
+                        args[0], (_FunctionProxy, _FastSlowProxyMeta)
+                    )
+                    else func
+                )
+                _raise_fallback_error(
+                    err, getattr(caller, "__name__", type(caller).__name__)
+                )
+            slow_args, slow_kwargs = _slow_arg(args), _slow_arg(kwargs)
             if _env_get_bool("LOG_FAST_FALLBACK", False):
                 from ._logger import log_fallback
 

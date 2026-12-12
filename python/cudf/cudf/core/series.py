@@ -28,6 +28,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.accessors import (
     CategoricalAccessor,
     ListMethods,
@@ -37,6 +38,7 @@ from cudf.core.accessors import (
 from cudf.core.column import (
     ColumnBase,
     as_column,
+    column_empty,
 )
 from cudf.core.column.column import _normalize_types_column, concat_columns
 from cudf.core.column_accessor import ColumnAccessor
@@ -50,6 +52,7 @@ from cudf.core.index import (
     DatetimeIndex,
     Index,
     RangeIndex,
+    TimedeltaIndex,
     ensure_index,
 )
 from cudf.core.indexed_frame import (
@@ -81,6 +84,7 @@ from cudf.utils.utils import _EQUALITY_OPS, _is_same_name
 
 if TYPE_CHECKING:
     from collections.abc import Hashable, Iterable, MutableMapping
+    from datetime import tzinfo
     from types import NotImplementedType
 
     from cudf._typing import (
@@ -344,7 +348,10 @@ class _SeriesLocIndexer(_FrameIndexer):
                 and not isinstance(self._frame.index, cudf.MultiIndex)
                 and is_scalar(value)
             ):
-                self.append_new_row(key, value, column=True)
+                if not indexing_utils.try_staged_loc_append(
+                    self._frame, key, value
+                ):
+                    self.append_new_row(key, value)
                 return
             else:
                 raise e
@@ -417,7 +424,7 @@ class _SeriesLocIndexer(_FrameIndexer):
                     )
                 aligned = arg.reindex(self._frame.index)
                 return Series._from_column(aligned._column)
-            col = as_column(arg)
+            col = indexing_utils._as_indexer_column(self._frame.index, arg)
             if col.dtype.kind == "b":
                 return Series._from_column(col)
             else:
@@ -429,6 +436,10 @@ class _SeriesLocIndexer(_FrameIndexer):
                         indices[indices.isnull()].index.to_pandas().tolist()
                     )
                     raise KeyError(f"{missing} not in the index.")
+                if self._frame.index.dtype.kind == "M":
+                    indexing_utils._warn_pandas_31_date_indexer(
+                        arg, infer=True
+                    )
                 return indices
 
 
@@ -442,9 +453,11 @@ class _SeriesAtIndexer(_SeriesLocIndexer):
 
     @_performance_tracking
     def __setitem__(self, key, value):
-        indexing_utils.validate_scalar_key(
-            key, "Invalid call for scalar access (getting)!"
-        )
+        labels = key if isinstance(key, tuple) else (key,)
+        if any(not is_scalar(label) for label in labels):
+            raise indexing_utils.invalid_at_indexer(key)
+        if indexing_utils.is_expanding_at(self._frame, key):
+            return indexing_utils.set_at_via_loc(self._frame, key, value)
         return super().__setitem__(key, value)
 
 
@@ -564,6 +577,20 @@ class Series(SingleColumnFrame, IndexedFrame):
             data = {}
             if dtype is None and index is not None and len(index) > 0:
                 dtype = np.dtype("float64")
+        if cudf.get_option("mode.pandas_compatible"):
+            checked_dtype = dtype
+            if dtype is None and not isinstance(data, dict):
+                checked_dtype = getattr(data, "dtype", None)
+            if isinstance(checked_dtype, (str, np.dtype)):
+                try:
+                    numpy_dtype = np.dtype(checked_dtype)
+                except TypeError:
+                    pass
+                else:
+                    if not numpy_dtype.isnative:
+                        raise NotImplementedError(
+                            "Non-native byte-order dtypes require pandas storage"
+                        )
         if dtype is not None:
             dtype = cudf.dtype(dtype)
         attrs = None
@@ -810,7 +837,7 @@ class Series(SingleColumnFrame, IndexedFrame):
         >>> series.hasnans
         True
         """
-        return self._column.has_nulls(include_nan=True)
+        return self._column.has_nulls(include_nan=self._column._nan_is_null)
 
     @_performance_tracking
     def drop(
@@ -1427,7 +1454,7 @@ class Series(SingleColumnFrame, IndexedFrame):
 
         if isinstance(result.index, cudf.DatetimeIndex):
             result.index._freq = (
-                result.index._get_slice_frequency(spec.key)
+                self.index._get_slice_frequency(spec.key)
                 if isinstance(spec, indexing_utils.SliceIndexer)
                 else None
             )
@@ -1509,7 +1536,16 @@ class Series(SingleColumnFrame, IndexedFrame):
         if len(lines) > 1:
             if lines[-1].startswith("Name: "):
                 lines = lines[:-1]
-                lines.append("Name: %s" % str(self.name))
+                display_name = str(self.name)
+                if (
+                    PANDAS_GE_31
+                    and isinstance(self.name, (float, np.floating))
+                    and not pd.isna(self.name)
+                ):
+                    display_name = pd.io.formats.format.format_array(
+                        np.asarray([self.name]), None, leading_space=False
+                    )[0]
+                lines.append("Name: %s" % display_name)
                 if len(self) > len(preprocess):
                     lines[-1] = lines[-1] + ", Length: %d" % len(self)
                 lines[-1] = lines[-1] + ", "
@@ -1605,6 +1641,22 @@ class Series(SingleColumnFrame, IndexedFrame):
     @classmethod
     @_performance_tracking
     def _concat(cls, objs, axis: Axis = 0, index: bool = True) -> Self:
+        if (
+            PANDAS_GE_31
+            and cudf.get_option("mode.pandas_compatible")
+            and any(isinstance(obj.dtype, pd.DatetimeTZDtype) for obj in objs)
+            and any(
+                isinstance(obj.dtype, np.dtype)
+                and obj.dtype.kind == "M"
+                and len(obj) > 0
+                and obj._is_all_null
+                for obj in objs
+            )
+        ):
+            # pandas retains the naive NaT values in an object result.
+            raise NotImplementedError(
+                "Concatenating timezone-aware and all-null naive datetimes is not supported"
+            )
         # Concatenate index if not provided
         if index is True:
             if isinstance(objs[0].index, cudf.MultiIndex):
@@ -3925,6 +3977,46 @@ class Series(SingleColumnFrame, IndexedFrame):
         """
         return super()._explode(self.name, ignore_index)
 
+    def _align_where_operand(self, operand: Series) -> Series:
+        target = self.index
+        labels = operand.index
+        if (
+            isinstance(labels, (DatetimeIndex, TimedeltaIndex))
+            and isinstance(target, type(labels))
+            and labels.dtype != target.dtype
+        ):
+            if isinstance(labels, DatetimeIndex):
+                if (labels.tz is None) != (target.tz is None):
+                    raise NotImplementedError(
+                        "Cannot align timezone-aware and naive labels"
+                    )
+                if labels.tz is not None:
+                    labels = labels.tz_convert(None)
+                    target = target.tz_convert(None)
+            # Compare instants at the finest common resolution only
+            # when every label fits without loss.
+            if isinstance(labels.dtype, pd.ArrowDtype):
+                labels = labels.astype(labels.dtype.numpy_dtype, copy=False)
+            if isinstance(target.dtype, pd.ArrowDtype):
+                target = target.astype(target.dtype.numpy_dtype, copy=False)
+            dtype = np.promote_types(labels.dtype, target.dtype)
+            for idx in (labels, target):
+                if (
+                    idx.dtype != dtype
+                    and len(idx) > idx._column.null_count
+                    and not idx._column.can_cast_safely(dtype)
+                ):
+                    raise NotImplementedError(
+                        "Temporal labels exceed the common resolution"
+                    )
+            operand = operand._from_column(
+                operand._column, index=labels.astype(dtype), name=operand.name
+            )
+            target = target.astype(dtype)
+        if not operand.index.equals(target):
+            return operand.reindex(target)
+        return operand
+
     @_performance_tracking
     def where(
         self, cond, other=None, inplace: bool = False, axis=None, level=None
@@ -3937,14 +4029,82 @@ class Series(SingleColumnFrame, IndexedFrame):
             raise NotImplementedError(
                 "Only 1 dimensional other is currently supported"
             )
+        if PANDAS_GE_31 and isinstance(cond, (Series, pd.Series)):
+            if isinstance(cond, pd.Series):
+                cond = Series(cond)
+            cond = self._align_where_operand(cond)._column.fillna(inplace)
         cond = as_column(cond)
         if len(cond) != len(self):
             raise ValueError(
                 f"cond must be the same length as self ({len(self)})"
             )
 
+        if PANDAS_GE_31:
+            if (
+                isinstance(other, (set, frozenset))
+                and is_pandas_nullable_extension_dtype(self.dtype)
+                and self.dtype.kind in "biuf"
+                and not cond.fillna(False).all()
+            ):
+                raise TypeError(
+                    "Unordered sets cannot be used as replacements"
+                )
+            if is_dtype_obj_string(self.dtype) and isinstance(
+                other, (tuple, Mapping)
+            ):
+                # pandas treats these as scalar objects for string columns.
+                # A result containing strings and tuples/dicts requires object
+                # storage, so defer instead of treating them positionally.
+                raise NotImplementedError(
+                    "Tuple or mapping replacements in string columns are not supported"
+                )
+        # Nullable floating replacements carry a validity bitmap independent
+        # of the NaN payload, including when they have pandas row labels.
+        keep_validity = (
+            PANDAS_GE_31
+            and isinstance(
+                other, (pd.Series, pd.api.extensions.ExtensionArray)
+            )
+            and is_pandas_nullable_extension_dtype(other.dtype)
+            and other.dtype.kind == "f"
+        )
+        if PANDAS_GE_31 and isinstance(other, pd.Series):
+            other = Series(
+                other, nan_as_null=False if keep_validity else no_default
+            )
+        if PANDAS_GE_31 and isinstance(other, Series):
+            other = self._align_where_operand(other)
         if not is_scalar(other):
-            other = as_column(other)
+            other = as_column(
+                other, nan_as_null=False if keep_validity else None
+            )
+            if PANDAS_GE_31:
+                if len(other) == 1 and len(self) != 1:
+                    other = other.repeat(len(self))
+                elif len(other) != len(self):
+                    if not inplace or len(other) != (~cond.fillna(True)).sum():
+                        raise ValueError(
+                            "other must have length 1 or the same length as self"
+                        )
+                    if not len(other):
+                        return None
+                    if (
+                        not isinstance(self.dtype, np.dtype)
+                        or not isinstance(other.dtype, np.dtype)
+                        or self.dtype.kind not in "biuf"
+                        or self.dtype.kind != other.dtype.kind
+                        or self.dtype.itemsize < other.dtype.itemsize
+                    ):
+                        # pandas uses dtype-specific putmask behavior for EAs
+                        # and may reject even an in-range narrowing cast.
+                        raise NotImplementedError(
+                            "Compact replacements require a matching numeric dtype"
+                        )
+                    # Inplace putmask accepts one value per false position.
+                    cond = cond.fillna(True)
+                    expanded = column_empty(len(self), other.dtype)
+                    expanded[~cond] = other
+                    other = expanded
 
         return self._mimic_inplace(
             self._from_column(
@@ -4167,13 +4327,13 @@ class DatetimeProperties(BaseDatelikeProperties):
     2    2
     dtype: int16
     >>> weekday_series = cudf.Series(pd.date_range("2000-01-01", periods=3,
-    ...     freq="q"))
+    ...     freq="QE"))
     >>> weekday_series
     0   2000-03-31
     1   2000-06-30
     2   2000-09-30
     dtype: datetime64[ns]
-    >>> weekday_series.dt.weekday
+    >>> weekday_series.dt.day_of_week
     0    4
     1    4
     2    5
@@ -4410,7 +4570,7 @@ class DatetimeProperties(BaseDatelikeProperties):
         7   2017-01-07
         8   2017-01-08
         dtype: datetime64[ns]
-        >>> datetime_series.dt.weekday
+        >>> datetime_series.dt.day_of_week
         0    5
         1    6
         2    0
@@ -4422,11 +4582,15 @@ class DatetimeProperties(BaseDatelikeProperties):
         8    6
         dtype: int16
         """
+        _warn_pandas_31_deprecation(
+            "Series.dt.weekday is deprecated and will be removed in a "
+            "future version. Use Series.dt.day_of_week instead."
+        )
         return self._return_result_like_self(self.series._column.weekday)
 
     @property
     @_performance_tracking
-    def dayofweek(self) -> Series:
+    def day_of_week(self) -> Series:
         """
         The day of the week with Monday=0, Sunday=6.
 
@@ -4447,7 +4611,7 @@ class DatetimeProperties(BaseDatelikeProperties):
         7   2017-01-07
         8   2017-01-08
         dtype: datetime64[ns]
-        >>> datetime_series.dt.dayofweek
+        >>> datetime_series.dt.day_of_week
         0    5
         1    6
         2    0
@@ -4470,7 +4634,13 @@ class DatetimeProperties(BaseDatelikeProperties):
         res = res.astype(get_dtype_of_same_kind(self.series.dtype, target))
         return self._return_result_like_self(res)
 
-    day_of_week = dayofweek
+    @property
+    def dayofweek(self) -> Series:
+        _warn_pandas_31_deprecation(
+            "Series.dt.dayofweek is deprecated and will be removed in a "
+            "future version. Use Series.dt.day_of_week instead."
+        )
+        return self.day_of_week
 
     @property
     @_performance_tracking
@@ -4496,7 +4666,7 @@ class DatetimeProperties(BaseDatelikeProperties):
         7   2017-01-07
         8   2017-01-08
         dtype: datetime64[ns]
-        >>> datetime_series.dt.dayofyear
+        >>> datetime_series.dt.day_of_year
         0    366
         1      1
         2      2
@@ -4508,6 +4678,10 @@ class DatetimeProperties(BaseDatelikeProperties):
         8      8
         dtype: int16
         """
+        _warn_pandas_31_deprecation(
+            "Series.dt.dayofyear is deprecated and will be removed in a "
+            "future version. Use Series.dt.day_of_year instead."
+        )
         return self._return_result_like_self(self.series._column.day_of_year)
 
     @property
@@ -4807,11 +4981,25 @@ class DatetimeProperties(BaseDatelikeProperties):
         res = self.series._column.days_in_month
         return self._return_result_like_self(res)
 
-    daysinmonth = days_in_month
+    @property
+    def daysinmonth(self) -> Series:
+        _warn_pandas_31_deprecation(
+            "Series.dt.daysinmonth is deprecated and will be removed in a "
+            "future version. Use Series.dt.days_in_month instead."
+        )
+        return self.days_in_month
 
     @property
-    def tz(self) -> str | None:
-        return self.series._column.tz
+    def tz(self) -> tzinfo | None:
+        col = self.series._column
+        if (
+            cudf.get_option("mode.pandas_compatible")
+            and isinstance(col.dtype, pd.ArrowDtype)
+            and pa.types.is_timestamp(col.dtype.pyarrow_dtype)
+            and (zone := col.dtype.pyarrow_dtype.tz) is not None
+        ):
+            return pd.DatetimeTZDtype(col.time_unit, zone).tz
+        return col.tz
 
     @property
     def freq(self) -> str | None:
@@ -5139,7 +5327,7 @@ class DatetimeProperties(BaseDatelikeProperties):
         >>> import cudf
         >>> import pandas as pd
         >>> weekday_series = cudf.Series(pd.date_range("2000-01-01", periods=3,
-        ...      freq="q"))
+        ...      freq="QE"))
         >>> weekday_series.dt.strftime("%Y-%m-%d")
         >>> weekday_series
         0   2000-03-31
@@ -5170,6 +5358,15 @@ class DatetimeProperties(BaseDatelikeProperties):
             Timezone-aware datetimes will always be represented as UTC
             even if ``%z`` is not specified.
         """
+
+        if (
+            date_format is None
+            and cudf.get_option("mode.pandas_compatible")
+            and not isinstance(self.series.dtype, pd.ArrowDtype)
+        ):
+            return self._return_result_like_self(
+                self.series._column.strftime(None, dtype=DEFAULT_STRING_DTYPE)
+            )
 
         if not isinstance(date_format, str):
             raise TypeError(
@@ -5224,9 +5421,28 @@ class DatetimeProperties(BaseDatelikeProperties):
     def tz_localize(
         self,
         tz: str | None,
-        ambiguous: Literal["NaT"] = "NaT",
-        nonexistent: Literal["NaT"] = "NaT",
+        ambiguous: Literal["raise", "NaT"] | NoDefault = no_default,
+        nonexistent: Literal["raise", "NaT", "shift_forward", "shift_backward"]
+        | NoDefault = no_default,
     ) -> Series:
+        arrow_compatible = (
+            cudf.get_option("mode.pandas_compatible")
+            and isinstance(self.series.dtype, pd.ArrowDtype)
+            and pa.types.is_timestamp(self.series.dtype.pyarrow_dtype)
+        )
+        if arrow_compatible:
+            if ambiguous is not no_default and ambiguous != "raise":
+                raise NotImplementedError(f"{ambiguous=} is not supported")
+            if nonexistent is not no_default and nonexistent not in {
+                "raise",
+                "shift_backward",
+                "shift_forward",
+            }:
+                raise NotImplementedError(f"{nonexistent=} is not supported")
+        if ambiguous is no_default:
+            ambiguous = "raise" if arrow_compatible else "NaT"
+        if nonexistent is no_default:
+            nonexistent = "raise" if arrow_compatible else "NaT"
         return self._return_result_like_self(
             self.series._column.tz_localize(tz, ambiguous, nonexistent)
         )

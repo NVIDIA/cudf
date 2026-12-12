@@ -1,12 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import re
+import warnings
 import weakref
 
 import numpy as np
 import pandas as pd
 import pytest
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas.fast_slow_proxy import _Unusable
 from cudf.pandas.module_accelerator import ModuleAccelerator
 
@@ -90,3 +93,19 @@ def test_public_module_aliases_and_numpy_ufunc_dispatch(monkeypatch):
     pd._fsproxy_slow.testing.assert_series_equal(
         result._fsproxy_slow, pd._fsproxy_slow.Series([2, 3, 4])
     )
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="Alias deprecated in pandas 3.1")
+def test_deprecated_attribute_uses_caller_warning_filter():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("ignore", pd.errors.Pandas4Warning)
+        warnings.filterwarnings(
+            "always",
+            category=pd.errors.Pandas4Warning,
+            module=re.escape(__name__),
+        )
+        _ = pd.api.typing.RollingGroupby
+
+    assert len(caught) == 1
+    assert caught[0].category is pd.errors.Pandas4Warning
+    assert caught[0].filename == __file__

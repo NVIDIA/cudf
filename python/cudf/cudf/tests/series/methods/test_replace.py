@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import datetime
 import re
 
 import numpy as np
@@ -8,6 +9,7 @@ import pandas as pd
 import pytest
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 from cudf.testing._utils import (
     assert_exceptions_equal,
@@ -516,6 +518,38 @@ def test_replace_datetime_sub_resolution_value_is_noop():
     assert_eq(pd_result, cudf_result)
 
 
+@pytest.mark.skipif(not PANDAS_GE_31, reason="Changed in pandas 3.1")
+@pytest.mark.parametrize("box", ["series", "dataframe"])
+@pytest.mark.parametrize("year", [1, 3000])
+@pytest.mark.parametrize("matched", [True, False])
+@pytest.mark.parametrize("listlike", [True, False])
+def test_replace_datetime_out_of_bounds(box, year, matched, listlike):
+    original = pd.Timestamp("2000-01-01")
+    source = pd.Series(
+        [pd.NaT if matched else original], dtype="datetime64[ns]"
+    )
+    if box == "dataframe":
+        source = source.to_frame()
+    actual = cudf.from_pandas(source)
+    to_replace = np.nan
+    replacement = datetime.datetime(year, 1, 1)
+    if listlike:
+        to_replace = [to_replace, original]
+        replacement = [replacement, pd.Timestamp("2020-01-01")]
+
+    if matched:
+        for frame in (source, actual):
+            with pytest.raises(
+                pd.errors.OutOfBoundsDatetime, match="Explicitly cast"
+            ):
+                frame.replace(to_replace, replacement)
+    else:
+        assert_eq(
+            actual.replace(to_replace, replacement),
+            source.replace(to_replace, replacement),
+        )
+
+
 @pytest.mark.parametrize("na", [cudf.NA, None])
 def test_series_replace_bool_with_na(na):
     # https://github.com/NVIDIA/cudf/issues/24894
@@ -524,3 +558,16 @@ def test_series_replace_bool_with_na(na):
     expected = cudf.Series([None, True], dtype=bool)
     assert_eq(result, expected)
     assert_eq(gsr.replace(False, na), expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 timestamp resolution")
+def test_replace_mixed_timestamp_resolutions():
+    source = np.array([1, 1000, 1001], dtype="datetime64[ns]")
+    keys = np.array(
+        ["1970-01-01T00:00:00.000001", "2500-01-01"], dtype="datetime64[us]"
+    )
+    values = np.array(
+        ["1970-01-01T00:00:00.000002", "2500-01-02"], dtype="datetime64[us]"
+    )
+    result = cudf.Series(source).replace(list(keys), list(values))
+    assert result.astype("int64").to_arrow().to_pylist() == [1, 2000, 1001]

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import datetime
+import inspect
 import io
 import itertools
 import json
 import math
 import operator
+import posixpath
+import re
 import shutil
 import tempfile
 import warnings
@@ -44,6 +47,7 @@ from cudf.core.multiindex import MultiIndex
 from cudf.core.reshape import concat
 from cudf.options import get_option
 from cudf.utils import ioutils
+from cudf.utils.dtypes import np_dtypes_to_pandas_dtypes
 from cudf.utils.performance_tracking import _performance_tracking
 
 if TYPE_CHECKING:
@@ -52,6 +56,9 @@ if TYPE_CHECKING:
 
     from cudf._typing import DtypeObj
     from cudf.core.series import Series
+
+
+_RANGE_INDEX_SCOPE = b"cudf:range_index_scope"
 
 
 BYTE_SIZES = {
@@ -1443,19 +1450,18 @@ def _read_parquet(
         if skip_rows is None:
             skip_rows = 0
         empty_columns = columns is not None and len(columns) == 0
+        source = plc.io.SourceInfo(filepaths_or_buffers)
+        footers = None
+        if filters is None and (
+            row_groups is not None or skip_rows or nrows >= 0 or empty_columns
+        ):
+            # Read metadata and payload from the same opened objects. An atomic
+            # replacement of a path must not change the labels on returned rows.
+            source = plc.io.parquet._OpenedParquetSources(source)
+            footers = plc.io.parquet_metadata.read_parquet_footers(source)
         if get_option("io.parquet.low_memory"):
-            # If filters are used, we can't rely on a RangeIndex
-            # (row count may be reduced)
-            allow_range_index = (
-                filters is None
-                and columns is not None
-                and (len(columns) != 0 or PYARROW_GE_26)
-            )
-
             options = (
-                plc.io.parquet.ParquetReaderOptions.builder(
-                    plc.io.SourceInfo(filepaths_or_buffers)
-                )
+                plc.io.parquet.ParquetReaderOptions.builder(source)
                 .use_pandas_metadata(use_pandas_metadata)
                 .allow_mismatched_pq_schemas(allow_mismatched_pq_schemas)
                 .ignore_missing_columns(ignore_missing_columns)
@@ -1475,6 +1481,7 @@ def _read_parquet(
 
             reader = plc.io.parquet.ChunkedParquetReader(
                 options,
+                parquet_metadatas=footers,
                 chunk_read_limit=kwargs.get("_chunk_read_limit", 0),
                 pass_read_limit=kwargs.get("_pass_read_limit", 1024000000),
             )
@@ -1483,13 +1490,24 @@ def _read_parquet(
             column_names = tbl_w_meta.column_names(include_children=False)
             child_names = tbl_w_meta.child_names
             per_file_user_data = tbl_w_meta.per_file_user_data
+            rows_per_file = tbl_w_meta.num_rows_per_source
             concatenated_columns = tbl_w_meta.tbl.release()
 
             # save memory
             del tbl_w_meta
 
             while reader.has_next():
-                columns = reader.read_chunk().tbl.release()
+                chunk = reader.read_chunk()
+                if rows_per_file:
+                    rows_per_file = [
+                        prev + count
+                        for prev, count in zip(
+                            rows_per_file,
+                            chunk.num_rows_per_source,
+                            strict=True,
+                        )
+                    ]
+                columns = chunk.tbl.release()
                 # Iterate in reverse to avoid O(n²) cost from popping
                 for i in range(len(concatenated_columns) - 1, -1, -1):
                     concatenated_columns[i] = plc.concatenate.concatenate(
@@ -1504,40 +1522,22 @@ def _read_parquet(
                     "child_names": child_names,
                 },
             )
-            df = _process_metadata(
+            return _process_metadata(
                 df,
                 column_names,
                 per_file_user_data,
+                rows_per_file,
                 row_groups,
-                filepaths_or_buffers,
-                allow_range_index,
+                footers,
                 use_pandas_metadata,
+                filtered=filters is not None,
+                empty_columns=empty_columns,
                 nrows=nrows,
                 skip_rows=skip_rows,
             )
-            if (
-                empty_columns
-                and PYARROW_GE_26
-                and filters is None
-                and len(df.index) == 0
-            ):
-                df.index = RangeIndex(
-                    _num_rows(
-                        filepaths_or_buffers, row_groups, skip_rows, nrows
-                    )
-                )
-            return df
         else:
-            allow_range_index = True
-            if (
-                columns is not None and len(columns) == 0 and not PYARROW_GE_26
-            ) or filters:
-                allow_range_index = False
-
             options = (
-                plc.io.parquet.ParquetReaderOptions.builder(
-                    plc.io.SourceInfo(filepaths_or_buffers)
-                )
+                plc.io.parquet.ParquetReaderOptions.builder(source)
                 .use_pandas_metadata(use_pandas_metadata)
                 .allow_mismatched_pq_schemas(allow_mismatched_pq_schemas)
                 .ignore_missing_columns(ignore_missing_columns)
@@ -1555,31 +1555,23 @@ def _read_parquet(
             if filters is not None:
                 options.set_filter(filters)
 
-            tbl_w_meta = plc.io.parquet.read_parquet(options)
+            tbl_w_meta = plc.io.parquet.read_parquet(
+                options, parquet_metadatas=footers
+            )
             df = DataFrame.from_pylibcudf(tbl_w_meta)
-            df = _process_metadata(
+            return _process_metadata(
                 df,
                 tbl_w_meta.column_names(include_children=False),
                 tbl_w_meta.per_file_user_data,
+                tbl_w_meta.num_rows_per_source,
                 row_groups,
-                filepaths_or_buffers,
-                allow_range_index,
+                footers,
                 use_pandas_metadata,
+                filtered=filters is not None,
+                empty_columns=empty_columns,
                 nrows=nrows,
                 skip_rows=skip_rows,
             )
-            if (
-                empty_columns
-                and PYARROW_GE_26
-                and filters is None
-                and len(df.index) == 0
-            ):
-                df.index = RangeIndex(
-                    _num_rows(
-                        filepaths_or_buffers, row_groups, skip_rows, nrows
-                    )
-                )
-            return df
     else:
         if (
             isinstance(filepaths_or_buffers, list)
@@ -1595,6 +1587,374 @@ def _read_parquet(
                 *args,
                 **kwargs,
             )
+        )
+
+
+def _empty_frame_to_pandas_for_parquet(df: DataFrame) -> pd.DataFrame:
+    row_index = df.index
+    if not isinstance(row_index, RangeIndex):
+        # pandas converts NumPy integers with nulls to floats and booleans
+        # with nulls to object. Preserve their Arrow values and field types.
+        nullable_levels = {
+            name: col.astype(np_dtypes_to_pandas_dtypes[col.dtype])
+            for name, col in row_index._data.items()
+            if isinstance(col.dtype, np.dtype)
+            and col.dtype.kind in "biu"
+            and col.null_count
+        }
+        if nullable_levels:
+            df = df.copy(deep=False)
+            df.index = row_index._from_data_like_self(
+                dict(row_index._data) | nullable_levels
+            )
+    return df.to_pandas()
+
+
+def _available_parquet_range_field(df):
+    data_fields = {str(name) for name in df._column_names}
+    for level in itertools.count():
+        field = f"__index_level_{level}__"
+        if field not in data_fields:
+            return field
+
+
+def _parquet_partition_fields(partitioning):
+    import pyarrow.dataset as ds
+
+    return (
+        partitioning.schema.names
+        if isinstance(partitioning, ds.Partitioning)
+        else partitioning or ()
+    )
+
+
+def _parquet_partition_sizes(df, partitioning, flavor, range_field):
+    import pyarrow.dataset as ds
+
+    if partitioning is None:
+        return {(".", ""): len(df)}
+    explicit = isinstance(partitioning, ds.Partitioning)
+    names = _parquet_partition_fields(partitioning)
+    data = {str(name): column for name, column in df._data.items()}
+    if not isinstance(df.index, RangeIndex):
+        for level, (name, column) in enumerate(df.index._data.items()):
+            if name is None:
+                # The pandas index-only writer supplies a name for each
+                # unnamed level. The native Arrow conversion calls it "index".
+                name = (
+                    f"__index_level_{level}__"
+                    if not df._num_columns
+                    and get_option("mode.pandas_compatible")
+                    else "index"
+                )
+            data.setdefault(str(name), column)
+    keys = {}
+    for name in names:
+        if name in data:
+            keys[name] = data[name]
+        elif isinstance(df.index, RangeIndex) and name == range_field:
+            keys[name] = df.index._column
+        elif not explicit:
+            # Arrow validates every requested column before it opens any output.
+            return None
+    if not keys:
+        # FilenamePartitioning adds a prefix even for an empty partition key.
+        directory, prefix = (
+            partitioning.format(ds.scalar(True)) if explicit else ("", "")
+        )
+        return {(posixpath.normpath(directory), prefix): len(df)}
+    counts = (
+        DataFrame._from_data(keys)
+        .groupby(list(keys), dropna=False, sort=False, observed=True)
+        .size()
+    )
+    table = counts.index.to_frame(index=False).to_arrow(preserve_index=False)
+    if not explicit:
+        partitioning = ds.partitioning(table.schema, flavor=flavor)
+    sizes = defaultdict(int)
+    for row, count in zip(
+        zip(*table.columns, strict=True),
+        counts._column.to_arrow(),
+        strict=True,
+    ):
+        terms = [
+            ds.field(name) == scalar
+            if scalar.is_valid
+            else ds.field(name).is_null()
+            for name, scalar in zip(keys, row, strict=True)
+        ]
+        directory, prefix = partitioning.format(reduce(operator.and_, terms))
+        sizes[posixpath.normpath(directory), prefix] += count.as_py()
+    return sizes
+
+
+def _surviving_parquet_fragments(
+    path,
+    files,
+    df,
+    partitioning,
+    flavor,
+    range_field,
+    *,
+    delete_matching,
+    basename_template,
+    max_rows_per_file,
+):
+    from pathlib import PurePosixPath
+
+    if not files:
+        return files
+    if not delete_matching:
+        if (
+            not isinstance(basename_template, str)
+            or basename_template.count("{i}") != 1
+        ):
+            # Arrow chooses a fresh basename if the writer supplies none.
+            return files
+        before, after = basename_template.split("{i}")
+        pattern = re.compile(
+            r"(.*?)"
+            + re.escape(before)
+            + r"(0|[1-9][0-9]*)"
+            + re.escape(after),
+            re.DOTALL,
+        )
+        if not any(
+            pattern.fullmatch(posixpath.basename(file.path)) for file in files
+        ):
+            return files
+    sizes = _parquet_partition_sizes(df, partitioning, flavor, range_field)
+    if sizes is None:
+        # A surviving physical schema can supply the logical range name.
+        if isinstance(df.index, RangeIndex) and str(
+            df.index.name
+        ) in _parquet_partition_fields(partitioning):
+            return files
+        return []  # Let Arrow report the invalid partition specification.
+    if delete_matching:
+        directories = {PurePosixPath(directory) for directory, _ in sizes}
+        # Arrow clears the whole directory, including nested fragments.
+        return [
+            file
+            for file in files
+            if directories.isdisjoint(
+                PurePosixPath(posixpath.relpath(file.path, path)).parents
+            )
+        ]
+    rows_per_file = (
+        int(max_rows_per_file)
+        if isinstance(max_rows_per_file, (int, np.integer))
+        and max_rows_per_file > 0
+        else len(df)
+    )
+    surviving = []
+    for fragment in files:
+        relative = PurePosixPath(posixpath.relpath(fragment.path, path))
+        match = pattern.fullmatch(relative.name)
+        if match:
+            prefix, number = match.groups()
+            count = sizes.get((str(relative.parent), prefix), 0)
+            # Numbering starts at zero in every partition. Skip a file only
+            # if these rows guarantee that Arrow will create its exact name.
+            if int(number) * rows_per_file < count:
+                continue
+        surviving.append(fragment)
+    return surviving
+
+
+def _existing_parquet_range_layout(fragments, df, physical_field=None):
+    import pyarrow.parquet as pq
+
+    unset = object()
+    first = unset if physical_field is None else physical_field
+    for fragment in fragments:
+        with fragment.open() as source:
+            # Basenames can use any extension. Inspect unknown names for the
+            # Parquet or encrypted Parquet signature and skip unrelated files.
+            if not fragment.path.lower().endswith(
+                (".parquet", ".parq", ".pq")
+            ):
+                if source.read(4) not in (b"PAR1", b"PARE"):
+                    continue
+            layout = _parquet_range_layout(pq.read_schema(source), df)
+        if df is None and layout is None:
+            continue  # An ordinary index only conflicts with stored range metadata.
+        if first is unset or (first is None and isinstance(layout, dict)):
+            first = layout
+        elif isinstance(first, dict) and (
+            layout is None or isinstance(layout, dict)
+        ):
+            # Omitted indexes and range descriptors add no physical fields.
+            continue
+        elif first != layout:
+            raise ValueError(
+                "Surviving Parquet fragments have incompatible index layouts"
+            )
+    return None if first is unset else first
+
+
+def _parquet_range_layout(schema, df):
+    metadata = schema.pandas_metadata
+    legacy = "__index_level_0__"
+    fields = metadata.get("index_columns", []) if metadata else [legacy]
+    if len(fields) == 1 and isinstance(fields[0], dict):
+        if fields[0].get("kind") == "range":
+            return fields[0]
+    # Ordinary physical-index appends only need to detect a metadata-only
+    # destination. Keep their existing field selection for physical datasets.
+    if df is None:
+        return None
+    if len(fields) == 1 and isinstance(field := fields[0], str):
+        if field in schema.names:
+            if field in df._data:
+                if metadata:
+                    raise ValueError(
+                        f"Data column {field!r} conflicts with the existing "
+                        "Parquet index field"
+                    )
+            elif (
+                field in {legacy, str(df.index.name)}
+                or field == _available_parquet_range_field(df)
+                or (
+                    field == "index"
+                    and df.index.name is None
+                    and not df._num_columns
+                )
+            ):
+                return field
+    if (
+        isinstance(df.index, RangeIndex)
+        and metadata
+        and any(
+            isinstance(field, str) and field in schema.names
+            for field in fields
+        )
+    ):
+        raise ValueError(
+            "Cannot append a RangeIndex with an incompatible physical "
+            "Parquet index field"
+        )
+    return None
+
+
+def _parquet_fsspec_path(path, storage_options):
+    import fsspec
+
+    # Resolve the filesystem without expanding a literal dataset root as a glob.
+    if hasattr(fsspec.core, "url_to_fs"):
+        return fsspec.core.url_to_fs(path, **(storage_options or {}))
+
+    # fsspec 0.6 predates url_to_fs and chained filesystem URLs.
+    from fsspec.utils import update_storage_options
+
+    protocol, _ = fsspec.core.split_protocol(path)
+    cls = fsspec.get_filesystem_class(protocol)
+    options = cls._get_kwargs_from_urls(path)
+    update_storage_options(options, storage_options)
+    return cls(**options), cls._strip_protocol(path)
+
+
+def _parquet_range_fragment(df, options):
+    table = df.to_arrow(preserve_index=None)
+    # Arrow's pandas metadata does not say whether a range refers to this
+    # fragment or the whole input dataset. Record the scope when it is known.
+    metadata = table.schema.metadata | {_RANGE_INDEX_SCOPE: b"fragment"}
+    if (schema := options.get("schema")) is not None:
+        options["schema"] = schema.with_metadata(
+            (schema.metadata or {}) | metadata
+        )
+    return table.replace_schema_metadata(metadata)
+
+
+def _write_metadata_range_fragments(
+    df, path, filesystem, max_rows, args, options
+):
+    import pyarrow.dataset as ds
+    import pyarrow.fs as pafs
+    import pyarrow.parquet as pq
+
+    template = options.get("basename_template")
+    if template is None:
+        template = options["basename_template"] = (
+            f"{uuid4().hex}-{{i}}.parquet"
+        )
+    visitor = options.get("file_visitor")
+    collector = options.get("metadata_collector")
+    if visitor is not None and collector is not None:
+        raise ValueError("Use only file_visitor or metadata_collector")
+
+    # Arrow starts numbering at zero on every write. Route each independent
+    # fragment to its numbered basename while Arrow validates the template and
+    # applies the caller's compression, row-group and other dataset options.
+    class FragmentHandler(pafs.FileSystemHandler):
+        def __init__(self, backing, number):
+            self.backing = backing
+            self.basename = template.replace("{i}", str(number))
+
+        def destination(self, path):
+            return posixpath.join(posixpath.dirname(path), self.basename)
+
+        def get_type_name(self):
+            return self.backing.type_name
+
+        def normalize_path(self, path):
+            return self.backing.normalize_path(path)
+
+        def get_file_info(self, paths):
+            return self.backing.get_file_info(paths)
+
+        get_file_info_selector = get_file_info
+
+        def create_dir(self, path, recursive):
+            return self.backing.create_dir(path, recursive=recursive)
+
+        def open_output_stream(self, path, metadata):
+            return self.backing.open_output_stream(
+                self.destination(path), metadata=metadata
+            )
+
+        def delete_file(self, path):
+            return self.backing.delete_file(self.destination(path))
+
+        def _unsupported(self, *args, **kwargs):
+            raise NotImplementedError(
+                "This writer only creates Parquet fragments"
+            )
+
+        open_input_file = open_input_stream = open_append_stream = _unsupported
+        delete_dir = delete_dir_contents = delete_root_dir_contents = (
+            _unsupported
+        )
+        copy_file = move = _unsupported
+
+        def visit(self, part):
+            part.metadata.set_file_path(self.basename)
+            if visitor is not None:
+                visitor(
+                    ds.WrittenFile(
+                        self.destination(part.path), part.metadata, part.size
+                    )
+                )
+            if collector is not None:
+                collector.append(part.metadata)
+
+    backing = filesystem
+    if not isinstance(backing, pafs.FileSystem):
+        backing = pafs.PyFileSystem(pafs.FSSpecHandler(filesystem))
+    for number, start in enumerate(range(0, len(df), max_rows)):
+        fragment = _parquet_range_fragment(
+            df.iloc[start : start + max_rows], options
+        )
+        handler = FragmentHandler(backing, number)
+        if visitor is not None or collector is not None:
+            options.pop("metadata_collector", None)
+            options["file_visitor"] = handler.visit
+        pq.write_to_dataset(
+            fragment,
+            path,
+            *args,
+            filesystem=pafs.PyFileSystem(handler),
+            **options,
         )
 
 
@@ -1744,11 +2104,6 @@ def to_parquet(
                 "partition_offsets will be ignored when engine is not cudf"
             )
 
-        # If index is empty set it to the expected default value of True
-        if index is None:
-            index = True
-
-        pa_table = df.to_arrow(preserve_index=index)
         # Check for conflicting arguments in kwargs
         if "root_path" in kwargs:
             raise ValueError(
@@ -1758,6 +2113,340 @@ def to_parquet(
             raise ValueError(
                 "'partition_cols' should be passed directly to to_parquet(), not in kwargs"
             )
+
+        empty_column_frame = (
+            engine == "pyarrow"
+            and get_option("mode.pandas_compatible")
+            and df._num_columns == 0
+        )
+        if engine == "pyarrow" and storage_options:
+            if filesystem is not None:
+                raise ValueError(
+                    "Cannot combine filesystem and storage_options"
+                )
+            if not empty_column_frame:
+                path = ioutils.stringify_pathlike(path)
+                if isinstance(path, str):
+                    # Use the same endpoint for schema inspection and for the
+                    # write, including the first fragment of a new dataset.
+                    filesystem, path = _parquet_fsspec_path(
+                        path, storage_options
+                    )
+                    storage_options = None
+        use_dataset_writer = False
+        if empty_column_frame and kwargs:
+            from pyarrow.dataset import write_dataset
+
+            # schema also applies to single files. Arrow supplies the dataset's
+            # data, destination and file format internally.
+            use_dataset_writer = not kwargs.keys().isdisjoint(
+                inspect.signature(write_dataset).parameters.keys()
+                - {"data", "base_dir", "format", "file_options", "schema"}
+            )
+        physical_range_field = None
+        metadata_range = False
+        partitioning = kwargs.get("partitioning")
+        existing_behavior = kwargs.get("existing_data_behavior")
+        # Arrow performs directory deletion during its create-directory step.
+        replaces_root = (
+            existing_behavior == "delete_matching"
+            and not (partition_cols or partitioning)
+            and kwargs.get("create_dir", True)
+        )
+        is_range_index = isinstance(df.index, RangeIndex)
+        # Arrow emits no fragments for an input with zero rows.
+        check_index_layout = (
+            engine == "pyarrow" and index is not False and len(df) > 0
+        )
+        check_unnamed_index = (
+            empty_column_frame
+            and index is not False
+            and df.index.name is None
+            and not isinstance(df.index, (RangeIndex, MultiIndex))
+        )
+        if empty_column_frame or check_index_layout:
+            import pyarrow as pa
+            from pyarrow.fs import (
+                FileSystem,
+                FileType,
+                LocalFileSystem,
+                SubTreeFileSystem,
+            )
+
+            path = ioutils.stringify_pathlike(path)
+            if isinstance(filesystem, str):
+                filesystem, prefix = FileSystem.from_uri(filesystem)
+                if prefix:
+                    if (
+                        filesystem.get_file_info(prefix).type
+                        != FileType.Directory
+                    ):
+                        raise ValueError(
+                            "The filesystem URI must refer to a directory"
+                        )
+                    filesystem = SubTreeFileSystem(prefix, filesystem)
+            elif (
+                filesystem is None
+                and not storage_options
+                and isinstance(path, str)
+            ):
+                try:
+                    filesystem, path = FileSystem.from_uri(path)
+                except pa.ArrowInvalid:
+                    if "://" not in path and "::" not in path:
+                        filesystem = LocalFileSystem()
+                    else:
+                        filesystem, path = _parquet_fsspec_path(path, None)
+
+            check_directory = check_index_layout or (
+                empty_column_frame
+                and partition_cols is None
+                and not use_dataset_writer
+            )
+            existing_directory = False
+            if check_directory and isinstance(path, str):
+                if isinstance(filesystem, FileSystem):
+                    existing_directory = (
+                        filesystem.get_file_info(path).type
+                        == FileType.Directory
+                    )
+                else:
+                    existing_directory = ioutils.is_directory(
+                        path,
+                        storage_options=storage_options,
+                        filesystem=filesystem,
+                    )
+            if (
+                check_index_layout
+                and existing_directory
+                and not replaces_root
+                and existing_behavior != "error"
+            ):
+                import pyarrow.dataset as ds
+
+                if filesystem is None:
+                    filesystem, path = _parquet_fsspec_path(
+                        path, storage_options
+                    )
+                    storage_options = None
+                replacing_partitions = (
+                    existing_behavior == "delete_matching"
+                    and kwargs.get("create_dir", True)
+                )
+                spec = partition_cols or partitioning
+                keys = _parquet_partition_fields(spec)
+                default_range_field = None
+                if is_range_index and keys:
+                    default_range_field = _available_parquet_range_field(df)
+                    if (
+                        empty_column_frame
+                        and df.index.name is not None
+                        and default_range_field not in keys
+                    ):
+                        default_range_field = str(df.index.name)
+                # Discover paths once without opening any fragment's footer.
+                dataset = ds.dataset(
+                    path,
+                    filesystem=filesystem,
+                    format="parquet",
+                    schema=pa.schema([]),
+                )
+                files = list(dataset.get_fragments())
+                get_surviving = partial(
+                    _surviving_parquet_fragments,
+                    path,
+                    files,
+                    df,
+                    spec,
+                    "hive"
+                    if partition_cols
+                    else kwargs.get("partitioning_flavor"),
+                    delete_matching=replacing_partitions,
+                    basename_template=kwargs.get("basename_template"),
+                    max_rows_per_file=kwargs.get("max_rows_per_file"),
+                )
+                surviving = get_surviving(default_range_field)
+                layout_frame = (
+                    df if is_range_index or check_unnamed_index else None
+                )
+                layout = _existing_parquet_range_layout(
+                    surviving, layout_frame
+                )
+                if isinstance(layout, str):
+                    if (
+                        is_range_index
+                        and len(surviving) < len(files)
+                        and layout != default_range_field
+                        and (layout in keys or default_range_field in keys)
+                    ):
+                        # Reusing an existing physical field can change which
+                        # paths Arrow replaces. Inspect newly surviving files.
+                        inspected = {fragment.path for fragment in surviving}
+                        _existing_parquet_range_layout(
+                            (
+                                f
+                                for f in get_surviving(layout)
+                                if f.path not in inspected
+                            ),
+                            df,
+                            physical_field=layout,
+                        )
+                    physical_range_field = layout
+                elif isinstance(layout, dict):
+                    # Both dataset routes materialize an index-only frame so
+                    # that its rows have a physical column to carry them.
+                    if (
+                        not is_range_index
+                        or not df._num_columns
+                        or index is True
+                        or partition_cols
+                        or partitioning
+                    ):
+                        raise ValueError(
+                            "Cannot add a physical or partitioned index to a "
+                            "Parquet dataset with a metadata-only RangeIndex"
+                        )
+                    metadata_range = True
+
+        if empty_column_frame:
+            # A bare existing directory selects an unpartitioned dataset.
+            if (
+                existing_directory
+                and partition_cols is None
+                and not use_dataset_writer
+            ):
+                partition_cols = []
+            use_dataset_writer = (
+                use_dataset_writer or partition_cols is not None
+            )
+
+        if empty_column_frame and not use_dataset_writer:
+            frame = _empty_frame_to_pandas_for_parquet(df)
+            if args or kwargs or compression != "snappy":
+                # pandas may open an existing file before Arrow validates
+                # writer settings. Exercise them on the same empty schema first.
+                probe_options = dict(kwargs)
+                if "metadata_collector" in probe_options:
+                    probe_options["metadata_collector"] = []
+                with warnings.catch_warnings(record=True):
+                    frame.iloc[:0].to_parquet(
+                        pa.MockOutputStream(),
+                        *args,
+                        engine=engine,
+                        compression=compression,
+                        index=index,
+                        **probe_options,
+                    )
+            return frame.to_parquet(
+                path,
+                engine=engine,
+                compression=compression,
+                index=index,
+                partition_cols=partition_cols,
+                storage_options=storage_options,
+                filesystem=filesystem,
+                *args,
+                **kwargs,
+            )
+
+        if use_dataset_writer:
+            import pyarrow.dataset as ds
+
+            path = ioutils.stringify_pathlike(path)
+            if not isinstance(path, str):
+                raise ValueError(
+                    "PyArrow dataset options require a directory path"
+                )
+            if filesystem is None:
+                filesystem, path = _parquet_fsspec_path(path, storage_options)
+            # pandas uses partition_cols to select a dataset writer, but
+            # Arrow also allows its own partitioning object instead.
+            schema = kwargs.pop("schema", None)
+            native_field = (
+                "index" if check_unnamed_index else "__index_level_0__"
+            )
+            keys = _parquet_partition_fields(partition_cols or partitioning)
+            if (
+                is_range_index
+                and index is not False
+                and physical_range_field is None
+            ):
+                # Earlier writers materialized even named ranges under the generated field.
+                if isinstance(keys, (list, tuple)) and native_field in keys:
+                    physical_range_field = native_field
+            if physical_range_field == native_field:
+                pa_table = df.to_arrow(preserve_index=True)
+                if schema is not None:
+                    if schema.names != pa_table.column_names:
+                        raise ValueError(
+                            "The supplied schema must preserve the existing "
+                            f"{type(df.index).__name__} field {physical_range_field!r}"
+                        )
+                    pa_table = pa_table.cast(
+                        schema.with_metadata(
+                            pa_table.schema.metadata | (schema.metadata or {})
+                        )
+                    )
+            else:
+                pa_table = pa.Table.from_pandas(
+                    _empty_frame_to_pandas_for_parquet(df),
+                    schema=schema,
+                    preserve_index=True if index is None else index,
+                )
+            if (
+                pa_table.num_rows
+                and pa_table.num_columns
+                and isinstance(keys, (list, tuple))
+            ):
+                fields = set(pa_table.column_names)
+                partition_fields = set(keys)
+                if isinstance(partitioning, ds.Partitioning):
+                    # Arrow permits explicit partition schemas to declare absent fields.
+                    partition_fields.intersection_update(fields)
+                if fields == partition_fields:
+                    # Arrow removes the partition keys and writes zero-row footers
+                    # when no physical column remains to carry the row count.
+                    raise ValueError(
+                        "An index-only Parquet dataset needs at least one non-partition field "
+                        "to preserve its rows"
+                    )
+        else:
+            if (
+                physical_range_field is None
+                and index is not False
+                and isinstance(df.index, RangeIndex)
+            ):
+                max_rows = kwargs.get("max_rows_per_file")
+                splits_rows = (
+                    bool(partition_cols or partitioning)
+                    or isinstance(max_rows, (int, np.integer))
+                    and 0 < max_rows < len(df)
+                )
+                if metadata_range and splits_rows:
+                    return _write_metadata_range_fragments(
+                        df,
+                        path,
+                        filesystem,
+                        max_rows,
+                        args,
+                        {"compression": compression, **kwargs},
+                    )
+                if index is True or splits_rows:
+                    # Fragments can contain nonconsecutive slices of the index.
+                    physical_range_field = _available_parquet_range_field(df)
+            if physical_range_field is not None:
+                pa_table = df._to_arrow(True, physical_range_field)
+            elif (
+                index is None
+                and df._num_columns
+                and isinstance(df.index, RangeIndex)
+            ):
+                pa_table = _parquet_range_fragment(df, kwargs)
+            else:
+                if index is None and df._num_columns == 0:
+                    # A zero-column dataset needs a physical field to store rows.
+                    index = True
+                pa_table = df.to_arrow(preserve_index=index)
         # Type ignore: mypy complains about potential duplicate arguments from *args
         # but our API design allows passing additional args/kwargs to pyarrow
         # pyarrow accepts both native pyarrow and fsspec filesystems.
@@ -1858,7 +2547,8 @@ def _get_groups_and_offsets(
     )._grouped()
     if not preserve_index:
         grouped_df = grouped_df.reset_index(drop=True)
-    grouped_df = grouped_df.drop(columns=partition_cols)
+    for name in dict.fromkeys(partition_cols):
+        grouped_df._drop_column(name)
     # Copy the entire keys df in one operation rather than using iloc
     part_names = (
         part_keys.take(part_offsets[:-1])
@@ -2618,39 +3308,75 @@ def _get_stat_freq(
     return result
 
 
-def _num_rows(
-    filepaths_or_buffers, row_groups, skip_rows: int, nrows: int
-) -> int:
-    metadata = plc.io.parquet_metadata.read_parquet_metadata(
-        plc.io.SourceInfo(filepaths_or_buffers)
-    )
-    if row_groups is not None:
-        row_group_rows = metadata.rowgroup_metadata()
-        file_offsets = itertools.accumulate(
-            metadata.num_rowgroups_per_file(), initial=0
+def _parquet_file_ranges(
+    descriptors, rows_per_file, fragment_scopes, *, row_groups=False
+):
+    if len(descriptors) != len(rows_per_file):
+        return None
+    use_descriptor = [
+        scoped or d["start"] != 0 or d["step"] != 1 or d["name"] is not None
+        for d, scoped in zip(descriptors, fragment_scopes, strict=True)
+    ]
+    if not any(use_descriptor):
+        return None
+
+    ranges = []
+    offset = 0
+    for descriptor, num_rows, described in zip(
+        descriptors, rows_per_file, use_descriptor, strict=True
+    ):
+        labels = range(
+            descriptor["start"], descriptor["stop"], descriptor["step"]
         )
-        return sum(
-            row_group_rows[offset + row_group]["num_rows"]
-            for offset, groups in zip(file_offsets, row_groups, strict=False)
-            for row_group in groups
-        )
-    num_rows = max(metadata.num_rows() - skip_rows, 0)
-    return num_rows if nrows < 0 else min(num_rows, nrows)
+        if described and len(labels) == num_rows:
+            ranges.append(RangeIndex(labels, name=descriptor["name"]))
+        else:
+            # A copied dataset-wide range or an unmarked default range uses
+            # dataset positions, or file-local positions for explicit row groups.
+            start = 0 if row_groups else offset
+            ranges.append(RangeIndex(start, start + num_rows))
+        offset += num_rows
+    return ranges
+
+
+def _slice_parquet_ranges(ranges, skip_rows, nrows):
+    if len(ranges) == 1:
+        stop = skip_rows + nrows if nrows >= 0 else None
+        return ranges[0][skip_rows:stop]
+    selected = []
+    for r in ranges:
+        start = min(skip_rows, len(r))
+        skip_rows -= start
+        part = r[start : start + nrows if nrows >= 0 else None]
+        if len(part):
+            selected.append(part)
+        if nrows >= 0:
+            nrows -= len(part)
+        if nrows == 0:
+            break
+    if selected:
+        return concat(selected)
+    names = {r.name for r in ranges}
+    return RangeIndex(0, name=names.pop() if len(names) == 1 else None)
 
 
 def _process_metadata(
     df: DataFrame,
     names: Sequence[Hashable],
     per_file_user_data: list,
+    rows_per_file: list[int],
     row_groups,
-    filepaths_or_buffers,
-    allow_range_index: bool,
+    footers,
     use_pandas_metadata: bool,
+    *,
+    filtered: bool,
+    empty_columns: bool,
     nrows: int = -1,
     skip_rows: int = 0,
 ) -> DataFrame:
     index_col = None
     is_range_index = True
+    range_descriptors = []
     column_index_type = None
     index_col_names = None
     meta = None
@@ -2663,6 +3389,8 @@ def _process_metadata(
             meta
         )
         is_range_index &= file_is_range_index
+        if file_is_range_index:
+            range_descriptors.append(index_col[0])
 
         if (
             not file_is_range_index
@@ -2697,72 +3425,121 @@ def _process_metadata(
             ):
                 df._data[col] = df._data[col].astype(np.dtype("object"))
 
-    # Set the index column
+    fragment_scopes = (
+        [
+            metadata.get(_RANGE_INDEX_SCOPE) == b"fragment"
+            for metadata in per_file_user_data
+        ]
+        if range_descriptors
+        else []
+    )
+    # Older Arrow releases return zero rows for an empty projection unless
+    # the cuDF fragment marker identifies a dataset with known row counts.
+    recover_empty_rows = (
+        empty_columns
+        and not filtered
+        and (PYARROW_GE_26 or (use_pandas_metadata and any(fragment_scopes)))
+    )
+
+    # A dataset with both range descriptors and an omitted index uses
+    # positional labels. No physical index column exists to project.
+    if (
+        range_descriptors
+        and len(range_descriptors) < len(per_file_user_data)
+        and index_col_names is None
+    ):
+        index_col = None
+
+    # The native reader already reports complete per-file counts for a full
+    # read. For windows and projections, use the footers passed to that reader.
+    if footers is not None:
+        rows_per_file = [footer.num_rows for footer in footers]
+    idx = None
     if index_col is not None and len(index_col) > 0:
         if is_range_index:
-            if not allow_range_index:
+            # Filters can change the row count independently of the stored range.
+            if filtered:
                 return df
 
-            if len(per_file_user_data) > 1:
-                # Rows before skip_rows were not read, so the range covers
-                # them too before it is sliced below
-                range_index_meta = {
-                    "kind": "range",
-                    "name": None,
-                    "start": 0,
-                    "stop": skip_rows + len(df),
-                    "step": 1,
-                }
-            else:
-                range_index_meta = index_col[0]
+            if empty_columns and not recover_empty_rows:
+                return df
 
+            file_ranges = None
+            combine_ranges = use_pandas_metadata and (
+                len(per_file_user_data) > 1 or any(fragment_scopes)
+            )
             if row_groups is not None:
-                import pyarrow.parquet as pq
-
-                per_file_metadata = [
-                    pq.read_metadata(
-                        # Pyarrow cannot read directly from bytes
-                        io.BytesIO(s) if isinstance(s, bytes) else s
+                if combine_ranges:
+                    file_ranges = _parquet_file_ranges(
+                        range_descriptors,
+                        rows_per_file,
+                        fragment_scopes,
+                        row_groups=True,
                     )
-                    for s in filepaths_or_buffers
-                ]
-
                 filtered_idx = []
-                for i, file_meta in enumerate(per_file_metadata):
+                for i, footer in enumerate(footers):
                     row_groups_i = []
                     start = 0
-                    for row_group in range(file_meta.num_row_groups):
-                        stop = start + file_meta.row_group(row_group).num_rows
+                    for count in footer.row_group_num_rows:
+                        stop = start + count
                         row_groups_i.append((start, stop))
                         start = stop
 
                     # Index the selected row groups by their row
                     # positions in the file
                     for rg in row_groups[i]:
-                        filtered_idx.append(
-                            RangeIndex(
-                                start=row_groups_i[rg][0],
-                                stop=row_groups_i[rg][1],
-                            )
+                        lo, hi = row_groups_i[rg]
+                        selected = (
+                            file_ranges[i][lo:hi]
+                            if file_ranges is not None
+                            else RangeIndex(lo, hi)
                         )
+                        filtered_idx.append(selected)
 
                 if len(filtered_idx) > 0:
                     idx = concat(filtered_idx)
                 else:
                     idx = Index._from_column(column_empty(0))
+                    if file_ranges:
+                        idx.name = _slice_parquet_ranges(
+                            file_ranges, 0, 0
+                        ).name
+            elif len(per_file_user_data) > 1 or df._num_columns:
+                # An individual fragment may carry its parent dataset's range.
+                if combine_ranges or len(per_file_user_data) == 1:
+                    file_ranges = _parquet_file_ranges(
+                        range_descriptors,
+                        rows_per_file,
+                        fragment_scopes,
+                    )
+                if file_ranges is not None:
+                    idx = _slice_parquet_ranges(file_ranges, skip_rows, nrows)
+                elif not empty_columns:
+                    idx = RangeIndex(skip_rows, skip_rows + len(df))
             else:
-                idx = RangeIndex(
-                    start=range_index_meta["start"],
-                    stop=range_index_meta["stop"],
-                    step=range_index_meta["step"],
-                    name=range_index_meta["name"],
+                # An empty projection has no data column to verify the range
+                # against. Use the fragment footer before applying the window.
+                if meta is not None and meta["columns"]:
+                    num_rows = sum(rows_per_file)
+                else:
+                    # Older zero-field files store their row count only here.
+                    descriptor = range_descriptors[0]
+                    num_rows = len(
+                        range(
+                            descriptor["start"],
+                            descriptor["stop"],
+                            descriptor["step"],
+                        )
+                    )
+                file_ranges = _parquet_file_ranges(
+                    range_descriptors,
+                    [num_rows],
+                    fragment_scopes,
                 )
-                # skip_rows and nrows count rows, not index values
-                idx = idx[
-                    skip_rows : skip_rows + nrows if nrows > -1 else None
-                ]
+                idx = _slice_parquet_ranges(
+                    file_ranges or [RangeIndex(num_rows)], skip_rows, nrows
+                )
 
-            df.index = idx
         elif set(index_col).issubset(names):
             index_data = df[index_col]
             actual_index_names = iter(index_col_names.values())
@@ -2774,11 +3551,25 @@ def _process_metadata(
                 idx = MultiIndex.from_frame(
                     index_data, names=list(actual_index_names)
                 )
-            df = df.drop(columns=index_col)
-            df.index = idx
+            for name in dict.fromkeys(index_col):
+                df._drop_column(name)
         else:
             if use_pandas_metadata:
                 df.index.names = index_col
+
+    if idx is not None:
+        df.index = idx
+    elif recover_empty_rows and len(df.index) == 0:
+        if row_groups is not None:
+            count = 0
+            for footer, selected in zip(footers, row_groups, strict=True):
+                sizes = footer.row_group_num_rows
+                count += sum(sizes[group] for group in selected)
+        else:
+            count = max(sum(rows_per_file) - skip_rows, 0)
+            if nrows >= 0:
+                count = min(count, nrows)
+        df.index = RangeIndex(count)
 
     if df._num_columns == 0 and column_index_type is not None:
         df._data.label_dtype = column_index_type

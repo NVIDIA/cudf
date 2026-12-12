@@ -16,6 +16,7 @@ import pylibcudf as plc
 
 import cudf
 from cudf.api.types import is_scalar
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import binaryop
 from cudf.core.column.column import (
     ColumnBase,
@@ -98,6 +99,14 @@ def _infer_timedelta_format(col: StringColumn) -> str:
 
 class StringColumn(ColumnBase, Scannable):
     """Implements operations for Columns of String type"""
+
+    def _is_sliced(self) -> bool:
+        if self.offset != 0:
+            return True
+        # Character-buffer bytes do not encode the number of string rows.
+        # The offsets child has one entry per row plus the terminal offset.
+        col = self.plc_column
+        return col.num_children() > 0 and col.child(0).size() > self.size + 1
 
     _VALID_BINARY_OPERATIONS = {
         "__eq__",
@@ -264,8 +273,11 @@ class StringColumn(ColumnBase, Scannable):
 
     def as_numerical_column(self, dtype: np.dtype) -> NumericalColumn:
         if dtype.kind == "b":
-            result = self.count_characters() > np.int8(0)
-            if not is_pandas_nullable_extension_dtype(dtype):
+            counts = self.count_characters()
+            result = counts > np.int8(0)
+            if is_pandas_nullable_extension_dtype(dtype):
+                result = result.set_mask(counts.mask, counts.null_count)
+            else:
                 result = result.fillna(False)
             return cast(
                 "cudf.core.column.numerical.NumericalColumn",
@@ -308,8 +320,43 @@ class StringColumn(ColumnBase, Scannable):
                 ),
             )
 
+    def _check_ns_boundary_second(
+        self,
+        seconds: ColumnBase,
+        format: str,
+        edge: pd.Timestamp,
+        limit: int,
+        lower: bool,
+    ) -> None:
+        nanos_per_second = 1_000_000_000
+        second, fraction = divmod(limit, nanos_per_second)
+        if edge != np.datetime64(second, "s"):
+            return
+        rows = self.apply_retention_mask(seconds == np.datetime64(second, "s"))
+        # Treat the boundary year as a literal. libcudf then uses 1970,
+        # so its parser can read the exact fraction without overflowing.
+        safe_format = re.sub(
+            r"%%|%Y",
+            lambda m: str(edge.year) if m[0] == "%Y" else "%%",
+            format,
+        )
+        ns = np.dtype("datetime64[ns]")
+        with rows.access(mode="read", scope="internal"):
+            safe = ColumnBase.create(
+                plc.strings.convert.convert_datetime.to_timestamps(
+                    rows.plc_column, dtype_to_pylibcudf_type(ns), safe_format
+                ),
+                ns,
+            )
+        fractions = safe.astype(np.dtype("int64")) % nanos_per_second
+        exceeds = fractions < fraction if lower else fractions > fraction
+        if exceeds.any():
+            raise pd.errors.OutOfBoundsDatetime(
+                "Out of bounds nanosecond timestamp"
+            )
+
     def strptime(
-        self, dtype: DtypeObj, format: str
+        self, dtype: DtypeObj, format: str, *, allow_nat_sentinel: bool = False
     ) -> DatetimeColumn | TimeDeltaColumn:
         if dtype.kind not in "Mm":
             raise ValueError(
@@ -329,10 +376,15 @@ class StringColumn(ColumnBase, Scannable):
                     "cuDF does not yet support timezone-aware datetimes"
                 )
             is_nat = self == "NaT"
-            without_nat = self.apply_retention_mask(
-                is_nat.unary_operator("not")
+            without_nat = cast(
+                "StringColumn",
+                self.apply_retention_mask(
+                    self.notnull() & is_nat.unary_operator("not")
+                ),
             )
-            char_counts = without_nat.count_characters()  # type: ignore[attr-defined]
+            if len(without_nat) == 0:
+                return column_empty(len(self), dtype=dtype)  # type: ignore[return-value]
+            char_counts = without_nat.count_characters()
             if char_counts.distinct_count(dropna=True) != 1:
                 # Unfortunately disables OK cases like:
                 # ["2020-01-01", "2020-01-01 00:00:00"]
@@ -372,6 +424,18 @@ class StringColumn(ColumnBase, Scannable):
                     )
                 lo, hi = seconds.minmax()
                 raise_if_datetime_seconds_out_of_bounds(lo, hi, target_unit)
+                if target_unit == "ns":
+                    limits = np.iinfo(np.int64)
+                    without_nat._check_ns_boundary_second(
+                        seconds,
+                        format,
+                        lo,
+                        int(limits.min) + int(not allow_nat_sentinel),
+                        True,
+                    )
+                    without_nat._check_ns_boundary_second(
+                        seconds, format, hi, int(limits.max), False
+                    )
 
             casting_func = plc.strings.convert.convert_datetime.to_timestamps
             add_back_nat = is_nat.any()
@@ -391,21 +455,83 @@ class StringColumn(ColumnBase, Scannable):
 
         if add_back_nat:
             result_col[is_nat] = None
+        if allow_nat_sentinel:
+            result_col[
+                result_col.astype(np.dtype("int64")) == np.iinfo(np.int64).min
+            ] = None
 
         return result_col
 
     def as_datetime_column(self, dtype: np.dtype) -> DatetimeColumn:
-        not_null = self.apply_retention_mask(self.notnull())
+        not_null = self.apply_retention_mask(self.notnull() & (self != "NaT"))
         if len(not_null) == 0:
-            # We should hit the self.null_count == len(self) condition
-            # so format doesn't matter
+            # strptime returns an all-null column without consulting the format.
             format = ""
         else:
             # infer on host from the first not na element
             format = infer_format(not_null.element_indexing(0))
+            if re.search(r"%[0-9]{2,}f", format):
+                # libcudf accepts up to nine fractional digits; pandas
+                # truncates finer precision when parsing timestamps.
+                format = re.sub(r"%[0-9]{2,}f", "%9f", format)
+                return self.replace_with_backrefs(
+                    r"(\.[0-9]{9})[0-9]+", r"\1"
+                ).strptime(dtype, format)  # type: ignore[return-value]
         return self.strptime(dtype, format)  # type: ignore[return-value]
 
+    def _can_parse_arrow_duration_clock(
+        self, dtype: pd.ArrowDtype, *, pandas_compatible: bool = True
+    ) -> bool:
+        if pandas_compatible:
+            # pandas' object and Python-backed string casts have different
+            # rules for specifying the target unit.
+            if isinstance(self.dtype, pd.StringDtype):
+                if (
+                    self.dtype.storage != "pyarrow"
+                    and dtype.pyarrow_dtype.unit != "ns"
+                ):
+                    return False
+            elif not isinstance(self.dtype, pd.ArrowDtype):
+                return False
+        # Both parsers use a nanosecond intermediate. For the longest
+        # canonical clocks, their numeric order is their lexical order.
+        pattern = r"[0-9]{1,6} days ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
+        if not pandas_compatible:
+            pattern += r"(\.[0-9]{1,9})?"
+        if not self.matches_re(pattern + r"\Z", 0).all():
+            return False
+        six_digit_days = self.slice_strings(6, 11) == " days"
+        latest = "106751 days 23:47:16.854775807"
+        return not (six_digit_days & (self > latest)).any()
+
     def as_timedelta_column(self, dtype: np.dtype) -> TimeDeltaColumn:
+        if PANDAS_GE_31 and isinstance(dtype, pd.ArrowDtype):
+            integer_dtype = np.dtype(np.int64)
+            if not self.is_all_integer(integer_dtype):
+                if self._can_parse_arrow_duration_clock(
+                    dtype,
+                    pandas_compatible=cudf.get_option(
+                        "mode.pandas_compatible"
+                    ),
+                ):
+                    return self.strptime(dtype, "%D days %H:%M:%S")  # type: ignore[return-value]
+                raise NotImplementedError(
+                    "Non-integer Arrow duration strings require pandas parsing"
+                )
+            values = self.as_numerical_column(integer_dtype)
+            if values.null_count < len(values):
+                lower, upper = values.minmax()
+                if lower <= -(2**53) or upper >= 2**53:
+                    # pandas first validates through its nanosecond parser,
+                    # even for a coarser target. Its float precision and bounds
+                    # behavior needs the original parser for large integers.
+                    raise NotImplementedError(
+                        "Large Arrow duration strings require pandas parsing"
+                    )
+            return cast(
+                "TimeDeltaColumn",
+                values.astype(dtype),
+            )
         format = _infer_timedelta_format(self)
         return self.strptime(dtype, format)  # type: ignore[return-value]
 
@@ -1830,11 +1956,34 @@ class StringColumn(ColumnBase, Scannable):
         # Return type depends on method parameter at runtime:
         # - plc.strings.findall.findall -> LIST<STRING>
         # - plc.strings.findall.find_re -> INT32
+        arrow_result_dtype = None
+        if PANDAS_GE_31 and isinstance(self.dtype, pd.ArrowDtype):
+            arrow_result_dtype = (
+                pd.ArrowDtype(pa.list_(self.dtype.pyarrow_dtype))
+                if method is plc.strings.findall.findall
+                else pd.ArrowDtype(pa.int32())
+            )
         with self.access(mode="read", scope="internal"):
             if len(self) == 0:
+                if (
+                    arrow_result_dtype is not None
+                    and method is plc.strings.findall.findall
+                ):
+                    empty = column_empty(0, dtype=cudf.ListDtype(self.dtype))
+                    return cast(
+                        "Self",
+                        ColumnBase.create(
+                            empty.plc_column, arrow_result_dtype
+                        ),
+                    )
                 return cast(
                     "Self",
-                    column_empty(0, dtype=self.dtype),
+                    column_empty(
+                        0,
+                        dtype=self.dtype
+                        if arrow_result_dtype is None
+                        else arrow_result_dtype,
+                    ),
                 )
             plc_result = method(
                 self.plc_column,
@@ -1844,7 +1993,9 @@ class StringColumn(ColumnBase, Scannable):
             )
             res = ColumnBase.create(
                 plc_result,
-                get_dtype_of_same_kind(
+                arrow_result_dtype
+                if arrow_result_dtype is not None
+                else get_dtype_of_same_kind(
                     self.dtype, dtype_from_pylibcudf_column(plc_result)
                 ),
             )

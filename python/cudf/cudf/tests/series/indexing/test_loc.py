@@ -1,12 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import warnings
+
 import cupy as cp
 import numpy as np
 import pandas as pd
 import pytest
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 
 
@@ -508,3 +511,52 @@ def test_loc_datetime_key_out_of_bounds():
         ser_pd.loc[[key]]
     with pytest.raises(pd.errors.OutOfBoundsDatetime):
         ser_cudf.loc[[key]]
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 dtype inference")
+def test_loc_expansion_preserves_unrepresentable_float():
+    source = cudf.Series([1], dtype="float32")
+    with pytest.warns(pd.errors.Pandas4Warning):
+        source.loc[1] = 100000001.0
+    assert source.dtype == np.dtype("float64")
+    assert source.loc[1] == 100000001.0
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 float32 list-key precision"
+)
+@pytest.mark.parametrize("label", [1.1, float(np.float32(1.1)), np.nan])
+def test_float32_loc_list_preserves_key_precision(label):
+    source = pd.Series(
+        [0, 1, 2], index=np.array([1.1, 2.2, np.nan], dtype="float32")
+    )
+    actual = cudf.from_pandas(source)
+    if label == 1.1:
+        with pytest.raises(KeyError):
+            source.loc[[label]]
+        with pytest.raises(KeyError):
+            actual.loc[[label]]
+    else:
+        assert_eq(source.loc[[label]], actual.loc[[label]])
+    assert actual.loc[1.1] == source.loc[1.1]
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 warns on .at expansion"
+)
+@pytest.mark.parametrize("frame", [False, True])
+def test_at_expansion_preserves_write_from_warning_hook(monkeypatch, frame):
+    obj = cudf.DataFrame({"v": [1]}) if frame else cudf.Series([1])
+
+    def update(*args, **kwargs):
+        if frame:
+            obj.iloc[0, 0] = 9
+        else:
+            obj.iloc[0] = 9
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", update)
+        obj.at[(1, "v") if frame else 1] = 2
+    series = obj["v"] if frame else obj
+    assert series.to_arrow().to_pylist() == [9, 2]

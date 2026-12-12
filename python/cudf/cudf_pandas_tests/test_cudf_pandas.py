@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import collections
+import contextlib
 import copy
 import cProfile
 import datetime
@@ -31,6 +32,7 @@ from numba import (
 
 from rmm import RMMError
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.errors import MixedTypeError
 from cudf.pandas import LOADED, Profiler
 from cudf.pandas.fast_slow_proxy import (
@@ -157,6 +159,43 @@ def test_groupby(dataframe):
     gb = df.groupby("a", sort=True)
     got = gb.max()
     tm.assert_frame_equal(expected, got)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow group medians")
+@pytest.mark.parametrize("distinguish", [False, True])
+@pytest.mark.parametrize(
+    "keys,dropna,state",
+    [
+        ([0, 0, 0, 1, 1, 1], True, _State.SLOW),
+        ([0, 1, 0, 1, 0, 1], True, _State.FAST),
+        ([0, 1, 0, None, None, 1], True, _State.FAST),
+        ([0, 1, 0, None, None, 1], False, _State.SLOW),
+    ],
+)
+def test_arrow_group_median_preserves_nan_order(
+    distinguish, keys, dropna, state, monkeypatch
+):
+    source = pa.array(
+        [np.nan, 2, None, 2, np.nan, None],
+        type=pa.float64(),
+        from_pandas=False,
+    )
+    with pd.option_context("future.distinguish_nan_and_na", distinguish):
+        data = {
+            "key": keys,
+            "value": pd.arrays.ArrowExtensionArray(source),
+        }
+        expected = (
+            pd.DataFrame(data).groupby("key", dropna=dropna)["value"].median()
+        )
+        actual = xpd.DataFrame(data).groupby("key", dropna=dropna)["value"]
+        with monkeypatch.context() as patch:
+            patch.setenv(
+                "CUDF_PANDAS_FAIL_ON_FALLBACK", str(int(state is _State.FAST))
+            )
+            result = actual.median()
+        assert result._fsproxy_state is state
+        tm.assert_series_equal(result._fsproxy_slow, expected)
 
 
 def test_groupby_reflects_parent_frame_mutation():
@@ -527,12 +566,18 @@ def test_module_attribute_types():
 
 
 def test_infer_freq():
-    expected = pd.infer_freq(
-        pd.date_range(start="2020/12/01", end="2020/12/30", periods=30)
+    context = (
+        pd.option_context("future.infer_freq_returns_offset", False)
+        if PANDAS_GE_31
+        else contextlib.nullcontext()
     )
-    got = xpd.infer_freq(
-        xpd.date_range(start="2020/12/01", end="2020/12/30", periods=30)
-    )
+    with context:
+        expected = pd.infer_freq(
+            pd.date_range(start="2020/12/01", end="2020/12/30", periods=30)
+        )
+        got = xpd.infer_freq(
+            xpd.date_range(start="2020/12/01", end="2020/12/30", periods=30)
+        )
     assert expected == got
 
 
@@ -1235,10 +1280,23 @@ def test_dataframe_query():
 
 
 def test_private_method_result_wrapped():
-    xoffset = xpd.offsets.Day()
-    dt = datetime.datetime(2020, 1, 1)
-    result = xoffset._apply(dt)
+    df = xpd.DataFrame({"date": [datetime.datetime(2020, 1, 1)]})
+    result = df._get_value(0, "date")
     assert isinstance(result, xpd.Timestamp)
+
+
+@pytest.mark.parametrize("year", [1, 9999, 0, 10000, -1])
+def test_timestamp_datetime_range(year):
+    value = np.datetime64(f"{year:04d}-01-01", "s")
+    expected = pd.Timestamp(value)
+    result = xpd.Timestamp(value)
+    assert result == expected
+    assert result.year == expected.year
+    assert result.month == expected.month
+    assert result.day == expected.day
+    assert result.asm8 == expected.asm8
+    if 1 <= year <= 9999:
+        assert is_proxy_object(result)
 
 
 def test_numpy_var():
@@ -1714,8 +1772,16 @@ def test_at_iat(indexer):
 
 def test_at_setitem_empty():
     df = xpd.DataFrame({"name": []}, dtype="float64")
-    df.at[0, "name"] = 1.0
-    df.at[0, "new"] = 2.0
+    for column, value in [("name", 1.0), ("new", 2.0)]:
+        with (
+            pytest.warns(
+                pd.errors.Pandas4Warning,
+                match="Setting a value on a DataFrame via .at",
+            )
+            if PANDAS_GE_31
+            else contextlib.nullcontext()
+        ):
+            df.at[0, column] = value
     expected = pd.DataFrame({"name": [1.0], "new": [2.0]})
     tm.assert_frame_equal(df, expected)
 
@@ -1929,8 +1995,9 @@ def test_fallback_raises_specific_error(
         monkeypatch.setattr(xpd.Series.mean, "_fsproxy_fast", mock_mean)
         monkeycontext.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "True")
         s = xpd.Series([1, 2])
-        with pytest.raises(err, match="Falling back to the slow path"):
-            assert s.mean() == 1.5
+        with pytest.raises(err, match="The function called was mean"):
+            s.mean()
+        assert s._fsproxy_state is _State.FAST
 
     # Must explicitly undo the patch. Proxy dispatch doesn't work with monkeypatch contexts.
     monkeypatch.setattr(xpd.Series.mean, "_fsproxy_fast", cudf.Series.mean)
@@ -2046,9 +2113,11 @@ def test_cudf_series_from_cudf_pandas():
         gs = cudf.Series(s)
 
     assert_functions_called(
-        profiler, ["as_gpu_object", "<method 'update' of 'dict' objects>"]
+        profiler,
+        [s.as_gpu_object.__name__, "<method 'update' of 'dict' objects>"],
     )
 
+    assert gs._column is s.as_gpu_object()._column
     tm.assert_equal(s.as_gpu_object(), gs)
 
 
@@ -2059,7 +2128,14 @@ def test_cudf_dataframe_from_cudf_pandas():
         gdf = cudf.DataFrame(df)
 
     assert_functions_called(
-        profiler, ["as_gpu_object", "<method 'update' of 'dict' objects>"]
+        profiler,
+        [df.as_gpu_object.__name__, "<method 'update' of 'dict' objects>"],
+    )
+    assert all(
+        left is right
+        for left, right in zip(
+            gdf._columns, df.as_gpu_object()._columns, strict=True
+        )
     )
     tm.assert_frame_equal(df.as_gpu_object(), gdf)
 
@@ -2082,7 +2158,7 @@ def test_cudf_index_from_cudf_pandas():
     idx = xpd.Index([1, 2, 3])
     with cProfile.Profile() as profiler:
         gidx = cudf.Index(idx)
-    assert_functions_called(profiler, ["as_gpu_object"])
+    assert_functions_called(profiler, [idx.as_gpu_object.__name__])
 
     tm.assert_equal(idx.as_gpu_object(), gidx)
 

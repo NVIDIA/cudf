@@ -6,6 +6,7 @@ from __future__ import annotations
 import itertools
 import numbers
 import operator
+from collections.abc import Generator
 from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +19,7 @@ import pylibcudf as plc
 import cudf
 from cudf.api.extensions import no_default
 from cudf.api.types import is_integer, is_list_like, is_scalar
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import sorting
 from cudf.core.algorithms import factorize
 from cudf.core.column.column import ColumnBase, as_column
@@ -49,7 +51,7 @@ from cudf.utils.utils import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Hashable, Iterable, MutableMapping
+    from collections.abc import Hashable, Iterable, MutableMapping
     from typing import Self
 
     import pyarrow as pa
@@ -635,8 +637,8 @@ class MultiIndex(Index):
                     (2, 11),
                     (3, 12)],
                 names=['a', 'b'])
-        >>> midx.codes
-        FrozenList([[0, 1, 2], [0, 1, 2]])
+        >>> [codes.tolist() for codes in midx.codes]
+        [[0, 1, 2], [0, 1, 2]]
         """
         self._maybe_materialize_codes_and_levels()
         return pd.core.indexes.frozen.FrozenList(
@@ -758,6 +760,26 @@ class MultiIndex(Index):
         array([ True, False, False])
         """
         if level is None:
+            if PANDAS_GE_31 and isinstance(
+                values, (list, tuple, set, np.ndarray, pd.Index, Generator)
+            ):
+                tuples = []
+                for position, value in enumerate(values):
+                    if is_list_like(value):
+                        entry = tuple(value)
+                        if len(entry) == self.nlevels:
+                            tuples.append(entry)
+                            continue
+                        problem = f"an element of length {len(entry)}"
+                    else:
+                        problem = f"a scalar ({value!r})"
+                    raise ValueError(
+                        "MultiIndex.isin expects an iterable of tuples of "
+                        f"length {self.nlevels} (the number of levels); got "
+                        f"{problem} at position {position}. To match on a "
+                        "single level, pass the level= argument."
+                    )
+                values = tuples
             if isinstance(values, cudf.MultiIndex):
                 values_idx = values
             elif (
@@ -804,9 +826,57 @@ class MultiIndex(Index):
             ".where is not supported for MultiIndex operations"
         )
 
+    @staticmethod
+    def _is_row_mask(key) -> bool:
+        if isinstance(key, list):
+            return bool(key) and all(
+                isinstance(item, (bool, np.bool_)) for item in key
+            )
+        return (
+            not is_scalar(key)
+            and getattr(getattr(key, "dtype", None), "kind", None) == "b"
+        )
+
     @_performance_tracking
     def _compute_validity_mask(self, index, row_tuple, max_length):
         """Computes the valid set of indices of values in the lookup"""
+        if isinstance(row_tuple, tuple):
+            masks = [
+                as_column(key) for key in row_tuple if self._is_row_mask(key)
+            ]
+            if masks:
+                if any(len(mask) != max_length for mask in masks):
+                    raise ValueError(
+                        "cannot index with a boolean indexer that is not the same length as the index"
+                    )
+                remaining = tuple(
+                    slice(None) if self._is_row_mask(key) else key
+                    for key in row_tuple
+                )
+                indices = as_column(
+                    self._compute_validity_mask(index, remaining, max_length)
+                )
+                for mask in masks:
+                    indices = indices.apply_retention_mask(mask.take(indices))
+                first_mask = next(
+                    i
+                    for i, key in enumerate(row_tuple)
+                    if self._is_row_mask(key)
+                )
+                if cudf.get_option("mode.pandas_compatible") and any(
+                    not isinstance(key, slice)
+                    for key in remaining[first_mask + 1 :]
+                ):
+                    # The first boolean level orders its matches by source
+                    # position within each group selected by earlier levels.
+                    prefix = remaining[:first_mask] + (slice(None),) * (
+                        len(remaining) - first_mask
+                    )
+                    order = as_column(
+                        self._compute_validity_mask(index, prefix, max_length)
+                    )
+                    indices = order.apply_retention_mask(order.isin(indices))
+                return indices
         # An all-wildcard per-level key (every component ``slice(None)``, e.g.
         # ``df.loc[(slice(None), slice(None))]``) is an identity selection of
         # all rows. Handle it directly: skipping every component below would
@@ -1016,6 +1086,21 @@ class MultiIndex(Index):
                 result.index = index
             return result
 
+        if any(
+            is_list_like(key) or self._is_row_mask(key) for key in index_key
+        ):
+            # A nested selection keeps every level on pandas 3.0. Pandas
+            # 3.1 drops scalar levels only for list selectors without a
+            # slice or a positional row mask.
+            per_level = (
+                per_level
+                and PANDAS_GE_31
+                and not any(
+                    isinstance(key, slice) or self._is_row_mask(key)
+                    for key in index_key
+                )
+            )
+
         if per_level:
             # Series.loc / DataFrame "Form A" (a single per-level tuple): drop
             # exactly the levels selected by a SCALAR, positionally; keep the
@@ -1092,6 +1177,8 @@ class MultiIndex(Index):
                     _reject_sets(el)
 
         _reject_sets(row_tuple)
+        if is_scalar(row_tuple):
+            row_tuple = (row_tuple,)
         if isinstance(row_tuple, slice):
             if row_tuple.step == 0:
                 raise ValueError("slice step cannot be zero")
@@ -1133,7 +1220,8 @@ class MultiIndex(Index):
             # drop any slice(None) from the end:
             indexer = tuple(
                 itertools.dropwhile(
-                    lambda x: x == slice(None), reversed(indexer)
+                    lambda x: isinstance(x, slice) and x == slice(None),
+                    reversed(indexer),
                 )
             )[::-1]
 
@@ -2245,7 +2333,6 @@ class MultiIndex(Index):
         is_sorted = (
             self.is_monotonic_increasing or self.is_monotonic_decreasing
         )
-        is_unique = self.is_unique
         key = (key,) if not isinstance(key, tuple) else key
 
         # Handle partial key search. If length of `key` is less than `nlevels`,
@@ -2266,7 +2353,10 @@ class MultiIndex(Index):
         if lower_bound == upper_bound:
             raise KeyError(key)
 
-        if is_unique and lower_bound + 1 == upper_bound:
+        scalar_key = (
+            len(key) == self.nlevels if PANDAS_GE_31 else self.is_unique
+        )
+        if scalar_key and lower_bound + 1 == upper_bound:
             # Indices are unique (Pandas constraint), search result is unique,
             # return int.
             return (

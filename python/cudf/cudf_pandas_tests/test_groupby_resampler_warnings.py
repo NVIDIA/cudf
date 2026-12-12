@@ -1,0 +1,158 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import warnings
+
+import pandas as xpd
+import pytest
+
+import cudf
+from cudf.core._compat import PANDAS_GE_31
+from cudf.pandas import LOADED
+from cudf.testing import assert_eq
+
+if not LOADED:
+    raise ImportError("These tests must be run with cudf.pandas loaded")
+
+pd = xpd._fsproxy_slow
+
+
+@pytest.mark.parametrize(
+    "tuple_column",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                not PANDAS_GE_31,
+                reason="pandas 3.1 Resampler tuple validation",
+            ),
+        ),
+    ],
+)
+def test_resampler_tuple_warning(tuple_column, monkeypatch):
+    recorded = []
+    results = []
+    for module in (pd, xpd):
+        data = (
+            {("a", "b"): [1, 2]}
+            if tuple_column
+            else {"a": [1, 2], "b": [3, 4]}
+        )
+        source = module.DataFrame(
+            data, index=module.date_range("2020-01-01", periods=2)
+        )
+        # A literal tuple label whose components are absent raises in both
+        # backends. Allow fallback there to compare pandas' public error.
+        if module is xpd and PANDAS_GE_31 and not tuple_column:
+            monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            try:
+                result = source.resample("2D")[("a", "b")].sum()
+            except TypeError as error:
+                result = (type(error), str(error))
+        results.append(result)
+        recorded.append([(type(w.message), str(w.message)) for w in caught])
+    assert recorded[0] == recorded[1]
+    if tuple_column:
+        assert results[0] == results[1]
+    else:
+        assert_eq(results[0], results[1]._fsproxy_slow)
+
+
+def test_groupby_duplicate_level_name_warning(monkeypatch):
+    if PANDAS_GE_31:
+        monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    recorded = []
+    results = []
+    for module in (pd, xpd):
+        index = module.MultiIndex.from_tuples(
+            [(1, 10), (1, 20), (2, 30)], names=[1, 0]
+        )
+        index.names = ["f", "f"]
+        source = module.DataFrame(
+            {"a": [1, 1, 2], "b": [3, 4, 5]}, index=index
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = source.groupby("f").sum()
+        results.append(result)
+        recorded.append([(type(w.message), str(w.message)) for w in caught])
+    assert recorded[0] == recorded[1]
+    assert_eq(results[0], results[1]._fsproxy_slow)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="tuple selection on a resampler")
+@pytest.mark.parametrize(
+    "rows, freq, error",
+    [(2, "2D", None), (2, "1D", IndexError), (3, "2D", ValueError)],
+)
+def test_resampler_tuple_boolean_labels(rows, freq, error):
+    def select(module):
+        data = {True: range(rows), False: range(5, 5 + rows)}
+        frame = module.DataFrame(
+            data, index=module.date_range("2024-01-01", periods=rows)
+        )
+        with pytest.warns(pd.errors.Pandas4Warning, match="tuple"):
+            return frame.resample(freq)[(False, True)].sum()
+
+    if error is None:
+        assert_eq(select(pd), select(xpd)._fsproxy_slow, check_freq=False)
+    else:
+        for module in (pd, xpd):
+            with pytest.raises(error):
+                select(module)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="tuple selection on a resampler")
+@pytest.mark.parametrize("warning_filter", ["always", "error"])
+def test_resampler_tuple_missing_column_labels(warning_filter):
+    results = []
+    index = pd.date_range("2024-01-01", periods=2).to_numpy()
+    for module in (pd, xpd):
+        source = module.DataFrame({"a": [1, 2]}, index=index)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter(warning_filter, pd.errors.Pandas4Warning)
+            expected = (
+                pd.errors.Pandas4Warning
+                if warning_filter == "error"
+                else KeyError
+            )
+            with pytest.raises(expected) as exc:
+                source.resample("2D")[(True, True)]
+        results.append(
+            (str(exc.value), [(w.category, str(w.message)) for w in caught])
+        )
+    assert results[0] == results[1]
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="tuple selection on a resampler")
+def test_series_resampler_tuple_is_not_column_selection():
+    for module in (pd, xpd):
+        index = module.date_range("2024-01-01", periods=2)
+        with (
+            pytest.warns(pd.errors.Pandas4Warning, match="tuple"),
+            pytest.raises(AttributeError, match="columns"),
+        ):
+            module.Series([1, 2], index=index).resample("1D")[
+                (index[1], index[0])
+            ]
+
+
+def test_resampler_literal_tuple_with_compatibility_disabled(monkeypatch):
+    key = ("a", "b")
+    data = {"a": [1, 2], "b": [3, 4], "c": [10, 20]}
+    columns = pd.Index(["a", "b", key], tupleize_cols=False)
+    dates = pd.DatetimeIndex(["2024-01-01", "2024-01-02"])
+    with cudf.option_context("mode.pandas_compatible", False):
+        source = xpd.DataFrame(data, index=dates)
+        native = cudf.DataFrame(data, index=dates)
+        native.columns = columns
+        source.columns = columns
+        expected = native.resample("2D")[key].sum()
+        monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            result = source.resample("2D")[key].sum()
+        assert_eq(result.as_gpu_object(), expected)

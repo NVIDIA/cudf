@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import operator
+import warnings
 
 import pandas as pd
 import pytest
@@ -11,7 +12,6 @@ from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 from cudf.testing._utils import (
     assert_exceptions_equal,
-    expect_warning_if,
     ignore_inplace_warning,
 )
 
@@ -576,44 +576,25 @@ def test_concat_propagates_attrs_only_when_equal():
     assert cudf.concat([gdf_a, gdf_b]).attrs == pd.concat([pdf_a, pdf_b]).attrs
 
 
-def test_set_index_inplace_raises_when_flags_false():
-    pdf = pd.DataFrame({"A": [0, 1], "B": [1, 2]}).set_flags(
-        allows_duplicate_labels=False
-    )
-    gdf = cudf.DataFrame({"A": [0, 1], "B": [1, 2]}).set_flags(
-        allows_duplicate_labels=False
-    )
-    with expect_warning_if(
-        PANDAS_GE_31,
-        warning=pd.errors.Pandas4Warning,
-        match="The inplace keyword in DataFrame.set_index is deprecated",
-    ):
-        assert_exceptions_equal(
-            lfunc=pdf.set_index,
-            rfunc=gdf.set_index,
-            lfunc_args_and_kwargs=(["A"], {"inplace": True}),
-            rfunc_args_and_kwargs=(["A"], {"inplace": True}),
+@pytest.mark.parametrize(
+    "method, args", [("set_index", ["A"]), ("reset_index", [])]
+)
+def test_inplace_raises_when_flags_false(method, args):
+    observed = []
+    for backend in (pd, cudf):
+        frame = backend.DataFrame({"A": [0, 1], "B": [1, 2]}).set_flags(
+            allows_duplicate_labels=False
         )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(ValueError, match="allows_duplicate_labels"):
+                getattr(frame, method)(*args, inplace=True)
+        observed.append([(w.category, str(w.message)) for w in caught])
 
-
-def test_reset_index_inplace_raises_when_flags_false():
-    pdf = pd.DataFrame({"A": [0, 1]}, index=["a", "b"]).set_flags(
-        allows_duplicate_labels=False
+    assert observed[0] == observed[1]
+    assert [category for category, _ in observed[0]] == (
+        [pd.errors.Pandas4Warning] if PANDAS_GE_31 else []
     )
-    gdf = cudf.DataFrame({"A": [0, 1]}, index=["a", "b"]).set_flags(
-        allows_duplicate_labels=False
-    )
-    with expect_warning_if(
-        PANDAS_GE_31,
-        warning=pd.errors.Pandas4Warning,
-        match="The inplace keyword in DataFrame.reset_index is deprecated",
-    ):
-        assert_exceptions_equal(
-            lfunc=pdf.reset_index,
-            rfunc=gdf.reset_index,
-            lfunc_args_and_kwargs=([], {"inplace": True}),
-            rfunc_args_and_kwargs=([], {"inplace": True}),
-        )
 
 
 @ignore_inplace_warning("DataFrame.set_index")

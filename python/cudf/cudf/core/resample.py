@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import pandas as pd
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.abc import Serializable
 from cudf.core.column.column import deserialize_columns
 from cudf.core.groupby.groupby import (
@@ -15,6 +16,8 @@ from cudf.core.groupby.groupby import (
     SeriesGroupBy,
     _Grouping,
 )
+from cudf.options import get_option
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 
 if TYPE_CHECKING:
     import pylibcudf as plc
@@ -27,7 +30,8 @@ class _Resampler(GroupBy):
     grouping: "_ResampleGrouping"
 
     def __init__(self, obj, by, axis=None, kind=None):
-        by = _ResampleGrouping(obj, by)
+        if not isinstance(by, _ResampleGrouping):
+            by = _ResampleGrouping(obj, by)
         super().__init__(obj, by=by)
 
     def _restore_freq(self, result: DataFrameOrSeries) -> DataFrameOrSeries:
@@ -43,10 +47,32 @@ class _Resampler(GroupBy):
             )
         return result
 
-    def agg(self, func, *args, engine=None, engine_kwargs=None, **kwargs):
-        result = super().agg(
-            func, *args, engine=engine, engine_kwargs=engine_kwargs, **kwargs
-        )
+    def agg(self, func=None, *args, engine=None, engine_kwargs=None, **kwargs):
+        if (
+            PANDAS_GE_31
+            and isinstance(self.obj, cudf.Series)
+            and isinstance(func, list)
+            and not func
+            and not args
+            and not kwargs
+        ):
+            result = cudf.DataFrame(index=self.grouping.bin_labels)
+        else:
+            result = super().agg(
+                func,
+                *args,
+                engine=engine,
+                engine_kwargs=engine_kwargs,
+                **kwargs,
+            )
+        if (
+            PANDAS_GE_31
+            and isinstance(self.obj, cudf.Series)
+            and isinstance(func, (list, dict))
+            and not func
+            and result._num_columns == 0
+        ):
+            result.columns = pd.Index([])
         if len(self.grouping.bin_labels) != len(result):
             index = cudf.Index(
                 self.grouping.bin_labels, name=self.grouping.names[0]
@@ -140,8 +166,59 @@ class _Resampler(GroupBy):
         return out
 
 
+def _resampler_selection_key(key):
+    if isinstance(key, tuple):
+        _warn_pandas_31_deprecation(
+            "Passing a tuple to __getitem__ is deprecated and "
+            "will raise a KeyError in a future version. Use a list instead."
+        )
+        return list(key)
+    return key
+
+
 class DataFrameResampler(_Resampler, DataFrameGroupBy):
-    pass
+    def __getitem__(self, key):
+        if cudf.get_option(
+            "mode.pandas_compatible"
+        ) and cudf.api.types.is_scalar(key):
+            selected = self.obj[key]
+            if isinstance(selected, cudf.Series):
+                child = SeriesGroupBy(selected, by=self.grouping)
+                child.grouping._named_columns.clear()
+                child._selection = (key,)
+                return child
+        if (
+            PANDAS_GE_31
+            and get_option("mode.pandas_compatible")
+            and isinstance(key, (tuple, list))
+        ):
+            key = _resampler_selection_key(key)
+            columns = self.obj._data.to_pandas_index
+            if len(columns.intersection(key)) != len(set(key)):
+                missing = list(set(key).difference(columns))
+                raise KeyError(f"Columns not found: {str(missing)[1:-1]}")
+            selected = self.obj[key]
+            if len(selected) != len(self.obj):
+                # pandas can treat boolean selectors as a row mask while
+                # retaining the original bins. Aggregation is pandas-specific.
+                raise NotImplementedError(
+                    "Boolean selection changes the resampler's row count"
+                )
+            child = DataFrameGroupBy(
+                selected,
+                self.grouping,
+                sort=self._sort,
+                dropna=self._dropna,
+                as_index=self._as_index,
+                group_keys=self._group_keys,
+            )
+            child._selection = tuple(key)
+        else:
+            child = super().__getitem__(key)
+        # The child owns a copy of the bins. Every selected column,
+        # including an explicitly selected `on` column, is a value.
+        child.grouping._named_columns.clear()
+        return child
 
 
 class SeriesResampler(_Resampler, SeriesGroupBy):
@@ -150,6 +227,57 @@ class SeriesResampler(_Resampler, SeriesGroupBy):
 
 class _ResampleGrouping(_Grouping):
     bin_labels: Index
+
+    _reduction_identities = {
+        "SUM": 0,
+        "STRING_SUM": "",
+        "SIZE": 0,
+        "COUNT": 0,
+        "NUNIQUE": 0,
+        "PRODUCT": 1,
+        "ANY": False,
+        "ALL": True,
+    }
+
+    @property
+    def _selection_keys(self):
+        return self
+
+    def _fill_reduction_identity(self, col, kind, keep):
+        value = self._reduction_identities[kind]
+        if kind == "SUM" and col.dtype.kind == "m":
+            value = pd.Timedelta(0)
+        return col.where(keep, value, inplace=True)
+
+    def _complete_reduction(self, result, func, *, min_count=0):
+        # Selected columns return a GroupBy, but their reduced results still
+        # include unobserved time bins. Scans retain the source row index.
+        index = cudf.DatetimeIndex._from_column(
+            self.bin_labels._column, name=self.names[0], freq=self._freq
+        )
+        if isinstance(func, str):
+            fill = self._reduction_identities[func.upper()]
+            if func == "string_sum" and min_count > 0:
+                fill = None
+            result = result.reindex(index, fill_value=fill)
+        elif len(result) == len(index):
+            result = result.sort_index()
+        else:
+            observed = index._column.isin(result.index._column)
+            result = result._align_to_index(
+                index, how="right", sort=False, allow_non_unique=True
+            )
+            # An observed sum of opposite infinities can be missing.
+            # Only newly inserted bins receive the aggregation identity.
+            for (name, col), kind in zip(
+                result._column_labels_and_values, func, strict=True
+            ):
+                if kind in self._reduction_identities:
+                    result._data[name] = self._fill_reduction_identity(
+                        col, kind, observed
+                    )
+        result.index = index
+        return result
 
     def __init__(self, obj, by=None, level=None):
         self._freq = getattr(by, "freq", None)
@@ -186,13 +314,12 @@ class _ResampleGrouping(_Grouping):
     @classmethod
     def deserialize(cls, header, frames):
         names = header["names"]
-        _named_columns = header["_named_columns"]
         key_columns = deserialize_columns(
             header["columns"], frames[: -header["__bin_labels_count"]]
         )
         out = _ResampleGrouping.__new__(_ResampleGrouping)
         out.names = names
-        out._named_columns = _named_columns
+        out._named_columns = list(header["_named_columns"])
         out._key_columns = key_columns
         out.bin_labels = cudf.Index.deserialize(
             header["__bin_labels"], frames[-header["__bin_labels_count"] :]
@@ -308,7 +435,8 @@ class _ResampleGrouping(_Grouping):
 
         nbins = bin_numbers.max() + 1
         if (
-            isinstance(offset, Day)
+            not PANDAS_GE_31
+            and isinstance(offset, Day)
             and closed == "right"
             and natural_end == pd.Timestamp(max_date)
         ):

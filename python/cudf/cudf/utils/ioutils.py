@@ -173,6 +173,11 @@ filters : list of tuple, list of lists of tuples, default None
     as a list of tuples. This form is interpreted as a single conjunction.
     To express OR in predicates, one must use the (preferred) notation of
     list of lists of tuples.
+
+    Filtering can discard the original labels of a metadata-only RangeIndex.
+    With PyArrow, pandas assigns new positions when rows are removed. cuDF
+    can also retain file row positions when applying filters after the read.
+    Write with ``index=True`` to preserve the labels of surviving rows.
 row_groups : int, or list, or a list of lists default None
     If not None, specifies, for each input file, which row groups to read.
     If reading multiple inputs, a list of lists should be passed, one list
@@ -276,11 +281,42 @@ index : bool, default None
     ``RangeIndex`` will be stored as a range in the metadata so it
     doesn't require much space and is faster. Other indexes will
     be included as columns in the file output.
+    For PyArrow datasets with data columns, this metadata-only default
+    applies in both native and pandas-compatible modes. A new dataset stores
+    physical index values when partitioning by a data or index column, or
+    when ``max_rows_per_file`` splits a frame across files. Use ``index=True``
+    to project the RangeIndex or preserve its labels when filtering on read.
+    The writer chooses the first unused name in the sequence
+    ``__index_level_0__``, ``__index_level_1__``, and so on.
+    Appends inspect surviving files to retain the existing index layout.
+    The writer needs permission to list files, read Parquet footers and check
+    the signature of visible files with unfamiliar extensions. Keep unreadable
+    sidecars outside the dataset or use Arrow's ignored ``.`` or ``_`` prefixes.
+    If the dataset was created with ``index=False``, reading it together with
+    later range-indexed fragments produces a positional index. Each appended
+    fragment retains its own labels when read separately.
+    When appending to a metadata-only dataset, size-split fragments store their
+    own ranges. Earlier cuDF readers and PyArrow dataset readers can return
+    positional labels when combining these ranges. Start the dataset with
+    ``index=True`` to preserve non-default labels for those readers.
+    With PyArrow before 26, the pandas reader
+    can return zero rows for an empty column projection of a metadata-only
+    range. Use the cuDF reader or write with ``index=True`` for that case.
+    To switch to a partitioned or physical index layout, write a new dataset.
+    Before an older cuDF writer resumes appends, copy metadata-only data to a
+    new dataset with ``index=True`` and verify its rows and index there. Earlier
+    writers can append a physical field to metadata-only data without checking.
+    Coordinate the index layout across concurrent PyArrow writers. Each writer
+    can inspect only the fragments already present when it checks the destination.
 partition_cols : list, optional, default None
     Column names by which to partition the dataset
     Columns are partitioned in the order they are given.
     For remote filesystems, partition files are built in host memory and
     uploaded concurrently.
+    In pandas-compatible mode, a nonempty index-only frame written with
+    PyArrow requires at least one physical field outside the partition keys
+    to retain its row count. Write it unpartitioned or keep one index level
+    or data column in the files.
 partition_file_name : str, optional, default None
     File name to use for partitioned datasets. Different partitions
     will be written to different directories, but all files will
@@ -1276,6 +1312,19 @@ GPU ``DataFrame`` object.
 
 Notes
 -----
+Keep local file contents stable during reads that infer categorical values.
+A producer can publish a new file by atomically replacing the pathname while
+the reader finishes reading the opened file. Keep that original file's contents
+stable even after its pathname has been replaced. For native local-path
+reroutes to unversioned remote objects, keep the object stable until the read
+completes. The reader checks its size before accepting the end of a snapshot.
+
+Categorical reads through KvikIO may spool the raw contents of S3 objects
+and local paths rerouted to remote URLs in Python's temporary directory
+(configurable with TMPDIR). Skipped rows and unselected columns count towards
+scratch space. Reads with or without a row limit can require up to the
+object's full size per call. The temporary file closes after the read.
+
 {remote_data_sources}
 
 Examples
@@ -1380,6 +1429,9 @@ Notes
 -----
 - Supports ``csv.QUOTE_MINIMAL`` and ``csv.QUOTE_NONE`` quoting styles,
   consistent with pandas. Other quoting styles raise ``NotImplementedError``.
+- By default, timestamps include the clock time and a trailing ``Z``.
+  With ``mode.pandas_compatible=True``, timezone-naive timestamps can be
+  written as dates when every timestamp in the chunk falls at midnight.
 - The default behaviour is to write all rows of the dataframe at once.
   This can lead to memory or overflow errors for large tables. If this
   happens, consider setting the ``chunksize`` argument to some

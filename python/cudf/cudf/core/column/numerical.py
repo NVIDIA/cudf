@@ -15,6 +15,11 @@ import pylibcudf as plc
 
 import cudf
 from cudf.api.types import is_scalar
+from cudf.core._compat import (
+    distinguish_arrow_nan,
+    distinguish_masked_float_nan,
+    uses_float_validity,
+)
 from cudf.core._internals import binaryop
 from cudf.core.column.column import (
     ColumnBase,
@@ -128,13 +133,14 @@ class NumericalColumn(NumericalBaseColumn):
         ).any()
 
     def dropna(self) -> Self:
-        if self.has_nulls(include_nan=True):
+        drop_nan = self._nan_is_null
+        if self.has_nulls(include_nan=drop_nan):
             with self.access(mode="read", scope="internal") as accessed:
                 plc_table = plc.Table([accessed.plc_column])
                 plc_result = plc.stream_compaction.drop_nulls(
                     plc_table, [0], 1
                 )
-                if self.dtype.kind == "f":
+                if drop_nan:
                     plc_result = plc.stream_compaction.drop_nans(
                         plc_result, [0], 1
                     )
@@ -221,9 +227,9 @@ class NumericalColumn(NumericalBaseColumn):
 
         For float columns, NaN values are also considered null.
         """
-        if not self.has_nulls(include_nan=self.dtype.kind == "f"):
+        if not self.has_nulls(include_nan=self._nan_is_null):
             return as_column(False, length=len(self))
-        if self.dtype.kind == "f":
+        if self._nan_is_null:
             return PylibcudfFunction(
                 _is_null_or_nan_plc,
                 pylibcudf_result_dtype_policy,
@@ -238,10 +244,10 @@ class NumericalColumn(NumericalBaseColumn):
 
         For float columns, NaN values are considered null and excluded.
         """
-        if not self.has_nulls(include_nan=self.dtype.kind == "f"):
+        if not self.has_nulls(include_nan=self._nan_is_null):
             result = as_column(True, length=len(self))
         else:
-            if self.dtype.kind == "f":
+            if self._nan_is_null:
                 result = PylibcudfFunction(
                     _is_valid_and_not_nan_plc,
                     pylibcudf_result_dtype_policy,
@@ -376,6 +382,26 @@ class NumericalColumn(NumericalBaseColumn):
             "__eq__",
             "__ne__",
         }
+        other_is_categorical = isinstance(
+            other, cudf.core.column.CategoricalColumn
+        )
+        if cudf.get_option("mode.pandas_compatible") and isinstance(
+            other, cudf.core.column.CategoricalColumn
+        ):
+            if op in {
+                "__eq__",
+                "__ne__",
+            } and is_pandas_nullable_extension_dtype(other.categories.dtype):
+                return other._compare_numeric(self, op, categorical_left=False)
+            if op not in {
+                "NULL_EQUALS",
+                "NULL_NOT_EQUALS",
+                "__eq__",
+                "__ne__",
+            }:
+                raise NotImplementedError(
+                    "Categorical operations require pandas dispatch"
+                )
         out_dtype = None
         if op in {"__truediv__", "__rtruediv__"}:
             # Division with integer types results in a suitable float.
@@ -424,6 +450,15 @@ class NumericalColumn(NumericalBaseColumn):
             if isinstance(other, pa.Scalar)
             else other.dtype
         )
+        if (
+            op in cmp_ops
+            and not other_is_categorical
+            and not is_pandas_nullable_extension_dtype(self.dtype)
+            and is_pandas_nullable_extension_dtype(other_cudf_dtype)
+        ):
+            out_dtype = get_dtype_of_same_kind(
+                other_cudf_dtype, np.dtype(np.bool_)
+            )
         self_is_arrow = isinstance(self.dtype, pd.ArrowDtype)
         other_is_arrow = isinstance(other_cudf_dtype, pd.ArrowDtype)
         if self_is_arrow or other_is_arrow:
@@ -614,10 +649,22 @@ class NumericalColumn(NumericalBaseColumn):
                 and isinstance(rhs, NumericalColumn)
             ):
                 rhs = rhs.nans_to_nulls()
-        if op in cmp_ops and is_pandas_nullable_extension_dtype(out_dtype):
-            if lhs_dtype.kind == "f" and isinstance(lhs, NumericalColumn):
+        if (
+            op in cmp_ops
+            and is_pandas_nullable_extension_dtype(out_dtype)
+            and not distinguish_arrow_nan(out_dtype)
+        ):
+            if (
+                lhs_dtype.kind == "f"
+                and not uses_float_validity(lhs_dtype)
+                and isinstance(lhs, NumericalColumn)
+            ):
                 lhs = lhs.nans_to_nulls()
-            if rhs_dtype.kind == "f" and isinstance(rhs, NumericalColumn):
+            if (
+                rhs_dtype.kind == "f"
+                and not uses_float_validity(rhs_dtype)
+                and isinstance(rhs, NumericalColumn)
+            ):
                 rhs = rhs.nans_to_nulls()
         lhs_binaryop: plc.Scalar | ColumnBase = (
             pa_scalar_to_plc_scalar(lhs) if isinstance(lhs, pa.Scalar) else lhs
@@ -630,9 +677,11 @@ class NumericalColumn(NumericalBaseColumn):
         if (
             is_pandas_nullable_extension_dtype(out_dtype)
             and out_dtype.kind == "f"
+            and not (
+                distinguish_arrow_nan(out_dtype)
+                or distinguish_masked_float_nan(out_dtype)
+            )
         ):
-            # If the output dtype is a pandas nullable extension type,
-            # we need to ensure that the result is a NumericalColumn.
             res = res.nans_to_nulls()
         if op in {"__truediv__", "__floordiv__"}:
             rhs_all_zero = False
@@ -717,7 +766,7 @@ class NumericalColumn(NumericalBaseColumn):
         elif (
             cudf.get_option("mode.pandas_compatible")
             and op in cmp_ops
-            and not is_pandas_nullable_extension_dtype(self.dtype)
+            and not is_pandas_nullable_extension_dtype(out_dtype)
             and self.dtype.kind != "b"
         ):
             # For numeric dtypes, pandas converts nulls to NaN and the
@@ -901,6 +950,9 @@ class NumericalColumn(NumericalBaseColumn):
             return self
 
         if cudf.get_option("mode.pandas_compatible"):
+            preserve_nan = distinguish_arrow_nan(
+                dtype
+            ) or distinguish_masked_float_nan(dtype)
             if (
                 is_pandas_nullable_extension_dtype(self.dtype)
                 and isinstance(dtype, np.dtype)
@@ -915,6 +967,7 @@ class NumericalColumn(NumericalBaseColumn):
                 not is_pandas_nullable_extension_dtype(self.dtype)
                 and is_pandas_nullable_extension_dtype(dtype)
                 and dtype.kind == "f"
+                and not preserve_nan
             ):
                 res = self.nans_to_nulls().cast(dtype=dtype)
                 res._dtype = dtype
@@ -938,6 +991,7 @@ class NumericalColumn(NumericalBaseColumn):
                     is_pandas_nullable_extension_dtype(dtype)
                     and isinstance(self.dtype, np.dtype)
                     and self.dtype.kind == "f"
+                    and not preserve_nan
                 ):
                     # NaNs must become nulls before viewing as a masked dtype.
                     res = self.nans_to_nulls()
@@ -1103,7 +1157,7 @@ class NumericalColumn(NumericalBaseColumn):
         return lhs, rhs
 
     def _can_return_nan(self, skipna: bool | None = None) -> bool:
-        return not skipna and self.has_nulls(include_nan=True)
+        return not skipna and self.has_nulls(include_nan=self._nan_is_null)
 
     def _min_column_type(self, expected_type: np.dtype) -> np.dtype:
         """
@@ -1258,18 +1312,15 @@ class NumericalColumn(NumericalBaseColumn):
                 return True
             else:
                 if self_dtype_numpy.kind == "f":
-                    # Exclude 'np.inf', '-np.inf'
-                    not_inf = (self != np.inf) & (self != -np.inf)
-                    col = self.apply_retention_mask(not_inf)
+                    # NaNs and infinities are representable at both widths.
+                    finite = (self > -np.inf) & (self < np.inf)
+                    col = self.apply_retention_mask(finite)
                 else:
                     col = self
 
-                min_ = col.min()
-                # TODO: depending on implementation of cudf scalar and future
-                # refactor of min/max, change the test method
-                if np.isnan(min_):
-                    # Column contains only infs
+                if not col.valid_count:
                     return True
+                min_, max_ = col.minmax()
 
                 # Kinds are the same but to_dtype is smaller
                 if "float" in to_dtype_numpy.name:
@@ -1293,7 +1344,7 @@ class NumericalColumn(NumericalBaseColumn):
                     iinfo = np.iinfo(to_dtype_numpy)
                     lower_, upper_ = iinfo.min, iinfo.max
 
-                return (min_ >= lower_) and (col.max() <= upper_)
+                return (min_ >= lower_) and (max_ <= upper_)
 
         # want to cast int to uint
         elif self_dtype_numpy.kind == "i" and to_dtype_numpy.kind == "u":

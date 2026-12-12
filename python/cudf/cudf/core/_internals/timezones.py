@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
@@ -15,6 +15,10 @@ def get_compatible_timezone(dtype: pd.DatetimeTZDtype) -> pd.DatetimeTZDtype:
     tz = dtype.tz
     if isinstance(tz, zoneinfo.ZoneInfo):
         return dtype
+    if tz is datetime.timezone.utc:
+        if get_option("mode.pandas_compatible"):
+            return dtype
+        return pd.DatetimeTZDtype(dtype.unit, zoneinfo.ZoneInfo("UTC"))
     if get_option("mode.pandas_compatible"):
         raise NotImplementedError(
             f"{tz} must be a zoneinfo.ZoneInfo object in pandas_compatible mode."

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 # Utility custom overrides for special methods/properties
@@ -42,7 +42,11 @@ def arrow_array_method(self: _FastSlowProxy, *args, **kwargs):
 
 @property  # type: ignore[misc]
 def cuda_array_interface(self: _FastSlowProxy):
-    return self._fsproxy_fast.__cuda_array_interface__
+    try:
+        fast = self._fsproxy_fast
+    except NotImplementedError as err:
+        raise AttributeError("__cuda_array_interface__") from err
+    return fast.__cuda_array_interface__
 
 
 @property  # type: ignore[misc]

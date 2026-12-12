@@ -22,6 +22,7 @@ from collections.abc import (
     Mapping,
     MutableMapping,
     Sequence,
+    Sized,
 )
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Literal, Self, assert_never
@@ -30,6 +31,7 @@ import cupy
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 from numba_cuda_mlir import cuda
 from nvtx import annotate
 from pandas.io.formats import console
@@ -51,8 +53,10 @@ from cudf.api.types import (
     is_integer,
     is_list_like,
     is_scalar,
+    pandas_dtype,
 )
 from cudf.core import indexing_utils, reshape
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
@@ -79,6 +83,7 @@ from cudf.core.dtypes import (
     StructDtype,
     recursively_update_struct_names,
 )
+from cudf.core.frame import _BroadcastScalar
 from cudf.core.groupby.groupby import DataFrameGroupBy, groupby_doc_template
 from cudf.core.index import (
     CategoricalIndex,
@@ -92,9 +97,13 @@ from cudf.core.index import (
 )
 from cudf.core.indexed_frame import (
     IndexedFrame,
+    _append_new_row,
+    _can_promote_expanding_integer,
     _check_duplicate_level_names,
     _FrameIndexer,
+    _gather_map_from_positions,
     _indices_from_labels,
+    _warn_incompatible_expansion_dtype,
     doc_reset_index_template,
 )
 from cudf.core.join import Merge, MergeSemi
@@ -107,10 +116,14 @@ from cudf.core.udf.mlir_backend.row_function import DataFrameApplyKernel
 from cudf.errors import MixedTypeError
 from cudf.options import get_option
 from cudf.utils import docutils, ioutils, queryutils
+from cudf.utils._warnings import (
+    _warn_pandas_31_deprecation,
+)
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     SIZE_TYPE_DTYPE,
     can_convert_to_column,
+    cudf_dtype_to_pa_type,
     dtype_from_pylibcudf_column,
     find_common_type,
     get_dtype_of_same_kind,
@@ -155,6 +168,32 @@ _cupy_nan_methods_map = {
 }
 
 
+def _resolve_join_suffixes(lsuffix, rsuffix, suffixes):
+    legacy_suffixes = lsuffix is not no_default or rsuffix is not no_default
+    if suffixes is not no_default:
+        if not PANDAS_GE_31:
+            raise TypeError(
+                "DataFrame.join() got an unexpected keyword argument 'suffixes'"
+            )
+        if legacy_suffixes:
+            raise ValueError(
+                "Cannot specify both 'suffixes' and 'lsuffix'/'rsuffix'."
+            )
+        resolved_suffixes = suffixes
+    else:
+        resolved_suffixes = (
+            lsuffix if lsuffix is not no_default else "",
+            rsuffix if rsuffix is not no_default else "",
+        )
+    if legacy_suffixes:
+        _warn_pandas_31_deprecation(
+            "The 'lsuffix' and 'rsuffix' keywords in DataFrame.join are "
+            "deprecated and will be removed in a future version. "
+            "Use the 'suffixes' keyword instead."
+        )
+    return resolved_suffixes
+
+
 def _shape_mismatch_error(x, y):
     raise ValueError(
         f"shape mismatch: value array of shape {x} "
@@ -191,10 +230,18 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
     def __getitem__(self, arg):
         indexing_utils.check_dict_or_set_indexers(arg)
         if isinstance(self._frame.index, MultiIndex):
+            if isinstance(arg, tuple) and len(arg) > 2:
+                # A DataFrame has two axes. A longer tuple indexes row levels.
+                return self._getitem_tuple_arg(
+                    (arg, slice(None)), per_level=True
+                )
             # This try/except block allows the use of pandas-like
             # tuple arguments to index into MultiIndex dataframes.
             try:
                 return self._getitem_tuple_arg(arg)
+            except pd.errors.UnsortedIndexError:
+                # An invalid column slice must not be retried as a row lookup.
+                raise
             except _RowLabelKeyError as e:
                 # A genuine row-label miss must raise, not retry positionally.
                 raise KeyError(*e.args) from None
@@ -284,7 +331,14 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                     return result
                 try:
                     result = columns_df.index._get_row_major(
-                        columns_df, row_arg, per_level=per_level
+                        columns_df,
+                        row_arg,
+                        per_level=per_level
+                        or (
+                            PANDAS_GE_31
+                            and isinstance(row_arg, tuple)
+                            and any(is_list_like(key) for key in row_arg)
+                        ),
                     )
                 except KeyError as e:
                     # Tag a row-label miss so __getitem__ raises instead of
@@ -389,6 +443,7 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                 new_ser = new_ser._align_to_index(
                     self._frame.index, how="right"
                 )
+            self._check_new_boolean_column(new_ser)
 
             if len(self._frame) == 0:
                 self._frame.index = (
@@ -441,11 +496,86 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                     if not is_scalar(key[0]):
                         raise
                     if not columns_df._num_columns:
+                        if (
+                            PANDAS_GE_31
+                            and not self._frame._num_columns
+                            and isinstance(key[1], slice)
+                            and key[1] == slice(None)
+                        ):
+                            # There are no data columns to transfer. Let pandas
+                            # resolve the new index label and preserve its
+                            # RangeIndex, name, and dtype rules.
+                            index_frame = pd.DataFrame(
+                                index=self._frame.index.to_pandas()
+                            )
+                            index_frame.loc[key] = value
+                            self._frame.index = ensure_index(index_frame.index)
                         return
                     # TODO: There is a potential bug here if the inplace modifications
                     # done above fail half-way we are left with a partially modified
                     # frame. Need to handle this case better.
+                    if indexing_utils.try_staged_loc_append(
+                        self._frame, key[0] if row_only else key, value
+                    ):
+                        return
+                    self.append_new_row(
+                        key,
+                        itertools.repeat(value, columns_df._num_columns),
+                        columns_df=columns_df,
+                    )
+
+            elif (
+                row_only
+                and is_scalar(key[0])
+                and isinstance(value, (list, tuple))
+                and key[0] not in self._frame.index
+                and all(is_scalar(item) for item in value)
+            ):
+                if not columns_df._num_columns:
+                    raise ValueError(
+                        "cannot set a frame with no defined columns"
+                    )
+                if len(value) != columns_df._num_columns:
+                    raise ValueError(
+                        "cannot set a row with mismatched columns"
+                    )
+                if indexing_utils.try_staged_loc_append(
+                    self._frame, key[0], value
+                ):
+                    return
+                if len(self._frame):
                     self.append_new_row(key, value, columns_df=columns_df)
+                else:
+                    # pandas infers the row's common dtype before splitting it
+                    # into columns. Mixed object rows infer each scalar separately.
+                    row = pd.Series(value)
+                    dtype = (
+                        None if row.dtype == np.dtype("object") else row.dtype
+                    )
+                    columns = [as_column([item], dtype=dtype) for item in row]
+                    if PANDAS_GE_31:
+                        for i, (old, new) in enumerate(
+                            zip(self._frame._columns, columns, strict=True)
+                        ):
+                            if (
+                                old.dtype != new.dtype
+                                and old.dtype != np.dtype("object")
+                                and not new.is_all_null
+                            ):
+                                if (
+                                    old.dtype.kind in "iu"
+                                    and new.dtype.kind == "f"
+                                ):
+                                    columns[i] = _append_new_row(
+                                        old, row.iloc[i], warn_if_cast=True
+                                    )
+                                elif not new.can_cast_safely(old.dtype):
+                                    _warn_incompatible_expansion_dtype(
+                                        old.dtype, new.dtype
+                                    )
+                    data = self._frame._data._from_columns_like_self(columns)
+                    index = self._index_with_new_label(key[0])
+                    self._frame._data, self._frame._index = data, index
 
             elif isinstance(value, cudf.DataFrame):
                 if value.shape != self._frame.loc[key[0]].shape:
@@ -556,6 +686,20 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                             else:
                                 self._frame[col].loc[key[0]] = value[i]
 
+    @staticmethod
+    def _check_new_boolean_column(series):
+        if (
+            PANDAS_GE_31
+            and get_option("mode.pandas_compatible")
+            and series.dtype == np.dtype("bool")
+            and series._column.has_nulls()
+        ):
+            # pandas stores unassigned rows as object NaNs. A nullable
+            # boolean column would expose them as None in cudf.pandas.
+            raise NotImplementedError(
+                "Partial boolean column expansion with object NaN is not supported"
+            )
+
 
 class _DataFrameAtIndexer(_DataFrameLocIndexer):
     @_performance_tracking
@@ -570,7 +714,89 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
         indexing_utils.validate_scalar_key(
             key, "Invalid call for scalar access (getting)!"
         )
-        return super().__setitem__(key, value)
+        frame = self._frame
+        if not isinstance(key, tuple):
+            raise indexing_utils.invalid_at_indexer(
+                f"You can only assign a scalar value not a {type(value)}"
+            )
+        if len(key) != 2:
+            raise ValueError(
+                "Not enough indexers for scalar access (setting)!"
+            )
+        if (
+            not is_scalar(value)
+            or isinstance(frame.index, MultiIndex)
+            or frame._data.multiindex
+        ):
+            if indexing_utils.is_expanding_at(frame, key):
+                return indexing_utils.set_at_via_loc(frame, key, value)
+            return super().__setitem__(key, value)
+
+        row, name = key
+        if row in frame.index and name in frame._data.to_pandas_index:
+            return super().__setitem__(key, value)
+        if PANDAS_GE_31:
+
+            def write(candidate):
+                type(self)(candidate)._set_expanding_value(row, name, value)
+
+            indexing_utils.apply_expanding_write(frame, write, via_at=True)
+        else:
+            self._set_expanding_value(row, name, value)
+
+    def _set_expanding_value(self, row, name, value):
+        frame = self._frame
+        new_row = row not in frame.index
+        target = frame._data.to_pandas_index.get_indexer([name])[0]
+        new_column = target == -1
+        if not new_row and not new_column:
+            # A warning hook may already have created this cell.
+            return super().__setitem__((row, name), value)
+
+        index = frame.index
+        if new_row:
+            index = self._index_with_new_label(row)
+            columns = []
+            for position, col in enumerate(frame._columns):
+                if (
+                    isinstance(col.dtype, np.dtype)
+                    and col.dtype.kind in "iu"
+                    and (not PANDAS_GE_31 or position != target)
+                    and _can_promote_expanding_integer(
+                        col, value if position == target else None
+                    )
+                ):
+                    # pandas 3.0 inserts an empty row before assigning. In
+                    # 3.1 the assigned column can retain its integer dtype.
+                    col = col.astype(np.dtype("float64"))
+                columns.append(
+                    _append_new_row(col, value, warn_if_cast=True)
+                    if position == target
+                    else col.append(column_empty(1, dtype=col.dtype))
+                )
+            data = frame._data._from_columns_like_self(columns)
+        else:
+            data = frame._data.copy()
+        if new_column:
+            value_col = as_column(value, length=1)
+            dtype = value_col.dtype
+            if (
+                isinstance(dtype, np.dtype)
+                and dtype.kind in "iu"
+                and _can_promote_expanding_integer(value_col, value)
+            ):
+                dtype = np.dtype("float64")
+            series = Series._from_column(
+                column_empty(len(index), dtype), index=index
+            )
+            series.loc[row] = value
+            self._check_new_boolean_column(series)
+            if not len(data):
+                data.label_dtype = frame._data.to_pandas_index.insert(
+                    0, name
+                ).dtype
+            data.insert(name, series._column)
+        frame._data, frame._index = data, index
 
 
 class _DataFrameIlocIndexer(_DataFrameIndexer):
@@ -594,6 +820,12 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
 
     @_performance_tracking
     def _setitem_tuple_arg(self, key, value):
+        if (
+            is_list_like(key[1])
+            and not is_integer(key[0])
+            and getattr(key[0], "ndim", 1) != 1
+        ):
+            raise ValueError("Cross index must be 1 dimensional")
         columns_df = self._frame._from_data(
             self._frame._data.select_by_index(key[1]), self._frame.index
         )
@@ -617,7 +849,9 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
         else:
             # TODO: consolidate code path with identical counterpart
             # in `_DataFrameLocIndexer.__setitem__`
-            if not is_column_like(value):
+            if not is_column_like(value) and not isinstance(
+                value, pd.arrays.DatetimeArray
+            ):
                 value = cupy.asarray(value)
             if getattr(value, "ndim", 1) == 2:
                 indexed_shape = columns_df.iloc[key[0]].shape
@@ -635,6 +869,13 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
                 if is_scalar(key[1]):
                     for col in columns_df._column_names:
                         self._frame[col].iloc[key[0]] = value
+                elif (
+                    len(columns_df._column_names) == 1
+                    and not _is_scalar_or_zero_d_array(key[0])
+                    and len(value) == len(columns_df.iloc[key[0]])
+                ):
+                    col = next(iter(columns_df._column_names))
+                    self._frame[col].iloc[key[0]] = value
                 else:
                     for i, col in enumerate(columns_df._column_names):
                         self._frame[col].iloc[key[0]] = value[i]
@@ -847,6 +1088,18 @@ def _listlike_to_column_accessor(
     else:
         if index is None:
             index = cudf.RangeIndex(len(data))
+        if (
+            PANDAS_GE_31
+            and all(isinstance(row, Sized) for row in data)
+            and len({len(row) for row in data}) > 1
+        ):
+            _warn_pandas_31_deprecation(
+                "Constructing a DataFrame from a list of sequences with "
+                "mismatched lengths is deprecated and will raise in a future "
+                "version. The shorter sequences are currently padded with "
+                "NaN; make all sequences the same length before constructing "
+                "instead."
+            )
         data = list(itertools.zip_longest(*data))
         if columns is None:
             if isinstance(first_element, tuple) and hasattr(
@@ -873,6 +1126,8 @@ def _array_to_column_accessor(
     data: np.ndarray | cupy.ndarray,
     columns: pd.Index | None,
     nan_as_null: bool,
+    *,
+    dtype: Dtype | None = None,
 ) -> ColumnAccessor:
     """Convert a 1D or 2D numpy or cupy array to a ColumnAccessor for DataFrame.__init__"""
     if data.ndim not in {1, 2}:
@@ -893,7 +1148,11 @@ def _array_to_column_accessor(
         columns_labels = pd.RangeIndex(data.shape[1])
     ca = ColumnAccessor(
         {
-            column_label: as_column(data[:, i], nan_as_null=nan_as_null)
+            column_label: as_column(
+                data[:, i],
+                nan_as_null=nan_as_null,
+                dtype=cudf.dtype(dtype) if dtype is not None else None,
+            )
             for column_label, i in zip(
                 columns_labels, range(data.shape[1]), strict=True
             )
@@ -1099,8 +1358,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
     Build DataFrame via list of rows as tuples:
 
     >>> df = cudf.DataFrame([
-    ...     (5, "cats", "jump", np.nan),
-    ...     (2, "dogs", "dig", 7.5),
+    ...     (5, "cats", "jump", np.nan, None),
+    ...     (2, "dogs", "dig", 7.5, None),
     ...     (3, "cows", "moo", -2.1, "occasionally"),
     ... ])
     >>> df
@@ -1152,6 +1411,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if nan_as_null is no_default:
             nan_as_null = not get_option("mode.pandas_compatible")
 
+        if (
+            PANDAS_GE_31
+            and index is columns
+            and isinstance(index, (Index, pd.Index))
+        ):
+            index = index.copy(deep=False)
+            columns = columns.copy(deep=False)
+
         if columns is not None:
             if isinstance(columns, (Index, Series, cupy.ndarray)):
                 columns = ensure_index(columns).to_pandas()
@@ -1173,6 +1440,23 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if isinstance(data, Iterator) and not is_scalar(data):
             data = list(data)
 
+        if (
+            isinstance(data, pd.Series)
+            and data.name is not None
+            and columns is not None
+            and not columns.isin([data.name]).any()
+            and get_option("mode.pandas_compatible")
+        ):
+            # The named Series contributes no values. Import only the requested
+            # axes and empty columns, preserving pandas' dtype for missing data.
+            data = pd.DataFrame(
+                data,
+                index=None if index is None else index.to_pandas(),
+                columns=columns,
+                dtype=dtype,
+            )
+            index = columns = None
+
         second_index = None
         second_columns = None
         attrs = None
@@ -1181,15 +1465,32 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             attrs = deepcopy(data.attrs)
             allows_duplicate_labels = data.flags.allows_duplicate_labels
             if isinstance(data, pd.DataFrame):
-                cols = {
-                    # Pass the Series (not ``col_value.array``) so that
-                    # ``as_column`` sees the column's explicit dtype. For an
-                    # object-dtype string column with nulls this preserves
-                    # ``object`` rather than inferring ``str`` in
-                    # pandas-compatible mode, matching ``cudf.Series(col)``.
-                    i: as_column(col_value, nan_as_null=nan_as_null)
-                    for i, (_, col_value) in enumerate(data.items())
-                }
+                if columns is not None:
+                    data = data.reindex(columns=columns)
+                if (
+                    index is not None
+                    and get_option("mode.pandas_compatible")
+                    and any(
+                        isinstance(dt, np.dtype) and not dt.isnative
+                        for dt in data.dtypes
+                    )
+                ):
+                    # pandas aligns host rows before casting non-native buffers.
+                    data = data.reindex(index=index.to_pandas())
+                    index = None
+                cols = {}
+                for i, (_, col_value) in enumerate(data.items()):
+                    if (
+                        isinstance(col_value.dtype, np.dtype)
+                        and not col_value.dtype.isnative
+                    ):
+                        cols[i] = Series(
+                            col_value, dtype=dtype, nan_as_null=nan_as_null
+                        )._column
+                    else:
+                        # Passing the Series retains explicit object dtype for
+                        # string columns with nulls in pandas-compatible mode.
+                        cols[i] = as_column(col_value, nan_as_null=nan_as_null)
                 new_idx = from_pandas(data.index, nan_as_null=nan_as_null)
                 df = type(self)._from_data(cols, new_idx)
                 # Checks duplicate columns and sets column metadata
@@ -1200,7 +1501,17 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             second_columns = columns
         elif isinstance(data, (Series, pd.Series)):
             if isinstance(data, pd.Series):
-                data = Series(data, nan_as_null=nan_as_null)
+                if (
+                    data.name is None
+                    and index is not None
+                    and dtype is not None
+                    and get_option("mode.pandas_compatible")
+                ):
+                    # pandas selects rows before casting an unnamed Series.
+                    # Named Series use its dict-of-columns constructor instead.
+                    data = data.reindex(index=index.to_pandas())
+                    index = None
+                data = Series(data, dtype=dtype, nan_as_null=nan_as_null)
             index, second_index = data.index, index
             # Series.name is not None and Series.name in columns
             #   -> align
@@ -1310,7 +1621,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             arr_interface = data.__array_interface__
             if len(arr_interface["descr"]) == 1:
                 col_accessor = _array_to_column_accessor(
-                    np.asarray(data, order="F"), columns, nan_as_null
+                    np.asarray(data, order="F"),
+                    columns,
+                    nan_as_null,
+                    dtype=dtype
+                    if not np.dtype(arr_interface["typestr"]).isnative
+                    else None,
                 )
                 if index is None:
                     index = cudf.RangeIndex(arr_interface["shape"][0])
@@ -1712,6 +2028,28 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         8  8  8  8
         """
         if _is_scalar_or_zero_d_array(arg) or isinstance(arg, tuple):
+            if (
+                PANDAS_GE_31
+                and self._data.multiindex
+                and isinstance(arg, tuple)
+                and any(
+                    isinstance(key, (slice, list, np.ndarray)) for key in arg
+                )
+            ):
+                columns = self._data.to_pandas_index
+                assert isinstance(columns, pd.MultiIndex)
+                positions = columns.get_locs(arg)
+                selected_columns = columns[positions]
+                fixed_levels = [
+                    level
+                    for level, key in enumerate(arg)
+                    if not isinstance(key, (slice, list, np.ndarray))
+                ]
+                if fixed_levels:
+                    selected_columns = selected_columns.droplevel(fixed_levels)
+                result = self.iloc[:, positions]
+                result.columns = selected_columns
+                return result
             if isinstance(arg, tuple) and any(
                 isinstance(k, slice) for k in arg
             ):
@@ -2060,7 +2398,23 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         """
         new_df = self.copy(deep=False)
         for k, v in kwargs.items():
-            new_df[k] = v(new_df) if callable(v) else v
+            key: Hashable = k
+            if (
+                PANDAS_GE_31
+                and new_df._data.multiindex
+                and k not in new_df._data.to_pandas_index
+            ):
+                key = (k,) + ("",) * (new_df._data.nlevels - 1)
+                indexing_utils.warn_if_expanding_multiindex(
+                    new_df._data.to_pandas_index,
+                    k,
+                    target="column on a DataFrame",
+                    hint=(
+                        "DataFrame.assign cannot take a tuple key; use "
+                        f"df[{key}] = ... instead."
+                    ),
+                )
+            new_df[key] = v(new_df) if callable(v) else v
         return new_df
 
     @classmethod
@@ -2141,11 +2495,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
                 # remove columns not present in all objs
                 for obj in objs:
-                    obj.drop(
-                        columns=non_intersecting_columns,
-                        inplace=True,
-                        errors="ignore",
-                    )
+                    for name in non_intersecting_columns:
+                        obj._drop_column(name, errors="ignore")
         elif join == "outer":
             # Get a list of the unique table column names
             names = [name for f in objs for name in f._column_names]
@@ -2581,10 +2932,29 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             return attrs
 
         if _is_scalar_or_zero_d_array(other):
+            if (
+                self._num_columns
+                and isinstance(other, (cupy.ndarray, np.ndarray))
+                and other.ndim == 0
+                and other.dtype.kind in "iuf"
+            ):
+                # All columns share the scalar; copy it from the device once.
+                other = cupy.asnumpy(other)[()]
             rhs = {name: other for name in self._data}
             equal_columns = True
             ca_attributes = _fill_same_ca_attributes(ca_attributes, self._data)
         elif isinstance(other, Series):
+            if (
+                PANDAS_GE_31
+                and cudf.get_option("mode.pandas_compatible")
+                and isinstance(other.dtype, CategoricalDtype)
+                and fn not in {"__eq__", "__ne__"}
+            ):
+                raise NotImplementedError(
+                    "Cannot broadcast a categorical Series in pandas-compatible mode. "
+                    "To operate on the category values, first cast the Series to "
+                    "its cat.categories.dtype."
+                )
             if (
                 not (self_pd_columns := self._data.to_pandas_index).equals(
                     other_pd_index := other.index.to_pandas()
@@ -2597,10 +2967,240 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     "whose columns & index are same respectively, "
                     "please reindex."
                 )
-            rhs = dict(zip(other_pd_index, other.to_numpy(), strict=True))
-            # For keys in right but not left, perform binops between NaN (not
-            # NULL!) and the right value (result is NaN).
-            left_default = as_column(np.nan, length=len(self))
+            aligned_rhs_dtype = other.dtype
+            nullable_series = (
+                PANDAS_GE_31
+                and is_pandas_nullable_extension_dtype(other.dtype)
+                and other.dtype.kind in "biuf"
+            )
+            if nullable_series:
+                bitwise = fn in {"__and__", "__or__", "__xor__"}
+                complete_arrow_bool = (
+                    bitwise
+                    and isinstance(other.dtype, pd.ArrowDtype)
+                    and other.dtype.kind == "b"
+                    and not other._column.has_nulls()
+                    and len(self_pd_columns) == len(other_pd_index)
+                    and other_pd_index.is_unique
+                    and (
+                        other_pd_index.get_indexer(self_pd_columns) >= 0
+                    ).all()
+                )
+                for col in lhs.columns:
+                    if col.dtype.kind != "b" and other.dtype.kind != "b":
+                        continue
+                    if (
+                        complete_arrow_bool
+                        and col.dtype == np.dtype(bool)
+                        and not col.has_nulls()
+                    ):
+                        continue
+                    if bitwise and (
+                        col.dtype.kind != other.dtype.kind
+                        or isinstance(col.dtype, pd.ArrowDtype)
+                        or isinstance(other.dtype, pd.ArrowDtype)
+                    ):
+                        # Boolean extension arrays use Kleene null logic and
+                        # dtype-dependent dispatch for mixed boolean/integer
+                        # operands, which the numeric broadcast cannot retain.
+                        raise NotImplementedError(
+                            "Nullable boolean bitwise broadcasting is not supported"
+                        )
+                    if (
+                        fn in _EQUALITY_OPS
+                        and col.dtype.kind == other.dtype.kind == "b"
+                        and not is_pandas_nullable_extension_dtype(col.dtype)
+                        and not other._column.has_nulls()
+                    ):
+                        continue
+                    if isinstance(col.dtype, pd.ArrowDtype) or isinstance(
+                        other.dtype, pd.ArrowDtype
+                    ):
+                        if fn in _EQUALITY_OPS:
+                            raise NotImplementedError(
+                                "Mixed boolean Arrow comparisons are not supported"
+                            )
+                        raise TypeError(
+                            f"operation '{fn[2:-2]}' not supported for dtype "
+                            f"'{col.dtype}' with dtype '{other.dtype}'"
+                        )
+                    if col.dtype.kind == other.dtype.kind == "b":
+                        if fn == "__sub__":
+                            raise TypeError(
+                                "numpy boolean subtract is not supported"
+                            )
+                        if fn in {
+                            "__truediv__",
+                            "__floordiv__",
+                            "__mod__",
+                            "__pow__",
+                        }:
+                            raise NotImplementedError(
+                                f"operator '{fn[2:-2]}' not implemented for bool dtypes"
+                            )
+
+                # pandas 3.1 dispatches column-wise operations through the
+                # Series' extension array, preserving its nullable dtype.
+                def _nullable_operand(col: ColumnBase) -> ColumnBase:
+                    if col.dtype.kind not in "biuf":
+                        return col
+                    left_dtype = getattr(col.dtype, "numpy_dtype", col.dtype)
+                    right_dtype = other.dtype.numpy_dtype
+                    # Arithmetic promotes bool to its numeric partner.
+                    if left_dtype.kind == "b":
+                        dtype = right_dtype
+                    elif right_dtype.kind == "b":
+                        dtype = left_dtype
+                    else:
+                        dtype = find_common_type([left_dtype, right_dtype])
+                    source_dtype = (
+                        col.dtype
+                        if isinstance(col.dtype, pd.ArrowDtype)
+                        else other.dtype
+                    )
+                    if isinstance(source_dtype, pd.ArrowDtype) and (
+                        col.dtype.kind != "b" and other.dtype.kind != "b"
+                    ):
+                        # Arrow promotes integer/float pairs to the float's
+                        # width, including int64 combined with float32.
+                        dtype = pd.ArrowDtype(
+                            pc.add(
+                                pa.array(
+                                    [], type=cudf_dtype_to_pa_type(col.dtype)
+                                ),
+                                pa.array(
+                                    [], type=cudf_dtype_to_pa_type(other.dtype)
+                                ),
+                            ).type
+                        )
+                    return col.astype(
+                        get_dtype_of_same_kind(source_dtype, dtype)
+                    )
+
+                lhs = lhs._from_columns_like_self(
+                    _nullable_operand(col) for col in lhs.columns
+                )
+                if not other_pd_index.isin(self_pd_columns).all():
+                    missing_dtype = (
+                        np.dtype("bool")
+                        if fn in {"__and__", "__or__", "__xor__"}
+                        and other.dtype.kind == "b"
+                        else np.dtype(np.float64)
+                    )
+                    frame_dtypes = [dtype for _, dtype in self._dtypes]
+                    if frame_dtypes and all(
+                        not isinstance(dtype, pd.ArrowDtype)
+                        and dtype.kind in "iuf"
+                        for dtype in frame_dtypes
+                    ):
+                        common_dtype = find_common_type(
+                            [
+                                getattr(dtype, "numpy_dtype", dtype)
+                                for dtype in frame_dtypes
+                            ]
+                        )
+                        if common_dtype.kind == "f":
+                            missing_dtype = common_dtype
+                    # pandas aligns missing DataFrame columns using NaN,
+                    # whose NumPy boolean value is True for bitwise ops.
+                    left_default = _nullable_operand(
+                        as_column(True, dtype=missing_dtype, length=len(self))
+                        if missing_dtype.kind == "b"
+                        else column_empty(len(self), dtype=missing_dtype)
+                    )
+                # Preserve extension dtype and nulls while broadcasting each
+                # value, matching pandas' extension-array operands.
+                values = (
+                    other.to_arrow()
+                    if isinstance(other.dtype, pd.ArrowDtype)
+                    and other.dtype.kind == "f"
+                    else other.to_pandas().array
+                )
+                rhs_values = (
+                    _BroadcastScalar(
+                        value,
+                        dtype=(
+                            pd.Float64Dtype()
+                            if (
+                                fn == "__floordiv__"
+                                and not reflect
+                                and other.dtype.kind == "b"
+                                and value is pd.NA
+                                and name in self._data
+                                and isinstance(
+                                    self._data[name].dtype, np.dtype
+                                )
+                                and self._data[name].dtype.kind in "iu"
+                            )
+                            else lhs[name].dtype
+                            if name in lhs and lhs[name].dtype.kind in "biuf"
+                            else left_default.dtype
+                            if name not in lhs
+                            else other.dtype
+                        ),
+                    )
+                    for name, value in zip(other_pd_index, values, strict=True)
+                )
+            else:
+                rhs_values = other.to_numpy()
+                if PANDAS_GE_31 and fill_value is not None:
+                    if (
+                        isinstance(other.dtype, np.dtype)
+                        and other.dtype.kind in "iu"
+                        and not self_pd_columns.isin(other_pd_index).all()
+                    ):
+                        # pandas aligns the Series first. An introduced NaN
+                        # promotes every NumPy integer operand to float64.
+                        aligned_rhs_dtype = np.dtype("float64")
+                        rhs_values = rhs_values.astype(aligned_rhs_dtype)
+                    rhs_values = (
+                        value
+                        if name in lhs
+                        and isinstance(aligned_rhs_dtype, np.dtype)
+                        and aligned_rhs_dtype.kind in "iuf"
+                        and lhs[name].dtype == aligned_rhs_dtype
+                        and not pd.isna(value)
+                        else _BroadcastScalar(value, aligned_rhs_dtype)
+                        for name, value in zip(
+                            other_pd_index, rhs_values, strict=True
+                        )
+                    )
+                if not other_pd_index.isin(self_pd_columns).all():
+                    missing_dtype = np.dtype("float64")
+                    if PANDAS_GE_31 and fill_value is not None and len(lhs):
+                        first_dtype = lhs.columns[0].dtype
+                        if (
+                            isinstance(first_dtype, np.dtype)
+                            and first_dtype.kind == "f"
+                            and all(
+                                col.dtype == first_dtype for col in lhs.columns
+                            )
+                        ):
+                            missing_dtype = first_dtype
+                    left_default = as_column(
+                        np.nan, dtype=missing_dtype, length=len(self)
+                    )
+            rhs = dict(zip(other_pd_index, rhs_values, strict=True))
+            if PANDAS_GE_31 and (
+                fill_value is not None
+                or (nullable_series and fn in {"__and__", "__or__", "__xor__"})
+            ):
+                for name in lhs:
+                    if name not in rhs:
+                        rhs[name] = _BroadcastScalar(None, aligned_rhs_dtype)
+            if (
+                nullable_series
+                and fn == "__floordiv__"
+                and not reflect
+                and other.dtype.kind == "b"
+            ):
+                for name, col in self._data.items():
+                    if (
+                        name not in rhs
+                        and isinstance(col.dtype, np.dtype)
+                        and col.dtype.kind in "iu"
+                    ):
+                        rhs[name] = _BroadcastScalar(None, pd.Float64Dtype())
             equal_columns = other_pd_index.equals(self_pd_columns)
             if equal_columns:
                 ca_attributes = _fill_same_ca_attributes(
@@ -2662,7 +3262,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if left_default is not False:
             for k, v in rhs.items():
                 if k not in lhs:
-                    operands[k] = (left_default, v, reflect, None)
+                    operands[k] = (
+                        left_default,
+                        v,
+                        reflect,
+                        fill_value
+                        if PANDAS_GE_31 and isinstance(other, Series)
+                        else None,
+                    )
 
         if not equal_columns:
             if isinstance(other, DataFrame):
@@ -2772,10 +3379,20 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         """
 
         orient = orient.lower()
+        if not isinstance(data, dict) and orient != "index":
+            _warn_pandas_31_deprecation(
+                f"Passing a {type(data).__name__} to DataFrame.from_dict is "
+                "deprecated. Use the DataFrame constructor instead."
+            )
         if orient == "index":
             if isinstance(
                 next(iter(data.values()), None), (Series, cupy.ndarray)
             ):
+                if not isinstance(data, dict):
+                    _warn_pandas_31_deprecation(
+                        f"Passing a {type(data).__name__} to DataFrame.from_dict is "
+                        "deprecated. Use the DataFrame constructor instead."
+                    )
                 result = cls(data).T
                 result.columns = (
                     columns
@@ -3389,15 +4006,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 f"Length mismatch: expected {len(other)} elements, "
                 f"got {len(self)} elements"
             )
-        self._data = ColumnAccessor(
-            data=dict(zip(other.names, self._columns, strict=True)),
-            multiindex=other.multiindex,
-            rangeindex=other.rangeindex,
-            level_names=other.level_names,
-            label_dtype=other.label_dtype,
-            level_dtypes=other._level_dtypes,
-            verify=False,
-        )
+        self._data = other._from_columns_like_self(self._columns, verify=False)
 
     @_performance_tracking
     def reindex(
@@ -3734,6 +4343,26 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 )
             else:
                 idx = Index._from_column(data_to_add[0], name=names[0])
+            if get_option("mode.pandas_compatible"):
+                if isinstance(keys[0], (cudf.RangeIndex, pd.RangeIndex)):
+                    idx = cudf.RangeIndex(
+                        keys[0].start,
+                        keys[0].stop,
+                        keys[0].step,
+                        name=names[0],
+                    )
+                elif (
+                    isinstance(idx.dtype, np.dtype)
+                    and idx.dtype.kind == "i"
+                    and len(idx) != 1
+                ):
+                    candidate = cudf.RangeIndex(
+                        0
+                    )._try_reconstruct_range_index(
+                        idx.astype(np.dtype(np.int64))
+                    )
+                    if isinstance(candidate, cudf.RangeIndex):
+                        idx = candidate
         else:
             idx = MultiIndex._from_data(dict(enumerate(data_to_add)))
             idx.names = names
@@ -3743,9 +4372,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if verify_integrity and not idx.is_unique:
             raise ValueError(f"Values in Index are not unique: {idx}")
 
-        if to_drop:
-            for name in to_drop:
-                df._drop_column(name)
+        for name in dict.fromkeys(to_drop):
+            df._drop_column(name)
 
         df.index = idx
         return df if not inplace else None
@@ -4038,6 +4666,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             If False, a reindexing operation is performed if
             `value.index` is not equal to `self.index`.
         """
+        if self._data.multiindex:
+            if isinstance(name, tuple):
+                if len(name) != self._data.nlevels:
+                    raise ValueError(
+                        "Item must have length equal to number of levels."
+                    )
+            elif name not in self._data.to_pandas_index:
+                indexing_utils.warn_if_expanding_multiindex(
+                    self._data.to_pandas_index,
+                    name,
+                    target="column on a DataFrame",
+                    hint="Use a full-length tuple key instead.",
+                )
         num_cols = self._num_columns
         if loc < 0:
             loc += num_cols + 1
@@ -4104,9 +4745,15 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         ),
                         verify=False,
                     )
+                    self._data = ca
+                elif self._data.multiindex:
+                    # The first labels determine the level dtypes, while the
+                    # empty axis already specifies the number and names of levels.
+                    self._data = ColumnAccessor(
+                        {}, multiindex=True, level_names=self._data.level_names
+                    )
                 else:
-                    ca = ColumnAccessor({})
-                self._data = ca
+                    self._data = ColumnAccessor({})
                 self._index = RangeIndex(length)
 
         elif isinstance(value, (pd.Series, Series)):
@@ -4486,14 +5133,18 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         if columns:
             new_ca = result._data.rename_levels(mapper=columns, level=level)
-            # pandas' rename rebuilds the columns Index from the transformed
-            # labels (``Index(items, tupleize_cols=False)`` in
-            # ``_transform_index``), re-inferring dtypes rather than
-            # preserving the originals: renaming object-dtype columns to
-            # all-string labels yields ``str``, and MultiIndex level dtypes
-            # are likewise re-inferred.
             if new_ca.multiindex:
                 new_ca._level_dtypes = None
+            elif PANDAS_GE_31:
+                # pandas 3.1 preserves a label array's dtype when the renamed
+                # values fit. Resolve this using only the CPU column metadata;
+                # the original mapper has already run, so do not call it again.
+                renamed_labels = iter(new_ca.names)
+                new_ca.label_dtype = (
+                    pd.DataFrame(columns=self._data.to_pandas_index)
+                    .rename(columns=lambda _: next(renamed_labels))
+                    .columns.dtype
+                )
             else:
                 new_ca.label_dtype = pd.Index(
                     new_ca.names, tupleize_cols=False
@@ -4548,6 +5199,31 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             * Not supporting: ``axis``, ``*args``, ``**kwargs``
 
         """
+        if (
+            PANDAS_GE_31
+            and isinstance(aggs, Iterable)
+            and not isinstance(aggs, (str, bytes))
+            and hasattr(aggs, "__len__")
+            and len(aggs) == 0
+        ):
+            reduction_axis = (
+                0 if axis is None else self._get_axis_from_axis_arg(axis)
+            )
+            if isinstance(aggs, dict):
+                if reduction_axis == 1:
+                    return DataFrame(
+                        index=self.index[:0], columns=pd.Index([])
+                    )
+                return DataFrame(
+                    index=pd.Index([]), columns=self._data.to_pandas_index[:0]
+                )
+            if reduction_axis == 1:
+                return DataFrame(index=self.index, columns=pd.Index([]))
+            return DataFrame(
+                index=pd.Index([]),
+                columns=self._data.to_pandas_index,
+                dtype=np.dtype("object"),
+            )
         dtypes = [dtype for _, dtype in self._dtypes]
         common_dtype = find_common_type(dtypes)
         if common_dtype.kind != "b" and any(
@@ -4956,7 +5632,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         out : DataFrame
             Melted result
         """
-        return reshape.melt(
+        result = reshape.melt(
             self,
             id_vars=id_vars,
             value_vars=value_vars,
@@ -4965,6 +5641,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             col_level=col_level,
             ignore_index=ignore_index,
         )
+        result.flags.allows_duplicate_labels = (
+            self.flags.allows_duplicate_labels
+        )
+        return result
 
     @_performance_tracking
     def merge(
@@ -5237,12 +5917,21 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 # rows require.
                 if (
                     isinstance(target, np.dtype)
+                    and target.kind in "iu"
                     and result._data[name].null_count
                 ):
                     return
                 result[name] = result[name].astype(target)
 
             def _keep_left_dtype(target, right_dtype):
+                if (
+                    PANDAS_GE_31
+                    and isinstance(target, np.dtype)
+                    and isinstance(right_dtype, np.dtype)
+                    and target.kind == right_dtype.kind == "M"
+                ):
+                    # pandas 3.1 keeps the common timestamp resolution.
+                    return False
                 # pandas presents a shared-name key with the LEFT dtype when an
                 # extension dtype is involved (all joins) or for inner/left
                 # joins; right/outer numpy keys take the common type.
@@ -5312,10 +6001,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         other,
         on=None,
         how="left",
-        lsuffix="",
-        rsuffix="",
+        lsuffix=no_default,
+        rsuffix=no_default,
         sort=False,
         validate: str | None = None,
+        *,
+        suffixes=no_default,
     ):
         """Join columns with other DataFrame on index or on a key column.
 
@@ -5335,8 +6026,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             * cross: creates the cartesian product from both frames, preserves the order
               of the left keys.
         lsuffix, rsuffix : str
-            The suffices to add to the left (*lsuffix*) and right (*rsuffix*)
+            The suffixes to add to the left (*lsuffix*) and right (*rsuffix*)
             column names when avoiding conflicts.
+
+            .. deprecated:: 27.2
+                Use ``suffixes`` instead with pandas 3.1 or later.
         sort : bool
             Set to True to ensure sorted ordering.
         validate : str, optional
@@ -5349,6 +6043,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             * "many_to_many" or "m:m": allowed, but does not result in checks.
 
             Currently not supported.
+        suffixes : tuple of str or None, optional
+            Suffixes for overlapping left and right column names. Requires
+            pandas 3.1 or later and cannot be combined with ``lsuffix`` or
+            ``rsuffix``. Defaults to ``('', '')``.
 
         Returns
         -------
@@ -5360,6 +6058,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             - *other* must be a single DataFrame for now.
             - *on* is not supported yet due to lack of multi-index support.
         """
+        resolved_suffixes = _resolve_join_suffixes(lsuffix, rsuffix, suffixes)
         if on is not None:
             raise NotImplementedError("The on parameter is not yet supported")
         elif validate is not None:
@@ -5372,7 +6071,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             left_index=True,
             right_index=True,
             how=how,
-            suffixes=(lsuffix, rsuffix),
+            suffixes=resolved_suffixes,
             sort=sort,
         )
         df.index.name = (
@@ -5388,7 +6087,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             and isinstance(other_pd_cols, pd.CategoricalIndex)
             and self_pd_cols.dtype == other_pd_cols.dtype
         ):
-            df.columns = self_pd_cols.append(other_pd_cols)
+            combined = self_pd_cols.append(other_pd_cols)
+            result_cols = df._data.to_pandas_index
+            if combined.astype(object).equals(result_cols.astype(object)):
+                df.columns = combined
+            else:
+                df.columns = result_cols.rename(combined.name)
         return df
 
     @_performance_tracking
@@ -6412,6 +7116,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         """
         out = super().from_arrow(table)
         if table.num_columns == 0:
+            # Arrow retains its row count when a projection drops every field.
+            out._index = cudf.RangeIndex(table.num_rows)
             # Match pyarrow's to_pandas: empty tables produce object dtype
             # columns, not the cudf default string dtype.
             out._data.label_dtype = np.dtype("O")
@@ -6496,7 +7202,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         b: [[4,5,6]]
         """
 
-        data = self
+        return self._to_arrow(preserve_index, "__index_level_0__")
+
+    def _to_arrow(
+        self, preserve_index: bool | None, range_index_field: str
+    ) -> pa.Table:
+        out = super().to_arrow()
         index_descr: Sequence[dict[str, Any]] | Sequence[str] = []
         write_index = preserve_index is not False
         keep_range_index = write_index and preserve_index is None
@@ -6516,7 +7227,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             else:
                 if isinstance(index, cudf.RangeIndex):
                     index = index._as_int_index()
-                    index.name = "__index_level_0__"
+                    index.name = range_index_field
                 if isinstance(index, MultiIndex):
                     index_descr = index._column_names
                     index_levels = index.levels
@@ -6524,17 +7235,21 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     index_descr = (
                         index.names if index.name is not None else ("index",)
                     )
-                data = data.copy(deep=False)
                 for gen_name, col_name in zip(
                     index_descr, index._column_names, strict=True
                 ):
-                    data._insert(
-                        data.shape[1],
-                        gen_name,
-                        index._data[col_name],
+                    field_name = str(gen_name)
+                    if field_name in out.column_names:
+                        raise ValueError(
+                            f"cannot insert {field_name}, already exists"
+                        )
+                    column = index._data[col_name].to_arrow()
+                    out = (
+                        out.append_column(field_name, column)
+                        if out.num_columns
+                        else pa.table({field_name: column})
                     )
 
-        out = super(DataFrame, data).to_arrow()
         # PyArrow stubs don't recognize pandas_compat attribute
         metadata = pa.pandas_compat.construct_metadata(  # type: ignore[attr-defined]
             columns_to_convert=[self[col] for col in self._column_names],
@@ -7239,10 +7954,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if (
             reduction_axis == 2
             and op in {"kurtosis", "skew"}
-            and self._num_rows < 4
-            and self._num_columns > 1
+            and source._num_columns
+            and all(is_dtype_obj_numeric(col.dtype) for col in source._columns)
         ):
-            return getattr(concat_columns(source._columns), op)(**kwargs)
+            columns = source._columns
+            if not all(col.dtype == columns[0].dtype for col in columns):
+                # Booleans participate as zero and one in numeric moments.
+                moment_dtype = (
+                    np.dtype("float64")
+                    if any(col.dtype.kind == "b" for col in columns)
+                    else find_common_type([col.dtype for col in columns])
+                )
+                columns = tuple(col.astype(moment_dtype) for col in columns)
+            return getattr(concat_columns(columns), op)(**kwargs)
         elif reduction_axis == 1:
             return source._apply_cupy_method_axis_1(op, **kwargs)
         else:
@@ -7251,6 +7975,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 try:
                     axis_0_results.append(_apply_reduction(col, op, kwargs))
                 except (AttributeError, ValueError) as err:
+                    if isinstance(err, pd.errors.OutOfBoundsTimedelta):
+                        raise
                     if numeric_only:
                         raise NotImplementedError(
                             f"Column {col_label} with type {col.dtype} does not support {op}"
@@ -7645,6 +8371,23 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 or (common_dtype is not None and common_dtype.kind == "M")
                 else None
             )
+            if (
+                PANDAS_GE_31
+                and common_dtype is not None
+                and common_dtype.kind == "M"
+                and method in {"std", "nanstd"}
+            ):
+                if isinstance(common_dtype, pd.ArrowDtype):
+                    result_dtype = pd.ArrowDtype(
+                        pa.duration(common_dtype.pyarrow_dtype.unit)
+                    )
+                else:
+                    unit = (
+                        common_dtype.unit
+                        if isinstance(common_dtype, pd.DatetimeTZDtype)
+                        else np.datetime_data(common_dtype)[0]
+                    )
+                    result_dtype = np.dtype(f"timedelta64[{unit}]")
 
             if result_dtype is None and is_pandas_nullable_extension_dtype(
                 common_dtype
@@ -7758,6 +8501,138 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         5  False  2.0
         """
 
+        if PANDAS_GE_31:
+            decimal_types = (Decimal32Dtype, Decimal64Dtype, Decimal128Dtype)
+
+            def split_selectors(selection):
+                if not pd.api.types.is_list_like(selection):  # noqa: TID251
+                    selection = () if selection is None else (selection,)
+                regular = []
+                native = set()
+                for spec in selection:
+                    if isinstance(spec, type) and spec in decimal_types:
+                        native.add(spec)
+                    elif isinstance(spec, decimal_types):
+                        native.add(type(spec))
+                    elif isinstance(spec, (ListDtype, StructDtype)):
+                        native.add(spec)
+                    else:
+                        regular.append(spec)
+                return regular, native
+
+            include, include_native = split_selectors(include)
+            exclude, exclude_native = split_selectors(exclude)
+            overlap = include_native & exclude_native
+            if overlap:
+                raise ValueError(f"include and exclude overlap on {overlap}")
+
+            def native_match(dt, selectors):
+                if isinstance(dt, (ListDtype, StructDtype)):
+                    return dt in selectors
+                return type(dt) in selectors
+
+            specs = [*include, *exclude]
+            exact_categories = any(
+                (
+                    isinstance(spec, CategoricalDtype)
+                    and spec._categories is not None
+                )
+                or (
+                    isinstance(spec, pd.CategoricalDtype)
+                    and spec.categories is not None
+                )
+                for spec in specs
+            )
+
+            def pandas_spec(spec):
+                if (
+                    isinstance(spec, CategoricalDtype)
+                    and spec._categories is None
+                ):
+                    return pd.CategoricalDtype(ordered=spec.ordered)
+                if spec is CategoricalDtype:
+                    return pd.CategoricalDtype
+                if spec is IntervalDtype:
+                    return pd.IntervalDtype
+                if isinstance(spec, (CategoricalDtype, IntervalDtype)):
+                    return spec.to_pandas()
+                return spec
+
+            # pandas 3.1 matches dtype instances exactly. Use its public
+            # matcher on empty columns containing only dtype metadata;
+            # the actual column values stay on the device.
+            metadata = {}
+            for position, (_, dtype) in enumerate(self._dtypes):
+                if (
+                    isinstance(dtype, CategoricalDtype)
+                    and not exact_categories
+                ):
+                    dtype = pd.CategoricalDtype(ordered=dtype.ordered)
+                elif isinstance(dtype, (CategoricalDtype, IntervalDtype)):
+                    dtype = dtype.to_pandas()
+                elif isinstance(
+                    dtype,
+                    (
+                        Decimal32Dtype,
+                        Decimal64Dtype,
+                        Decimal128Dtype,
+                        ListDtype,
+                        StructDtype,
+                    ),
+                ):
+                    dtype = (
+                        np.dtype("object")
+                        if cudf.get_option("mode.pandas_compatible")
+                        else pd.ArrowDtype(cudf_dtype_to_pa_type(dtype))
+                    )
+                metadata[position] = pd.Series([], dtype=dtype)
+            meta_frame = pd.DataFrame(metadata)
+            include = [pandas_spec(spec) for spec in include]
+            exclude = [pandas_spec(spec) for spec in exclude]
+            if not include and include_native:
+                # With only native selectors in include, apply any
+                # pandas exclusions just to the selected columns.
+                positions = [
+                    i
+                    for i, (_, dt) in enumerate(self._dtypes)
+                    if native_match(dt, include_native)
+                ]
+                if exclude:
+                    positions = (
+                        meta_frame[positions]
+                        .select_dtypes(exclude=exclude)
+                        .columns
+                    )
+            elif include or exclude or not exclude_native:
+                positions = meta_frame.select_dtypes(
+                    include=include, exclude=exclude
+                ).columns
+                if include_native:
+                    extra = [
+                        i
+                        for i, (_, dt) in enumerate(self._dtypes)
+                        if native_match(dt, include_native)
+                    ]
+                    if exclude:
+                        extra = (
+                            meta_frame[extra]
+                            .select_dtypes(exclude=exclude)
+                            .columns
+                        )
+                    positions = positions.union(extra, sort=False)
+            else:
+                positions = meta_frame.columns
+            selected = set(positions)
+            positions = [
+                i
+                for i, (_, dt) in enumerate(self._dtypes)
+                if i in selected and not native_match(dt, exclude_native)
+            ]
+            result = self.iloc[:, positions]
+            if not positions and self._data.rangeindex:
+                result._data.rangeindex = True
+            return result
+
         # Mirrors pandas.DataFrame.select_dtypes:
         # https://github.com/pandas-dev/pandas/blob/main/pandas/core/frame.py
 
@@ -7779,11 +8654,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             """
             if _is_categorical_dtype(entry):
                 return (pd.core.dtypes.dtypes.CategoricalDtypeType,)
-            elif is_decimal32_dtype(entry):
+            elif entry is Decimal32Dtype or is_decimal32_dtype(entry):
                 return (Decimal32Dtype,)
-            elif is_decimal64_dtype(entry):
+            elif entry is Decimal64Dtype or is_decimal64_dtype(entry):
                 return (Decimal64Dtype,)
-            elif is_decimal128_dtype(entry):
+            elif entry is Decimal128Dtype or is_decimal128_dtype(entry):
                 return (Decimal128Dtype,)
             elif (isinstance(entry, str) and entry == "int") or entry is int:
                 # Numpy maps int to different types (int32, int64) on Windows
@@ -7794,7 +8669,28 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             ) or entry is float:
                 # np.dtype("float") coerces to np.float64 from Numpy 1.20
                 return (np.float64, np.float32)
-            return (pd.core.dtypes.common.infer_dtype_from_object(entry),)
+            if isinstance(entry, str):
+                if entry in {"datetimetz", "datetime64tz"}:
+                    return (pd.DatetimeTZDtype.type,)
+                if entry in {"datetime", "timedelta"}:
+                    entry += "64"
+                entry = np.__dict__.get(entry, entry)
+            if isinstance(entry, type) and issubclass(entry, np.generic):
+                return (entry,)
+            dtype = pandas_dtype(entry)
+            if (
+                not PANDAS_GE_31
+                and isinstance(dtype, np.dtype)
+                and dtype.kind in "mM"
+                and np.datetime_data(dtype)[0] not in {"generic", "ns"}
+            ):
+                raise ValueError(
+                    f"{dtype.name!r} is too specific of a frequency, "
+                    f"try passing {dtype.type.__name__!r}"
+                )
+            if isinstance(entry, str) and isinstance(dtype, pd.ArrowDtype):
+                return (dtype.type,)
+            return (getattr(dtype, "numpy_dtype", dtype).type,)
 
         include, exclude = (
             frozenset(
@@ -8238,6 +9134,37 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                             f"levels, not {lv + 1}"
                         )
                     level_indices.append(lv)
+
+        if (PANDAS_GE_31 or not future_stack) and len(
+            set(level_indices)
+        ) != len(level_indices):
+            if future_stack:
+                raise ValueError(
+                    "level should not contain duplicate values, "
+                    f"got level numbers {level_indices}"
+                )
+            # Legacy stack consumes one level at a time. Repeating a position
+            # selects the next remaining level at that position.
+            remaining = list(range(self._data.nlevels))
+            if all(lv in self._data.level_names for lv in level):
+                level_indices = []
+                names = list(self._data.level_names)
+                for lv in level:
+                    if lv in names:
+                        pos = names.index(lv)
+                    elif isinstance(lv, int):
+                        pos = lv
+                    else:
+                        raise KeyError(f"Level {lv} not found")
+                    level_indices.append(remaining.pop(pos))
+                    names.pop(pos)
+            else:
+                positions = list(level_indices)
+                level_indices = []
+                while positions:
+                    pos = positions.pop(0)
+                    level_indices.append(remaining.pop(pos))
+                    positions = [i - (i > pos) for i in positions]
 
         unnamed_levels_indices = [
             i for i in range(self._data.nlevels) if i not in level_indices
@@ -9544,6 +10471,11 @@ def from_pandas(obj, nan_as_null=no_default):
     if isinstance(obj, pd.DataFrame):
         return DataFrame(obj, nan_as_null=nan_as_null)
     elif isinstance(obj, pd.Series):
+        dtype = obj.dtype
+        if isinstance(dtype, np.dtype) and not dtype.isnative:
+            return Series(
+                obj, dtype=dtype.newbyteorder("="), nan_as_null=nan_as_null
+            )
         return Series(obj, nan_as_null=nan_as_null)
     # This carveout for cudf.pandas is undesirable, but fixes crucial issues
     # for core RAPIDS projects like cuML and cuGraph that rely on
@@ -9601,14 +10533,96 @@ if merge_doc is not None:
     )
 
 
+def _align_duplicate_datetime_rows(lhs, rhs):
+    # A repeated instant has one result per matching pair, in original
+    # left-row then right-row order. Sorting only by timestamp loses ties.
+    left_time, right_time = lhs.index._column, rhs.index._column
+    if left_time.dtype != right_time.dtype:
+        # An empty side contributes no ticks to the joined index resolution.
+        common = find_common_type(
+            [
+                np.dtype(f"M8[{col.time_unit}]")
+                for col in (left_time, right_time)
+                if len(col)
+            ]
+        )
+        dtype = pd.DatetimeTZDtype(np.datetime_data(common)[0], lhs.index.tz)
+        left_time, right_time = (
+            left_time.astype(dtype),
+            right_time.astype(dtype),
+        )
+    left = DataFrame._from_data(
+        {"time": left_time, "left": ColumnBase.from_range(range(len(lhs)))}
+    )
+    right = DataFrame._from_data(
+        {"time": right_time, "right": ColumnBase.from_range(range(len(rhs)))}
+    )
+    pairs = left.merge(right, how="outer", on="time").sort_values(
+        ["time", "left", "right"],
+        # A non-unique join sorts NaT first. An empty side instead sorts
+        # the surviving index, which puts NaT last.
+        na_position="first" if len(lhs) and len(rhs) else "last",
+    )
+    index = DatetimeIndex._from_column(
+        pairs._data["time"],
+        name=lhs.index.name if len(lhs) else rhs.index.name,
+    )
+    aligned = []
+    for frame, name in ((lhs, "left"), (rhs, "right")):
+        result = frame._gather(
+            _gather_map_from_positions(pairs._data[name], len(frame)),
+            keep_index=False,
+        )
+        result.index = index
+        aligned.append(result)
+    return tuple(aligned)
+
+
 def _align_indices(lhs, rhs):
     """
     Internal util to align the indices of two DataFrames. Returns a tuple of
     the aligned dataframes, or the original arguments if the indices are the
     same, or if rhs isn't a DataFrame.
     """
+    if not isinstance(rhs, DataFrame):
+        return lhs, rhs
+    mixed_zones = (
+        isinstance(lhs.index, DatetimeIndex)
+        and isinstance(rhs.index, DatetimeIndex)
+        and lhs.index.tz is not None
+        and rhs.index.tz is not None
+        and lhs.index.tz != rhs.index.tz
+    )
+    if mixed_zones:
+        # A mixed-zone outer join sorts UTC instants and matches repeated
+        # labels even when the two axes started in the same order.
+        lhs = DataFrame._from_data(
+            lhs._data, index=lhs.index.tz_convert("UTC")
+        )
+        rhs = DataFrame._from_data(
+            rhs._data, index=rhs.index.tz_convert("UTC")
+        )
     lhs_out, rhs_out = lhs, rhs
-    if isinstance(rhs, DataFrame) and not lhs.index.equals(rhs.index):
+    same = lhs.index.equals(rhs.index)
+    if mixed_zones:
+        if not lhs.index.is_unique or not rhs.index.is_unique:
+            return _align_duplicate_datetime_rows(lhs, rhs)
+        if same:
+            if lhs.index.is_monotonic_increasing:
+                return lhs, rhs
+            aligned_left, aligned_right = lhs.sort_index(), rhs.sort_index()
+            # Reversing a regular sequence preserves its offset alias (e.g. 24h).
+            freq = lhs.index.freq
+            aligned_left.index._freq = -freq if freq is not None else None
+            aligned_right.index = aligned_left.index
+            return aligned_left, aligned_right
+        if cudf.get_option("mode.pandas_compatible"):
+            # Joining unequal unique axes may retain or infer calendar offsets,
+            # including anchored weeks and custom business calendars.
+            raise NotImplementedError(
+                "Joining unequal mixed-timezone indexes requires pandas frequency inference"
+            )
+    if not same or mixed_zones:
         df = lhs.merge(
             rhs,
             sort=True,
@@ -9721,6 +10735,16 @@ def _get_non_null_cols_and_dtypes(col_idxs, list_of_columns):
             # non-null Column with the same name is found.
             if idx not in dtypes:
                 dtypes[idx] = cols[idx].dtype
+            elif get_option("mode.pandas_compatible"):
+                # Empty and all-null columns still take part in pandas dtype
+                # inference. Mixing a timezone with another timezone or a
+                # non-timezone dtype requires an object result.
+                original_tz = getattr(dtypes[idx], "tz", None)
+                current_tz = getattr(cols[idx].dtype, "tz", None)
+                if original_tz != current_tz:
+                    raise NotImplementedError(
+                        "Concatenating columns with different timezones requires object dtype"
+                    )
             if cols[idx].null_count != len(cols[idx]):
                 if idx not in non_null_columns:
                     non_null_columns[idx] = [cols[idx]]

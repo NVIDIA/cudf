@@ -5,7 +5,7 @@ description: Use when updating pandas for cudf.pandas testing in CI, or when upd
 
 # pandas testing for cudf.pandas
 
-This rule describes the procedure for updating the pandas unit testing of cudf.pandas in CI. A successful update involves verifying locally that the pandas unit tests run by `ci/cudf_pandas_scripts/pandas-tests/run.sh` all pass.
+This skill updates the pandas unit testing of cudf.pandas in CI. A successful update involves verifying locally that the pandas unit tests run by `ci/cudf_pandas_scripts/pandas-tests/run.sh` all pass.
 
 ## Prerequisites
 1. Prompt the user for a development environment. Assume that the provided environment already contains cudf, the target version of pandas, and the pandas test dependencies.
@@ -14,33 +14,15 @@ This rule describes the procedure for updating the pandas unit testing of cudf.p
     For example, to create a fictional conda development environment named "cudf-dev", replacing the placeholders with the values for the machine
     ```bash
     conda env create -n cudf-dev -f conda/environments/all_cuda-<CUDA major><CUDA minor>_arch-<arch>.yaml
-    rapids-dependency-file-generator --file-key pandas_tests --output conda --matrix "" > /tmp/pandas_tests.yaml
-    conda env update -n cudf-dev -f /tmp/pandas_tests.yaml
+    rapids-dependency-file-generator --file-key pandas_tests --output conda --matrix "" > "${TMPDIR:-/tmp}/pandas_tests.yaml"
+    conda env update -n cudf-dev -f "${TMPDIR:-/tmp}/pandas_tests.yaml"
     conda run -n cudf-dev ./build.sh libcudf pylibcudf cudf --pydevelop
     ```
 
-Notes on the development environment:
-- cudf must be installed in editable mode from this repository. `run-pandas-tests.sh` loads the plugin as `-p cudf.pandas.scripts.pandas-testing-plugin`, so the plugin is imported from the installed cudf package. If cudf is not an editable install, edits to `python/cudf/cudf/pandas/scripts/pandas-testing-plugin.py` have no effect. Verify with `python -c "import cudf; print(cudf.__file__)"`.
+Read [`references/pandas-test-harness.md`](references/pandas-test-harness.md) before you start. It describes the `pandas-testing/` checkout that `run-pandas-tests.sh` creates, the pytest options it adds, the five `pandas-testing-plugin.py` dictionaries and the order in which they apply, and `xfail_strict`. The gotchas for this skill:
+- cudf must be installed in editable mode from this repository, or edits to the plugin have no effect.
+- The script never refreshes an existing `pandas-testing/` checkout. Always run it from a fresh working directory (outside the cudf repository) for each pandas version.
 - The environment may contain extra packages, or different versions of optional packages, than the `pandas-tests` CI job installs. These can cause spurious local-only failures. Do not add these to the plugin; confirm a failure is reproducible in CI's dependency set before recording it.
-- `run-pandas-tests.sh` creates a `pandas-testing/` directory in the current working directory. It clones the `v<installed pandas version>` tag into `pandas-testing/pandas` and copies the tests into `pandas-testing/pandas-tests`, but only if those directories do not already exist. If they exist from an earlier pandas version, the old tests are silently reused. Always run the script from a fresh working directory (outside the cudf repository) for each pandas version.
-
-## The `pandas-testing-plugin.py` dictionaries
-
-`python/cudf/cudf/pandas/scripts/pandas-testing-plugin.py` ignores, deselects, or marks tests before the tests run. Most dictionaries have keys that are pytest node ids of the form `tests/<path>.py::<test>[<params>]` and values that are a short reason. `NODEIDS_PATHS_TO_SKIP` has keys that are file paths (`tests/<path>.py`) or directory paths (`tests/<dir>/`) only. All paths and node ids are relative to the `pandas-testing/pandas-tests` directory, which is where pytest runs. Keep the keys in each dictionary in alphabetical order.
-
-| Dictionary | Action | Use for |
-|---|---|---|
-| `NODEIDS_PATHS_TO_SKIP` | Ignore at collection | Whole files or directories of tests that cudf.pandas cannot support |
-| `NODEIDS_TO_SKIP` | Deselect before running | Individual tests of behavior that cudf.pandas cannot support, for example tests of private pandas APIs |
-| `NODEIDS_TO_SKIP_WHEN_SHARDED` | `skip`, only with `--num-shards` > 1 | Tests that fail only because sharding changes the test order |
-| `NODEIDS_THAT_MAY_FAIL` | `xfail(strict=False)` | Flaky or environment-sensitive tests |
-| `NODEIDS_THAT_FAIL` | `xfail` (strict) | Tests that fail because of a bug in cudf.pandas, or a bug or bad assumption in pandas |
-
-By default, `pytest_ignore_collect` ignores every file and directory in `NODEIDS_PATHS_TO_SKIP`, and `pytest_collection_modifyitems` deselects every test in `NODEIDS_TO_SKIP`. Pass `--collect-skipped` to collect those tests and apply `skip` markers instead.
-
-`pytest_collection_modifyitems` applies only the first matching dictionary in this order: `NODEIDS_TO_SKIP`, `NODEIDS_TO_SKIP_WHEN_SHARDED`, `NODEIDS_PATHS_TO_SKIP`, `NODEIDS_THAT_MAY_FAIL`, `NODEIDS_THAT_FAIL`.
-
-The vendored `pyproject.toml` in `run-pandas-tests.sh` sets `xfail_strict = true`. So a test in `NODEIDS_THAT_FAIL` that now passes is reported as `[XPASS(strict)]` and fails the run.
 
 ## Skip tests of non-public pandas APIs
 
@@ -116,7 +98,7 @@ The `-m "not slow and not single_cpu and not db and not network"` filter in `run
 
 ### Remove entries that never apply
 
-`pytest_ignore_collect` and `pytest_collection_modifyitems` apply only the first dictionary that matches a test, in the order given in "The `pandas-testing-plugin.py` dictionaries". List the entries that an earlier dictionary already covers:
+`pytest_ignore_collect` and `pytest_collection_modifyitems` apply only the first dictionary that matches a test, in the order given in `references/pandas-test-harness.md`. List the entries that an earlier dictionary already covers:
 ```python
 import runpy
 
@@ -167,7 +149,7 @@ Remove each listed entry from the dictionary named first on its line. A test in 
     ```
     `python <cudf repo>/python/cudf/cudf/pandas/scripts/analyze-test-failures.py pandas-testing/pr.json "<file-or-pattern>"` prints the most common failures for a group of tests.
 3. For each failing test:
-    * If a test is failing because it exercises behavior that cannot be supported in cudf.pandas, add a key, value pair to the `NODEIDS_TO_SKIP` dictionary where the key is the node id and the value is a short reason for skipping. If every test in a file or directory fails for the same reason, add the prefix to `NODEIDS_PATHS_TO_SKIP` instead.
+    * If a test is failing because it exercises behavior that cannot be supported in cudf.pandas, add a key, value pair to the `NODEIDS_TO_SKIP` dictionary where the key is the node id and the value is a short reason for skipping. If every test in a file or directory fails for the same reason, add the file or directory path to `NODEIDS_PATHS_TO_SKIP` instead.
     * If a test is failing because of a bug in cudf.pandas, or a bug or bad assumption in pandas, add a key, value pair to the `NODEIDS_THAT_FAIL` dictionary where the key is the node id and the value is `"TODO: Fails starting with pandas version <version>"`.
     * If a test fails only on some runs, or only because of the installed version of an optional dependency, add a key, value pair to `NODEIDS_THAT_MAY_FAIL` where the key is the node id and the value is `"TODO: Fails starting with pandas version <version>"`.
     * In both reasons, `<version>` is the pandas version installed in the development environment (`python -c "import pandas; print(pandas.__version__)"`), for example `"TODO: Fails starting with pandas version 3.0.6"`.

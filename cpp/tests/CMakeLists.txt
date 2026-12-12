@@ -639,6 +639,7 @@ ConfigureTest(
   strings/combine/concatenate_tests.cpp
   strings/combine/join_list_elements_tests.cpp
   strings/combine/join_strings_tests.cpp
+  strings/compare_tests.cpp
   strings/concatenate_tests.cpp
   strings/contains_tests.cpp
   strings/datetime_tests.cpp
@@ -684,6 +685,7 @@ ConfigureTest(
   large_strings/bpe_tests.cpp
   large_strings/merge_tests.cpp
   large_strings/parquet_tests.cpp
+  large_strings/repeat_tests.cpp
   large_strings/replace_tests.cpp
   large_strings/reshape_tests.cpp
   large_strings/split_strings_tests.cpp

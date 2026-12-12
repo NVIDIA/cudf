@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import datetime
+import io
 import itertools
 import operator
+import tokenize
 import warnings
 from collections import Counter
 from collections.abc import Hashable, MutableMapping
@@ -29,6 +31,7 @@ from cudf.api.types import (
     is_list_like,
     is_scalar,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import copying, sorting
 from cudf.core.accessors import StringMethods
 from cudf.core.column import (
@@ -1913,7 +1916,12 @@ class Index(SingleColumnFrame):
                 "is specified."
             )
 
-        needle = as_column(target)
+        # Preserve the inferred numeric dtype of an all-NaN target sequence.
+        # Null matching and inexact lookup use the same missing-value mask.
+        if isinstance(target, (list, tuple)) and method is not None:
+            needle = as_column(target, nan_as_null=False).nans_to_nulls()
+        else:
+            needle = as_column(target)
         result = as_column(
             -1,
             length=len(needle),
@@ -1947,6 +1955,15 @@ class Index(SingleColumnFrame):
                 right_plc, dtype=dtype_from_pylibcudf_column(right_plc)
             )
         result = result._scatter_by_column(scatter_map, indices)
+        unmatched_nulls = (
+            needle.isnull() & (result == -1)
+            if (
+                PANDAS_GE_31
+                and method is not None
+                and needle.has_nulls(include_nan=needle.dtype.kind == "f")
+            )
+            else None
+        )
         result_series = cudf.Series._from_column(result)
 
         if method in {"ffill", "bfill", "pad", "backfill"}:
@@ -1970,6 +1987,10 @@ class Index(SingleColumnFrame):
                 "{['ffill'/'pad', 'bfill'/'backfill', 'nearest', None]}"
             )
 
+        if unmatched_nulls is not None:
+            result_series = result_series.where(
+                ~cudf.Series._from_column(unmatched_nulls), -1
+            )
         return self._return_get_indexer_result(result_series.to_cupy())
 
     @_performance_tracking
@@ -2021,6 +2042,14 @@ class Index(SingleColumnFrame):
         else:
             preprocess = self
 
+        if (
+            PANDAS_GE_31
+            and cudf.get_option("mode.pandas_compatible")
+            and isinstance(self, DatetimeIndex)
+            and preprocess is self
+        ):
+            return repr(self.to_pandas())
+
         # TODO: Change below usages accordingly to
         # utilize `Index.to_string` once it is implemented
         # related issue : https://github.com/pandas-dev/pandas/issues/35389
@@ -2042,6 +2071,14 @@ class Index(SingleColumnFrame):
                 output = (
                     output[:break_idx].replace("'", "") + output[break_idx:]
                 )
+            elif PANDAS_GE_31 or isinstance(
+                preprocess.dtype.categories.dtype, IntervalDtype
+            ):
+                # Decoding interval categories can lose the mask on pandas 3.0.
+                # pandas 3.1 can wrap categories and ordered metadata onto
+                # separate lines. Splicing their final line into a repr built
+                # from decoded values loses categorical types and ordering.
+                output = repr(preprocess.to_pandas())
             else:
                 # Too many non-unique categories will cause
                 # the output to take too long. In this case, we
@@ -2049,7 +2086,8 @@ class Index(SingleColumnFrame):
                 # and generate the repr separately and
                 # merge them.
                 pd_cats = pd.Categorical(
-                    preprocess._column._get_decategorized_column().to_pandas()
+                    preprocess._column._get_decategorized_column().to_pandas(),
+                    ordered=preprocess.dtype.ordered,
                 )
                 pd_preprocess = pd.CategoricalIndex(pd_cats)
                 data_repr = repr(pd_preprocess).split("\n")
@@ -2060,7 +2098,16 @@ class Index(SingleColumnFrame):
                 cats_repr = repr(pd_preprocess).split("\n")
                 output = "\n".join(data_repr[:-1] + cats_repr[-1:])
 
-            output = output.replace("nan", str(cudf.NA))
+            if "nan" in output:
+                # Only replace bare missing values. Category labels and index
+                # names are quoted Python strings and may themselves contain nan.
+                tokens = tokenize.generate_tokens(io.StringIO(output).readline)
+                output = tokenize.untokenize(
+                    token._replace(string=str(cudf.NA))
+                    if token.type == tokenize.NAME and token.string == "nan"
+                    else token
+                    for token in tokens
+                )
         elif preprocess._column.nullable:
             if is_dtype_obj_string(self.dtype):
                 output = repr(
@@ -2085,6 +2132,12 @@ class Index(SingleColumnFrame):
         # string by finding first occurrence of "(" in the output
         index_class_split_index = output.find("(")
         output = self.__class__.__name__ + output[index_class_split_index:]
+
+        if PANDAS_GE_31 and isinstance(self, CategoricalIndex):
+            old_length = f"length={len(preprocess)})"
+            if len(preprocess) != len(self) and output.endswith(old_length):
+                output = output[: -len(old_length)] + f"length={len(self)})"
+            return output
 
         lines = output.split("\n")
 
@@ -2677,6 +2730,8 @@ class RangeIndex(Index):
 
     @_performance_tracking
     def __repr__(self) -> str:
+        if PANDAS_GE_31:
+            return repr(self.to_pandas())
         return (
             f"{self.__class__.__name__}(start={self.start}, stop={self.stop}"
             f", step={self.step}"
@@ -2949,6 +3004,38 @@ class RangeIndex(Index):
             start, stop, step = reverse.start, reverse.stop, reverse.step
 
         target_array = target_col.values
+        if target_array.dtype.kind in "iu":
+            locs = cupy.full(len(target_array), -1, dtype=np.int64)
+            if not len(self):
+                return locs
+
+            limits = np.iinfo(target_array.dtype)
+            if start > limits.max or stop <= limits.min:
+                return locs
+            # Intersect the range with the target dtype before subtracting so
+            # even a range spanning more than 2**64 has exact unsigned offsets.
+            skipped = max(0, (limits.min - start + step - 1) // step)
+            start += skipped * step
+            if start >= stop or start > limits.max:
+                return locs
+            if start + step >= stop or start + step > limits.max:
+                position = (
+                    skipped if step == self.step else len(self) - 1 - skipped
+                )
+                locs[target_array == start] = position
+                return locs
+            valid = target_array >= start
+            if stop <= limits.max:
+                valid &= target_array < stop
+            offsets = target_array.astype(np.uint64) - np.uint64(start % 2**64)
+            valid &= offsets % np.uint64(step) == 0
+            locs[valid] = skipped + (offsets[valid] // np.uint64(step)).astype(
+                np.int64
+            )
+            if step != self.step:
+                locs[valid] = len(self) - 1 - locs[valid]
+            return locs
+
         locs = target_array - start
         valid = (locs % step == 0) & (locs >= 0) & (target_array < stop)
         locs[~valid] = -1
@@ -2957,7 +3044,21 @@ class RangeIndex(Index):
         if step != self.step:
             # Reversed
             locs[valid] = len(self) - 1 - locs[valid]
-        return locs
+        return locs.astype(np.int64)
+
+    @copy_docstring(Index.take)
+    def take(
+        self, indices, axis=0, allow_fill: bool = True, fill_value=None
+    ) -> Self:
+        result = super().take(
+            indices, axis=axis, allow_fill=allow_fill, fill_value=fill_value
+        )
+        if len(result) == 1 and not result._column.has_nulls():
+            start = int(result[0])
+            return type(self)(
+                start, start + self.step, self.step, name=self.name
+            )
+        return cast("Self", self._try_reconstruct_range_index(result))
 
     @_performance_tracking
     def get_loc(self, key) -> int:
@@ -3111,10 +3212,23 @@ class RangeIndex(Index):
         # RangeIndex instead of a materialized Index.
         if not index._column.has_nulls():
             if len(index) > 1:
+                start = int(index[0])
+                step = int(index[1]) - start
+                last = int(index[-1])
+                limits = np.iinfo(np.int64)
+                if not step or not all(
+                    limits.min <= value <= limits.max
+                    for value in (start, step, last)
+                ):
+                    return index
                 uniques = cupy.unique(cupy.diff(index.values))
-                if len(uniques) == 1 and (diff := uniques[0].get()) != 0:
-                    new_range = range(index[0], index[-1] + diff, diff)
-                    return type(self)(new_range, name=index.name)
+                if len(uniques) == 1 and int(uniques[0].get()) == step:
+                    new_range = range(start, last + step, step)
+                    try:
+                        if len(new_range) == len(index):
+                            return type(self)(new_range, name=index.name)
+                    except (OverflowError, ValueError):
+                        pass
             elif index.dtype == np.dtype(np.int64):
                 # 0- and 1-element results are always representable as a
                 # range, but only when int64: a narrower dtype means the
@@ -3291,10 +3405,32 @@ class RangeIndex(Index):
         else:
             shift = int(side == "left")
 
-        offset = (value - ri.start - shift) // ri.step + 1
+        if PANDAS_GE_31 and isinstance(value, (float, np.floating)):
+            if np.isnan(value) or (len(ri) and value > ri[-1]):
+                offset = len(ri)
+            elif not len(ri) or value < ri.start:
+                offset = 0
+            else:
+                numerator, denominator = value.as_integer_ratio()
+                quotient, remainder = divmod(
+                    numerator - ri.start * denominator,
+                    ri.step * denominator,
+                )
+                # A descending range reverses the insertion side as well.
+                left_side = (side == "left") != flip
+                offset = quotient + (bool(remainder) if left_side else 1)
+        else:
+            offset = (value - ri.start - shift) // ri.step + 1
         if flip:
             offset = len(ri) - offset
-        return max(min(len(ri), offset), 0)
+        result = max(min(len(ri), offset), 0)
+        if (
+            PANDAS_GE_31
+            and cudf.get_option("mode.pandas_compatible")
+            and not pd.get_option("future.python_scalars")
+        ):
+            return np.intp(result)
+        return result
 
     @_performance_tracking
     def _factorize(

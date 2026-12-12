@@ -53,6 +53,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils, reshape
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
@@ -92,9 +93,12 @@ from cudf.core.index import (
 )
 from cudf.core.indexed_frame import (
     IndexedFrame,
+    _append_new_row,
+    _can_promote_expanding_integer,
     _check_duplicate_level_names,
     _FrameIndexer,
     _indices_from_labels,
+    _warn_incompatible_expansion_dtype,
     doc_reset_index_template,
 )
 from cudf.core.join import Merge, MergeSemi
@@ -191,10 +195,18 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
     def __getitem__(self, arg):
         indexing_utils.check_dict_or_set_indexers(arg)
         if isinstance(self._frame.index, MultiIndex):
+            if isinstance(arg, tuple) and len(arg) > 2:
+                # A DataFrame has two axes. A longer tuple indexes row levels.
+                return self._getitem_tuple_arg(
+                    (arg, slice(None)), per_level=True
+                )
             # This try/except block allows the use of pandas-like
             # tuple arguments to index into MultiIndex dataframes.
             try:
                 return self._getitem_tuple_arg(arg)
+            except pd.errors.UnsortedIndexError:
+                # An invalid column slice must not be retried as a row lookup.
+                raise
             except _RowLabelKeyError as e:
                 # A genuine row-label miss must raise, not retry positionally.
                 raise KeyError(*e.args) from None
@@ -284,7 +296,14 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                     return result
                 try:
                     result = columns_df.index._get_row_major(
-                        columns_df, row_arg, per_level=per_level
+                        columns_df,
+                        row_arg,
+                        per_level=per_level
+                        or (
+                            PANDAS_GE_31
+                            and isinstance(row_arg, tuple)
+                            and any(is_list_like(key) for key in row_arg)
+                        ),
                     )
                 except KeyError as e:
                     # Tag a row-label miss so __getitem__ raises instead of
@@ -389,6 +408,7 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                 new_ser = new_ser._align_to_index(
                     self._frame.index, how="right"
                 )
+            self._check_new_boolean_column(new_ser)
 
             if len(self._frame) == 0:
                 self._frame.index = (
@@ -441,11 +461,86 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                     if not is_scalar(key[0]):
                         raise
                     if not columns_df._num_columns:
+                        if (
+                            PANDAS_GE_31
+                            and not self._frame._num_columns
+                            and isinstance(key[1], slice)
+                            and key[1] == slice(None)
+                        ):
+                            # There are no data columns to transfer. Let pandas
+                            # resolve the new index label and preserve its
+                            # RangeIndex, name, and dtype rules.
+                            index_frame = pd.DataFrame(
+                                index=self._frame.index.to_pandas()
+                            )
+                            index_frame.loc[key] = value
+                            self._frame.index = ensure_index(index_frame.index)
                         return
                     # TODO: There is a potential bug here if the inplace modifications
                     # done above fail half-way we are left with a partially modified
                     # frame. Need to handle this case better.
+                    if indexing_utils.try_staged_loc_append(
+                        self._frame, key[0] if row_only else key, value
+                    ):
+                        return
+                    self.append_new_row(
+                        key,
+                        itertools.repeat(value, columns_df._num_columns),
+                        columns_df=columns_df,
+                    )
+
+            elif (
+                row_only
+                and is_scalar(key[0])
+                and isinstance(value, (list, tuple))
+                and key[0] not in self._frame.index
+                and all(is_scalar(item) for item in value)
+            ):
+                if not columns_df._num_columns:
+                    raise ValueError(
+                        "cannot set a frame with no defined columns"
+                    )
+                if len(value) != columns_df._num_columns:
+                    raise ValueError(
+                        "cannot set a row with mismatched columns"
+                    )
+                if indexing_utils.try_staged_loc_append(
+                    self._frame, key[0], value
+                ):
+                    return
+                if len(self._frame):
                     self.append_new_row(key, value, columns_df=columns_df)
+                else:
+                    # pandas infers the row's common dtype before splitting it
+                    # into columns. Mixed object rows infer each scalar separately.
+                    row = pd.Series(value)
+                    dtype = (
+                        None if row.dtype == np.dtype("object") else row.dtype
+                    )
+                    columns = [as_column([item], dtype=dtype) for item in row]
+                    if PANDAS_GE_31:
+                        for i, (old, new) in enumerate(
+                            zip(self._frame._columns, columns, strict=True)
+                        ):
+                            if (
+                                old.dtype != new.dtype
+                                and old.dtype != np.dtype("object")
+                                and not new.is_all_null
+                            ):
+                                if (
+                                    old.dtype.kind in "iu"
+                                    and new.dtype.kind == "f"
+                                ):
+                                    columns[i] = _append_new_row(
+                                        old, row.iloc[i], warn_if_cast=True
+                                    )
+                                elif not new.can_cast_safely(old.dtype):
+                                    _warn_incompatible_expansion_dtype(
+                                        old.dtype, new.dtype
+                                    )
+                    data = self._frame._data._from_columns_like_self(columns)
+                    index = self._index_with_new_label(key[0])
+                    self._frame._data, self._frame._index = data, index
 
             elif isinstance(value, cudf.DataFrame):
                 if value.shape != self._frame.loc[key[0]].shape:
@@ -556,6 +651,20 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                             else:
                                 self._frame[col].loc[key[0]] = value[i]
 
+    @staticmethod
+    def _check_new_boolean_column(series):
+        if (
+            PANDAS_GE_31
+            and get_option("mode.pandas_compatible")
+            and series.dtype == np.dtype("bool")
+            and series._column.has_nulls()
+        ):
+            # pandas stores unassigned rows as object NaNs. A nullable
+            # boolean column would expose them as None in cudf.pandas.
+            raise NotImplementedError(
+                "Partial boolean column expansion with object NaN is not supported"
+            )
+
 
 class _DataFrameAtIndexer(_DataFrameLocIndexer):
     @_performance_tracking
@@ -570,7 +679,89 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
         indexing_utils.validate_scalar_key(
             key, "Invalid call for scalar access (getting)!"
         )
-        return super().__setitem__(key, value)
+        frame = self._frame
+        if not isinstance(key, tuple):
+            raise indexing_utils.invalid_at_indexer(
+                f"You can only assign a scalar value not a {type(value)}"
+            )
+        if len(key) != 2:
+            raise ValueError(
+                "Not enough indexers for scalar access (setting)!"
+            )
+        if (
+            not is_scalar(value)
+            or isinstance(frame.index, MultiIndex)
+            or frame._data.multiindex
+        ):
+            if indexing_utils.is_expanding_at(frame, key):
+                return indexing_utils.set_at_via_loc(frame, key, value)
+            return super().__setitem__(key, value)
+
+        row, name = key
+        if row in frame.index and name in frame._data.to_pandas_index:
+            return super().__setitem__(key, value)
+        if PANDAS_GE_31:
+
+            def write(candidate):
+                type(self)(candidate)._set_expanding_value(row, name, value)
+
+            indexing_utils.apply_expanding_write(frame, write, via_at=True)
+        else:
+            self._set_expanding_value(row, name, value)
+
+    def _set_expanding_value(self, row, name, value):
+        frame = self._frame
+        new_row = row not in frame.index
+        target = frame._data.to_pandas_index.get_indexer([name])[0]
+        new_column = target == -1
+        if not new_row and not new_column:
+            # A warning hook may already have created this cell.
+            return super().__setitem__((row, name), value)
+
+        index = frame.index
+        if new_row:
+            index = self._index_with_new_label(row)
+            columns = []
+            for position, col in enumerate(frame._columns):
+                if (
+                    isinstance(col.dtype, np.dtype)
+                    and col.dtype.kind in "iu"
+                    and (not PANDAS_GE_31 or position != target)
+                    and _can_promote_expanding_integer(
+                        col, value if position == target else None
+                    )
+                ):
+                    # pandas 3.0 inserts an empty row before assigning. In
+                    # 3.1 the assigned column can retain its integer dtype.
+                    col = col.astype(np.dtype("float64"))
+                columns.append(
+                    _append_new_row(col, value, warn_if_cast=True)
+                    if position == target
+                    else col.append(column_empty(1, dtype=col.dtype))
+                )
+            data = frame._data._from_columns_like_self(columns)
+        else:
+            data = frame._data.copy()
+        if new_column:
+            value_col = as_column(value, length=1)
+            dtype = value_col.dtype
+            if (
+                isinstance(dtype, np.dtype)
+                and dtype.kind in "iu"
+                and _can_promote_expanding_integer(value_col, value)
+            ):
+                dtype = np.dtype("float64")
+            series = Series._from_column(
+                column_empty(len(index), dtype), index=index
+            )
+            series.loc[row] = value
+            self._check_new_boolean_column(series)
+            if not len(data):
+                data.label_dtype = frame._data.to_pandas_index.insert(
+                    0, name
+                ).dtype
+            data.insert(name, series._column)
+        frame._data, frame._index = data, index
 
 
 class _DataFrameIlocIndexer(_DataFrameIndexer):
@@ -594,6 +785,12 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
 
     @_performance_tracking
     def _setitem_tuple_arg(self, key, value):
+        if (
+            is_list_like(key[1])
+            and not is_integer(key[0])
+            and getattr(key[0], "ndim", 1) != 1
+        ):
+            raise ValueError("Cross index must be 1 dimensional")
         columns_df = self._frame._from_data(
             self._frame._data.select_by_index(key[1]), self._frame.index
         )
@@ -617,7 +814,9 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
         else:
             # TODO: consolidate code path with identical counterpart
             # in `_DataFrameLocIndexer.__setitem__`
-            if not is_column_like(value):
+            if not is_column_like(value) and not isinstance(
+                value, pd.arrays.DatetimeArray
+            ):
                 value = cupy.asarray(value)
             if getattr(value, "ndim", 1) == 2:
                 indexed_shape = columns_df.iloc[key[0]].shape
@@ -635,6 +834,13 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
                 if is_scalar(key[1]):
                     for col in columns_df._column_names:
                         self._frame[col].iloc[key[0]] = value
+                elif (
+                    len(columns_df._column_names) == 1
+                    and not _is_scalar_or_zero_d_array(key[0])
+                    and len(value) == len(columns_df.iloc[key[0]])
+                ):
+                    col = next(iter(columns_df._column_names))
+                    self._frame[col].iloc[key[0]] = value
                 else:
                     for i, col in enumerate(columns_df._column_names):
                         self._frame[col].iloc[key[0]] = value[i]
@@ -1712,6 +1918,28 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         8  8  8  8
         """
         if _is_scalar_or_zero_d_array(arg) or isinstance(arg, tuple):
+            if (
+                PANDAS_GE_31
+                and self._data.multiindex
+                and isinstance(arg, tuple)
+                and any(
+                    isinstance(key, (slice, list, np.ndarray)) for key in arg
+                )
+            ):
+                columns = self._data.to_pandas_index
+                assert isinstance(columns, pd.MultiIndex)
+                positions = columns.get_locs(arg)
+                selected_columns = columns[positions]
+                fixed_levels = [
+                    level
+                    for level, key in enumerate(arg)
+                    if not isinstance(key, (slice, list, np.ndarray))
+                ]
+                if fixed_levels:
+                    selected_columns = selected_columns.droplevel(fixed_levels)
+                result = self.iloc[:, positions]
+                result.columns = selected_columns
+                return result
             if isinstance(arg, tuple) and any(
                 isinstance(k, slice) for k in arg
             ):
@@ -2060,7 +2288,23 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         """
         new_df = self.copy(deep=False)
         for k, v in kwargs.items():
-            new_df[k] = v(new_df) if callable(v) else v
+            key: Hashable = k
+            if (
+                PANDAS_GE_31
+                and new_df._data.multiindex
+                and k not in new_df._data.to_pandas_index
+            ):
+                key = (k,) + ("",) * (new_df._data.nlevels - 1)
+                indexing_utils.warn_if_expanding_multiindex(
+                    new_df._data.to_pandas_index,
+                    k,
+                    target="column on a DataFrame",
+                    hint=(
+                        "DataFrame.assign cannot take a tuple key; use "
+                        f"df[{key}] = ... instead."
+                    ),
+                )
+            new_df[key] = v(new_df) if callable(v) else v
         return new_df
 
     @classmethod
@@ -3389,15 +3633,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 f"Length mismatch: expected {len(other)} elements, "
                 f"got {len(self)} elements"
             )
-        self._data = ColumnAccessor(
-            data=dict(zip(other.names, self._columns, strict=True)),
-            multiindex=other.multiindex,
-            rangeindex=other.rangeindex,
-            level_names=other.level_names,
-            label_dtype=other.label_dtype,
-            level_dtypes=other._level_dtypes,
-            verify=False,
-        )
+        self._data = other._from_columns_like_self(self._columns, verify=False)
 
     @_performance_tracking
     def reindex(
@@ -3734,6 +3970,26 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 )
             else:
                 idx = Index._from_column(data_to_add[0], name=names[0])
+            if get_option("mode.pandas_compatible"):
+                if isinstance(keys[0], (cudf.RangeIndex, pd.RangeIndex)):
+                    idx = cudf.RangeIndex(
+                        keys[0].start,
+                        keys[0].stop,
+                        keys[0].step,
+                        name=names[0],
+                    )
+                elif (
+                    isinstance(idx.dtype, np.dtype)
+                    and idx.dtype.kind == "i"
+                    and len(idx) != 1
+                ):
+                    candidate = cudf.RangeIndex(
+                        0
+                    )._try_reconstruct_range_index(
+                        idx.astype(np.dtype(np.int64))
+                    )
+                    if isinstance(candidate, cudf.RangeIndex):
+                        idx = candidate
         else:
             idx = MultiIndex._from_data(dict(enumerate(data_to_add)))
             idx.names = names
@@ -3743,9 +3999,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if verify_integrity and not idx.is_unique:
             raise ValueError(f"Values in Index are not unique: {idx}")
 
-        if to_drop:
-            for name in to_drop:
-                df._drop_column(name)
+        for name in dict.fromkeys(to_drop):
+            df._drop_column(name)
 
         df.index = idx
         return df if not inplace else None
@@ -4038,6 +4293,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             If False, a reindexing operation is performed if
             `value.index` is not equal to `self.index`.
         """
+        if self._data.multiindex:
+            if isinstance(name, tuple):
+                if len(name) != self._data.nlevels:
+                    raise ValueError(
+                        "Item must have length equal to number of levels."
+                    )
+            elif name not in self._data.to_pandas_index:
+                indexing_utils.warn_if_expanding_multiindex(
+                    self._data.to_pandas_index,
+                    name,
+                    target="column on a DataFrame",
+                    hint="Use a full-length tuple key instead.",
+                )
         num_cols = self._num_columns
         if loc < 0:
             loc += num_cols + 1
@@ -4104,9 +4372,15 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         ),
                         verify=False,
                     )
+                    self._data = ca
+                elif self._data.multiindex:
+                    # The first labels determine the level dtypes, while the
+                    # empty axis already specifies the number and names of levels.
+                    self._data = ColumnAccessor(
+                        {}, multiindex=True, level_names=self._data.level_names
+                    )
                 else:
-                    ca = ColumnAccessor({})
-                self._data = ca
+                    self._data = ColumnAccessor({})
                 self._index = RangeIndex(length)
 
         elif isinstance(value, (pd.Series, Series)):
@@ -4486,14 +4760,18 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         if columns:
             new_ca = result._data.rename_levels(mapper=columns, level=level)
-            # pandas' rename rebuilds the columns Index from the transformed
-            # labels (``Index(items, tupleize_cols=False)`` in
-            # ``_transform_index``), re-inferring dtypes rather than
-            # preserving the originals: renaming object-dtype columns to
-            # all-string labels yields ``str``, and MultiIndex level dtypes
-            # are likewise re-inferred.
             if new_ca.multiindex:
                 new_ca._level_dtypes = None
+            elif PANDAS_GE_31:
+                # pandas 3.1 preserves a label array's dtype when the renamed
+                # values fit. Resolve this using only the CPU column metadata;
+                # the original mapper has already run, so do not call it again.
+                renamed_labels = iter(new_ca.names)
+                new_ca.label_dtype = (
+                    pd.DataFrame(columns=self._data.to_pandas_index)
+                    .rename(columns=lambda _: next(renamed_labels))
+                    .columns.dtype
+                )
             else:
                 new_ca.label_dtype = pd.Index(
                     new_ca.names, tupleize_cols=False
@@ -6496,7 +6774,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         b: [[4,5,6]]
         """
 
-        data = self
+        return self._to_arrow(preserve_index, "__index_level_0__")
+
+    def _to_arrow(
+        self, preserve_index: bool | None, range_index_field: str
+    ) -> pa.Table:
+        out = super().to_arrow()
         index_descr: Sequence[dict[str, Any]] | Sequence[str] = []
         write_index = preserve_index is not False
         keep_range_index = write_index and preserve_index is None
@@ -6516,7 +6799,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             else:
                 if isinstance(index, cudf.RangeIndex):
                     index = index._as_int_index()
-                    index.name = "__index_level_0__"
+                    index.name = range_index_field
                 if isinstance(index, MultiIndex):
                     index_descr = index._column_names
                     index_levels = index.levels
@@ -6524,17 +6807,21 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     index_descr = (
                         index.names if index.name is not None else ("index",)
                     )
-                data = data.copy(deep=False)
                 for gen_name, col_name in zip(
                     index_descr, index._column_names, strict=True
                 ):
-                    data._insert(
-                        data.shape[1],
-                        gen_name,
-                        index._data[col_name],
+                    field_name = str(gen_name)
+                    if field_name in out.column_names:
+                        raise ValueError(
+                            f"cannot insert {field_name}, already exists"
+                        )
+                    column = index._data[col_name].to_arrow()
+                    out = (
+                        out.append_column(field_name, column)
+                        if out.num_columns
+                        else pa.table({field_name: column})
                     )
 
-        out = super(DataFrame, data).to_arrow()
         # PyArrow stubs don't recognize pandas_compat attribute
         metadata = pa.pandas_compat.construct_metadata(  # type: ignore[attr-defined]
             columns_to_convert=[self[col] for col in self._column_names],

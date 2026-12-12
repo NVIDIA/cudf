@@ -28,6 +28,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.accessors import (
     CategoricalAccessor,
     ListMethods,
@@ -344,7 +345,10 @@ class _SeriesLocIndexer(_FrameIndexer):
                 and not isinstance(self._frame.index, cudf.MultiIndex)
                 and is_scalar(value)
             ):
-                self.append_new_row(key, value, column=True)
+                if not indexing_utils.try_staged_loc_append(
+                    self._frame, key, value
+                ):
+                    self.append_new_row(key, value)
                 return
             else:
                 raise e
@@ -442,9 +446,11 @@ class _SeriesAtIndexer(_SeriesLocIndexer):
 
     @_performance_tracking
     def __setitem__(self, key, value):
-        indexing_utils.validate_scalar_key(
-            key, "Invalid call for scalar access (getting)!"
-        )
+        labels = key if isinstance(key, tuple) else (key,)
+        if any(not is_scalar(label) for label in labels):
+            raise indexing_utils.invalid_at_indexer(key)
+        if indexing_utils.is_expanding_at(self._frame, key):
+            return indexing_utils.set_at_via_loc(self._frame, key, value)
         return super().__setitem__(key, value)
 
 
@@ -1509,7 +1515,16 @@ class Series(SingleColumnFrame, IndexedFrame):
         if len(lines) > 1:
             if lines[-1].startswith("Name: "):
                 lines = lines[:-1]
-                lines.append("Name: %s" % str(self.name))
+                display_name = str(self.name)
+                if (
+                    PANDAS_GE_31
+                    and isinstance(self.name, (float, np.floating))
+                    and not pd.isna(self.name)
+                ):
+                    display_name = pd.io.formats.format.format_array(
+                        np.asarray([self.name]), None, leading_space=False
+                    )[0]
+                lines.append("Name: %s" % display_name)
                 if len(self) > len(preprocess):
                     lines[-1] = lines[-1] + ", Length: %d" % len(self)
                 lines[-1] = lines[-1] + ", "

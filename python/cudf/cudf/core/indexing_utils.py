@@ -11,18 +11,25 @@ import pandas as pd
 
 import pylibcudf as plc
 
-import cudf  # noqa: TC001 (used at runtime for cudf.DataFrame etc., not type-only)
+import cudf
 from cudf.api.types import (
     _is_scalar_or_zero_d_array,
     is_integer,
     is_list_like,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.column.column import as_column
 from cudf.core.copy_types import BooleanMask, GatherMap
 from cudf.core.dtypes import CategoricalDtype, IntervalDtype
 from cudf.core.index import Index
 from cudf.core.multiindex import MultiIndex
 from cudf.core.series import Series
+from cudf.utils._warnings import (
+    _defer_pandas_31_deprecations,
+    _is_deferring_deprecations,
+    _skip_delivered_deprecations,
+    _warn_pandas_31_deprecation,
+)
 from cudf.utils.dtypes import dtype_from_pylibcudf_column
 
 if TYPE_CHECKING:
@@ -116,6 +123,106 @@ def check_dict_or_set_indexers(key: Any) -> None:
     elif isinstance(key, tuple):
         for sub_key in key:
             check_dict_or_set_indexers(sub_key)
+
+
+def invalid_at_indexer(legacy_error: object) -> pd.errors.InvalidIndexError:
+    if PANDAS_GE_31:
+        return pd.errors.InvalidIndexError(
+            ".at-based indexing can only have scalar indexers; use .loc instead"
+        )
+    return pd.errors.InvalidIndexError(legacy_error)
+
+
+def is_expanding_at(frame: DataFrame | Series, key: Any) -> bool:
+    if not PANDAS_GE_31:
+        return False
+    if isinstance(frame, cudf.DataFrame):
+        if not isinstance(key, tuple) or len(key) != 2:
+            return False
+        checks = [(key[0], frame.index), (key[1], frame._data.to_pandas_index)]
+    else:
+        if isinstance(key, tuple) and len(key) == 1:
+            key = key[0]
+        checks = [(key, frame.index)]
+    for label, axis in checks:
+        try:
+            if label not in axis:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def apply_expanding_write(
+    frame: DataFrame | Series,
+    write: Callable[[DataFrame | Series], None],
+    *,
+    via_at: bool = False,
+) -> None:
+    if via_at:
+        # Check that the GPU write is supported before issuing a warning.
+        with _defer_pandas_31_deprecations():
+            write(frame.copy(deep=False))
+        _warn_pandas_31_deprecation(
+            f"Setting a value on a {type(frame).__name__} via .at with a key "
+            "that does not exist in the index is deprecated "
+            "and will raise a KeyError in a future version. "
+            "Use .loc instead."
+        )
+    delivered: list[str] = []
+    # Stage on the latest frame. A normally returning warning hook may add
+    # the target row, replace the index, or edit an unrelated column.
+    while True:
+        candidate = frame.copy(deep=False)
+        with (
+            _skip_delivered_deprecations(delivered),
+            _defer_pandas_31_deprecations() as pending,
+        ):
+            write(candidate)
+        if not pending:
+            frame._data, frame._index = candidate._data, candidate._index
+            return
+        _warn_pandas_31_deprecation(pending[0])
+        delivered.append(pending[0])
+
+
+def try_staged_loc_append(
+    frame: DataFrame | Series, key: Any, value: Any
+) -> bool:
+    if not PANDAS_GE_31 or _is_deferring_deprecations():
+        return False
+
+    def write(candidate):
+        candidate.loc[key] = value
+
+    apply_expanding_write(frame, write)
+    return True
+
+
+def set_at_via_loc(frame: DataFrame | Series, key: Any, value: Any) -> None:
+    def write(candidate):
+        candidate.loc[key] = value
+
+    apply_expanding_write(frame, write, via_at=True)
+
+
+def warn_if_expanding_multiindex(
+    index, key, *, target: str, hint: str
+) -> None:
+    if (
+        PANDAS_GE_31
+        and isinstance(index, (MultiIndex, pd.MultiIndex))
+        and not (isinstance(key, tuple) and len(key) == index.nlevels)
+    ):
+        if cudf.get_option("mode.pandas_compatible"):
+            raise NotImplementedError(
+                "Deprecated MultiIndex expansion requires pandas insertion semantics"
+            )
+        _warn_pandas_31_deprecation(
+            f"Setting a new {target} with a MultiIndex using a key that is "
+            "not a full-length tuple is deprecated and will raise in a "
+            f"future version. {hint}"
+        )
 
 
 # Helpers for code-sharing between loc and iloc paths
@@ -515,7 +622,9 @@ def destructure_series_loc_indexer(key: Any, frame: Series) -> Any:
     return rows
 
 
-def ordered_find(needles: ColumnBase, haystack: ColumnBase) -> GatherMap:
+def ordered_find(
+    needles: ColumnBase, haystack: ColumnBase, *, scalar_key: bool = False
+) -> GatherMap:
     """Find locations of needles in a haystack preserving order
 
     Parameters
@@ -554,7 +663,15 @@ def ordered_find(needles: ColumnBase, haystack: ColumnBase) -> GatherMap:
         haystack_kind,
         needle_kind,
     }.issubset({"i", "u", "f"}):
-        needles = needles.astype(haystack.dtype)
+        if (
+            PANDAS_GE_31
+            and not scalar_key
+            and needle_kind == haystack_kind == "f"
+            and needles.dtype.itemsize > haystack.dtype.itemsize
+        ):
+            haystack = haystack.astype(needles.dtype)
+        else:
+            needles = needles.astype(haystack.dtype)
     elif needles.dtype != haystack.dtype:
         # Pandas raise KeyError here
         raise KeyError("Dtype mismatch in label lookup")
@@ -701,7 +818,24 @@ def parse_single_row_loc_key(
                 )
             key = key.reindex(index)._column
         else:
-            key = as_column(key)
+            labels = key
+            key = as_column(labels)
+            if (
+                index.dtype.kind == "f"
+                and key.dtype.kind == "O"
+                and isinstance(labels, (list, tuple))
+                and labels
+                and all(
+                    isinstance(label, (float, np.floating)) for label in labels
+                )
+            ):
+                # An all-NaN list otherwise infers object. Preserve float
+                # label semantics without treating None as a numeric label.
+                key = as_column(
+                    labels,
+                    dtype=index.dtype,
+                    nan_as_null=index._column.has_nulls(),
+                )
         if (
             isinstance(key.dtype, CategoricalDtype)
             and index.dtype != key.dtype
@@ -732,7 +866,7 @@ def parse_single_row_loc_key(
                         raise KeyError(key.element_indexing(0))
                     raise
             haystack = index._column
-            gather_map = ordered_find(key, haystack)
+            gather_map = ordered_find(key, haystack, scalar_key=is_scalar)
             if is_scalar and len(gather_map.column) == 1:
                 return ScalarIndexer(gather_map)
             else:

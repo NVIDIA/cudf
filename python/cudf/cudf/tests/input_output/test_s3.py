@@ -548,3 +548,61 @@ def test_filesystem_and_storage_options_are_exclusive(
 
     with pytest.raises(ValueError, match=match):
         cudf.from_pandas(pdf).to_csv(path, filesystem=fs, storage_options=s3so)
+
+
+def test_pyarrow_index_only_native_s3_dataset(
+    s3_bucket_public, moto_server, monkeypatch
+):
+    from urllib.parse import urlsplit
+
+    import pyarrow.fs as pa_fs
+    import pyarrow.parquet as pq
+
+    s3_bucket_public.put_object(Key="dataset/.keep", Body=b"")
+    endpoint = urlsplit(moto_server).netloc
+    uri = (
+        f"s3://{s3_bucket_public.name}/dataset"
+        f"?scheme=http&endpoint_override={endpoint}&region=us-east-1"
+    )
+    filesystem, path = pa_fs.FileSystem.from_uri(uri)
+    frame = pd.DataFrame(index=pd.Index([4, 5], name="row"))
+
+    def unexpected_fsspec(*args, **kwargs):
+        pytest.fail("Native S3 writes should use the Arrow filesystem")
+
+    monkeypatch.setattr("fsspec.core.get_fs_token_paths", unexpected_fsspec)
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(frame).to_parquet(uri, engine="pyarrow")
+    pd.testing.assert_frame_equal(
+        pq.read_table(path, filesystem=filesystem).to_pandas(), frame
+    )
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_pyarrow_dataset_uses_configured_endpoint_for_create_and_append(
+    s3_bucket_public, s3so, monkeypatch, compatible
+):
+    import pyarrow.parquet as pq
+
+    uri = f"s3://{s3_bucket_public.name}/range-dataset"
+    fs, _, paths = get_fs_token_paths(uri, storage_options=s3so)
+    write = pq.write_to_dataset
+
+    def write_on_configured_endpoint(*args, filesystem=None, **kwargs):
+        assert filesystem is not None
+        assert (
+            filesystem.client_kwargs["endpoint_url"]
+            == s3so["client_kwargs"]["endpoint_url"]
+        )
+        return write(*args, filesystem=filesystem, **kwargs)
+
+    monkeypatch.setattr(pq, "write_to_dataset", write_on_configured_endpoint)
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        for i in range(3):
+            if i == 2:
+                fs.rm(paths[0], recursive=True)
+            cudf.DataFrame({"value": [i]}).to_parquet(
+                uri, engine="pyarrow", storage_options=s3so
+            )
+            values = pq.read_table(paths[0], filesystem=fs).column("value")
+            assert sorted(values.to_pylist()) == ([0, 1] if i == 1 else [i])

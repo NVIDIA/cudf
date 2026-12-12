@@ -288,6 +288,7 @@ class ColumnAccessor(MutableMapping):
             label_dtype=self.label_dtype,
             verify=verify,
             level_dtypes=self._level_dtypes,
+            pandas_index=self.__dict__.get("to_pandas_index"),
         )
 
     @property
@@ -310,7 +311,7 @@ class ColumnAccessor(MutableMapping):
     @property
     def nlevels(self) -> int:
         if len(self) == 0:
-            return 0
+            return len(self._level_names or ()) if self.multiindex else 0
         if not self.multiindex:
             return 1
         else:
@@ -581,8 +582,7 @@ class ColumnAccessor(MutableMapping):
         tuple
         """
         if isinstance(index, slice):
-            start, stop, step = index.indices(len(self))
-            return self.names[start:stop:step]
+            return self.names[index]
         elif isinstance(index, int):
             return (self.names[index],)
         elif (bn := len(index)) > 0 and all(map(_is_bool, index)):  # type: ignore[arg-type]
@@ -808,6 +808,15 @@ class ColumnAccessor(MutableMapping):
         )
 
     def _select_by_label_with_wildcard(self, key: tuple) -> Self:
+        if self.multiindex and any(
+            isinstance(level, slice) and level != slice(None) for level in key
+        ):
+            columns = self.to_pandas_index
+            assert isinstance(columns, pd.MultiIndex)
+            positions = columns.get_locs(key)
+            result = self.select_by_index(positions)
+            result._prime_to_pandas_index(columns.take(positions))
+            return result
         pad_key = self._pad_key(key, slice(None))
         data = {
             k: self._data[k]

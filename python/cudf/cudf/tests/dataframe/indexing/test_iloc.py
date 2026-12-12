@@ -498,3 +498,32 @@ def test_iloc_columns_with_cudf_object(obj):
     result = cudf.DataFrame(data).iloc[:, col_indexer]
     expected = pd.DataFrame(data).iloc[:, col_indexer.to_pandas()]
     assert_eq(result, expected)
+
+
+def test_iloc_numpy_integer_row_position():
+    expected = pd.DataFrame({"a": [1]})
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.iloc[np.int64(0), [0]] = 7
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("shape", [(2,), (2, 1), (2, 2)])
+def test_iloc_datetime_array_rectangle(shape):
+    from zoneinfo import ZoneInfo
+
+    def array(values):
+        return (
+            pd.array(values.ravel().view("datetime64[ns]"))
+            .tz_localize(ZoneInfo("UTC"))
+            .reshape(values.shape)
+        )
+
+    values = np.arange(12, dtype="int64").reshape(4, 3)
+    replacement = np.arange(100, 100 + np.prod(shape), dtype="int64").reshape(
+        shape
+    )
+    frame = cudf.from_pandas(pd.DataFrame(array(values)))
+    frame.iloc[range(2), range(2)] = array(replacement)
+    values[np.ix_([0, 1], [0, 1])] = replacement
+    assert_eq(pd.DataFrame(array(values)), frame)

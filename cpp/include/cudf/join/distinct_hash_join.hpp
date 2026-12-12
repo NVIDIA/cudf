@@ -12,8 +12,7 @@
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
-
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <utility>
@@ -92,8 +91,8 @@ class distinct_hash_join {
    * construct the result of performing an inner join between two tables
    * with `left` and `right` as the join keys.
    */
-  [[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                          std::unique_ptr<rmm::device_uvector<size_type>>>
+  [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                          std::unique_ptr<cuda::device_buffer<size_type>>>
   inner_join(cudf::table_view const& left,
              cuda::stream_ref stream   = cudf::get_default_stream(),
              cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
@@ -115,7 +114,7 @@ class distinct_hash_join {
    * performing a left join between two tables with `left` and `right` as the join
    * keys.
    */
-  [[nodiscard]] std::unique_ptr<rmm::device_uvector<size_type>> left_join(
+  [[nodiscard]] std::unique_ptr<cuda::device_buffer<size_type>> left_join(
     cudf::table_view const& left,
     cuda::stream_ref stream   = cudf::get_default_stream(),
     cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;

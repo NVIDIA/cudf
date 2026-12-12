@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from libcpp cimport bool
-from libcpp.memory cimport make_unique, unique_ptr
+from libcpp.memory cimport unique_ptr
 from libcpp.utility cimport move
 from pylibcudf.libcudf cimport unary as cpp_unary
 from pylibcudf.libcudf.column.column cimport column
@@ -18,6 +18,7 @@ from pylibcudf.libcudf.unary import \
 from .column cimport Column
 from .types cimport DataType
 from .utils cimport _get_stream, _get_memory_resource, _get_memory_resources
+import warnings
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -190,28 +191,39 @@ cpdef Column bit_cast(
     data_type : DataType
         The data type to bit-cast to.
     stream : Stream | None
-        CUDA stream on which to perform the operation.
+        Unused. This cast does not launch device work.
+
+        .. deprecated:: 27.02
+            ``stream`` is unused and deprecated and will be removed in a
+            future version of pylibcudf.
+
     mr : DeviceMemoryResource | None
-        Device memory resource used to allocate the returned column's device memory.
+        Unused. The result shares ``input``'s device memory.
+
+        .. deprecated:: 27.02
+            ``mr`` is unused and deprecated and will be removed in a future
+            version of pylibcudf.
 
     Returns
     -------
     pylibcudf.Column
-        A column with the same bit representation reinterpreted as ``data_type``.
+        A view of ``input``'s device memory reinterpreted as ``data_type``.
     """
-    cdef unique_ptr[column] result
-
-    cdef Stream _stream = _get_stream(stream)
-    cdef cudaStream_t _cs = _stream.view().get()
-    mr = _get_memory_resource(mr)
+    for name, value in (("stream", stream), ("mr", mr)):
+        if value is not None:
+            warnings.warn(
+                f"The {name} parameter of bit_cast is unused and deprecated "
+                "and will be removed in a future version of pylibcudf.",
+                FutureWarning,
+                stacklevel=2,
+            )
 
     cdef column_view c_input = input.view()
     cdef column_view c_result
     with nogil:
         c_result = cpp_bit_cast(c_input, data_type.c_obj)
-        result = make_unique[column](c_result, _cs, _get_memory_resources(mr))
 
-    return Column.from_libcudf(move(result), _stream, mr)
+    return Column.from_column_view(c_result, input)
 
 
 cpdef Column is_nan(Column input, object stream: CudaStreamLike | None = None, DeviceMemoryResource mr=None):

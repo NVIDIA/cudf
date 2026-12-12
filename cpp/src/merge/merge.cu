@@ -244,8 +244,8 @@ index_vector generate_merged_indices(table_view const& left_table,
   auto lhs_device_view = table_device_view::create(left_table, stream);
   auto rhs_device_view = table_device_view::create(right_table, stream);
 
-  auto d_column_order =
-    cudf::detail::make_device_buffer_async(column_order, stream, mr.as_temporary());
+  // Complete the copy before later setup can throw and destroy the caller's temporary host vector.
+  auto d_column_order = cudf::detail::make_device_buffer(column_order, stream, mr.as_temporary());
 
   if (has_nulls) {
     auto const new_null_precedence = [&]() {
@@ -258,9 +258,9 @@ index_vector generate_merged_indices(table_view const& left_table,
       }
     }();
 
+    // The stream must finish reading this local host vector before it goes out of scope.
     auto d_null_precedence =
-      cudf::detail::make_device_buffer_async(new_null_precedence, stream, mr.as_temporary());
-
+      cudf::detail::make_device_buffer(new_null_precedence, stream, mr.as_temporary());
     auto ineq_op = detail::row_lexicographic_tagged_comparator<true>(
       *lhs_device_view, *rhs_device_view, d_column_order, d_null_precedence);
     thrust::merge(cudf::detail::exec_policy_nosync(stream, mr),

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -25,7 +26,10 @@ def timestamp():
 
 
 class GitHub:
-    """Use gh's existing authentication and pagination without a shell."""
+    """Use gh for authentication and pagination without a shell."""
+
+    def __init__(self, *, token=None):
+        self.env = None if token is None else {**os.environ, "GH_TOKEN": token}
 
     def get(self, endpoint, *, paginate=False, key=None, timeout=180):
         command = ["gh", "api", "--method", "GET", endpoint]
@@ -34,6 +38,7 @@ class GitHub:
         result = subprocess.run(
             command,
             capture_output=True,
+            env=self.env,
             text=True,
             timeout=timeout,
             check=False,
@@ -50,6 +55,7 @@ class GitHub:
             ["gh", "api", "graphql", "--input", "-"],
             input=json.dumps({"query": query, "variables": variables or {}}),
             capture_output=True,
+            env=self.env,
             text=True,
             timeout=180,
             check=False,

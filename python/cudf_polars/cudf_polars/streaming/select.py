@@ -429,16 +429,6 @@ def _(
 
     config_options = rec.state["config_options"]
 
-    if _contains_unsupported_fill_strategy([e.value for e in ir.exprs]):
-        return _lower_ir_fallback(
-            ir,
-            rec,
-            msg=(
-                "fill_null with strategy other than 'zero' or 'one' is not supported "
-                "for multiple partitions; falling back to in-memory evaluation."
-            ),
-        )
-
     # Fast count optimization - reads parquet metadata only, works regardless of partitioning
     scan_child: Scan | None = None
     if Select._is_len_expr(ir.exprs):
@@ -525,6 +515,15 @@ def _(
                 config_options,
             )
         except NotImplementedError:
+            if _contains_unsupported_fill_strategy([e.value for e in ir.exprs]):
+                return _lower_ir_fallback(
+                    ir,
+                    rec,
+                    msg=(
+                        "fill_null with strategy other than 'zero' or 'one' is not supported "
+                        "for multiple partitions; falling back to in-memory evaluation."
+                    ),
+                )
             return _lower_ir_fallback(
                 ir, rec, msg="This selection is not supported for multiple partitions."
             )

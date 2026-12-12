@@ -4,6 +4,7 @@
 from cython.operator import dereference
 
 from libc.stddef cimport size_t
+from libcpp.limits cimport numeric_limits
 from libcpp.memory cimport unique_ptr
 from libcpp.optional cimport optional, nullopt
 from libcpp.utility cimport move
@@ -18,7 +19,7 @@ from pylibcudf.libcudf.column.column cimport column
 from pylibcudf.libcudf.column.column_view cimport column_view
 from pylibcudf.libcudf.table.table cimport table
 from pylibcudf.libcudf.table.table_view cimport table_view
-from pylibcudf.libcudf.types cimport null_equality
+from pylibcudf.libcudf.types cimport null_equality, size_type
 from pylibcudf.experimental._join_streams cimport join_streams
 from rmm.librmm.cuda_stream_ref cimport stream_ref
 from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
@@ -28,12 +29,14 @@ from pylibcudf.libcudf.asof_join import (
     asof_join_strategy as AsofJoinStrategy,  # no-cython-lint
 )
 from pylibcudf.libcudf.join import nullable_join as NullableJoin  # no-cython-lint
+from pylibcudf.types import SIZE_TYPE
 
 from rmm.pylibrmm.stream cimport Stream
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 
-from .column cimport Column, _column_from_device_uvector
+from .column cimport Column
 from .expressions cimport Expression
+from .gpumemoryview cimport _from_cuda_device_buffer
 from .table cimport Table
 from .utils cimport _get_stream, _get_memory_resource, _get_memory_resources
 from typing import TYPE_CHECKING
@@ -42,6 +45,23 @@ if TYPE_CHECKING:
     from pylibcudf.typing import CudaStreamLike
 
 from cuda.bindings.cyruntime cimport cudaStream_t
+
+
+cdef Column _column_from_gather_map(
+    cpp_join.gather_map_type data, object stream, DeviceMemoryResource mr
+):
+    cdef size_t size = data.get().size()
+    if size > <size_t>numeric_limits[size_type].max():
+        raise OverflowError("The device_buffer size exceeds the column size limit")
+    return Column(
+        SIZE_TYPE,
+        <size_type>size,
+        _from_cuda_device_buffer(move(data), _get_stream(stream), mr),
+        None,
+        0,
+        0,
+        [],
+    )
 
 __all__ = [
     "AsofJoin",
@@ -248,8 +268,8 @@ cpdef tuple[Column, Column] inner_join(
             _get_memory_resources(mr)
         )
     return (
-        _column_from_device_uvector(move(c_result.first), _stream, mr),
-        _column_from_device_uvector(move(c_result.second), _stream, mr),
+        _column_from_gather_map(move(c_result.first), _stream, mr),
+        _column_from_gather_map(move(c_result.second), _stream, mr),
     )
 
 
@@ -296,8 +316,8 @@ cpdef tuple[Column, Column] left_join(
             _get_memory_resources(mr)
         )
     return (
-        _column_from_device_uvector(move(c_result.first), _stream, mr),
-        _column_from_device_uvector(move(c_result.second), _stream, mr),
+        _column_from_gather_map(move(c_result.first), _stream, mr),
+        _column_from_gather_map(move(c_result.second), _stream, mr),
     )
 
 
@@ -344,8 +364,8 @@ cpdef tuple[Column, Column] full_join(
             _get_memory_resources(mr)
         )
     return (
-        _column_from_device_uvector(move(c_result.first), _stream, mr),
-        _column_from_device_uvector(move(c_result.second), _stream, mr),
+        _column_from_gather_map(move(c_result.first), _stream, mr),
+        _column_from_gather_map(move(c_result.second), _stream, mr),
     )
 
 
@@ -398,7 +418,7 @@ cpdef Column left_semi_join(
             _cs,
             _get_memory_resources(mr)
         )
-    return _column_from_device_uvector(move(c_result), _stream, mr)
+    return _column_from_gather_map(move(c_result), _stream, mr)
 
 
 cpdef Column left_anti_join(
@@ -450,7 +470,7 @@ cpdef Column left_anti_join(
             _cs,
             _get_memory_resources(mr)
         )
-    return _column_from_device_uvector(move(c_result), _stream, mr)
+    return _column_from_gather_map(move(c_result), _stream, mr)
 
 
 cpdef Table cross_join(
@@ -536,8 +556,8 @@ cpdef tuple[Column, Column] conditional_inner_join(
             _get_memory_resources(mr)
         )
     return (
-        _column_from_device_uvector(move(c_result.first), _stream, mr),
-        _column_from_device_uvector(move(c_result.second), _stream, mr),
+        _column_from_gather_map(move(c_result.first), _stream, mr),
+        _column_from_gather_map(move(c_result.second), _stream, mr),
     )
 
 
@@ -586,8 +606,8 @@ cpdef tuple[Column, Column] conditional_left_join(
             _get_memory_resources(mr)
         )
     return (
-        _column_from_device_uvector(move(c_result.first), _stream, mr),
-        _column_from_device_uvector(move(c_result.second), _stream, mr),
+        _column_from_gather_map(move(c_result.first), _stream, mr),
+        _column_from_gather_map(move(c_result.second), _stream, mr),
     )
 
 
@@ -634,8 +654,8 @@ cpdef tuple[Column, Column] conditional_full_join(
             _get_memory_resources(mr)
         )
     return (
-        _column_from_device_uvector(move(c_result.first), _stream, mr),
-        _column_from_device_uvector(move(c_result.second), _stream, mr),
+        _column_from_gather_map(move(c_result.first), _stream, mr),
+        _column_from_gather_map(move(c_result.second), _stream, mr),
     )
 
 
@@ -682,7 +702,7 @@ cpdef Column conditional_left_semi_join(
             _cs,
             _get_memory_resources(mr)
         )
-    return _column_from_device_uvector(move(c_result), _stream, mr)
+    return _column_from_gather_map(move(c_result), _stream, mr)
 
 
 cpdef Column conditional_left_anti_join(
@@ -728,7 +748,7 @@ cpdef Column conditional_left_anti_join(
             _cs,
             _get_memory_resources(mr)
         )
-    return _column_from_device_uvector(move(c_result), _stream, mr)
+    return _column_from_gather_map(move(c_result), _stream, mr)
 
 
 cpdef tuple[Column, Column] mixed_inner_join(
@@ -790,8 +810,8 @@ cpdef tuple[Column, Column] mixed_inner_join(
             _get_memory_resources(mr)
         )
     return (
-        _column_from_device_uvector(move(c_result.first), _stream, mr),
-        _column_from_device_uvector(move(c_result.second), _stream, mr),
+        _column_from_gather_map(move(c_result.first), _stream, mr),
+        _column_from_gather_map(move(c_result.second), _stream, mr),
     )
 
 
@@ -854,8 +874,8 @@ cpdef tuple[Column, Column] mixed_left_join(
             _get_memory_resources(mr)
         )
     return (
-        _column_from_device_uvector(move(c_result.first), _stream, mr),
-        _column_from_device_uvector(move(c_result.second), _stream, mr),
+        _column_from_gather_map(move(c_result.first), _stream, mr),
+        _column_from_gather_map(move(c_result.second), _stream, mr),
     )
 
 
@@ -918,8 +938,8 @@ cpdef tuple[Column, Column] mixed_full_join(
             _get_memory_resources(mr)
         )
     return (
-        _column_from_device_uvector(move(c_result.first), _stream, mr),
-        _column_from_device_uvector(move(c_result.second), _stream, mr),
+        _column_from_gather_map(move(c_result.first), _stream, mr),
+        _column_from_gather_map(move(c_result.second), _stream, mr),
     )
 
 
@@ -978,7 +998,7 @@ cpdef Column mixed_left_semi_join(
             _cs,
             _get_memory_resources(mr)
         )
-    return _column_from_device_uvector(move(c_result), _stream, mr)
+    return _column_from_gather_map(move(c_result), _stream, mr)
 
 
 cpdef Column mixed_left_anti_join(
@@ -1036,7 +1056,7 @@ cpdef Column mixed_left_anti_join(
             _cs,
             _get_memory_resources(mr)
         )
-    return _column_from_device_uvector(move(c_result), _stream, mr)
+    return _column_from_gather_map(move(c_result), _stream, mr)
 
 
 cdef class FilteredJoin:
@@ -1139,7 +1159,7 @@ cdef class FilteredJoin:
                 _cs,
                 _get_memory_resources(mr)
             )
-        return _column_from_device_uvector(move(c_result), _stream, mr)
+        return _column_from_gather_map(move(c_result), _stream, mr)
 
     def anti_join(
         self,
@@ -1180,7 +1200,7 @@ cdef class FilteredJoin:
                 _cs,
                 _get_memory_resources(mr)
             )
-        return _column_from_device_uvector(move(c_result), _stream, mr)
+        return _column_from_gather_map(move(c_result), _stream, mr)
 
 
 cdef class HashJoin:
@@ -1280,8 +1300,8 @@ cdef class HashJoin:
                 c_left, c_size, cstream.view().get(), _get_memory_resources(mr)
             )
         return (
-            _column_from_device_uvector(move(c_result.first), cstream, mr),
-            _column_from_device_uvector(move(c_result.second), cstream, mr),
+            _column_from_gather_map(move(c_result.first), cstream, mr),
+            _column_from_gather_map(move(c_result.second), cstream, mr),
         )
 
     def left_join(
@@ -1318,8 +1338,8 @@ cdef class HashJoin:
                 c_left, c_size, cstream.view().get(), _get_memory_resources(mr)
             )
         return (
-            _column_from_device_uvector(move(c_result.first), cstream, mr),
-            _column_from_device_uvector(move(c_result.second), cstream, mr),
+            _column_from_gather_map(move(c_result.first), cstream, mr),
+            _column_from_gather_map(move(c_result.second), cstream, mr),
         )
 
     def full_join(
@@ -1356,6 +1376,6 @@ cdef class HashJoin:
                 c_left, c_size, cstream.view().get(), _get_memory_resources(mr)
             )
         return (
-            _column_from_device_uvector(move(c_result.first), cstream, mr),
-            _column_from_device_uvector(move(c_result.second), cstream, mr),
+            _column_from_gather_map(move(c_result.first), cstream, mr),
+            _column_from_gather_map(move(c_result.second), cstream, mr),
         )

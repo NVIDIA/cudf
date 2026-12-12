@@ -4,23 +4,60 @@
 from __future__ import annotations
 
 import argparse
-from typing import TYPE_CHECKING, Any
+import dataclasses
+import re
+import warnings
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 
+import polars as pl
+
 from cudf_polars.engine.options import StreamingOptions
-from cudf_polars.engine.spmd import SPMDEngine
+from cudf_polars.engine.spmd import SPMDEngine, allgather_polars_dataframe
+from cudf_polars.streaming.actor_graph.collectives.common import reserve_op_id
 from cudf_polars.streaming.benchmarks.pdsds import PDSDSPolarsQueries
 from cudf_polars.streaming.benchmarks.pdsh import PDSHQueries
 from cudf_polars.streaming.benchmarks.utils import (
     POLARS_VALIDATION_OPTIONS,
+    FailedRecord,
     RunOptions,
     ValidationMethod,
     _add_dataset_args,
+    get_data,
+    run_polars_query,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
+
+    from cudf_polars.streaming.benchmarks.utils import QueryResult, RunConfig
+
+# Warnings that a query runs on a single partition. The query still runs on the
+# GPU, so these are allowed, but only for the queries that list them. Whether a
+# query warns depends on how many partitions its inputs have, which varies with the
+# scale factor and hardware, so a listed warning is tolerated and not required.
+CONDITIONAL_JOIN = "ConditionalJoin not supported for multiple partitions."  # #21749
+LEFT_ORDERED_JOIN = (
+    "Join(maintain_order='left') not supported for multiple partitions."  # #21749
+)
+HCONCAT = "HConcat is not supported for multiple partitions."  # #25727
+ROW_INDEX = "row_index is not supported for multiple partitions."  # #25726
+CROSS_JOIN = "Cross join not support for multiple partitions."  # #25728
+SORT_KEYS = "sort currently only supports column names as `by` keys."  # #25729
+SELECTION = "This selection is not supported for multiple partitions."  # #25730, #25641
+AGG_SELECTION = (
+    "<class 'cudf_polars.dsl.expressions.aggregation.Agg'> "
+    "not supported for multiple partitions."
+)  # #25730
+UNARY_SELECTION = (
+    "<class 'cudf_polars.dsl.expressions.unary.UnaryFunction'> "
+    "not supported for multiple partitions."
+)  # #25730
+GROUPED_WINDOW_KEYS = (
+    "GroupedWindow with non-Col partition-by keys is not supported for "
+    "multiple partitions."
+)  # #25641
 
 
 class PytestGroupAdapter:
@@ -123,3 +160,129 @@ def tpc_spmd_engine(
         engine_options=tpc_streaming_options.to_engine_options(),
     ) as engine:
         yield engine
+
+
+class TPCSQLQueries:
+    """
+    The DuckDB-dialect SQL of a benchmark, planned with ``polars.SQLContext``.
+
+    The SQL has no sort metadata, so each query takes ``sort_by``, ``limit`` and
+    ``sort_keys`` from the LazyFrame query of the same number.
+    """
+
+    EXPECTED_CASTS: ClassVar[dict[int, list[pl.Expr]]] = {}
+    EXPECTED_CASTS_DECIMAL: ClassVar[dict[int, list[pl.Expr]]] = {}
+    EXPECTED_CASTS_TIMESTAMP: ClassVar[dict[int, list[pl.Expr]]] = {}
+
+    def __init__(
+        self, polars_queries: Any, duckdb_queries: Any, table_names: list[str]
+    ) -> None:
+        self.polars_queries = polars_queries
+        self.duckdb_queries = duckdb_queries
+        self.table_names = table_names
+
+    def __getattr__(self, attr: str) -> Callable[[RunConfig], QueryResult]:
+        if re.fullmatch(r"q\d+", attr) is None:
+            raise AttributeError(attr)
+
+        def query(run_config: RunConfig) -> QueryResult:
+            context = pl.SQLContext(
+                {
+                    table: get_data(run_config.dataset_path, table, run_config.suffix)
+                    for table in self.table_names
+                }
+            )
+            frame = context.execute(getattr(self.duckdb_queries, attr)(run_config))
+            result = getattr(self.polars_queries, attr)(run_config)
+            # Polars SQL names an unaliased expression such as ``count(*)`` or
+            # ``substr(x, 1, 20)`` differently from DuckDB, which names the columns
+            # in ``sort_by``. The columns are in the same order in both.
+            expected_names = result.frame.collect_schema().names()
+            names = frame.collect_schema().names()
+            sort_by = result.sort_by
+            if sort_by is not None and len(names) == len(expected_names):
+                rename = dict(zip(expected_names, names, strict=True))
+                sort_by = [(rename.get(col, col), desc) for col, desc in sort_by]
+            return dataclasses.replace(result, frame=frame, sort_by=sort_by)
+
+        setattr(self, attr, query)
+        return query
+
+
+@pytest.fixture(scope="session")
+def tpc_sql_validation_method(tpc_run_options: RunOptions) -> ValidationMethod:
+    # DuckDB returns different dtypes for some SQL queries, see #24882, so compare
+    # with the CPU result of the same SQL.
+    return ValidationMethod(
+        expected_source="polars-cpu",
+        comparison_method="polars",
+        comparison_options={
+            **POLARS_VALIDATION_OPTIONS,
+            "abs_tol": tpc_run_options.validation_abs_tol,
+        },
+        expected_location=None,
+    )
+
+
+def run_tpc_sql_query(
+    engine: SPMDEngine,
+    run_options: RunOptions,
+    validation_method: ValidationMethod,
+    polars_queries: Any,
+    duckdb_queries: Any,
+    table_names: list[str],
+    q_id: int,
+    run_config: RunConfig,
+    numeric_type: str,
+    date_type: str,
+    allowed_warnings: tuple[str, ...] = (),
+) -> None:
+    """
+    Run a SQL query on the GPU and check it against the CPU result.
+
+    ``allowed_warnings`` are the single-partition warnings this query may emit.
+
+    The SQL tests do not carry ``pytest.mark.spmd``, like the other TPC tests, so
+    they are skipped under multi-rank ``rrun`` and the multi-rank gather below has
+    not been exercised.
+    """
+
+    def gather(df: pl.DataFrame) -> pl.DataFrame:
+        # Each rank holds only its slice of the result: gather it before comparing
+        # with the full CPU result. Every rank must make this call.
+        if engine.nranks > 1:  # pragma: no cover
+            with reserve_op_id() as op_id:
+                return allgather_polars_dataframe(
+                    engine=engine, local_df=df, op_id=op_id
+                )
+        return df
+
+    benchmark = TPCSQLQueries(polars_queries, duckdb_queries, table_names)
+    run_config = dataclasses.replace(run_config, validation_method=validation_method)
+    with warnings.catch_warnings():
+        for message in allowed_warnings:
+            warnings.filterwarnings(
+                "ignore", message=re.escape(message), category=UserWarning
+            )
+        qr = run_polars_query(
+            q_id=q_id,
+            query_result=getattr(benchmark, f"q{q_id}")(run_config),
+            benchmark=benchmark,
+            run_config=run_config,
+            run_options=run_options,
+            engine=engine,
+            numeric_type=numeric_type,
+            date_type=date_type,
+            prepare_validation_result=gather,
+        )
+    for record in qr.query_records:
+        if isinstance(record, FailedRecord):
+            pytest.fail(record.traceback, pytrace=False)
+        if (
+            record.validation_result is not None
+            and record.validation_result.status == "Failed"
+        ):
+            pytest.fail(
+                record.validation_result.message or "Validation failed",
+                pytrace=False,
+            )

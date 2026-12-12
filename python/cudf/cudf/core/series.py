@@ -217,6 +217,19 @@ class _SeriesIlocIndexer(_FrameIndexer):
             # the dtype of the column) here we upcast the series to the
             # larger data type mimicking pandas
             if not (value is None or value is cudf.NA or value is np.nan):
+                dtype = self._frame.dtype
+                if (
+                    type(value) in (float, np.float32, np.float64)
+                    and dtype.kind in "iu"
+                    and not is_pandas_nullable_extension_dtype(dtype)
+                    and np.isfinite(value)
+                    and not float(value).is_integer()
+                ):
+                    # Fractional values cannot promote a fixed integer dtype
+                    # in assignment, so skip materializing a device column.
+                    raise TypeError(
+                        f"Invalid value '{value}' for dtype '{dtype}'"
+                    )
                 tmp_value = as_column(value)
                 if (
                     self._frame.dtype.kind in "uifb"
@@ -239,21 +252,9 @@ class _SeriesIlocIndexer(_FrameIndexer):
                         and tmp_value.dtype.kind == "b"
                     )
                 ):
-                    if not tmp_value.can_cast_safely(
-                        self._frame.dtype
-                    ) and is_pandas_nullable_extension_dtype(
-                        self._frame.dtype
-                    ):
-                        raise TypeError(
-                            f"Invalid value '{value!s}' for dtype "
-                            f"'{self._frame.dtype}'"
-                        )
-                    if tmp_value.can_cast_safely(self._frame.dtype):
-                        to_dtype = self._frame.dtype
-                    else:
-                        to_dtype = find_common_type(
-                            (tmp_value.dtype, self._frame.dtype)
-                        )
+                    to_dtype = find_common_type(
+                        (tmp_value.dtype, self._frame.dtype)
+                    )
                     if to_dtype != self._frame.dtype:
                         raise TypeError(
                             f"Invalid value '{value}' for dtype '{self._frame.dtype}'"

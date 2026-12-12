@@ -2294,6 +2294,8 @@ def to_parquet(
             )
 
         if use_dataset_writer:
+            import pyarrow.dataset as ds
+
             path = ioutils.stringify_pathlike(path)
             if not isinstance(path, str):
                 raise ValueError(
@@ -2307,6 +2309,17 @@ def to_parquet(
             native_field = (
                 "index" if check_unnamed_index else "__index_level_0__"
             )
+            if (
+                is_range_index
+                and index is not False
+                and physical_range_field is None
+            ):
+                # Earlier writers materialized even named ranges under the generated field.
+                keys = partition_cols or partitioning
+                if isinstance(keys, ds.Partitioning):
+                    keys = keys.schema.names
+                if isinstance(keys, (list, tuple)) and native_field in keys:
+                    physical_range_field = native_field
             if physical_range_field == native_field:
                 pa_table = df.to_arrow(preserve_index=True)
                 if schema is not None:

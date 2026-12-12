@@ -14,9 +14,9 @@ import pytest
 if TYPE_CHECKING:
     from pathlib import Path
 
-from cudf_polars.streaming.benchmarks.pdsds import PDSDSPolarsQueries
-from cudf_polars.streaming.benchmarks.pdsh import PDSHQueries
-from cudf_polars.streaming.benchmarks.utils import (
+from cudf_benchmarks.polars.pdsds import PDSDSPolarsQueries
+from cudf_benchmarks.polars.pdsh import PDSHQueries
+from cudf_benchmarks.polars.utils import (
     QueryMode,
     RunConfig,
     SQLQueries,
@@ -24,6 +24,7 @@ from cudf_polars.streaming.benchmarks.utils import (
     drop_file_page_cache_recursively,
     parse_args,
 )
+
 from tests.streaming.conftest import tpc_streaming_options
 
 

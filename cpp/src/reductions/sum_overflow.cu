@@ -31,7 +31,7 @@ namespace {
 template <typename Source>
 std::unique_ptr<cudf::scalar> make_sum_overflow_struct_scalar(
   device_storage_type_t<Source> sum_value,
-  bool overflow_value,
+  int64_t wraps,
   bool sum_is_valid,
   cudf::data_type const& source_type,
   cuda::stream_ref stream,
@@ -48,7 +48,7 @@ std::unique_ptr<cudf::scalar> make_sum_overflow_struct_scalar(
       cudf::make_fixed_width_scalar<Source>(static_cast<Source>(sum_value), stream, temp_mr);
   }
   sum_scalar->set_valid_async(sum_is_valid, stream);
-  auto overflow_scalar = cudf::make_fixed_width_scalar<bool>(overflow_value, stream, temp_mr);
+  auto overflow_scalar = cudf::make_fixed_width_scalar<int64_t>(wraps, stream, temp_mr);
 
   std::vector<std::unique_ptr<cudf::column>> children;
   children.push_back(cudf::make_column_from_scalar(*sum_scalar, 1, stream, temp_mr));
@@ -69,13 +69,11 @@ std::unique_ptr<cudf::scalar> sum_overflow_impl(
   using DeviceType = device_storage_type_t<Source>;
 
   if (init.has_value() && !init.value().get().is_valid(stream)) {
-    return make_sum_overflow_struct_scalar<Source>(
-      DeviceType{0}, false, false, col.type(), stream, mr);
+    return make_sum_overflow_struct_scalar<Source>(DeviceType{0}, 0, false, col.type(), stream, mr);
   }
 
   if (col.size() == 0 || col.size() == col.null_count()) {
-    return make_sum_overflow_struct_scalar<Source>(
-      DeviceType{0}, false, false, col.type(), stream, mr);
+    return make_sum_overflow_struct_scalar<Source>(DeviceType{0}, 0, false, col.type(), stream, mr);
   }
 
   auto dcol = cudf::column_device_view::create(col, stream);
@@ -106,9 +104,9 @@ std::unique_ptr<cudf::scalar> sum_overflow_impl(
                                       overflow_sum_op<DeviceType>{});
   }
 
-  // On overflow the sum value is unspecified; the boolean flag is the source of truth.
+  // The sum is the true sum modulo 2^W, and the exact total is wraps * 2^W + sum.
   return make_sum_overflow_struct_scalar<Source>(
-    result.sum, result.wraps != 0, true, col.type(), stream, mr);
+    result.sum, result.wraps, true, col.type(), stream, mr);
 }
 
 struct sum_overflow_dispatcher {

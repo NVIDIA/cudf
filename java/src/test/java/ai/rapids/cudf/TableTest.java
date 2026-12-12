@@ -9439,13 +9439,13 @@ public class TableTest extends CudfTestBase {
   private static void assertSumOverflowResult(Table results,
                                                   int[] expectedKeys,
                                                   long[] expectedSums,
-                                                  boolean[] expectedOvf) {
+                                                  long[] expectedOvf) {
     ColumnVector structCol = results.getColumn(1);
     assertEquals(DType.STRUCT, structCol.getType());
     try (ColumnView ovfChild = structCol.getChildColumnView(1);
          ColumnVector ovfCol = ovfChild.copyToColumnVector();
          ColumnVector expectedKeyCol = ColumnVector.fromInts(expectedKeys);
-         ColumnVector expectedOvfCol = ColumnVector.fromBooleans(expectedOvf)) {
+         ColumnVector expectedOvfCol = ColumnVector.fromLongs(expectedOvf)) {
       assertColumnsAreEqual(expectedKeyCol, results.getColumn(0));
       assertColumnsAreEqual(expectedOvfCol, ovfCol);
       if (expectedSums != null) {
@@ -9471,7 +9471,7 @@ public class TableTest extends CudfTestBase {
       assertEquals(2, sorted.getNumberOfColumns());
       assertEquals(3, sorted.getRowCount());
       assertSumOverflowResult(sorted,
-          new int[]{1, 2, 3}, new long[]{33L, 86L, 93L}, new boolean[]{false, false, false});
+          new int[]{1, 2, 3}, new long[]{33L, 86L, 93L}, new long[]{0L, 0L, 0L});
     }
   }
 
@@ -9484,7 +9484,8 @@ public class TableTest extends CudfTestBase {
          Table results = input.groupBy(0).aggregate(
              GroupByAggregation.sumOverflow().onColumn(1));
          Table sorted = results.orderBy(OrderByArg.asc(0))) {
-      assertSumOverflowResult(sorted, new int[]{1, 2}, null, new boolean[]{true, false});
+      // 2 * Long.MAX_VALUE = 2^64 - 2 wraps once: {sum: -2, overflow: 1}
+      assertSumOverflowResult(sorted, new int[]{1, 2}, new long[]{-2L, 7L}, new long[]{1L, 0L});
     }
   }
 
@@ -9505,7 +9506,7 @@ public class TableTest extends CudfTestBase {
            ColumnVector sumCol = sumChild.copyToColumnVector();
            ColumnVector ovfCol = ovfChild.copyToColumnVector();
            ColumnVector expectedSum = ColumnVector.fromInts(3, 30);
-           ColumnVector expectedOvf = ColumnVector.fromBooleans(false, false)) {
+           ColumnVector expectedOvf = ColumnVector.fromLongs(0L, 0L)) {
         assertEquals(DType.INT32, sumCol.getType());
         assertColumnsAreEqual(expectedSum, sumCol);
         assertColumnsAreEqual(expectedOvf, ovfCol);
@@ -9525,7 +9526,7 @@ public class TableTest extends CudfTestBase {
              GroupByAggregation.median().onColumn(1));
          Table sorted = results.orderBy(OrderByArg.asc(0))) {
       assertSumOverflowResult(sorted,
-          new int[]{1, 2}, new long[]{3L, 7L}, new boolean[]{false, false});
+          new int[]{1, 2}, new long[]{3L, 7L}, new long[]{0L, 0L});
     }
   }
 
@@ -9540,7 +9541,8 @@ public class TableTest extends CudfTestBase {
              GroupByAggregation.sumOverflow().onColumn(1),
              GroupByAggregation.median().onColumn(1));
          Table sorted = results.orderBy(OrderByArg.asc(0))) {
-      assertSumOverflowResult(sorted, new int[]{1, 2}, null, new boolean[]{true, false});
+      // 2 * Long.MAX_VALUE = 2^64 - 2 wraps once: {sum: -2, overflow: 1}
+      assertSumOverflowResult(sorted, new int[]{1, 2}, new long[]{-2L, 7L}, new long[]{1L, 0L});
     }
   }
 
@@ -9570,7 +9572,7 @@ public class TableTest extends CudfTestBase {
            ColumnVector ovfCol = ovfChild.copyToColumnVector();
            ColumnVector expectedKeys = ColumnVector.fromInts(1, 2);
            ColumnVector expectedSum = ColumnVector.decimalFromInts(scale, 300, 450);
-           ColumnVector expectedOvf = ColumnVector.fromBooleans(false, false)) {
+           ColumnVector expectedOvf = ColumnVector.fromLongs(0L, 0L)) {
         assertEquals(DType.DTypeEnum.DECIMAL32, sumCol.getType().getTypeId());
         assertEquals(scale, sumCol.getType().getScale());
         assertColumnsAreEqual(expectedKeys, keyCol);
@@ -9598,7 +9600,7 @@ public class TableTest extends CudfTestBase {
            ColumnVector sumCol = sumChild.copyToColumnVector();
            ColumnVector ovfCol = ovfChild.copyToColumnVector();
            ColumnVector expectedSum = ColumnVector.decimalFromLongs(scale, 40000L, 60000L);
-           ColumnVector expectedOvf = ColumnVector.fromBooleans(false, false)) {
+           ColumnVector expectedOvf = ColumnVector.fromLongs(0L, 0L)) {
         assertEquals(DType.DTypeEnum.DECIMAL64, sumCol.getType().getTypeId());
         assertEquals(scale, sumCol.getType().getScale());
         assertColumnsAreEqual(expectedSum, sumCol);
@@ -9630,7 +9632,7 @@ public class TableTest extends CudfTestBase {
            ColumnVector ovfCol = ovfChild.copyToColumnVector();
            ColumnVector expectedSum = ColumnVector.decimalFromBigInt(scale,
                v1.add(v3), v2.add(v4));
-           ColumnVector expectedOvf = ColumnVector.fromBooleans(false, false)) {
+           ColumnVector expectedOvf = ColumnVector.fromLongs(0L, 0L)) {
         assertEquals(DType.DTypeEnum.DECIMAL128, sumCol.getType().getTypeId());
         assertEquals(scale, sumCol.getType().getScale());
         assertColumnsAreEqual(expectedSum, sumCol);
@@ -9644,8 +9646,8 @@ public class TableTest extends CudfTestBase {
     // Pick a value with at most 38 significant digits (the MathContext cap in
     // Table.TestBuilder.decimal128Column) that still overflows int128_max when
     // summed with itself. 10^38 - 1 is 38 nines; 2 * (10^38 - 1) ~= 2e38 which
-    // exceeds int128_max ~= 1.7e38, so cudf's kernel flags overflow. The sum
-    // value for the overflowed group is unspecified so only the flag is checked.
+    // exceeds int128_max ~= 1.7e38 but not 2^128 ~= 3.4e38, so the sum wraps
+    // exactly once.
     final int scale = 0;
     BigInteger nearMax = BigInteger.TEN.pow(38).subtract(BigInteger.ONE);
     try (Table input = new Table.TestBuilder()
@@ -9662,7 +9664,7 @@ public class TableTest extends CudfTestBase {
       try (ColumnView sumChild = structCol.getChildColumnView(0);
            ColumnView ovfChild = structCol.getChildColumnView(1);
            ColumnVector ovfCol = ovfChild.copyToColumnVector();
-           ColumnVector expectedOvf = ColumnVector.fromBooleans(true, false)) {
+           ColumnVector expectedOvf = ColumnVector.fromLongs(1L, 0L)) {
         assertEquals(DType.DTypeEnum.DECIMAL128, sumChild.getType().getTypeId());
         assertEquals(scale, sumChild.getType().getScale());
         assertColumnsAreEqual(expectedOvf, ovfCol);

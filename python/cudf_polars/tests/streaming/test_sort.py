@@ -129,9 +129,31 @@ def large_sort_cases():
             )
 
 
-def test_sort(df, engine):
-    q = df.sort(by=["y", "z"])
+@pytest.mark.parametrize(
+    "by",
+    [
+        pytest.param(["y", "z"], id="columns"),
+        pytest.param(
+            [pl.when(pl.col("y") > 3).then(pl.col("y") % 3).alias("x"), "z"],
+            id="expression",
+        ),
+    ],
+)
+def test_sort(df, engine, by):
+    q = df.sort(by=by, descending=[True, False], nulls_last=[True, False])
     assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param(pl.col("x").cum_sum().abs(), id="cumulative"),
+        pytest.param(pl.lit(pl.Series([2, 1, 3, 4, 7, 5, 6])), id="literal-series"),
+    ],
+)
+def test_sort_keys_requiring_full_input(df, engine, key):
+    with pytest.raises(NotImplementedError, match="Sort keys require the full input"):
+        df.sort(key).collect(engine=engine)
 
 
 @pytest.mark.parametrize(

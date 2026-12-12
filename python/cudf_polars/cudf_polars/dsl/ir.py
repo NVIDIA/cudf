@@ -4390,13 +4390,16 @@ class MergeSorted(IR):
     """Key that is sorted."""
 
     def __init__(self, schema: Schema, key: str, left: IR, right: IR):
-        # Children must be Sort or Repartition(Sort).
-        # The Repartition(Sort) case happens during fallback.
-        left_sort_child = left if isinstance(left, Sort) else left.children[0]
-        right_sort_child = right if isinstance(right, Sort) else right.children[0]
-        assert isinstance(left_sort_child, Sort)
-        assert isinstance(right_sort_child, Sort)
-        assert left_sort_child.order == right_sort_child.order
+        def sort_input(child: IR) -> Sort:
+            # Streaming fallback can wrap a sort in a Repartition. A Projection
+            # between them drops temporary sort keys after the sort.
+            node = child if isinstance(child, Sort) else child.children[0]
+            if isinstance(node, Projection):
+                (node,) = node.children
+            assert isinstance(node, Sort)
+            return node
+
+        assert sort_input(left).order == sort_input(right).order
         assert len(left.schema.keys()) <= len(right.schema.keys())
         self.schema = schema
         self.key = key

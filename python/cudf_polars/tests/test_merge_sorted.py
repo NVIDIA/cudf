@@ -14,7 +14,14 @@ from cudf_polars.testing.engine_utils import is_streaming_engine
 
 
 @pytest.mark.parametrize("descending", [True, False])
-def test_merge_sorted_without_nulls(engine: pl.GPUEngine, descending, request):
+@pytest.mark.parametrize(
+    "by",
+    [
+        pytest.param(["age"], id="column"),
+        pytest.param(["age", pl.col("height").abs()], id="expression"),
+    ],
+)
+def test_merge_sorted_without_nulls(engine: pl.GPUEngine, descending, by, request):
     request.applymarker(
         pytest.mark.xfail(
             not is_streaming_engine(engine) and descending,
@@ -23,14 +30,14 @@ def test_merge_sorted_without_nulls(engine: pl.GPUEngine, descending, request):
     )
     df0 = pl.LazyFrame(
         {"name": ["steve", "elise", "bob"], "age": [42, 44, 18], "height": [5, 6, 5]}
-    ).sort("age", descending=descending)
+    ).sort(by, descending=descending)
     df1 = pl.LazyFrame(
         {
             "name": ["anna", "megan", "steve", "thomas"],
             "age": [21, 33, 42, 20],
             "height": [5, 5, 5, 5],
         }
-    ).sort("age", descending=descending)
+    ).sort(by, descending=descending)
     q = df0.merge_sorted(df1, key="age")
     assert_gpu_result_equal(q, engine=engine)
 

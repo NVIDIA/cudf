@@ -1252,8 +1252,33 @@ def test_scan_parquet_nested_narrow_decimal(engine: pl.GPUEngine, tmp_path):
 
 
 def test_scan_csv_quote_char_none(engine: pl.GPUEngine, tmp_path):
-    (tmp_path / "test.csv").write_text('a,b\n1,"x"\n')
+    (tmp_path / "test.csv").write_text('a,b\n1,"x"\n2,""\n')
     q = pl.scan_csv(tmp_path / "test.csv", quote_char=None)
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize("null_values", [None, "NA", "", ["", "NA"], '""'])
+def test_scan_csv_quoted_empty_string(
+    engine: pl.GPUEngine,
+    tmp_path: Path,
+    null_values: str | list[str] | None,
+) -> None:
+    path = tmp_path / "test.csv"
+    path.write_text('s,n\n"",1\n,\n"NA",""\nNA,2\n"""",3\n')
+    q = pl.scan_csv(
+        path,
+        schema={"s": pl.String, "n": pl.Int64},
+        null_values=null_values,
+    )
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_scan_csv_quoted_empty_string_single_quote(
+    engine: pl.GPUEngine, tmp_path: Path
+) -> None:
+    path = tmp_path / "test.csv"
+    path.write_text("s,t\n'',\n,\"\"\n")
+    q = pl.scan_csv(path, quote_char="'")
     assert_gpu_result_equal(q, engine=engine)
 
 

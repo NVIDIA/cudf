@@ -164,6 +164,10 @@ __device__ __inline__ bool is_floatingpoint(long len,
 __device__ __inline__ cuda::std::optional<cuda::std::pair<char const*, char const*>>
 quoted_field_content(char const* begin, char const* end, parse_options_view const& opts)
 {
+  if (opts.quotechar == '\0') { return cuda::std::nullopt; }
+  if (end - begin >= 2 and *begin == opts.quotechar and *(end - 1) == opts.quotechar) {
+    return cuda::std::pair{begin + 1, end - 1};
+  }
   auto const trimmed = trim_whitespaces(begin, end);
   if ((opts.detect_whitespace_around_quotes or trimmed.first == begin) and
       trimmed.second - trimmed.first >= 2 and *trimmed.first == opts.quotechar and
@@ -171,6 +175,23 @@ quoted_field_content(char const* begin, char const* end, parse_options_view cons
     return cuda::std::pair{trimmed.first + 1, trimmed.second - 1};
   }
   return cuda::std::nullopt;
+}
+
+// Returns whether a field matches a configured NA value, optionally preserving quoted empty fields.
+__device__ __inline__ bool is_na_field(
+  char const* field_start,
+  char const* field_end,
+  cuda::std::optional<cuda::std::pair<char const*, char const*>> const& quoted,
+  parse_options_view const& opts,
+  bool allow_empty_quoted_string)
+{
+  if (quoted.has_value()) {
+    auto const token_len = static_cast<size_t>(quoted->second - quoted->first);
+    if (allow_empty_quoted_string && token_len == 0) { return false; }
+    if (serialized_trie_contains(opts.trie_na, {quoted->first, token_len})) { return true; }
+  }
+  auto const field_len = static_cast<size_t>(field_end - field_start);
+  return serialized_trie_contains(opts.trie_na, {field_start, field_len});
 }
 
 /*
@@ -221,18 +242,20 @@ CUDF_KERNEL void __launch_bounds__(csvparse_block_dim)
 
     // Checking if this is a column that the user wants --- user can filter columns
     if (column_flags[col] & column_parse::inferred) {
-      // points to last character in the field
-      auto const field_len = static_cast<size_t>(next_delimiter - field_start);
       auto const quoted    = quoted_field_content(field_start, next_delimiter, opts);
       auto const token     = quoted.value_or(cuda::std::pair{field_start, next_delimiter});
       auto const token_len = static_cast<size_t>(token.second - token.first);
-      if (serialized_trie_contains(opts.trie_na, {field_start, field_len}) ||
-          serialized_trie_contains(opts.trie_na, {token.first, token_len})) {
+      if (is_na_field(
+            field_start, next_delimiter, quoted, opts, !opts.empty_quoted_strings_as_null)) {
         atomicAdd(&d_column_data[actual_col].null_count, 1);
+      } else if (!opts.empty_quoted_strings_as_null && quoted.has_value() && token_len == 0) {
+        cuda::atomic_ref<cudf::size_type, cuda::thread_scope_device> ref{
+          d_column_data[actual_col].string_count};
+        ref.fetch_add(1, cuda::memory_order_relaxed);
       } else if (serialized_trie_contains(opts.trie_true, {token.first, token_len}) ||
                  serialized_trie_contains(opts.trie_false, {token.first, token_len})) {
         atomicAdd(&d_column_data[actual_col].bool_count, 1);
-      } else if (cudf::io::is_infinity(token.first, token.second)) {
+      } else if (token_len > 0 && cudf::io::is_infinity(token.first, token.second)) {
         atomicAdd(&d_column_data[actual_col].float_count, 1);
       } else {
         long count_number    = 0;
@@ -383,13 +406,13 @@ CUDF_KERNEL void __launch_bounds__(csvparse_block_dim)
 
     if (column_flags[col] & column_parse::enabled) {
       // Check for NA values in the same way as type inference
-      auto const token = quoted_field_content(field_start, next_delimiter, options)
-                           .value_or(cuda::std::pair{field_start, next_delimiter});
+      auto const quoted    = quoted_field_content(field_start, next_delimiter, options);
+      auto const token     = quoted.value_or(cuda::std::pair{field_start, next_delimiter});
       auto const token_len = static_cast<size_t>(token.second - token.first);
+      auto const allow_empty_quoted_string =
+        !options.empty_quoted_strings_as_null && dtypes[actual_col].id() == cudf::type_id::STRING;
       auto const is_valid =
-        !serialized_trie_contains(
-          options.trie_na, {field_start, static_cast<size_t>(next_delimiter - field_start)}) &&
-        !serialized_trie_contains(options.trie_na, {token.first, token_len});
+        !is_na_field(field_start, next_delimiter, quoted, options, allow_empty_quoted_string);
 
       // Modify field_start & end to ignore whitespace and quotechars
       auto field_end = next_delimiter;
@@ -408,18 +431,18 @@ CUDF_KERNEL void __launch_bounds__(csvparse_block_dim)
         if (dtypes[actual_col].id() == cudf::type_id::STRING) {
           auto end        = next_delimiter;
           bool was_quoted = false;
-          if (not options.keepquotes) {
-            if (not options.detect_whitespace_around_quotes) {
-              if ((*field_start == options.quotechar) && (*(end - 1) == options.quotechar)) {
-                ++field_start;
-                --end;
-                was_quoted = true;
-              }
-            } else {
+          if (not options.keepquotes && options.quotechar != '\0') {
+            if (end - field_start >= 2 && *field_start == options.quotechar &&
+                *(end - 1) == options.quotechar) {
+              ++field_start;
+              --end;
+              was_quoted = true;
+            } else if (options.detect_whitespace_around_quotes) {
               // If the string is quoted, whitespace around the quotes get removed as well
               auto const trimmed_field = trim_whitespaces(field_start, end);
-              if ((*trimmed_field.first == options.quotechar) &&
-                  (*(trimmed_field.second - 1) == options.quotechar)) {
+              if (trimmed_field.second - trimmed_field.first >= 2 &&
+                  *trimmed_field.first == options.quotechar &&
+                  *(trimmed_field.second - 1) == options.quotechar) {
                 field_start = trimmed_field.first + 1;
                 end         = trimmed_field.second - 1;
                 was_quoted  = true;

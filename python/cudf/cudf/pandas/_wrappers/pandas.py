@@ -47,11 +47,13 @@ from ..fast_slow_proxy import (
     _DELETE,
     _fast_slow_function_call,
     _FastSlowAttribute,
+    _FinalProxy,
     _FunctionProxy,
     _maybe_wrap_result,
     _setattr_fsproxy_no_mirror,
     _State,
     _Unusable,
+    call_operator,
     is_proxy_object,
     make_final_proxy_type as _make_final_proxy_type,
     make_intermediate_proxy_type as _make_intermediate_proxy_type,
@@ -302,6 +304,13 @@ def _ExcelWriter__init__(self, *args, **kwargs):
     pass
 
 
+def _groupby_fast_rejection(*args, **kwargs):
+    # cuDF rejects explicit observed=False regardless of the grouping keys or data.
+    if kwargs.get("observed") is False:
+        return "observed parameter is not yet implemented"
+    return None
+
+
 DataFrame = make_final_proxy_type(
     "DataFrame",
     cudf.DataFrame,
@@ -309,6 +318,9 @@ DataFrame = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=cudf.from_pandas,
     additional_attributes={
+        "groupby": _FastSlowAttribute(
+            "groupby", fast_rejection=_groupby_fast_rejection
+        ),
         "__array__": array_method,
         "__dir__": _DataFrame__dir__,
         "__arrow_c_stream__": _FastSlowAttribute("__arrow_c_stream__"),
@@ -403,6 +415,9 @@ Series = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=_slow_to_fast_series,
     additional_attributes={
+        "groupby": _FastSlowAttribute(
+            "groupby", fast_rejection=_groupby_fast_rejection
+        ),
         "__array__": array_method,
         "__array_function__": array_function_method,
         "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),
@@ -1743,6 +1758,59 @@ def _assert_equal_fast(fast_function, left, right, *args, **kwargs):
     return fast_function(left, right, *args, **kwargs)
 
 
+def _resident_assertion_axes_match(left, right):
+    if type(left) is not type(right):
+        return False
+    if type(left) in (pd.DataFrame, pd.Series):
+        if not (
+            left.flags.allows_duplicate_labels
+            and right.flags.allows_duplicate_labels
+        ):
+            return False
+        left_axes, right_axes = left.axes, right.axes
+    else:
+        left_axes, right_axes = (left,), (right,)
+    # Differing dtypes, hierarchical axes, and duplicate labels can be
+    # normalized or rejected when the regular comparison tries cuDF.
+    try:
+        return all(
+            type(laxis) is type(raxis)
+            and type(laxis) in (pd.Index, pd.RangeIndex)
+            and laxis.dtype == raxis.dtype
+            and laxis.is_unique
+            and raxis.is_unique
+            for laxis, raxis in zip(left_axes, right_axes, strict=True)
+        )
+    except TypeError:
+        # Checking uniqueness requires hashable labels.
+        return False
+
+
+class _AssertionProxy(_FunctionProxy):
+    def __call__(self, *args, **kwargs):
+        left = args[0] if args else kwargs.get("left")
+        right = args[1] if len(args) > 1 else kwargs.get("right")
+        if (
+            issubclass(type(left), _FinalProxy)
+            and issubclass(type(right), _FinalProxy)
+            and left._fsproxy_state is _State.SLOW
+            and right._fsproxy_state is _State.SLOW
+            and _resident_assertion_axes_match(
+                left._fsproxy_wrapped, right._fsproxy_wrapped
+            )
+        ):
+            # A read-only assertion can compare resident pandas objects
+            # without uploading either operand.
+            return _fast_slow_function_call(
+                call_operator,
+                self,
+                args,
+                kwargs,
+                _fast_rejection_reason="Both assertion operands are pandas-resident",
+            )[0]
+        return super().__call__(*args, **kwargs)
+
+
 for _assertion_name in (
     "assert_frame_equal",
     "assert_index_equal",
@@ -1753,7 +1821,7 @@ for _assertion_name in (
         _assert_equal_fast, getattr(cudf_testing, _assertion_name)
     )
     register_proxy_func(_slow_assertion)(
-        _FunctionProxy(_fast_assertion, _slow_assertion)
+        _AssertionProxy(_fast_assertion, _slow_assertion)
     )
 
 

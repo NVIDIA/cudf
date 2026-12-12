@@ -7641,3 +7641,63 @@ def test_pyarrow_replace_preserves_surviving_partition_layout(
     )
     assert list(recovered.index) == [10, 12, 14]
     assert recovered["v"].tolist() == [1, 2, 3]
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("replace_at", ["after_footer", "after_data"])
+def test_parquet_range_window_uses_open_files(
+    tmp_path, monkeypatch, low_memory, replace_at
+):
+    import pylibcudf as plc
+
+    frames = [
+        pd.DataFrame({"v": [1, 2, 3]}, index=pd.RangeIndex(10, 16, 2)),
+        pd.DataFrame({"v": [4, 5]}, index=pd.RangeIndex(30, 26, -2)),
+    ]
+    files = []
+    for i, frame in enumerate(frames):
+        cudf.from_pandas(frame).to_parquet(
+            tmp_path, engine="pyarrow", basename_template=f"{i}-{{i}}.parquet"
+        )
+        files.append(tmp_path / f"{i}-0.parquet")
+    replacement = tmp_path / "next.parquet"
+    pd.DataFrame({"v": [100, 200]}).to_parquet(replacement)
+    module, name = (
+        (plc.io.parquet_metadata, "read_parquet_footers")
+        if replace_at == "after_footer"
+        else (cudf.io.parquet, "_process_metadata")
+    )
+    original = getattr(module, name)
+
+    def replace(*args, **kwargs):
+        if replace_at == "after_data":
+            replacement.replace(files[0])
+        result = original(*args, **kwargs)
+        if replace_at == "after_footer":
+            replacement.replace(files[0])
+        return result
+
+    monkeypatch.setattr(module, name, replace)
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(files, skip_rows=2, nrows=2)
+    assert not replacement.exists()
+    pd.testing.assert_frame_equal(
+        result.to_pandas(), pd.concat(frames).iloc[2:4]
+    )
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("selection", [{"nrows": 0}, {"row_groups": [[]]}])
+def test_parquet_named_empty_fragment_projection(
+    tmp_path, low_memory, selection
+):
+    frame = pd.DataFrame(
+        {"v": [1, 2, 3]}, index=pd.RangeIndex(10, 16, 2, name="rows")
+    )
+    cudf.from_pandas(frame).to_parquet(
+        tmp_path, engine="pyarrow", basename_template="a-{i}.parquet"
+    )
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(tmp_path, columns=[], **selection)
+    assert result.shape == (0, 0)
+    assert result.index.name == "rows"

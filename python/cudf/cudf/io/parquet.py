@@ -1450,11 +1450,18 @@ def _read_parquet(
         if skip_rows is None:
             skip_rows = 0
         empty_columns = columns is not None and len(columns) == 0
+        source = plc.io.SourceInfo(filepaths_or_buffers)
+        footers = None
+        if filters is None and (
+            row_groups is not None or skip_rows or nrows >= 0 or empty_columns
+        ):
+            # Read metadata and payload from the same opened objects. An atomic
+            # replacement of a path must not change the labels on returned rows.
+            source = plc.io.parquet._OpenedParquetSources(source)
+            footers = plc.io.parquet_metadata.read_parquet_footers(source)
         if get_option("io.parquet.low_memory"):
             options = (
-                plc.io.parquet.ParquetReaderOptions.builder(
-                    plc.io.SourceInfo(filepaths_or_buffers)
-                )
+                plc.io.parquet.ParquetReaderOptions.builder(source)
                 .use_pandas_metadata(use_pandas_metadata)
                 .allow_mismatched_pq_schemas(allow_mismatched_pq_schemas)
                 .ignore_missing_columns(ignore_missing_columns)
@@ -1474,6 +1481,7 @@ def _read_parquet(
 
             reader = plc.io.parquet.ChunkedParquetReader(
                 options,
+                parquet_metadatas=footers,
                 chunk_read_limit=kwargs.get("_chunk_read_limit", 0),
                 pass_read_limit=kwargs.get("_pass_read_limit", 1024000000),
             )
@@ -1520,7 +1528,7 @@ def _read_parquet(
                 per_file_user_data,
                 rows_per_file,
                 row_groups,
-                filepaths_or_buffers,
+                footers,
                 use_pandas_metadata,
                 filtered=filters is not None,
                 empty_columns=empty_columns,
@@ -1529,9 +1537,7 @@ def _read_parquet(
             )
         else:
             options = (
-                plc.io.parquet.ParquetReaderOptions.builder(
-                    plc.io.SourceInfo(filepaths_or_buffers)
-                )
+                plc.io.parquet.ParquetReaderOptions.builder(source)
                 .use_pandas_metadata(use_pandas_metadata)
                 .allow_mismatched_pq_schemas(allow_mismatched_pq_schemas)
                 .ignore_missing_columns(ignore_missing_columns)
@@ -1549,7 +1555,9 @@ def _read_parquet(
             if filters is not None:
                 options.set_filter(filters)
 
-            tbl_w_meta = plc.io.parquet.read_parquet(options)
+            tbl_w_meta = plc.io.parquet.read_parquet(
+                options, parquet_metadatas=footers
+            )
             df = DataFrame.from_pylibcudf(tbl_w_meta)
             return _process_metadata(
                 df,
@@ -1557,7 +1565,7 @@ def _read_parquet(
                 tbl_w_meta.per_file_user_data,
                 tbl_w_meta.num_rows_per_source,
                 row_groups,
-                filepaths_or_buffers,
+                footers,
                 use_pandas_metadata,
                 filtered=filters is not None,
                 empty_columns=empty_columns,
@@ -3236,30 +3244,10 @@ def _get_stat_freq(
     return result
 
 
-def _num_rows(
-    filepaths_or_buffers, row_groups, skip_rows: int, nrows: int
-) -> int:
-    metadata = plc.io.parquet_metadata.read_parquet_metadata(
-        plc.io.SourceInfo(filepaths_or_buffers)
-    )
-    if row_groups is not None:
-        row_group_rows = metadata.rowgroup_metadata()
-        file_offsets = itertools.accumulate(
-            metadata.num_rowgroups_per_file(), initial=0
-        )
-        return sum(
-            row_group_rows[offset + row_group]["num_rows"]
-            for offset, groups in zip(file_offsets, row_groups, strict=False)
-            for row_group in groups
-        )
-    num_rows = max(metadata.num_rows() - skip_rows, 0)
-    return num_rows if nrows < 0 else min(num_rows, nrows)
-
-
 def _parquet_file_ranges(
-    descriptors, sources, rows_per_file, fragment_scopes, *, row_groups=False
+    descriptors, rows_per_file, fragment_scopes, *, row_groups=False
 ):
-    if len(descriptors) != len(sources):
+    if len(descriptors) != len(rows_per_file):
         return None
     use_descriptor = [
         scoped or d["start"] != 0 or d["step"] != 1 or d["name"] is not None
@@ -3268,16 +3256,6 @@ def _parquet_file_ranges(
     if not any(use_descriptor):
         return None
 
-    if rows_per_file is None or len(rows_per_file) != len(descriptors):
-        # Partial reads report only selected rows; empty projections report none.
-        metadata = plc.io.parquet_metadata.read_parquet_metadata(
-            plc.io.SourceInfo(sources)
-        )
-        groups = iter(metadata.rowgroup_metadata())
-        rows_per_file = [
-            sum(g["num_rows"] for g in itertools.islice(groups, n))
-            for n in metadata.num_rowgroups_per_file()
-        ]
     ranges = []
     offset = 0
     for descriptor, num_rows, described in zip(
@@ -3324,7 +3302,7 @@ def _process_metadata(
     per_file_user_data: list,
     rows_per_file: list[int],
     row_groups,
-    filepaths_or_buffers,
+    footers,
     use_pandas_metadata: bool,
     *,
     filtered: bool,
@@ -3408,7 +3386,11 @@ def _process_metadata(
     ):
         index_col = None
 
-    # Set the index column
+    # The native reader already reports complete per-file counts for a full
+    # read. For windows and projections, use the footers passed to that reader.
+    if footers is not None:
+        rows_per_file = [footer.num_rows for footer in footers]
+    idx = None
     if index_col is not None and len(index_col) > 0:
         if is_range_index:
             # Filters can change the row count independently of the stored range.
@@ -3423,30 +3405,19 @@ def _process_metadata(
                 len(per_file_user_data) > 1 or any(fragment_scopes)
             )
             if row_groups is not None:
-                import pyarrow.parquet as pq
-
-                per_file_metadata = [
-                    pq.read_metadata(
-                        # Pyarrow cannot read directly from bytes
-                        io.BytesIO(s) if isinstance(s, bytes) else s
-                    )
-                    for s in filepaths_or_buffers
-                ]
-
                 if combine_ranges:
                     file_ranges = _parquet_file_ranges(
                         range_descriptors,
-                        filepaths_or_buffers,
-                        [meta.num_rows for meta in per_file_metadata],
+                        rows_per_file,
                         fragment_scopes,
                         row_groups=True,
                     )
                 filtered_idx = []
-                for i, file_meta in enumerate(per_file_metadata):
+                for i, footer in enumerate(footers):
                     row_groups_i = []
                     start = 0
-                    for row_group in range(file_meta.num_row_groups):
-                        stop = start + file_meta.row_group(row_group).num_rows
+                    for count in footer.row_group_num_rows:
+                        stop = start + count
                         row_groups_i.append((start, stop))
                         start = stop
 
@@ -3474,21 +3445,18 @@ def _process_metadata(
                 if combine_ranges or len(per_file_user_data) == 1:
                     file_ranges = _parquet_file_ranges(
                         range_descriptors,
-                        filepaths_or_buffers,
-                        None
-                        if skip_rows or nrows >= 0 or not any(rows_per_file)
-                        else rows_per_file,
+                        rows_per_file,
                         fragment_scopes,
                     )
-                if file_ranges is None:
-                    idx = RangeIndex(skip_rows, skip_rows + len(df))
-                else:
+                if file_ranges is not None:
                     idx = _slice_parquet_ranges(file_ranges, skip_rows, nrows)
+                elif not empty_columns:
+                    idx = RangeIndex(skip_rows, skip_rows + len(df))
             else:
                 # An empty projection has no data column to verify the range
                 # against. Use the fragment footer before applying the window.
                 if meta is not None and meta["columns"]:
-                    num_rows = _num_rows(filepaths_or_buffers, None, 0, -1)
+                    num_rows = sum(rows_per_file)
                 else:
                     # Older zero-field files store their row count only here.
                     descriptor = range_descriptors[0]
@@ -3501,7 +3469,6 @@ def _process_metadata(
                     )
                 file_ranges = _parquet_file_ranges(
                     range_descriptors,
-                    filepaths_or_buffers,
                     [num_rows],
                     fragment_scopes,
                 )
@@ -3509,7 +3476,6 @@ def _process_metadata(
                     file_ranges or [RangeIndex(num_rows)], skip_rows, nrows
                 )
 
-            df.index = idx
         elif set(index_col).issubset(names):
             index_data = df[index_col]
             actual_index_names = iter(index_col_names.values())
@@ -3523,15 +3489,23 @@ def _process_metadata(
                 )
             for name in dict.fromkeys(index_col):
                 df._drop_column(name)
-            df.index = idx
         else:
             if use_pandas_metadata:
                 df.index.names = index_col
 
-    if recover_empty_rows and len(df.index) == 0:
-        df.index = RangeIndex(
-            _num_rows(filepaths_or_buffers, row_groups, skip_rows, nrows)
-        )
+    if idx is not None:
+        df.index = idx
+    elif recover_empty_rows and len(df.index) == 0:
+        if row_groups is not None:
+            count = 0
+            for footer, selected in zip(footers, row_groups, strict=True):
+                sizes = footer.row_group_num_rows
+                count += sum(sizes[group] for group in selected)
+        else:
+            count = max(sum(rows_per_file) - skip_rows, 0)
+            if nrows >= 0:
+                count = min(count, nrows)
+        df.index = RangeIndex(count)
 
     if df._num_columns == 0 and column_index_type is not None:
         df._data.label_dtype = column_index_type

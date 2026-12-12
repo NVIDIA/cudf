@@ -848,7 +848,9 @@ class MultiIndex(Index):
                         type(key) is int
                         and isinstance(col.dtype, np.dtype)
                         and col.dtype.kind == "i"
-                        and np.iinfo(col.dtype).min <= key <= np.iinfo(col.dtype).max
+                        and np.iinfo(col.dtype).min
+                        <= key
+                        <= np.iinfo(col.dtype).max
                     )
                 )
                 for key, col in zip(row_tuple, columns, strict=True)
@@ -857,7 +859,9 @@ class MultiIndex(Index):
                 # ordering metadata. A mask preserves source order.
                 mask = None
                 for key, col in zip(row_tuple, columns, strict=True):
-                    matches = as_column(key, dtype=col.dtype, length=1).contains(col)
+                    matches = as_column(
+                        key, dtype=col.dtype, length=1
+                    ).contains(col)
                     mask = matches if mask is None else mask & matches
                 indices = (
                     ColumnBase.from_range(range(max_length))

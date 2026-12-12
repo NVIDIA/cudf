@@ -43,6 +43,10 @@ run_example ./hybrid_scan_multifile_two_step example.parquet 4 2 string_col 0000
 run_example ./hybrid_scan_multifile_two_step example.parquet 4 2 string_col 0000001 HOST_BUFFER 1
 popd || exit
 
+pushd neighbor_list || exit
+run_example ./neighbor_list --input particles.parquet --iterations 1
+popd || exit
+
 pushd nested_types || exit
 run_example ./deduplication
 popd || exit

@@ -23,6 +23,8 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/dictionary/dictionary_column_view.hpp>
+#include <cudf/dictionary/encode.hpp>
 #include <cudf/io/experimental/parquet_footer.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/io/parquet_metadata.hpp>
@@ -7906,62 +7908,73 @@ TEST_F(ParquetReaderTest, InvalidFooterMagic)
 
 TEST_F(ParquetReaderTest, CorruptPlainStringLengthThrows)
 {
-  // Cover a partial window, the sequential scan (>64-byte average), and a full-window refill.
-  // In the last case, the corrupt prefix is beyond the first 1 KiB of a >2 KiB page.
-  for (auto const& [num_rows, string_length, target_row] :
-       std::array<std::array<cudf::size_type, 3>, 3>{{{4, 17, 2}, {4, 256, 2}, {128, 17, 64}}}) {
-    SCOPED_TRACE(num_rows);
-    SCOPED_TRACE(string_length);
+  namespace pq = cudf::io::parquet;
+  // Put a bad prefix in a partial window, in a later window, and on the long-string path.
+  for (auto const& [rows, length, target] :
+       std::array<std::array<int32_t, 3>, 3>{{{4, 17, 2}, {2'000, 32, 1'500}, {200, 300, 100}}}) {
+    SCOPED_TRACE(rows);
     std::vector<std::string> values;
-    for (cudf::size_type row = 0; row < num_rows; ++row) {
-      auto value = "unique_string_" + std::to_string(row);
-      value.resize(string_length, 'x');
-      values.push_back(value);
+    std::vector<uint8_t> plain;
+    std::vector<uint8_t> indices{16};  // Each RLE value is a 16-bit dictionary index.
+    for (int32_t row = 0; row < rows; ++row) {
+      auto& value = values.emplace_back(std::to_string(row));
+      value.resize(length, 'x');
+      auto const pos = plain.size();
+      plain.resize(pos + sizeof(length));
+      std::memcpy(plain.data() + pos, &length, sizeof(length));
+      plain.insert(plain.end(), value.begin(), value.end());
+      indices.insert(indices.end(), {2, static_cast<uint8_t>(row), static_cast<uint8_t>(row >> 8)});
     }
-    cudf::test::strings_column_wrapper const col(values.begin(), values.end());
-    auto const expected = table_view{{col}};
-
-    std::vector<char> buffer;
-    cudf::io::parquet_writer_options out_opts =
-      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
-        .compression(cudf::io::compression_type::NONE)
-        .dictionary_policy(cudf::io::dictionary_policy::NEVER)
-        .row_group_size_rows(num_rows)
-        .max_page_size_rows(num_rows)
-        .max_page_fragment_size(num_rows);
-    cudf::io::write_parquet(out_opts);
-
-    // PLAIN BYTE_ARRAY layout is [4-byte little-endian length][string bytes]... So the 4 bytes
-    // immediately preceding a known string value are that value's length prefix. Locate the target
-    // string's bytes, then step back sizeof(int32_t) to land on its length prefix.
-    auto const& target = values[target_row];
-    auto const it      = std::search(buffer.begin(), buffer.end(), target.begin(), target.end());
-    ASSERT_NE(it, buffer.end());
-    auto const length_pos =
-      static_cast<size_t>(std::distance(buffer.begin(), it) - sizeof(int32_t));
-
-    // Sanity check that we found the length prefix: it should hold the real string length.
-    int32_t orig_len{};
-    std::memcpy(&orig_len, buffer.data() + length_pos, sizeof(orig_len));
-    ASSERT_EQ(orig_len, static_cast<int32_t>(target.size()));
-
-    auto const read_opts = cudf::io::parquet_reader_options::builder(
-                             cudf::io::source_info{cudf::host_span{
-                               reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}})
-                             .build();
-    CUDF_TEST_EXPECT_TABLES_EQUAL(expected, cudf::io::read_parquet(read_opts).tbl->view());
-
-    // Overwrite the length prefix with a value that runs past the end of the page. This mimics the
-    // real-world corruption where a stray byte shifts the length window, producing a bogus length.
-    // The offset preprocessor detects `string_offset + len > dict_size` and must raise
-    // decode_error::STRING_DATA_OVERRUN rather than truncating and back-filling empty strings.
-    for (int32_t const bad_len : {1'000'000,
+    cudf::test::strings_column_wrapper const expected(values.begin(), values.end());
+    auto const target_pos = target * (sizeof(length) + length);
+    for (auto const dict : {false, true}) {
+      SCOPED_TRACE(dict);
+      auto const make_file = [&] {
+        return dict ? wrap_single_page_parquet(indices,
+                                               rows,
+                                               pq::Type::BYTE_ARRAY,
+                                               pq::Encoding::RLE_DICTIONARY,
+                                               true,
+                                               plain,
+                                               rows)
+                    : wrap_single_page_parquet(
+                        plain, rows, pq::Type::BYTE_ARRAY, pq::Encoding::PLAIN, true);
+      };
+      std::memcpy(plain.data() + target_pos, &length, sizeof(length));
+      auto const good           = make_file();
+      auto const expected_error = dict ? "dictionary index construction failed with code(s) 0x1"
+                                       : "string offset preprocess failed with code(s) 0x1000";
+      for (bool const dict_output : {false, true}) {
+        if (dict_output && !dict) { continue; }
+        SCOPED_TRACE(dict_output);
+        auto good_opts = delta_fixture_reader_options(good, 0, std::nullopt);
+        good_opts.enable_output_dict_columns(dict_output);
+        auto const result = cudf::io::read_parquet(good_opts);
+        auto const col    = result.tbl->view().column(0);
+        if (dict_output) {
+          auto const decoded = cudf::dictionary::decode(cudf::dictionary_column_view{col});
+          CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, decoded->view());
+        } else {
+          CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, col);
+        }
+        for (int32_t const bad : {1'000'000,
                                   -1,
                                   std::numeric_limits<int32_t>::min(),
                                   std::numeric_limits<int32_t>::max()}) {
-      SCOPED_TRACE(bad_len);
-      std::memcpy(buffer.data() + length_pos, &bad_len, sizeof(bad_len));
-      EXPECT_THROW(cudf::io::read_parquet(read_opts), cudf::logic_error);
+          SCOPED_TRACE(bad);
+          std::memcpy(plain.data() + target_pos, &bad, sizeof(bad));
+          auto const file = make_file();
+          auto opts       = delta_fixture_reader_options(file, 0, std::nullopt);
+          opts.enable_output_dict_columns(dict_output);
+          try {
+            cudf::io::read_parquet(opts);
+            FAIL() << "Expected a malformed string length to throw";
+          } catch (cudf::logic_error const& error) {
+            EXPECT_NE(std::string_view{error.what()}.find(expected_error), std::string_view::npos)
+              << error.what();
+          }
+        }
+      }
     }
   }
 }

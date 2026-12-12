@@ -43,6 +43,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <iterator>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -181,10 +182,12 @@ void validate_requests(host_span<streaming_aggregation_request const> requests)
 // Group streaming requests by `column_index` so multiple aggregations on the same
 // column become a single `aggregation_request{values, [aggs...]}`.  `extract_single_pass_aggs`
 // then dedups repeated simple kinds within the group (e.g. SUM and MEAN both want SUM).
-std::vector<aggregation_request> build_aggregation_requests(
+// Also returns the `column_index` of each group.
+std::pair<std::vector<aggregation_request>, std::vector<size_type>> build_aggregation_requests(
   host_span<streaming_aggregation_request const> requests, table_view const& data)
 {
   std::vector<aggregation_request> result;
+  std::vector<size_type> column_indices;
   std::unordered_map<size_type, size_type> col_to_idx;
   col_to_idx.reserve(requests.size());
   for (auto const& req : requests) {
@@ -197,11 +200,12 @@ std::vector<aggregation_request> build_aggregation_requests(
       ar.values = data.column(req.column_index);
       ar.aggregations.push_back(std::move(cloned));
       result.push_back(std::move(ar));
+      column_indices.push_back(req.column_index);
     } else {
       result[it->second].aggregations.push_back(std::move(cloned));
     }
   }
-  return result;
+  return {std::move(result), std::move(column_indices)};
 }
 
 }  // namespace
@@ -247,16 +251,33 @@ void streaming_groupby::impl::initialize(table_view const& data,
   }
   _empty_key_schema = std::make_unique<table>(std::move(empty_key_cols));
 
-  auto agg_requests = build_aggregation_requests(_requests_clone, data);
+  auto const [agg_requests, request_columns] = build_aggregation_requests(_requests_clone, data);
 
-  auto [values_view, agg_kinds_hv, agg_objects, is_intermediate, has_compound] =
-    detail::hash::extract_single_pass_aggs(
-      agg_requests, stream, detail::hash::aggregation_mode::STREAMING_ATOMIC);
+  // Extract one group at a time to bind each aggregation to the position of its column. Two
+  // positions can hold the same view in this batch and different columns in a later batch.
+  std::vector<size_type> value_col_indices;
+  std::vector<aggregation::Kind> agg_kinds;
+  std::vector<std::unique_ptr<aggregation>> agg_objects;
+  std::vector<int8_t> is_agg_intermediate;
+  bool has_compound_aggs = false;
+  for (std::size_t i = 0; i < agg_requests.size(); ++i) {
+    auto [values, kinds, objects, is_intermediate, has_compound] =
+      detail::hash::extract_single_pass_aggs(
+        std::span{&agg_requests[i], 1}, stream, detail::hash::aggregation_mode::STREAMING_ATOMIC);
+    value_col_indices.insert(value_col_indices.end(), values.num_columns(), request_columns[i]);
+    agg_kinds.insert(agg_kinds.end(), kinds.begin(), kinds.end());
+    std::ranges::move(objects, std::back_inserter(agg_objects));
+    is_agg_intermediate.insert(
+      is_agg_intermediate.end(), is_intermediate.begin(), is_intermediate.end());
+    has_compound_aggs = has_compound_aggs || has_compound;
+  }
+  auto const values_view = data.select(value_col_indices);
 
-  _agg_kinds.assign(agg_kinds_hv.begin(), agg_kinds_hv.end());
+  _agg_kinds           = std::move(agg_kinds);
   _agg_objects         = std::move(agg_objects);
-  _is_agg_intermediate = std::move(is_intermediate);
-  _has_compound_aggs   = has_compound;
+  _is_agg_intermediate = std::move(is_agg_intermediate);
+  _has_compound_aggs   = has_compound_aggs;
+  _value_col_indices   = std::move(value_col_indices);
 
   // Reject aggregation kinds that are unsupported in streaming after decomposition.
   for (auto k : _agg_kinds) {
@@ -296,23 +317,8 @@ void streaming_groupby::impl::initialize(table_view const& data,
   _d_agg_kinds = std::make_unique<cuda::device_buffer<aggregation::Kind>>(
     cudf::detail::make_device_buffer_async(_agg_kinds, stream, mr));
 
-  // Map each column in `values_view` back to its index in `data`.
-  _value_col_indices.reserve(values_view.num_columns());
-  for (size_type i = 0; i < values_view.num_columns(); ++i) {
-    auto const& col = values_view.column(i);
-    bool found      = false;
-    for (size_type c = 0; c < data.num_columns(); ++c) {
-      if (cudf::detail::is_shallow_equivalent(data.column(c), col)) {
-        _value_col_indices.push_back(c);
-        found = true;
-        break;
-      }
-    }
-    CUDF_EXPECTS(found, "Internal error: agg column not found in input data.");
-  }
-
   // For each user streaming request, locate the offset in the dedup'd `_agg_kinds`
-  // where its first decomposed simple agg lives (matched by kind + column identity).
+  // where its first decomposed simple agg lives (matched by kind + column position).
   _request_first_agg_offset.reserve(_requests_clone.size());
   for (auto const& req : _requests_clone) {
     auto const& target_col = data.column(req.column_index);
@@ -322,8 +328,7 @@ void streaming_groupby::impl::initialize(table_view const& data,
         .front();
     bool found = false;
     for (size_type k = 0; k < static_cast<size_type>(_agg_kinds.size()); ++k) {
-      if (_agg_kinds[k] == first_kind &&
-          cudf::detail::is_shallow_equivalent(values_view.column(k), target_col)) {
+      if (_agg_kinds[k] == first_kind && _value_col_indices[k] == req.column_index) {
         _request_first_agg_offset.push_back(k);
         found = true;
         break;

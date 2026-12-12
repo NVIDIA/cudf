@@ -47,6 +47,7 @@ from cudf_polars.containers import Column, DataFrame, DataType
 from cudf_polars.containers.dataframe import NamedColumn
 from cudf_polars.containers.datatype import _contains_dtype
 from cudf_polars.dsl.expressions import rolling
+from cudf_polars.dsl.expressions.aggregation import stable_unique_lists
 from cudf_polars.dsl.expressions.base import ExecutionContext
 from cudf_polars.dsl.nodebase import Node
 from cudf_polars.dsl.to_ast import _DECIMAL_IDS, to_ast, to_parquet_filter
@@ -2846,19 +2847,25 @@ class GroupBy(IR):
             return None, []
 
         group_keys, raw_tables = grouper.aggregate(requests, stream=df.stream)
-        results = [
-            Column(column, name=name, dtype=schema[name])
-            if not should_cast
-            else Column(column, name=name, dtype=schema[name]).astype(
-                schema[name], stream=df.stream
-            )
-            for name, column, should_cast in zip(
-                names,
-                itertools.chain.from_iterable(t.columns() for t in raw_tables),
-                cast_to_schema,
-                strict=True,
-            )
-        ]
+        results = []
+        for name, raw_column, should_cast, request in zip(
+            names,
+            itertools.chain.from_iterable(t.columns() for t in raw_tables),
+            cast_to_schema,
+            agg_requests,
+            strict=True,
+        ):
+            result = Column(raw_column, name=name, dtype=schema[name])
+            if should_cast:
+                result = result.astype(schema[name], stream=df.stream)
+            value = request.value
+            if isinstance(value, expr.Agg) and value.name in {
+                "collect_ordered_set",
+                "merge_ordered_sets",
+            }:
+                # Keep duplicates out of the next streaming merge.
+                result = stable_unique_lists(result, df.stream)
+            results.append(result)
         return group_keys, results
 
     @classmethod

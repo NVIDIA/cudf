@@ -12,7 +12,10 @@ import pandas as pd
 import pyarrow as pa
 from pandas import testing as tm
 
+import pylibcudf as plc
+
 import cudf
+from cudf.core.column import StringColumn, access_columns
 from cudf.core.dtype.validators import (
     is_dtype_obj_numeric,
     is_dtype_obj_string,
@@ -171,6 +174,17 @@ def assert_arrow_table_equal(left: pa.Table, right: pa.Table) -> None:
         )
 
 
+def _equal_float_columns_for_approximate_assertion(left, right):
+    # Table equality pairs valid NaNs without losing true nulls.
+    with access_columns(left, right, mode="read", scope="internal") as (
+        lcol,
+        rcol,
+    ):
+        return plc.table_equality.tables_equal(
+            plc.Table([lcol.plc_column]), plc.Table([rcol.plc_column])
+        )
+
+
 def assert_column_equal(
     left,
     right,
@@ -291,6 +305,30 @@ def assert_column_equal(
     ):
         left = left.astype(left.categories.dtype)
         right = right.astype(right.categories.dtype)
+    if (
+        type(left) is type(right)
+        and isinstance(left.dtype, np.dtype)
+        and left.dtype == right.dtype
+        and left.size == right.size
+        and left.size > 0
+        and left.dtype.kind in "biuf"
+        and (
+            _equal_float_columns_for_approximate_assertion(left, right)
+            if left.dtype.kind == "f" and not check_exact
+            else left.equals(right)
+        )
+    ):
+        # Exact equality also satisfies the approximate comparison.
+        return
+
+    if (
+        type(left) is type(right) is StringColumn
+        and left.dtype == right.dtype
+        and left.equals(right)
+    ):
+        # String equality also checks the placement of missing values.
+        return
+
     columns_equal = False
     if left.size == right.size == 0:
         columns_equal = True
@@ -781,7 +819,38 @@ def assert_frame_equal(
         obj=f"{obj}.columns",
     )
 
-    for col in left._column_names:
+    left_columns = left._columns
+    right_columns = right._columns
+    compared = set()
+    if len(left_columns) > 1 and not check_datetimelike_compat:
+        eligible = [
+            (i, lcol, rcol)
+            for i, (lcol, rcol) in enumerate(
+                zip(left_columns, right_columns, strict=True)
+            )
+            if type(lcol) is type(rcol)
+            and isinstance(lcol.dtype, np.dtype)
+            and lcol.dtype.kind in ("biu" if check_exact else "biuf")
+            and lcol.dtype == rcol.dtype
+        ]
+        if len(eligible) > 1:
+            positions, lcols, rcols = zip(*eligible, strict=True)
+            boundary = len(positions)
+            with access_columns(
+                *lcols, *rcols, mode="read", scope="internal"
+            ) as columns:
+                if plc.table_equality.tables_equal(
+                    plc.Table([col.plc_column for col in columns[:boundary]]),
+                    plc.Table([col.plc_column for col in columns[boundary:]]),
+                ):
+                    # Keep the regular assertion order if comparison fails.
+                    if boundary == len(left_columns):
+                        return
+                    compared.update(positions)
+
+    for i, col in enumerate(left._column_names):
+        if i in compared:
+            continue
         assert_column_equal(
             left._data[col],
             right._data[col],

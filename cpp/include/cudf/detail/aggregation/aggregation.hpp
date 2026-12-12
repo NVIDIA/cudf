@@ -291,7 +291,7 @@ class quantile_aggregation final
     auto const& other = dynamic_cast<quantile_aggregation const&>(_other);
 
     return _interpolation == other._interpolation &&
-           std::equal(_quantiles.begin(), _quantiles.end(), other._quantiles.begin());
+           std::ranges::equal(_quantiles, other._quantiles);
   }
 
   [[nodiscard]] size_t do_hash() const override

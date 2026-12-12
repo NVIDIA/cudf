@@ -28,7 +28,7 @@ std::vector<T> split(T const& input,
 
   // If the size is not zero, the split will always start at `0`
   std::vector<size_type> indices{0};
-  std::for_each(splits.begin(), splits.end(), [&indices](auto split) {
+  std::ranges::for_each(splits, [&indices](auto split) {
     indices.push_back(split);  // This for end
     indices.push_back(split);  // This for the start
   });

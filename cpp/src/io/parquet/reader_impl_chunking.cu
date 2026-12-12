@@ -455,13 +455,10 @@ void reader_impl::create_global_chunk_info()
       std::transform(
         _input_columns.begin(), _input_columns.end(), mapping.begin(), [&](auto const& col) {
           // translate schema_idx into something we can use for the page indexes
-          if (auto it = std::find_if(columns.begin(),
-                                     columns.end(),
-                                     [&](auto const& col_chunk) {
-                                       return col_chunk.schema_idx ==
-                                              _metadata->map_schema_index(col.schema_idx,
-                                                                          rg.source_index);
-                                     });
+          if (auto it =
+                std::ranges::find(columns,
+                                  _metadata->map_schema_index(col.schema_idx, rg.source_index),
+                                  &ColumnChunk::schema_idx);
               it != columns.end()) {
             return static_cast<size_type>(std::distance(columns.begin(), it));
           }

@@ -742,10 +742,8 @@ table_with_metadata device_parse_nested_json_impl(
     mismatched_rows_out->clear();
     mismatched_rows_out->reserve(root_column.rows_with_schema_mismatch.size());
     for (auto const& column : out_column_names) {
-      auto row_it =
-        std::find_if(root_column.rows_with_schema_mismatch.begin(),
-                     root_column.rows_with_schema_mismatch.end(),
-                     [&column](auto const& rows) { return rows.column_name == column.name; });
+      auto row_it = std::ranges::find(
+        root_column.rows_with_schema_mismatch, column.name, &schema_mismatch_rows::column_name);
       if (row_it != root_column.rows_with_schema_mismatch.end()) {
         mismatched_rows_out->push_back(std::move(*row_it));
       }

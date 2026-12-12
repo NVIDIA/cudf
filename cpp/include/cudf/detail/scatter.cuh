@@ -288,12 +288,11 @@ struct column_scatterer_impl<struct_view> {
     // We still need to call `gather_bitmask` even when the source's children are not nullable,
     // as if the target's children have null_masks, those null_masks need to be updated after
     // being scattered onto.
-    auto const child_nullable = std::any_of(structs_src.child_begin(),
-                                            structs_src.child_end(),
-                                            [](auto const& col) { return col.nullable(); }) or
-                                std::any_of(structs_target.child_begin(),
-                                            structs_target.child_end(),
-                                            [](auto const& col) { return col.nullable(); });
+    auto const child_nullable =
+      std::ranges::any_of(
+        structs_src.child_begin(), structs_src.child_end(), &column_view::nullable) or
+      std::ranges::any_of(
+        structs_target.child_begin(), structs_target.child_end(), &column_view::nullable);
     if (child_nullable) {
       auto const gather_map = scatter_to_gather(
         scatter_map_begin, scatter_map_end, target.size(), stream, mr.as_temporary());
@@ -404,9 +403,8 @@ std::unique_ptr<table> scatter(table_view const& source,
 
   // We still need to call `gather_bitmask` even when the source columns are not nullable,
   // as if the target has null_mask, that null_mask needs to be updated after scattering.
-  auto const nullable =
-    std::any_of(source.begin(), source.end(), [](auto const& col) { return col.nullable(); }) or
-    std::any_of(target.begin(), target.end(), [](auto const& col) { return col.nullable(); });
+  auto const nullable = std::ranges::any_of(source, &column_view::nullable) or
+                        std::ranges::any_of(target, &column_view::nullable);
   if (nullable) {
     auto const gather_map = scatter_to_gather(updated_scatter_map_begin,
                                               updated_scatter_map_end,

@@ -31,8 +31,7 @@ typename std::vector<column_view>::const_iterator get_transform_base_column(
 {
   if (inputs.empty()) { return inputs.end(); }
 
-  auto [smallest, largest] = std::ranges::minmax_element(
-    inputs, [](auto const& a, auto const& b) { return a.size() < b.size(); });
+  auto [smallest, largest] = std::ranges::minmax_element(inputs, {}, &column_view::size);
 
   /// when the largest size is 1, the size-1 column could be a scalar or an actual column, it would
   /// be a scalar if it has columns that are zero-sized

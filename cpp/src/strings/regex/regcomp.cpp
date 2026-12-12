@@ -75,9 +75,8 @@ std::array<char, 33> const escapable_chars{
 std::vector<char32_t> string_to_char32_vector(std::string_view pattern)
 {
   auto size             = static_cast<size_type>(pattern.size());
-  size_type const count = std::count_if(pattern.cbegin(), pattern.cend(), [](char ch) {
-    return is_begin_utf8_char(static_cast<uint8_t>(ch));
-  });
+  size_type const count = std::ranges::count_if(
+    pattern, [](char ch) { return is_begin_utf8_char(static_cast<uint8_t>(ch)); });
   std::vector<char32_t> result(count + 1);
   char32_t* output_ptr  = result.data();
   char const* input_ptr = pattern.data();
@@ -460,8 +459,8 @@ class regex_parser {
       }
     }
     // remove any duplicates
-    auto const duplicates = std::ranges::unique(std::views::reverse(ranges),
-                                                [](auto l, auto r) { return l.first == r.first; });
+    auto const duplicates =
+      std::ranges::unique(std::views::reverse(ranges), {}, &reclass_range::first);
     ranges.erase(ranges.begin(), ranges.begin() + std::ranges::distance(duplicates));
 
     _cclass_id = _prog.add_class(reclass{builtins, std::move(ranges)});

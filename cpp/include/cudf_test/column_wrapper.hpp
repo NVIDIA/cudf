@@ -2087,11 +2087,8 @@ class lists_column_wrapper : public detail::column_wrapper {
     // preprocess the incoming lists.
     // - unwrap any "root" lists
     // - handle incomplete hierarchies
-    std::transform(
-      elements.begin(),
-      elements.end(),
-      std::back_inserter(cols),
-      [&](lists_column_wrapper const& l) -> column_view {
+    std::ranges::transform(
+      elements, std::back_inserter(cols), [&](lists_column_wrapper const& l) -> column_view {
         // depth mismatch.  attempt to normalize the short column.
         // this function will also catch if this is a legitimately broken
         // set of input
@@ -2223,13 +2220,10 @@ class structs_column_wrapper : public detail::column_wrapper {
   {
     std::vector<std::unique_ptr<cudf::column>> child_columns;
     child_columns.reserve(child_column_wrappers.size());
-    std::transform(child_column_wrappers.begin(),
-                   child_column_wrappers.end(),
-                   std::back_inserter(child_columns),
-                   [&](auto const& column_wrapper) {
-                     return std::make_unique<cudf::column>(
-                       column_wrapper.get(), stream, mr.get_output_mr());
-                   });
+    std::ranges::transform(
+      child_column_wrappers, std::back_inserter(child_columns), [&](auto const& column_wrapper) {
+        return std::make_unique<cudf::column>(column_wrapper.get(), stream, mr.get_output_mr());
+      });
     init(std::move(child_columns), validity, stream, mr);
   }
 
@@ -2265,13 +2259,10 @@ class structs_column_wrapper : public detail::column_wrapper {
   {
     std::vector<std::unique_ptr<cudf::column>> child_columns;
     child_columns.reserve(child_column_wrappers.size());
-    std::transform(child_column_wrappers.begin(),
-                   child_column_wrappers.end(),
-                   std::back_inserter(child_columns),
-                   [&](auto const& column_wrapper) {
-                     return std::make_unique<cudf::column>(
-                       column_wrapper.get(), stream, mr.get_output_mr());
-                   });
+    std::ranges::transform(
+      child_column_wrappers, std::back_inserter(child_columns), [&](auto const& column_wrapper) {
+        return std::make_unique<cudf::column>(column_wrapper.get(), stream, mr.get_output_mr());
+      });
     init(std::move(child_columns), validity_iter, stream, mr);
   }
 
@@ -2283,10 +2274,10 @@ class structs_column_wrapper : public detail::column_wrapper {
   {
     size_type num_rows = child_columns.empty() ? 0 : child_columns[0]->size();
 
-    CUDF_EXPECTS(std::all_of(child_columns.begin(),
-                             child_columns.end(),
-                             [&](auto const& p_column) { return p_column->size() == num_rows; }),
-                 "All struct member columns must have the same row count.");
+    CUDF_EXPECTS(
+      std::ranges::all_of(child_columns,
+                          [&](auto const& p_column) { return p_column->size() == num_rows; }),
+      "All struct member columns must have the same row count.");
 
     CUDF_EXPECTS(validity.size() <= 0 || static_cast<size_type>(validity.size()) == num_rows,
                  "Validity buffer must have as many elements as rows in the struct column.");
@@ -2315,10 +2306,10 @@ class structs_column_wrapper : public detail::column_wrapper {
   {
     size_type const num_rows = child_columns.empty() ? 0 : child_columns[0]->size();
 
-    CUDF_EXPECTS(std::all_of(child_columns.begin(),
-                             child_columns.end(),
-                             [&](auto const& p_column) { return p_column->size() == num_rows; }),
-                 "All struct member columns must have the same row count.");
+    CUDF_EXPECTS(
+      std::ranges::all_of(child_columns,
+                          [&](auto const& p_column) { return p_column->size() == num_rows; }),
+      "All struct member columns must have the same row count.");
 
     std::vector<bool> validity(num_rows);
     std::copy(validity_iterator, validity_iterator + num_rows, validity.begin());

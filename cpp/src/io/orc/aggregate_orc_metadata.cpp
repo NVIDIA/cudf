@@ -27,8 +27,7 @@ column_hierarchy::column_hierarchy(nesting_map child_map) : children{std::move(c
     }
   };
 
-  std::for_each(
-    children[0].cbegin(), children[0].cend(), [&](auto col_id) { levelize(col_id, 0); });
+  std::ranges::for_each(children[0], [&](auto col_id) { levelize(col_id, 0); });
 }
 
 namespace {
@@ -43,9 +42,8 @@ void update_parent_mapping(std::map<size_type, std::vector<size_type>>& selected
   auto current_id = id;
   while (metadata.column_has_parent(current_id)) {
     auto parent_id = metadata.parent_id(current_id);
-    if (std::find(selected_columns[parent_id].cbegin(),
-                  selected_columns[parent_id].cend(),
-                  current_id) == selected_columns[parent_id].end()) {
+    if (std::ranges::find(selected_columns[parent_id], current_id) ==
+        selected_columns[parent_id].end()) {
       selected_columns[parent_id].push_back(current_id);
     }
     current_id = parent_id;
@@ -60,8 +58,7 @@ void add_nested_columns(std::map<size_type, std::vector<size_type>>& selected_co
                         size_type id)
 {
   for (auto child_id : types[id].subtypes) {
-    if (std::find(selected_columns[id].cbegin(), selected_columns[id].cend(), child_id) ==
-        selected_columns[id].end()) {
+    if (std::ranges::find(selected_columns[id], child_id) == selected_columns[id].end()) {
       selected_columns[id].push_back(child_id);
     }
     add_nested_columns(selected_columns, types, child_id);
@@ -132,10 +129,9 @@ aggregate_orc_metadata::aggregate_orc_metadata(
     for (size_t i = 0; i < pfm.ff.types.size(); i++) {
       CUDF_EXPECTS(pfm.ff.types[i].kind == per_file_metadata[0].ff.types[i].kind,
                    "Column types across all input sources must be the same");
-      CUDF_EXPECTS(std::equal(pfm.ff.types[i].fieldNames.begin(),
-                              pfm.ff.types[i].fieldNames.end(),
-                              per_file_metadata[0].ff.types[i].fieldNames.begin()),
-                   "All source column names must be the same");
+      CUDF_EXPECTS(
+        std::ranges::equal(pfm.ff.types[i].fieldNames, per_file_metadata[0].ff.types[i].fieldNames),
+        "All source column names must be the same");
       CUDF_EXPECTS(
         pfm.ff.types[i].scale.value_or(0) == per_file_metadata[0].ff.types[i].scale.value_or(0),
         "All scale values must be the same");

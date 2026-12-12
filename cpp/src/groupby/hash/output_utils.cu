@@ -140,8 +140,7 @@ void finalize_output(table_view const& values,
 {
   auto result_cols       = agg_results->release();
   auto const null_counts = [&]() -> std::vector<size_type> {
-    auto const has_null_masks = std::any_of(
-      result_cols.begin(), result_cols.end(), [](auto const& col) { return col->nullable(); });
+    auto const has_null_masks = std::ranges::any_of(result_cols, &column::nullable);
     if (!has_null_masks) { return {}; }
 
     auto null_masks =

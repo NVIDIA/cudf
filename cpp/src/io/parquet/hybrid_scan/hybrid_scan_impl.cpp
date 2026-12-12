@@ -75,9 +75,8 @@ namespace {
 {
   std::vector<cudf::data_type> output_dtypes;
   output_dtypes.reserve(output_buffer_template.size());
-  std::ranges::transform(output_buffer_template,
-                         std::back_inserter(output_dtypes),
-                         [](auto const& col) { return col.type; });
+  std::ranges::transform(
+    output_buffer_template, std::back_inserter(output_dtypes), &inline_column_buffer::type);
   return output_dtypes;
 }
 
@@ -147,9 +146,9 @@ namespace {
 {
   auto column_schemas = std::vector<size_type>{};
   column_schemas.reserve(input_columns.size());
-  std::ranges::transform(input_columns, std::back_inserter(column_schemas), [](auto const& col) {
-    return col.schema_idx;
-  });
+  std::ranges::transform(input_columns,
+                         std::back_inserter(column_schemas),
+                         &parquet::detail::input_column_info::schema_idx);
   return column_schemas;
 }
 

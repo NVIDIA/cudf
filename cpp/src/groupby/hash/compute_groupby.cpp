@@ -131,8 +131,7 @@ void compute_groupby(std::span<aggregation_request const> requests,
   }
   std::vector<mutable_column_view> result_views;
   result_views.reserve(results.size());
-  std::ranges::transform(
-    results, std::back_inserter(result_views), [](auto& result) { return result->mutable_view(); });
+  std::ranges::transform(results, std::back_inserter(result_views), &column::mutable_view);
   finalize_means(values, agg_kinds, mutable_table_view{result_views}, cache, stream);
   for (std::size_t i = 0; i < results.size(); ++i) {
     cache->add_result(values.column(i), *aggs[i], std::move(results[i]));

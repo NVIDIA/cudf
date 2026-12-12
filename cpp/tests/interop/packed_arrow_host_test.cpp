@@ -8,6 +8,7 @@
 #include <cudf_test/default_stream.hpp>
 #include <cudf_test/iterator_utilities.hpp>
 #include <cudf_test/memory_resource_utilities.hpp>
+#include <cudf_test/table_utilities.hpp>
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -20,6 +21,7 @@
 #include <cudf/interop.hpp>
 #include <cudf/lists/lists_column_view.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -34,12 +36,18 @@
 #include <nanoarrow/nanoarrow_device.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <iterator>
+#include <limits>
 #include <memory>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -798,4 +806,878 @@ TEST_F(PackedArrowHostTest, StructChildRowsDiffer)
     return std::vector<cudf::column_view>{cudf::column_view{
       cudf::data_type{cudf::type_id::STRUCT}, 2, nullptr, nullptr, 0, 0, {t.column(0)}}};
   }));
+}
+
+namespace {
+
+/**
+ * @brief An Arrow table in host memory, with its schema.
+ */
+struct host_arrow {
+  cudf::unique_schema_t schema;       ///< The Arrow schema
+  cudf::unique_device_array_t array;  ///< The Arrow data, with a device type of CPU
+};
+
+/**
+ * @brief The Arrow schema of `table`, with the column names of `make_columns_metadata`.
+ */
+cudf::unique_schema_t make_schema(cudf::table_view const& table)
+{
+  return cudf::to_arrow_schema(table, make_columns_metadata(table));
+}
+
+/**
+ * @brief Copy `table` to Arrow host data with `cudf::to_arrow_host`.
+ */
+host_arrow to_host_arrow(cudf::table_view const& table)
+{
+  return {make_schema(table), cudf::to_arrow_host(table, cudf::test::get_default_stream())};
+}
+
+/**
+ * @brief Remove the null masks of `col` and its children that have no nulls.
+ */
+void drop_all_valid_masks(cudf::column& col)
+{
+  if (col.nullable() && col.null_count() == 0) {
+    col.set_null_mask(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0);
+  }
+  std::ranges::for_each(std::views::iota(0, col.num_children()),
+                        [&](cudf::size_type i) { drop_all_valid_masks(col.child(i)); });
+}
+
+/**
+ * @brief A shallow copy of `array` showing `length` rows from `offset`, without a release callback.
+ */
+ArrowArray slice_batch(ArrowArray const& array, int64_t offset, int64_t length)
+{
+  ArrowArray result = array;
+  result.offset     = array.offset + offset;
+  result.length     = length;
+  // Unknown for the slice, unless there is no validity, which then means no nulls
+  result.null_count = array.buffers[0] == nullptr ? 0 : -1;
+  result.release    = nullptr;
+  return result;
+}
+
+/**
+ * @brief The same rows as `slice_batch`, with the offset applied to the children of the struct.
+ */
+struct sliced_children {
+  std::vector<ArrowArray> children;   ///< The sliced children
+  std::vector<ArrowArray*> pointers;  ///< Pointers to `children`, for `array`
+  ArrowArray array{};                 ///< The struct array, with offset zero
+
+  /**
+   * @brief Slice `length` rows from `offset` of the children of `input`.
+   */
+  sliced_children(ArrowArray const& input, int64_t offset, int64_t length)
+  {
+    std::ranges::transform(
+      std::span{input.children, static_cast<std::size_t>(input.n_children)},
+      std::back_inserter(children),
+      [&](ArrowArray const* child) { return slice_batch(*child, input.offset + offset, length); });
+    std::ranges::transform(
+      children, std::back_inserter(pointers), [](ArrowArray& child) { return &child; });
+    array          = slice_batch(input, 0, length);
+    array.offset   = 0;
+    array.children = pointers.data();
+  }
+};
+
+/**
+ * @brief Append the string `value` to `array`.
+ */
+void append_string(ArrowArray* array, std::string_view value)
+{
+  NANOARROW_THROW_NOT_OK(ArrowArrayAppendString(
+    array, ArrowStringView{value.data(), static_cast<int64_t>(value.size())}));
+}
+
+/**
+ * @brief Arrow host data built with nanoarrow, a struct with one child per column.
+ */
+struct nanoarrow_table {
+  nanoarrow::UniqueSchema schema;  ///< The struct schema
+  nanoarrow::UniqueArray array;    ///< The struct array
+
+  /**
+   * @brief `packed_size_from_arrow_host` of `input`, by default the table itself.
+   */
+  [[nodiscard]] std::size_t packed_size(ArrowArray const* input = nullptr) const
+  {
+    return cudf::experimental::packed_size_from_arrow_host(schema.get(),
+                                                           input != nullptr ? input : array.get());
+  }
+};
+
+/**
+ * @brief Build a struct of `num_columns` columns and `num_rows` rows with nanoarrow.
+ *
+ * @param set_types Sets the types of the columns, the children of the struct schema
+ * @param append_row Appends row `i` to the columns, the children of the struct array
+ * @param finish Called before the array is finished, for example to append dictionary keys
+ */
+nanoarrow_table make_table(int64_t num_columns,
+                           std::function<void(ArrowSchema*)> const& set_types,
+                           int num_rows,
+                           std::function<void(ArrowArray*, int)> const& append_row,
+                           std::function<void(ArrowArray*)> const& finish = {})
+{
+  nanoarrow_table table;
+  ArrowSchemaInit(table.schema.get());
+  NANOARROW_THROW_NOT_OK(ArrowSchemaSetTypeStruct(table.schema.get(), num_columns));
+  set_types(table.schema.get());
+  NANOARROW_THROW_NOT_OK(ArrowArrayInitFromSchema(table.array.get(), table.schema.get(), nullptr));
+  NANOARROW_THROW_NOT_OK(ArrowArrayStartAppending(table.array.get()));
+  for (int i = 0; i < num_rows; ++i) {
+    append_row(table.array.get(), i);
+    NANOARROW_THROW_NOT_OK(ArrowArrayFinishElement(table.array.get()));
+  }
+  if (finish) { finish(table.array.get()); }
+  NANOARROW_THROW_NOT_OK(ArrowArrayFinishBuildingDefault(table.array.get(), nullptr));
+  return table;
+}
+
+/**
+ * @brief Set the type of the only column of a struct schema to `type`.
+ */
+std::function<void(ArrowSchema*)> one_column(ArrowType type)
+{
+  return [type](ArrowSchema* schema) {
+    NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(schema->children[0], type));
+  };
+}
+
+/**
+ * @brief A table packed with `pack_from_arrow_host` and unpacked on the device.
+ */
+struct unpacked_table {
+  std::vector<uint8_t> metadata;         ///< The packed metadata
+  cuda::device_buffer<uint8_t> payload;  ///< The packed payload, copied to the device
+  cudf::table_view view;                 ///< The unpacked table, which points into `payload`
+};
+
+/**
+ * @brief Pack `input` with `pack_from_arrow_host` and unpack it on the device.
+ */
+unpacked_table pack_and_unpack(ArrowSchema const* schema, ArrowArray const* input)
+{
+  auto const stream = cudf::test::get_default_stream();
+  std::vector<uint8_t> data(cudf::experimental::packed_size_from_arrow_host(schema, input));
+  auto metadata = cudf::experimental::pack_from_arrow_host(schema, input, data);
+  auto payload  = cuda::device_buffer<uint8_t>(
+    stream, cudf::get_current_device_resource_ref(), data.data(), data.data() + data.size());
+  // The copy reads `data`, which is freed on return
+  stream.sync();
+  auto const view = cudf::unpack(std::span<uint8_t const>{metadata}, payload.data());
+  return {std::move(metadata), std::move(payload), view};
+}
+
+}  // namespace
+
+struct PackFromArrowHostTest : public PackedArrowHostTest {
+  /**
+   * @brief Pack `input` with `pack_from_arrow_host` and compare with `cudf::pack` of the
+   * table that `cudf::from_arrow_host` builds from `expected`.
+   */
+  void expect_pack_matches_from_arrow_host(ArrowSchema const* schema,
+                                           ArrowArray const* input,
+                                           ArrowArray const* expected)
+  {
+    auto const stream = cudf::test::get_default_stream();
+
+    auto harness = cudf::test::memory_resource_test_harness{};
+    std::vector<uint8_t> data;
+    std::vector<uint8_t> metadata;
+    {
+      auto const scope = harness.fail_on_current_device_resource_use();
+      data.assign(cudf::experimental::packed_size_from_arrow_host(schema, input), uint8_t{0xAA});
+      metadata = cudf::experimental::pack_from_arrow_host(schema, input, data);
+    }
+
+    ArrowDeviceArray const device_expected{*expected, -1, ARROW_DEVICE_CPU};
+    // `pack_from_arrow_host` creates a null mask only for columns with nulls
+    auto const from_arrow = [&] {
+      auto result = cudf::from_arrow_host(schema, &device_expected, stream);
+      if (result->num_columns() == 0) { return result; }
+      auto columns = result->release();
+      for (auto& col : columns) {
+        drop_all_valid_masks(*col);
+      }
+      return std::make_unique<cudf::table>(std::move(columns));
+    }();
+    auto const packed            = cudf::pack(from_arrow->view(), stream);
+    auto const expected_metadata = packed.metadata ? *packed.metadata : std::vector<uint8_t>{};
+    // Unpacking below trusts the metadata, so stop on a mismatch
+    ASSERT_EQ(expected_metadata, metadata);
+    ASSERT_EQ(packed.gpu_data->size(), data.size());
+
+    // The payload unpacks on the device to the same table
+    auto const d_data = cuda::device_buffer<uint8_t>(
+      stream, cudf::get_current_device_resource_ref(), data.data(), data.data() + data.size());
+    auto const got = cudf::unpack(std::span<uint8_t const>{metadata}, d_data.data());
+    // A null row of a fixed-size list keeps its elements, which the comparison does not accept
+    auto const purged = [&](cudf::table_view const& table) {
+      std::vector<std::unique_ptr<cudf::column>> columns;
+      std::ranges::transform(table, std::back_inserter(columns), [&](auto const& col) {
+        return cudf::purge_nonempty_nulls(col, stream);
+      });
+      return std::make_unique<cudf::table>(std::move(columns), table.num_rows());
+    };
+    auto const expected_table = purged(from_arrow->view());
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected_table->view(), purged(got)->view());
+    auto const materialized = cudf::experimental::materialize(
+      cudf::experimental::packed_data_view{metadata, {d_data.data(), d_data.size()}}, stream);
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected_table->view(), purged(materialized->view())->view());
+
+    // and back to the same Arrow data as `cudf::to_arrow_host`, on the host
+    auto const back            = cudf::experimental::unpack_to_arrow_host(metadata, data);
+    auto const device_arrow    = cudf::to_arrow_host(from_arrow->view(), stream);
+    auto const expected_schema = make_schema(from_arrow->view());
+    auto const got_schema      = make_schema(got);
+    auto const e               = array_view{expected_schema.get(), &device_arrow->array};
+    auto const a               = array_view{got_schema.get(), &back->array};
+    ASSERT_EQ(e.view.length, a.view.length);
+    compare_rows(&e.view, 0, &a.view, 0, e.view.length);
+  }
+
+  /**
+   * @brief Pack the Arrow host data of `table` and compare as above.
+   */
+  void expect_pack_matches_from_arrow_host(cudf::table_view const& table)
+  {
+    auto const arrow = to_host_arrow(table);
+    expect_pack_matches_from_arrow_host(
+      arrow.schema.get(), &arrow.array->array, &arrow.array->array);
+  }
+};
+
+TEST_F(PackFromArrowHostTest, FixedWidth)
+{
+  expect_pack_matches_from_arrow_host(make_fixed_width_table()->view());
+}
+
+TEST_F(PackFromArrowHostTest, Nested)
+{
+  expect_pack_matches_from_arrow_host(make_nested_table()->view());
+}
+
+TEST_F(PackFromArrowHostTest, NullableFieldsWithoutNulls)
+{
+  // Polars marks every field as nullable. Only columns with nulls get a null mask.
+  auto const table    = make_nested_table();
+  auto const arrow    = to_host_arrow(table->view());
+  auto const children = [](ArrowSchema* schema) {
+    return std::span{schema->children, static_cast<std::size_t>(schema->n_children)};
+  };
+  std::function<void(ArrowSchema*)> set_nullable = [&](ArrowSchema* schema) {
+    schema->flags |= ARROW_FLAG_NULLABLE;
+    std::ranges::for_each(children(schema), set_nullable);
+  };
+  std::ranges::for_each(children(arrow.schema.get()), set_nullable);
+  expect_pack_matches_from_arrow_host(arrow.schema.get(), &arrow.array->array, &arrow.array->array);
+
+  // A column with a validity buffer but no nulls gets no null mask either, also when the producer
+  // leaves the null count unknown
+  auto all_valid = make_table(1, one_column(NANOARROW_TYPE_INT32), 3, [](ArrowArray* a, int i) {
+    NANOARROW_THROW_NOT_OK(i == 1 ? ArrowArrayAppendNull(a->children[0], 1)
+                                  : ArrowArrayAppendInt(a->children[0], i));
+  });
+  auto* col      = all_valid.array->children[0];
+  ASSERT_NE(col->buffers[0], nullptr);
+  ArrowBitSet(static_cast<uint8_t*>(const_cast<void*>(col->buffers[0])), 1);
+  col->null_count = -1;
+  expect_pack_matches_from_arrow_host(
+    all_valid.schema.get(), all_valid.array.get(), all_valid.array.get());
+  EXPECT_FALSE(
+    pack_and_unpack(all_valid.schema.get(), all_valid.array.get()).view.column(0).nullable());
+}
+
+TEST_F(PackFromArrowHostTest, Sliced)
+{
+  // `cudf::to_arrow_host` of a slice keeps list offsets that do not start at zero
+  auto const fixed  = make_fixed_width_table();
+  auto const nested = make_nested_table();
+  for (auto [begin, end] : {std::pair{1, 4}, std::pair{3, 5}}) {
+    expect_pack_matches_from_arrow_host(cudf::slice(fixed->view(), {begin, end})[0]);
+    expect_pack_matches_from_arrow_host(cudf::slice(nested->view(), {begin, end})[0]);
+  }
+}
+
+TEST_F(PackFromArrowHostTest, ArrayOffsets)
+{
+  // Arrays that start inside a byte of the validity and boolean bitmaps
+  for (auto const& table : {make_fixed_width_table(), make_nested_table()}) {
+    auto const arrow = to_host_arrow(table->view());
+    auto const& full = arrow.array->array;
+    for (auto [offset, length] : {std::pair{1, 3}, std::pair{3, 2}, std::pair{2, 0}}) {
+      auto const batch          = slice_batch(full, offset, length);
+      auto const expected_table = cudf::slice(
+        table->view(),
+        {static_cast<cudf::size_type>(offset), static_cast<cudf::size_type>(offset + length)})[0];
+      auto const expected = to_host_arrow(expected_table);
+      expect_pack_matches_from_arrow_host(arrow.schema.get(), &batch, &expected.array->array);
+    }
+  }
+}
+
+TEST_F(PackFromArrowHostTest, ArrayAndChildOffsets)
+{
+  // A batch with an offset over a child with its own offset: rows 1 and 2 of a child that starts
+  // at row 1 of [10, 20, 30, 40], so [30, 40]
+  auto table = make_table(1, one_column(NANOARROW_TYPE_INT32), 4, [](ArrowArray* a, int i) {
+    NANOARROW_THROW_NOT_OK(ArrowArrayAppendInt(a->children[0], (i + 1) * 10));
+  });
+  auto child = slice_batch(*table.array->children[0], 1, 3);
+  ArrowArray* children[] = {&child};
+  auto batch             = slice_batch(*table.array.get(), 1, 2);
+  batch.children         = children;
+  auto const expected    = sliced_children(batch, 0, 2);
+  expect_pack_matches_from_arrow_host(table.schema.get(), &batch, &expected.array);
+}
+
+TEST_F(PackFromArrowHostTest, NullTopLevelRow)
+{
+  // The validity of the top-level struct is ignored, as in `cudf::from_arrow_host`: a null row of
+  // it is a row of its columns' values, here [10, 20] under validity [false, true]
+  nanoarrow::UniqueSchema schema;
+  ArrowSchemaInit(schema.get());
+  NANOARROW_THROW_NOT_OK(ArrowSchemaSetTypeStruct(schema.get(), 1));
+  one_column(NANOARROW_TYPE_INT32)(schema.get());
+  nanoarrow::UniqueArray array;
+  NANOARROW_THROW_NOT_OK(ArrowArrayInitFromSchema(array.get(), schema.get(), nullptr));
+  NANOARROW_THROW_NOT_OK(ArrowArrayStartAppending(array.get()));
+  NANOARROW_THROW_NOT_OK(ArrowArrayAppendInt(array->children[0], 10));
+  // A null top-level row over a valid value, which `ArrowArrayAppendNull` cannot build
+  NANOARROW_THROW_NOT_OK(ArrowBitmapAppend(ArrowArrayValidityBitmap(array.get()), 0, 1));
+  ++array->length;
+  ++array->null_count;
+  NANOARROW_THROW_NOT_OK(ArrowArrayAppendInt(array->children[0], 20));
+  NANOARROW_THROW_NOT_OK(ArrowArrayFinishElement(array.get()));
+  NANOARROW_THROW_NOT_OK(ArrowArrayFinishBuildingDefault(array.get(), nullptr));
+
+  expect_pack_matches_from_arrow_host(schema.get(), array.get(), array.get());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(pack_and_unpack(schema.get(), array.get()).view.column(0),
+                                 fwcw<int32_t>({10, 20}));
+}
+
+TEST_F(PackFromArrowHostTest, ManyRows)
+{
+  auto constexpr num_rows = 1000;
+  auto const seq = cudf::detail::make_counting_transform_iterator(0, [](auto i) { return i; });
+  auto const validity =
+    cudf::detail::make_counting_transform_iterator(0, [](auto i) { return i % 7 != 0; });
+  auto const ints = fwcw<int32_t>(seq, seq + num_rows, validity);
+  auto const bool_iter =
+    cudf::detail::make_counting_transform_iterator(0, [](auto i) { return i % 3 == 0; });
+  auto const bools        = fwcw<bool>(bool_iter, bool_iter + num_rows, validity);
+  auto const strings_iter = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return std::string(i % 17, 'a' + i % 26); });
+  auto const strs  = strcw(strings_iter, strings_iter + num_rows, validity);
+  auto const table = cudf::table_view{{ints, bools, strs}};
+  expect_pack_matches_from_arrow_host(table);
+
+  // Arrays that start inside a byte of the bitmaps, and at a later byte
+  auto const arrow = to_host_arrow(table);
+  for (auto offset : {37, 64}) {
+    auto const batch    = slice_batch(arrow.array->array, offset, 500);
+    auto const expected = to_host_arrow(cudf::slice(table, {offset, offset + 500})[0]);
+    expect_pack_matches_from_arrow_host(arrow.schema.get(), &batch, &expected.array->array);
+  }
+}
+
+TEST_F(PackFromArrowHostTest, LargeStrings)
+{
+  auto offsets = fwcw<int64_t>({0, 1, 3, 3, 6}).release();
+  std::string const chars{"abcdef"};
+  auto const stream = cudf::test::get_default_stream();
+  auto strings      = cudf::make_strings_column(
+    4,
+    std::move(offsets),
+    cuda::device_buffer<char>(
+      stream, cudf::get_current_device_resource_ref(), chars.data(), chars.data() + chars.size()),
+    1,
+    cudf::test::detail::make_null_mask(null_at(2), null_at(2) + 4).first);
+  expect_pack_matches_from_arrow_host(cudf::table_view{{strings->view()}});
+}
+
+TEST_F(PackFromArrowHostTest, Empty)
+{
+  expect_pack_matches_from_arrow_host(cudf::slice(make_nested_table()->view(), {0, 0})[0]);
+  expect_pack_matches_from_arrow_host(cudf::slice(make_fixed_width_table()->view(), {0, 0})[0]);
+  expect_pack_matches_from_arrow_host(cudf::table_view{std::vector<cudf::column_view>{}, 7});
+  expect_pack_matches_from_arrow_host(cudf::table_view{});
+}
+
+TEST_F(PackFromArrowHostTest, ArrowOnlyLayouts)
+{
+  // Layouts that `cudf::to_arrow_host` does not produce: string views, large lists,
+  // fixed-size lists and unsigned dictionary indices, with null rows.
+  auto const repeat = [](std::string const& value, int n) {
+    std::string out;
+    for (int i = 0; i < n; ++i) {
+      out += value;
+    }
+    return out;
+  };
+  auto const n = 300;  // more than 255 keys needs wider indices
+  auto table   = make_table(
+    4,
+    [](ArrowSchema* schema) {
+      auto** columns = schema->children;
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(columns[0], NANOARROW_TYPE_STRING_VIEW));
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(columns[1], NANOARROW_TYPE_LARGE_LIST));
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(columns[1]->children[0], NANOARROW_TYPE_INT32));
+      NANOARROW_THROW_NOT_OK(
+        ArrowSchemaSetTypeFixedSize(columns[2], NANOARROW_TYPE_FIXED_SIZE_LIST, 2));
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(columns[2]->children[0], NANOARROW_TYPE_INT16));
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(columns[3], NANOARROW_TYPE_UINT8));
+      NANOARROW_THROW_NOT_OK(ArrowSchemaAllocateDictionary(columns[3]));
+      NANOARROW_THROW_NOT_OK(
+        ArrowSchemaInitFromType(columns[3]->dictionary, NANOARROW_TYPE_STRING));
+    },
+    n,
+    [&](ArrowArray* a, int i) {
+      auto** columns = a->children;
+      if (i % 5 == 0) {
+        NANOARROW_THROW_NOT_OK(ArrowArrayAppendNull(columns[0], 1));
+      } else {
+        // Some multibyte UTF-8 strings, stored inline or out of line
+        append_string(columns[0],
+                      i % 7 == 3 ? repeat("é", i % 10) : std::string(i % 30, 'a' + i % 26));
+      }
+      for (int j = 0; j < i % 4; ++j) {
+        NANOARROW_THROW_NOT_OK(ArrowArrayAppendInt(columns[1]->children[0], i + j));
+      }
+      NANOARROW_THROW_NOT_OK(i % 9 == 0 ? ArrowArrayAppendNull(columns[1], 1)
+                                        : ArrowArrayFinishElement(columns[1]));
+      if (i % 7 == 3) {
+        // A null row, whose two child values are empty
+        NANOARROW_THROW_NOT_OK(ArrowArrayAppendNull(columns[2], 1));
+      } else {
+        NANOARROW_THROW_NOT_OK(ArrowArrayAppendInt(columns[2]->children[0], i));
+        NANOARROW_THROW_NOT_OK(ArrowArrayAppendInt(columns[2]->children[0], -i));
+        NANOARROW_THROW_NOT_OK(ArrowArrayFinishElement(columns[2]));
+      }
+      NANOARROW_THROW_NOT_OK(i % 11 == 0 ? ArrowArrayAppendNull(columns[3], 1)
+                                         : ArrowArrayAppendInt(columns[3], (i * 7) % 200));
+    },
+    [](ArrowArray* a) {
+      for (int k = 0; k < 200; ++k) {
+        append_string(a->children[3]->dictionary, "key" + std::to_string(k));
+      }
+    });
+
+  expect_pack_matches_from_arrow_host(table.schema.get(), table.array.get(), table.array.get());
+
+  // A sliced array, compared with the same slice of its children
+  auto const batch    = slice_batch(*table.array.get(), 101, n - 150);
+  auto const expected = sliced_children(*table.array.get(), 101, n - 150);
+  expect_pack_matches_from_arrow_host(table.schema.get(), &batch, &expected.array);
+}
+
+TEST_F(PackFromArrowHostTest, StructNullsOverValidChildren)
+{
+  // Arrow allows a valid child under a null struct row, and the children get the struct's nulls
+  // as in `cudf::make_structs_column`. Here the nested children are a nullable int, a string and
+  // a struct, and the null struct rows have an empty string.
+  auto const n = 20;
+  auto table   = make_table(
+    1,
+    [](ArrowSchema* schema) {
+      auto* s = schema->children[0];
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetTypeStruct(s, 3));
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(s->children[0], NANOARROW_TYPE_INT32));
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(s->children[1], NANOARROW_TYPE_STRING));
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetTypeStruct(s->children[2], 1));
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(s->children[2]->children[0], NANOARROW_TYPE_INT64));
+    },
+    n,
+    [](ArrowArray* a, int i) {
+      auto* col = a->children[0];
+      if (i % 3 == 1) {
+        // The children get valid, empty values
+        NANOARROW_THROW_NOT_OK(ArrowArrayAppendNull(col, 1));
+        return;
+      }
+      NANOARROW_THROW_NOT_OK(i % 4 == 0 ? ArrowArrayAppendNull(col->children[0], 1)
+                                        : ArrowArrayAppendInt(col->children[0], i));
+      append_string(col->children[1], std::string(i % 5, 'x'));
+      NANOARROW_THROW_NOT_OK(ArrowArrayAppendInt(col->children[2]->children[0], -i));
+      NANOARROW_THROW_NOT_OK(ArrowArrayFinishElement(col->children[2]));
+      NANOARROW_THROW_NOT_OK(ArrowArrayFinishElement(col));
+    });
+
+  expect_pack_matches_from_arrow_host(table.schema.get(), table.array.get(), table.array.get());
+
+  // A slice that starts inside a byte of the bitmaps
+  auto const batch    = slice_batch(*table.array.get(), 5, n - 8);
+  auto const expected = sliced_children(*table.array.get(), 5, n - 8);
+  expect_pack_matches_from_arrow_host(table.schema.get(), &batch, &expected.array);
+}
+
+TEST_F(PackFromArrowHostTest, StructChildKeepsNullData)
+{
+  // Strings and lists under a null struct row keep their data, which `cudf::from_arrow_host`
+  // empties. The children are a string, a string view long enough to be stored out of line and a
+  // list.
+  struct row {
+    std::string value;
+    std::vector<int32_t> list;
+    bool valid;
+  };
+  std::vector<row> const rows{{"abc", {1, 2}, false}, {"x", {3}, true}};
+  auto table = make_table(
+    1,
+    [](ArrowSchema* schema) {
+      auto* s = schema->children[0];
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetTypeStruct(s, 3));
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(s->children[0], NANOARROW_TYPE_STRING));
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(s->children[1], NANOARROW_TYPE_STRING_VIEW));
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(s->children[2], NANOARROW_TYPE_LIST));
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(s->children[2]->children[0], NANOARROW_TYPE_INT32));
+    },
+    static_cast<int>(rows.size()),
+    [&](ArrowArray* a, int i) {
+      auto* col = a->children[0];
+      append_string(col->children[0], rows[i].value);
+      append_string(col->children[1], rows[i].value + " as a longer string view");
+      for (auto v : rows[i].list) {
+        NANOARROW_THROW_NOT_OK(ArrowArrayAppendInt(col->children[2]->children[0], v));
+      }
+      NANOARROW_THROW_NOT_OK(ArrowArrayFinishElement(col->children[2]));
+      if (rows[i].valid) {
+        NANOARROW_THROW_NOT_OK(ArrowArrayFinishElement(col));
+      } else {
+        // A null struct row over the valid string, which `ArrowArrayAppendNull` cannot build
+        NANOARROW_THROW_NOT_OK(ArrowBitmapAppend(ArrowArrayValidityBitmap(col), 0, 1));
+        ++col->length;
+        ++col->null_count;
+      }
+    });
+
+  auto const stream   = cudf::test::get_default_stream();
+  auto const unpacked = pack_and_unpack(table.schema.get(), table.array.get());
+  auto const& got     = unpacked.view;
+  ArrowDeviceArray const input{*table.array.get(), -1, ARROW_DEVICE_CPU};
+  auto const expected = cudf::from_arrow_host(table.schema.get(), &input, stream);
+  // The strings under the null struct row keep their chars
+  EXPECT_TRUE(cudf::has_nonempty_nulls(got.column(0), stream));
+  // Every child is null in the first row and valid in the second, before the purge reapplies the
+  // struct's nulls
+  for (cudf::size_type i = 0; i < got.column(0).num_children(); ++i) {
+    auto const child = got.column(0).child(i);
+    ASSERT_TRUE(child.nullable()) << "child " << i;
+    EXPECT_EQ(copy_to_host(child.null_mask(), 1, stream)[0] & 3, 2) << "child " << i;
+  }
+  auto const chars = [&](cudf::column_view const& col) {
+    auto const strings = cudf::strings_column_view{col};
+    auto const bytes   = copy_to_host(
+      strings.chars_begin(stream), static_cast<std::size_t>(strings.chars_size(stream)), stream);
+    return std::string(bytes.begin(), bytes.end());
+  };
+  EXPECT_EQ(chars(got.column(0).child(0)), "abcx");
+  EXPECT_EQ(chars(got.column(0).child(1)), "abc as a longer string viewx as a longer string view");
+  EXPECT_EQ(chars(expected->get_column(0).child(0)), "x");
+  EXPECT_EQ(chars(expected->get_column(0).child(1)), "x as a longer string view");
+  // and so does the list
+  auto const got_list      = cudf::lists_column_view{got.column(0).child(2)};
+  auto const expected_list = cudf::lists_column_view{expected->get_column(0).child(2)};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(got_list.offsets(), fwcw<int32_t>({0, 2, 3}));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(got_list.child(), fwcw<int32_t>({1, 2, 3}));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_list.offsets(), fwcw<int32_t>({0, 0, 1}));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_list.child(), fwcw<int32_t>({3}));
+  // and the values and nulls are the same once they are purged
+  auto const purged = cudf::purge_nonempty_nulls(got.column(0), stream);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected->get_column(0), *purged);
+}
+
+TEST_F(PackFromArrowHostTest, DictionaryWithManyKeys)
+{
+  // UINT16 indices of more than 32768 keys are widened to INT32
+  auto constexpr num_keys = 40000;
+  auto const table        = make_table(
+    1,
+    [](ArrowSchema* schema) {
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(schema->children[0], NANOARROW_TYPE_UINT16));
+      NANOARROW_THROW_NOT_OK(ArrowSchemaAllocateDictionary(schema->children[0]));
+      NANOARROW_THROW_NOT_OK(
+        ArrowSchemaInitFromType(schema->children[0]->dictionary, NANOARROW_TYPE_STRING));
+    },
+    100,
+    [](ArrowArray* a, int i) {
+      NANOARROW_THROW_NOT_OK(i % 9 == 0
+                               ? ArrowArrayAppendNull(a->children[0], 1)
+                               : ArrowArrayAppendInt(a->children[0], (i * 397) % num_keys));
+    },
+    [](ArrowArray* a) {
+      for (int k = 0; k < num_keys; ++k) {
+        append_string(a->children[0]->dictionary, std::to_string(k));
+      }
+    });
+  expect_pack_matches_from_arrow_host(table.schema.get(), table.array.get(), table.array.get());
+}
+
+TEST_F(PackFromArrowHostTest, Errors)
+{
+  auto const arrow  = to_host_arrow(make_fixed_width_table()->view());
+  auto const* input = &arrow.array->array;
+  auto const size   = cudf::experimental::packed_size_from_arrow_host(arrow.schema.get(), input);
+  auto const pack   = [&](ArrowArray const* array, std::span<uint8_t> destination) {
+    return cudf::experimental::pack_from_arrow_host(arrow.schema.get(), array, destination);
+  };
+  std::vector<uint8_t> data(size - 1);
+  EXPECT_THROW(std::ignore = pack(input, data), std::invalid_argument);
+
+  // The destination must be aligned to 8 bytes, also when there is no payload
+  std::vector<uint8_t> unaligned(size + 1);
+  EXPECT_THROW(std::ignore = pack(input, std::span{unaligned}.subspan(1)), std::invalid_argument);
+  auto const no_rows = slice_batch(*input, 0, 0);
+  EXPECT_THROW(std::ignore = pack(&no_rows, std::span{unaligned}.subspan(1)),
+               std::invalid_argument);
+  EXPECT_NO_THROW(std::ignore = pack(&no_rows, std::span<uint8_t>{}));
+
+  // The schema must be a struct
+  EXPECT_THROW(std::ignore = cudf::experimental::packed_size_from_arrow_host(
+                 arrow.schema->children[0], arrow.array->array.children[0]),
+               cudf::data_type_error);
+
+  // The array must be valid: here, longer than its children
+  auto const too_long = slice_batch(*input, 0, input->length + 1);
+  EXPECT_THROW(
+    std::ignore = cudf::experimental::packed_size_from_arrow_host(arrow.schema.get(), &too_long),
+    std::invalid_argument);
+}
+
+TEST_F(PackFromArrowHostTest, MalformedSchemas)
+{
+  auto const arrow  = to_host_arrow(make_fixed_width_table()->view());
+  auto const* input = &arrow.array->array;
+  auto const size   = [&](ArrowSchema const* schema) {
+    return cudf::experimental::packed_size_from_arrow_host(schema, input);
+  };
+  auto const schema_of = [](std::function<void(ArrowSchema*)> const& set_types) {
+    nanoarrow::UniqueSchema schema;
+    ArrowSchemaInit(schema.get());
+    NANOARROW_THROW_NOT_OK(ArrowSchemaSetTypeStruct(schema.get(), 1));
+    set_types(schema.get());
+    return schema;
+  };
+
+  // A child with an unknown format
+  auto const unknown = schema_of([](ArrowSchema* s) {
+    NANOARROW_THROW_NOT_OK(ArrowSchemaSetFormat(s->children[0], "not a format"));
+  });
+  EXPECT_THROW(std::ignore = size(unknown.get()), std::invalid_argument);
+
+  // Children it does not have
+  auto* children         = arrow.schema->children;
+  arrow.schema->children = nullptr;
+  EXPECT_THROW(std::ignore = size(arrow.schema.get()), std::invalid_argument);
+  arrow.schema->children = children;
+
+  // A dictionary's key schema without the children it claims, which nanoarrow reads while
+  // reading the dictionary
+  auto keys_schema = schema_of([](ArrowSchema* s) {
+    NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(s->children[0], NANOARROW_TYPE_INT8));
+    NANOARROW_THROW_NOT_OK(ArrowSchemaAllocateDictionary(s->children[0]));
+    NANOARROW_THROW_NOT_OK(
+      ArrowSchemaInitFromType(s->children[0]->dictionary, NANOARROW_TYPE_STRUCT));
+  });
+  auto* keys       = keys_schema->children[0]->dictionary;
+  keys->n_children = 1;
+  EXPECT_THROW(std::ignore = size(keys_schema.get()), std::invalid_argument);
+  keys->n_children = 0;
+
+  // A struct child whose child is the struct itself
+  auto cycle = schema_of(
+    [](ArrowSchema* s) { NANOARROW_THROW_NOT_OK(ArrowSchemaSetTypeStruct(s->children[0], 1)); });
+  auto* child        = cycle->children[0];
+  auto* grandchild   = child->children[0];
+  child->children[0] = child;
+  EXPECT_THROW(std::ignore = size(cycle.get()), std::invalid_argument);
+  child->children[0] = grandchild;
+}
+
+TEST_F(PackFromArrowHostTest, InvalidArrays)
+{
+  // Dictionary keys must not be null
+  auto const null_key = make_table(
+    1,
+    [](ArrowSchema* schema) {
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(schema->children[0], NANOARROW_TYPE_INT8));
+      NANOARROW_THROW_NOT_OK(ArrowSchemaAllocateDictionary(schema->children[0]));
+      NANOARROW_THROW_NOT_OK(
+        ArrowSchemaInitFromType(schema->children[0]->dictionary, NANOARROW_TYPE_STRING_VIEW));
+    },
+    1,
+    [](ArrowArray* a, int) { NANOARROW_THROW_NOT_OK(ArrowArrayAppendInt(a->children[0], 1)); },
+    [](ArrowArray* a) {
+      append_string(a->children[0]->dictionary, "key");
+      NANOARROW_THROW_NOT_OK(ArrowArrayAppendNull(a->children[0]->dictionary, 1));
+    });
+  EXPECT_THROW(std::ignore = null_key.packed_size(), std::invalid_argument);
+
+  // The array must match the schema: here, a child without buffers, which a producer may leave
+  // null, for an INT32 schema
+  auto no_buffers = make_table(1, one_column(NANOARROW_TYPE_NA), 1, [](ArrowArray* a, int) {
+    NANOARROW_THROW_NOT_OK(ArrowArrayAppendNull(a->children[0], 1));
+  });
+  auto const int_schema =
+    make_table(1, one_column(NANOARROW_TYPE_INT32), 0, [](ArrowArray*, int) {});
+  ASSERT_EQ(no_buffers.array->children[0]->n_buffers, 0);
+  auto* buffers                          = no_buffers.array->children[0]->buffers;
+  no_buffers.array->children[0]->buffers = nullptr;
+  EXPECT_THROW(std::ignore = int_schema.packed_size(no_buffers.array.get()), std::invalid_argument);
+  no_buffers.array->children[0]->buffers = buffers;
+
+  // String views must stay within their data buffers, which must be there
+  auto views = make_table(1, one_column(NANOARROW_TYPE_STRING_VIEW), 1, [](ArrowArray* a, int) {
+    append_string(a->children[0], "longer than twelve bytes");
+  });
+  EXPECT_NO_THROW(std::ignore = views.packed_size());
+  auto* view =
+    reinterpret_cast<ArrowBinaryView*>(ArrowArrayBuffer(views.array->children[0], 1)->data);
+  auto const good        = *view;
+  view->ref.buffer_index = 5;
+  EXPECT_THROW(std::ignore = views.packed_size(), std::invalid_argument);
+  *view            = good;
+  view->ref.offset = 1000;
+  EXPECT_THROW(std::ignore = views.packed_size(), std::invalid_argument);
+  *view                                = good;
+  auto* data_buffer                    = views.array->children[0]->buffers[2];
+  views.array->children[0]->buffers[2] = nullptr;
+  EXPECT_THROW(std::ignore = views.packed_size(), std::invalid_argument);
+  views.array->children[0]->buffers[2] = data_buffer;
+
+  // A fixed-size list must not have a negative width, which nanoarrow does not check
+  auto const fixed_size_list = [](ArrowSchema* schema) {
+    NANOARROW_THROW_NOT_OK(
+      ArrowSchemaSetTypeFixedSize(schema->children[0], NANOARROW_TYPE_FIXED_SIZE_LIST, 2));
+    NANOARROW_THROW_NOT_OK(
+      ArrowSchemaSetType(schema->children[0]->children[0], NANOARROW_TYPE_INT8));
+  };
+  auto const one_list = [](ArrowArray* a, int) {
+    NANOARROW_THROW_NOT_OK(ArrowArrayAppendInt(a->children[0]->children[0], 1));
+    NANOARROW_THROW_NOT_OK(ArrowArrayAppendInt(a->children[0]->children[0], 2));
+    NANOARROW_THROW_NOT_OK(ArrowArrayFinishElement(a->children[0]));
+  };
+  auto negative = make_table(1, fixed_size_list, 1, one_list);
+  EXPECT_NO_THROW(std::ignore = negative.packed_size());
+  NANOARROW_THROW_NOT_OK(ArrowSchemaSetFormat(negative.schema->children[0], "+w:-2"));
+  EXPECT_THROW(std::ignore = negative.packed_size(), std::invalid_argument);
+
+  // A decimal scale whose negation, the cudf scale, does not fit in `int32_t`
+  auto const decimal = make_table(
+    1,
+    [](ArrowSchema* schema) {
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetFormat(schema->children[0], "d:9,-2147483648,32"));
+    },
+    0,
+    [](ArrowArray*, int) {});
+  EXPECT_THROW(std::ignore = decimal.packed_size(), cudf::data_type_error);
+
+  // Lengths whose buffer sizes would overflow `int64_t`: an INT64 column's data in bits, and a
+  // fixed-size list's child
+  auto int64s = make_table(1, one_column(NANOARROW_TYPE_INT64), 1, [](ArrowArray* a, int) {
+    NANOARROW_THROW_NOT_OK(ArrowArrayAppendInt(a->children[0], 1));
+  });
+  int64s.array->children[0]->length = std::numeric_limits<int64_t>::max() / 64 + 1;
+  EXPECT_THROW(std::ignore = int64s.packed_size(), std::overflow_error);
+  int64s.array->children[0]->length = 1;
+  auto lists                        = make_table(1, fixed_size_list, 1, one_list);
+  lists.array->children[0]->length  = std::numeric_limits<int64_t>::max() / 2 + 1;
+  EXPECT_THROW(std::ignore = lists.packed_size(), std::overflow_error);
+  lists.array->children[0]->length = 1;
+
+  // More dictionary keys than cudf supports, also in a table without rows
+  auto keys = make_table(
+    1,
+    [](ArrowSchema* schema) {
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(schema->children[0], NANOARROW_TYPE_INT32));
+      NANOARROW_THROW_NOT_OK(ArrowSchemaAllocateDictionary(schema->children[0]));
+      NANOARROW_THROW_NOT_OK(
+        ArrowSchemaInitFromType(schema->children[0]->dictionary, NANOARROW_TYPE_INT32));
+    },
+    0,
+    [](ArrowArray*, int) {},
+    [](ArrowArray* a) {
+      NANOARROW_THROW_NOT_OK(ArrowArrayAppendInt(a->children[0]->dictionary, 1));
+    });
+  EXPECT_NO_THROW(std::ignore = keys.packed_size());
+  keys.array->children[0]->dictionary->length =
+    int64_t{std::numeric_limits<cudf::size_type>::max()} + 1;
+  EXPECT_THROW(std::ignore = keys.packed_size(), std::overflow_error);
+}
+
+TEST_F(PackFromArrowHostTest, UnsupportedArrowTypes)
+{
+  // Arrow types without a packed layout, also as the child of a list, are rejected
+  for (auto type : {NANOARROW_TYPE_NA, NANOARROW_TYPE_BINARY}) {
+    for (bool in_list : {false, true}) {
+      SCOPED_TRACE(std::string{ArrowTypeString(type)} + (in_list ? " in a list" : ""));
+      auto const table = make_table(
+        1,
+        [&](ArrowSchema* schema) {
+          auto* column = schema->children[0];
+          if (in_list) {
+            NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(column, NANOARROW_TYPE_LIST));
+            column = column->children[0];
+          }
+          NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(column, type));
+        },
+        0,
+        [](ArrowArray*, int) {});
+      try {
+        std::ignore = table.packed_size();
+        ADD_FAILURE() << "expected cudf::data_type_error";
+      } catch (cudf::data_type_error const& e) {
+        EXPECT_NE(std::string{e.what()}.find("Unsupported Arrow type for pack_from_arrow_host"),
+                  std::string::npos)
+          << e.what();
+      }
+    }
+  }
+}
+
+TEST_F(PackFromArrowHostTest, InvalidListOffsets)
+{
+  // A list of three rows over a child of two values, with offsets [0, 1, 1, 2]. nanoarrow checks
+  // only the first and last offsets of the whole array, so the offsets where a slice starts and
+  // ends are checked when planning.
+  auto table = make_table(
+    1,
+    [](ArrowSchema* schema) {
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(schema->children[0], NANOARROW_TYPE_LIST));
+      NANOARROW_THROW_NOT_OK(
+        ArrowSchemaSetType(schema->children[0]->children[0], NANOARROW_TYPE_INT32));
+    },
+    3,
+    [](ArrowArray* a, int i) {
+      if (i != 1) { NANOARROW_THROW_NOT_OK(ArrowArrayAppendInt(a->children[0]->children[0], i)); }
+      NANOARROW_THROW_NOT_OK(ArrowArrayFinishElement(a->children[0]));
+    });
+  EXPECT_NO_THROW(std::ignore = table.packed_size());
+  auto* offsets = reinterpret_cast<int32_t*>(ArrowArrayBuffer(table.array->children[0], 1)->data);
+  auto const middle = slice_batch(*table.array.get(), 1, 1);
+  offsets[1]        = 3;
+  offsets[2]        = 4;
+  EXPECT_THROW(std::ignore = table.packed_size(&middle), std::invalid_argument);
+  offsets[1] = 2;
+  offsets[2] = 1;
+  EXPECT_THROW(std::ignore = table.packed_size(&middle), std::invalid_argument);
+}
+
+TEST_F(PackFromArrowHostTest, InvalidStringOffsets)
+{
+  // Strings "a", "" and "b", with offsets [0, 1, 1, 2]: the end offset of a slice must be within
+  // the chars that nanoarrow checked for the whole array
+  auto table        = make_table(1, one_column(NANOARROW_TYPE_STRING), 3, [](ArrowArray* a, int i) {
+    append_string(a->children[0], std::array<std::string_view, 3>{"a", "", "b"}[i]);
+  });
+  auto const middle = slice_batch(*table.array.get(), 1, 1);
+  EXPECT_NO_THROW(std::ignore = table.packed_size(&middle));
+  reinterpret_cast<int32_t*>(ArrowArrayBuffer(table.array->children[0], 1)->data)[2] = 5;
+  EXPECT_THROW(std::ignore = table.packed_size(&middle), std::invalid_argument);
 }

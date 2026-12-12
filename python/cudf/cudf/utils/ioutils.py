@@ -292,6 +292,9 @@ index : bool, default None
     The writer needs permission to list files, read Parquet footers and check
     the signature of visible files with unfamiliar extensions. Keep unreadable
     sidecars outside the dataset or use Arrow's ignored ``.`` or ``_`` prefixes.
+    If the dataset was created with ``index=False``, reading it together with
+    later range-indexed fragments produces a positional index. Each appended
+    fragment retains its own labels when read separately.
     When appending to a metadata-only dataset, size-split fragments store their
     own ranges. Earlier cuDF readers and PyArrow dataset readers can return
     positional labels when combining these ranges. Start the dataset with

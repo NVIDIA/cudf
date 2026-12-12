@@ -22,6 +22,7 @@ from cudf_polars.dsl.expressions.base import ExecutionContext, Expr
 from cudf_polars.dsl.utils.reshape import broadcast
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from typing import Self
 
     from polars import _plr as polars
@@ -1104,6 +1105,335 @@ def _scale_ticks(
     )
 
 
+def _ambiguous_literal(ambiguous: Expr) -> str | None:
+    """Validate an ``ambiguous`` argument and return its value if it is a literal."""
+    from cudf_polars.dsl.expressions.literal import Literal
+
+    if ambiguous.dtype.id() != plc.TypeId.STRING:
+        raise SchemaError(
+            "invalid series dtype: expected `String`, got "
+            f"`{ambiguous.dtype.polars_type}`"
+        )
+    if not isinstance(ambiguous, Literal):
+        return None
+    if ambiguous.value is not None and ambiguous.value not in {
+        "earliest",
+        "latest",
+        "null",
+        "raise",
+    }:
+        raise InvalidOperationError(
+            f"Invalid argument {ambiguous.value}, expected one of: "
+            '"earliest", "latest", "null", "raise"'
+        )
+    return ambiguous.value
+
+
+def _is_null_literal(expr: Expr) -> bool:
+    from cudf_polars.dsl.expressions.literal import Literal
+
+    return isinstance(expr, Literal) and expr.value is None
+
+
+def _days_from_civil(
+    year: plc.expressions.Expression,
+    month: plc.expressions.Expression,
+    stream: Stream,
+) -> plc.expressions.Expression:
+    """
+    Days since the epoch of the first day of ``month`` in ``year``.
+
+    Howard Hinnant's ``days_from_civil``, exact for any INT64 year.
+    """
+
+    def lit(value: int) -> plc.expressions.Literal:
+        return _int64_literal(value, stream)
+
+    def op(
+        operator: plc.expressions.ASTOperator, *operands: plc.expressions.Expression
+    ) -> plc.expressions.Operation:
+        return plc.expressions.Operation(operator, *operands)
+
+    # Count years from March, so that the leap day is the last day of a year.
+    y = op(_AST.SUB, year, op(_AST.FLOOR_DIV, op(_AST.SUB, lit(14), month), lit(12)))
+    era = op(_AST.FLOOR_DIV, y, lit(400))
+    year_of_era = op(_AST.PYMOD, y, lit(400))
+    month_from_march = op(_AST.PYMOD, op(_AST.ADD, month, lit(9)), lit(12))
+    day_of_year = op(
+        _AST.FLOOR_DIV,
+        op(_AST.ADD, op(_AST.MUL, lit(153), month_from_march), lit(2)),
+        lit(5),
+    )
+    day_of_era = op(
+        _AST.ADD,
+        op(
+            _AST.SUB,
+            op(
+                _AST.ADD,
+                op(_AST.MUL, year_of_era, lit(365)),
+                op(_AST.FLOOR_DIV, year_of_era, lit(4)),
+            ),
+            op(_AST.FLOOR_DIV, year_of_era, lit(100)),
+        ),
+        day_of_year,
+    )
+    return op(
+        _AST.SUB,
+        op(_AST.ADD, op(_AST.MUL, era, lit(_DAYS_PER_400_YEARS)), day_of_era),
+        lit(719_468),
+    )
+
+
+def _replace(
+    column: Column,
+    components: list[plc.Column | None],
+    tz_desc: tuple[str, str] | None,
+    ambiguous_scalar: str | None,
+    ambiguous_column: plc.Column | None,
+    stream: Stream,
+) -> plc.Column:
+    """
+    Evaluate ``dt.replace``.
+
+    ``components`` are the INT64 year, month, day, hour, minute, second and
+    microsecond. A component that is ``None``, or null in a row, keeps the
+    value of ``column``.
+    """
+    year, month, day, hour, minute, second, microsecond = components
+    a, b, c, d = (plc.expressions.ColumnReference(i) for i in range(4))
+
+    def lit(value: int) -> plc.expressions.Literal:
+        return _int64_literal(value, stream)
+
+    def op(
+        operator: plc.expressions.ASTOperator, *operands: plc.expressions.Expression
+    ) -> plc.expressions.Operation:
+        return plc.expressions.Operation(operator, *operands)
+
+    def evaluate(
+        columns: list[plc.Column], expression: plc.expressions.Expression
+    ) -> plc.Column:
+        return _evaluate_int64(columns, expression, stream)
+
+    def resolve(
+        component: plc.Column | None, existing: Callable[[], plc.Column]
+    ) -> plc.Column:
+        if component is None:
+            return existing()
+        return plc.replace.replace_nulls(component, existing(), stream=stream)
+
+    def outside(
+        value: plc.expressions.Expression, low: int, high: int
+    ) -> plc.expressions.Operation:
+        return op(
+            _AST.LOGICAL_OR,
+            op(_AST.LESS, value, lit(low)),
+            op(_AST.GREATER, value, lit(high)),
+        )
+
+    def invalid(
+        columns: list[plc.Column], expression: plc.expressions.Expression
+    ) -> plc.Column:
+        return plc.transform.compute_column(
+            plc.Table(columns), expression, stream=stream
+        )
+
+    def check(masks: list[plc.Column | None], unreplaced: plc.Column | None) -> None:
+        columns = [m for m in masks if m is not None]
+        if not columns:
+            return
+        refs = [plc.expressions.ColumnReference(i) for i in range(len(columns))]
+        expression = refs[0] if len(refs) == 1 else op(_AST.LOGICAL_OR, *refs)
+        if unreplaced is not None and len(columns) == 1:
+            x = plc.expressions.ColumnReference(1)
+            expression = op(_AST.LOGICAL_OR, expression, op(_AST.NOT_EQUAL, x, x))
+            columns.append(unreplaced)
+        if plc.reduce.reduce(
+            invalid(columns, expression),
+            plc.aggregation.any(),
+            plc.DataType(plc.TypeId.BOOL8),
+            stream=stream,
+        ).to_py(stream=stream):
+            raise ComputeError("Invalid date or time components supplied")
+
+    local = Column(_local_wall_clock(column.obj, tz_desc, stream), dtype=column.dtype)
+    ticks = local.astype(_INT64_DTYPE, stream=stream).obj
+    is_date = column.obj.type().id() == plc.TypeId.TIMESTAMP_DAYS
+    if is_date:
+        ticks_per_day = 1
+        days = ticks
+    else:
+        tick = _TIMESTAMP_TICK_NANOSECONDS[column.obj.type().id()]
+        ticks_per_day = _NANOSECONDS_PER_DAY // tick
+        days = evaluate([ticks], op(_AST.FLOOR_DIV, a, lit(ticks_per_day)))
+    invalid_date: plc.Column | None = None
+    invalid_time: plc.Column | None = None
+
+    if any(component is not None for component in (year, month, day)):
+
+        def extract(
+            component: plc.datetime.DatetimeComponent,
+        ) -> Callable[[], plc.Column]:
+            return lambda: (
+                Column(
+                    plc.datetime.extract_datetime_component(
+                        local.obj, component, stream=stream
+                    ),
+                    dtype=DataType(pl.Int16()),
+                )
+                .astype(_INT64_DTYPE, stream=stream)
+                .obj
+            )
+
+        columns = [
+            resolve(year, extract(plc.datetime.DatetimeComponent.YEAR)),
+            resolve(month, extract(plc.datetime.DatetimeComponent.MONTH)),
+            resolve(day, extract(plc.datetime.DatetimeComponent.DAY)),
+        ]
+        month_start = _days_from_civil(a, b, stream)
+        next_month_start = _days_from_civil(
+            op(_AST.ADD, a, op(_AST.FLOOR_DIV, b, lit(12))),
+            op(_AST.ADD, op(_AST.PYMOD, b, lit(12)), lit(1)),
+            stream,
+        )
+        # chrono's NaiveDate supports the years -262144 to 262143.
+        invalid_date = invalid(
+            columns,
+            op(
+                _AST.LOGICAL_OR,
+                op(
+                    _AST.LOGICAL_OR,
+                    outside(a, -262_144, 262_143),
+                    outside(b, 1, 12),
+                ),
+                op(
+                    _AST.LOGICAL_OR,
+                    op(_AST.LESS, c, lit(1)),
+                    op(_AST.GREATER, c, op(_AST.SUB, next_month_start, month_start)),
+                ),
+            ),
+        )
+        days = evaluate(columns, op(_AST.SUB, op(_AST.ADD, month_start, c), lit(1)))
+
+    if is_date:
+        check([invalid_date], None)
+        result = Column(days, dtype=_INT64_DTYPE).astype(column.dtype, stream=stream)
+    else:
+        time_of_day = evaluate([ticks], op(_AST.PYMOD, a, lit(ticks_per_day)))
+        if any(c is not None for c in (hour, minute, second, microsecond)):
+            ticks_per_second = _NANOSECONDS_PER_UNIT["s"] // tick
+
+            def existing(seconds: int, modulus: int) -> Callable[[], plc.Column]:
+                return lambda: evaluate(
+                    [time_of_day],
+                    op(
+                        _AST.PYMOD,
+                        op(_AST.FLOOR_DIV, a, lit(seconds * ticks_per_second)),
+                        lit(modulus),
+                    ),
+                )
+
+            # polars sets the sub-second part to microsecond * 1000 nanoseconds.
+            columns = [
+                resolve(hour, existing(3_600, 24)),
+                resolve(minute, existing(60, 60)),
+                resolve(second, existing(1, 60)),
+                resolve(
+                    None
+                    if microsecond is None
+                    else evaluate(
+                        # Clamp first so that the product cannot wrap into range.
+                        [
+                            plc.replace.clamp(
+                                microsecond,
+                                plc.Scalar.from_py(-1, _INT64, stream=stream),
+                                plc.Scalar.from_py(2_000_000, _INT64, stream=stream),
+                                stream=stream,
+                            )
+                        ],
+                        op(_AST.MUL, a, lit(1_000)),
+                    ),
+                    lambda: evaluate(
+                        [time_of_day],
+                        op(
+                            _AST.MUL,
+                            op(_AST.PYMOD, a, lit(ticks_per_second)),
+                            lit(tick),
+                        ),
+                    ),
+                ),
+            ]
+            # chrono allows up to two seconds of nanoseconds when the second
+            # is 59, to represent a leap second.
+            invalid_time = invalid(
+                columns,
+                op(
+                    _AST.LOGICAL_OR,
+                    op(
+                        _AST.LOGICAL_OR,
+                        outside(a, 0, 23),
+                        op(_AST.LOGICAL_OR, outside(b, 0, 59), outside(c, 0, 59)),
+                    ),
+                    op(
+                        _AST.LOGICAL_OR,
+                        outside(d, 0, 1_999_999_999),
+                        op(
+                            _AST.LOGICAL_AND,
+                            op(_AST.GREATER, d, lit(999_999_999)),
+                            op(_AST.NOT_EQUAL, c, lit(59)),
+                        ),
+                    ),
+                ),
+            )
+            seconds_of_day = op(
+                _AST.ADD,
+                op(_AST.MUL, op(_AST.ADD, op(_AST.MUL, a, lit(60)), b), lit(60)),
+                c,
+            )
+            time_of_day = evaluate(
+                columns,
+                op(
+                    _AST.ADD,
+                    op(_AST.MUL, seconds_of_day, lit(ticks_per_second)),
+                    op(_AST.FLOOR_DIV, d, lit(tick)),
+                ),
+            )
+        # Like polars, validate only rows where all seven resolved fields are
+        # non-null. An unreplaced part is null exactly where ``column`` is, so
+        # it adds ``x != x``: null on those rows and false elsewhere.
+        check(
+            [invalid_date, invalid_time],
+            days if invalid_date is None else time_of_day,
+        )
+        result = Column(
+            evaluate(
+                [days, time_of_day],
+                op(_AST.ADD, op(_AST.MUL, a, lit(ticks_per_day)), b),
+            ),
+            dtype=_INT64_DTYPE,
+        ).astype(column.dtype, stream=stream)
+        if tz_desc is not None:
+            result = Column(
+                _localize(
+                    result.obj,
+                    *tz_desc,
+                    ambiguous_scalar,
+                    ambiguous_column,
+                    "raise",
+                    stream,
+                ),
+                dtype=column.dtype,
+            )
+    if column.null_count == 0:
+        return result.obj
+    return plc.copying.copy_if_else(
+        result.obj,
+        plc.Scalar.from_py(None, column.obj.type(), stream=stream),
+        plc.unary.is_valid(column.obj, stream=stream),
+        stream=stream,
+    )
+
+
 class TemporalFunction(Expr):
     class Name(IntEnum):
         """Internal and picklable representation of polars' `TemporalFunction`."""
@@ -1231,6 +1561,7 @@ class TemporalFunction(Expr):
         Name.DaysInMonth,
         Name.Quarter,
         Name.ConvertTimeZone,
+        Name.Replace,
         Name.ReplaceTimeZone,
         *_CENTURY_MILLENNIUM_DIVISOR.keys(),
         *_TOTAL_COMPONENT_NANOSECONDS.keys(),
@@ -1283,27 +1614,20 @@ class TemporalFunction(Expr):
             self.children[0].dtype.plc_type
         ):
             raise NotImplementedError("ToString is not supported on duration types")
+        elif self.name is TemporalFunction.Name.Replace:
+            column, *components, ambiguous = self.children
+            if not all(
+                _is_null_literal(component)
+                or plc.traits.is_integral_not_bool(component.dtype.plc_type)
+                for component in components
+            ):
+                raise NotImplementedError("dt.replace with non-integer components")
+            child_dtype = column.dtype.polars_type
+            if isinstance(child_dtype, pl.Datetime) and child_dtype.time_zone:
+                self.ambiguous_scalar = _ambiguous_literal(ambiguous)
+                self.tz_descs = (_get_tz_desc(child_dtype.time_zone), None)
         elif self.name is TemporalFunction.Name.ReplaceTimeZone:
-            from cudf_polars.dsl.expressions.literal import Literal
-
-            ambiguous = self.children[1]
-            if ambiguous.dtype.id() != plc.TypeId.STRING:
-                raise SchemaError(
-                    "invalid series dtype: expected `String`, got "
-                    f"`{ambiguous.dtype.polars_type}`"
-                )
-            if isinstance(ambiguous, Literal):
-                self.ambiguous_scalar = ambiguous.value
-                if self.ambiguous_scalar is not None and self.ambiguous_scalar not in {
-                    "earliest",
-                    "latest",
-                    "null",
-                    "raise",
-                }:
-                    raise InvalidOperationError(
-                        f"Invalid argument {self.ambiguous_scalar}, expected one of: "
-                        '"earliest", "latest", "null", "raise"'
-                    )
+            self.ambiguous_scalar = _ambiguous_literal(self.children[1])
             from_zone = cast(
                 "pl.Datetime", self.children[0].dtype.polars_type
             ).time_zone
@@ -1362,6 +1686,35 @@ class TemporalFunction(Expr):
         self, df: DataFrame, *, context: ExecutionContext = ExecutionContext.FRAME
     ) -> Column:
         """Evaluate this expression given a dataframe for context."""
+        if self.name is TemporalFunction.Name.Replace:
+            datetimes, *components, ambiguous_expr = self.children
+            tz_desc = self.tz_descs[0]
+            per_row_ambiguous = tz_desc is not None and self.ambiguous_scalar is None
+            specified = [c for c in components if not _is_null_literal(c)]
+            input_column, *evaluated = broadcast(
+                *(
+                    child.evaluate(df, context=context)
+                    for child in [
+                        datetimes,
+                        *specified,
+                        *([ambiguous_expr] if per_row_ambiguous else []),
+                    ]
+                ),
+                stream=df.stream,
+            )
+            ambiguous_column = evaluated.pop().obj if per_row_ambiguous else None
+            ints = iter(c.astype(_INT64_DTYPE, stream=df.stream).obj for c in evaluated)
+            return Column(
+                _replace(
+                    input_column,
+                    [None if _is_null_literal(c) else next(ints) for c in components],
+                    tz_desc,
+                    self.ambiguous_scalar,
+                    ambiguous_column,
+                    df.stream,
+                ),
+                dtype=self.dtype,
+            )
         columns = [child.evaluate(df, context=context) for child in self.children]
         if self.name in self._LOCAL_FIELDS and self.tz_descs[0] is not None:
             (column,) = columns

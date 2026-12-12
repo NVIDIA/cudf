@@ -1433,7 +1433,7 @@ def _(
     dtype: DataType,
     schema: Schema,
 ) -> expr.Expr:
-    name = node.function_data[0]
+    name = _function_data(node)[0]
     previous = translator._list_literals_as_elements
     translator._list_literals_as_elements = name in _LIST_LITERAL_CONSUMERS
     try:
@@ -1442,14 +1442,20 @@ def _(
         translator._list_literals_as_elements = previous
 
 
+def _function_data(node: plrs._expr_nodes.Function) -> tuple[Any, ...]:
+    # polars passes TemporalFunction.Replace bare instead of in a tuple.
+    data = node.function_data
+    return data if isinstance(data, tuple) else (data,)
+
+
 def _translate_function(
     node: plrs._expr_nodes.Function,
     translator: Translator,
     dtype: DataType,
     schema: Schema,
 ) -> expr.Expr:
-    name, *options = node.function_data
-    options = tuple(options)
+    data = _function_data(node)
+    name, options = data[0], data[1:]
     if isinstance(name, plrs._expr_nodes.StringFunction):
         if name in {
             plrs._expr_nodes.StringFunction.StripChars,

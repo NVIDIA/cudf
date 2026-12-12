@@ -834,6 +834,39 @@ class MultiIndex(Index):
         #     zip, no dedup, empty-result instead of KeyError on a missing
         #     combination).
         pandas_compatible = cudf.get_option("mode.pandas_compatible")
+        if (
+            pandas_compatible
+            and type(row_tuple) is tuple
+            and 0 < len(row_tuple) <= index.nlevels
+        ):
+            columns = index._columns[: len(row_tuple)]
+            if all(
+                not col.has_nulls()
+                and (
+                    (type(key) is str and is_dtype_obj_string(col.dtype))
+                    or (
+                        type(key) is int
+                        and isinstance(col.dtype, np.dtype)
+                        and col.dtype.kind == "i"
+                        and np.iinfo(col.dtype).min <= key <= np.iinfo(col.dtype).max
+                    )
+                )
+                for key, col in zip(row_tuple, columns, strict=True)
+            ):
+                # An exact or leading-prefix lookup needs neither a join nor
+                # ordering metadata. A mask preserves source order.
+                mask = None
+                for key, col in zip(row_tuple, columns, strict=True):
+                    matches = as_column(key, dtype=col.dtype, length=1).contains(col)
+                    mask = matches if mask is None else mask & matches
+                indices = (
+                    ColumnBase.from_range(range(max_length))
+                    .astype(SIZE_TYPE_DTYPE)
+                    .apply_retention_mask(mask)
+                )
+                if len(indices):
+                    return indices
+
         if pandas_compatible:
             # Build the lookup as the cartesian product, in key order, of the
             # per-level key lists (pandas semantics). A positional zip of the

@@ -8,15 +8,15 @@
 
 #include <cudf/detail/join/hash_join.hpp>
 #include <cudf/types.hpp>
-#include <cudf/utilities/memory_resource.hpp>
+
+#include <rmm/resource_ref.hpp>
 
 #include <cuda/buffer>
 #include <cuda/std/bit>
 #include <cuda/std/cstdint>
+#include <cuda/stream>
 
 #include <cstddef>
-#include <cstdint>
-#include <utility>
 
 namespace cudf::detail {
 

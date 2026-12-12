@@ -4,19 +4,25 @@
  */
 #pragma once
 
-#include <cudf/detail/row_operator/equality.cuh>
+#include <cudf/detail/row_operator/common_utils.cuh>
+#include <cudf/detail/row_operator/preprocessed_table.cuh>
+#include <cudf/hashing.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/mr/polymorphic_allocator.hpp>
 
+#include <cuco/extent.cuh>
+#include <cuco/pair.cuh>
+#include <cuco/probing_scheme.cuh>
 #include <cuco/static_set.cuh>
+#include <cuco/storage.cuh>
+#include <cuda/atomic>
 #include <cuda/buffer>
 #include <cuda/stream>
 
 #include <cstddef>
 #include <memory>
-#include <type_traits>
 #include <utility>
 
 namespace cudf::detail {

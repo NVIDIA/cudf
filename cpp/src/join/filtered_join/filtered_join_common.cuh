@@ -7,15 +7,19 @@
 
 #include <cudf/detail/join/filtered_join.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/hashing.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
 #include <cuco/detail/open_addressing/kernels.cuh>
+#include <cuco/detail/utility/cuda.hpp>
 #include <cuda/buffer>
 #include <cuda/iterator>
+#include <cuda/std/functional>
 #include <cuda/stream>
 #include <cuda_runtime_api.h>
 

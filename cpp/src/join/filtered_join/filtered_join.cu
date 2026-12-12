@@ -21,7 +21,6 @@
 #include <cudf/utilities/span.hpp>
 
 #include <rmm/mr/polymorphic_allocator.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cuco/extent.cuh>
 #include <cuda/buffer>

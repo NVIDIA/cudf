@@ -6,25 +6,32 @@
 #include "asof_join.hpp"
 
 #include <cudf/column/column_device_view.cuh>
+#include <cudf/column/column_device_view_base.cuh>
 #include <cudf/detail/device_scalar.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/row_operator/common_utils.cuh>
 #include <cudf/detail/row_operator/equality.cuh>
 #include <cudf/detail/row_operator/lexicographic.cuh>
+#include <cudf/detail/row_operator/lexicographic_common.cuh>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/join/asof_join.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_checks.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/exec_policy.hpp>
+#include <rmm/resource_ref.hpp>
 
 #include <cub/device/device_select.cuh>
 #include <cub/device/device_transform.cuh>
+#include <cuda/buffer>
 #include <cuda/iterator>
+#include <cuda/memory_resource>
 #include <cuda/std/algorithm>
 #include <cuda/std/execution>
 #include <cuda/stream>
@@ -32,6 +39,7 @@
 #include <thrust/fill.h>
 #include <thrust/transform.h>
 
+#include <cstddef>
 #include <memory>
 #include <stdexcept>
 #include <string>

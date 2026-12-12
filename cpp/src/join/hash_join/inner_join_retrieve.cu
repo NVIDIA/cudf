@@ -5,6 +5,19 @@
 
 #include "common.cuh"
 
+#include <cudf/detail/join/hash_join.hpp>
+#include <cudf/join/join.hpp>
+#include <cudf/table/table_view.hpp>
+#include <cudf/types.hpp>
+#include <cudf/utilities/memory_resource.hpp>
+
+#include <cuda/stream>
+
+#include <cstddef>
+#include <memory>
+#include <optional>
+#include <utility>
+
 namespace cudf::detail {
 
 template <typename Hasher>

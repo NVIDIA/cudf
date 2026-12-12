@@ -4,15 +4,21 @@
  */
 
 #include "common.cuh"
+#include "join/join_common_utils.hpp"
 
 #include <cudf/detail/device_scalar.hpp>
+#include <cudf/detail/join/hash_join.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
-#include <cudf/detail/utilities/vector_factories.hpp>
+#include <cudf/join/join.hpp>
+#include <cudf/table/table_view.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/std/cstdint>
+#include <cuda/stream>
 
+#include <cstddef>
 #include <limits>
 #include <stdexcept>
 

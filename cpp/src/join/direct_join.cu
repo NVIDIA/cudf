@@ -23,8 +23,10 @@
 #include <cuda/stream>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 
 namespace cudf {

@@ -6,7 +6,6 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/cudf_gtest.hpp>
-#include <cudf_test/testing_main.hpp>
 
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/experimental/parquet_footer.hpp>
@@ -1194,5 +1193,3 @@ TEST_F(ParquetFooterFacadeTest, LogicalTypeFieldWithWrongWireTypeIsSkipped)
   EXPECT_FALSE(parsed.schema[0].logical_type_payload.variant_type.has_value());
   EXPECT_THROW((void)experimental::read_parquet_footer_bytes(footer), cudf::logic_error);
 }
-
-CUDF_TEST_PROGRAM_MAIN()

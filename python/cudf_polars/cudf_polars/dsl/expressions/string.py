@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import functools
 import re
+import string
 from datetime import datetime
 from enum import IntEnum, auto
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from polars import Struct as pl_Struct  # noqa: TC002 (used in runtime cast())
-from polars.exceptions import InvalidOperationError
+from polars.exceptions import ComputeError, InvalidOperationError
 
 import pylibcudf as plc
 
@@ -28,6 +29,8 @@ if TYPE_CHECKING:
     from typing import Self
 
     from polars import _plr as polars
+
+    from rmm.pylibrmm.stream import Stream
 
     from cudf_polars.containers import DataFrame, DataType
 
@@ -162,6 +165,13 @@ class StringFunction(Expr):
     # backslash via a back-reference replacement template.
     _ESCAPE_REGEX_PATTERN: ClassVar[str] = r"([#$&()*+\-.?\[\\\]\^{|}~])"
     _ESCAPE_REGEX_REPLACEMENT: ClassVar[str] = r"\\1"
+    # strptime format specifiers that libcudf parses the same way as polars.
+    # libcudf does not support some other specifiers, such as %b, %.f and %T.
+    # Others parse differently in libcudf. %f reads the digits as a fraction
+    # of a second, but polars reads them as nanoseconds. libcudf ignores %j,
+    # reads year 69 as 1969 instead of 2069 for %y, and fails on a "+05:45"
+    # offset for %z.
+    _STRPTIME_SUPPORTED_SPECIFIERS: ClassVar[frozenset[str]] = frozenset("YmdHMSIp")
     __slots__ = ("_empty_regex", "_invalid_regex", "_regex_program", "name", "options")
     _non_child = ("dtype", "name", "options")
 
@@ -308,18 +318,72 @@ class StringFunction(Expr):
             )
         elif self.name is StringFunction.Name.Strptime:
             format, strict, exact, cache = self.options
-            if not format and not strict:
+            if format == "":
+                # libcudf raises ValueError for an empty format at evaluation
+                # time, too late to fall back.
+                raise NotImplementedError("Strptime does not support an empty format")
+            if format is not None and "\x00" in format:
+                # libcudf reads a regex pattern up to its first NUL, so the
+                # layout regex would ignore the rest of the format. Escaping
+                # the NUL doesn't help, because the regex engine reads a NUL
+                # at the end of each value, so it would match there.
+                raise NotImplementedError(
+                    "Strptime does not support a NUL character in the format"
+                )
+            if format is None and not strict:
                 raise NotImplementedError("format inference requires strict checking")
             if cache:
                 raise NotImplementedError("Strptime cache is a CPU feature")
             if not exact:
                 raise NotImplementedError("Strptime does not support exact=False")
-            if format is not None and re.search(r"(?<!%)(?:%%)*%#", format):
-                # libcudf rejects chrono's "#" flag (e.g. "%#z") at evaluation
-                # time, which is too late to fall back to the CPU. Escaped
-                # "%%" pairs are skipped, so "%%#z" (a literal "%#z") is fine.
+            if format is not None:
+                # "%%" is a literal "%", not a specifier, so it is skipped.
+                # This also rejects chrono flags such as "%#z", which libcudf
+                # would only reject at evaluation time, too late to fall back.
+                specs = [s for s in re.findall(r"%(.?)", format) if s != "%"]
+                unsupported = {
+                    spec
+                    for spec in specs
+                    if spec not in self._STRPTIME_SUPPORTED_SPECIFIERS
+                }
+                if unsupported:
+                    raise NotImplementedError(
+                        "Strptime does not support format specifiers "
+                        + ", ".join(sorted(f"%{s}" for s in unsupported))
+                    )
+                if len(specs) != len(set(specs)):
+                    # libcudf and polars can read a repeated specifier
+                    # differently. With "%I:%M %p %I" on "03:30 PM 03",
+                    # polars returns 15:30 and libcudf returns 03:30.
+                    raise NotImplementedError(
+                        "Strptime does not support a repeated format specifier"
+                    )
+                if ("I" in specs or "p" in specs) and (
+                    "I" not in specs
+                    or "p" not in specs
+                    or specs.index("p") < specs.index("I")
+                    or "H" in specs
+                ):
+                    # libcudf handles PM by adding 12 to the hour parsed
+                    # before %p. If %p comes first, %I then overwrites the
+                    # hour and the PM is lost. polars rejects the other
+                    # combinations: %I without %p, %p without %I, and %H
+                    # with %p.
+                    raise NotImplementedError(
+                        "Strptime only supports %p after %I, without %H"
+                    )
+            time_zone = getattr(self.dtype.polars_type, "time_zone", None)
+            if time_zone not in {None, "UTC"}:
+                # polars reads the strings as local times in time_zone, but
+                # libcudf reads them as UTC.
                 raise NotImplementedError(
-                    f"Strptime format {format!r} uses the unsupported '#' flag"
+                    f"Strptime to a datetime with time zone {time_zone!r}"
+                )
+            if time_zone is not None and format is None:
+                # polars can infer formats with UTC offsets such as "+10:00"
+                # and "Z". _infer_datetime_format does not support them.
+                raise NotImplementedError(
+                    "Strptime format inference to a datetime with a time zone"
                 )
         elif self.name in {
             StringFunction.Name.StripChars,
@@ -1093,48 +1157,90 @@ class StringFunction(Expr):
                     table = plc.stream_compaction.apply_retention_mask(
                         plc.Table([plc_col]), boolmask, stream=df.stream
                     )
-                    filtered = table.columns()[0]
-                    first_valid_data = plc.copying.get_element(
-                        filtered, 0, stream=df.stream
-                    ).to_py(stream=df.stream)
+                    valid = table.columns()[0]
                 else:
-                    first_valid_data = plc.copying.get_element(
-                        plc_col, 0, stream=df.stream
-                    ).to_py(stream=df.stream)
+                    valid = plc_col
+                first_valid_data = plc.copying.get_element(
+                    valid, 0, stream=df.stream
+                ).to_py(stream=df.stream)
 
+                date_only = self.dtype.plc_type.id() == plc.TypeId.TIMESTAMP_DAYS
                 # See https://github.com/NVIDIA/cudf/issues/20202 for we type ignore
-                format = _infer_datetime_format(first_valid_data)  # type: ignore[arg-type]
-                if not format:
-                    raise InvalidOperationError(
-                        "Unable to infer datetime format from data"
-                    )
-
-            is_timestamps = plc.strings.convert.convert_datetime.is_timestamp(
-                plc_col, format, stream=df.stream
-            )
-            if strict:
-                if not plc.reduce.reduce(
-                    is_timestamps,
-                    plc.aggregation.all(),
-                    plc.DataType(plc.TypeId.BOOL8),
-                    stream=df.stream,
-                ).to_py(stream=df.stream):
-                    raise InvalidOperationError("conversion from `str` failed.")
-            else:
-                not_timestamps = plc.unary.unary_operation(
-                    is_timestamps, plc.unary.UnaryOperator.NOT, stream=df.stream
+                format = _infer_datetime_format(
+                    first_valid_data,  # type: ignore[arg-type]
+                    date_only=date_only,
                 )
-                null = plc.Scalar.from_py(None, plc_col.type(), stream=df.stream)
-                plc_col = plc.copying.boolean_mask_scatter(
-                    [null], plc.Table([plc_col]), not_timestamps, stream=df.stream
-                ).columns()[0]
+                if not format:
+                    # polars guesses the format from the first value it can
+                    # parse, so a later value can set the format. Then the
+                    # first value fails the strict check. If no value can set
+                    # the format, or the first value that can has a time zone,
+                    # polars raises ComputeError instead.
+                    first_naive = _first_value_inferring_format(
+                        valid, date_only=date_only, time_zone=False, stream=df.stream
+                    )
+                    first_tz = _first_value_inferring_format(
+                        valid, date_only=date_only, time_zone=True, stream=df.stream
+                    )
+                    if first_naive is not None and (
+                        first_tz is None or first_naive < first_tz
+                    ):
+                        raise InvalidOperationError(
+                            "Unable to infer datetime format from data"
+                        )
+                    if first_tz is not None:
+                        raise ComputeError(_STRPTIME_TIME_ZONE_IN_DATA)
+                    raise ComputeError(
+                        "could not find an appropriate format to parse dates, "
+                        "please define a format"
+                    )
+                if "%z" in format:
+                    raise ComputeError(_STRPTIME_TIME_ZONE_IN_DATA)
+                # polars parses each value with any format in the family of
+                # the inferred format, so "2024-01-01" and "2024/01/02" can be
+                # in one column. A value matches the layout of at most one of
+                # these formats, so each value is parsed with the format it
+                # matches. The inferred format is tried first.
+                family = next(f for f in _INFER_FORMATS.values() if format in f)
+                formats = [format] + [
+                    fmt
+                    for fmt in family
+                    if fmt != format and not (date_only and "%H" in fmt)
+                ]
+            else:
+                formats = [format]
 
-            return Column(
-                plc.strings.convert.convert_datetime.to_timestamps(
-                    plc_col, self.dtype.plc_type, format, stream=df.stream
-                ),
-                dtype=self.dtype,
+            # A value that matches no format is null in timestamps.
+            is_timestamps, timestamps = _parse_with_format(
+                plc_col, formats[0], self.dtype.plc_type, stream=df.stream
             )
+            # Only format inference has more than one format, and it is
+            # always strict, so this is the only check in the usual case.
+            all_valid = (strict or len(formats) > 1) and _all_true(
+                is_timestamps, stream=df.stream
+            )
+            if not all_valid and len(formats) > 1:
+                for fmt in formats[1:]:
+                    matches, parsed = _parse_with_format(
+                        plc_col, fmt, self.dtype.plc_type, stream=df.stream
+                    )
+                    timestamps = plc.copying.copy_if_else(
+                        parsed, timestamps, matches, stream=df.stream
+                    )
+                    is_timestamps = plc.binaryop.binary_operation(
+                        is_timestamps,
+                        matches,
+                        plc.binaryop.BinaryOperator.LOGICAL_OR,
+                        plc.DataType(plc.TypeId.BOOL8),
+                        stream=df.stream,
+                    )
+                all_valid = _all_true(is_timestamps, stream=df.stream)
+            if strict and not all_valid:
+                raise InvalidOperationError(
+                    "conversion from `str` to "
+                    f"`{self.dtype.polars_type._string_repr()}` failed"
+                )
+            return Column(timestamps, dtype=self.dtype)
         elif self.name is StringFunction.Name.Replace:
             col_column, col_target, col_repl = columns
             n, _ = self.options
@@ -1223,7 +1329,270 @@ class StringFunction(Expr):
         )  # pragma: no cover; handled by init raising
 
 
-def _infer_datetime_format(val: str) -> str | None:
+# polars raises this when it infers a format with a UTC offset, but the
+# dtype has no time zone.
+_STRPTIME_TIME_ZONE_IN_DATA = (
+    "`strptime` / `to_datetime` was called with no format and no time zone, "
+    "but a time zone is part of the data"
+)
+
+_INFER_FORMATS: dict[str, list[str]] = {
+    "DATETIME_DMY": [
+        "%d-%m-%Y",
+        "%d/%m/%Y",
+        "%d.%m.%Y",
+        "%d-%m-%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M:%S",
+        "%d.%m.%Y %H:%M:%S",
+        "%d-%m-%Y %H:%M:%S.%f",
+        "%d/%m/%Y %H:%M:%S.%f",
+        "%d.%m.%Y %H:%M:%S.%f",
+    ],
+    "DATETIME_YMD": [
+        "%Y/%m/%d",
+        "%Y-%m-%d",
+        "%Y.%m.%d",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y.%m.%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S.%f",
+        "%Y/%m/%d %H:%M:%S.%f",
+        "%Y.%m.%d %H:%M:%S.%f",
+        "%Y-%m-%dT%H:%M:%S.%f",
+    ],
+    "DATETIME_YMDZ": [
+        "%Y-%m-%dT%H:%M:%S%z",
+        "%Y-%m-%dT%H:%M:%S.%f%z",
+        "%Y-%m-%d %H:%M:%S%z",
+        "%Y-%m-%d %H:%M:%S.%f%z",
+    ],
+}
+
+
+# Maps ASCII lowercase letters to uppercase. Works with str.translate and
+# plc.strings.translate.translate.
+_ASCII_UPPER: dict[int | str, int | str] = {
+    ord(c): ord(c.upper()) for c in string.ascii_lowercase
+}
+
+
+def _parse_with_format(
+    column: plc.Column,
+    fmt: str,
+    dtype: plc.DataType,
+    *,
+    stream: Stream,
+) -> tuple[plc.Column, plc.Column]:
+    """
+    Parse a strings column with a strptime format.
+
+    Return a boolean column that is True where the value matches fmt, and
+    the parsed timestamps, which are null where it is not True. column must
+    be valid on stream, and the results are valid on stream. This
+    synchronizes stream with the host, because libcudf copies the regex and
+    the format to the device.
+    """
+    # is_timestamp ignores any text after the format, so it accepts
+    # "2024-01-01junk" for "%Y-%m-%d". With "%9f" it also accepts
+    # "12:00:00." with no digits. polars rejects both, so the whole value
+    # must also match the layout of the format.
+    matches_layout = plc.strings.contains.contains_re(
+        column,
+        plc.strings.regex_program.RegexProgram.create(
+            _format_regex(fmt, year=r"-?[0-9]{1,4}"),
+            plc.strings.regex_flags.RegexFlags.DEFAULT,
+        ),
+        stream=stream,
+    )
+    if fmt.endswith(".%f"):
+        # libcudf reads only 6 digits for %f. %9f reads up to 9 digits, so
+        # nanoseconds keep full precision.
+        fmt = fmt.removesuffix("%f") + "%9f"
+    # re.split puts the letter after each "%" at the odd positions.
+    parts = re.split(r"%(.)", fmt)
+    if "p" in parts[1::2]:
+        # polars reads the meridiem in any case, such as "Am", but libcudf
+        # reads only "AM", "am", "PM" and "pm". So ASCII letters in the
+        # values and in the literal text of the format are uppercased. Other
+        # characters are left as they are, so both sides still match. The
+        # layout check above ran on the original values, so the case of
+        # literal text is still checked.
+        column = plc.strings.translate.translate(column, _ASCII_UPPER, stream=stream)
+        fmt = "".join(
+            f"%{part}" if i % 2 else part.translate(_ASCII_UPPER)
+            for i, part in enumerate(parts)
+        )
+    matches = _is_timestamp_in_layout(column, matches_layout, fmt, stream=stream)
+    # to_timestamps expects values that match the format. It can read past
+    # the end of a short value, such as "%p" on a value that ends in "P".
+    # So every other value is null before it is parsed.
+    column = plc.copying.copy_if_else(
+        column,
+        plc.Scalar.from_py(None, column.type(), stream=stream),
+        matches,
+        stream=stream,
+    )
+    return matches, plc.strings.convert.convert_datetime.to_timestamps(
+        column, dtype, fmt, stream=stream
+    )
+
+
+def _is_timestamp_in_layout(
+    column: plc.Column, layout: plc.Column, fmt: str, *, stream: Stream
+) -> plc.Column:
+    """
+    Return a boolean column that is True where a value is a timestamp in fmt.
+
+    layout says which values match the layout of fmt, from _format_regex.
+    Only those values are passed to is_timestamp. The others are False, and
+    null values stay null. column and layout must be valid on stream, and the
+    result is valid on stream. This synchronizes stream with the host,
+    because libcudf copies the format to the device.
+    """
+    # A value that matches the layout has every field of fmt. The other
+    # values are False in the result, so they are null before is_timestamp
+    # runs and it checks only values in the layout.
+    masked = plc.copying.copy_if_else(
+        column,
+        plc.Scalar.from_py(None, column.type(), stream=stream),
+        layout,
+        stream=stream,
+    )
+    # Where layout is False, the result is False, not the null that
+    # is_timestamp returns for the masked value. A strict check reduces with
+    # all(), which skips nulls.
+    return plc.copying.copy_if_else(
+        plc.strings.convert.convert_datetime.is_timestamp(masked, fmt, stream=stream),
+        layout,
+        layout,
+        stream=stream,
+    )
+
+
+def _all_true(column: plc.Column, *, stream: Stream) -> bool:
+    """
+    Return whether every non-null value in a boolean column is True.
+
+    column must be valid on stream. This synchronizes stream with the host to
+    read the result.
+    """
+    return bool(
+        plc.reduce.reduce(
+            column, plc.aggregation.all(), plc.DataType(plc.TypeId.BOOL8), stream=stream
+        ).to_py(stream=stream)
+    )
+
+
+def _format_regex(fmt: str, *, year: str = r"[0-9]{4}") -> str:
+    """Return a regex that matches a whole string in the layout of fmt."""
+    # The regexes use [0-9] because \d also matches other digits, such as
+    # the fullwidth digit two (U+FF12), which polars and is_timestamp do not
+    # read.
+    specifiers = {
+        "Y": year,
+        # Any number of fraction digits matches. When polars converts, it
+        # ignores digits after the ninth, and so does is_timestamp with %9f.
+        "f": r"[0-9]+",
+        "p": "[AaPp][Mm]",
+        # polars rejects offset minutes above 59.
+        "z": r"([+-][0-9]{2}(:?[0-5][0-9])?|Z)",
+        "%": "%",
+    }
+    # re.split puts the letter after each "%" at the odd positions.
+    parts = re.split(r"%(.)", fmt)
+    # "$" also matches before a newline at the end, so "2024-01-01\n" would
+    # match "%Y-%m-%d". "\Z" matches only at the end of the string.
+    return (
+        r"\A"
+        + "".join(
+            specifiers.get(part, r"[0-9]{1,2}")
+            if i % 2
+            else re.sub(StringFunction._ESCAPE_REGEX_PATTERN, r"\\\1", part)
+            for i, part in enumerate(parts)
+        )
+        + r"\Z"
+    )
+
+
+def _first_value_inferring_format(
+    column: plc.Column, *, date_only: bool, time_zone: bool, stream: Stream
+) -> int | None:
+    """
+    Return the index of the first value that parses with a format from _INFER_FORMATS.
+
+    Only formats with a UTC offset are checked if time_zone is True, and only
+    formats without one otherwise. Return None if no value parses. column
+    must be valid on stream. This synchronizes stream with the host to read
+    the index.
+    """
+    any_match: plc.Column | None = None
+    for formats in _INFER_FORMATS.values():
+        for fmt in formats:
+            if (date_only and "%H" in fmt) or (("%z" in fmt) != time_zone):
+                continue
+            candidate = column
+            if "%z" in fmt:
+                # libcudf's %z reads only "+HHMM" and "Z", but polars also
+                # infers "+HH:MM" and "+HH". The regex below checks the
+                # offset, so is_timestamp checks the rest without it.
+                candidate = plc.strings.replace_re.replace_re(
+                    column,
+                    plc.strings.regex_program.RegexProgram.create(
+                        _format_regex("%z").removeprefix(r"\A"),
+                        plc.strings.regex_flags.RegexFlags.DEFAULT,
+                    ),
+                    plc.Scalar.from_py("", stream=stream),
+                    stream=stream,
+                )
+            # is_timestamp ignores characters after the format, so the regex
+            # checks that the value has no extra text.
+            matches = _is_timestamp_in_layout(
+                candidate,
+                plc.strings.contains.contains_re(
+                    column,
+                    plc.strings.regex_program.RegexProgram.create(
+                        _format_regex(fmt), plc.strings.regex_flags.RegexFlags.DEFAULT
+                    ),
+                    stream=stream,
+                ),
+                fmt.removesuffix("%z").replace("%f", "%9f"),
+                stream=stream,
+            )
+            any_match = (
+                matches
+                if any_match is None
+                else plc.binaryop.binary_operation(
+                    any_match,
+                    matches,
+                    plc.binaryop.BinaryOperator.LOGICAL_OR,
+                    plc.DataType(plc.TypeId.BOOL8),
+                    stream=stream,
+                )
+            )
+    if any_match is None:
+        # date_only with time_zone leaves no formats to check.
+        return None
+    size_type = plc.DataType(plc.TypeId.INT32)
+    indices = plc.filling.sequence(
+        column.size(),
+        plc.Scalar.from_py(0, size_type, stream=stream),
+        plc.Scalar.from_py(1, size_type, stream=stream),
+        stream=stream,
+    )
+    (matching,) = plc.stream_compaction.apply_retention_mask(
+        plc.Table([indices]), any_match, stream=stream
+    ).columns()
+    # Reduce on the GPU, so only one value is copied to the host.
+    return cast(
+        "int | None",
+        plc.reduce.reduce(
+            matching, plc.aggregation.min(), size_type, stream=stream
+        ).to_py(stream=stream),
+    )
+
+
+def _infer_datetime_format(val: str, *, date_only: bool) -> str | None:
     # port of parts of infer.rs and patterns.rs from polars rust
     DATETIME_DMY_RE = re.compile(
         r"""
@@ -1248,9 +1617,9 @@ def _infer_datetime_format(val: str) -> str | None:
             )?
         )?
         ['"]?
-        $
+        \Z
     """,
-        re.VERBOSE,
+        re.VERBOSE | re.ASCII,
     )
 
     DATETIME_YMD_RE = re.compile(
@@ -1276,9 +1645,9 @@ def _infer_datetime_format(val: str) -> str | None:
             )?
         )?
         ['"]?
-        $
+        \Z
     """,
-        re.VERBOSE,
+        re.VERBOSE | re.ASCII,
     )
 
     DATETIME_YMDZ_RE = re.compile(
@@ -1305,34 +1674,10 @@ def _infer_datetime_format(val: str) -> str | None:
             [+-](\d{2})(:?(\d{2}))? | Z
         )
         ['"]?
-        $
+        \Z
     """,
-        re.VERBOSE,
+        re.VERBOSE | re.ASCII,
     )
-    PATTERN_FORMATS = {
-        "DATETIME_DMY": [
-            "%d-%m-%Y",
-            "%d/%m/%Y",
-            "%d.%m.%Y",
-            "%d-%m-%Y %H:%M:%S",
-            "%d/%m/%Y %H:%M:%S",
-            "%d.%m.%Y %H:%M:%S",
-        ],
-        "DATETIME_YMD": [
-            "%Y/%m/%d",
-            "%Y-%m-%d",
-            "%Y.%m.%d",
-            "%Y-%m-%d %H:%M:%S",
-            "%Y/%m/%d %H:%M:%S",
-            "%Y.%m.%d %H:%M:%S",
-            "%Y-%m-%dT%H:%M:%S",
-        ],
-        "DATETIME_YMDZ": [
-            "%Y-%m-%dT%H:%M:%S%z",
-            "%Y-%m-%dT%H:%M:%S.%f%z",
-            "%Y-%m-%d %H:%M:%S%z",
-        ],
-    }
     for pattern_name, regex in [
         ("DATETIME_DMY", DATETIME_DMY_RE),
         ("DATETIME_YMD", DATETIME_YMD_RE),
@@ -1343,9 +1688,27 @@ def _infer_datetime_format(val: str) -> str | None:
             month = int(m.group("month"))
             if not (1 <= month <= 12):
                 continue
-            for fmt in PATTERN_FORMATS[pattern_name]:
+            # datetime.strptime reads at most 6 digits for %f, but the
+            # regexes above allow up to 9. Drop the extra digits for this
+            # check only.
+            check_val = re.sub(r"(\.\d{6})\d+", r"\1", val)
+            # Python's datetime rejects a leap second, but polars and
+            # libcudf accept a second of 60. Read it as 59 for this check
+            # only, so a leap-second value can set the format. The seconds
+            # follow the hour and minute, and end the value or precede a
+            # fraction, a time zone, or a closing quote.
+            check_val = re.sub(
+                r"(\d{1,2}:\d{1,2}:)60(?=$|[\.+Z'\"]|-)",
+                r"\g<1>59",
+                check_val,
+            )
+            for fmt in _INFER_FORMATS[pattern_name]:
+                if date_only and "%H" in fmt:
+                    # polars guesses only formats without a time, such as
+                    # "%Y-%m-%d", when it parses to a date.
+                    continue
                 try:
-                    datetime.strptime(val, fmt)
+                    datetime.strptime(check_val, fmt)
                 except ValueError:
                     continue
                 else:

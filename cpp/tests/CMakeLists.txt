@@ -390,12 +390,11 @@ ConfigureTest(
 )
 # These cases need multi-GiB device allocations.
 ConfigureTest(
-  PARQUET_LARGE_TEST io/parquet_large_test.cu io/parquet_common.cpp io/parquet_test.cpp
+  PARQUET_LARGE_INPUT_TEST io/parquet_large_input_test.cu io/parquet_common.cpp io/parquet_test.cpp
   GPUS 1
   PERCENT 100
 )
 ConfigureTest(COMPACT_PROTOCOL_READER_TEST io/compact_protocol_reader_test.cpp)
-ConfigureTest(PARQUET_FOOTER_FACADE_TEST io/experimental/parquet_footer_facade_test.cpp)
 ConfigureTest(
   HYBRID_SCAN_TEST
   io/experimental/hybrid_scan_common.cpp
@@ -410,17 +409,10 @@ ConfigureTest(
 )
 ConfigureTest(VARIANT_EXTRACT_TEST io/experimental/variant_extract_test.cpp)
 ConfigureTest(
-  PARQUET_DELETION_VECTORS_TEST
-  io/parquet_deletion_vectors_test.cpp
-  io/parquet_common.cpp
-  io/parquet_test.cpp
-  EXTRA_LIBS
-  roaring
-  EXTRA_COMPILE_DEFINITIONS
-  DISABLENEON=1
-  ROARING_DISABLE_X64=1
-  ROARING_DISABLE_AVX=1
-  CROARING_COMPILER_SUPPORTS_AVX512=0
+  PARQUET_EXPERIMENTAL_TEST io/experimental/parquet_footer_facade_test.cpp
+  io/parquet_deletion_vectors_test.cpp io/parquet_common.cpp io/parquet_test.cpp
+  PERCENT 15 EXTRA_LIBS roaring EXTRA_COMPILE_DEFINITIONS DISABLENEON=1 ROARING_DISABLE_X64=1
+             ROARING_DISABLE_AVX=1 CROARING_COMPILER_SUPPORTS_AVX512=0
 )
 ConfigureTest(
   JSON_TEST io/json/json_chunked_reader.cpp io/json/json_test.cpp io/json/json_type_cast_test.cpp

@@ -621,6 +621,8 @@ class SPMDEngine(StreamingEngine):
         self._quent_worker_runtime: QuentWorkerRuntime | None = None
 
         check_reserved_keys(executor_options, engine_options)
+        # Resolve before binding: it can raise, and the binding cannot be redone.
+        self.rapidsmpf_options = resolve_rapidsmpf_options(rapidsmpf_options)
         hw_binding = cast(
             "HardwareBindingPolicy",
             engine_options.get("hardware_binding", HardwareBindingPolicy()),
@@ -636,7 +638,6 @@ class SPMDEngine(StreamingEngine):
             request_ceiling=executor_options["kvikio_request_ceiling"],
         )
 
-        self.rapidsmpf_options = resolve_rapidsmpf_options(rapidsmpf_options)
         mr_config: MemoryResourceConfig = engine_options.get(
             "memory_resource_config", MemoryResourceConfig.default()
         )

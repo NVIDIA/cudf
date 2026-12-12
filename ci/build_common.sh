@@ -78,6 +78,10 @@ record_package_artifact() {
   local package_key=$1
   local output_dir=$2
   local artifact_name=$3
+  # Local reproductions do not have a GitHub Actions output file.
+  if [[ -z "${GITHUB_OUTPUT:-}" ]]; then
+    return 0
+  fi
   # package-build.yaml uses these keys to upload Conda channels or individual wheels.
   {
     echo "${package_key}_artifact_name=${artifact_name}"

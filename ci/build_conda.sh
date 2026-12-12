@@ -14,7 +14,7 @@ cpp_dir=${RAPIDS_CONDA_BLD_OUTPUT_DIR}
 python_dir="${cpp_dir}-python"
 channel_dir="${cpp_dir}-channels"
 python_channel_dir="${python_dir}/channel"
-log_dir="${RAPIDS_ARTIFACTS_DIR}/conda"
+log_dir="${RAPIDS_ARTIFACTS_DIR:-${PWD}/artifacts}/conda"
 mkdir -p "${log_dir}"
 
 trap 'cleanup_builds' EXIT

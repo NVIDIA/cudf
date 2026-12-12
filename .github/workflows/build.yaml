@@ -20,7 +20,9 @@ on:
         required: true
         type: string
       sha:
-        description: "sha: full git commit SHA to check out"
+        description: |
+          sha: full git commit SHA to check out.
+          For older CI layouts, also select a workflow ref with compatible build scripts.
         required: true
         type: string
       build_type:

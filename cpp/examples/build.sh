@@ -77,6 +77,7 @@ for example_name in \
   pack_unpack \
   parquet_inspect \
   parquet_io \
+  smith_waterman \
   strings \
   string_transforms; do
   build_example "${example_name}" &

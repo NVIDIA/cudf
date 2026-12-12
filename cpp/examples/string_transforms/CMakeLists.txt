@@ -23,7 +23,6 @@ rapids_cmake_build_type("Release")
 
 # Fetch librtcx and its dependencies
 find_package(CUDAToolkit REQUIRED)
-include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/thirdparty/get_nvtx.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/thirdparty/get_rtcx.cmake)
 
 # For now, disable CMake's automatic module scanning for C++ files. There is an sccache bug in the
@@ -122,21 +121,8 @@ endmacro()
 # Compile and embed the UDFs so we can link them at runtime
 rtcx_add_embed(url_log_fragments)
 add_fragment(
-  url_log_fragments
-  FRAGMENT
-  url_component_sizes
-  SOURCE
-  url_logs/fragments.cu
-  DEFINITIONS
-  UDF_COMPUTE_SIZES
-  INCLUDE_DIRECTORIES
-  ${CMAKE_CURRENT_LIST_DIR}/url_logs
-  LINK_LIBRARIES
-  cudf::cudf
-)
-add_fragment(
-  url_log_fragments FRAGMENT url_component_output SOURCE url_logs/fragments.cu DEFINITIONS
-  UDF_WRITE_OUTPUT INCLUDE_DIRECTORIES ${CMAKE_CURRENT_LIST_DIR}/url_logs LINK_LIBRARIES cudf::cudf
+  url_log_fragments FRAGMENT url_components SOURCE url_logs/fragments.cu INCLUDE_DIRECTORIES
+  ${CMAKE_CURRENT_LIST_DIR}/url_logs LINK_LIBRARIES cudf::cudf
 )
 rtcx_embed(url_log_fragments COMPRESSION none OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/embed")
 

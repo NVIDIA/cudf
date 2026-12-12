@@ -57,10 +57,26 @@ endif()
 # The peak memory usage of all tests can be determined with cpp/scripts/gtest_memory_usage.sh.
 # ##################################################################################################
 
+rtcx_add_embed(cudf_test_fragments)
+
+add_fragment(cudf_test_fragments FRAGMENT udfs_lto_ir SOURCE fragments/udfs.cu)
+add_fragment(cudf_test_fragments FRAGMENT udfs_ptx SOURCE fragments/udfs.cu PTX)
+
+if(BUILD_DOCS_TESTS)
+  add_fragment(
+    cudf_test_fragments FRAGMENT asymmetric_squared_loss_udf SOURCE
+    docs/fragments/asymmetric_squared_loss_udf.cu
+  )
+endif()
+
+rtcx_embed(
+  cudf_test_fragments COMPRESSION none OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/rtcx_embed"
+)
+
 # This function takes in a test name and test source and handles setting all of the associated
 # properties and linking to build the test
 function(ConfigureTest CMAKE_TEST_NAME)
-  set(options)
+  set(options UDF_FRAGMENTS)
   set(one_value GPUS PERCENT STREAM_MODE)
   set(multi_value EXTRA_LIBS EXTRA_COMPILE_DEFINITIONS)
   cmake_parse_arguments(_CUDF_TEST "${options}" "${one_value}" "${multi_value}" ${ARGN})
@@ -83,6 +99,14 @@ function(ConfigureTest CMAKE_TEST_NAME)
   endif()
 
   add_executable(${CMAKE_TEST_NAME} ${_CUDF_TEST_UNPARSED_ARGUMENTS})
+  if(_CUDF_TEST_UDF_FRAGMENTS)
+    target_sources(
+      ${CMAKE_TEST_NAME} PRIVATE ${cudf_test_fragments_SOURCE_DIR}/cudf_test_fragments.s
+    )
+    add_dependencies(${CMAKE_TEST_NAME} cudf_test_fragments)
+    target_include_directories(${CMAKE_TEST_NAME} PRIVATE ${cudf_test_fragments_SOURCE_DIR})
+  endif()
+
   set_target_properties(
     ${CMAKE_TEST_NAME}
     PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<BUILD_INTERFACE:${CUDF_BINARY_DIR}/gtests>"
@@ -225,7 +249,7 @@ ConfigureTest(
   PERCENT 100
 )
 
-ConfigureTest(MIXED_JOIN_TEST join/mixed_join_tests.cu)
+ConfigureTest(MIXED_JOIN_TEST join/mixed_join_tests.cu UDF_FRAGMENTS)
 
 # ##################################################################################################
 # * is_sorted tests -------------------------------------------------------------------------------
@@ -325,7 +349,6 @@ ConfigureTest(
   binaryop/binop-null-test.cpp
   binaryop/binop-compiled-test.cpp
   binaryop/binop-compiled-fixed_point-test.cpp
-  binaryop/binop-generic-ptx-test.cpp
   binaryop/operator_parity_test.cpp
 )
 
@@ -340,11 +363,12 @@ ConfigureTest(
   transform/row_bit_count_test.cu
   transform/segmented_row_bit_count_test.cu
   transform/one_hot_encode_tests.cpp
+  UDF_FRAGMENTS
 )
 
 # ##################################################################################################
 # * filter tests -------------------------------------------------------------------------
-ConfigureTest(FILTER_TEST filter/filter_test.cpp)
+ConfigureTest(FILTER_TEST filter/filter_test.cpp UDF_FRAGMENTS)
 
 # ##################################################################################################
 # * interop tests -------------------------------------------------------------------------
@@ -754,79 +778,13 @@ ConfigureTest(ENCODE_TEST encode/encode_tests.cpp)
 # * ast tests -------------------------------------------------------------------------------------
 ConfigureTest(
   AST_TEST ast/transform_tests.cpp ast/ast_tree_tests.cpp ast/jit_expressions_tests.cpp
-  ast/operator_tests.cu
+  ast/operator_tests.cu UDF_FRAGMENTS
 )
-
-# ##################################################################################################
-# * transform LTO tests
-# -------------------------------------------------------------------------------------
-rtcx_add_embed(cudf_test_fragments)
-
-if(BUILD_DOCS_TESTS)
-  add_fragment(
-    cudf_test_fragments FRAGMENT asymmetric_squared_loss_udf SOURCE
-    docs/fragments/asymmetric_squared_loss_udf.cu
-  )
-endif()
-
-add_fragment(
-  cudf_test_fragments FRAGMENT bankers_rounding SOURCE transform/fragments/bankers_rounding.cu
-)
-
-add_fragment(cudf_test_fragments FRAGMENT distance SOURCE transform/fragments/distance.cu)
-
-add_fragment(cudf_test_fragments FRAGMENT invsqrt SOURCE transform/fragments/invsqrt.cu)
-
-add_fragment(cudf_test_fragments FRAGMENT lehmer_mean SOURCE transform/fragments/lehmer_mean.cu)
-
-add_fragment(
-  cudf_test_fragments FRAGMENT sum_of_squares SOURCE transform/fragments/sum_of_squares.cu
-)
-
-add_fragment(cudf_test_fragments FRAGMENT to_upper SOURCE transform/fragments/to_upper.cu)
-
-add_fragment(cudf_test_fragments FRAGMENT copy_string SOURCE transform/fragments/copy_string.cu)
-
-add_fragment(
-  cudf_test_fragments FRAGMENT ast_udf_callees SOURCE transform/fragments/ast_udf_callees.cu
-)
-
-add_fragment(
-  cudf_test_fragments FRAGMENT join_overflow_filter SOURCE join/fragments/join_overflow_filter.cu
-)
-
-add_fragment(
-  cudf_test_fragments FRAGMENT join_null_aware_filter SOURCE
-  join/fragments/join_null_aware_filter.cu
-)
-
-rtcx_embed(
-  cudf_test_fragments COMPRESSION none OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/rtcx_embed"
-)
-
-ConfigureTest(
-  TRANSFORM_LTO_TEST transform/transform_lto_test.cpp
-  ${cudf_test_fragments_SOURCE_DIR}/cudf_test_fragments.s
-)
-add_dependencies(TRANSFORM_LTO_TEST cudf_test_fragments)
-target_include_directories(TRANSFORM_LTO_TEST PRIVATE ${cudf_test_fragments_SOURCE_DIR})
-
-# AST JIT expressions in these tests call LTO callees from the same fragments.
-foreach(test AST_TEST JOIN_TEST MIXED_JOIN_TEST)
-  target_sources(${test} PRIVATE ${cudf_test_fragments_SOURCE_DIR}/cudf_test_fragments.s)
-  add_dependencies(${test} cudf_test_fragments)
-  target_include_directories(${test} PRIVATE ${cudf_test_fragments_SOURCE_DIR})
-endforeach()
 
 # ##################################################################################################
 # * documentation tests ---------------------------------------------------------------------------
 if(BUILD_DOCS_TESTS)
-  ConfigureTest(
-    DOCS_TEST docs/kernel_authoring_test.cu ${cudf_test_fragments_SOURCE_DIR}/cudf_test_fragments.s
-    EXTRA_LIBS rtcx::rtcx
-  )
-  add_dependencies(DOCS_TEST cudf_test_fragments)
-  target_include_directories(DOCS_TEST PRIVATE ${cudf_test_fragments_SOURCE_DIR})
+  ConfigureTest(DOCS_TEST docs/kernel_authoring_test.cu EXTRA_LIBS rtcx::rtcx UDF_FRAGMENTS)
 endif()
 
 # ##################################################################################################
@@ -856,8 +814,6 @@ ConfigureTest(LABEL_BINS_TEST labeling/label_bins_tests.cpp)
 
 # ##################################################################################################
 # * jit tests ----------------------------------------------------------------------------------
-ConfigureTest(JIT_PARSER_TEST jit/parse_ptx_function.cpp)
-target_include_directories(JIT_PARSER_TEST PRIVATE "$<BUILD_INTERFACE:${CUDF_SOURCE_DIR}/src>")
 
 ConfigureTest(ROW_IR_TEST jit/row_ir.cpp)
 
@@ -890,7 +846,7 @@ ConfigureTest(STREAM_IO_PARQUET_TEST streams/io/parquet_test.cpp STREAM_MODE tes
 ConfigureTest(
   STREAM_IO_HYBRID_SCAN_TEST streams/io/experimental/hybrid_scan_test.cpp STREAM_MODE testing
 )
-ConfigureTest(STREAM_JOIN_TEST streams/join_test.cpp STREAM_MODE testing)
+ConfigureTest(STREAM_JOIN_TEST streams/join_test.cpp STREAM_MODE testing UDF_FRAGMENTS)
 ConfigureTest(STREAM_LABELING_BINS_TEST streams/labeling_bins_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_LISTS_TEST streams/lists_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_MERGE_TEST streams/merge_test.cpp STREAM_MODE testing)
@@ -919,7 +875,10 @@ ConfigureTest(STREAM_ROUND_TEST streams/round_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_SCALAR_TEST streams/scalar_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_SEARCH_TEST streams/search_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_SORTING_TEST streams/sorting_test.cpp STREAM_MODE testing)
-ConfigureTest(STREAM_STREAM_COMPACTION_TEST streams/stream_compaction_test.cpp STREAM_MODE testing)
+ConfigureTest(
+  STREAM_STREAM_COMPACTION_TEST streams/stream_compaction_test.cpp STREAM_MODE testing
+  UDF_FRAGMENTS
+)
 ConfigureTest(
   STREAM_STRINGS_TEST
   streams/strings/attributes_test.cpp
@@ -951,7 +910,7 @@ ConfigureTest(
   STREAM_MODE
   testing
 )
-ConfigureTest(STREAM_TRANSFORM_TEST streams/transform_test.cpp STREAM_MODE testing)
+ConfigureTest(STREAM_TRANSFORM_TEST streams/transform_test.cpp STREAM_MODE testing UDF_FRAGMENTS)
 ConfigureTest(STREAM_TRANSPOSE_TEST streams/transpose_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_UNARY_TEST streams/unary_test.cpp STREAM_MODE testing)
 

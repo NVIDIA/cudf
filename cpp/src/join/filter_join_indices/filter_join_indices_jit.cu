@@ -4,7 +4,6 @@
  */
 
 #include "jit/error.hpp"
-#include "join/filter_join_indices/filter_join_indices_jit_kernel.cuh"
 #include "join/filter_join_indices/filter_passing_set.cuh"
 #include "join/join_common_utils.hpp"
 
@@ -15,6 +14,7 @@
 #include <cudf/detail/device_scalar.hpp>
 #include <cudf/detail/evaluation_status.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/errc.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/table/table_view.hpp>
@@ -23,7 +23,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 #include <cudf/utilities/traits.hpp>
-#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/mr/polymorphic_allocator.hpp>
 
@@ -37,7 +36,6 @@
 
 #include <jit/cache.hpp>
 #include <jit/helpers.hpp>
-#include <jit/parser.hpp>
 #include <jit/reflect.hpp>
 #include <jit/row_ir.hpp>
 #include <jit/util.hpp>
@@ -47,6 +45,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -61,65 +60,55 @@ namespace detail {
 
 namespace {
 
-std::vector<std::string> build_join_filter_template_params(
-  std::span<transform_input_spec const> input_specs,
-  std::span<std::optional<int32_t>> table_sources,
-  bool has_user_data,
-  bool is_null_aware,
-  std::variant<udf_source_type, lto_binary_type> source_type)
-{
-  std::vector<int32_t> input_table_sources;
-  std::vector<int32_t> input_table_indices;
-  for (size_t i = 0; i < input_specs.size(); ++i) {
-    input_table_sources.push_back(table_sources[i].value_or(0));
-    input_table_indices.push_back(static_cast<int32_t>(i));
-  }
-
-  auto reflection = cudf::jit::reflect(source_type,
-                                       input_specs,
-                                       std::span<transform_output_spec const>{},
-                                       input_table_sources,
-                                       input_table_indices);
-  // Precompiled UDFs are linked against the physical type of the BOOL8 output.
-  auto const result_type = std::holds_alternative<lto_binary_type>(source_type)
-                             ? cudf::jit::physical_type_of(data_type{type_id::BOOL8})
-                             : data_type{type_id::BOOL8};
-  return {rtcx::reflect(has_user_data),
-          rtcx::reflect(is_null_aware),
-          type_to_name(result_type),
-          reflection.input_accessors};
-}
-
-// Build the JIT kernel for join filtering
-kernel build_join_filter_kernel(std::span<uint8_t const> udf,
-                                std::variant<udf_source_type, lto_binary_type> udf_type,
+kernel build_join_filter_kernel(transform_udf const& udf,
                                 std::span<transform_input const> inputs,
-                                std::span<std::optional<int32_t>> table_sources,
-                                bool has_user_data,
-                                bool is_null_aware)
+                                std::span<std::optional<int32_t>> table_sources)
 {
   CUDF_FUNC_RANGE();
 
-  constexpr auto source_file = "cudf/cpp/src/join/jit/filter_join_kernel.cu";
+  auto is_null_aware = udf.is_null_aware == null_aware::YES;
+  auto index_count   = udf.indexed ? 2 : 0;
 
-  auto const input_specs = cudf::jit::make_input_specs(inputs);
-  auto template_args     = build_join_filter_template_params(
-    input_specs, table_sources, has_user_data, is_null_aware, udf_type);
-  auto kernel_name = rtcx::reflect_template("cudf::join::jit::filter_join_kernel", template_args);
+  std::vector<int32_t> input_table_sources;
+  std::vector<int32_t> input_table_indices;
 
-  if (auto const* binary_type = std::get_if<lto_binary_type>(&udf_type)) {
-    auto const outputs = std::array{transform_output_spec{.type = type_id::BOOL8}};
-    // With user data, the predicate receives the pair's left and right row indices.
-    auto signature =
-      cudf::jit::reflect_udf_signature(is_null_aware, has_user_data, input_specs, outputs, true, 2);
-    auto fragment = cudf::jit::get_udf_kernel_fragment(source_file, kernel_name, signature);
-    return cudf::jit::get_lto_udf_kernel(
-      source_file, fragment->view(), lto_binary_type::LTO_IR, kernel_name, udf, *binary_type);
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    input_table_sources.push_back(table_sources[i].value_or(2));
+    input_table_indices.push_back(static_cast<int32_t>(i));
   }
 
-  auto cuda_source = cudf::jit::parse_single_function_cuda(
-    std::string{reinterpret_cast<char const*>(udf.data()), udf.size()}, "GENERIC_JOIN_FILTER_OP");
-  return cudf::jit::get_udf_kernel(source_file, kernel_name, cuda_source, {});
+  auto specs      = cudf::jit::make_input_specs(inputs);
+  auto reflection = cudf::jit::reflect(true,
+                                       specs,
+                                       std::span<transform_output_spec const>{},
+                                       input_table_sources,
+                                       input_table_indices);
+  auto name       = rtcx::reflect_template("join::jit::filter_join_kernel",
+                                     rtcx::reflect(is_null_aware),
+                                     type_to_name(jit::physical_type_of(data_type{type_id::BOOL8})),
+                                     reflection.input_accessors);
+  std::array outputs{transform_output_spec{.type = type_id::BOOL8}};
+  auto udf_signature =
+    cudf::jit::reflect_udf_signature(is_null_aware, specs, outputs, true, index_count);
+  auto kernel_fragment = cudf::jit::get_udf_kernel_fragment(
+    "cudf/cpp/src/join/jit/filter_join_kernel.cu", name, udf_signature, udf.indexed);
+  auto const fragment_name = jit::udf_kernel_fragment_name(name, udf_signature, udf.indexed);
+  auto adapter             = get_udf_adapter(
+    udf.symbol, jit::udf_entry_point, is_null_aware, specs, outputs, true, index_count);
+
+  std::vector<rtcx::memory_fragment> fragments{{.data = kernel_fragment->view(),
+                                                .type = rtcx::binary_type::LTO_IR,
+                                                .name = fragment_name.c_str()}};
+
+  if (adapter) {
+    fragments.push_back(jit::as_rtcx_fragment({lto_binary_type::LTO_IR, adapter->view()}));
+  }
+
+  for (auto& fragment : udf.fragments) {
+    fragments.push_back(jit::as_rtcx_fragment(fragment));
+  }
+
+  return get_lto_linked_kernel("cudf/cpp/src/join/jit/filter_join_kernel.cu", {}, fragments);
 }
 
 // Launch the JIT kernel for join filtering
@@ -128,32 +117,36 @@ void launch_join_filter_kernel(kernel const& kernel,
                                cudf::device_span<size_type const> right_indices,
                                std::span<transform_input const> inputs,
                                bool* predicate_results,
-                               std::optional<void*> user_data,
                                std::span<error_operator const> error_operator_map,
                                cuda::stream_ref stream,
                                cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
-  // Create device views of tables
-  std::vector<column_view> column_views;
+  std::vector<std::unique_ptr<column_device_view, std::function<void(column_device_view*)>>>
+    handles;
+
+  auto host_views =
+    detail::make_empty_pinned_vector<column_device_view_core>(inputs.size(), stream);
   for (auto const& input : inputs) {
-    if (auto* col = std::get_if<column_view>(&input)) {
-      column_views.push_back(*col);
+    if (auto const* data = std::get_if<user_data>(&input)) {
+      host_views.push_back(column_device_view_core{*data});
     } else {
-      auto& scalar = std::get<scalar_column_view>(input);
-      column_views.push_back(scalar.as_column_view());
+      auto handle =
+        column_device_view::create(jit::as_column_view(input), stream, mr.get_temporary_mr());
+      host_views.push_back(*handle);
+      handles.push_back(std::move(handle));
     }
   }
 
-  auto [handles, device_views] = cudf::jit::column_views_to_device<column_device_view, column_view>(
-    column_views, stream, mr.get_temporary_mr());
+  cuda::device_buffer<column_device_view_core> device_views{
+    stream, mr.get_temporary_mr(), inputs.size(), cuda::no_init};
+  detail::cuda_memcpy<column_device_view_core>(device_views, host_views, stream);
 
   device_scalar<packed_evaluation_status> d_status(
     evaluation_status::success, stream, mr.get_temporary_mr());
   auto const num_pairs = static_cast<thread_index_type>(left_indices.size());
   auto const cfg       = kernel.max_occupancy_config(0, 0);
-
   kernel.launch_with({cfg.min_grid_size},
                      {cfg.block_size},
                      0,
@@ -163,9 +156,7 @@ void launch_join_filter_kernel(kernel const& kernel,
                      right_indices.data(),
                      device_views.data(),
                      predicate_results,
-                     user_data.value_or(nullptr),
                      d_status.data());
-
   handle_evaluation_status(
     d_status.value(stream), error_operator_map, "Join filter evaluation", "left row");
 }
@@ -344,8 +335,8 @@ void validate_filter_inputs(cudf::table_view const& left,
   }
 
   for (auto const& input : extra_inputs) {
-    validate_column_type(std::visit([](auto const& in) { return jit::as_column_view(in); }, input),
-                         "extra inputs");
+    if (std::holds_alternative<user_data>(input)) { continue; }
+    validate_column_type(jit::as_column_view(input), "extra inputs");
     auto const* col = std::get_if<column_view>(&input);
     CUDF_EXPECTS(col == nullptr || std::cmp_equal(col->size(), left_indices.size()),
                  "Extra input columns must have one row per index pair",
@@ -364,7 +355,6 @@ evaluate_join_filter(kernel const& kernel,
                      cudf::device_span<size_type const> left_indices,
                      cudf::device_span<size_type const> right_indices,
                      std::span<transform_input const> inputs,
-                     std::optional<void*> user_data,
                      std::span<error_operator const> error_operator_map,
                      join_kind join_kind,
                      cuda::stream_ref stream,
@@ -377,7 +367,6 @@ evaluate_join_filter(kernel const& kernel,
                             right_indices,
                             inputs,
                             predicate_results.data(),
-                            user_data,
                             error_operator_map,
                             stream,
                             mr);
@@ -403,17 +392,17 @@ filter_join_indices_jit(cudf::table_view const& left,
                         cudf::table_view const& right,
                         cudf::device_span<size_type const> left_indices,
                         cudf::device_span<size_type const> right_indices,
-                        std::span<uint8_t const> udf,
-                        std::variant<udf_source_type, lto_binary_type> udf_type,
-                        std::span<transform_input const> extra_inputs,
-                        null_aware is_null_aware,
-                        std::optional<void*> user_data,
+                        transform_udf const& predicate,
                         join_kind join_kind,
+                        std::span<transform_input const> extra_inputs,
                         cuda::stream_ref stream,
                         cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
+  CUDF_EXPECTS(!predicate.symbol.empty() && !predicate.fragments.empty(),
+               "A join predicate requires an exported symbol and device modules",
+               std::invalid_argument);
   validate_filter_inputs(left, right, left_indices, right_indices, join_kind, extra_inputs);
 
   if (left_indices.empty()) { return make_empty_result(stream, mr); }
@@ -434,11 +423,9 @@ filter_join_indices_jit(cudf::table_view const& left,
     table_sources.emplace_back(2);
   }
 
-  auto kernel = build_join_filter_kernel(
-    udf, udf_type, inputs, table_sources, user_data.has_value(), is_null_aware == null_aware::YES);
-
+  auto kernel = build_join_filter_kernel(predicate, inputs, table_sources);
   return evaluate_join_filter(
-    kernel, left, right, left_indices, right_indices, inputs, user_data, {}, join_kind, stream, mr);
+    kernel, left, right, left_indices, right_indices, inputs, {}, join_kind, stream, mr);
 }
 
 std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
@@ -448,8 +435,8 @@ filter_join_indices_jit(cudf::table_view const& left,
                         cudf::device_span<size_type const> left_indices,
                         cudf::device_span<size_type const> right_indices,
                         ast::expression const& predicate,
-                        cudf::lto_fragments fragments,
                         join_kind join_kind,
+                        cudf::lto_fragments fragments,
                         cuda::stream_ref stream,
                         cudf::memory_resources mr)
 {
@@ -465,34 +452,22 @@ filter_join_indices_jit(cudf::table_view const& left,
                                                      fragments,
                                                      left,
                                                      right,
-                                                     "filter_operation",
+                                                     jit::udf_entry_point,
                                                      stream,
                                                      mr.get_temporary_mr());
-
-  auto template_args =
-    build_join_filter_template_params(cudf::jit::make_input_specs(filter_result.inputs),
-                                      filter_result.input_table_sources,
-                                      filter_result.user_data.has_value(),
-                                      filter_result.is_null_aware == null_aware::YES,
-                                      udf_source_type::CUDA);
-
-  // The generated code is compiled as it is, linked with the LTO callees it calls.
-  auto const cuda_source = cudf::jit::define_operation(
-    filter_result.udf, "GENERIC_JOIN_FILTER_OP", filter_result.udf_expression);
-
-  auto kernel_name = rtcx::reflect_template("cudf::join::jit::filter_join_kernel", template_args);
-  auto kernel      = cudf::jit::get_udf_kernel("cudf/cpp/src/join/jit/filter_join_kernel.cu",
-                                          kernel_name,
-                                          cuda_source,
-                                          filter_result.lto_fragments);
-
+  auto compiled = get_user_fragment("cudf_row_ir.cu", filter_result.udf.c_str(), {}, {}, {}, true);
+  std::vector<lto_fragment> modules(filter_result.lto_fragments.begin(),
+                                    filter_result.lto_fragments.end());
+  modules.push_back({lto_binary_type::LTO_IR, compiled->view()});
+  transform_udf udf{filter_result.udf_expression, modules, filter_result.is_null_aware};
+  auto kernel =
+    build_join_filter_kernel(udf, filter_result.inputs, filter_result.input_table_sources);
   return evaluate_join_filter(kernel,
                               left,
                               right,
                               left_indices,
                               right_indices,
                               filter_result.inputs,
-                              filter_result.user_data,
                               filter_result.error_operator_map,
                               join_kind,
                               stream,
@@ -508,61 +483,15 @@ filter_join_indices_jit(cudf::table_view const& left,
                         cudf::table_view const& right,
                         cudf::device_span<size_type const> left_indices,
                         cudf::device_span<size_type const> right_indices,
-                        std::string const& predicate_code,
+                        transform_udf const& predicate,
                         cudf::join_kind join_kind,
-                        udf_source_type source_type,
-                        null_aware is_null_aware,
-                        std::optional<void*> user_data,
                         std::span<transform_input const> extra_inputs,
                         cuda::stream_ref stream,
                         cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::filter_join_indices_jit(
-    left,
-    right,
-    left_indices,
-    right_indices,
-    {reinterpret_cast<uint8_t const*>(predicate_code.data()), predicate_code.size()},
-    source_type == udf_source_type::PTX
-      ? std::variant<udf_source_type, lto_binary_type>{lto_binary_type::PTX}
-      : std::variant<udf_source_type, lto_binary_type>{udf_source_type::CUDA},
-    extra_inputs,
-    is_null_aware,
-    user_data,
-    join_kind,
-    stream,
-    mr);
-}
-
-std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
-          std::unique_ptr<cuda::device_buffer<size_type>>>
-filter_join_indices_jit_lto(cudf::table_view const& left,
-                            cudf::table_view const& right,
-                            cudf::device_span<size_type const> left_indices,
-                            cudf::device_span<size_type const> right_indices,
-                            std::span<uint8_t const> udf,
-                            cudf::join_kind join_kind,
-                            lto_binary_type binary_type,
-                            null_aware is_null_aware,
-                            std::optional<void*> user_data,
-                            std::span<transform_input const> extra_inputs,
-                            cuda::stream_ref stream,
-                            cudf::memory_resources mr)
-{
-  CUDF_FUNC_RANGE();
-  return detail::filter_join_indices_jit(left,
-                                         right,
-                                         left_indices,
-                                         right_indices,
-                                         udf,
-                                         binary_type,
-                                         extra_inputs,
-                                         is_null_aware,
-                                         user_data,
-                                         join_kind,
-                                         stream,
-                                         mr);
+    left, right, left_indices, right_indices, predicate, join_kind, extra_inputs, stream, mr);
 }
 
 std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
@@ -579,7 +508,7 @@ filter_join_indices_jit(cudf::table_view const& left,
 {
   CUDF_FUNC_RANGE();
   return detail::filter_join_indices_jit(
-    left, right, left_indices, right_indices, predicate, fragments, join_kind, stream, mr);
+    left, right, left_indices, right_indices, predicate, join_kind, fragments, stream, mr);
 }
 
 }  // namespace cudf

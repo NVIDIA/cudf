@@ -54,10 +54,6 @@ cdef extern from "cudf/types.hpp" namespace "cudf" nogil:
         NO
         YES
 
-    cpdef enum class udf_source_type(uint8_t):
-        CUDA
-        PTX
-
     cpdef enum class output_nullability(int8_t):
         PRESERVE
         ALL_VALID

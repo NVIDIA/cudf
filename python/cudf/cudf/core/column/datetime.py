@@ -11,11 +11,12 @@ import os
 import re
 import zoneinfo
 from locale import nl_langinfo
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 
 import pylibcudf as plc
 
@@ -29,6 +30,7 @@ from cudf.core.column.column import (
     ColumnBase,
     PylibcudfFunction,
     bool_same_kind_policy,
+    concat_columns,
     int16_same_kind_policy,
     pylibcudf_result_dtype_policy,
     same_dtype_policy,
@@ -38,6 +40,7 @@ from cudf.core.column.temporal_base import (
     _raise_on_invalid_ordering_scalar,
 )
 from cudf.core.dtype.validators import is_dtype_obj_datetime_tz
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.dtypes import (
     _get_base_dtype,
     cudf_dtype_from_pa_type,
@@ -59,11 +62,13 @@ if TYPE_CHECKING:
 
     from cudf._typing import (
         ColumnBinaryOperand,
+        ColumnLike,
         DtypeObj,
         ScalarLike,
     )
     from cudf.core.column.numerical import NumericalColumn
     from cudf.core.column.string import StringColumn
+    from cudf.core.column.timedelta import TimeDeltaColumn
 
 # nanoseconds per time_unit
 _dtype_to_format_conversion = {
@@ -88,8 +93,28 @@ def _resolve_binop_resolution(
     return units[max(left_idx, right_idx)]
 
 
+# The Gregorian calendar repeats its leap years and weekdays every 400 years.
+_GREGORIAN_CYCLE_SECONDS = 146_097 * 86_400
+
+
+class _TimezoneData(NamedTuple):
+    times: ColumnBase
+    offsets: ColumnBase
+    footer_only: bool = False
+
+    def lookup_seconds(self, column: ColumnBase) -> ColumnBase:
+        seconds = column.cast(np.dtype("datetime64[s]"))
+        if self.footer_only:
+            # The footer supplies the same rules in every 400-year cycle.
+            ticks = (
+                seconds.astype(np.dtype("int64")) % _GREGORIAN_CYCLE_SECONDS
+            )
+            return ticks.astype(np.dtype("datetime64[s]"))
+        return seconds
+
+
 @functools.lru_cache(maxsize=20)
-def _get_tz_data(zone_name: str) -> tuple[ColumnBase, ColumnBase]:
+def _get_tz_data(zone_name: str) -> _TimezoneData:
     """
     Return timezone data (transition times and UTC offsets) for the
     given IANA time zone.
@@ -115,7 +140,7 @@ def _get_tz_data(zone_name: str) -> tuple[ColumnBase, ColumnBase]:
 
 def _find_and_read_tzfile_tzpath(
     zone_name: str,
-) -> tuple[ColumnBase, ColumnBase]:
+) -> _TimezoneData:
     for search_path in zoneinfo.TZPATH:
         if os.path.isfile(os.path.join(search_path, zone_name)):
             return _read_tzfile_as_columns(search_path, zone_name)
@@ -124,7 +149,7 @@ def _find_and_read_tzfile_tzpath(
 
 def _find_and_read_tzfile_tzdata(
     zone_name: str,
-) -> tuple[ColumnBase, ColumnBase]:
+) -> _TimezoneData:
     import importlib.resources
 
     package_base = "tzdata.zoneinfo"
@@ -151,9 +176,7 @@ def _find_and_read_tzfile_tzdata(
         raise zoneinfo.ZoneInfoNotFoundError(zone_name)
 
 
-def _read_tzfile_as_columns(
-    tzdir: str, zone_name: str
-) -> tuple[ColumnBase, ColumnBase]:
+def _read_tzfile_as_columns(tzdir: str, zone_name: str) -> _TimezoneData:
     plc_table = plc.io.timezone.make_timezone_transition_table(
         tzdir, zone_name
     )
@@ -164,19 +187,66 @@ def _read_tzfile_as_columns(
         min_date: np.datetime64 = np.int64(np.iinfo("int64").min + 1).astype(
             np.dtype("M8[s]")
         )
-        return (as_column([min_date]), as_column([np.timedelta64(0, "s")]))
+        return _TimezoneData(
+            as_column([min_date]), as_column([np.timedelta64(0, "s")])
+        )
 
     result = tuple(
         ColumnBase.create(col, dtype=dtype_from_pylibcudf_column(col))
         for col in transition_times_and_offsets
     )
-    assert len(result) == 2  # for mypy
-    return result
+    times, offsets = result
+    # libcudf appends two POSIX-rule transitions per year for a 400-year
+    # Gregorian cycle beginning in 1970. These rules apply only after the
+    # last explicit TZif transition. Searching the overlap as one sorted
+    # table can assign modern DST rules to historical dates.
+    history_end = len(times) - 2 * 400
+    if history_end == 1:
+        if offsets.distinct_count() == 1:
+            return _TimezoneData(times.slice(0, 1), offsets.slice(0, 1))
+        # libcudf's initial sentinel is timestamp::max when the file has
+        # no explicit transitions. The POSIX footer can still define DST.
+        # Neighboring cycle entries supply the offset and transition
+        # intervals at both ends, including southern-hemisphere summers.
+        future = times.slice(1, len(times))
+        cycle = np.timedelta64(_GREGORIAN_CYCLE_SECONDS, "s")
+        last = len(times) - 1
+        return _TimezoneData(
+            concat_columns(
+                [
+                    times.slice(last, last + 1) - cycle,
+                    future,
+                    times.slice(1, 2) + cycle,
+                ]
+            ),
+            concat_columns(
+                [
+                    offsets.slice(last, last + 1),
+                    offsets.slice(1, len(offsets)),
+                    offsets.slice(1, 2),
+                ]
+            ),
+            footer_only=True,
+        )
+    future_times = times.slice(history_end, len(times))
+    first_future = future_times.searchsorted(
+        times.slice(history_end - 1, history_end), side="right"
+    ).element_indexing(0)
+    keep_from = history_end + int(first_future)
+    return _TimezoneData(
+        concat_columns(
+            [times.slice(0, history_end), times.slice(keep_from, len(times))]
+        ),
+        concat_columns(
+            [
+                offsets.slice(0, history_end),
+                offsets.slice(keep_from, len(offsets)),
+            ]
+        ),
+    )
 
 
-def _check_ambiguous_and_nonexistent(
-    ambiguous: Literal["NaT"], nonexistent: Literal["NaT"]
-) -> tuple[Literal["NaT"], Literal["NaT"]]:
+def _check_ambiguous_and_nonexistent(ambiguous: str, nonexistent: str) -> None:
     if ambiguous != "NaT":
         raise NotImplementedError(
             "Only ambiguous='NaT' is currently supported"
@@ -185,7 +255,6 @@ def _check_ambiguous_and_nonexistent(
         raise NotImplementedError(
             "Only nonexistent='NaT' is currently supported"
         )
-    return ambiguous, nonexistent
 
 
 class DatetimeColumn(TemporalBaseColumn):
@@ -657,15 +726,11 @@ class DatetimeColumn(TemporalBaseColumn):
                 ),
             )
 
-    def as_string_column(self, dtype: DtypeObj) -> StringColumn:
+    def _get_string_format(self) -> str:
         format = _dtype_to_format_conversion.get(
             self.dtype.name, "%Y-%m-%d %H:%M:%S"
         )
         if cudf.get_option("mode.pandas_compatible"):
-            if isinstance(dtype, np.dtype) and dtype.kind == "O":
-                raise TypeError(
-                    f"Cannot astype a datetimelike from {self.dtype} to {dtype}"
-                )
             if format.endswith("f"):
                 sub_second_res_len = 3
             else:
@@ -696,6 +761,21 @@ class DatetimeColumn(TemporalBaseColumn):
                     format = format.split(" ")[0]
             elif not (has_seconds or has_minutes or has_hours):
                 format = format.split(" ")[0]
+        return format
+
+    def as_string_column(
+        self, dtype: DtypeObj, *, format: str | None = None
+    ) -> StringColumn:
+        if (
+            cudf.get_option("mode.pandas_compatible")
+            and isinstance(dtype, np.dtype)
+            and dtype.kind == "O"
+        ):
+            raise TypeError(
+                f"Cannot astype a datetimelike from {self.dtype} to {dtype}"
+            )
+        if format is None:
+            format = self._get_string_format()
         if isinstance(dtype, np.dtype) and dtype.kind == "U":
             dtype = np.dtype("object")
         return self.strftime(format, dtype)
@@ -948,9 +1028,8 @@ class DatetimeColumn(TemporalBaseColumn):
         transitions occur in the time zone database for the given timezone.
         If no transitions occur, the tuple `(False, False)` is returned.
         """
-        transition_times, offsets = _get_tz_data(zone_name)
-        offsets = offsets.astype(np.dtype(f"timedelta64[{self.time_unit}]"))
-
+        table = _get_tz_data(zone_name)
+        transition_times, offsets = table.times, table.offsets
         if len(offsets) == 1:  # no transitions
             return False, False
 
@@ -974,7 +1053,8 @@ class DatetimeColumn(TemporalBaseColumn):
         # The end of an ambiguous time period is what Clock 2 reads at
         # the moment of transition:
         ambiguous_end = clock_2.apply_retention_mask(cond)
-        ambiguous = self.label_bins(
+        seconds = table.lookup_seconds(self)
+        ambiguous = seconds.label_bins(
             left_edge=ambiguous_begin,
             left_inclusive=True,
             right_edge=ambiguous_end,
@@ -989,7 +1069,7 @@ class DatetimeColumn(TemporalBaseColumn):
         # The end of the non-existent time period is what Clock 1 reads
         # at the moment of transition:
         nonexistent_end = clock_1.apply_retention_mask(cond)
-        nonexistent = self.label_bins(
+        nonexistent = seconds.label_bins(
             left_edge=nonexistent_begin,
             left_inclusive=True,
             right_edge=nonexistent_end,
@@ -998,39 +1078,90 @@ class DatetimeColumn(TemporalBaseColumn):
 
         return ambiguous, nonexistent  # type: ignore[return-value]
 
+    def _resolve_arrow_dst(
+        self,
+        zone: str,
+        ambiguous: NumericalColumn | bool,
+        nonexistent: NumericalColumn | bool,
+        policy: str,
+    ) -> DatetimeColumn:
+        if isinstance(ambiguous, bool) or isinstance(nonexistent, bool):
+            return self  # No transitions in this zone.
+        errors = ambiguous | nonexistent if policy == "raise" else ambiguous
+        if errors.any():
+            # Arrow reports the last offending wall time and both candidate
+            # offsets. Only this one timestamp is transferred to the host.
+            pos = errors.find_last_value(True)
+            ts = cast("pa.TimestampArray", self.slice(pos, pos + 1).to_arrow())
+            pc.assume_timezone(ts, zone)
+        if policy == "raise" or not nonexistent.any():
+            return self
+
+        # Every time in a spring-forward gap maps to the transition instant
+        # (forward) or the last representable tick before it (backward).
+        table = _get_tz_data(zone)
+        missing = self.apply_retention_mask(nonexistent)
+        seconds = table.lookup_seconds(missing)
+        ends = table.times + table.offsets
+        indices = ends.searchsorted(seconds, side="right")
+        offset_indices = indices if policy == "shift_forward" else indices - 1
+        boundary = table.times.take(indices) + table.offsets.take(
+            offset_indices
+        )
+        # Restore the original 400-year cycle for recurring TZif footers.
+        wall = missing.cast(np.dtype("datetime64[s]")) + (boundary - seconds)
+        wall = wall.cast(self.dtype)
+        if policy == "shift_backward":
+            unit = cast('Literal["s", "ms", "us", "ns"]', self.time_unit)
+            wall = wall - np.timedelta64(1, unit)
+        return self._scatter_by_column(nonexistent, wall)
+
     def tz_localize(
         self,
         tz: str | None,
-        ambiguous: Literal["NaT"] = "NaT",
-        nonexistent: Literal["NaT"] = "NaT",
+        ambiguous: Literal["NaT", "raise"] = "NaT",
+        nonexistent: Literal[
+            "NaT", "raise", "shift_forward", "shift_backward"
+        ] = "NaT",
     ) -> DatetimeColumn | DatetimeTZColumn:
         if tz is None:
             return self.copy()
-        ambiguous, nonexistent = _check_ambiguous_and_nonexistent(
-            ambiguous, nonexistent
-        )
         is_arrow = isinstance(self.dtype, pd.ArrowDtype)
+        arrow_raise = (
+            is_arrow
+            and ambiguous == "raise"
+            and cudf.get_option("mode.pandas_compatible")
+        )
+        if not arrow_raise:
+            _check_ambiguous_and_nonexistent(ambiguous, nonexistent)
         dtype = get_compatible_timezone(pd.DatetimeTZDtype(self.time_unit, tz))
-        tzname = dtype.tz.key
+        tzname = str(dtype.tz)
         ambiguous_col, nonexistent_col = self._find_ambiguous_and_nonexistent(
             tzname
         )
-        localized = self._scatter_by_column(
-            self.isnull() | (ambiguous_col | nonexistent_col),
-            plc.Scalar.from_py(
-                None, dtype=dtype_to_pylibcudf_type(self.dtype)
-            ),
-        )
+        if arrow_raise:
+            localized = self._resolve_arrow_dst(
+                tzname, ambiguous_col, nonexistent_col, nonexistent
+            )
+        else:
+            localized = self._scatter_by_column(
+                self.isnull() | (ambiguous_col | nonexistent_col),
+                plc.Scalar.from_py(
+                    None, dtype=dtype_to_pylibcudf_type(self.dtype)
+                ),
+            )
 
-        transition_times, offsets = _get_tz_data(tzname)
-        # Use the raw cast: transition tables contain sentinel entries
-        # beyond the finer units' bounds that intentionally wrap around.
-        transition_times_local = (transition_times + offsets).cast(
-            localized.dtype
-        )
+        table = _get_tz_data(tzname)
+        transition_times, offsets = table.times, table.offsets
+        # TZif transitions have second precision. Casting the table into
+        # finer units can overflow its future entries and break sortedness.
+        transition_times_local = transition_times + offsets
         indices = (
-            transition_times_local.searchsorted(localized, side="right") - 1
-        )
+            transition_times_local.searchsorted(
+                table.lookup_seconds(localized), side="right"
+            )
+            - 1
+        ).clip(0, None)
         offsets_to_utc = offsets.take(indices, nullify=True)
         gmt_data = localized - offsets_to_utc
         if is_arrow:
@@ -1049,6 +1180,53 @@ class DatetimeColumn(TemporalBaseColumn):
 
 
 class DatetimeTZColumn(DatetimeColumn):
+    def element_indexing(self, index: int) -> ScalarLike:
+        value = super().element_indexing(index)
+        if (
+            isinstance(value, pd.Timestamp)
+            and isinstance(self.dtype, pd.DatetimeTZDtype)
+            and value.tz is not self.dtype.tz
+        ):
+            # Arrow timestamps carry a zone name, not the column's tzinfo object.
+            return value.tz_convert(self.dtype.tz)
+        return value
+
+    def fillna(
+        self,
+        fill_value: ScalarLike | ColumnLike,
+        method: plc.replace.ReplacePolicy | None = None,
+    ) -> Self:
+        if (
+            self.null_count
+            and isinstance(self.dtype, pd.DatetimeTZDtype)
+            and isinstance(fill_value, DatetimeTZColumn)
+            and isinstance(fill_value.dtype, pd.DatetimeTZDtype)
+            and self.tz == fill_value.tz
+            and self.time_unit != fill_value.time_unit
+        ):
+            ratio = (
+                unit_to_nanoseconds_conversion[self.time_unit]
+                // unit_to_nanoseconds_conversion[fill_value.time_unit]
+            )
+            if (
+                ratio > 1
+                and (
+                    fill_value._utc_time.astype(np.dtype(np.int64)) % ratio
+                    != 0
+                ).any()
+            ):
+                if cudf.get_option("mode.pandas_compatible"):
+                    _warn_pandas_31_deprecation(
+                        f"'DatetimeArray' is not supported as a fill value for "
+                        f"{self.dtype} dtype. In a future version, calling "
+                        "fillna with an incompatible value will raise. "
+                        "Explicitly cast to a common dtype before filling."
+                    )
+                return cast("Self", self.astype(fill_value.dtype)).fillna(
+                    fill_value, method
+                )
+        return super().fillna(fill_value, method)
+
     def _round_dt(
         self,
         round_func: Callable[
@@ -1076,19 +1254,6 @@ class DatetimeTZColumn(DatetimeColumn):
                 "There is no nullable pandas type for datetime with timezone."
             )
         else:
-            # TODO: Using self._utc_time.to_pandas().tz_localize("UTC").tz_convert(self.tz)
-            # would be the more definitive conversion
-            if "_local_time" in self.__dict__:
-                # _local_time was explicitly cached (e.g., by tz_localize) and holds
-                # the original naive timestamps; re-localizing with pandas is correct.
-                return self._local_time.to_pandas().tz_localize(
-                    self.tz,
-                    ambiguous="NaT",
-                    nonexistent="NaT",
-                )
-            # When _local_time is not cached, computing it via searchsorted on the
-            # timezone transition table can return wrong results due to the table
-            # not being globally sorted.  Use UTC directly instead.
             return (
                 self._utc_time.to_pandas()
                 .tz_localize("UTC")
@@ -1117,28 +1282,50 @@ class DatetimeTZColumn(DatetimeColumn):
             ),
         )
 
+    def _utc_offsets(self) -> TimeDeltaColumn:
+        """Return the UTC offset at each timestamp."""
+        table = _get_tz_data(str(self.tz))
+        transition_times, offsets = table.times, table.offsets
+        indices = (
+            transition_times.searchsorted(
+                table.lookup_seconds(self._utc_time), side="right"
+            )
+            - 1
+        ).clip(0, None)
+        return cast("TimeDeltaColumn", offsets.take(indices, nullify=True))
+
+    def _local_time_from_offsets(
+        self, offsets: TimeDeltaColumn
+    ) -> DatetimeColumn:
+        """Apply UTC offsets, rejecting wall times outside the timestamp range."""
+        utc = self._utc_time
+        local = cast("DatetimeColumn", utc + offsets)
+        zero = np.timedelta64(0, "s")
+        out_of_bounds = ((offsets > zero) & (local < utc)) | (
+            (offsets < zero) & (local > utc)
+        )
+        if not isinstance(self.dtype, pd.ArrowDtype):
+            # Only NumPy-backed timestamps reserve the minimum tick for NaT.
+            out_of_bounds |= (
+                local.astype(np.dtype("int64")) == np.iinfo(np.int64).min
+            )
+        if out_of_bounds.any():
+            raise pd.errors.OutOfBoundsDatetime(
+                "Local time is outside the supported datetime range"
+            )
+        return local
+
     @functools.cached_property
     def _local_time(self) -> DatetimeColumn:
         """Return the local time as naive timestamps."""
-        transition_times, offsets = _get_tz_data(str(self.tz))
-        base_dtype = _get_base_dtype(self.dtype)
-        indices = (
-            # Use the raw cast: transition tables contain sentinel
-            # entries beyond the finer units' bounds that intentionally
-            # wrap around.
-            transition_times.cast(base_dtype).searchsorted(
-                self._utc_time.astype(base_dtype), side="right"
-            )
-            - 1
-        )
-        offsets_from_utc = offsets.take(indices, nullify=True)
-        # Perform the add on the tz-naive UTC view so the result is naive
-        # (``self + offsets`` now preserves tz by default). The local-time
-        # column must be tz-naive to represent the wall-clock values.
-        return cast("DatetimeColumn", self._utc_time + offsets_from_utc)
+        if str(self.tz) == "UTC":
+            return self._utc_time
+        return self._local_time_from_offsets(self._utc_offsets())
 
-    def as_string_column(self, dtype: DtypeObj) -> StringColumn:
-        return self._local_time.as_string_column(dtype)
+    def as_string_column(
+        self, dtype: DtypeObj, *, format: str | None = None
+    ) -> StringColumn:
+        return self._local_time.as_string_column(dtype, format=format)
 
     def strftime(self, format: str, dtype: DtypeObj) -> StringColumn:
         if len(self) == 0:
@@ -1229,14 +1416,22 @@ class DatetimeTZColumn(DatetimeColumn):
     def tz_localize(
         self,
         tz: str | None,
-        ambiguous: Literal["NaT"] = "NaT",
-        nonexistent: Literal["NaT"] = "NaT",
+        ambiguous: Literal["NaT", "raise"] = "NaT",
+        nonexistent: Literal[
+            "NaT", "raise", "shift_forward", "shift_backward"
+        ] = "NaT",
     ) -> DatetimeColumn:
         if tz is None:
             return self._local_time
-        ambiguous, nonexistent = _check_ambiguous_and_nonexistent(
-            ambiguous, nonexistent
-        )
+        if (
+            isinstance(self.dtype, pd.ArrowDtype)
+            and ambiguous == "raise"
+            and cudf.get_option("mode.pandas_compatible")
+        ):
+            raise pa.ArrowInvalid(
+                f"Timestamps already have a timezone: '{self.tz}'. Cannot localize to '{tz}'."
+            )
+        _check_ambiguous_and_nonexistent(ambiguous, nonexistent)
         raise ValueError(
             "Already localized. "
             "Use `tz_convert` to convert between time zones."

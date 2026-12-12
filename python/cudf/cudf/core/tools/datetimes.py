@@ -21,6 +21,7 @@ from cudf.core.column.column import ColumnBase, as_column
 from cudf.core.dataframe import DataFrame
 from cudf.core.index import DatetimeIndex, Index, ensure_index
 from cudf.core.series import Series
+from cudf.options import get_option
 from cudf.utils.dtypes import DEFAULT_STRING_DTYPE, dtype_from_pylibcudf_column
 from cudf.utils.scalar import pa_scalar_to_plc_scalar
 from cudf.utils.temporal import infer_format, unit_to_nanoseconds_conversion
@@ -373,7 +374,15 @@ def to_datetime(
                 utc=utc,
             )
             if isinstance(arg, (Index, pd.Index)):
-                return DatetimeIndex._from_column(col, name=arg.name)
+                freq = (
+                    arg.freq
+                    if isinstance(arg, (DatetimeIndex, pd.DatetimeIndex))
+                    and not (utc and isinstance(arg.dtype, pd.DatetimeTZDtype))
+                    else None
+                )
+                return DatetimeIndex._from_column(
+                    col, name=arg.name, freq=freq
+                )
             elif isinstance(arg, (Series, pd.Series)):
                 return Series._from_column(
                     col, name=arg.name, index=ensure_index(arg.index)
@@ -517,7 +526,9 @@ def _process_col(
         raise TypeError(
             f"dtype {col.dtype} cannot be converted to {_unit_dtype_map.get(unit, _unit_dtype_map['us'])}"  # type: ignore[arg-type]
         )
-    if utc and not isinstance(col.dtype, pd.DatetimeTZDtype):
+    if utc:
+        if isinstance(col.dtype, pd.DatetimeTZDtype):
+            return col.tz_convert("UTC")
         return col.tz_localize("UTC")
     return col
 
@@ -901,6 +912,33 @@ class DateOffset:
         return pd.DateOffset(**self.kwds, n=1)
 
 
+def _date_range_timezone(start, end, tz):
+    # DatetimeTZDtype compares timezone definitions across timezone providers.
+    def dtype(zone):
+        return (
+            pd.DatetimeTZDtype(unit="ns", tz=zone)
+            if zone is not None
+            else None
+        )
+
+    inferred = dtype(start.tz if start is not None else None)
+    if end is not None:
+        end_dtype = dtype(end.tz)
+        if start is not None and inferred != end_dtype:
+            raise TypeError(
+                "Start and end cannot both be tz-aware with different timezones"
+            )
+        inferred = end_dtype
+    if tz is not None:
+        requested = dtype(tz)
+        if inferred is not None and inferred != requested:
+            raise AssertionError(
+                "Inferred time zone not equal to passed time zone"
+            )
+        return requested.tz
+    return inferred.tz if inferred is not None else None
+
+
 def date_range(
     start=None,
     end=None,
@@ -1027,7 +1065,26 @@ def date_range(
             .to_numpy()
             .astype(np.dtype(np.int64))
         )
-        arr = np.linspace(start=start, stop=end, num=periods).astype(dtype)
+        # Small intervals near modern dates cannot retain nanoseconds when
+        # absolute epoch ticks are passed through floating-point interpolation.
+        span = int(end) - int(start)
+        if (
+            not get_option("mode.pandas_compatible")
+            and float(abs(span)) >= float(2**63)
+            and periods >= 0
+        ):
+            # Both endpoints fit even though their difference does not.
+            arr = np.fromiter(
+                (
+                    int(start) + i * span // max(periods - 1, 1)
+                    for i in range(periods)
+                ),
+                dtype="int64",
+                count=periods,
+            ).view(dtype)
+        else:
+            ticks = np.linspace(0, span, num=periods, dtype="int64")
+            arr = (ticks + start).view(dtype)
         result = as_column(arr)
         return DatetimeIndex._from_column(result, name=name).tz_localize(tz)
 
@@ -1038,6 +1095,24 @@ def date_range(
         offset = freq
     elif isinstance(freq, str):
         offset = pd.tseries.frequencies.to_offset(freq)
+        if isinstance(offset, pd.offsets.Week) and offset.weekday is not None:
+            start = pd.Timestamp(start) if start is not None else None
+            end = pd.Timestamp(end) if end is not None else None
+            tz = _date_range_timezone(start, end, tz)
+            if start is not None:
+                roll_start = (
+                    offset.rollforward if offset.n >= 0 else offset.rollback
+                )
+                start = roll_start(start.tz_localize(None))
+            if end is not None:
+                end = end.tz_localize(None)
+                if start is None:
+                    roll_end = (
+                        offset.rollback
+                        if offset.n >= 0
+                        else offset.rollforward
+                    )
+                    end = roll_end(end)
         if not isinstance(
             offset,
             (pd.tseries.offsets.Tick, pd.offsets.Day, pd.tseries.offsets.Week),
@@ -1049,6 +1124,20 @@ def date_range(
         offset = DateOffset._from_pandas_ticks_or_weeks(offset)
     else:
         raise TypeError("`freq` must be a `str` or cudf.DateOffset object.")
+
+    # A tick represents elapsed time, including across daylight-saving
+    # transitions. Generate these ranges in UTC and convert only the result.
+    utc_ticks = False
+    if isinstance(offset._maybe_as_fast_pandas_offset(), pd.offsets.Tick):
+        start = pd.Timestamp(start) if start is not None else None
+        end = pd.Timestamp(end) if end is not None else None
+        tz = _date_range_timezone(start, end, tz)
+        if tz is not None:
+            utc_ticks = True
+            if start is not None and start.tz is None:
+                start = start.tz_localize(tz)
+            if end is not None and end.tz is None:
+                end = end.tz_localize(tz)
 
     if _has_fixed_frequency(offset) and _has_non_fixed_frequency(offset):
         raise NotImplementedError(
@@ -1140,9 +1229,19 @@ def date_range(
             dtype
         )
 
-    return DatetimeIndex._from_column(res, name=name, freq=freq).tz_localize(
-        tz
-    )
+    naive = DatetimeIndex._from_column(res, name=name, freq=freq)
+    if utc_ticks:
+        return naive.tz_localize("UTC").tz_convert(tz)
+    localized = naive.tz_localize(tz)
+    # Calendar ranges keep their wall-time frequency across UTC offset
+    # changes when every generated timestamp exists.
+    if (
+        tz is not None
+        and isinstance(naive.freq, (pd.offsets.Day, pd.offsets.Week))
+        and not localized._column.null_count
+    ):
+        localized._freq = naive.freq
+    return localized
 
 
 def _has_fixed_frequency(freq: DateOffset) -> bool:

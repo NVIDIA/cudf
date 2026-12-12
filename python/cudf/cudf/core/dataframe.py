@@ -22,6 +22,7 @@ from collections.abc import (
     Mapping,
     MutableMapping,
     Sequence,
+    Sized,
 )
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Literal, Self, assert_never
@@ -53,6 +54,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils, reshape
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
@@ -94,6 +96,7 @@ from cudf.core.indexed_frame import (
     IndexedFrame,
     _check_duplicate_level_names,
     _FrameIndexer,
+    _gather_map_from_positions,
     _indices_from_labels,
     doc_reset_index_template,
 )
@@ -107,6 +110,9 @@ from cudf.core.udf.mlir_backend.row_function import DataFrameApplyKernel
 from cudf.errors import MixedTypeError
 from cudf.options import get_option
 from cudf.utils import docutils, ioutils, queryutils
+from cudf.utils._warnings import (
+    _warn_pandas_31_deprecation,
+)
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     SIZE_TYPE_DTYPE,
@@ -847,6 +853,18 @@ def _listlike_to_column_accessor(
     else:
         if index is None:
             index = cudf.RangeIndex(len(data))
+        if (
+            PANDAS_GE_31
+            and all(isinstance(row, Sized) for row in data)
+            and len({len(row) for row in data}) > 1
+        ):
+            _warn_pandas_31_deprecation(
+                "Constructing a DataFrame from a list of sequences with "
+                "mismatched lengths is deprecated and will raise in a future "
+                "version. The shorter sequences are currently padded with "
+                "NaN; make all sequences the same length before constructing "
+                "instead."
+            )
         data = list(itertools.zip_longest(*data))
         if columns is None:
             if isinstance(first_element, tuple) and hasattr(
@@ -873,6 +891,8 @@ def _array_to_column_accessor(
     data: np.ndarray | cupy.ndarray,
     columns: pd.Index | None,
     nan_as_null: bool,
+    *,
+    dtype: Dtype | None = None,
 ) -> ColumnAccessor:
     """Convert a 1D or 2D numpy or cupy array to a ColumnAccessor for DataFrame.__init__"""
     if data.ndim not in {1, 2}:
@@ -893,7 +913,11 @@ def _array_to_column_accessor(
         columns_labels = pd.RangeIndex(data.shape[1])
     ca = ColumnAccessor(
         {
-            column_label: as_column(data[:, i], nan_as_null=nan_as_null)
+            column_label: as_column(
+                data[:, i],
+                nan_as_null=nan_as_null,
+                dtype=cudf.dtype(dtype) if dtype is not None else None,
+            )
             for column_label, i in zip(
                 columns_labels, range(data.shape[1]), strict=True
             )
@@ -1099,8 +1123,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
     Build DataFrame via list of rows as tuples:
 
     >>> df = cudf.DataFrame([
-    ...     (5, "cats", "jump", np.nan),
-    ...     (2, "dogs", "dig", 7.5),
+    ...     (5, "cats", "jump", np.nan, None),
+    ...     (2, "dogs", "dig", 7.5, None),
     ...     (3, "cows", "moo", -2.1, "occasionally"),
     ... ])
     >>> df
@@ -1152,6 +1176,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if nan_as_null is no_default:
             nan_as_null = not get_option("mode.pandas_compatible")
 
+        if (
+            PANDAS_GE_31
+            and index is columns
+            and isinstance(index, (Index, pd.Index))
+        ):
+            index = index.copy(deep=False)
+            columns = columns.copy(deep=False)
+
         if columns is not None:
             if isinstance(columns, (Index, Series, cupy.ndarray)):
                 columns = ensure_index(columns).to_pandas()
@@ -1173,6 +1205,23 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if isinstance(data, Iterator) and not is_scalar(data):
             data = list(data)
 
+        if (
+            isinstance(data, pd.Series)
+            and data.name is not None
+            and columns is not None
+            and not columns.isin([data.name]).any()
+            and get_option("mode.pandas_compatible")
+        ):
+            # The named Series contributes no values. Import only the requested
+            # axes and empty columns, preserving pandas' dtype for missing data.
+            data = pd.DataFrame(
+                data,
+                index=None if index is None else index.to_pandas(),
+                columns=columns,
+                dtype=dtype,
+            )
+            index = columns = None
+
         second_index = None
         second_columns = None
         attrs = None
@@ -1181,15 +1230,32 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             attrs = deepcopy(data.attrs)
             allows_duplicate_labels = data.flags.allows_duplicate_labels
             if isinstance(data, pd.DataFrame):
-                cols = {
-                    # Pass the Series (not ``col_value.array``) so that
-                    # ``as_column`` sees the column's explicit dtype. For an
-                    # object-dtype string column with nulls this preserves
-                    # ``object`` rather than inferring ``str`` in
-                    # pandas-compatible mode, matching ``cudf.Series(col)``.
-                    i: as_column(col_value, nan_as_null=nan_as_null)
-                    for i, (_, col_value) in enumerate(data.items())
-                }
+                if columns is not None:
+                    data = data.reindex(columns=columns)
+                if (
+                    index is not None
+                    and get_option("mode.pandas_compatible")
+                    and any(
+                        isinstance(dt, np.dtype) and not dt.isnative
+                        for dt in data.dtypes
+                    )
+                ):
+                    # pandas aligns host rows before casting non-native buffers.
+                    data = data.reindex(index=index.to_pandas())
+                    index = None
+                cols = {}
+                for i, (_, col_value) in enumerate(data.items()):
+                    if (
+                        isinstance(col_value.dtype, np.dtype)
+                        and not col_value.dtype.isnative
+                    ):
+                        cols[i] = Series(
+                            col_value, dtype=dtype, nan_as_null=nan_as_null
+                        )._column
+                    else:
+                        # Passing the Series retains explicit object dtype for
+                        # string columns with nulls in pandas-compatible mode.
+                        cols[i] = as_column(col_value, nan_as_null=nan_as_null)
                 new_idx = from_pandas(data.index, nan_as_null=nan_as_null)
                 df = type(self)._from_data(cols, new_idx)
                 # Checks duplicate columns and sets column metadata
@@ -1200,7 +1266,17 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             second_columns = columns
         elif isinstance(data, (Series, pd.Series)):
             if isinstance(data, pd.Series):
-                data = Series(data, nan_as_null=nan_as_null)
+                if (
+                    data.name is None
+                    and index is not None
+                    and dtype is not None
+                    and get_option("mode.pandas_compatible")
+                ):
+                    # pandas selects rows before casting an unnamed Series.
+                    # Named Series use its dict-of-columns constructor instead.
+                    data = data.reindex(index=index.to_pandas())
+                    index = None
+                data = Series(data, dtype=dtype, nan_as_null=nan_as_null)
             index, second_index = data.index, index
             # Series.name is not None and Series.name in columns
             #   -> align
@@ -1310,7 +1386,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             arr_interface = data.__array_interface__
             if len(arr_interface["descr"]) == 1:
                 col_accessor = _array_to_column_accessor(
-                    np.asarray(data, order="F"), columns, nan_as_null
+                    np.asarray(data, order="F"),
+                    columns,
+                    nan_as_null,
+                    dtype=dtype
+                    if not np.dtype(arr_interface["typestr"]).isnative
+                    else None,
                 )
                 if index is None:
                     index = cudf.RangeIndex(arr_interface["shape"][0])
@@ -2772,10 +2853,20 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         """
 
         orient = orient.lower()
+        if not isinstance(data, dict) and orient != "index":
+            _warn_pandas_31_deprecation(
+                f"Passing a {type(data).__name__} to DataFrame.from_dict is "
+                "deprecated. Use the DataFrame constructor instead."
+            )
         if orient == "index":
             if isinstance(
                 next(iter(data.values()), None), (Series, cupy.ndarray)
             ):
+                if not isinstance(data, dict):
+                    _warn_pandas_31_deprecation(
+                        f"Passing a {type(data).__name__} to DataFrame.from_dict is "
+                        "deprecated. Use the DataFrame constructor instead."
+                    )
                 result = cls(data).T
                 result.columns = (
                     columns
@@ -6412,6 +6503,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         """
         out = super().from_arrow(table)
         if table.num_columns == 0:
+            # Arrow retains its row count when a projection drops every field.
+            out._index = cudf.RangeIndex(table.num_rows)
             # Match pyarrow's to_pandas: empty tables produce object dtype
             # columns, not the cudf default string dtype.
             out._data.label_dtype = np.dtype("O")
@@ -9544,6 +9637,11 @@ def from_pandas(obj, nan_as_null=no_default):
     if isinstance(obj, pd.DataFrame):
         return DataFrame(obj, nan_as_null=nan_as_null)
     elif isinstance(obj, pd.Series):
+        dtype = obj.dtype
+        if isinstance(dtype, np.dtype) and not dtype.isnative:
+            return Series(
+                obj, dtype=dtype.newbyteorder("="), nan_as_null=nan_as_null
+            )
         return Series(obj, nan_as_null=nan_as_null)
     # This carveout for cudf.pandas is undesirable, but fixes crucial issues
     # for core RAPIDS projects like cuML and cuGraph that rely on
@@ -9601,14 +9699,96 @@ if merge_doc is not None:
     )
 
 
+def _align_duplicate_datetime_rows(lhs, rhs):
+    # A repeated instant has one result per matching pair, in original
+    # left-row then right-row order. Sorting only by timestamp loses ties.
+    left_time, right_time = lhs.index._column, rhs.index._column
+    if left_time.dtype != right_time.dtype:
+        # An empty side contributes no ticks to the joined index resolution.
+        common = find_common_type(
+            [
+                np.dtype(f"M8[{col.time_unit}]")
+                for col in (left_time, right_time)
+                if len(col)
+            ]
+        )
+        dtype = pd.DatetimeTZDtype(np.datetime_data(common)[0], lhs.index.tz)
+        left_time, right_time = (
+            left_time.astype(dtype),
+            right_time.astype(dtype),
+        )
+    left = DataFrame._from_data(
+        {"time": left_time, "left": ColumnBase.from_range(range(len(lhs)))}
+    )
+    right = DataFrame._from_data(
+        {"time": right_time, "right": ColumnBase.from_range(range(len(rhs)))}
+    )
+    pairs = left.merge(right, how="outer", on="time").sort_values(
+        ["time", "left", "right"],
+        # A non-unique join sorts NaT first. An empty side instead sorts
+        # the surviving index, which puts NaT last.
+        na_position="first" if len(lhs) and len(rhs) else "last",
+    )
+    index = DatetimeIndex._from_column(
+        pairs._data["time"],
+        name=lhs.index.name if len(lhs) else rhs.index.name,
+    )
+    aligned = []
+    for frame, name in ((lhs, "left"), (rhs, "right")):
+        result = frame._gather(
+            _gather_map_from_positions(pairs._data[name], len(frame)),
+            keep_index=False,
+        )
+        result.index = index
+        aligned.append(result)
+    return tuple(aligned)
+
+
 def _align_indices(lhs, rhs):
     """
     Internal util to align the indices of two DataFrames. Returns a tuple of
     the aligned dataframes, or the original arguments if the indices are the
     same, or if rhs isn't a DataFrame.
     """
+    if not isinstance(rhs, DataFrame):
+        return lhs, rhs
+    mixed_zones = (
+        isinstance(lhs.index, DatetimeIndex)
+        and isinstance(rhs.index, DatetimeIndex)
+        and lhs.index.tz is not None
+        and rhs.index.tz is not None
+        and lhs.index.tz != rhs.index.tz
+    )
+    if mixed_zones:
+        # A mixed-zone outer join sorts UTC instants and matches repeated
+        # labels even when the two axes started in the same order.
+        lhs = DataFrame._from_data(
+            lhs._data, index=lhs.index.tz_convert("UTC")
+        )
+        rhs = DataFrame._from_data(
+            rhs._data, index=rhs.index.tz_convert("UTC")
+        )
     lhs_out, rhs_out = lhs, rhs
-    if isinstance(rhs, DataFrame) and not lhs.index.equals(rhs.index):
+    same = lhs.index.equals(rhs.index)
+    if mixed_zones:
+        if not lhs.index.is_unique or not rhs.index.is_unique:
+            return _align_duplicate_datetime_rows(lhs, rhs)
+        if same:
+            if lhs.index.is_monotonic_increasing:
+                return lhs, rhs
+            aligned_left, aligned_right = lhs.sort_index(), rhs.sort_index()
+            # Reversing a regular sequence preserves its offset alias (e.g. 24h).
+            freq = lhs.index.freq
+            aligned_left.index._freq = -freq if freq is not None else None
+            aligned_right.index = aligned_left.index
+            return aligned_left, aligned_right
+        if cudf.get_option("mode.pandas_compatible"):
+            # Joining unequal unique axes may retain or infer calendar offsets,
+            # including anchored weeks and custom business calendars.
+            raise NotImplementedError(
+                "Joining unequal mixed-timezone indexes requires pandas frequency inference"
+            )
+    if not same or mixed_zones:
         df = lhs.merge(
             rhs,
             sort=True,
@@ -9721,6 +9901,16 @@ def _get_non_null_cols_and_dtypes(col_idxs, list_of_columns):
             # non-null Column with the same name is found.
             if idx not in dtypes:
                 dtypes[idx] = cols[idx].dtype
+            elif get_option("mode.pandas_compatible"):
+                # Empty and all-null columns still take part in pandas dtype
+                # inference. Mixing a timezone with another timezone or a
+                # non-timezone dtype requires an object result.
+                original_tz = getattr(dtypes[idx], "tz", None)
+                current_tz = getattr(cols[idx].dtype, "tz", None)
+                if original_tz != current_tz:
+                    raise NotImplementedError(
+                        "Concatenating columns with different timezones requires object dtype"
+                    )
             if cols[idx].null_count != len(cols[idx]):
                 if idx not in non_null_columns:
                     non_null_columns[idx] = [cols[idx]]

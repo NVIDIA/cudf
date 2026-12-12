@@ -3203,6 +3203,21 @@ class IndexedFrame(Frame):
         """
         if arg.step == 0:
             raise ValueError("slice step cannot be zero")
+        if (
+            keep_index
+            and arg.step not in (1, None)
+            and isinstance(self.index, cudf.DatetimeIndex)
+            and self.index.freq is not None
+        ):
+            # Slice the index itself so its frequency follows the stride,
+            # including for reversed, singleton and empty selections.
+            result = (
+                self._slice(arg, keep_index=False)
+                if len(self)
+                else self.copy(deep=False)
+            )
+            result.index = self.index[arg]
+            return result
         num_rows = len(self)
         if num_rows == 0:
             return self
@@ -7526,6 +7541,58 @@ def _drop_rows_by_labels(
                 columns=obj._data.to_pandas_index,
                 attrs=obj.attrs,
             )
+
+    elif (
+        isinstance(obj.index, cudf.DatetimeIndex)
+        and obj.index.freq is not None
+        and obj.index.is_unique
+        and (not len(labels) or labels.dtype.kind in "biufmM")
+    ):
+        if not len(labels):
+            return obj.copy(deep=False)
+
+        index = obj.index
+        target = cudf.Index._from_column(as_column(labels))
+        # Numeric and duration labels cannot match timestamps. A naive
+        # timestamp cannot match a timezone-aware label either.
+        if not isinstance(target, cudf.DatetimeIndex) or (
+            (index.tz is None) != (target.tz is None)
+        ):
+            if errors == "raise":
+                raise KeyError("One or more values not found in axis")
+            return obj.copy(deep=False)
+
+        if index.tz is not None and index.tz != target.tz:
+            # Compare instants across zones without changing either resolution.
+            index = index.tz_convert(None)
+            target = target.tz_convert(None)
+        locations = index.get_indexer(target)
+        if errors == "raise" and (locations < 0).any():
+            raise KeyError("One or more values not found in axis")
+        if errors == "ignore":
+            locations = locations[locations >= 0]
+        if not len(locations):
+            return obj.copy(deep=False)
+
+        # pandas preserves frequency only when the labels delete an ordered
+        # prefix or suffix, including the entire index.
+        start = locations[0].item()
+        if (
+            start in (0, len(obj) - len(locations))
+            and (locations == cp.arange(start, start + len(locations))).all()
+        ):
+            remaining = (
+                slice(len(locations), None) if start == 0 else slice(start)
+            )
+            result = obj._slice(remaining)
+            result.index = obj.index[remaining]
+            return result
+
+        keep = cp.ones(len(obj), dtype=bool)
+        keep[locations] = False
+        result = obj.iloc[keep]
+        result.index._freq = None
+        return result
 
     else:
         orig_index_type = obj.index.dtype

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime
 import itertools
+import math
 import operator
 import warnings
 from collections import Counter
@@ -29,6 +30,7 @@ from cudf.api.types import (
     is_list_like,
     is_scalar,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import copying, sorting
 from cudf.core.accessors import StringMethods
 from cudf.core.column import (
@@ -1038,7 +1040,12 @@ class Index(SingleColumnFrame):
             if not len(other):
                 lhs, rhs = rhs, lhs
 
-            return lhs._get_reconciled_name_object(rhs).astype(common_dtype)
+            result = lhs._get_reconciled_name_object(rhs)
+            return (
+                result
+                if result.dtype == common_dtype
+                else result.astype(common_dtype)
+            )
 
         res_name = _get_result_name(self.name, other.name)
 
@@ -1719,11 +1726,14 @@ class Index(SingleColumnFrame):
             other_name = getattr(other, "name", self.name)
 
         ret.name = self.name if _is_same_name(self.name, other_name) else None
-        # pandas preserves the freq on a DatetimeIndex when shifting it by a
-        # constant timedelta / Tick offset (vector shifts drop the freq).
+        # A scalar shift preserves fixed ticks. A calendar day also has
+        # fixed duration for timezone-naive timestamps.
         if (
             isinstance(self, DatetimeIndex)
-            and self.freq is not None
+            and (
+                isinstance(self.freq, pd.offsets.Tick)
+                or (self.tz is None and isinstance(self.freq, pd.offsets.Day))
+            )
             and op in {"__add__", "__sub__"}
             and isinstance(ret, DatetimeIndex)
             and is_scalar(other)
@@ -1819,6 +1829,13 @@ class Index(SingleColumnFrame):
     @_performance_tracking
     def equals(self, other) -> bool:
         if not isinstance(other, Index) or len(self) != len(other):
+            return False
+
+        if (
+            isinstance(self, DatetimeIndex)
+            and isinstance(other, DatetimeIndex)
+            and self.dtype != other.dtype
+        ):
             return False
 
         check_dtypes = False
@@ -3533,8 +3550,8 @@ class DatetimeIndex(Index):
     def __init__(
         self,
         data=None,
-        freq=None,
-        tz=None,
+        freq=no_default,
+        tz=no_default,
         ambiguous: Literal["raise"] = "raise",
         dayfirst: bool = False,
         yearfirst: bool = False,
@@ -3550,8 +3567,16 @@ class DatetimeIndex(Index):
         # just make sure we handle np.datetime64 arrays
         # and then just dispatch upstream
         was_pd_index = isinstance(data, pd.DatetimeIndex)
+        # An existing index already validated its calendar offset. Its
+        # unequal month lengths cannot be checked as fixed nanosecond steps.
+        source_freq = (
+            data.freq
+            if isinstance(data, type(self))
+            and (dtype is None or dtype == data.dtype)
+            else no_default
+        )
 
-        if tz is not None:
+        if tz is not no_default and tz is not None:
             raise NotImplementedError("tz is not yet supported")
         if ambiguous != "raise":
             raise NotImplementedError("ambiguous is not yet supported")
@@ -3560,18 +3585,37 @@ class DatetimeIndex(Index):
         if yearfirst is not False:
             raise NotImplementedError("yearfirst == True is not yet supported")
 
-        if freq is None and isinstance(data, (type(self), pd.DatetimeIndex)):
-            freq = data.freq
+        if freq is no_default:
+            freq = (
+                data.freq
+                if isinstance(data, (type(self), pd.DatetimeIndex))
+                else None
+            )
 
         name = _getdefault_name(data, name=name)
 
+        if was_pd_index:
+            freq = _validate_freq(freq)
+            # Validate overrides on the host index before separating its
+            # values from its timezone and calendar frequency metadata.
+            if dtype is not None or freq != data.freq:
+                data = pd.DatetimeIndex(data, dtype=dtype, freq=freq)
+            data = data.array
         data = as_column(data)
         if data.dtype.kind == "b":
             raise ValueError(
                 "Boolean data cannot be converted to a DatetimeIndex"
             )
+        if tz is None and isinstance(data.dtype, pd.DatetimeTZDtype):
+            raise ValueError(
+                "Passed data is timezone-aware, incompatible with 'tz=None'"
+            )
         if dtype is not None:
             dtype = cudf.dtype(dtype)
+            if tz is None and isinstance(dtype, pd.DatetimeTZDtype):
+                raise ValueError(
+                    "Cannot pass both a timezone-aware dtype and tz=None"
+                )
             if dtype.kind != "M":
                 raise TypeError("dtype must be a datetime type")
             elif not isinstance(data.dtype, pd.DatetimeTZDtype):
@@ -3607,10 +3651,12 @@ class DatetimeIndex(Index):
         SingleColumnFrame.__init__(
             self, ColumnAccessor({name: data}, verify=False)
         )
-        self._freq = _validate_freq(freq)
-        # existing pandas index needs no additional validation
-        if not was_pd_index:
-            self._validate_freq_against_data(self._freq)
+        if was_pd_index:
+            self._freq = freq
+        else:
+            self._freq = _validate_freq(freq)
+            if self._freq != source_freq:
+                self._validate_freq_against_data(self._freq)
 
     @_performance_tracking
     def serialize(self):
@@ -3676,8 +3722,79 @@ class DatetimeIndex(Index):
         result._freq = _validate_freq(freq)
         return result
 
+    def _intersection(self, other, sort: bool | None = None) -> Index:
+        if not isinstance(other, DatetimeIndex) or self.dtype != other.dtype:
+            return super()._intersection(other, sort)
+        if self.freq is None or other.freq is None:
+            # Removing a timezone can leave gaps or repeated wall times.
+            # If the left index is increasing, preserve that order in the join.
+            ordered = self.is_monotonic_increasing
+            result = super()._intersection(other, True if ordered else sort)
+            if (
+                ordered
+                and self.tz is None
+                and isinstance(result, DatetimeIndex)
+                and len(result) >= 3
+            ):
+                try:
+                    result._freq = result.inferred_freq
+                except NotImplementedError:
+                    # The GPU can infer fixed strides and common calendar
+                    # frequencies; irregular dates need no cached frequency.
+                    pass
+            return result
+        if not (
+            isinstance(self.freq, (pd.offsets.Tick, pd.offsets.Day))
+            and self.freq.n > 0
+            and isinstance(other.freq, (pd.offsets.Tick, pd.offsets.Day))
+            and other.freq.n > 0
+        ):
+            return super()._intersection(other, sort)
+
+        # Both inputs are increasing. Sorting the join output also preserves
+        # the left index's order when the caller requests sort=False.
+        result = super()._intersection(other, sort=True)
+        if not isinstance(result, DatetimeIndex):
+            return result
+        variable_zone = self.tz is not None and self.tz.utcoffset(None) is None
+        ticks = isinstance(self.freq, pd.offsets.Tick) and isinstance(
+            other.freq, pd.offsets.Tick
+        )
+        step = math.lcm(self.freq.nanos, other.freq.nanos)
+        if ticks and not variable_zone:
+            result._freq = (
+                self.freq * (step // self.freq.nanos)
+                if len(result)
+                else self.freq
+            )
+        elif (
+            self.freq == other.freq
+            and self.freq.n == 1
+            and (
+                not PANDAS_GE_31
+                or (self[0].time(), self[0].nanosecond)
+                == (other[0].time(), other[0].nanosecond)
+            )
+        ):
+            result._freq = self.freq
+        elif len(result) >= 3:
+            if ticks and step < pd.Timedelta(days=1).value:
+                result._freq = self.freq * (step // self.freq.nanos)
+            else:
+                # Calendar frequencies depend on local dates across transitions.
+                values = result._column.to_pandas()
+                freq = (
+                    pd.tseries.frequencies.infer_freq_str(values)
+                    if PANDAS_GE_31
+                    else pd.infer_freq(values)
+                )
+                result._freq = pd.tseries.frequencies.to_offset(freq)
+        return result
+
     def __getitem__(self, index):
         value = super().__getitem__(index)
+        if isinstance(index, slice) and self._freq is not None:
+            value._freq = self._freq * (index.step or 1)
         if isinstance(value, np.datetime64):
             return pd.Timestamp(value)
         return value
@@ -4495,11 +4612,11 @@ class DatetimeIndex(Index):
         Examples
         --------
         >>> import cudf
-        >>> datetime_index = cudf.date_range("2017-12-30", periods=6, freq='W')
+        >>> datetime_index = cudf.date_range("2017-12-30", periods=6, freq='7D')
         >>> datetime_index
         DatetimeIndex(['2017-12-30', '2018-01-06', '2018-01-13', '2018-01-20',
                     '2018-01-27', '2018-02-03'],
-                      dtype='datetime64[us]', freq='W')
+                      dtype='datetime64[us]', freq='7D')
         >>> datetime_index.month_name()
         Index(['December', 'January', 'January', 'January', 'January', 'February'], dtype='str')
         """
@@ -4535,20 +4652,17 @@ class DatetimeIndex(Index):
     ) -> pd.DatetimeIndex:
         result = super().to_pandas(nullable=nullable, arrow_type=arrow_type)
         if not arrow_type and self._freq is not None:
-            # Prefer pandas's inferred_freq because the cached self._freq may
-            # not conform (e.g. after deserialization or external assignment)
-            # and pandas validates the assignment against the index values.
-            # Fall back to the cached freq when inference is impossible
-            # (empty / single-element indexes), so resample round-trips
-            # preserve `freq` to match pandas.
-            inferred = result.inferred_freq
-            if inferred is None:
-                try:
-                    result.freq = self._freq
-                except ValueError:
-                    pass
-            else:
-                result.freq = inferred
+            # Keep the declared frequency when pandas validates it. Several
+            # offsets can describe the same dates (e.g. 144h and 6D).
+            try:
+                result.freq = _validate_freq(self._freq)
+            except (TypeError, ValueError):
+                if len(result) >= 3:
+                    result.freq = (
+                        pd.tseries.frequencies.infer_freq_str(result)
+                        if PANDAS_GE_31
+                        else result.inferred_freq
+                    )
         return result
 
     @_performance_tracking
@@ -4682,7 +4796,7 @@ class DatetimeIndex(Index):
         >>> tz_aware
         DatetimeIndex(['2018-03-01 09:00:00-05:00', '2018-03-02 09:00:00-05:00',
                        '2018-03-03 09:00:00-05:00'],
-                      dtype='datetime64[us, America/New_York]', freq='24h')
+                      dtype='datetime64[us, America/New_York]')
 
         Ambiguous or nonexistent datetimes are converted to NaT.
 
@@ -4703,8 +4817,24 @@ class DatetimeIndex(Index):
         to 'NaT'.
         """
         result_col = self._column.tz_localize(tz, ambiguous, nonexistent)
+        freq = self._freq
+        if freq is not None:
+            # Localization may change the elapsed interval between ticks.
+            preserves_freq = (
+                str(getattr(result_col.dtype, "tz", None)) == "UTC"
+                or (self.tz is None and tz is None)
+                or (len(result_col) == 1 and not result_col.null_count)
+                or (
+                    PANDAS_GE_31
+                    and not isinstance(freq, pd.offsets.Tick)
+                    and nonexistent in ("raise", "NaT")
+                    and not result_col.null_count
+                )
+            )
+            if not preserves_freq:
+                freq = None
         return DatetimeIndex._from_column(
-            result_col, name=self.name, freq=self._freq
+            result_col, name=self.name, freq=freq
         )
 
     def tz_convert(self, tz: str | None) -> Self:
@@ -4732,15 +4862,19 @@ class DatetimeIndex(Index):
         >>> dti
         DatetimeIndex(['2018-03-01 09:00:00-05:00', '2018-03-02 09:00:00-05:00',
                        '2018-03-03 09:00:00-05:00'],
-                      dtype='datetime64[us, America/New_York]', freq='24h')
+                      dtype='datetime64[us, America/New_York]')
         >>> dti.tz_convert("Europe/London")
-        DatetimeIndex(['2018-03-01 14:00:00+00:00',
-                       '2018-03-02 14:00:00+00:00',
+        DatetimeIndex(['2018-03-01 14:00:00+00:00', '2018-03-02 14:00:00+00:00',
                        '2018-03-03 14:00:00+00:00'],
                       dtype='datetime64[us, Europe/London]')
         """
         result_col = self._column.tz_convert(tz)
-        return DatetimeIndex._from_column(result_col, name=self.name)
+        # Conversion preserves the UTC spacing of ticks. Calendar offsets
+        # depend on wall time in the source timezone.
+        freq = self._freq if isinstance(self._freq, pd.offsets.Tick) else None
+        return DatetimeIndex._from_column(
+            result_col, name=self.name, freq=freq
+        )
 
 
 class TimedeltaIndex(Index):
@@ -5880,11 +6014,7 @@ def _as_index(
             name=name,
         )
     elif isinstance(data, pd.DatetimeIndex):
-        return cudf.DatetimeIndex._from_data(
-            {None: as_column(data, nan_as_null=nan_as_null)},
-            name=data.name,
-            freq=data.freq.freqstr if data.freq else None,
-        )
+        return DatetimeIndex(data, name=name)
     elif isinstance(data, pd.MultiIndex):
         if dtype is not None:
             raise TypeError(
@@ -6064,7 +6194,11 @@ def _validate_freq(freq: Any) -> pd.tseries.offsets.BaseOffset | None:
         # cudf supports a subset of pandas frequency strings; parse with
         # cudf's DateOffset (which raises for unsupported ones) and store
         # the equivalent pandas offset.
-        return DateOffset._from_freqstr(freq)._maybe_as_fast_pandas_offset()
+        offset = DateOffset._from_freqstr(freq)._maybe_as_fast_pandas_offset()
+        if isinstance(offset, pd.offsets.Week):
+            # The relative week offset does not carry the caller's weekday.
+            return pd.tseries.frequencies.to_offset(freq)
+        return offset
     if not isinstance(freq, pd.tseries.offsets.BaseOffset):
         raise ValueError(f"Invalid frequency: {freq}")
     # gate pandas offsets on the same supported subset

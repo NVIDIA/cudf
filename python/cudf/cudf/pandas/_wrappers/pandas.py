@@ -9,7 +9,9 @@ import inspect
 import os
 import pickle
 
+import numpy as np
 import pandas as pd
+import pyarrow as pa
 
 # cuGraph third party integration test, test_cugraph_from_pandas_adjacency,
 # fails without this pyarrow.dataset import
@@ -302,13 +304,154 @@ def _ExcelWriter__init__(self, *args, **kwargs):
     pass
 
 
+# Importing values explicitly is safe. An implicit transfer can change the
+# result of a later pandas operation that relies on frequency or UTC storage.
+def _check_pandas_datetime_dtype(dtype):
+    if isinstance(dtype, pd.CategoricalDtype) and dtype.categories is not None:
+        dtype = dtype.categories.dtype
+    if (
+        isinstance(dtype, pd.DatetimeTZDtype)
+        and dtype.tz is datetime.timezone.utc
+    ):
+        raise NotImplementedError(
+            "Pandas-backed UTC arrays require pandas semantics"
+        )
+
+
+def _check_pandas_datetime_axis(axis):
+    if isinstance(axis, pd.MultiIndex):
+        for level in axis.levels:
+            _check_pandas_datetime_axis(level)
+    elif isinstance(axis, pd.DatetimeIndex) and axis.freq is not None:
+        # A reduction can return this axis, e.g. DataFrame.sum returns the
+        # columns as a Series index. Keep its pandas offset on implicit calls.
+        raise NotImplementedError(
+            "Pandas-backed index operations must retain frequency"
+        )
+    else:
+        _check_pandas_datetime_dtype(axis.dtype)
+
+
+def _slow_to_fast_dataframe(slow, *, explicit=False):
+    if not explicit:
+        _check_pandas_datetime_axis(slow.index)
+        _check_pandas_datetime_axis(slow.columns)
+    for dtype in slow.dtypes:
+        if isinstance(dtype, np.dtype) and not dtype.isnative:
+            raise AttributeError(
+                "Non-native byte-order DataFrames cannot use GPU storage. Cast non-native columns to native byte order first."
+            )
+        if not explicit:
+            _check_pandas_datetime_dtype(dtype)
+    return cudf.from_pandas(slow)
+
+
+def _as_gpu_object(self):
+    if self._fsproxy_state is _State.FAST:
+        return self._fsproxy_wrapped
+    source = self._fsproxy_wrapped
+    if isinstance(source, pd.Index):
+        return cudf.from_pandas(source)
+    if isinstance(source, pd.Series):
+        dtype = source.dtype
+        if isinstance(dtype, np.dtype) and not dtype.isnative:
+            source = source.astype(dtype.newbyteorder("="))
+        return _slow_to_fast_series(source, explicit=True)
+    native = {
+        name: dtype.newbyteorder("=")
+        for name, dtype in source.dtypes.items()
+        if isinstance(dtype, np.dtype) and not dtype.isnative
+    }
+    if native:
+        source = source.astype(native)
+    return _slow_to_fast_dataframe(source, explicit=True)
+
+
+def _supports_arrow_index_metadata(data, metadata):
+    axes = metadata.get("column_indexes", [])
+    columns = metadata.get("columns", [])
+    index = metadata.get("index_columns", [])
+    if (
+        metadata.get("attributes")
+        or len(axes) != 1
+        or axes[0].get("pandas_type") != "unicode"
+        or len(columns) != data.num_columns
+        or len(index) > 1
+    ):
+        return False
+    for col, field, info in zip(
+        data.columns, data.schema, columns, strict=True
+    ):
+        # Check that pandas requested the native field dtype and axis names.
+        if (
+            not (
+                pa.types.is_integer(col.type)
+                or pa.types.is_floating(col.type)
+                or pa.types.is_boolean(col.type)
+                or pa.types.is_timestamp(col.type)
+                and col.type.tz is None
+                and not (
+                    info.get("pandas_type") == "datetimetz"
+                    and (info.get("metadata") or {}).get("timezone")
+                )
+            )
+            or info.get("numpy_type")
+            != np.dtype(col.type.to_pandas_dtype()).name
+            or info.get("field_name") != field.name
+            or info.get("name") != field.name
+            and not (info.get("name") is None and index == [field.name])
+            or index == [field.name]
+            and col.null_count
+        ):
+            return False
+    return True
+
+
+def _dataframe_from_arrow(data):
+    if not isinstance(data, pa.Table) or (
+        (metadata := data.schema.pandas_metadata) is not None
+        and not _supports_arrow_index_metadata(data, metadata)
+    ):
+        raise NotImplementedError(
+            "Arrow conversion requires pandas schema handling"
+        )
+    if len(set(data.column_names)) != data.num_columns:
+        raise NotImplementedError(
+            "Arrow conversion requires unique column names"
+        )
+    for col in data.columns:
+        typ = col.type
+        if (
+            pa.types.is_floating(typ)
+            or pa.types.is_integer(typ)
+            or pa.types.is_boolean(typ)
+            and not col.null_count
+            or (pa.types.is_string(typ) or pa.types.is_large_string(typ))
+            and isinstance(cudf.api.types.pandas_dtype(str), pd.StringDtype)
+            or pa.types.is_timestamp(typ)
+            and typ.tz is None
+            or pa.types.is_duration(typ)
+        ):
+            continue
+        raise NotImplementedError(
+            "Arrow conversion requires pandas dtype handling"
+        )
+    result = cudf.DataFrame.from_arrow(data)
+    # pandas promotes plain Arrow integer columns containing nulls to float.
+    for name, col in zip(data.column_names, data.columns, strict=True):
+        if pa.types.is_integer(col.type) and col.null_count:
+            result._data[name] = result._data[name].astype(np.dtype("float64"))
+    return result
+
+
 DataFrame = make_final_proxy_type(
     "DataFrame",
     cudf.DataFrame,
     pd.DataFrame,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=cudf.from_pandas,
+    slow_to_fast=_slow_to_fast_dataframe,
     additional_attributes={
+        "as_gpu_object": _as_gpu_object,
         "__array__": array_method,
         "__dir__": _DataFrame__dir__,
         "__arrow_c_stream__": _FastSlowAttribute("__arrow_c_stream__"),
@@ -325,6 +468,11 @@ DataFrame = make_final_proxy_type(
         "_mgr": _FastSlowAttribute("_mgr", private=True),
         "plot": _FastSlowAttribute("plot", private=True),
         "sparse": _FastSlowAttribute("sparse", private=True),
+        "from_arrow": staticmethod(
+            _FunctionProxy(_dataframe_from_arrow, pd.DataFrame.from_arrow)
+        )
+        if PANDAS_GE_31
+        else _FastSlowAttribute("from_arrow"),
         "expanding": _FastSlowAttribute("expanding", private=True),
         "_AXIS_LEN": _FastSlowAttribute("_AXIS_LEN", private=True),
         "_AXIS_TO_AXIS_NUMBER": _FastSlowAttribute(
@@ -370,7 +518,14 @@ def _Series_dtype(self):
     return _maybe_wrap_result(dtype, None)
 
 
-def _slow_to_fast_series(slow):
+def _slow_to_fast_series(slow, *, explicit=False):
+    if not explicit:
+        _check_pandas_datetime_axis(slow.index)
+        _check_pandas_datetime_dtype(slow.dtype)
+    if isinstance(slow.dtype, np.dtype) and not slow.dtype.isnative:
+        raise AttributeError(
+            "Non-native byte-order Series cannot use GPU storage"
+        )
     # Series.array would wrap ordinary NumPy storage just to check this flag.
     if PANDAS_GE_31 and getattr(slow._values, "_readonly", False):
         # Even a read can replace the proxy's backing Series with a writable
@@ -403,6 +558,7 @@ Series = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=_slow_to_fast_series,
     additional_attributes={
+        "as_gpu_object": _as_gpu_object,
         "__array__": array_method,
         "__array_function__": array_function_method,
         "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),
@@ -624,15 +780,57 @@ CategoricalDtype = make_final_proxy_type(
     },
 )
 
+
+def _datetime_index_tz_localize(
+    self, tz, ambiguous="raise", nonexistent="raise"
+):
+    def localize(index, tz, ambiguous, nonexistent):
+        raise_ambiguous = isinstance(ambiguous, str) and ambiguous == "raise"
+        raise_nonexistent = (
+            isinstance(nonexistent, str) and nonexistent == "raise"
+        )
+        result = index.tz_localize(
+            tz,
+            ambiguous="NaT" if raise_ambiguous else ambiguous,
+            nonexistent="NaT" if raise_nonexistent else nonexistent,
+        )
+        if (
+            raise_ambiguous or raise_nonexistent
+        ) and result._column.null_count > index._column.null_count:
+            if raise_ambiguous != raise_nonexistent:
+                # The other transition policy may explicitly allow these nulls.
+                fold, gap = index._column._find_ambiguous_and_nonexistent(
+                    str(result.tz)
+                )
+                rejected = fold if raise_ambiguous else gap
+                if rejected is False or not rejected.any():
+                    return result
+            raise NotImplementedError(
+                "Use pandas to report the offending local timestamp"
+            )
+        return result
+
+    return _FunctionProxy(localize, pd.DatetimeIndex.tz_localize)(
+        self, tz, ambiguous=ambiguous, nonexistent=nonexistent
+    )
+
+
+def _slow_to_fast_index(index):
+    _check_pandas_datetime_axis(index)
+    return cudf.from_pandas(index)
+
+
 DatetimeIndex = make_final_proxy_type(
     "DatetimeIndex",
     cudf.DatetimeIndex,
     pd.DatetimeIndex,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=cudf.from_pandas,
+    slow_to_fast=_slow_to_fast_index,
     bases=(Index,),
     additional_attributes={
+        "as_gpu_object": _as_gpu_object,
         "__init__": _DELETE,
+        "tz_localize": _datetime_index_tz_localize,
         "__setattr__": Index__setattr__,
         "_data": _FastSlowAttribute("_data", private=True),
         "_mask": _FastSlowAttribute("_mask", private=True),
@@ -845,9 +1043,10 @@ MultiIndex = make_final_proxy_type(
     cudf.MultiIndex,
     pd.MultiIndex,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=cudf.from_pandas,
+    slow_to_fast=_slow_to_fast_index,
     bases=(Index,),
     additional_attributes={
+        "as_gpu_object": _as_gpu_object,
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
         "names": _FastSlowAttribute("names"),
@@ -2744,6 +2943,7 @@ for typ in _PANDAS_OBJ_INTERMEDIATE_TYPES:
 # Save the original __init__ methods
 _original_Series_init = cudf.Series.__init__
 _original_DataFrame_init = cudf.DataFrame.__init__
+_original_proxy_dataframe_init = DataFrame.__init__
 _original_Index_init = cudf.Index.__init__
 _original_from_pandas = cudf.from_pandas
 
@@ -2840,10 +3040,31 @@ def wrap_from_pandas_multiindex(original_call):
     return wrapped_from_pandas_multiindex
 
 
+def _dataframe_constructor_data(data, columns, dtype):
+    if (
+        (columns is not None or dtype is not None)
+        and is_proxy_object(data)
+        and isinstance(data._fsproxy_wrapped, (pd.Series, pd.DataFrame))
+    ):
+        # Apply projection and casting before requiring GPU-representable data.
+        return data._fsproxy_wrapped
+    return data
+
+
+@functools.wraps(pd.DataFrame.__init__)
+def _proxy_dataframe_init(
+    self, data=None, index=None, columns=None, dtype=None, copy=None
+):
+    data = _dataframe_constructor_data(data, columns, dtype)
+    _original_proxy_dataframe_init(self, data, index, columns, dtype, copy)
+
+
 @functools.wraps(_original_DataFrame_init)
 def DataFrame_init_(
     self, data=None, index=None, columns=None, *args, **kwargs
 ):
+    dtype = args[0] if args else kwargs.get("dtype")
+    data = _dataframe_constructor_data(data, columns, dtype)
     data_is_proxy = is_proxy_object(data)
 
     if data_is_proxy:
@@ -2875,6 +3096,7 @@ def initial_setup():
     """
     cudf.Series.__init__ = wrap_init(_original_Series_init)
     cudf.Index.__init__ = wrap_init(_original_Index_init)
+    DataFrame.__init__ = _proxy_dataframe_init
     cudf.DataFrame.__init__ = DataFrame_init_
     cudf.from_pandas = wrap_from_pandas(_original_from_pandas)
     cudf.set_option("mode.pandas_compatible", True)

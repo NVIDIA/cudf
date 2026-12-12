@@ -485,6 +485,93 @@ TEST_F(CsvWriterTest, QuotingDisabled)
   test_quoting_disabled_with_delimiter('\u0001');
 }
 
+TEST_F(CsvWriterTest, RejectAmbiguousUnquotedHeader)
+{
+  auto const strings = cudf::test::strings_column_wrapper{"plain"};
+  auto const table   = cudf::table_view{{strings}};
+  std::vector<char> output;
+  auto options = cudf::io::csv_writer_options::builder(cudf::io::sink_info(&output), table)
+                   .names({"left,right"})
+                   .quoting(cudf::io::quote_style::NONE)
+                   .build();
+  EXPECT_THROW(cudf::io::write_csv(options), std::invalid_argument);
+  EXPECT_TRUE(output.empty());
+}
+
+TEST_F(CsvWriterTest, NullByteHeaderDelimiter)
+{
+  using namespace std::string_literals;
+  auto const strings = cudf::test::strings_column_wrapper{"v"};
+  auto const table   = cudf::table_view{{strings, strings}};
+  for (auto const style : {cudf::io::quote_style::NONE, cudf::io::quote_style::MINIMAL}) {
+    std::vector<char> output;
+    auto options = cudf::io::csv_writer_options::builder(cudf::io::sink_info(&output), table)
+                     .names({"left", "ZaX"})
+                     .inter_column_delimiter('\0')
+                     .line_terminator("aa")
+                     .quoting(style)
+                     .build();
+    cudf::io::write_csv(options);
+    auto const expected =
+      style == cudf::io::quote_style::NONE ? "left\0ZaXaav\0vaa"s : "left\0\"ZaX\"aav\0vaa"s;
+    EXPECT_EQ(std::string(output.begin(), output.end()), expected);
+  }
+}
+
+TEST_F(CsvWriterTest, UnquotedGeneratedColumnNames)
+{
+  auto const strings = cudf::test::strings_column_wrapper{"value"};
+  auto const table   = cudf::table_view{{strings, strings}};
+  std::vector<char> output;
+  auto options = cudf::io::csv_writer_options::builder(cudf::io::sink_info(&output), table)
+                   .inter_column_delimiter('1')
+                   .quoting(cudf::io::quote_style::NONE)
+                   .build();
+  EXPECT_THROW(cudf::io::write_csv(options), std::invalid_argument);
+  EXPECT_TRUE(output.empty());
+
+  options.set_inter_column_delimiter('2');
+  cudf::io::write_csv(options);
+  EXPECT_EQ(std::string(output.begin(), output.end()), "021\nvalue2value\n");
+}
+
+TEST_F(CsvWriterTest, UnquotedHeaderRecordBoundary)
+{
+  auto const values = cudf::test::strings_column_wrapper{"value"};
+  auto const table  = cudf::table_view{{values, values}};
+  std::vector<char> output;
+  auto options = cudf::io::csv_writer_options::builder(cudf::io::sink_info(&output), table)
+                   .names({"first", "tailab"})
+                   .line_terminator("aba")
+                   .quoting(cudf::io::quote_style::NONE)
+                   .build();
+  EXPECT_THROW(cudf::io::write_csv(options), std::invalid_argument);
+  EXPECT_TRUE(output.empty());
+
+  options.set_names({"prefixx", "yrow"});
+  options.set_line_terminator("x,y");
+  EXPECT_THROW(cudf::io::write_csv(options), std::invalid_argument);
+  EXPECT_TRUE(output.empty());
+
+  options.set_names({"", "left<"});
+  options.set_line_terminator("<>");
+  cudf::io::write_csv(options);
+  EXPECT_EQ(std::string(output.begin(), output.end()), ",left<<>value,value<>");
+}
+
+TEST_F(CsvWriterTest, QuoteCustomTerminatorCharacters)
+{
+  auto const strings = cudf::test::strings_column_wrapper{"plain", "left|", "right日", "right明"};
+  auto const table   = cudf::table_view{{strings}};
+  std::vector<char> output;
+  auto options = cudf::io::csv_writer_options::builder(cudf::io::sink_info(&output), table)
+                   .include_header(false)
+                   .line_terminator("|日");
+  cudf::io::write_csv(options.build());
+  EXPECT_EQ(std::string(output.begin(), output.end()),
+            "plain|日\"left|\"|日\"right日\"|日right明|日");
+}
+
 TEST_F(CsvReaderTest, MultiColumn)
 {
   constexpr auto num_rows = 10;

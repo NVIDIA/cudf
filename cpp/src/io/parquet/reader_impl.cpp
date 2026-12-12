@@ -217,38 +217,44 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
   // `unmapped_kernel_mask` does the same for pages without, which the level-decoding kernels take.
   // Each launcher passes its encoding's mapped bit to both kernels, so the consumer's launch and
   // the level-decoding kernel's per-page skip agree, and no page is decoded by neither.
-  auto has_flat_nz_map               = false;
+  auto has_mapped_pages              = false;
+  auto has_flat_map                  = false;
+  auto has_struct_map                = false;
   std::uint32_t mapped_kernel_mask   = 0;
   std::uint32_t unmapped_kernel_mask = 0;
   std::for_each(subpass.pages.host_begin(), subpass.pages.host_end(), [&](PageInfo const& page) {
-    auto const mapped = _nz_map_enabled && page.has_nz_map(nz_map_kind::DELTA_FLAT);
-    has_flat_nz_map |= mapped;
+    auto const mapped = _nz_map_enabled && page.has_delta_nz_map();
+    has_mapped_pages |= mapped;
+    has_flat_map |= mapped && page.map_kind == nz_map_kind::DELTA_FLAT;
+    has_struct_map |= mapped && page.map_kind == nz_map_kind::DELTA_STRUCT;
     (mapped ? mapped_kernel_mask : unmapped_kernel_mask) |=
       static_cast<std::uint32_t>(page.kernel_mask);
   });
 
   // The producer gets its own stream, so the other decoders overlap with it.
   int const nkernels = std::bitset<32>(kernel_mask).count();
-  auto streams       = cudf::detail::fork_streams(_stream, nkernels + (has_flat_nz_map ? 1 : 0));
+  auto streams       = cudf::detail::fork_streams(_stream, nkernels + (has_mapped_pages ? 1 : 0));
   // Only forked when there is a map to produce. Without one there is nothing to order, and the
   // launchers ignore the consumer streams below, so `_stream` stands in rather than aliasing a
   // decoder's stream.
-  auto const nz_map_stream = has_flat_nz_map ? streams.back() : _stream;
+  auto const nz_map_stream = has_mapped_pages ? streams.back() : _stream;
 
-  if (has_flat_nz_map) {
-    precompute_flat_nz_map(subpass.pages,
-                           pass.chunks,
-                           subpass_page_mask_span(),
-                           skip_rows,
-                           num_rows,
-                           level_type_size,
-                           nz_map_stream);
+  if (has_mapped_pages) {
+    precompute_nz_map(subpass.pages,
+                      pass.chunks,
+                      subpass_page_mask_span(),
+                      skip_rows,
+                      num_rows,
+                      level_type_size,
+                      has_flat_map,
+                      has_struct_map,
+                      nz_map_stream);
   }
 
   // Each consumer gets a stream forked from the producer's, so it runs after the producer while the
   // consumers overlap with each other and with the level-decoding kernels.
   constexpr std::size_t num_consumers = 3;
-  auto const consumer_streams         = has_flat_nz_map
+  auto const consumer_streams         = has_mapped_pages
                                           ? cudf::detail::fork_streams(nz_map_stream, num_consumers)
                                           : std::vector<cuda::stream_ref>(num_consumers, _stream);
   auto const dlba_consumer_stream     = consumer_streams[0];
@@ -465,7 +471,7 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
 
   // synchronize the streams
   cudf::detail::join_streams(streams, _stream);
-  if (has_flat_nz_map) { cudf::detail::join_streams(consumer_streams, _stream); }
+  if (has_mapped_pages) { cudf::detail::join_streams(consumer_streams, _stream); }
 
   // the delta_temp_buf in the subpass struct can be freed now
   subpass.delta_temp_buf = cuda::device_buffer<uint8_t>(

@@ -6371,6 +6371,62 @@ def test_pyarrow_native_index_only_dataset(tmp_path, index_name):
     pd.testing.assert_frame_equal(table.to_pandas(), expected)
 
 
+@pytest.mark.parametrize("use_physical_name", [False, True])
+@pytest.mark.parametrize("name", [None, "row"])
+def test_pyarrow_partitioned_append_uses_ordinary_index_field(
+    tmp_path, name, use_physical_name
+):
+    import pyarrow.dataset as ds
+
+    field = "index" if name is None else name
+    key = field if use_physical_name else "__index_level_0__"
+    partitioning = ds.partitioning(pa.schema([(key, pa.int64())]))
+    partition = tmp_path / "7"
+    options = {"engine": "pyarrow", "basename_template": "part-{i}.parquet"}
+    old = cudf.DataFrame({"v": [1]}, index=cudf.RangeIndex(10, 11))
+    old.to_parquet(partition, **options)
+    part = partition / "part-0.parquet"
+    original = part.read_bytes()
+    new = cudf.DataFrame({"v": [8]}, index=cudf.Index([7], name=name))
+    if use_physical_name:
+        new.to_parquet(tmp_path, partitioning=partitioning, **options)
+        assert pq.ParquetFile(part).read()["v"].to_pylist() == [8]
+    else:
+        with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+            new.to_parquet(tmp_path, partitioning=partitioning, **options)
+        assert part.read_bytes() == original
+    assert list(tmp_path.rglob("*.parquet")) == [part]
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("key", ["__index_level_0__", "index"])
+def test_pyarrow_unnamed_index_only_partition_field(tmp_path, compatible, key):
+    import pyarrow.dataset as ds
+
+    field = "__index_level_0__" if compatible else "index"
+    partitioning = ds.partitioning(pa.schema([(key, pa.int64())]))
+    partition = tmp_path / "7"
+    first = cudf.DataFrame({"v": [1]}, index=cudf.RangeIndex(10, 11))
+    options = {"engine": "pyarrow", "basename_template": "part-{i}.parquet"}
+    first.to_parquet(partition, **options)
+    incoming = cudf.DataFrame(index=cudf.Index([7]))
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        if key != field:
+            (file,) = partition.glob("*.parquet")
+            before = file.read_bytes()
+            with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+                incoming.to_parquet(
+                    tmp_path, partitioning=partitioning, **options
+                )
+            assert list(tmp_path.rglob("*.parquet")) == [file]
+            assert file.read_bytes() == before
+            return
+        incoming.to_parquet(tmp_path, partitioning=partitioning, **options)
+    (file,) = tmp_path.rglob("*.parquet")
+    assert file == partition / "part-0.parquet"
+    assert pq.read_schema(file).pandas_metadata["index_columns"] == [field]
+
+
 @pytest.mark.parametrize("spec", ["columns", "arrow", "tuple"])
 @pytest.mark.parametrize("data_key", [False, True])
 def test_pyarrow_dataset_partitions_by_generated_index_field(

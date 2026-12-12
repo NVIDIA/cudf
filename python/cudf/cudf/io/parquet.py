@@ -1619,13 +1619,22 @@ def _parquet_partition_sizes(df, partitioning, flavor):
     names = partitioning.schema.names if explicit else partitioning
     data = {str(name): column for name, column in df._data.items()}
     if not isinstance(df.index, RangeIndex):
-        for name, column in df.index._data.items():
-            data.setdefault("index" if name is None else str(name), column)
+        for level, (name, column) in enumerate(df.index._data.items()):
+            if name is None:
+                # The pandas index-only writer supplies a name for each
+                # unnamed level. The native Arrow conversion calls it "index".
+                name = (
+                    f"__index_level_{level}__"
+                    if not df._num_columns
+                    and get_option("mode.pandas_compatible")
+                    else "index"
+                )
+            data.setdefault(str(name), column)
     keys = {}
     for name in names:
         if name in data:
             keys[name] = data[name]
-        elif not isinstance(df.index, MultiIndex) and name in {
+        elif isinstance(df.index, RangeIndex) and name in {
             str(df.index.name),
             _available_parquet_range_field(df),
         }:

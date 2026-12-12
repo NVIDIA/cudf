@@ -745,10 +745,10 @@ def _plc_write_csv(
             ]
             if quoting == csv.QUOTE_NONE:
                 raw_header = sep.join(col_names)
-                if any(
-                    sep in name or "\r" in name or "\n" in name
-                    for name in col_names
-                ) or (
+                special = {sep, "\r", "\n"}
+                if get_option("mode.pandas_compatible"):
+                    special.update(lineterminator or "")
+                if any(not special.isdisjoint(name) for name in col_names) or (
                     lineterminator
                     and (raw_header + lineterminator).find(lineterminator)
                     != len(raw_header)

@@ -23,9 +23,15 @@ from pylibcudf.libcudf.column.column cimport column
 from pylibcudf.libcudf.column.column_view cimport column_view, mutable_column_view
 from pylibcudf.libcudf.io.hybrid_scan cimport (
     const_device_span_const_uint8_t,
+    const_hybrid_scan_metadata_ptr,
     const_size_type,
+    const_std_span_const_uint8_t,
     const_uint8_t,
     hybrid_scan_metadata as cpp_hybrid_scan_metadata,
+    hybrid_scan_metadata_combine,
+    hybrid_scan_metadata_select,
+    hybrid_scan_metadata_slice,
+    std_span_const_uint8_t,
     hybrid_scan_reader as cpp_hybrid_scan_reader,
     read_columns_mode as cpp_read_columns_mode,
     use_data_page_mask as cpp_use_data_page_mask,
@@ -39,7 +45,7 @@ from pylibcudf.utils cimport _get_memory_resource, _get_stream
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Buffer, Sequence
+    from collections.abc import Buffer, Iterable, Sequence
     from pylibcudf.typing import CudaStreamLike
 
 from pylibcudf.span import is_span
@@ -70,13 +76,31 @@ cdef device_span[const_uint8_t] _get_device_span(object obj) except *:
                                       <size_t>obj.size)
 
 
-cdef class HybridScanMetadata:
-    """Shareable, pre-parsed Parquet file metadata for the hybrid scan reader.
+cdef vector[std_span_const_uint8_t] _byte_spans(list buffers) except *:
+    """Spans over ``buffers``, which must outlive their use."""
+    cdef vector[std_span_const_uint8_t] spans
+    cdef const uint8_t[::1] buf
+    for buf in buffers:
+        if len(buf) == 0:
+            spans.push_back(std_span[const_uint8_t](<const uint8_t*>0, 0))
+        else:
+            spans.push_back(std_span[const_uint8_t](&buf[0], len(buf)))
+    return spans
 
-    This class enables parsing the metadata of a Parquet file once, then
-    constructing multiple :class:`HybridScanReader` instances that share it
-    (one per row-group range of the file) instead of each re-parsing and copying
-    the metadata.
+
+cdef class HybridScanMetadata:
+    """Pre-parsed Parquet metadata, shareable by hybrid scan readers.
+
+    Parses each Parquet source's metadata once, without any reader-specific
+    post-processing or cross-source validation, so that multiple hybrid scan
+    readers can share them without re-parsing or deep copying. Each hybrid scan
+    reader can be constructed from any subset of the sources, and validates and
+    interprets their metadata with its own options.
+
+    A hybrid scan (multifile) reader may modify the shared metadata of its
+    source(s) when setting up the corresponding page index(es). Therefore, the
+    caller must ensure thread safety across readers sharing this metadata while
+    any of them sets up its page index.
 
     For details, see :cpp:class:`cudf::io::parquet::experimental::hybrid_scan_metadata`
 
@@ -84,29 +108,24 @@ cdef class HybridScanMetadata:
     --------
     >>> import pylibcudf as plc
     >>> metadata = plc.io.experimental.HybridScanMetadata.from_parquet_metadata(
-    ...     file_metadata, options)
-    >>> reader = plc.io.experimental.HybridScanReader.from_metadata(metadata)
+    ...     file_metadata)
+    >>> reader = plc.io.experimental.HybridScanReader.from_metadata(metadata, options)
     """
 
     def __init__(self):
         raise ValueError(
             "HybridScanMetadata cannot be constructed directly. "
-            "Use from_footer_bytes() or from_parquet_metadata()."
+            "Use from_footer_bytes(), from_footers() or from_parquet_metadata()."
         )
 
     @staticmethod
-    def from_footer_bytes(
-        const uint8_t[::1] footer_bytes,
-        ParquetReaderOptions options
-    ):
+    def from_footer_bytes(const uint8_t[::1] footer_bytes):
         """Parse shareable metadata from Parquet footer bytes.
 
         Parameters
         ----------
         footer_bytes : Buffer
             Parquet file footer bytes
-        options : ParquetReaderOptions
-            Parquet reader options
 
         Returns
         -------
@@ -118,32 +137,150 @@ cdef class HybridScanMetadata:
             footer_ptr = &footer_bytes[0]
         with nogil:
             result.c_obj = make_unique[cpp_hybrid_scan_metadata](
-                host_span[const_uint8_t](footer_ptr, len(footer_bytes)),
-                options.c_obj
+                std_span[const_uint8_t](footer_ptr, len(footer_bytes))
             )
         return result
 
     @staticmethod
-    def from_parquet_metadata(c_FileMetaData metadata, ParquetReaderOptions options):
-        """Build shareable metadata from a pre-populated ``FileMetaData``.
+    def from_parquet_metadata(c_FileMetaData metadata not None):
+        """Build shareable metadata from a copy of a pre-populated ``FileMetaData``.
 
         Parameters
         ----------
         metadata : FileMetaData
             Pre-populated Parquet file metadata
-        options : ParquetReaderOptions
-            Parquet reader options
 
         Returns
         -------
         HybridScanMetadata
         """
         cdef HybridScanMetadata result = HybridScanMetadata.__new__(HybridScanMetadata)
+        cdef cpp_FileMetaData copy
+        with nogil:
+            copy = dereference(metadata.c_obj)
+            result.c_obj = make_unique[cpp_hybrid_scan_metadata](move(copy))
+        return result
+
+    @staticmethod
+    def from_footers(object footer_bytes: Iterable[Buffer]):
+        """Parse Parquet metadata from footer bytes.
+
+        Parameters
+        ----------
+        footer_bytes : Iterable[Buffer]
+            Parquet file footer bytes, one per source
+
+        Returns
+        -------
+        HybridScanMetadata
+        """
+        cdef HybridScanMetadata result = HybridScanMetadata.__new__(HybridScanMetadata)
+        # Hold a buffer view on each footer so its memory stays valid while parsing
+        footer_bytes = [memoryview(buf) for buf in footer_bytes]
+        cdef vector[std_span_const_uint8_t] spans = _byte_spans(footer_bytes)
         with nogil:
             result.c_obj = make_unique[cpp_hybrid_scan_metadata](
-                dereference(metadata.c_obj),
-                options.c_obj
+                std_span[const_std_span_const_uint8_t](
+                    <const_std_span_const_uint8_t*>spans.data(), spans.size()
+                )
             )
+        return result
+
+    @staticmethod
+    def combine(object metadatas: Iterable[HybridScanMetadata]):
+        """Combine several ``HybridScanMetadata``, in order, without copying.
+
+        Parameters
+        ----------
+        metadatas : Iterable[HybridScanMetadata]
+            Metadata to combine
+
+        Returns
+        -------
+        HybridScanMetadata
+        """
+        cdef HybridScanMetadata result = HybridScanMetadata.__new__(HybridScanMetadata)
+        cdef vector[const_hybrid_scan_metadata_ptr] handles
+        cdef HybridScanMetadata metadata
+        # Keep every metadata alive until the combine call returns
+        metadatas = list(metadatas)
+        for metadata in metadatas:
+            if metadata is None:
+                raise TypeError("metadatas must not contain None")
+            handles.push_back(metadata.c_obj.get())
+        with nogil:
+            result.c_obj = hybrid_scan_metadata_combine(handles)
+        return result
+
+    def num_sources(self) -> int:
+        """Get the number of sources (files)."""
+        return self.c_obj.get()[0].num_sources()
+
+    def slice(self, Py_ssize_t begin, Py_ssize_t end) -> HybridScanMetadata:
+        """Get the metadata of sources in the range ``[begin, end)``.
+
+        Negative indices count back from the end.
+
+        Parameters
+        ----------
+        begin : int
+            Index of the first source
+        end : int
+            Index past the last source
+
+        Returns
+        -------
+        HybridScanMetadata
+
+        Raises
+        ------
+        IndexError
+            If ``begin`` or ``end`` is out of range, or ``begin`` is greater
+            than ``end``
+        """
+        cdef Py_ssize_t num_sources = self.num_sources()
+        if begin < 0:
+            begin += num_sources
+        if end < 0:
+            end += num_sources
+        if begin < 0 or end < 0:
+            raise IndexError("Invalid source range")
+        cdef HybridScanMetadata result = HybridScanMetadata.__new__(HybridScanMetadata)
+        with nogil:
+            result.c_obj = hybrid_scan_metadata_slice(self.c_obj.get()[0], begin, end)
+        return result
+
+    def select(self, object source_indices: Iterable[int]) -> HybridScanMetadata:
+        """Get the metadata of the specified sources, in order.
+
+        Negative indices count back from the end.
+
+        Parameters
+        ----------
+        source_indices : Iterable[int]
+            Indices of the sources to select
+
+        Returns
+        -------
+        HybridScanMetadata
+
+        Raises
+        ------
+        IndexError
+            If any index is out of range
+        """
+        cdef Py_ssize_t num_sources = self.num_sources()
+        cdef vector[size_t] indices
+        cdef Py_ssize_t index
+        for index in source_indices:
+            if index < 0:
+                index += num_sources
+            if index < 0:
+                raise IndexError("Invalid source index")
+            indices.push_back(index)
+        cdef HybridScanMetadata result = HybridScanMetadata.__new__(HybridScanMetadata)
+        with nogil:
+            result.c_obj = hybrid_scan_metadata_select(self.c_obj.get()[0], indices)
         return result
 
 
@@ -178,7 +315,7 @@ cdef class HybridScanReader:
     def __init__(
         self,
         const uint8_t[::1] footer_bytes: Buffer,
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
     ):
         cdef const uint8_t* footer_ptr = <const uint8_t*>0
         if len(footer_bytes) > 0:
@@ -191,7 +328,7 @@ cdef class HybridScanReader:
 
     @staticmethod
     def from_parquet_metadata(
-        c_FileMetaData metadata, ParquetReaderOptions options
+        c_FileMetaData metadata not None, ParquetReaderOptions options not None
     ) -> HybridScanReader:
         """Create a HybridScanReader from pre-populated metadata.
 
@@ -215,7 +352,10 @@ cdef class HybridScanReader:
         return reader
 
     @staticmethod
-    def from_metadata(HybridScanMetadata metadata not None):
+    def from_metadata(
+        HybridScanMetadata metadata not None,
+        ParquetReaderOptions options not None,
+    ):
         """Create a HybridScanReader that shares pre-parsed metadata.
 
         Constructs a lightweight reader that borrows ``metadata`` instead of
@@ -227,6 +367,8 @@ cdef class HybridScanReader:
         ----------
         metadata : HybridScanMetadata
             Shared, pre-parsed Parquet file metadata
+        options : ParquetReaderOptions
+            Parquet reader options
 
         Returns
         -------
@@ -235,7 +377,7 @@ cdef class HybridScanReader:
         cdef HybridScanReader reader = HybridScanReader.__new__(HybridScanReader)
         with nogil:
             reader.c_obj = make_unique[cpp_hybrid_scan_reader](
-                dereference(metadata.c_obj.get())
+                dereference(metadata.c_obj.get()), options.c_obj
             )
         return reader
 
@@ -285,7 +427,7 @@ cdef class HybridScanReader:
                 host_span[const_uint8_t](page_index_ptr, len(page_index_bytes))
             )
 
-    def all_row_groups(self, ParquetReaderOptions options) -> list[int]:
+    def all_row_groups(self, ParquetReaderOptions options not None) -> list[int]:
         """Get all available row groups from the parquet file.
 
         Parameters
@@ -338,7 +480,7 @@ cdef class HybridScanReader:
     def filter_row_groups_with_stats(
         self,
         list row_group_indices: list[int],
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None
     ) -> list[int]:
         """Filter row groups using column chunk statistics.
@@ -373,7 +515,7 @@ cdef class HybridScanReader:
     def bloom_filters_byte_ranges(
         self,
         list row_group_indices: list[int],
-        ParquetReaderOptions options
+        ParquetReaderOptions options not None
     ) -> list[ByteRangeInfo]:
         """Get byte ranges of bloom filters for row group pruning.
 
@@ -409,7 +551,7 @@ cdef class HybridScanReader:
     def dictionary_pages_byte_ranges(
         self,
         list row_group_indices: list[int],
-        ParquetReaderOptions options
+        ParquetReaderOptions options not None
     ) -> list[ByteRangeInfo]:
         """Get byte ranges of column chunk dictionary pages for row group pruning.
 
@@ -438,7 +580,7 @@ cdef class HybridScanReader:
         self,
         list dictionary_page_data,
         list row_group_indices: list[int],
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None
     ) -> list[int]:
         """Filter row groups using column chunk dictionary pages.
@@ -482,7 +624,7 @@ cdef class HybridScanReader:
         self,
         list bloom_filter_data,
         list row_group_indices: list[int],
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None
     ) -> list[int]:
         """Filter row groups using column chunk bloom filters.
@@ -562,7 +704,7 @@ cdef class HybridScanReader:
     def build_row_mask_with_page_index_stats(
         self,
         list row_group_indices: list[int],
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None,
         DeviceMemoryResource mr=None
     ) -> Column:
@@ -600,7 +742,7 @@ cdef class HybridScanReader:
     def filter_column_chunks_byte_ranges(
         self,
         list row_group_indices: list[int],
-        ParquetReaderOptions options
+        ParquetReaderOptions options not None
     ) -> list[ByteRangeInfo]:
         """Get byte ranges of column chunks of filter columns.
 
@@ -629,9 +771,9 @@ cdef class HybridScanReader:
         self,
         list row_group_indices: list[int],
         list column_chunk_data,
-        Column row_mask,
+        Column row_mask not None,
         cpp_use_data_page_mask mask_data_pages,
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None,
         DeviceMemoryResource mr=None
     ) -> TableWithMetadata:
@@ -687,7 +829,7 @@ cdef class HybridScanReader:
     def payload_column_chunks_byte_ranges(
         self,
         list row_group_indices: list[int],
-        ParquetReaderOptions options
+        ParquetReaderOptions options not None
     ) -> list[ByteRangeInfo]:
         """Get byte ranges of column chunks of payload columns.
 
@@ -715,8 +857,8 @@ cdef class HybridScanReader:
     def payload_pages_byte_ranges(
         self,
         list row_group_indices: list[int],
-        Column row_mask,
-        ParquetReaderOptions options,
+        Column row_mask not None,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None
     ) -> list[ByteRangeInfo]:
         """Get byte ranges of pages of payload columns.
@@ -758,9 +900,9 @@ cdef class HybridScanReader:
         self,
         list row_group_indices: list[int],
         list column_chunk_data,
-        Column row_mask,
+        Column row_mask not None,
         cpp_use_data_page_mask mask_data_pages,
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None,
         DeviceMemoryResource mr=None
     ) -> TableWithMetadata:
@@ -815,7 +957,7 @@ cdef class HybridScanReader:
     def all_column_chunks_byte_ranges(
         self,
         list row_group_indices: list[int],
-        ParquetReaderOptions options
+        ParquetReaderOptions options not None
     ) -> list[ByteRangeInfo]:
         """Get byte ranges of column chunks of all columns.
 
@@ -844,7 +986,7 @@ cdef class HybridScanReader:
         self,
         list row_group_indices: list[int],
         list column_chunk_data,
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None,
         DeviceMemoryResource mr=None
     ) -> TableWithMetadata:
@@ -893,10 +1035,10 @@ cdef class HybridScanReader:
         size_t chunk_read_limit,
         size_t pass_read_limit,
         list row_group_indices: list[int],
-        Column row_mask,
+        Column row_mask not None,
         cpp_use_data_page_mask mask_data_pages,
         object column_chunk_data: Sequence,
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None,
         DeviceMemoryResource mr=None
     ) -> None:
@@ -953,7 +1095,7 @@ cdef class HybridScanReader:
 
     def materialize_filter_columns_chunk(
         self,
-        Column row_mask
+        Column row_mask not None
     ) -> TableWithMetadata:
         """Materialize a chunk of filter columns.
 
@@ -987,10 +1129,10 @@ cdef class HybridScanReader:
         size_t chunk_read_limit,
         size_t pass_read_limit,
         list row_group_indices: list[int],
-        Column row_mask,
+        Column row_mask not None,
         cpp_use_data_page_mask mask_data_pages,
         object column_chunk_data: Sequence,
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None,
         DeviceMemoryResource mr=None
     ) -> None:
@@ -1048,9 +1190,9 @@ cdef class HybridScanReader:
         size_t chunk_read_limit,
         size_t pass_read_limit,
         list row_group_indices: list[int],
-        Column row_mask,
+        Column row_mask not None,
         object page_data: Sequence,
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None,
         DeviceMemoryResource mr=None
     ) -> None:
@@ -1114,7 +1256,7 @@ cdef class HybridScanReader:
 
     def materialize_payload_columns_chunk(
         self,
-        Column row_mask,
+        Column row_mask not None,
     ) -> TableWithMetadata:
         """Materialize a chunk of payload columns.
 
@@ -1146,7 +1288,7 @@ cdef class HybridScanReader:
         cpp_read_columns_mode columns_mode,
         list row_group_indices: list[int],
         size_t pass_read_limit,
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
     ) -> list[list[int]]:
         """Partition row groups into passes such that the GPU memory required to
         materialize a pass for selected columns is bounded by the specified limit.

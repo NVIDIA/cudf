@@ -7,14 +7,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from cudf_streaming.channel_metadata import ChannelMetadata
-from cudf_streaming.table_chunk import (
-    TableChunk,
-    make_table_chunks_available_or_wait,
-)
-from rapidsmpf.memory.memory_reservation import opaque_memory_usage
+from cudf_streaming.table_chunk import TableChunk
 from rapidsmpf.streaming.core.actor import define_actor
 
-from cudf_polars.containers import DataFrame
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
 from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
@@ -24,13 +20,13 @@ from cudf_polars.streaming.actor_graph.nodes import shutdown_on_error
 from cudf_polars.streaming.actor_graph.tracing import send_chunk
 from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
+    concat_batch,
     empty_table_chunk,
     recv_metadata,
     send_metadata,
     shutdown_channels_on_error,
 )
 from cudf_polars.streaming.repartition import Repartition
-from cudf_polars.streaming.utils import _concat
 
 if TYPE_CHECKING:
     from rapidsmpf.communicator.communicator import Communicator
@@ -43,7 +39,7 @@ if TYPE_CHECKING:
 
 
 @define_actor()
-async def concatenate_node(
+async def concatenate_actor(
     context: Context,
     comm: Communicator,
     ir: Repartition,
@@ -54,7 +50,7 @@ async def concatenate_node(
     collective_id: int,
 ) -> None:
     """
-    Concatenate node for rapidsmpf.
+    Concatenation actor.
 
     Gather the input into one chunk per rank. Non-duplicated input is
     allgathered so every rank receives the complete result; duplicated input
@@ -109,7 +105,14 @@ async def concatenate_node(
             stream = ir_context.get_cuda_stream()
             seq_num = 0
             async with (
-                AllGatherManager(context, comm, collective_id) as allgather,
+                AllGatherManager(
+                    context,
+                    comm,
+                    collective_id,
+                    reservation_context=ir_context.maybe_reservation_context(
+                        ReservationSite.ALLGATHER_PARTITIONS
+                    ),
+                ) as allgather,
                 shutdown_channels_on_error(context, ch_in, ch_out),
             ):
                 with allgather.inserting() as inserter:
@@ -134,7 +137,14 @@ async def concatenate_node(
                 )
             del result_table
 
-            await send_chunk(context, ch_out, output_chunk, 0, tracer=tracer)
+            await send_chunk(
+                context,
+                ch_out,
+                output_chunk,
+                0,
+                reservation_context=ir_context.channel_reservation_context(),
+                tracer=tracer,
+            )
         else:
             metadata = ChannelMetadata(local_count=1, duplicated=output_duplicated)
             await send_metadata(ch_out, context, metadata)
@@ -151,34 +161,22 @@ async def concatenate_node(
                     (merged_chunk,) = chunks
                     del chunks
                 else:
-                    available, extra = await make_table_chunks_available_or_wait(
-                        context,
+                    merged_chunk = await concat_batch(
                         chunks,
-                        reserve_extra=sum(chunk.data_alloc_size() for chunk in chunks),
-                        net_memory_delta=0,
+                        context,
+                        ir.schema,
+                        ir_context,
+                        site=ReservationSite.CONCATENATE_INPUTS,
                     )
-                    with opaque_memory_usage(extra):
-                        df = await ir_context.to_thread(
-                            _concat,
-                            *(
-                                DataFrame.from_table(
-                                    chunk.table_view(),
-                                    list(ir.schema.keys()),
-                                    list(ir.schema.values()),
-                                    chunk.stream,
-                                )
-                                for chunk in available
-                            ),
-                            context=ir_context,
-                        )
-                        merged_chunk = TableChunk.from_pylibcudf_table(
-                            df.table,
-                            df.stream,
-                            exclusive_view=True,
-                            br=context.br(),
-                        )
-                        del df, chunks, available
-                await send_chunk(context, ch_out, merged_chunk, 0, tracer=tracer)
+                    del chunks
+                await send_chunk(
+                    context,
+                    ch_out,
+                    merged_chunk,
+                    0,
+                    reservation_context=ir_context.channel_reservation_context(),
+                    tracer=tracer,
+                )
 
         await ch_out.drain(context)
 
@@ -203,9 +201,8 @@ def _(
     collective_id = rec.state["collective_id_map"][ir][0]
     ir_context = ir_context_for_node(rec, ir)
 
-    # Add python node
     nodes[ir] = [
-        concatenate_node(
+        concatenate_actor(
             rec.state["context"],
             rec.state["comm"],
             ir,

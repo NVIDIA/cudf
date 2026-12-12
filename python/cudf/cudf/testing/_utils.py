@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import re
 import string
 from collections import abc
 from contextlib import contextmanager
@@ -357,6 +358,21 @@ def assert_asserters_equal(
             cudf_asserter(cudf_left, cudf_right, *args, **kwargs)
     else:
         cudf_asserter(cudf_left, cudf_right, *args, **kwargs)
+
+
+def ignore_inplace_warning(method: str):
+    return pytest.mark.filterwarnings(
+        rf"ignore:The inplace keyword in {re.escape(method)} is deprecated:"
+        "pandas.errors.Pandas4Warning"
+    )
+
+
+def ignore_convert_dtypes_warning(class_name: str):
+    return pytest.mark.filterwarnings(
+        r"ignore:The (infer_objects|convert_string|convert_integer|"
+        r"convert_boolean|convert_floating) keyword in "
+        rf"{class_name}\.convert_dtypes is deprecated:pandas.errors.Pandas4Warning"
+    )
 
 
 @contextmanager

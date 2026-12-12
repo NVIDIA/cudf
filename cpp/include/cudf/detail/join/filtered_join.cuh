@@ -12,7 +12,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_uvector.hpp>
 #include <rmm/mr/polymorphic_allocator.hpp>
 #include <rmm/resource_ref.hpp>
 
@@ -21,6 +20,7 @@
 #include <cuco/pair.cuh>
 #include <cuco/probing_scheme.cuh>
 #include <cuco/types.cuh>
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <cstddef>
@@ -143,19 +143,19 @@ class filtered_join {
   /**
    * @brief Returns indices of left table rows that have matching keys in the right table
    */
-  std::unique_ptr<rmm::device_uvector<cudf::size_type>> semi_join(cudf::table_view const& left,
+  std::unique_ptr<cuda::device_buffer<cudf::size_type>> semi_join(cudf::table_view const& left,
                                                                   cuda::stream_ref stream,
                                                                   cudf::memory_resources mr);
 
   /**
    * @brief Returns indices of left table rows that do not have matching keys in the right table
    */
-  std::unique_ptr<rmm::device_uvector<cudf::size_type>> anti_join(cudf::table_view const& left,
+  std::unique_ptr<cuda::device_buffer<cudf::size_type>> anti_join(cudf::table_view const& left,
                                                                   cuda::stream_ref stream,
                                                                   cudf::memory_resources mr);
 
  private:
-  std::unique_ptr<rmm::device_uvector<cudf::size_type>> semi_anti_join(cudf::table_view const& left,
+  std::unique_ptr<cuda::device_buffer<cudf::size_type>> semi_anti_join(cudf::table_view const& left,
                                                                        join_kind kind,
                                                                        cuda::stream_ref stream,
                                                                        cudf::memory_resources mr);

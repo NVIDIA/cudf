@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -18,7 +19,12 @@ from report import escape
 from selection import validate_numbers
 from slack_dm_test import payload, post, recipient, slack_token
 from storage import save_json, write_private
-from triage_activity import RoutingEvidence, topic_terms
+from triage_activity import (
+    RoutingEvidence,
+    failure_category,
+    log_quota,
+    topic_terms,
+)
 
 ROOT = Path(__file__).parent
 SIGNALS = {
@@ -521,6 +527,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--numbers", nargs="+", type=int)
+    mode.add_argument("--diagnostics", action="store_true")
+    parser.add_argument(
+        "--probe-issue",
+        type=int,
+        help="Optionally replay one issue in diagnostics mode",
+    )
     mode.add_argument(
         "--event",
         type=Path,
@@ -535,7 +547,25 @@ def main():
     args = parser.parse_args()
     config = json.loads((ROOT / "config.json").read_text())
     repository = config["repository"]
-    if args.event:
+    if args.probe_issue is not None and not args.diagnostics:
+        parser.error("--probe-issue requires --diagnostics")
+    github = GitHub()
+    search_token = os.environ.get("TRIAGE_SEARCH_TOKEN")
+    search_github = GitHub(token=search_token) if search_token else github
+    if args.diagnostics:
+        if args.output or args.review_report:
+            parser.error(
+                "--diagnostics only prints quota and failure categories"
+            )
+        if args.probe_issue is not None and args.probe_issue < 1:
+            parser.error("--probe-issue must be a positive issue number")
+        core_quota_available = log_quota(github, search_github=search_github)
+        if args.probe_issue is None:
+            if not core_quota_available:
+                raise SystemExit(1)
+            return
+        numbers = [args.probe_issue]
+    elif args.event:
         event = json.loads(args.event.read_text())
         try:
             numbers = [opened_issue_number(event, repository)]
@@ -554,7 +584,6 @@ def main():
 
     policy = json.loads((ROOT / "policy.json").read_text())
     owners = policy["component_owners"]
-    github = GitHub()
     rosters = {}
 
     def team_members(team):
@@ -616,10 +645,20 @@ def main():
                     participants["reviewer"].add(user["login"].casefold())
             yield number, participants
 
-    routing_evidence = RoutingEvidence(github, repository)
+    routing_evidence = RoutingEvidence(
+        github, repository, search_github=search_github
+    )
     proposals = []
     for number in numbers:
-        issue = github.get(f"repos/{repository}/issues/{number}", timeout=30)
+        try:
+            issue = github.get(
+                f"repos/{repository}/issues/{number}", timeout=30
+            )
+        except (RuntimeError, TimeoutExpired, json.JSONDecodeError) as error:
+            if not args.diagnostics:
+                raise
+            print(json.dumps({"triage_probe_error": failure_category(error)}))
+            raise SystemExit(1) from None
         if args.event and (
             issue["state"] != "open" or "pull_request" in issue
         ):
@@ -631,6 +670,11 @@ def main():
             issue, proposal, config, policy.get("triage_duty", {})
         )
         proposals.append({**proposal, "title": issue.get("title", "")})
+    if args.diagnostics or (args.event and routing_evidence.failures):
+        routing_evidence.log_diagnostics()
+        log_quota(github, search_github=search_github)
+    if args.diagnostics:
+        return
     if args.event:
         if not proposals[0].get("suppress_dm"):
             post(

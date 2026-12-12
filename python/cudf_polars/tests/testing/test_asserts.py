@@ -247,6 +247,53 @@ def test_assert_tpch_result_equal_split_at_uses_query_order_mixed_asc_desc() -> 
         )
 
 
+def test_assert_tpch_result_equal_mixed_null_placement() -> None:
+    df = pl.DataFrame(
+        {"b": [None, 5, 3, 1], "payload": ["a", "b", "c", "d"], "a": [1, 1, 2, None]}
+    )
+    sort_by = [("a", False), ("b", True)]
+    nulls_last = [True, False]
+
+    assert_tpch_result_equal(df, df, sort_by=sort_by, nulls_last=nulls_last)
+
+    wrong_order = df.sort("a", "b", descending=[False, True], nulls_last=True)
+    with pytest.raises(ValidationError, match="right dataframe is not sorted"):
+        assert_tpch_result_equal(
+            df, wrong_order, sort_by=sort_by, nulls_last=nulls_last
+        )
+
+
+def test_assert_tpch_result_equal_limit_with_mixed_null_placement() -> None:
+    left = pl.DataFrame(
+        {
+            "a": [None, 1, 2, 2],
+            "b": [None, 3, 1, None],
+            "payload": ["a", "b", "c", "d"],
+        }
+    )
+    right = left.with_columns(pl.Series("payload", ["a", "b", "c", "z"]))
+    sort_by = [("a", False), ("b", True)]
+    nulls_last = (False, True)
+
+    assert_tpch_result_equal(
+        left, right, sort_by=sort_by, nulls_last=nulls_last, limit=4
+    )
+
+    # The first row precedes the limit because a sorts NULLs first.
+    wrong_payload = right.with_columns(pl.Series("payload", ["x", "b", "c", "z"]))
+    with pytest.raises(ValidationError, match="Result mismatch in non-ties part"):
+        assert_tpch_result_equal(
+            left, wrong_payload, sort_by=sort_by, nulls_last=nulls_last, limit=4
+        )
+
+    # The third row ties on a, so b alone places it before the cutoff.
+    wrong_payload = right.with_columns(pl.Series("payload", ["a", "b", "x", "z"]))
+    with pytest.raises(ValidationError, match="Result mismatch in non-ties part"):
+        assert_tpch_result_equal(
+            left, wrong_payload, sort_by=sort_by, nulls_last=nulls_last, limit=4
+        )
+
+
 def test_assert_tpch_result_equal_raises_column_names_mismatch() -> None:
     left = pl.DataFrame({"a": [1, 2], "b": [3, 4]})
     right = pl.DataFrame({"a": [1, 2], "c": [3, 4]})

@@ -6699,7 +6699,7 @@ void filter_typed_test()
   }
 }
 
-template <typename T>
+template <typename T, bool use_jit>
 void filter_unary_operation_typed_test()
 {
   std::mt19937 gen(0xd00dL);
@@ -6753,10 +6753,6 @@ void filter_unary_operation_typed_test()
     EXPECT_EQ(predicate->view().type().id(), cudf::type_id::BOOL8)
       << "Predicate filter should return a boolean";
     auto const expected = cudf::apply_retention_mask(written_table, *predicate);
-
-    // JIT does not support nullness-dependent operators such as IS_NULL
-    // Ref: https://github.com/NVIDIA/cudf/issues/20177
-    auto constexpr use_jit = false;
 
     // Reading with Predicate Pushdown
     cudf::io::parquet_reader_options read_opts =
@@ -6881,7 +6877,7 @@ void filter_unary_operation_typed_test()
   }
 }
 
-template <typename DecimalType>
+template <typename DecimalType, bool use_jit>
 void decimal_stats_filter_test()
 {
   using RepType = typename DecimalType::rep;
@@ -6937,6 +6933,7 @@ void decimal_stats_filter_test()
       auto const options =
         cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
           .filter(filter)
+          .use_jit_filter(use_jit)
           .build();
 
       auto const result = cudf::io::read_parquet(options);
@@ -7065,21 +7062,26 @@ TYPED_TEST_SUITE(ParquetPredicatePushdownTestAST, SupportedTestTypesAST);
 TYPED_TEST(ParquetPredicatePushdownTestAST, FilterTyped)
 {
   filter_typed_test<TypeParam, false>();
-  filter_unary_operation_typed_test<TypeParam>();
-  if constexpr (cudf::is_fixed_point<TypeParam>()) { decimal_stats_filter_test<TypeParam>(); }
+  filter_unary_operation_typed_test<TypeParam, false>();
+  if constexpr (cudf::is_fixed_point<TypeParam>()) {
+    decimal_stats_filter_test<TypeParam, false>();
+  }
 }
 
 template <typename T>
 struct ParquetPredicatePushdownTestJIT : public ParquetReaderTest {};
-TYPED_TEST_SUITE(ParquetPredicatePushdownTestJIT, SupportedTestTypesJIT);
+TYPED_TEST_SUITE(ParquetPredicatePushdownTestJIT, SupportedTestTypesAST);
 
-TYPED_TEST(ParquetPredicatePushdownTestJIT, FilterTyped)
+TYPED_TEST(ParquetPredicatePushdownTestJIT, FilterTyped) { filter_typed_test<TypeParam, true>(); }
+
+template <typename T>
+struct ParquetPredicatePushdownTestJITNullable : public ParquetReaderTest {};
+TYPED_TEST_SUITE(ParquetPredicatePushdownTestJITNullable, SupportedTestTypesJIT);
+
+TYPED_TEST(ParquetPredicatePushdownTestJITNullable, FilterTyped)
 {
-  filter_typed_test<TypeParam, true>();
-  // JIT does not support decimals and nullness-dependent operators (IS_NULL) so we can't test:
-  // `filter_unary_operation_typed_test<TypeParam>()` and `decimal_stats_filter_test<TypeParam>()`.
-  // Refs: https://github.com/NVIDIA/cudf/issues/20177 and
-  // https://github.com/NVIDIA/cudf/issues/21584
+  filter_unary_operation_typed_test<TypeParam, true>();
+  if constexpr (cudf::is_fixed_point<TypeParam>()) { decimal_stats_filter_test<TypeParam, true>(); }
 }
 
 TEST_P(ParquetDecompressionTest, RoundTripBasic)

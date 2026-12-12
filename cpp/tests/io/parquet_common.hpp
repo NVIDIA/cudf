@@ -69,9 +69,15 @@ using UnsupportedChronoTypes =
 using SupportedTestTypesAST =
   cudf::test::RemoveIf<cudf::test::ContainedIn<UnsupportedChronoTypes>, ComparableAndFixedTypes>;
 
-// JIT does not yet support fixed point types
-using SupportedTestTypesJIT =
-  cudf::test::RemoveIf<cudf::test::ContainedIn<cudf::test::FixedPointTypes>, SupportedTestTypesAST>;
+// One type per family for the slower JIT tests, since each type and expression compiles a kernel
+using SupportedTestTypesJIT = cudf::test::Types<int32_t,
+                                                double,
+                                                cudf::string_view,
+                                                cudf::timestamp_ms,
+                                                cudf::duration_ms,
+                                                numeric::decimal32,
+                                                numeric::decimal64,
+                                                numeric::decimal128>;
 
 // removing duration_D, duration_s, and timestamp_s as they don't appear to be supported properly.
 // see definition of UnsupportedChronoTypes above.

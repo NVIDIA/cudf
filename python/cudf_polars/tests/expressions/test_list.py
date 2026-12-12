@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from datetime import date, datetime
+
 import pytest
 
 import polars as pl
@@ -10,6 +12,135 @@ from cudf_polars.testing.asserts import (
     assert_gpu_result_equal,
     assert_ir_translation_raises,
 )
+from cudf_polars.utils.versions import POLARS_VERSION_LT_21
+
+
+@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
+def test_as_list_issue_example(engine: pl.GPUEngine) -> None:
+    lf = pl.LazyFrame({"a": [7, -7, 5, 10, 11], "b": [2, 2, -3, 4, -6]})
+    assert_gpu_result_equal(lf.select(pl.list("a", "b")), engine=engine)
+
+
+@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
+def test_as_list_single_input(engine: pl.GPUEngine) -> None:
+    lf = pl.LazyFrame({"a": [1, 2, 3]})
+    assert_gpu_result_equal(lf.select(pl.list("a")), engine=engine)
+
+
+@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
+def test_as_list_coerces_inputs(engine: pl.GPUEngine) -> None:
+    lf = pl.LazyFrame({"a": [1, 2, 3], "b": [1.5, 2.5, 3.5]})
+    assert_gpu_result_equal(lf.select(pl.list("a", "b")), engine=engine)
+
+
+@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
+@pytest.mark.parametrize(
+    "values",
+    [[1, None, 3], [None, None, None]],
+)
+def test_as_list_null_elements(engine: pl.GPUEngine, values: list[int | None]) -> None:
+    lf = pl.LazyFrame(
+        {
+            "a": pl.Series(values, dtype=pl.Int64),
+            "b": [4, 5, 6],
+        }
+    )
+    assert_gpu_result_equal(lf.select(pl.list("a", "b")), engine=engine)
+
+
+@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
+@pytest.mark.parametrize("how", ["empty", "sliced"])
+def test_as_list_empty_and_sliced(engine: pl.GPUEngine, how: str) -> None:
+    if how == "empty":
+        lf = pl.LazyFrame({"a": pl.Series([], dtype=pl.Int64)})
+    else:
+        lf = pl.LazyFrame({"a": [0, 1, 2, 3, 4]}).slice(1, 3)
+    assert_gpu_result_equal(lf.select(pl.list("a")), engine=engine)
+
+
+@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
+@pytest.mark.parametrize(
+    "values",
+    [
+        ([[1, 2], None, []], [[3], [4, 5], None]),
+        ([{"x": 1}, None, {"x": 3}], [{"x": 4}, {"x": 5}, None]),
+    ],
+)
+def test_as_list_nested_inputs(engine: pl.GPUEngine, values: tuple[list, list]) -> None:
+    lf = pl.LazyFrame({"a": values[0], "b": values[1]})
+    assert_gpu_result_equal(lf.select(pl.list("a", "b")), engine=engine)
+
+
+@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
+@pytest.mark.parametrize(
+    "values",
+    [
+        ([[1], [2]], [[1.5], [2.5]]),
+        ([{"x": 1}, {"x": 2}], [{"y": 1}, {"y": 2}]),
+    ],
+)
+def test_as_list_rejects_nested_coercion(
+    in_memory_engine: pl.GPUEngine, values: tuple[list, list]
+) -> None:
+    lf = pl.LazyFrame({"a": values[0], "b": values[1]})
+    assert_ir_translation_raises(
+        lf.select(pl.list("a", "b")), in_memory_engine, NotImplementedError
+    )
+
+
+@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
+def test_as_list_rejects_float_to_string_coercion(
+    in_memory_engine: pl.GPUEngine,
+) -> None:
+    lf = pl.LazyFrame({"a": [1e-10], "b": ["x"]})
+    assert_ir_translation_raises(
+        lf.select(pl.list("a", "b")), in_memory_engine, NotImplementedError
+    )
+
+
+@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
+@pytest.mark.parametrize(
+    "values, dtypes",
+    [
+        (
+            [date(2020, 1, 1)],
+            [pl.Date, pl.String],
+        ),
+        (
+            [datetime(2020, 1, 1)],
+            [pl.Datetime("us"), pl.String],
+        ),
+    ],
+)
+def test_as_list_rejects_temporal_to_string_coercion(
+    in_memory_engine: pl.GPUEngine,
+    values: list[date] | list[datetime],
+    dtypes: list[pl.DataType],
+) -> None:
+    lf = pl.LazyFrame(
+        {
+            "a": pl.Series(values, dtype=dtypes[0]),
+            "b": pl.Series(["x"], dtype=dtypes[1]),
+        }
+    )
+    assert_ir_translation_raises(
+        lf.select(pl.list("a", "b")), in_memory_engine, NotImplementedError
+    )
+
+
+@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
+def test_as_list_scalar_broadcast(engine: pl.GPUEngine) -> None:
+    lf = pl.LazyFrame({"a": [1, 2, 3, 4, 5]})
+    assert_gpu_result_equal(lf.select(pl.list(pl.col("a"), pl.lit(9))), engine=engine)
+
+
+@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
+def test_as_list_scalar_only(engine: pl.GPUEngine) -> None:
+    lf = pl.LazyFrame({"a": [1, 2, 3]})
+    assert_gpu_result_equal(lf.select(pl.list(pl.lit(1), pl.lit(2))), engine=engine)
+    assert_gpu_result_equal(
+        lf.with_columns(result=pl.list(pl.lit(1), pl.lit(2))), engine=engine
+    )
 
 
 @pytest.mark.parametrize("inner", [pl.Int64, pl.String])

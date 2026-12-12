@@ -2982,6 +2982,7 @@ def _assert_string_cat(data, others, sep, na_rep, index=None):
         (["nOPq", None, "RsT", None, "uVw"], "|", ""),
         (["nOPq", None, "RsT", None, "uVw"], "|", "null"),
         ([None, None, None, None, None], "|", "null"),
+        ([None], "|", None),
         (["x", None], "|", None),
         (["x", None], "<>", None),
         (["x", None], "|", "-"),
@@ -3028,22 +3029,17 @@ def test_string_cat_join(data, sep, na_rep):
             "|",
             "null",
         ),
+        pytest.param(
+            ["x"],
+            [pd.Series([None], dtype="str")],
+            None,
+            None,
+            id="single-row-null-other",
+        ),
     ],
 )
 def test_string_cat_elementwise_nulls(data, others, sep, na_rep):
     _assert_string_cat(data, others, sep, na_rep)
-
-
-@pytest.mark.parametrize("n", [1, 2, 3])
-def test_string_cat_others_propagates_null_for_short_series(n):
-    result = cudf.Series(["x"] * n).str.cat(
-        others=[cudf.Series([None] * n, dtype="str")]
-    )
-    assert result.isna().all()
-
-
-def test_string_cat_reduction_of_single_null_is_empty_string():
-    assert cudf.Series([None], dtype="str").str.cat(sep="|") == ""
 
 
 @pytest.mark.parametrize(

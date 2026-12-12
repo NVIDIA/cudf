@@ -215,12 +215,12 @@ struct resolve_group_ids {
   }
 };
 
-/// The impl struct for streaming_groupby. Defined in impl.cu.
-struct streaming_groupby::impl {
-  std::vector<size_type> _key_indices;
+/*
+ * Aggregate state that does not depend on keys: the requests, the aggregate storage, and the
+ * events that order its uses across streams.
+ */
+struct aggregate_state {
   std::vector<streaming_aggregation_request> _requests_clone;
-  size_type _max_distinct_keys;
-  null_policy _null_handling;
   cuda::mr::any_resource<cuda::mr::device_accessible> _mr;
 
   /*
@@ -229,7 +229,7 @@ struct streaming_groupby::impl {
    * result kernels on different streams may still overlap when no growth/read requires a wait.
    */
   mutable std::mutex _insert_mutex;
-  /// Orders the insertion phase across calls that supply different streams.
+  /// Orders key insertion and result-capacity changes across calls that supply different streams.
   insert_order_event _insert_done;
   // Fan-in of every queued result use. Bookkeeping is serialized by _insert_mutex.
   mutable insert_order_event _aggregate_done;
@@ -238,10 +238,88 @@ struct streaming_groupby::impl {
 
   bool _initialized{false};
   /// Set true once an `aggregate()` / `merge()` call has thrown after touching the
-  /// hash set.  Subsequent `aggregate()` / `merge()` calls fail fast; only
+  /// hash set or the aggregate storage.  Subsequent `aggregate()` / `merge()` calls fail fast; only
   /// `finalize()` may still be called to recover partial results.  Atomic so the
   /// fail-fast check in `do_aggregate` can run ahead of `_insert_mutex`.
   std::atomic<bool> _invalidated{false};
+
+  std::vector<size_type> _request_first_agg_offset;
+  std::vector<aggregation::Kind> _agg_kinds;
+  std::vector<std::unique_ptr<aggregation>> _agg_objects;
+  std::vector<int8_t> _is_agg_intermediate;
+  bool _has_compound_aggs{false};
+
+  size_type _aggregate_capacity{0};
+  // Physical partial row = partial * _aggregate_capacity + group. Budget counts partial rows,
+  // growing only when an observed batch budget at least doubles the previous one.
+  size_type _partial_budget{0};
+  size_type _partials_per_group{1};
+  std::vector<data_type> _aggregate_input_types;
+  // The default type of each aggregation unless a request names an output type.
+  std::vector<data_type> _aggregate_output_types;
+  std::unique_ptr<table> _agg_results;
+  // Own columns during incremental growth. A failed allocation can leave a grown prefix and
+  // an unchanged suffix; finalize() recovers both without assuming a uniform partial layout.
+  std::vector<std::unique_ptr<column>> _growing_agg_columns;
+  size_type _num_grown_agg_columns{0};
+  std::vector<size_type> _value_col_indices;
+  std::unique_ptr<cuda::device_buffer<aggregation::Kind>> _d_agg_kinds;
+
+  void ensure_not_invalidated() const
+  {
+    CUDF_EXPECTS(!_invalidated.load(std::memory_order_relaxed),
+                 "The object is in an invalidated state from a prior failure; "
+                 "no further aggregate()/merge() is allowed.  finalize() may still be called.");
+  }
+
+  aggregate_state(host_span<streaming_aggregation_request const> requests,
+                  cuda::mr::any_resource<cuda::mr::device_accessible> mr);
+
+  // `data` is the table that the requests' column indices refer to.
+  void initialize_aggregates(table_view const& data,
+                             cuda::stream_ref stream,
+                             cudf::memory_resources mr);
+  void update_partial_budget(size_type batch_size);
+  // Sizes the results for `next_capacity` groups and the partials the budget allows, keeping the
+  // state of groups [0, old_groups).
+  void reshape_aggregate_results(size_type old_groups,
+                                 size_type next_capacity,
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr);
+  [[nodiscard]] std::unique_ptr<table> make_aggregate_results(size_type capacity,
+                                                              size_type first_column,
+                                                              size_type num_columns,
+                                                              cuda::stream_ref stream,
+                                                              cudf::memory_resources mr) const;
+  // Call after enqueueing this operation, while holding _insert_mutex.
+  void record_aggregate_completion(cuda::stream_ref stream) const
+  {
+    _aggregate_done.wait(stream);
+    _aggregate_done.record(stream);
+  }
+  void record_result_read(cuda::stream_ref stream) const
+  {
+    record_aggregate_completion(stream);
+    _results_read_done.record(stream);
+  }
+  void aggregate_values(table_view const& data,
+                        device_span<size_type const> group_ids,
+                        cuda::stream_ref stream,
+                        cudf::memory_resources mr);
+
+  [[nodiscard]] std::unique_ptr<table> gather_agg_results(size_type size,
+                                                          cuda::stream_ref stream,
+                                                          cudf::memory_resources mr) const;
+  [[nodiscard]] std::vector<aggregation_result> finalize_gathered(
+    std::unique_ptr<table> agg_gathered, cuda::stream_ref stream, cudf::memory_resources mr) const;
+};
+
+/// The impl struct for streaming_groupby. Defined in impl.cu.
+struct streaming_groupby::impl : aggregate_state {
+  std::vector<size_type> _key_indices;
+  size_type _max_distinct_keys;
+  null_policy _null_handling;
+
   /*
    * Number of distinct keys accumulated so far.  Also serves as the high-water
    * mark of dense IDs in the persistent hash set: stored slot values are in
@@ -264,36 +342,9 @@ struct streaming_groupby::impl {
   /// Each entry identifies the compacted batch containing this dense ID.
   std::unique_ptr<cuda::device_buffer<size_type>> _key_batch_ids;
 
-  std::vector<size_type> _request_first_agg_offset;
-  std::vector<aggregation::Kind> _agg_kinds;
-  std::vector<std::unique_ptr<aggregation>> _agg_objects;
-  std::vector<int8_t> _is_agg_intermediate;
-  bool _has_compound_aggs{false};
-
-  // Result columns grow geometrically with observed groups; lookup capacity stays fixed.
-  size_type _aggregate_capacity{0};
-  // Physical partial row = partial * _aggregate_capacity + group. Budget counts partial rows,
-  // growing only when an observed batch budget at least doubles the previous one.
-  size_type _partial_budget{0};
-  size_type _partials_per_group{1};
-  std::vector<data_type> _aggregate_input_types;
-  std::unique_ptr<table> _agg_results;
-  // Own columns during incremental growth. A failed allocation can leave a grown prefix and
-  // an unchanged suffix; finalize() recovers both without assuming a uniform partial layout.
-  std::vector<std::unique_ptr<column>> _growing_agg_columns;
-  size_type _num_grown_agg_columns{0};
-  std::vector<size_type> _value_col_indices;
-  std::unique_ptr<cuda::device_buffer<aggregation::Kind>> _d_agg_kinds;
-
   std::unique_ptr<cuda::device_buffer<size_type>> _key_set;
 
   [[nodiscard]] size_type num_keys() const { return static_cast<size_type>(_key_indices.size()); }
-  void ensure_not_invalidated() const
-  {
-    CUDF_EXPECTS(!_invalidated.load(std::memory_order_relaxed),
-                 "streaming_groupby is in an invalidated state from a prior failure; "
-                 "no further aggregate()/merge() is allowed.  finalize() may still be called.");
-  }
 
   impl(host_span<size_type const> key_indices,
        host_span<streaming_aggregation_request const> requests,
@@ -306,22 +357,6 @@ struct streaming_groupby::impl {
   void ensure_aggregate_capacity(size_type required,
                                  cuda::stream_ref stream,
                                  cudf::memory_resources mr);
-  [[nodiscard]] std::unique_ptr<table> make_aggregate_results(size_type capacity,
-                                                              size_type first_column,
-                                                              size_type num_columns,
-                                                              cuda::stream_ref stream,
-                                                              cudf::memory_resources mr) const;
-  // Call after enqueueing this operation, while holding _insert_mutex.
-  void record_aggregate_completion(cuda::stream_ref stream) const
-  {
-    _aggregate_done.wait(stream);
-    _aggregate_done.record(stream);
-  }
-  void record_result_read(cuda::stream_ref stream) const
-  {
-    record_aggregate_completion(stream);
-    _results_read_done.record(stream);
-  }
   void update_nullable_state(table_view const& batch_keys);
 
   /*
@@ -343,16 +378,9 @@ struct streaming_groupby::impl {
 
   void do_aggregate(table_view const& data, cuda::stream_ref stream, cudf::memory_resources mr);
 
-  [[nodiscard]] std::unique_ptr<table> gather_agg_results(cuda::stream_ref stream,
-                                                          cudf::memory_resources mr) const;
   [[nodiscard]] std::unique_ptr<table> gather_distinct_keys(cuda::stream_ref stream,
                                                             cudf::memory_resources mr) const;
 
-  [[nodiscard]] std::pair<std::unique_ptr<table>, std::vector<aggregation_result>>
-  finalize_gathered(std::unique_ptr<table> keys,
-                    std::unique_ptr<table> agg_gathered,
-                    cuda::stream_ref stream,
-                    cudf::memory_resources mr) const;
   [[nodiscard]] std::pair<std::unique_ptr<table>, std::vector<aggregation_result>> do_finalize(
     cuda::stream_ref stream, cudf::memory_resources mr) const;
   [[nodiscard]] std::pair<std::unique_ptr<table>, std::vector<aggregation_result>>

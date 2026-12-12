@@ -19,6 +19,7 @@
 #include <cudf/detail/aggregation/result_cache.hpp>
 #include <cudf/detail/copy.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/offsets_iterator_factory.cuh>
 #include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/dictionary/dictionary_column_view.hpp>
@@ -70,11 +71,11 @@ struct m2_functor {
     CUDF_FAIL("Invalid source type for M2 aggregation.");
   }
 
-  template <typename Target, typename SumSqrType, typename SumType, typename CountType>
+  template <typename Target, typename SumSqrType, typename SumType>
   void evaluate(Target* target,
                 SumSqrType const* sum_sqr,
                 SumType const* sum,
-                CountType const* count,
+                cudf::detail::input_offsetalator count,
                 size_type size,
                 cuda::stream_ref stream,
                 cudf::memory_resources mr) const
@@ -105,14 +106,13 @@ struct m2_functor {
     using Target     = cudf::detail::target_type_t<Source, aggregation::M2>;
     using SumSqrType = cudf::detail::target_type_t<Source, aggregation::SUM_OF_SQUARES>;
     using SumType    = cudf::detail::target_type_t<Source, aggregation::SUM>;
-    using CountType  = cudf::detail::target_type_t<Source, aggregation::COUNT_VALID>;
 
     // Separate the implementation into another function, which has fewer instantiations since
-    // the data types (target/sum/count etc) are mostly the same.
+    // the data types (target/sum etc) are mostly the same.
     evaluate(target.begin<Target>(),
              sum_sqr.begin<SumSqrType>(),
              sum.begin<SumType>(),
-             count.begin<CountType>(),
+             cudf::detail::offsetalator_factory::make_input_iterator(count, count.offset()),
              target.size(),
              stream,
              mr);
@@ -172,9 +172,16 @@ void validate_requests(host_span<streaming_aggregation_request const> requests)
     CUDF_EXPECTS(detail::is_hash_aggregation(req.aggregation->kind) &&
                    req.aggregation->kind != aggregation::ARGMIN &&
                    req.aggregation->kind != aggregation::ARGMAX,
-                 "Unsupported aggregation kind for streaming groupby. "
+                 "Unsupported aggregation kind. "
                  "ARGMIN/ARGMAX are not supported because row indices are batch-local.",
                  std::invalid_argument);
+    auto const kind = req.aggregation->kind;
+    auto const type = req.output_type.id();
+    CUDF_EXPECTS(type == type_id::EMPTY ||
+                   ((kind == aggregation::COUNT_VALID || kind == aggregation::COUNT_ALL) &&
+                    (type == type_id::INT32 || type == type_id::INT64)),
+                 "Unsupported output type for the aggregation.",
+                 cudf::data_type_error);
   }
 }
 
@@ -211,15 +218,24 @@ streaming_groupby::impl::impl(host_span<size_type const> key_indices,
                               size_type max_distinct_keys,
                               null_policy null_handling,
                               cuda::mr::any_resource<cuda::mr::device_accessible> mr)
-  : _max_distinct_keys{max_distinct_keys}, _null_handling{null_handling}, _mr{std::move(mr)}
+  : aggregate_state{requests, std::move(mr)},
+    _max_distinct_keys{max_distinct_keys},
+    _null_handling{null_handling}
 {
   CUDF_EXPECTS(max_distinct_keys > 0, "max_distinct_keys must be positive.", std::invalid_argument);
   if (!key_indices.empty()) { _key_indices.assign(key_indices.begin(), key_indices.end()); }
+}
+
+aggregate_state::aggregate_state(host_span<streaming_aggregation_request const> requests,
+                                 cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+  : _mr{std::move(mr)}
+{
   validate_requests(requests);
 
   for (auto const& req : requests) {
     streaming_aggregation_request clone;
     clone.column_index = req.column_index;
+    clone.output_type  = req.output_type;
     clone.aggregation  = std::unique_ptr<groupby_aggregation>{
       dynamic_cast<groupby_aggregation*>(req.aggregation->clone().release())};
     _requests_clone.push_back(std::move(clone));
@@ -247,6 +263,19 @@ void streaming_groupby::impl::initialize(table_view const& data,
   }
   _empty_key_schema = std::make_unique<table>(std::move(empty_key_cols));
 
+  initialize_aggregates(data, stream, mr);
+
+  // Companion vector: one compacted batch ID per dense group.
+  _key_batch_ids = std::make_unique<cuda::device_buffer<size_type>>(
+    stream, mr.get_output_mr(), _max_distinct_keys, cuda::no_init);
+
+  _initialized = true;
+}
+
+void aggregate_state::initialize_aggregates(table_view const& data,
+                                            cuda::stream_ref stream,
+                                            cudf::memory_resources mr)
+{
   auto agg_requests = build_aggregation_requests(_requests_clone, data);
 
   auto [values_view, agg_kinds_hv, agg_objects, is_intermediate, has_compound] =
@@ -261,28 +290,34 @@ void streaming_groupby::impl::initialize(table_view const& data,
   // Reject aggregation kinds that are unsupported in streaming after decomposition.
   for (auto k : _agg_kinds) {
     CUDF_EXPECTS(k != aggregation::ARGMIN && k != aggregation::ARGMAX,
-                 "Streaming groupby does not support MIN/MAX on variable-width types "
+                 "MIN/MAX on variable-width types is not supported "
                  "(internally decomposed to ARGMIN/ARGMAX).",
                  std::invalid_argument);
     CUDF_EXPECTS(k != aggregation::SUM_OVERFLOW,
-                 "Streaming groupby does not support SUM_OVERFLOW "
+                 "SUM_OVERFLOW is not supported "
                  "(struct intermediate cannot be merged across batches).",
                  std::invalid_argument);
   }
 
-  CUDF_EXPECTS(
-    std::all_of(cuda::counting_iterator<size_type>{0},
-                cuda::counting_iterator<size_type>{values_view.num_columns()},
-                [&](auto i) {
-                  auto const& values     = values_view.column(i);
-                  auto const values_type = cudf::is_dictionary(values.type())
-                                             ? cudf::dictionary_column_view(values).keys().type()
-                                             : values.type();
-                  return cudf::detail::dispatch_type_and_aggregation(
-                    values_type, _agg_kinds[i], is_atomic_aggregation_supported{});
-                }),
-    "streaming_groupby does not support this combination of value type and aggregation kind.",
-    std::invalid_argument);
+  CUDF_EXPECTS(std::all_of(cuda::counting_iterator<size_type>{0},
+                           cuda::counting_iterator<size_type>{values_view.num_columns()},
+                           [&](auto i) {
+                             auto const& values = values_view.column(i);
+                             auto const values_type =
+                               cudf::is_dictionary(values.type())
+                                 ? cudf::dictionary_column_view(values).keys().type()
+                                 : values.type();
+                             return cudf::detail::dispatch_type_and_aggregation(
+                               values_type, _agg_kinds[i], is_atomic_aggregation_supported{});
+                           }),
+               "Unsupported combination of value type and aggregation kind.",
+               std::invalid_argument);
+
+  // A first call that failed below leaves these filled.
+  _aggregate_input_types.clear();
+  _aggregate_output_types.clear();
+  _value_col_indices.clear();
+  _request_first_agg_offset.clear();
 
   // Keep only type metadata, never a view or owner of the caller's value buffers.
   _aggregate_input_types.reserve(values_view.num_columns());
@@ -291,10 +326,16 @@ void streaming_groupby::impl::initialize(table_view const& data,
                                        ? cudf::dictionary_column_view(values).keys().type()
                                        : values.type());
   }
-  _agg_results = make_aggregate_results(0, 0, _agg_kinds.size(), stream, mr);
-
   _d_agg_kinds = std::make_unique<cuda::device_buffer<aggregation::Kind>>(
     cudf::detail::make_device_buffer_async(_agg_kinds, stream, mr));
+
+  auto const default_output_type = [&](std::size_t i) {
+    return cudf::detail::target_type(_aggregate_input_types[i], _agg_kinds[i]);
+  };
+  _aggregate_output_types.reserve(_agg_kinds.size());
+  for (std::size_t i = 0; i < _agg_kinds.size(); ++i) {
+    _aggregate_output_types.push_back(default_output_type(i));
+  }
 
   // Map each column in `values_view` back to its index in `data`.
   _value_col_indices.reserve(values_view.num_columns());
@@ -314,6 +355,7 @@ void streaming_groupby::impl::initialize(table_view const& data,
   // For each user streaming request, locate the offset in the dedup'd `_agg_kinds`
   // where its first decomposed simple agg lives (matched by kind + column identity).
   _request_first_agg_offset.reserve(_requests_clone.size());
+  std::vector<bool> is_requested(_agg_kinds.size(), false);
   for (auto const& req : _requests_clone) {
     auto const& target_col = data.column(req.column_index);
     auto const first_kind =
@@ -325,26 +367,29 @@ void streaming_groupby::impl::initialize(table_view const& data,
       if (_agg_kinds[k] == first_kind &&
           cudf::detail::is_shallow_equivalent(values_view.column(k), target_col)) {
         _request_first_agg_offset.push_back(k);
-        found = true;
+        auto const output_type =
+          req.output_type.id() == type_id::EMPTY ? default_output_type(k) : req.output_type;
+        CUDF_EXPECTS(!is_requested[k] || _aggregate_output_types[k] == output_type,
+                     "Requests for the same aggregation of a column must have the same output "
+                     "type.",
+                     std::invalid_argument);
+        _aggregate_output_types[k] = output_type;
+        is_requested[k]            = true;
+        found                      = true;
         break;
       }
     }
     CUDF_EXPECTS(found, "Internal error: request's first simple agg not found.");
   }
 
-  // Companion vector: one compacted batch ID per dense group.
-  _key_batch_ids = std::make_unique<cuda::device_buffer<size_type>>(
-    stream, mr.get_output_mr(), _max_distinct_keys, cuda::no_init);
-
-  _initialized = true;
+  _agg_results = make_aggregate_results(0, 0, _agg_kinds.size(), stream, mr);
 }
 
-std::unique_ptr<table> streaming_groupby::impl::make_aggregate_results(
-  size_type capacity,
-  size_type first_column,
-  size_type num_columns,
-  cuda::stream_ref stream,
-  cudf::memory_resources mr) const
+std::unique_ptr<table> aggregate_state::make_aggregate_results(size_type capacity,
+                                                               size_type first_column,
+                                                               size_type num_columns,
+                                                               cuda::stream_ref stream,
+                                                               cudf::memory_resources mr) const
 {
   auto const kinds =
     host_span<aggregation::Kind const>{_agg_kinds}.subspan(first_column, num_columns);
@@ -357,8 +402,10 @@ std::unique_ptr<table> streaming_groupby::impl::make_aggregate_results(
     schema_columns.push_back(cudf::make_empty_column(type));
   }
   auto const schema = table{std::move(schema_columns)};
-  auto results =
-    detail::hash::create_results_table(capacity, schema.view(), kinds, intermediates, stream, mr);
+  auto const output_types =
+    std::span<data_type const>{_aggregate_output_types}.subspan(first_column, num_columns);
+  auto results = detail::hash::create_results_table(
+    capacity, schema.view(), kinds, intermediates, output_types, stream, mr);
   // Future batches may introduce all-null groups even when the first values were valid.
   for (size_type i = 0; i < results->num_columns(); ++i) {
     auto& result = results->get_column(i);
@@ -383,6 +430,15 @@ void streaming_groupby::impl::ensure_aggregate_capacity(size_type required,
       ? _aggregate_capacity
       : static_cast<size_type>(std::min<int64_t>(
           _max_distinct_keys, std::max<int64_t>(required, 2LL * _aggregate_capacity)));
+  reshape_aggregate_results(
+    _distinct_keys.load(std::memory_order_relaxed), next_capacity, stream, mr);
+}
+
+void aggregate_state::reshape_aggregate_results(size_type old_groups,
+                                                size_type next_capacity,
+                                                cuda::stream_ref stream,
+                                                cudf::memory_resources mr)
+{
   // Multiple partials stay within the budget; a single partial uses capacity rows.
   auto const next_partials_per_group = std::max<size_type>(1, _partial_budget / next_capacity);
   if (next_capacity == _aggregate_capacity && next_partials_per_group == _partials_per_group) {
@@ -399,7 +455,6 @@ void streaming_groupby::impl::ensure_aggregate_capacity(size_type required,
     _partials_per_group = next_partials_per_group;
     return;
   }
-  auto const old_groups  = _distinct_keys.load(std::memory_order_relaxed);
   _growing_agg_columns   = _agg_results->release();
   _num_grown_agg_columns = 0;
   for (size_type i = 0; i < static_cast<size_type>(_growing_agg_columns.size()); ++i) {
@@ -455,10 +510,10 @@ void streaming_groupby::impl::update_nullable_state(table_view const& batch_keys
   _has_nullable_keys = _has_nullable_keys || cudf::has_nested_nullable_columns(batch_keys);
 }
 
-std::unique_ptr<table> streaming_groupby::impl::gather_agg_results(cuda::stream_ref stream,
-                                                                   cudf::memory_resources mr) const
+std::unique_ptr<table> aggregate_state::gather_agg_results(size_type size,
+                                                           cuda::stream_ref stream,
+                                                           cudf::memory_resources mr) const
 {
-  auto const size = _distinct_keys.load(std::memory_order_relaxed);
   if (!_growing_agg_columns.empty()) {
     // A failed grow leaves completed columns with their old groups in the first partial,
     // while the untouched suffix still uses the old pitch. Preserve finalize() recovery.
@@ -521,23 +576,30 @@ std::unique_ptr<table> streaming_groupby::impl::gather_distinct_keys(
   return cudf::concatenate(distinct_keys, stream, mr);
 }
 
-std::pair<std::unique_ptr<table>, std::vector<aggregation_result>>
-streaming_groupby::impl::finalize_gathered(std::unique_ptr<table> keys,
-                                           std::unique_ptr<table> agg_gathered,
-                                           cuda::stream_ref stream,
-                                           cudf::memory_resources mr) const
+std::vector<aggregation_result> aggregate_state::finalize_gathered(
+  std::unique_ptr<table> agg_gathered, cuda::stream_ref stream, cudf::memory_resources mr) const
 {
+  // Empty columns of one type are indistinguishable as cache identities, so an empty result
+  // takes its type from its request. A compound result such as VARIANCE is not a state column.
+  if (agg_gathered->num_rows() == 0) {
+    std::vector<aggregation_result> results(_requests_clone.size());
+    for (std::size_t i = 0; i < results.size(); ++i) {
+      auto const offset = _request_first_agg_offset[i];
+      auto const kind   = _requests_clone[i].aggregation->kind;
+      results[i].results.push_back(cudf::make_empty_column(
+        _agg_kinds[offset] == kind
+          ? _aggregate_output_types[offset]
+          : cudf::detail::target_type(_aggregate_input_types[offset], kind)));
+    }
+    return results;
+  }
+
   // Each input column needs one cache identity shared by all of its simple and compound
-  // aggregations. Prefer a result retaining the input type (e.g. SUM for decimal/duration
-  // MEAN), even when COUNT was requested first. For promoted numeric results, the compound
-  // output types are independent of the original integer width.
+  // aggregations.
   auto const agg_gathered_view = agg_gathered->view();
   std::unordered_map<size_type, size_type> input_offsets;
   for (size_type i = 0; i < agg_gathered_view.num_columns(); ++i) {
-    auto const [it, inserted] = input_offsets.try_emplace(_value_col_indices[i], i);
-    if (!inserted && agg_gathered_view.column(i).type() == _aggregate_input_types[i]) {
-      it->second = i;
-    }
+    input_offsets.try_emplace(_value_col_indices[i], i);
   }
   std::vector<column_view> cache_keys;
   cache_keys.reserve(_agg_kinds.size());
@@ -585,9 +647,8 @@ streaming_groupby::impl::finalize_gathered(std::unique_ptr<table> keys,
     user_requests.push_back(std::move(ar));
   }
 
-  return {std::move(keys),
-          detail::extract_results(
-            std::span<aggregation_request const>{user_requests}, cache, stream, mr)};
+  return detail::extract_results(
+    std::span<aggregation_request const>{user_requests}, cache, stream, mr);
 }
 
 std::pair<std::unique_ptr<table>, std::vector<aggregation_result>>
@@ -597,10 +658,11 @@ streaming_groupby::impl::do_finalize(cuda::stream_ref stream, cudf::memory_resou
   CUDF_EXPECTS(_initialized, "Cannot finalize streaming_groupby with no accumulated data.");
   _aggregate_done.wait(stream);
   try {
-    auto result = finalize_gathered(
-      gather_distinct_keys(stream, mr), gather_agg_results(stream, mr), stream, mr);
+    auto keys    = gather_distinct_keys(stream, mr);
+    auto results = finalize_gathered(
+      gather_agg_results(_distinct_keys.load(std::memory_order_relaxed), stream, mr), stream, mr);
     record_result_read(stream);
-    return result;
+    return {std::move(keys), std::move(results)};
   } catch (...) {
     // A failed read must not leave untracked accesses before a subsequent resize.
     synchronize_on_error(stream);
@@ -615,11 +677,12 @@ streaming_groupby::impl::do_finalize_and_release(cuda::stream_ref stream, cudf::
   _compacted_batches.clear();
   _empty_key_schema.reset();
 
-  auto agg_gathered = gather_agg_results(stream, mr);
+  auto agg_gathered =
+    gather_agg_results(_distinct_keys.load(std::memory_order_relaxed), stream, mr);
   _agg_results.reset();
   _growing_agg_columns.clear();
 
-  return finalize_gathered(std::move(keys), std::move(agg_gathered), stream, mr);
+  return {std::move(keys), finalize_gathered(std::move(agg_gathered), stream, mr)};
 }
 
 cuda::device_buffer<size_type> streaming_groupby::impl::probe_and_insert(

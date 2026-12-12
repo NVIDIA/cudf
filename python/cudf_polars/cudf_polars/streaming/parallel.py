@@ -23,7 +23,7 @@ import cudf_polars.streaming.rolling
 import cudf_polars.streaming.select
 import cudf_polars.streaming.sort  # noqa: F401
 from cudf_polars.containers import DataType
-from cudf_polars.dsl.expr import Col, Literal, NamedExpr
+from cudf_polars.dsl.expr import Agg, Col, Literal, NamedExpr
 from cudf_polars.dsl.ir import (
     IR,
     Cache,
@@ -41,6 +41,7 @@ from cudf_polars.dsl.traversal import CachingVisitor, reuse_if_unchanged, traver
 from cudf_polars.dsl.utils.naming import unique_names
 from cudf_polars.streaming.base import PartitionInfo
 from cudf_polars.streaming.dispatch import lower_ir_node
+from cudf_polars.streaming.expressions import hconcat_streaming_safe
 from cudf_polars.streaming.hint_sorted import HintSorted
 from cudf_polars.streaming.io import _clear_source_info_cache
 from cudf_polars.streaming.plan_metadata import PlanMetadata
@@ -54,6 +55,7 @@ from cudf_polars.streaming.utils import (
 if TYPE_CHECKING:
     from collections.abc import MutableMapping
 
+    from cudf_polars.dsl.expr import Expr
     from cudf_polars.streaming.base import StatsCollector
     from cudf_polars.streaming.dispatch import LowerIRTransformer, State
     from cudf_polars.typing import GenericTransformer
@@ -383,14 +385,73 @@ def _lower_ir_pwise(
     return new_node, partition_info
 
 
+def _is_scalar_subquery(ir: IR) -> bool:
+    # Polars SQL wraps each subquery in item() (a scalar) or implode() (a list).
+    return (
+        isinstance(ir, Select)
+        and len(ir.exprs) == 1
+        and isinstance(value := ir.exprs[0].value, Agg)
+        and value.name in {"item", "implode"}
+    )
+
+
+def _lower_scalar_subquery(
+    ir: IR, rec: LowerIRTransformer
+) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
+    from cudf_polars.streaming.select import _inline_hstack_false
+
+    ir = _inline_hstack_false(ir)
+    (source,) = ir.children
+    source, partition_info = rec(source)
+    # Evaluate item()/implode() on the entire subquery and replicate the
+    # result on every rank, including ranks with no rows in the outer query.
+    single = Repartition(source.schema, source)
+    scalar = ir.reconstruct((single,))
+    partition_info[single] = partition_info[scalar] = PartitionInfo(count=1)
+    return scalar, partition_info
+
+
 @lower_ir_node.register(HConcat)
 def _(
     ir: HConcat, rec: LowerIRTransformer
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
     if ir.streaming_safe:
         return _lower_ir_pwise(ir, rec)
+
+    if ir.should_broadcast and not ir.strict:
+        scalars = tuple(_is_scalar_subquery(child) for child in ir.children)
+        streaming_safe = hconcat_streaming_safe(
+            ["broadcast" if scalar else "unaligned" for scalar in scalars]
+        )
+        if any(scalars) and streaming_safe:
+            children, infos = zip(
+                *(
+                    _lower_scalar_subquery(child, rec) if scalar else rec(child)
+                    for child, scalar in zip(ir.children, scalars, strict=True)
+                ),
+                strict=True,
+            )
+            partition_info = reduce(operator.or_, infos)
+            new_node = HConcat(
+                ir.schema, ir.should_broadcast, ir.strict, streaming_safe, *children
+            )
+            partition_info[new_node] = PartitionInfo(
+                count=max(partition_info[child].count for child in children)
+            )
+            return new_node, partition_info
+
     return _lower_ir_fallback(
         ir, rec, msg="HConcat is not supported for multiple partitions."
+    )
+
+
+def _is_scalar_subquery_read(expr: Expr, scalar_columns: set[str]) -> bool:
+    # SQL reads the scalar with first(). Each chunk contains the same value.
+    return (
+        isinstance(expr, Agg)
+        and expr.name == "first"
+        and isinstance(column := expr.children[0], Col)
+        and column.name in scalar_columns
     )
 
 
@@ -411,8 +472,21 @@ def _(
             ),
         )
 
-    if partition_info[child].count > 1 and not all(
-        expr.is_pointwise for expr in traversal([ir.mask.value])
+    scalar_columns: set[str] = set()
+    if isinstance(child, HConcat) and child.streaming_safe and child.should_broadcast:
+        scalar_columns = {
+            name
+            for subquery in child.children
+            if _is_scalar_subquery(subquery)
+            and isinstance(subquery.children[0], Repartition)
+            and partition_info[subquery.children[0]].count == 1
+            for name in subquery.schema
+        }
+    # A streaming HConcat can receive several chunks even if its estimated
+    # partition count is one.
+    if (partition_info[child].count > 1 or scalar_columns) and not all(
+        expr.is_pointwise or _is_scalar_subquery_read(expr, scalar_columns)
+        for expr in traversal([ir.mask.value])
     ):
         # TODO: Use expression decomposition to lower Filter
         # See: https://github.com/NVIDIA/cudf/issues/20076

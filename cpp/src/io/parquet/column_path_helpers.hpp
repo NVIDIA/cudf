@@ -8,6 +8,7 @@
 #include <cudf/io/parquet_schema.hpp>
 
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -116,5 +117,34 @@ template <typename Value>
   return column_path_map<Value>(
     bucket_hint, column_path_hash{case_sensitive_names}, column_path_equal{case_sensitive_names});
 }
+
+/**
+ * @brief Resolves column paths to the exact column paths of a Parquet schema
+ *
+ * With case-insensitive matching, a column path resolves to the schema's first column path that
+ * matches it ignoring case. Resolved paths can then be matched case-sensitively.
+ */
+class column_path_resolver {
+ public:
+  /**
+   * @brief Constructs a resolver for the column paths of a schema
+   *
+   * @param schema_tree The schema tree describing the file structure
+   * @param case_sensitive_names Whether column-path matching is case-sensitive
+   */
+  column_path_resolver(std::span<SchemaElement const> schema_tree, bool case_sensitive_names);
+
+  /**
+   * @brief Returns the schema's column path matching `path`, or `path` if none matches
+   *
+   * @param path The column path to resolve
+   * @return The resolved column path
+   */
+  [[nodiscard]] std::string resolve(std::string const& path) const;
+
+ private:
+  // Maps each column path, ignoring case, to the first matching column path in the schema
+  std::optional<column_path_map<std::string>> _paths;
+};
 
 }  // namespace cudf::io::parquet::detail

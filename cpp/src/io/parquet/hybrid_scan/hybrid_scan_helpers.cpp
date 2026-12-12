@@ -331,11 +331,10 @@ aggregate_reader_metadata::select_payload_columns(
 
   std::vector<std::string> valid_payload_columns;
 
-  // Helper lambda to construct a set of normalized column names for O(1) lookup
-  auto construct_filter_columns_set = [](auto const& names, bool case_sensitive_names) {
-    auto filter_columns_set = cudf::io::parquet::detail::make_column_path_set(case_sensitive_names);
-    filter_columns_set.insert(names.begin(), names.end());
-    return filter_columns_set;
+  // Helper lambda to construct a set of column names for O(1) lookup. Column names are the names
+  // in the schema, so they are matched case-sensitively.
+  auto construct_filter_columns_set = [](auto const& names) {
+    return std::unordered_set<std::string>(names.begin(), names.end());
   };
 
   // If payload columns are specified, only select payload columns that do not appear in the
@@ -344,8 +343,7 @@ aggregate_reader_metadata::select_payload_columns(
     valid_payload_columns = *payload_column_names;
     // Remove filter columns from the provided payload column names
     if (filter_column_names.has_value() and not filter_column_names->empty()) {
-      auto const filter_columns_set =
-        construct_filter_columns_set(*filter_column_names, selection_options.case_sensitive_names);
+      auto const filter_columns_set = construct_filter_columns_set(*filter_column_names);
       // Remove a payload column name if it is also present in the hash set
       auto const filtered = std::ranges::remove_if(
         valid_payload_columns, [&](auto const& col) { return filter_columns_set.count(col) > 0; });
@@ -357,8 +355,7 @@ aggregate_reader_metadata::select_payload_columns(
 
   // Else if only filter columns are specified, select all columns that do not appear in the
   // filter expression
-  auto const filter_columns_set =
-    construct_filter_columns_set(*filter_column_names, selection_options.case_sensitive_names);
+  auto const filter_columns_set = construct_filter_columns_set(*filter_column_names);
 
   std::function<void(std::string, int)> add_column_path = [&](std::string path_till_now,
                                                               int schema_idx) {
@@ -733,15 +730,9 @@ parquet_filter_normalizer::parquet_filter_normalizer(
 {
   if (!expr.has_value()) { return; }
 
-  _column_indices_to_names = cudf::io::parquet::detail::map_column_indices_to_names(
-    options, schema_tree, case_sensitive_names);
-
-  // Map column names to their indices
-  _column_name_to_index =
-    cudf::io::parquet::detail::make_column_path_map<cudf::size_type>(case_sensitive_names);
-  for (cudf::size_type index = 0; auto const& sch : metadata.schema_info) {
-    _column_name_to_index.insert({sch.name, index++});
-  }
+  _column_indices_to_names =
+    cudf::io::parquet::detail::map_column_indices_to_names(options, schema_tree);
+  set_column_names(metadata, schema_tree, case_sensitive_names);
 
   expr.value().get().accept(*this);
 }

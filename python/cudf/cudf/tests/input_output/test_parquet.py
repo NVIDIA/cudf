@@ -6120,6 +6120,38 @@ def test_pyarrow_empty_columns_partition_by_named_rangeindex(
     )
 
 
+@pytest.mark.parametrize(
+    "argument", ["partition_cols", "partitioning", "hive"]
+)
+def test_pyarrow_empty_named_range_partition_by_legacy_field(
+    tmp_path, argument
+):
+    import pyarrow.dataset as ds
+
+    field = "__index_level_0__"
+    if argument == "hive":
+        options = {
+            "partitioning": ds.partitioning(
+                pa.schema([(field, pa.int64())]), flavor="hive"
+            )
+        }
+    elif argument == "partitioning":
+        options = {"partitioning": [field], "partitioning_flavor": "hive"}
+    else:
+        options = {"partition_cols": [field]}
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame(index=cudf.RangeIndex(10, 25, 5, name="row"))
+        frame.to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            basename_template="part-{i}.parquet",
+            **options,
+        )
+    assert sorted(
+        p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*.parquet")
+    ) == [f"{field}={value}/part-0.parquet" for value in (10, 15, 20)]
+
+
 @pytest.mark.parametrize("partition_spec", ["columns", "arrow"])
 def test_pyarrow_empty_columns_write_named_partition(tmp_path, partition_spec):
     import pyarrow.dataset as ds

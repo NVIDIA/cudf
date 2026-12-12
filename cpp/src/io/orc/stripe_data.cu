@@ -49,6 +49,7 @@ struct orc_bytestream_s {
   uint32_t len;
   uint32_t fill_pos;
   uint32_t fill_count;
+  uint32_t rlev1_offset;  // Values already consumed from the run at pos.
   union {
     uint8_t u8[bytestream_buffer_size];
     uint32_t u32[bytestream_buffer_size >> 2];
@@ -315,12 +316,13 @@ class cache_helper {
  */
 static __device__ void bytestream_init(orc_bytestream_s* bs, uint8_t const* base, uint32_t len)
 {
-  uint32_t pos   = (len > 0) ? static_cast<uint32_t>(7 & reinterpret_cast<size_t>(base)) : 0;
-  bs->base       = base - pos;
-  bs->pos        = pos;
-  bs->len        = (len + pos + 7) & ~7;
-  bs->fill_pos   = 0;
-  bs->fill_count = min(bs->len, bytestream_buffer_size) >> 3;
+  uint32_t pos     = (len > 0) ? static_cast<uint32_t>(7 & reinterpret_cast<size_t>(base)) : 0;
+  bs->base         = base - pos;
+  bs->pos          = pos;
+  bs->len          = (len + pos + 7) & ~7;
+  bs->fill_pos     = 0;
+  bs->fill_count   = min(bs->len, bytestream_buffer_size) >> 3;
+  bs->rlev1_offset = 0;
 }
 
 /**
@@ -689,33 +691,44 @@ integer_rlev1(orc_bytestream_s* bs, orc_rlev1_state_s* rle, T* vals, uint32_t ma
     numvals = numruns = 0;
     // Find the length and start location of each run
     while (numvals < maxvals && numruns < num_warps * 12) {
-      uint32_t pos = lastpos;
-      uint32_t n   = bytestream_readbyte(bs, pos++);
+      uint32_t pos        = lastpos;
+      uint32_t n          = bytestream_readbyte(bs, pos++);
+      uint32_t const skip = bs->rlev1_offset;
+      uint32_t emit;
+      uint32_t remaining;
       if (n <= 0x7f) {
         // Run
         int32_t delta;
-        n = n + 3;
-        if (numvals + n > maxvals) break;
-        delta         = bytestream_readbyte(bs, pos++);
-        vals[numvals] = pos & 0xffff;
+        n         = n + 3;
+        remaining = n - skip;
+        if (numvals != 0 && numvals + remaining > maxvals) break;
+        emit  = min(remaining, maxvals - numvals);
+        delta = static_cast<int8_t>(bytestream_readbyte(bs, pos++));
+        vals[numvals] =
+          (static_cast<uint32_t>(delta * static_cast<int32_t>(skip)) << 16) | (pos & 0xffff);
         pos += varint_length<T>(bs, pos);
         if (pos > maxpos) break;
-        rle->run_data[numruns++] = (delta << 24) | (n << 16) | numvals;
-        numvals += n;
+        rle->run_data[numruns++] = (static_cast<uint32_t>(delta) << 24) | (emit << 16) | numvals;
+        numvals += emit;
       } else {
         // Literals
         uint32_t i;
-        n = 0x100 - n;
-        if (numvals + n > maxvals) break;
-        i = 0;
+        n         = 0x100 - n;
+        remaining = n - skip;
+        if (numvals != 0 && numvals + remaining > maxvals) break;
+        emit = min(remaining, maxvals - numvals);
+        i    = 0;
         do {
-          vals[numvals + i] = pos & 0xffff;
+          if (i >= skip && i - skip < emit) { vals[numvals + i - skip] = pos & 0xffff; }
           pos += varint_length<T>(bs, pos);
         } while (++i < n);
         if (pos > maxpos) break;
-        numvals += n;
+        numvals += emit;
       }
-      lastpos = pos;
+      // Keep the run header until all its values are consumed. In particular,
+      // TIMESTAMP secondary decoding can temporarily limit the primary stream.
+      bs->rlev1_offset = (emit < remaining) ? skip + emit : 0;
+      if (bs->rlev1_offset == 0) { lastpos = pos; }
     }
     rle->num_runs = numruns;
     rle->num_vals = numvals;
@@ -728,13 +741,14 @@ integer_rlev1(orc_bytestream_s* bs, orc_rlev1_state_s* rle, T* vals, uint32_t ma
     int r  = t >> 5;
     int tr = t & 0x1f;
     for (uint32_t run = r; run < numruns; run += num_warps) {
-      int32_t run_data = rle->run_data[run];
-      int n            = (run_data >> 16) & 0xff;
-      int delta        = run_data >> 24;
-      uint32_t base    = run_data & 0x3ff;
-      uint32_t pos     = vals[base] & 0xffff;
+      int32_t run_data            = rle->run_data[run];
+      int n                       = (run_data >> 16) & 0xff;
+      int delta                   = run_data >> 24;
+      uint32_t base               = run_data & 0x3ff;
+      uint32_t pos                = vals[base] & 0xffff;
+      int32_t const initial_delta = static_cast<int32_t>(vals[base]) >> 16;
       for (int i = 1 + tr; i < n; i += 32) {
-        vals[base + i] = ((delta * i) << 16) | pos;
+        vals[base + i] = (static_cast<uint32_t>(initial_delta + delta * i) << 16) | pos;
       }
     }
     __syncthreads();

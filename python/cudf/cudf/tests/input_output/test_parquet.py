@@ -6371,6 +6371,46 @@ def test_pyarrow_native_index_only_dataset(tmp_path, index_name):
     pd.testing.assert_frame_equal(table.to_pandas(), expected)
 
 
+@pytest.mark.parametrize("index", [None, True])
+@pytest.mark.parametrize("name", [None, "rows"])
+@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("physical", [False, True])
+def test_pyarrow_index_only_range_append_keeps_layout(
+    tmp_path, index, name, compatible, physical
+):
+    first = cudf.DataFrame(
+        {"v": [3, 4]}, index=cudf.RangeIndex(10, 14, 2, name=name)
+    )
+    first.to_parquet(
+        tmp_path,
+        engine="pyarrow",
+        index=True if physical else None,
+        basename_template="a-{i}.parquet",
+    )
+    old = tmp_path / "a-0.parquet"
+    before = old.read_bytes()
+    options = {
+        "engine": "pyarrow",
+        "index": index,
+        "basename_template": "b-{i}.parquet",
+    }
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        incoming = cudf.DataFrame(index=cudf.RangeIndex(21, 25, 2, name=name))
+        if physical:
+            incoming.to_parquet(tmp_path, **options)
+            field = "__index_level_0__"
+            assert pq.read_table(tmp_path, columns=[field]).column(
+                field
+            ).to_pylist() == [10, 12, 21, 23]
+        else:
+            with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+                incoming.to_parquet(tmp_path, **options)
+            # Arrow emits no fragment when the incoming index is empty.
+            incoming.iloc[:0].to_parquet(tmp_path, **options)
+            assert list(tmp_path.iterdir()) == [old]
+    assert old.read_bytes() == before
+
+
 @pytest.mark.parametrize("use_physical_name", [False, True])
 @pytest.mark.parametrize("name", [None, "row"])
 def test_pyarrow_partitioned_append_uses_ordinary_index_field(

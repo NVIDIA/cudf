@@ -1694,7 +1694,7 @@ def _surviving_parquet_fragments(
         path, filesystem=filesystem, format="parquet", schema=pa.schema([])
     )
     files = list(dataset.get_fragments())
-    if not files or not len(df):
+    if not files:
         return files
     if not delete_matching:
         if (
@@ -2140,18 +2140,9 @@ def to_parquet(
             and kwargs.get("create_dir", True)
         )
         is_range_index = isinstance(df.index, RangeIndex)
+        # Arrow emits no fragments for an input with zero rows.
         check_index_layout = (
-            engine == "pyarrow"
-            and index is not False
-            and (
-                not is_range_index
-                or df._num_columns > 0
-                or (
-                    df.index.name is not None
-                    and not partition_cols
-                    and "partitioning" not in kwargs
-                )
-            )
+            engine == "pyarrow" and index is not False and len(df) > 0
         )
         check_unnamed_index = (
             empty_column_frame
@@ -2242,15 +2233,23 @@ def to_parquet(
                     surviving,
                     df if is_range_index or check_unnamed_index else None,
                 )
-                if isinstance(layout, dict) and not is_range_index:
-                    raise ValueError(
-                        "Cannot add a physical index to a Parquet dataset "
-                        "with a metadata-only RangeIndex"
-                    )
                 if isinstance(layout, str):
                     physical_range_field = layout
-                else:
-                    metadata_range = layout is not None
+                elif isinstance(layout, dict):
+                    # Both dataset routes materialize an index-only frame so
+                    # that its rows have a physical column to carry them.
+                    if (
+                        not is_range_index
+                        or not df._num_columns
+                        or index is True
+                        or partition_cols
+                        or partitioning
+                    ):
+                        raise ValueError(
+                            "Cannot add a physical or partitioned index to a "
+                            "Parquet dataset with a metadata-only RangeIndex"
+                        )
+                    metadata_range = True
 
         if empty_column_frame:
             # A bare existing directory selects an unpartitioned dataset.
@@ -2351,21 +2350,15 @@ def to_parquet(
                     or isinstance(max_rows, (int, np.integer))
                     and 0 < max_rows < len(df)
                 )
-                if metadata_range:
-                    if index is True or partition_cols or partitioning:
-                        raise ValueError(
-                            "Cannot add a physical or partitioned index to a "
-                            "Parquet dataset with a metadata-only RangeIndex"
-                        )
-                    if splits_rows:
-                        return _write_metadata_range_fragments(
-                            df,
-                            path,
-                            filesystem,
-                            max_rows,
-                            args,
-                            {"compression": compression, **kwargs},
-                        )
+                if metadata_range and splits_rows:
+                    return _write_metadata_range_fragments(
+                        df,
+                        path,
+                        filesystem,
+                        max_rows,
+                        args,
+                        {"compression": compression, **kwargs},
+                    )
                 if index is True or splits_rows:
                     # Fragments can contain nonconsecutive slices of the index.
                     physical_range_field = _available_parquet_range_field(df)

@@ -319,7 +319,19 @@ def read_csv(
         options.set_false_values([str(val) for val in false_values])
 
     if na_values is not None:
-        options.set_na_values([str(val) for val in na_values])
+        na_values_list = [str(val) for val in na_values]
+        if (
+            quote_style != plc.io.types.QuoteStyle.NONE
+            and quotechar
+            and doublequote
+            and quotechar in na_values_list
+            and (keep_default_na or "" in na_values_list)
+            and quotechar * 2 not in na_values_list
+        ):
+            # libcudf matches NA tokens before doublequote unescaping, so a
+            # quoted literal quote ("""" -> inner "") needs the escaped form.
+            na_values_list.append(quotechar * 2)
+        options.set_na_values(na_values_list)
 
     table_w_meta = plc.io.csv.read_csv(options)
     df = DataFrame.from_pylibcudf(table_w_meta)

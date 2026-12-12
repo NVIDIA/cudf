@@ -1125,9 +1125,7 @@ table_with_metadata read_csv(cudf::io::datasource* source,
 /**
  * @brief Create a serialized trie for N/A value matching, based on the options.
  */
-cudf::detail::trie create_na_trie(char quotechar,
-                                  csv_reader_options const& reader_opts,
-                                  cuda::stream_ref stream)
+cudf::detail::trie create_na_trie(csv_reader_options const& reader_opts, cuda::stream_ref stream)
 {
   // Default values to recognize as null values
   static std::vector<std::string> const default_na_values{"",
@@ -1156,11 +1154,6 @@ cudf::detail::trie create_na_trie(char quotechar,
   std::vector<std::string> na_values = reader_opts.get_na_values();
   if (reader_opts.is_enabled_keep_default_na()) {
     na_values.insert(na_values.end(), default_na_values.begin(), default_na_values.end());
-  }
-
-  // Pandas treats empty strings as N/A if empty fields are treated as N/A
-  if (std::find(na_values.begin(), na_values.end(), "") != na_values.end()) {
-    na_values.emplace_back(2, quotechar);
   }
 
   return cudf::detail::create_serialized_trie(na_values, stream);
@@ -1198,6 +1191,8 @@ parse_options make_parse_options(csv_reader_options const& reader_opts, cuda::st
   parse_opts.decimal        = reader_opts.get_decimal();
   parse_opts.thousands      = reader_opts.get_thousands();
 
+  parse_opts.empty_quoted_strings_as_null = reader_opts.is_enabled_empty_quoted_strings_as_null();
+
   CUDF_EXPECTS(parse_opts.decimal != parse_opts.delimiter,
                "Decimal point cannot be the same as the delimiter");
   CUDF_EXPECTS(parse_opts.thousands != parse_opts.delimiter,
@@ -1218,7 +1213,7 @@ parse_options make_parse_options(csv_reader_options const& reader_opts, cuda::st
   }
 
   // Handle user-defined N/A values, whereby field data is treated as null
-  parse_opts.trie_na = create_na_trie(parse_opts.quotechar, reader_opts, stream);
+  parse_opts.trie_na = create_na_trie(reader_opts, stream);
 
   return parse_opts;
 }

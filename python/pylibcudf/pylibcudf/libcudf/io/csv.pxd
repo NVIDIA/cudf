@@ -65,6 +65,7 @@ cdef extern from "cudf/io/csv.hpp" \
         vector[string] get_na_values() except +libcudf_exception_handler
         bool is_enabled_keep_default_na() except +libcudf_exception_handler
         bool is_enabled_na_filter() except +libcudf_exception_handler
+        bool is_enabled_empty_quoted_strings_as_null() except +libcudf_exception_handler
         bool is_enabled_dayfirst() except +libcudf_exception_handler
 
         # setter
@@ -123,6 +124,9 @@ cdef extern from "cudf/io/csv.hpp" \
         void set_na_values(vector[string] vals) except +libcudf_exception_handler
         void enable_keep_default_na(bool val) except +libcudf_exception_handler
         void enable_na_filter(bool val) except +libcudf_exception_handler
+        void enable_empty_quoted_strings_as_null(
+            bool val
+        ) except +libcudf_exception_handler
         void enable_dayfirst(bool val) except +libcudf_exception_handler
         void set_timestamp_type(data_type type) except +libcudf_exception_handler
 
@@ -250,6 +254,9 @@ cdef extern from "cudf/io/csv.hpp" \
             bool val
         ) except +libcudf_exception_handler
         csv_reader_options_builder& na_filter(
+            bool val
+        ) except +libcudf_exception_handler
+        csv_reader_options_builder& empty_quoted_strings_as_null(
             bool val
         ) except +libcudf_exception_handler
         csv_reader_options_builder& dayfirst(

@@ -288,12 +288,15 @@ index : bool, default None
     to project the RangeIndex or preserve its labels when filtering on read.
     The writer chooses the first unused name in the sequence
     ``__index_level_0__``, ``__index_level_1__``, and so on.
-    To retain the existing layout, the append identity needs permission to
-    discover surviving fragments and read their Parquet schemas from the footers.
+    Appends inspect surviving files to retain the existing index layout.
+    The writer needs permission to list files, read Parquet footers and check
+    the signature of visible files with unfamiliar extensions. Keep unreadable
+    sidecars outside the dataset or use Arrow's ignored ``.`` or ``_`` prefixes.
     When appending to a metadata-only dataset, size-split fragments store their
-    own ranges. PyArrow dataset readers can return positional labels when
-    combining these ranges. Start the dataset with ``index=True`` to preserve
-    the labels for those readers. With PyArrow before 26, the pandas reader
+    own ranges. Earlier cuDF readers and PyArrow dataset readers can return
+    positional labels when combining these ranges. Start the dataset with
+    ``index=True`` to preserve non-default labels for those readers.
+    With PyArrow before 26, the pandas reader
     can return zero rows for an empty column projection of a metadata-only
     range. Use the cuDF reader or write with ``index=True`` for that case.
     To switch to a partitioned or physical index layout, write a new dataset.

@@ -355,12 +355,11 @@ def test_orc_read_skiprows():
 
 
 @pytest.mark.parametrize("use_index", [False, True])
-@pytest.mark.parametrize("num_rows", [1, 129, None])
 @pytest.mark.parametrize("dictionary_threshold", [0.0, 1.0])
 @pytest.mark.parametrize(
-    "column,file_version",
+    "column,file_version,num_rows",
     [
-        (column, file_version)
+        (column, file_version, num_rows)
         for column in [
             pa.array([["aa"], ["aa"], ["aa"]]),
             pa.array([["a"], ["éé"]]),
@@ -377,10 +376,10 @@ def test_orc_read_skiprows():
             ),
         ]
         for file_version in ["0.11", "0.12"]
+        for num_rows in [1, 129, None]
     ]
     + [
         # Short nanos batches split seconds runs with a nonzero delta.
-        # RLEv2 needs a separate fix, so use this input only with ORC 0.11.
         pytest.param(
             pa.array(
                 [
@@ -397,9 +396,19 @@ def test_orc_read_skiprows():
                 ],
                 type=pa.list_(pa.timestamp("ns")),
             ),
-            "0.11",
-            id="rlev1-resume-nonzero-delta",
-        ),
+            file_version,
+            num_rows,
+            id=f"resume-nonzero-delta-{file_version}-{num_rows}",
+            marks=pytest.mark.xfail(
+                file_version == "0.12" and num_rows == 129,
+                reason="RLEv2 split-run fix pending: "
+                "https://github.com/NVIDIA/cudf/pull/25958#discussion_r4894182787",
+                strict=True,
+                raises=AssertionError,
+            ),
+        )
+        for file_version in ["0.11", "0.12"]
+        for num_rows in [1, 129, None]
     ],
 )
 def test_orc_nested_run_prefix(
@@ -413,6 +422,7 @@ def test_orc_nested_run_prefix(
         file_version=file_version,
         compression="uncompressed",
         dictionary_key_size_threshold=dictionary_threshold,
+        row_index_stride=1000,
     )
     buffer.seek(0)
     got = cudf.read_orc(

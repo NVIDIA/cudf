@@ -7072,9 +7072,14 @@ template <typename T>
 struct ParquetPredicatePushdownTestJIT : public ParquetReaderTest {};
 TYPED_TEST_SUITE(ParquetPredicatePushdownTestJIT, SupportedTestTypesAST);
 
-TYPED_TEST(ParquetPredicatePushdownTestJIT, FilterTyped)
+TYPED_TEST(ParquetPredicatePushdownTestJIT, FilterTyped) { filter_typed_test<TypeParam, true>(); }
+
+template <typename T>
+struct ParquetPredicatePushdownTestJITNullable : public ParquetReaderTest {};
+TYPED_TEST_SUITE(ParquetPredicatePushdownTestJITNullable, SupportedTestTypesJIT);
+
+TYPED_TEST(ParquetPredicatePushdownTestJITNullable, FilterTyped)
 {
-  filter_typed_test<TypeParam, true>();
   filter_unary_operation_typed_test<TypeParam, true>();
   if constexpr (cudf::is_fixed_point<TypeParam>()) { decimal_stats_filter_test<TypeParam, true>(); }
 }

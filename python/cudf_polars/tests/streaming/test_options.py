@@ -12,6 +12,7 @@ import pytest
 
 import polars as pl
 
+import cudf_polars.engine.options as options_module
 from cudf_polars.engine.hardware_binding import HardwareBindingPolicy
 from cudf_polars.engine.options import (
     UNSPECIFIED,
@@ -593,14 +594,25 @@ def test_rapidsmpf_options_spill_host_limit_cli() -> None:
 # ---------------------------------------------------------------------------
 
 UNKNOWN_VAR = "RAPIDSMPF_NOT_A_REAL_OPTION"
+KNOWN_VAR = "RAPIDSMPF_KNOWN_WITHOUT_FIELD"
+
+
+@pytest.fixture(autouse=True)
+def _known_option_without_field(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Add an option to rapidsmpf's ``DEFAULTS`` that has no field."""
+    monkeypatch.setattr(
+        options_module,
+        "_RAPIDSMPF_DEFAULTS",
+        {**options_module._RAPIDSMPF_DEFAULTS, "known_without_field": "0"},
+    )
 
 
 def test_rapidsmpf_env_without_field_is_forwarded(
     clean_rapidsmpf_env: pytest.MonkeyPatch,
 ) -> None:
-    clean_rapidsmpf_env.setenv("RAPIDSMPF_MAX_RESERVATION_EVENTS", "42")
+    clean_rapidsmpf_env.setenv(KNOWN_VAR, "42")
     strings = StreamingOptions().to_rapidsmpf_options().get_strings()
-    assert strings == {"max_reservation_events": "42"}
+    assert strings == {"known_without_field": "42"}
 
 
 def test_rapidsmpf_env_field_name_is_case_insensitive(
@@ -637,7 +649,7 @@ def test_rapidsmpf_env_is_snapshot_at_construction(
     clean_rapidsmpf_env: pytest.MonkeyPatch,
 ) -> None:
     opts = StreamingOptions()
-    clean_rapidsmpf_env.setenv("RAPIDSMPF_MAX_RESERVATION_EVENTS", "42")
+    clean_rapidsmpf_env.setenv(KNOWN_VAR, "42")
     assert opts.to_rapidsmpf_options().get_strings() == {}
 
 
@@ -645,7 +657,7 @@ def test_rapidsmpf_env_snapshot_not_in_dict_or_eq(
     clean_rapidsmpf_env: pytest.MonkeyPatch,
 ) -> None:
     without_env = StreamingOptions(fallback_mode="silent")
-    clean_rapidsmpf_env.setenv("RAPIDSMPF_MAX_RESERVATION_EVENTS", "42")
+    clean_rapidsmpf_env.setenv(KNOWN_VAR, "42")
     with_env = StreamingOptions(fallback_mode="silent")
     assert with_env == without_env
     assert with_env.to_dict() == {"fallback_mode": "silent"}
@@ -667,7 +679,7 @@ def test_unknown_rapidsmpf_env_mode(
     clean_rapidsmpf_env: pytest.MonkeyPatch, mode: str, source: str
 ) -> None:
     clean_rapidsmpf_env.setenv(UNKNOWN_VAR, "x")
-    clean_rapidsmpf_env.setenv("RAPIDSMPF_MAX_RESERVATION_EVENTS", "42")
+    clean_rapidsmpf_env.setenv(KNOWN_VAR, "42")
     if source == "explicit":
         opts = StreamingOptions(unknown_rapidsmpf_env_mode=mode)  # type: ignore[arg-type]
     else:
@@ -679,15 +691,15 @@ def test_unknown_rapidsmpf_env_mode(
             opts.to_rapidsmpf_options()
     elif mode == "drop":
         strings = opts.to_rapidsmpf_options().get_strings()
-        assert strings == {"max_reservation_events": "42"}
+        assert strings == {"known_without_field": "42"}
     elif mode == "forward":
         # No warning: pytest turns warnings into errors.
         strings = opts.to_rapidsmpf_options().get_strings()
-        assert strings == {"max_reservation_events": "42", "not_a_real_option": "x"}
+        assert strings == {"known_without_field": "42", "not_a_real_option": "x"}
     else:
         with pytest.warns(UserWarning, match=UNKNOWN_VAR):
             strings = opts.to_rapidsmpf_options().get_strings()
-        assert strings == {"max_reservation_events": "42", "not_a_real_option": "x"}
+        assert strings == {"known_without_field": "42", "not_a_real_option": "x"}
 
 
 def test_to_rapidsmpf_options_mode_override(
@@ -753,11 +765,11 @@ def test_resolve_rapidsmpf_options_none_warns(
     from cudf_polars.engine.core import resolve_rapidsmpf_options
 
     clean_rapidsmpf_env.setenv(UNKNOWN_VAR, "x")
-    clean_rapidsmpf_env.setenv("RAPIDSMPF_MAX_RESERVATION_EVENTS", "42")
+    clean_rapidsmpf_env.setenv(KNOWN_VAR, "42")
     with pytest.warns(UserWarning, match=UNKNOWN_VAR):
         strings = resolve_rapidsmpf_options(None).get_strings()
     assert strings["not_a_real_option"] == "x"
-    assert strings["max_reservation_events"] == "42"
+    assert strings["known_without_field"] == "42"
 
 
 def test_resolve_rapidsmpf_options_none_reads_mode_from_env(

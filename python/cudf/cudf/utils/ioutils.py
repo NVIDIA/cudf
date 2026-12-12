@@ -300,6 +300,9 @@ index : bool, default None
     can return zero rows for an empty column projection of a metadata-only
     range. Use the cuDF reader or write with ``index=True`` for that case.
     To switch to a partitioned or physical index layout, write a new dataset.
+    Before an older cuDF writer resumes appends, copy metadata-only data to a
+    new dataset with ``index=True`` and verify its rows and index there. Earlier
+    writers can append a physical field to metadata-only data without checking.
     Coordinate the index layout across concurrent PyArrow writers. Each writer
     can inspect only the fragments already present when it checks the destination.
 partition_cols : list, optional, default None

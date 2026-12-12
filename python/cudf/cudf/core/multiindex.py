@@ -1861,22 +1861,21 @@ class MultiIndex(Index):
     def to_pandas(
         self, *, nullable: bool = False, arrow_type: bool = False
     ) -> pd.MultiIndex:
-        # cudf uses np.iinfo(SIZE_TYPE_DTYPE).min as missing code
-        # pandas uses -1 as missing code
         self._maybe_materialize_codes_and_levels()
-        pd_codes = (
-            code.find_and_replace(
-                as_column(np.iinfo(SIZE_TYPE_DTYPE).min, length=1),
-                as_column(-1, length=1),
-            )
-            for code in self._codes  # type: ignore[union-attr]
-        )
+        pd_levels = [
+            level.to_pandas(nullable=nullable, arrow_type=arrow_type)
+            for level in self.levels
+        ]
+        # Translate the missing code in the host copy destined for pandas.
+        missing_code = np.iinfo(SIZE_TYPE_DTYPE).min
+        pd_codes = []
+        for code in self._codes:  # type: ignore[union-attr]
+            values = code.to_numpy()
+            np.putmask(values, values == missing_code, -1)
+            pd_codes.append(values)
         return pd.MultiIndex(
-            levels=[
-                level.to_pandas(nullable=nullable, arrow_type=arrow_type)
-                for level in self.levels
-            ],
-            codes=[col.to_numpy() for col in pd_codes],
+            levels=pd_levels,
+            codes=pd_codes,
             names=self.names,
         )
 

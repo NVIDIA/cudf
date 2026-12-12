@@ -33,7 +33,6 @@
 #include <cuda/std/cmath>
 #include <cuda/std/concepts>
 #include <cuda/std/iterator>
-#include <cuda/std/limits>
 #include <cuda/std/type_traits>
 #include <cuda/stream>
 #include <thrust/copy.h>
@@ -450,7 +449,7 @@ class corresponding_rows_not_equivalent {
           return cuda::std::isnan(x) !=
                  cuda::std::isnan(y);  // comparison of (nan==nan) returns false
         } else {
-          return float_distance(x, y) > std::make_unsigned_t<size_type>(fp_ulps);
+          return float_distance(x, y) > cuda::std::make_unsigned_t<size_type>(fp_ulps);
         }
       } else {
         // if either is null, then the inequality was checked already

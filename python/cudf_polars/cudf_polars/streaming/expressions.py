@@ -606,6 +606,10 @@ def _decompose(expr: Expr, rec: ExprDecomposer) -> DecomposedExpr:
         )
     elif len(unique_input_irs) == 1:
         input_ir = unique_input_irs[0]
+    elif isinstance(expr, GroupedWindow):
+        # A window over literals still needs the input row count.
+        input_ir = rec.state["input_ir"]
+        partition_info[input_ir] = rec.state["input_partition_info"]
     else:
         # All child IRs were Empty. Use an Empty({}) with
         # count=1 to ensure that scalar expressions still

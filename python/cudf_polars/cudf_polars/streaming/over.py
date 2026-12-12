@@ -8,8 +8,9 @@ import itertools
 from collections import defaultdict
 from typing import TYPE_CHECKING, ClassVar, cast
 
-from cudf_polars.dsl.expr import Agg, Col, Len, NamedExpr
-from cudf_polars.dsl.ir import IR, GroupBy, Select
+from cudf_polars.dsl.expr import Agg, Col, Len, LiteralColumn, NamedExpr
+from cudf_polars.dsl.ir import IR, GroupBy, HStack, Select
+from cudf_polars.dsl.traversal import traversal
 from cudf_polars.dsl.utils.naming import names_to_indices, unique_names
 from cudf_polars.streaming.groupby import combine, decompose
 
@@ -183,29 +184,10 @@ def _is_scalar_grouped_window(expr: GroupedWindow) -> bool:
     reductions, unary_ops = expr._split_named_expr()
     if any(unary_ops.values()):
         return False
-    if not all(isinstance(c, Col) for c in expr.children[: expr.by_count]):
-        return False
     return all(
         isinstance(ne.value, Len)
         or (isinstance(ne.value, Agg) and ne.value.name in _DECOMPOSABLE_AGG_NAMES)
         for ne in reductions
-    )
-
-
-def _extract_over_shuffle_indices(
-    expr: GroupedWindow, child_schema: Schema
-) -> tuple[int, ...] | None:
-    """
-    Return partition-by column indices in ``child_schema``, or None.
-
-    Returns None when any partition-by expression is not a plain column
-    reference (the multi-partition path only supports Col keys today).
-    """
-    by_children = expr.children[: expr.by_count]
-    if not all(isinstance(c, Col) for c in by_children):
-        return None
-    return names_to_indices(
-        tuple(cast("Col", c).name for c in by_children), child_schema
     )
 
 
@@ -231,24 +213,44 @@ def _decompose_grouped_window_node(
     IR
         The new ``Over`` IR node.
     MutableMapping[IR, PartitionInfo]
-        ``partition_info`` augmented with an entry for the new node.
+        ``partition_info`` augmented with entries for the new nodes.
     """
-    indices = _extract_over_shuffle_indices(expr, input_ir.schema)
-    if indices is None:
-        # TODO: support non-Col partition-by keys on the multi-partition
-        # paths. Today the hash shuffle layer rejects expression keys, and
-        # the scalar-aggregation broadcast path builds its piecewise
-        # groupby from Col by-children directly. Supporting expression
-        # keys would require lowering them to columns in the input first.
-        raise NotImplementedError(
-            "GroupedWindow with non-Col partition-by keys "
-            "is not supported for multiple partitions."
+    # The scalar broadcast path puts keys and named aggregations in one schema.
+    key_names = unique_names((*input_ir.schema, *(ne.name for ne in expr.named_aggs)))
+    keys: list[Col] = []
+    computed_keys: list[NamedExpr] = []
+    for key in expr.children[: expr.by_count]:
+        if isinstance(key, Col):
+            keys.append(key)
+            continue
+        if any(
+            not node.is_pointwise
+            or (isinstance(node, LiteralColumn) and len(node.value) != 1)
+            for node in traversal([key])
+        ):
+            raise NotImplementedError(
+                "GroupedWindow partition-by keys must support chunkwise evaluation."
+            )
+        name = next(key_names)
+        computed_keys.append(NamedExpr(name, key))
+        keys.append(Col(key.dtype, name))
+
+    if computed_keys:
+        key_input = HStack(
+            input_ir.schema | {ne.name: ne.value.dtype for ne in computed_keys},
+            computed_keys,
+            True,  # noqa: FBT003
+            input_ir,
         )
+        partition_info[key_input] = partition_info[input_ir]
+        input_ir = key_input
+        expr = expr.reconstruct((*keys, *expr.children[expr.by_count :]))
+
     is_scalar = _is_scalar_grouped_window(expr)
     col_name = next(names)
     over_node = Over(
         {col_name: expr.dtype},
-        indices,
+        names_to_indices((key.name for key in keys), input_ir.schema),
         is_scalar,
         (NamedExpr(col_name, expr),),
         input_ir,

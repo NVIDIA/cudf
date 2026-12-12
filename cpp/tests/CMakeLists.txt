@@ -390,7 +390,7 @@ ConfigureTest(
 )
 # These cases need multi-GiB device allocations.
 ConfigureTest(
-  LARGE_PARQUET_TEST io/large_parquet_tests.cu io/parquet_common.cpp io/parquet_test.cpp
+  PARQUET_LARGE_TEST io/parquet_large_test.cu io/parquet_common.cpp io/parquet_test.cpp
   GPUS 1
   PERCENT 100
 )

@@ -200,12 +200,19 @@ struct ParquetReaderDictTest : public cudf::test::BaseFixture {};
 TEST_F(ParquetReaderDictTest, FlatStringDictTranscode)
 {
   auto const short_strings = make_low_cardinality_strings();
-  // Append a final row group whose dictionary entries all exceed the 4 KiB parser window.
-  // Each length prefix advances the cursor beyond the window, requiring another refill.
+  // Repeated text fills multiple windows, binary values contain false prefixes, and the
+  // last group has entries larger than an entire window.
+  std::vector<std::string> entries;
+  for (auto const& prefix : {std::string(40, 't'), std::string("binary\0\0", 8)}) {
+    for (int i = 0; i < row_group_size; ++i) {
+      entries.push_back(prefix + std::to_string(i % (row_group_size / 2)));
+    }
+  }
+  auto const mixed        = cudf::test::strings_column_wrapper(entries.begin(), entries.end());
   auto const long_strings = cudf::test::strings_column_wrapper{
-    std::string(4097, 'a'), std::string(8193, 'b'), std::string(12289, 'c')};
+    std::string(70'000, 'a'), std::string(32'769, 'b'), std::string(16'529, 'c')};
   auto const input_col =
-    cudf::concatenate(std::vector<cudf::column_view>{short_strings, long_strings});
+    cudf::concatenate(std::vector<cudf::column_view>{short_strings, mixed, long_strings});
   auto const input_view = input_col->view();
 
   auto const input_tbl = cudf::table_view{{input_view}};

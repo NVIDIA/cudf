@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -41,5 +41,18 @@ def test_filter_non_pointwise(df, engine):
         engine,
         UserWarning,
         match="This filter is not supported for multiple partitions.",
+    ):
+        assert_gpu_result_equal(query, engine=engine)
+
+
+@pytest.mark.parametrize("strategy", ["forward", "zero"])
+def test_filter_fill_null_with_strategy(engine, strategy):
+    df = pl.LazyFrame({"a": [1, 2, None, None, 5, None, None]})
+    query = df.filter(pl.col("a").fill_null(strategy=strategy) > 2)
+    with warns_on_spmd(
+        engine,
+        UserWarning,
+        match="This filter is not supported for multiple partitions.",
+        when=strategy != "zero",
     ):
         assert_gpu_result_equal(query, engine=engine)

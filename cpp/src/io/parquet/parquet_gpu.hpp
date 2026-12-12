@@ -1410,6 +1410,7 @@ void InitEncoderPages(cudf::detail::device_2dspan<EncColumnChunk> chunks,
  * @param[out] error_code Error code set to `PAGE_DATA_OVERRUN` if a page's encoded data exceeds
  * its buffer
  * @param[in] stream CUDA stream to use
+ * @param[in] mr Memory resources used for temporary allocations
  */
 void EncodePages(device_span<EncPage> pages,
                  bool write_v2_headers,
@@ -1417,7 +1418,8 @@ void EncodePages(device_span<EncPage> pages,
                  device_span<device_span<uint8_t>> comp_out,
                  device_span<cudf::io::detail::codec_exec_result> comp_res,
                  kernel_error::pointer error_code,
-                 cuda::stream_ref stream);
+                 cuda::stream_ref stream,
+                 cudf::memory_resources mr);
 
 /**
  * @brief Launches kernel to make the compressed vs uncompressed chunk-level decision

@@ -143,21 +143,23 @@ table_chunk::table_chunk(table_chunk&& other) noexcept
     data_alloc_size_(other.data_alloc_size_),
     make_available_cost_(other.make_available_cost_),
     stream_(other.stream_),
-    is_spillable_(other.is_spillable_)
+    is_spillable_(other.is_spillable_),
+    has_python_table_owner_(std::exchange(other.has_python_table_owner_, false))
 {
 }
 
 table_chunk& table_chunk::operator=(table_chunk&& other) noexcept
 {
   if (this != &other) {
-    owner_               = std::move(other.owner_);
-    table_               = std::move(other.table_);
-    packed_data_         = std::move(other.packed_data_);
-    table_view_          = std::exchange(other.table_view_, std::nullopt);
-    data_alloc_size_     = other.data_alloc_size_;
-    make_available_cost_ = other.make_available_cost_;
-    stream_              = other.stream_;
-    is_spillable_        = other.is_spillable_;
+    owner_                  = std::move(other.owner_);
+    table_                  = std::move(other.table_);
+    packed_data_            = std::move(other.packed_data_);
+    table_view_             = std::exchange(other.table_view_, std::nullopt);
+    data_alloc_size_        = other.data_alloc_size_;
+    make_available_cost_    = other.make_available_cost_;
+    stream_                 = other.stream_;
+    is_spillable_           = other.is_spillable_;
+    has_python_table_owner_ = std::exchange(other.has_python_table_owner_, false);
   }
   return *this;
 }

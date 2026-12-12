@@ -1,8 +1,15 @@
-name: Build staged wheels
+name: Build packages
 
 on:
   workflow_call:
     inputs:
+      package-format:
+        required: true
+        type: string
+      script:
+        default: ""
+        required: false
+        type: string
       matrix_type:
         required: true
         type: string
@@ -26,7 +33,7 @@ on:
         default: "cpu16"
         required: false
         type: string
-      pure-wheel:
+      pure-package:
         default: false
         required: false
         type: boolean
@@ -46,10 +53,12 @@ jobs:
     uses: rapidsai/shared-workflows/.github/workflows/compute-matrix.yaml@main
     with:
       build_type: ${{ inputs.build_type }}
-      matrix_name: wheels-build
+      # Combined Conda builds need the Python matrix for pylibcudf and its bindings.
+      matrix_name: ${{ inputs.package-format == 'conda' && 'conda-python-build' || 'wheels-build' }}
       matrix_type: ${{ inputs.matrix_type }}
       matrix_filter: ${{ inputs.matrix_filter }}
-      pure_wheel: ${{ inputs.pure-wheel }}
+      pure_wheel: ${{ inputs.package-format == 'wheel' && inputs.pure-package }}
+      pure-conda: ${{ inputs.package-format == 'conda' && inputs.pure-package && 'cuda_major' || 'false' }}
   build:
     name: ${{ matrix.CUDA_VER }}, ${{ matrix.PY_VER }}, ${{ matrix.ARCH }}, ${{ matrix.LINUX_VER }}
     needs: compute-matrix
@@ -60,7 +69,7 @@ jobs:
     env:
       RAPIDS_ARTIFACTS_DIR: ${{ github.workspace }}/artifacts
     container:
-      image: rapidsai/ci-wheel:27.02-cuda${{ matrix.CUDA_VER }}-${{ matrix.LINUX_VER }}-py${{ matrix.PY_VER }}
+      image: rapidsai/ci-${{ inputs.package-format }}:27.02-cuda${{ matrix.CUDA_VER }}-${{ matrix.LINUX_VER }}-py${{ matrix.PY_VER }}
       env:
         RAPIDS_BUILD_TYPE: ${{ inputs.build_type }}
         RAPIDS_DATETIME_STRING: ${{ inputs.build-datetime }}
@@ -86,6 +95,7 @@ jobs:
         uses: nv-gha-runners/setup-proxy-cache@eadc57871cde0c92a223d0f486ab669a2360f978 # main
         continue-on-error: true
         with:
+          enable-conda: ${{ inputs.package-format == 'conda' }}
           enable-apt: true
           enable-pip: true
           enable-pypi-anaconda: true
@@ -99,82 +109,93 @@ jobs:
           log-file: ${{ env.RAPIDS_ARTIFACTS_DIR }}/sccache.log
       - name: Restore Cython cache
         id: cython-cache-restore
-        if: inputs.pure-wheel == false
+        if: inputs.package-format == 'wheel' && inputs.pure-package == false
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ github.workspace }}/.cache/cython
           key: cython-v1-${{ runner.os }}-${{ runner.arch }}-cuda${{ matrix.CUDA_VER }}-py${{ matrix.PY_VER }}-${{ hashFiles('dependencies.yaml', 'python/**/*.pyx', 'python/**/*.pxd', 'python/**/CMakeLists.txt', 'python/**/pyproject.toml') }}
           restore-keys: |
             cython-v1-${{ runner.os }}-${{ runner.arch }}-cuda${{ matrix.CUDA_VER }}-py${{ matrix.PY_VER }}-
-      - name: Build staged wheels
-        id: build-wheels
+      - name: Build packages
+        id: build-packages
         run: |
           ulimit -n "$(ulimit -Hn)"
-          if [[ "${INPUTS_PURE_WHEEL}" == "true" ]]; then
-            source ci/build_wheel_noarch.sh
-          else
-            source ci/build_wheel.sh
-          fi
+          source "${INPUTS_SCRIPT}"
         env:
           GH_TOKEN: ${{ github.token }}
-          INPUTS_PURE_WHEEL: ${{ inputs.pure-wheel }}
+          INPUTS_SCRIPT: ${{ inputs.script || format('ci/build_{0}{1}.sh', inputs.package-format, inputs.pure-package && '_noarch' || '') }}
+          # Match the shared Conda jobs until sharded repodata is reliable in CI.
+          CONDA_PLUGINS_USE_SHARDED_REPODATA: false
+          MAMBA_USE_SHARDED_REPODATA: false
+          RATTLER_SHARDED: false
         shell: bash -leo pipefail {0}
       - name: Save Cython cache
         # PRs restore this cache but do not create merge-ref-scoped entries.
-        if: inputs.pure-wheel == false && inputs.build_type != 'pull-request' && steps.cython-cache-restore.outputs.cache-hit != 'true'
+        if: inputs.package-format == 'wheel' && inputs.pure-package == false && inputs.build_type != 'pull-request' && steps.cython-cache-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ github.workspace }}/.cache/cython
           key: ${{ steps.cython-cache-restore.outputs.cache-primary-key }}
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.pure-wheel == false
+      # Conda uploads two channels containing all C++ and Python outputs;
+      # wheels use one artifact per distribution, with libcudf/cudf sharing slots.
+      - name: Upload C++ Conda channel or libcudf wheel
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: inputs.pure-package == false
         with:
           if-no-files-found: error
           compression-level: 0
-          name: ${{ steps.build-wheels.outputs.libcudf_artifact_name }}
-          path: ${{ steps.build-wheels.outputs.libcudf_output_dir }}
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.pure-wheel == false
+          name: ${{ steps.build-packages.outputs.libcudf_artifact_name }}
+          path: ${{ steps.build-packages.outputs.libcudf_output_dir }}
+      - name: Upload libcudf-streaming wheel
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: inputs.package-format == 'wheel' && inputs.pure-package == false
         with:
           if-no-files-found: error
           compression-level: 0
-          name: ${{ steps.build-wheels.outputs.libcudf_streaming_artifact_name }}
-          path: ${{ steps.build-wheels.outputs.libcudf_streaming_output_dir }}
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.pure-wheel == false
+          name: ${{ steps.build-packages.outputs.libcudf_streaming_artifact_name }}
+          path: ${{ steps.build-packages.outputs.libcudf_streaming_output_dir }}
+      - name: Upload pylibcudf wheel
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: inputs.package-format == 'wheel' && inputs.pure-package == false
         with:
           if-no-files-found: error
           compression-level: 0
-          name: ${{ steps.build-wheels.outputs.pylibcudf_artifact_name }}
-          path: ${{ steps.build-wheels.outputs.pylibcudf_output_dir }}
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.pure-wheel
+          name: ${{ steps.build-packages.outputs.pylibcudf_artifact_name }}
+          path: ${{ steps.build-packages.outputs.pylibcudf_output_dir }}
+      - name: Upload Python Conda channel or cudf wheel
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: inputs.package-format == 'conda' || inputs.pure-package
         with:
           if-no-files-found: error
           compression-level: 0
-          name: ${{ steps.build-wheels.outputs.cudf_artifact_name }}
-          path: ${{ steps.build-wheels.outputs.cudf_output_dir }}
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.pure-wheel == false
+          name: ${{ steps.build-packages.outputs.cudf_artifact_name }}
+          path: ${{ steps.build-packages.outputs.cudf_output_dir }}
+      - name: Upload cudf-streaming wheel
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: inputs.package-format == 'wheel' && inputs.pure-package == false
         with:
           if-no-files-found: error
           compression-level: 0
-          name: ${{ steps.build-wheels.outputs.cudf_streaming_artifact_name }}
-          path: ${{ steps.build-wheels.outputs.cudf_streaming_output_dir }}
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.pure-wheel
+          name: ${{ steps.build-packages.outputs.cudf_streaming_artifact_name }}
+          path: ${{ steps.build-packages.outputs.cudf_streaming_output_dir }}
+      - name: Upload dask-cudf wheel
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: inputs.package-format == 'wheel' && inputs.pure-package
         with:
           if-no-files-found: error
           compression-level: 0
-          name: ${{ steps.build-wheels.outputs.dask_cudf_artifact_name }}
-          path: ${{ steps.build-wheels.outputs.dask_cudf_output_dir }}
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.pure-wheel
+          name: ${{ steps.build-packages.outputs.dask_cudf_artifact_name }}
+          path: ${{ steps.build-packages.outputs.dask_cudf_output_dir }}
+      - name: Upload cudf-polars wheel
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: inputs.package-format == 'wheel' && inputs.pure-package
         with:
           if-no-files-found: error
           compression-level: 0
-          name: ${{ steps.build-wheels.outputs.cudf_polars_artifact_name }}
-          path: ${{ steps.build-wheels.outputs.cudf_polars_output_dir }}
-      - name: Upload additional artifacts
+          name: ${{ steps.build-packages.outputs.cudf_polars_artifact_name }}
+          path: ${{ steps.build-packages.outputs.cudf_polars_output_dir }}
+      - name: Upload build logs and diagnostics
+        env:
+          INPUTS_PACKAGE_FORMAT: ${{ inputs.package-format }}
         if: ${{ !cancelled() }}
-        run: rapids-upload-artifacts-dir "cuda${RAPIDS_CUDA_VERSION%%.*}_$(arch)_py${RAPIDS_PY_VERSION//.}"
+        run: rapids-upload-artifacts-dir "${INPUTS_PACKAGE_FORMAT}_cuda${RAPIDS_CUDA_VERSION%%.*}_$(arch)_py${RAPIDS_PY_VERSION//.}"

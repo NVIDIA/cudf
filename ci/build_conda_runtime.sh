@@ -4,5 +4,6 @@
 
 set -euo pipefail
 
+# Python-only PRs need native runtime packages but not C++ tests or benchmarks.
 export BUILD_CPP_TESTS=false
-source "$(dirname "${BASH_SOURCE[0]}")/build_cpp.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/build_conda.sh"

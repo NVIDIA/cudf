@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# shellcheck source=ci/build_parallel.sh
-source ./ci/build_parallel.sh
+# shellcheck source=ci/build_common.sh
+source ./ci/build_common.sh
 
+# Repeated sourcing must not regenerate the version or replace constraints that
+# already record wheels built earlier in the step.
 if [[ "${RAPIDS_WHEEL_COMMON_INITIALIZED:-}" != "true" ]]; then
   source rapids-configure-sccache
   source rapids-datetime-string
@@ -39,8 +41,6 @@ build_wheel() (
 
   cd "${package_dir}" || exit
 
-  sccache --stop-server 2>/dev/null || true
-
   rapids-logger "Building '${package_name}' wheel"
 
   local build_env_dir="/tmp/${package_name}-wheel-build-env"
@@ -69,9 +69,6 @@ build_wheel() (
   rapids-python-build-retry \
     "${rapids_build_args[@]}" \
     .
-
-  sccache --show-adv-stats
-  sccache --stop-server >/dev/null 2>&1 || true
 )
 
 build_package_wheel() {
@@ -96,15 +93,6 @@ build_package_wheel() {
   fi
 }
 
-record_wheel_artifact() {
-  local package_key=$1
-  local package_name=$2
-  {
-    echo "${package_key}_artifact_name=${package_name}"
-    echo "${package_key}_output_dir=${RAPIDS_WHEEL_BLD_OUTPUT_DIR}"
-  } >> "${GITHUB_OUTPUT}"
-}
-
 finalize_package_wheel() {
   local package_key=$1
   local package_dir=$2
@@ -112,19 +100,7 @@ finalize_package_wheel() {
   local artifact_name=$4
 
   ./ci/validate_wheel.sh "${package_dir}" "${RAPIDS_WHEEL_BLD_OUTPUT_DIR}" "${max_wheel_size}"
-  record_wheel_artifact "${package_key}" "${artifact_name}"
-}
-
-check_cython_performance_hints() {
-  local package_name=$1
-  local build_log=$2
-
-  rapids-logger "Checking for Cython performance warnings"
-  if grep -Fq "performance hint:" "${build_log}"; then
-    echo "Cython performance hints found in ${package_name} build:"
-    grep -F "performance hint:" "${build_log}"
-    exit 1
-  fi
+  record_package_artifact "${package_key}" "${RAPIDS_WHEEL_BLD_OUTPUT_DIR}" "${artifact_name}"
 }
 
 build_noarch_wheel() {

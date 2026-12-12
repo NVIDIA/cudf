@@ -201,19 +201,11 @@ std::vector<cudf::io::parquet::FileMetaData> copy_parquet_metadatas(
   return copies;
 }
 
-cudf::io::parquet::experimental::hybrid_scan_multifile_metadata make_multifile_metadata(
-  multifile_inputs const& inputs)
-{
-  auto const footer_spans = std::vector<std::span<uint8_t const>>(inputs.footer_byte_spans.begin(),
-                                                                  inputs.footer_byte_spans.end());
-  return cudf::io::parquet::experimental::hybrid_scan_multifile_metadata{footer_spans};
-}
-
 void setup_page_indexes(cudf::io::parquet::experimental::hybrid_scan_multifile const& reader,
                         multifile_inputs const& inputs)
 {
   auto const page_index_byte_ranges = reader.page_index_byte_ranges();
-  std::vector<cudf::host_span<uint8_t const>> page_index_byte_spans;
+  std::vector<std::span<uint8_t const>> page_index_byte_spans;
   page_index_byte_spans.reserve(page_index_byte_ranges.size());
 
   auto const page_index_buffers =
@@ -221,10 +213,9 @@ void setup_page_indexes(cudf::io::parquet::experimental::hybrid_scan_multifile c
   std::transform(page_index_buffers.begin(),
                  page_index_buffers.end(),
                  std::back_inserter(page_index_byte_spans),
-                 [](auto const& buffer) { return cudf::host_span<uint8_t const>{*buffer}; });
+                 [](auto const& buffer) { return std::span<uint8_t const>{*buffer}; });
 
-  reader.setup_page_indexes(
-    cudf::host_span<cudf::host_span<uint8_t const> const>{page_index_byte_spans});
+  reader.setup_page_indexes(page_index_byte_spans);
 }
 
 std::vector<std::vector<cudf::io::text::byte_range_info>> group_byte_ranges_by_source(

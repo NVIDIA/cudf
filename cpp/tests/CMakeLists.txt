@@ -663,6 +663,7 @@ ConfigureTest(
   strings/combine/concatenate_tests.cpp
   strings/combine/join_list_elements_tests.cpp
   strings/combine/join_strings_tests.cpp
+  strings/compare_tests.cpp
   strings/concatenate_tests.cpp
   strings/contains_tests.cpp
   strings/datetime_tests.cpp

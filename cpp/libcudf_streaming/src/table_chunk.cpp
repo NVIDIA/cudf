@@ -7,8 +7,6 @@
 
 #include <cudf_streaming/table_chunk.hpp>
 
-#include <rmm/mr/per_device_resource.hpp>
-
 #include <rapidsmpf/cuda_stream.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/spill_events.hpp>
@@ -98,7 +96,7 @@ table_chunk::table_chunk(std::unique_ptr<cudf::table> table, cuda::stream_ref st
   RAPIDSMPF_EXPECTS(table_ != nullptr, "table pointer cannot be null", std::invalid_argument);
   table_view_ = table_->view();
   data_alloc_size_[static_cast<std::size_t>(rapidsmpf::MemoryType::DEVICE)] =
-    cudf::packed_size(*table_view_, stream_, rmm::mr::get_current_device_resource_ref());
+    cudf::packed_size(*table_view_, stream_);
   make_available_cost_ = 0;
 }
 
@@ -112,7 +110,7 @@ table_chunk::table_chunk(cudf::table_view table_view,
     is_spillable_{static_cast<bool>(exclusive_view)}
 {
   data_alloc_size_[static_cast<std::size_t>(rapidsmpf::MemoryType::DEVICE)] =
-    cudf::packed_size(table_view, stream_, rmm::mr::get_current_device_resource_ref());
+    cudf::packed_size(table_view, stream_);
   make_available_cost_ = 0;
 }
 
@@ -145,21 +143,23 @@ table_chunk::table_chunk(table_chunk&& other) noexcept
     data_alloc_size_(other.data_alloc_size_),
     make_available_cost_(other.make_available_cost_),
     stream_(other.stream_),
-    is_spillable_(other.is_spillable_)
+    is_spillable_(other.is_spillable_),
+    has_python_table_owner_(std::exchange(other.has_python_table_owner_, false))
 {
 }
 
 table_chunk& table_chunk::operator=(table_chunk&& other) noexcept
 {
   if (this != &other) {
-    owner_               = std::move(other.owner_);
-    table_               = std::move(other.table_);
-    packed_data_         = std::move(other.packed_data_);
-    table_view_          = std::exchange(other.table_view_, std::nullopt);
-    data_alloc_size_     = other.data_alloc_size_;
-    make_available_cost_ = other.make_available_cost_;
-    stream_              = other.stream_;
-    is_spillable_        = other.is_spillable_;
+    owner_                  = std::move(other.owner_);
+    table_                  = std::move(other.table_);
+    packed_data_            = std::move(other.packed_data_);
+    table_view_             = std::exchange(other.table_view_, std::nullopt);
+    data_alloc_size_        = other.data_alloc_size_;
+    make_available_cost_    = other.make_available_cost_;
+    stream_                 = other.stream_;
+    is_spillable_           = other.is_spillable_;
+    has_python_table_owner_ = std::exchange(other.has_python_table_owner_, false);
   }
   return *this;
 }

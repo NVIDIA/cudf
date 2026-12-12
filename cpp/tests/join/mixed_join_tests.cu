@@ -30,6 +30,7 @@
 
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/buffer>
 #include <cuda/iterator>
 #include <thrust/device_vector.h>
 #include <thrust/execution_policy.h>
@@ -52,9 +53,9 @@
 #include <vector>
 
 namespace {
-using PairJoinReturn   = std::pair<std::unique_ptr<rmm::device_uvector<cudf::size_type>>,
-                                   std::unique_ptr<rmm::device_uvector<cudf::size_type>>>;
-using SingleJoinReturn = std::unique_ptr<rmm::device_uvector<cudf::size_type>>;
+using PairJoinReturn   = std::pair<std::unique_ptr<cuda::device_buffer<cudf::size_type>>,
+                                   std::unique_ptr<cuda::device_buffer<cudf::size_type>>>;
+using SingleJoinReturn = std::unique_ptr<cuda::device_buffer<cudf::size_type>>;
 using NullMaskVector   = std::vector<bool>;
 
 template <typename T>
@@ -213,7 +214,7 @@ struct MixedJoinTest : public cudf::test::BaseFixture {
                             PairJoinReturn const& actual_result)
   {
     auto device_results_to_host = [](PairJoinReturn const& result) {
-      // Create column views from device_uvectors
+      // Create column views from device buffers
       auto left_view  = cudf::column_view(cudf::data_type{cudf::type_to_id<cudf::size_type>()},
                                          result.first->size(),
                                          result.first->data(),
@@ -285,20 +286,19 @@ struct MixedJoinPairReturnTest : public MixedJoinTest<T> {
                                              std::size_t{0});
     EXPECT_EQ(actual_total, result_size);
 
-    auto result = this->join(left_equality,
+    auto result       = this->join(left_equality,
                              right_equality,
                              left_conditional,
                              right_conditional,
                              predicate,
                              compare_nulls,
                              jit_predicate);
+    auto const stream = cudf::get_default_stream();
+    auto const left   = cudf::detail::make_std_vector(*result.first, stream);
+    auto const right  = cudf::detail::make_std_vector(*result.second, stream);
     std::vector<std::pair<cudf::size_type, cudf::size_type>> result_pairs;
-    for (size_t i = 0; i < result.first->size(); ++i) {
-      // Note: Not trying to be terribly efficient here since these tests are
-      // small, otherwise a batch copy to host before constructing the tuples
-      // would be important.
-      result_pairs.push_back({result.first->element(i, cudf::get_default_stream()),
-                              result.second->element(i, cudf::get_default_stream())});
+    for (std::size_t i = 0; i < left.size(); ++i) {
+      result_pairs.emplace_back(left[i], right[i]);
     }
     std::sort(result_pairs.begin(), result_pairs.end());
     std::sort(expected_outputs.begin(), expected_outputs.end());
@@ -1471,17 +1471,19 @@ struct MixedFullJoinTest : public MixedJoinPairReturnTest<T> {
              cudf::null_equality compare_nulls = cudf::null_equality::EQUAL,
              std::string const& jit_predicate  = "") override
   {
-    auto result = this->join(left_equality,
+    auto result       = this->join(left_equality,
                              right_equality,
                              left_conditional,
                              right_conditional,
                              predicate,
                              compare_nulls,
                              jit_predicate);
+    auto const stream = cudf::get_default_stream();
+    auto const left   = cudf::detail::make_std_vector(*result.first, stream);
+    auto const right  = cudf::detail::make_std_vector(*result.second, stream);
     std::vector<std::pair<cudf::size_type, cudf::size_type>> result_pairs;
-    for (size_t i = 0; i < result.first->size(); ++i) {
-      result_pairs.push_back({result.first->element(i, cudf::get_default_stream()),
-                              result.second->element(i, cudf::get_default_stream())});
+    for (std::size_t i = 0; i < left.size(); ++i) {
+      result_pairs.emplace_back(left[i], right[i]);
     }
     std::sort(result_pairs.begin(), result_pairs.end());
     std::sort(expected_outputs.begin(), expected_outputs.end());
@@ -1627,13 +1629,7 @@ struct MixedJoinSingleReturnTest : public MixedJoinTest<T> {
   {
     auto result = this->join(
       left_equality, right_equality, left_conditional, right_conditional, predicate, compare_nulls);
-    std::vector<cudf::size_type> resulting_indices;
-    for (size_t i = 0; i < result->size(); ++i) {
-      // Note: Not trying to be terribly efficient here since these tests are
-      // small, otherwise a batch copy to host before constructing the tuples
-      // would be important.
-      resulting_indices.push_back(result->element(i, cudf::get_default_stream()));
-    }
+    auto resulting_indices = cudf::detail::make_std_vector(*result, cudf::get_default_stream());
     std::sort(resulting_indices.begin(), resulting_indices.end());
     std::sort(expected_outputs.begin(), expected_outputs.end());
     EXPECT_TRUE(
@@ -1959,11 +1955,7 @@ TEST_F(MixedLeftSemiAndAntiJoinTest, NullableConditionalWithNonNullableEqualityK
 
     auto const expect_indices = [](SingleJoinReturn const& result,
                                    std::vector<cudf::size_type> const& expected_indices) {
-      std::vector<cudf::size_type> actual_indices;
-      actual_indices.reserve(result->size());
-      for (std::size_t i = 0; i < result->size(); ++i) {
-        actual_indices.push_back(result->element(i, cudf::get_default_stream()));
-      }
+      auto actual_indices = cudf::detail::make_std_vector(*result, cudf::get_default_stream());
       std::sort(actual_indices.begin(), actual_indices.end());
       EXPECT_EQ(actual_indices, expected_indices);
     };

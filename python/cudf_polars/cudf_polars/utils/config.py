@@ -117,7 +117,7 @@ semantics.
 class MaxConcurrentIOTasks:
     """Concurrent IO task defaults for local and remote scan paths."""
 
-    local: int = 2
+    local: int = 4
     remote: int = 8
 
     @staticmethod
@@ -1144,7 +1144,7 @@ class StreamingExecutor:
         ``CUDF_POLARS__EXECUTOR__JOIN_FILTER_PUSHDOWN=1``.
     max_concurrent_io_tasks
         Maximum number of concurrent IO tasks for each scan node. The default
-        uses ``2`` for local paths and ``8`` for scans with remote URIs.
+        uses ``4`` for local paths and ``8`` for scans with remote URIs.
         Passing an ``int`` uses the same value for all scans. Passing a dict
         with ``local`` and/or ``remote`` keys tunes local and remote paths
         separately. Omit the option, or pass ``None``, to use the default

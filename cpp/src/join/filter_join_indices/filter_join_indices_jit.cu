@@ -24,7 +24,6 @@
 #include <cudf/utilities/span.hpp>
 #include <cudf/utilities/traits.hpp>
 
-#include <rmm/device_uvector.hpp>
 #include <rmm/mr/polymorphic_allocator.hpp>
 
 #include <cub/device/device_transform.cuh>
@@ -162,17 +161,17 @@ void launch_join_filter_kernel(kernel const& kernel,
     d_status.value(stream), error_operator_map, "Join filter evaluation", "left row");
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 make_empty_result(cuda::stream_ref stream, cudf::memory_resources mr)
 {
-  return {std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()),
-          std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr())};
+  return {std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()),
+          std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr())};
 }
 
 // Same join semantics handling as the AST version
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 apply_join_semantics(cudf::table_view const& left,
                      cudf::device_span<size_type const> left_indices,
                      cudf::device_span<size_type const> right_indices,
@@ -183,9 +182,10 @@ apply_join_semantics(cudf::table_view const& left,
 {
   cudf::memory_resources mrs{mr};
   auto make_result_vectors = [&](std::size_t size) {
-    return std::pair{
-      std::make_unique<rmm::device_uvector<size_type>>(size, stream, mr.get_output_mr()),
-      std::make_unique<rmm::device_uvector<size_type>>(size, stream, mr.get_output_mr())};
+    return std::pair{std::make_unique<cuda::device_buffer<size_type>>(
+                       stream, mr.get_output_mr(), size, cuda::no_init),
+                     std::make_unique<cuda::device_buffer<size_type>>(
+                       stream, mr.get_output_mr(), size, cuda::no_init)};
   };
 
   auto predicate_results_ptr = predicate_results.data();
@@ -347,8 +347,8 @@ void validate_filter_inputs(cudf::table_view const& left,
 // Evaluates the predicate on every input pair and applies the join semantics. The predicate sees
 // each pair's position in the input maps, and pairs with a `JoinNoMatch` side fail without being
 // evaluated, so a FULL join is the LEFT join of the same maps plus the unmatched right rows.
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 evaluate_join_filter(kernel const& kernel,
                      cudf::table_view const& left,
                      cudf::table_view const& right,
@@ -381,13 +381,13 @@ evaluate_join_filter(kernel const& kernel,
     left.num_rows(),
     right.num_rows(),
     stream,
-    mr.get_temporary_mr());
+    mr);
 }
 
 }  // anonymous namespace
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 filter_join_indices_jit(cudf::table_view const& left,
                         cudf::table_view const& right,
                         cudf::device_span<size_type const> left_indices,
@@ -428,8 +428,8 @@ filter_join_indices_jit(cudf::table_view const& left,
     kernel, left, right, left_indices, right_indices, inputs, {}, join_kind, stream, mr);
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 filter_join_indices_jit(cudf::table_view const& left,
                         cudf::table_view const& right,
                         cudf::device_span<size_type const> left_indices,
@@ -477,8 +477,8 @@ filter_join_indices_jit(cudf::table_view const& left,
 }  // namespace detail
 
 // Public API implementations
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 filter_join_indices_jit(cudf::table_view const& left,
                         cudf::table_view const& right,
                         cudf::device_span<size_type const> left_indices,
@@ -494,8 +494,8 @@ filter_join_indices_jit(cudf::table_view const& left,
     left, right, left_indices, right_indices, predicate, join_kind, extra_inputs, stream, mr);
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 filter_join_indices_jit(cudf::table_view const& left,
                         cudf::table_view const& right,
                         cudf::device_span<size_type const> left_indices,

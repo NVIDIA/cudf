@@ -268,6 +268,72 @@ std::unique_ptr<column> top_k_order(column_view const& col,
     cudf::detail::split(indices->view(), {k}, stream, mr).front(), stream, mr);
 }
 
+std::unique_ptr<column> top_k(column_view const& col,
+                              size_type k,
+                              order topk_order,
+                              null_order null_precedence,
+                              cuda::stream_ref stream,
+                              cudf::memory_resources mr)
+{
+  CUDF_EXPECTS(k >= 0, "k must be non-negative", std::invalid_argument);
+  if (k == 0 || col.is_empty()) { return empty_like(col); }
+  if (k >= col.size()) { return std::make_unique<column>(col, stream, mr); }
+
+  // AFTER = null-as-max (last in ASC, first in DESC); BEFORE = null-as-min (reversed). The fast
+  // path hardcodes nulls-last, so bypass it only when null_precedence would put nulls first.
+  // With no nulls the ordering is irrelevant and the fast path is always correct.
+  auto const nulls_last =
+    (topk_order == order::ASCENDING) == (null_precedence == null_order::AFTER);
+  auto const indices = [&]() -> std::unique_ptr<column> {
+    if (is_fast_path(col) && (nulls_last || col.null_count() == 0)) {
+      return std::make_unique<column>(
+        select_top_k_rows(col, k, topk_order, stream, mr.as_temporary()),
+        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+        0);
+    }
+    auto const temp_mr = mr.get_temporary_mr();
+    return sorted_order<sort_method::STABLE>(col, topk_order, null_precedence, stream, temp_mr);
+  }();
+
+  auto const k_indices = cudf::detail::split(indices->view(), {k}, stream).front();
+
+  auto const dont_check  = out_of_bounds_policy::DONT_CHECK;
+  auto const not_allowed = negative_index_policy::NOT_ALLOWED;
+  auto result =
+    cudf::detail::gather(cudf::table_view({col}), k_indices, dont_check, not_allowed, stream, mr);
+  return std::move(result->release().front());
+}
+
+std::unique_ptr<column> top_k_order(column_view const& col,
+                                    size_type k,
+                                    order topk_order,
+                                    null_order null_precedence,
+                                    cuda::stream_ref stream,
+                                    cudf::memory_resources mr)
+{
+  CUDF_EXPECTS(k >= 0, "k must be non-negative", std::invalid_argument);
+  if (k == 0 || col.is_empty()) { return make_empty_column(cudf::type_to_id<size_type>()); }
+  if (k >= col.size()) {
+    return cudf::detail::sequence(
+      col.size(), numeric_scalar<size_type>(0, true, stream, mr.get_temporary_mr()), stream, mr);
+  }
+
+  // See the comment in the top_k overload above for the nulls_last condition.
+  auto const nulls_last =
+    (topk_order == order::ASCENDING) == (null_precedence == null_order::AFTER);
+  if (is_fast_path(col) && (nulls_last || col.null_count() == 0)) {
+    return std::make_unique<column>(select_top_k_rows(col, k, topk_order, stream, mr),
+                                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                    0);
+  }
+  auto const temp_mr = mr.get_temporary_mr();
+  auto indices =
+    sorted_order<sort_method::STABLE>(col, topk_order, null_precedence, stream, temp_mr);
+
+  return std::make_unique<column>(
+    cudf::detail::split(indices->view(), {k}, stream).front(), stream, mr);
+}
+
 }  // namespace detail
 
 std::unique_ptr<column> top_k(column_view const& col,
@@ -280,6 +346,17 @@ std::unique_ptr<column> top_k(column_view const& col,
   return detail::top_k(col, k, topk_order, stream, mr);
 }
 
+std::unique_ptr<column> top_k(column_view const& col,
+                              size_type k,
+                              order topk_order,
+                              null_order null_precedence,
+                              cuda::stream_ref stream,
+                              cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  return detail::top_k(col, k, topk_order, null_precedence, stream, mr);
+}
+
 std::unique_ptr<column> top_k_order(column_view const& col,
                                     size_type k,
                                     order topk_order,
@@ -288,6 +365,17 @@ std::unique_ptr<column> top_k_order(column_view const& col,
 {
   CUDF_FUNC_RANGE();
   return detail::top_k_order(col, k, topk_order, stream, mr);
+}
+
+std::unique_ptr<column> top_k_order(column_view const& col,
+                                    size_type k,
+                                    order topk_order,
+                                    null_order null_precedence,
+                                    cuda::stream_ref stream,
+                                    cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  return detail::top_k_order(col, k, topk_order, null_precedence, stream, mr);
 }
 
 }  // namespace cudf

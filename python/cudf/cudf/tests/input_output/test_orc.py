@@ -401,8 +401,7 @@ def test_orc_read_skiprows():
             id=f"resume-nonzero-delta-{file_version}-{num_rows}",
             marks=pytest.mark.xfail(
                 file_version == "0.12" and num_rows == 129,
-                reason="RLEv2 split-run fix pending: "
-                "https://github.com/NVIDIA/cudf/pull/25958#discussion_r4894182787",
+                reason="https://github.com/NVIDIA/cudf/issues/26068",
                 strict=True,
                 raises=AssertionError,
             ),

@@ -7338,6 +7338,28 @@ def test_pyarrow_overwrite_matching_basename(tmp_path, flavor, basename):
         }
 
 
+def test_pyarrow_filename_partition_without_matching_fields(tmp_path):
+    import pyarrow.dataset as ds
+
+    old = tmp_path / "part-0.parquet"
+    pd.DataFrame({"v": [0]}, index=pd.RangeIndex(10, 12, 2)).to_parquet(old)
+    original = old.read_bytes()
+    frame = cudf.DataFrame({"v": [1]}, index=cudf.Index([7], name="row"))
+    partitioning = ds.partitioning(
+        pa.schema([("absent", pa.int64())]), flavor="filename"
+    )
+    with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+        frame.to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            index=True,
+            partitioning=partitioning,
+            basename_template="part-{i}.parquet",
+        )
+    assert list(tmp_path.iterdir()) == [old]
+    assert old.read_bytes() == original
+
+
 @pytest.mark.parametrize("directory", ["region=b", "region=missing"])
 def test_pyarrow_overwrite_keeps_unwritten_partition_file(tmp_path, directory):
     location = tmp_path / directory

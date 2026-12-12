@@ -169,17 +169,10 @@ class names_from_expression : public ast::detail::expression_transformer {
   [[nodiscard]] std::vector<std::string> to_vector() &&;
 
  private:
-  /**
-   * @brief Returns the file's first column path that matches `name` ignoring case, or `name` if
-   * case-insensitive matching is disabled or no path matches
-   */
-  [[nodiscard]] std::string resolve_column_name(std::string const& name) const;
-
   std::unordered_map<cudf::size_type, std::string> _column_indices_to_names;
   std::unordered_set<std::string> _column_names;
-  column_path_set _skip_names;
-  std::vector<std::string> _file_column_paths;
-  bool _column_indices_to_file_names = true;
+  std::unordered_set<std::string> _skip_names;
+  column_path_resolver _resolver;
 };
 
 /**
@@ -192,6 +185,7 @@ class parquet_filter_normalizer : public ast::detail::expression_transformer {
 
   parquet_filter_normalizer(std::optional<std::reference_wrapper<ast::expression const>> expr,
                             table_metadata const& metadata,
+                            std::span<SchemaElement const> schema_tree,
                             bool case_sensitive_names);
 
   /**
@@ -253,7 +247,15 @@ class parquet_filter_normalizer : public ast::detail::expression_transformer {
   [[nodiscard]] std::reference_wrapper<ast::expression const> negate(
     ast::expression const& operand);
 
-  column_path_map<size_type> _column_name_to_index;
+  /**
+   * @brief Maps the names of the selected columns to their indices
+   */
+  void set_column_names(table_metadata const& metadata,
+                        std::span<SchemaElement const> schema_tree,
+                        bool case_sensitive_names);
+
+  std::unordered_map<std::string, size_type> _column_name_to_index;
+  std::optional<column_path_resolver> _resolver;
   std::optional<std::reference_wrapper<ast::expression const>> _converted_expr;
   // Using std::list or std::deque to avoid reference invalidation
   std::list<ast::column_reference> _col_ref;
@@ -510,7 +512,7 @@ class equality_literals_collector : public parquet_expression_simplifier {
 };
 
 /**
- * @brief Maps indices of (all or selected) columns to their names
+ * @brief Maps indices of (all or selected) columns to their names in the schema
  *
  * @param options Parquet reader options
  * @param schema_tree Parquet schema tree
@@ -518,9 +520,7 @@ class equality_literals_collector : public parquet_expression_simplifier {
  * @return Map of column indices to their names
  */
 [[nodiscard]] std::unordered_map<cudf::size_type, std::string> map_column_indices_to_names(
-  cudf::io::parquet_reader_options const& options,
-  std::span<SchemaElement const> schema_tree,
-  bool case_sensitive_names);
+  cudf::io::parquet_reader_options const& options, std::span<SchemaElement const> schema_tree);
 
 /**
  * @brief Get the column names in expression object

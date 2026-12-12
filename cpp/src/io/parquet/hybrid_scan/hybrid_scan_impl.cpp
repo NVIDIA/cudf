@@ -283,8 +283,6 @@ void hybrid_scan_reader_impl::select_columns(read_columns_mode columns_mode,
   } else if (columns_mode == read_columns_mode::FILTER_COLUMNS) {
     // Must not ignore missing filter columns
     selection_options.ignore_missing_columns = false;
-    // Filter column names are the file's exact names, so match them case-sensitively
-    selection_options.case_sensitive_names = true;
 
     _filter_columns_names = cudf::io::parquet::detail::get_column_names_in_expression(
       options.get_filter(), {}, options, _extended_metadata->get_schema_tree());

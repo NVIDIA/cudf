@@ -673,8 +673,8 @@ reader_impl::reader_impl(std::size_t chunk_read_limit,
   // Save the normalized output filter for `preprocess_file()` and `finalize_output()`.
   table_metadata metadata;
   populate_metadata(metadata);
-  _expr_conv =
-    parquet_filter_normalizer(options.get_filter(), metadata, _options.case_sensitive_names);
+  _expr_conv = parquet_filter_normalizer(
+    options.get_filter(), metadata, _metadata->get_schema_tree(), _options.case_sensitive_names);
 }
 
 void reader_impl::prepare_data(read_mode mode)
@@ -923,7 +923,15 @@ std::optional<std::vector<std::string>> reader_impl::get_column_projection(
   auto const has_column_indices   = options.get_column_indices().has_value();
   auto const has_column_field_ids = options.get_column_field_ids().has_value();
 
-  if (has_column_names) { return options.get_column_names(); }
+  if (has_column_names) {
+    // Resolve the column names to the column paths in the schema
+    auto const resolver =
+      column_path_resolver(_metadata->get_schema_tree(), options.is_enabled_case_sensitive_names());
+    auto col_names = options.get_column_names().value();
+    std::ranges::transform(
+      col_names, col_names.begin(), [&](auto const& name) { return resolver.resolve(name); });
+    return std::make_optional(std::move(col_names));
+  }
 
   if (has_column_indices) {
     std::vector<std::string> col_names;

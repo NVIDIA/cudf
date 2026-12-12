@@ -8341,6 +8341,23 @@ TEST_F(ParquetReaderTest, CaseInsensitiveColumnIndexSelection)
     return cudf::io::read_parquet(read_opts);
   };
 
+  // Filter `a == 3` by name
+  auto const col_ref   = cudf::ast::column_name_reference("a");
+  auto scalar          = cudf::numeric_scalar<int32_t>(3);
+  auto const literal   = cudf::ast::literal(scalar);
+  auto const filter    = cudf::ast::operation(cudf::ast::ast_operator::EQUAL, col_ref, literal);
+  auto const predicate = cudf::test::fixed_width_column_wrapper<bool>{0, 0, 1, 0, 0}.release();
+  auto const expected  = cudf::apply_retention_mask(tbl, predicate->view());
+  auto const read_indices_with_filter = [&](std::vector<cudf::size_type> const& indices) {
+    auto const read_opts =
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+        .case_sensitive_names(false)
+        .column_indices(indices)
+        .filter(filter)
+        .build();
+    return cudf::io::read_parquet(read_opts);
+  };
+
   {
     auto const result = read_indices({1});
     ASSERT_EQ(result.tbl->num_columns(), 1);
@@ -8355,6 +8372,64 @@ TEST_F(ParquetReaderTest, CaseInsensitiveColumnIndexSelection)
     EXPECT_EQ(result.metadata.schema_info[1].name, "a");
     CUDF_TEST_EXPECT_TABLES_EQUAL(result.tbl->view(), tbl.select({1, 0}));
   }
+
+  // The filter column `a` is read although `A` is selected
+  {
+    auto const result = read_indices_with_filter({1});
+    ASSERT_EQ(result.tbl->num_columns(), 1);
+    EXPECT_EQ(result.metadata.schema_info[0].name, "A");
+    CUDF_TEST_EXPECT_TABLES_EQUAL(result.tbl->view(), expected->select({1}));
+  }
+
+  // The filter binds to `a` although `A` comes first in the output
+  {
+    auto const result = read_indices_with_filter({1, 0});
+    CUDF_TEST_EXPECT_TABLES_EQUAL(result.tbl->view(), expected->select({1, 0}));
+  }
+}
+
+TEST_F(ParquetReaderTest, CaseInsensitiveMismatchedSchemasColumnSelection)
+{
+  auto const read_column = [](std::vector<std::string> const& filepaths, std::string const& name) {
+    auto const options = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepaths})
+                           .allow_mismatched_pq_schemas(true)
+                           .case_sensitive_names(false)
+                           .column_names({name})
+                           .build();
+    return cudf::io::read_parquet(options);
+  };
+
+  auto const col0 = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2};
+  auto const col1 = cudf::test::fixed_width_column_wrapper<int32_t>{10, 20};
+  auto const col2 = cudf::test::fixed_width_column_wrapper<int32_t>{30, 40};
+  auto const col3 = cudf::test::fixed_width_column_wrapper<int32_t>{3, 4};
+
+  auto const both_path0 = write_parquet_temp_file(
+    cudf::table_view{{col0, col1}}, "CaseInsensitiveMismatchedBoth0.parquet", {"A", "a"});
+  auto const both_path1 = write_parquet_temp_file(
+    cudf::table_view{{col2, col3}}, "CaseInsensitiveMismatchedBoth1.parquet", {"a", "A"});
+  auto const lower_path = write_parquet_temp_file(
+    cudf::table_view{{col2}}, "CaseInsensitiveMismatchedLower.parquet", {"a"});
+  auto const upper_path = write_parquet_temp_file(
+    cudf::table_view{{col0}}, "CaseInsensitiveMismatchedUpper.parquet", {"A"});
+
+  // `A` is read from both sources
+  {
+    auto const result   = read_column({both_path0, both_path1}, "A");
+    auto const expected = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2, 3, 4};
+    EXPECT_EQ(result.metadata.schema_info[0].name, "A");
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(result.tbl->view().column(0), expected);
+  }
+
+  // `A` matches `a` in the other source ignoring case
+  {
+    auto const result   = read_column({upper_path, lower_path}, "A");
+    auto const expected = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2, 30, 40};
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(result.tbl->view().column(0), expected);
+  }
+
+  // `A` matches `a` in the other source ignoring case, but so does the first source's `a`
+  EXPECT_THROW(std::ignore = read_column({both_path0, lower_path}, "A"), std::invalid_argument);
 }
 
 template <typename T>

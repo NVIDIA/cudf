@@ -174,6 +174,25 @@ bool column_path_equal::operator()(std::string_view lhs, std::string_view rhs) c
   return are_column_paths_equal(lhs, rhs, case_sensitive_names);
 }
 
+column_path_resolver::column_path_resolver(std::span<SchemaElement const> schema_tree,
+                                           bool case_sensitive_names)
+{
+  if (case_sensitive_names) { return; }
+  _paths.emplace(make_column_path_map<std::string>(case_sensitive_names, schema_tree.size()));
+  // The schema tree is in depth-first order, so the first matching path is kept
+  for (int schema_idx = 1; std::cmp_less(schema_idx, schema_tree.size()); ++schema_idx) {
+    auto path = column_path_from_index(schema_tree, schema_idx);
+    _paths->try_emplace(path, path);
+  }
+}
+
+std::string column_path_resolver::resolve(std::string const& path) const
+{
+  if (not _paths.has_value()) { return path; }
+  auto const path_iter = _paths->find(path);
+  return path_iter != _paths->end() ? path_iter->second : path;
+}
+
 column_path_set make_column_path_set(bool case_sensitive_names, std::size_t bucket_hint)
 {
   return column_path_set(

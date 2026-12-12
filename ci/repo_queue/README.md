@@ -456,14 +456,18 @@ The workflow does not label or assign the issue. A manual rerun can send
 another preview.
 
 The workflow reuses the tracking bot token and the Project GitHub token.
-The latter needs to be able to read the component codeowner rosters. If a
-roster lookup fails, the DM explains the lookup failure and uses triage duty.
+The Project token reads the component codeowner rosters and other repository
+data. The built-in workflow token supplies read-only PR search because GitHub
+rejects repository-scoped searches made with the Project token. Local runs use
+their existing GitHub CLI authentication for both. If a roster lookup fails,
+the DM explains the lookup failure and uses triage duty.
 
 When an evidence lookup fails in an issue-open run, the workflow logs the
-lookup stage and a fixed failure category, plus the GitHub core and search
-quota counters. It does not log queries, responses, or credentials. For a
-read-only check using the same Actions credential, manually run the issue
-triage workflow from the default branch. Leave the optional issue number blank
+lookup stage and a fixed failure category, plus the core quota for the Project
+token and the search quota for the workflow token. It does not log queries,
+responses, or credentials. For a read-only check using the same credentials,
+manually run the issue triage workflow from the default branch. Leave the
+optional issue number blank
 for quotas only, or use an open issue number to check its lookups too. The
 manual check does not load the Slack token or send a DM. Quota reset times
 are Unix timestamps.

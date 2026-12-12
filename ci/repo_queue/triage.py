@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -549,6 +550,8 @@ def main():
     if args.probe_issue is not None and not args.diagnostics:
         parser.error("--probe-issue requires --diagnostics")
     github = GitHub()
+    search_token = os.environ.get("TRIAGE_SEARCH_TOKEN")
+    search_github = GitHub(token=search_token) if search_token else github
     if args.diagnostics:
         if args.output or args.review_report:
             parser.error(
@@ -556,7 +559,7 @@ def main():
             )
         if args.probe_issue is not None and args.probe_issue < 1:
             parser.error("--probe-issue must be a positive issue number")
-        if not log_quota(github):
+        if not log_quota(github, search_github=search_github):
             raise SystemExit(1)
         if args.probe_issue is None:
             return
@@ -641,7 +644,9 @@ def main():
                     participants["reviewer"].add(user["login"].casefold())
             yield number, participants
 
-    routing_evidence = RoutingEvidence(github, repository)
+    routing_evidence = RoutingEvidence(
+        github, repository, search_github=search_github
+    )
     proposals = []
     for number in numbers:
         try:
@@ -666,7 +671,7 @@ def main():
         proposals.append({**proposal, "title": issue.get("title", "")})
     if args.diagnostics or (args.event and routing_evidence.failures):
         routing_evidence.log_diagnostics()
-        log_quota(github)
+        log_quota(github, search_github=search_github)
     if args.diagnostics:
         return
     if args.event:

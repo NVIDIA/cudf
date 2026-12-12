@@ -78,15 +78,23 @@ def failure_category(error):
     return "api_error"
 
 
-def log_quota(github):
+def log_quota(github, *, search_github=None):
     try:
         resources = github.get("rate_limit", timeout=10)["resources"]
+        search_resources = resources
+        if search_github is not None and search_github is not github:
+            search_resources = search_github.get("rate_limit", timeout=10)[
+                "resources"
+            ]
         quota = {
             name: {
-                field: int(resources[name][field])
+                field: int(bucket[field])
                 for field in ("limit", "remaining", "used", "reset")
             }
-            for name in ("core", "search")
+            for name, bucket in (
+                ("core", resources["core"]),
+                ("search", search_resources["search"]),
+            )
         }
     except (
         KeyError,
@@ -102,8 +110,12 @@ def log_quota(github):
 
 
 class RoutingEvidence:
-    def __init__(self, github, repository):
+    def __init__(self, github, repository, *, search_github=None):
         self.github = github
+        # The Project credential can read rosters but GitHub rejects its repo-scoped searches.
+        self.search_github = (
+            search_github if search_github is not None else github
+        )
         self.repository = repository
         self.root = f"repos/{repository}"
         self.cache = {}
@@ -113,8 +125,9 @@ class RoutingEvidence:
     def get(self, endpoint, stage):
         if endpoint not in self.cache:
             self.attempts[stage] += 1
+            github = self.search_github if stage == "search" else self.github
             try:
-                self.cache[endpoint] = self.github.get(endpoint, timeout=6)
+                self.cache[endpoint] = github.get(endpoint, timeout=6)
             except (
                 RuntimeError,
                 TimeoutExpired,

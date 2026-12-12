@@ -31,6 +31,7 @@
 #include <cuda/std/cmath>
 #include <cuda/std/iterator>
 #include <cuda/std/limits>
+#include <cuda/std/type_traits>
 #include <cuda/stream>
 #include <thrust/copy.h>
 #include <thrust/equal.h>
@@ -389,53 +390,22 @@ class corresponding_rows_unequal {
   DeviceComparator comp;
 };
 
-//! @cond Doxygen_Suppress
-/** @brief Shared implementation of float_distance; U must be the unsigned type of F's width. */
-template <typename F, typename U>
-__device__ U float_distance_impl(F x, F y)
-{
-  static_assert(sizeof(F) == sizeof(U));
-  static_assert(std::is_floating_point_v<F>);
-  static_assert(std::is_unsigned_v<U>);
-  using uint_t               = U;
-  constexpr uint_t sign_mask = uint_t{1} << (sizeof(F) * 8 - 1);
-
-  if (cuda::std::isnan(x) || cuda::std::isnan(y)) {
-    return cuda::std::numeric_limits<uint_t>::max();
-  }
-
-  uint_t const ux = cuda::std::bit_cast<uint_t>(x);
-  uint_t const uy = cuda::std::bit_cast<uint_t>(y);
-
-  bool const x_neg = (ux & sign_mask) != 0;
-  bool const y_neg = (uy & sign_mask) != 0;
-
-  if (x_neg == y_neg) { return ux > uy ? ux - uy : uy - ux; }
-
-  // opposite signs: distance is the sum of each value's distance from zero
-  uint_t const mag_x = ux & ~sign_mask;
-  uint_t const mag_y = uy & ~sign_mask;
-
-  return mag_x + mag_y;
-}
-//! @endcond
-
 /**
- * @brief Number of representable values between two floats.
+ * @brief Number of representable steps between two non-NaN floating-point values.
  *
- * Counts steps in the IEEE 754 ordering, so the result is the number of `nextafter` calls
- * needed to reach `y` from `x`. `+0` and `-0` are 0 apart; `inf` is 1 past `max()`. Returns
- * `numeric_limits<uint32_t>::max()` if either input is NaN.
+ * Signed zeros are zero steps apart; infinity is one step beyond the largest finite value.
  */
-__device__ uint32_t float_distance(float x, float y)
+template <typename T>
+__device__ auto float_distance(T x, T y)
 {
-  return float_distance_impl<float, uint32_t>(x, y);
-}
+  using uint_t = cuda::std::conditional_t<sizeof(T) == sizeof(float), uint32_t, uint64_t>;
+  constexpr uint_t sign_mask = uint_t{1} << (sizeof(T) * 8 - 1);
+  auto const ux              = cuda::std::bit_cast<uint_t>(x);
+  auto const uy              = cuda::std::bit_cast<uint_t>(y);
 
-/** @copydoc float_distance(float, float) */
-__device__ uint64_t float_distance(double x, double y)
-{
-  return float_distance_impl<double, uint64_t>(x, y);
+  if ((ux & sign_mask) == (uy & sign_mask)) { return ux > uy ? ux - uy : uy - ux; }
+  // Clearing the sign bit gives the distance from zero in the IEEE representation.
+  return (ux & ~sign_mask) + (uy & ~sign_mask);
 }
 
 template <typename DeviceComparator>

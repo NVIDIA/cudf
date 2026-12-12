@@ -31,11 +31,10 @@
 #include <utility>
 #include <vector>
 
-// Both comparisons pit two independently reduced results against each other. Over 3000 repeats the
-// per-run maximum distance was 6 ULPs (about 40% of runs exceed the default of 4).
+namespace {
+// Independent reductions can accumulate different rounding errors.
 constexpr cudf::size_type percentile_approx_fp_ulps = 12;
 
-namespace {
 struct percentile_approx_dispatch {
   template <typename T, typename Func>
   std::unique_ptr<cudf::column> operator()(Func op,

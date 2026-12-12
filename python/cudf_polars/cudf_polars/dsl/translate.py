@@ -25,7 +25,7 @@ from cudf_polars.containers import DataType
 from cudf_polars.containers.datatype import _contains_dtype
 from cudf_polars.dsl import expr, ir
 from cudf_polars.dsl.expressions.base import ExecutionContext
-from cudf_polars.dsl.expressions.rolling import grouped_cumulative_expr
+from cudf_polars.dsl.expressions.rolling import OrderedRank, grouped_cumulative_expr
 from cudf_polars.dsl.to_ast import insert_colrefs, split_join_predicate
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.dsl.utils.aggregations import decompose_single_agg
@@ -1442,6 +1442,157 @@ def _(
         translator._list_literals_as_elements = previous
 
 
+def _sql_rank_method(
+    value: expr.Expr, keys: Sequence[expr.Expr]
+) -> plc.aggregation.RankMethod | None:
+    """Recognize Polars' first-peer scan for RANK and DENSE_RANK."""
+    op = plc.binaryop.BinaryOperator
+    method = plc.aggregation.RankMethod
+    index: expr.Expr | None
+    match value:
+        case expr.UnaryFunction(
+            name="cum_max",
+            options=(False,),
+            children=(
+                expr.Ternary(
+                    children=(
+                        predicate,
+                        expr.BinOp(
+                            op=op.ADD, children=(row_number, expr.Literal(value=1))
+                        ),
+                        expr.Literal(value=0),
+                    )
+                ),
+            ),
+        ):
+            rank_method, index = method.MIN, row_number
+        case expr.UnaryFunction(
+            name="cum_sum",
+            options=(False,),
+            children=(expr.Cast(children=(predicate,)),),
+        ):
+            rank_method, index = method.DENSE, None
+        case _:
+            return None
+
+    for key in reversed(keys):
+        match predicate:
+            case expr.BinOp(
+                op=op.NULL_LOGICAL_OR,
+                children=(
+                    previous,
+                    expr.BinOp(
+                        op=op.NULL_NOT_EQUALS,
+                        children=(
+                            current,
+                            expr.UnaryFunction(
+                                name="shift",
+                                children=(unshifted, expr.Literal(value=1)),
+                            ),
+                        ),
+                    ),
+                ),
+            ) if current == key == unshifted:
+                predicate = previous
+            case _:
+                return None
+    match predicate:
+        case expr.BinOp(
+            op=op.EQUAL,
+            children=(
+                expr.IntRange(step=1, children=(expr.Literal(value=0), stop)) as rows,
+                expr.Literal(value=0),
+            ),
+        ) if rows.dtype.id() == plc.TypeId.INT64 and (index is None or rows == index):
+            while isinstance(stop, expr.Cast) and stop.dtype.id() in {
+                plc.TypeId.INT64,
+                plc.TypeId.UINT64,
+                plc.TypeId.UINT32,
+            }:
+                (stop,) = stop.children
+            if isinstance(stop, expr.Len):
+                return rank_method
+    return None
+
+
+def _translate_ordered_sql_rank(
+    node: plrs._expr_nodes.Window,
+    translator: Translator,
+    dtype: DataType,
+    schema: Schema,
+) -> expr.GroupedWindow | None:
+    # Match the peer test against the actual order keys. A window over a
+    # different ordering or a different predicate cannot use the rank scan.
+    if (
+        node.order_by is None
+        or not node.partition_by
+        or node.options.kind != "groups_to_rows"
+        or getattr(node, "order_by_descending", False)
+        or getattr(node, "order_by_nulls_last", False)
+        or dtype.polars_type != pl.Int64()
+        or translator._expr_context != ExecutionContext.FRAME
+    ):
+        return None
+    function = translator.visitor.view_expression(node.function)
+    if not isinstance(
+        function, plrs._expr_nodes.Function
+    ) or function.function_data not in (
+        ("cum_max", False),
+        ("cum_sum", False),
+    ):
+        return None
+    (body,) = function.input
+    if not isinstance(
+        translator.visitor.view_expression(body),
+        (plrs._expr_nodes.Ternary, plrs._expr_nodes.Cast),
+    ):
+        return None
+    # Polars 2.2 exposes the keys and sort flags of this synthetic row encoding.
+    order = translator.visitor.view_expression(node.order_by)
+    if (
+        not isinstance(order, plrs._expr_nodes.Function)
+        or order.function_data[0] != "row_encode_ordered"
+        or len(order.input) < 2
+    ):
+        return None
+    _, descending, nulls_last, _, encode_nulls, propagate_nulls = order.function_data
+    if (
+        encode_nulls is not None
+        or propagate_nulls
+        or descending is None
+        or nulls_last is None
+        or len(descending) != len(order.input)
+        or len(nulls_last) != len(order.input)
+    ):
+        return None
+    keys = [translator.translate_expr(n=n, schema=schema) for n in order.input]
+    if any(
+        not key.all_pointwise()
+        or key.dtype.id() in {plc.TypeId.LIST, plc.TypeId.STRUCT}
+        or any(isinstance(e, expr.LiteralColumn) for e in traversal([key]))
+        for key in keys
+    ):
+        return None
+    value = translator.translate_expr(n=node.function, schema=schema)
+    if (method := _sql_rank_method(value, keys)) is None:
+        return None
+    partition = [
+        translator.translate_expr(n=n, schema=schema) for n in node.partition_by
+    ]
+    name_gen = translator._internal_name_gen or unique_names(schema)
+    name = next(name_gen)
+    rank = OrderedRank(dtype, method, tuple(descending), tuple(nulls_last), *keys)
+    return expr.GroupedWindow(
+        dtype,
+        ("groups_to_rows", False, False, False),
+        [expr.NamedExpr(name, rank)],
+        expr.NamedExpr(name, expr.Col(dtype, name)),
+        len(partition),
+        *partition,
+        *keys,
+    )
+
+
 def _translate_function(
     node: plrs._expr_nodes.Function,
     translator: Translator,
@@ -1619,6 +1770,15 @@ def _translate_function(
             options,
             *(translator.translate_expr(n=n, schema=schema) for n in node.input),
         )
+    # Polars exports the enum value but does not register RangeFunction in _expr_nodes.
+    elif type(name).__name__ == "RangeFunction" and name == type(name).IntRange:
+        if translator._expr_context != ExecutionContext.FRAME:
+            raise NotImplementedError("int_range is only supported in frame context")
+        step, _ = options
+        start, stop = (
+            translator.translate_expr(n=n, schema=schema) for n in node.input
+        )
+        return expr.IntRange(dtype, step, start, stop)
     elif isinstance(name, plrs._expr_nodes.RollingFunction):
         window_size, min_periods, weights, center, fn_params = options
         if weights is not None:
@@ -1822,6 +1982,12 @@ def _(
     dtype: DataType,
     schema: Schema,
 ) -> expr.Expr:
+    if (
+        isinstance(node.options, plrs._expr_nodes.WindowMapping)
+        and (rank := _translate_ordered_sql_rank(node, translator, dtype, schema))
+        is not None
+    ):
+        return rank
     if isinstance(
         node.options, plrs._expr_nodes.RollingGroupOptions
     ):  # pragma: no cover; polars uses AExpr::Rolling now

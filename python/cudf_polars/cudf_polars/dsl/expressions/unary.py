@@ -816,7 +816,7 @@ class UnaryFunction(Expr):
             column = self.children[0].evaluate(df, context=context)
             obj = column.obj
             if column.dtype != self.dtype:
-                obj = plc.unary.bit_cast(obj, self.dtype.plc_type, stream=df.stream)
+                obj = plc.unary.bit_cast(obj, self.dtype.plc_type)
             return Column(
                 obj,
                 dtype=self.dtype,

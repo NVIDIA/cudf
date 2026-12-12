@@ -6891,6 +6891,19 @@ def test_pyarrow_range_appends_after_omitting_index(
         for low_memory in (False, True):
             with cudf.option_context("io.parquet.low_memory", low_memory):
                 actual = cudf.read_parquet(files[::order])
+                for selection, rows in (
+                    ({}, 6),
+                    ({"skip_rows": 1, "nrows": 3}, 3),
+                    ({"skip_rows": 7}, 0),
+                    ({"row_groups": [[0], [], [0]]}, 4),
+                ):
+                    projected = cudf.read_parquet(
+                        files[::order], columns=[], **selection
+                    )
+                    assert projected.shape == (rows, 0)
+                    pd.testing.assert_index_equal(
+                        projected.index.to_pandas(), pd.RangeIndex(rows)
+                    )
             pd.testing.assert_frame_equal(actual.to_pandas(), combined)
 
 

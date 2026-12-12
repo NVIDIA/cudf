@@ -1514,7 +1514,7 @@ def _read_parquet(
                     "child_names": child_names,
                 },
             )
-            df = _process_metadata(
+            return _process_metadata(
                 df,
                 column_names,
                 per_file_user_data,
@@ -1527,18 +1527,6 @@ def _read_parquet(
                 nrows=nrows,
                 skip_rows=skip_rows,
             )
-            if (
-                empty_columns
-                and PYARROW_GE_26
-                and filters is None
-                and len(df.index) == 0
-            ):
-                df.index = RangeIndex(
-                    _num_rows(
-                        filepaths_or_buffers, row_groups, skip_rows, nrows
-                    )
-                )
-            return df
         else:
             options = (
                 plc.io.parquet.ParquetReaderOptions.builder(
@@ -1563,7 +1551,7 @@ def _read_parquet(
 
             tbl_w_meta = plc.io.parquet.read_parquet(options)
             df = DataFrame.from_pylibcudf(tbl_w_meta)
-            df = _process_metadata(
+            return _process_metadata(
                 df,
                 tbl_w_meta.column_names(include_children=False),
                 tbl_w_meta.per_file_user_data,
@@ -1576,18 +1564,6 @@ def _read_parquet(
                 nrows=nrows,
                 skip_rows=skip_rows,
             )
-            if (
-                empty_columns
-                and PYARROW_GE_26
-                and filters is None
-                and len(df.index) == 0
-            ):
-                df.index = RangeIndex(
-                    _num_rows(
-                        filepaths_or_buffers, row_groups, skip_rows, nrows
-                    )
-                )
-            return df
     else:
         if (
             isinstance(filepaths_or_buffers, list)
@@ -3400,6 +3376,22 @@ def _process_metadata(
             ):
                 df._data[col] = df._data[col].astype(np.dtype("object"))
 
+    fragment_scopes = (
+        [
+            metadata.get(_RANGE_INDEX_SCOPE) == b"fragment"
+            for metadata in per_file_user_data
+        ]
+        if range_descriptors
+        else []
+    )
+    # Older Arrow releases return zero rows for an empty projection unless
+    # the cuDF fragment marker identifies a dataset with known row counts.
+    recover_empty_rows = (
+        empty_columns
+        and not filtered
+        and (PYARROW_GE_26 or (use_pandas_metadata and any(fragment_scopes)))
+    )
+
     # A dataset with both range descriptors and an omitted index uses
     # positional labels. No physical index column exists to project.
     if (
@@ -3416,19 +3408,10 @@ def _process_metadata(
             if filtered:
                 return df
 
-            file_ranges = None
-            fragment_scopes = [
-                metadata.get(_RANGE_INDEX_SCOPE) == b"fragment"
-                for metadata in per_file_user_data
-            ]
-            # cuDF records fragment-local ranges explicitly. Older Arrow
-            # readers otherwise return zero rows for an empty projection.
-            if (
-                empty_columns
-                and not PYARROW_GE_26
-                and not (use_pandas_metadata and any(fragment_scopes))
-            ):
+            if empty_columns and not recover_empty_rows:
                 return df
+
+            file_ranges = None
             combine_ranges = use_pandas_metadata and (
                 len(per_file_user_data) > 1 or any(fragment_scopes)
             )
@@ -3536,6 +3519,11 @@ def _process_metadata(
         else:
             if use_pandas_metadata:
                 df.index.names = index_col
+
+    if recover_empty_rows and len(df.index) == 0:
+        df.index = RangeIndex(
+            _num_rows(filepaths_or_buffers, row_groups, skip_rows, nrows)
+        )
 
     if df._num_columns == 0 and column_index_type is not None:
         df._data.label_dtype = column_index_type

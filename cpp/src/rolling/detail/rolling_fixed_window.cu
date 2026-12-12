@@ -33,16 +33,20 @@ std::unique_ptr<column> rolling_window(column_view const& input,
   CUDF_EXPECTS((default_outputs.is_empty() || default_outputs.size() == input.size()),
                "Defaults column must be either empty or have as many rows as the input column.");
 
-  CUDF_EXPECTS(-(preceding_window - 1) <= following_window,
-               "Preceding window bounds must precede the following window bounds.");
-
   namespace utils = cudf::detail::rolling;
   auto groups     = utils::ungrouped{input.size()};
   auto preceding =
     utils::make_clamped_window_iterator<utils::direction::PRECEDING>(preceding_window, groups);
   auto following =
     utils::make_clamped_window_iterator<utils::direction::FOLLOWING>(following_window, groups);
-  return cudf::detail::rolling_window(
-    input, default_outputs, preceding, following, min_periods, agg, stream, mr);
+  return cudf::detail::rolling_window(input,
+                                      default_outputs,
+                                      preceding,
+                                      preceding + input.size(),
+                                      following,
+                                      min_periods,
+                                      agg,
+                                      stream,
+                                      mr);
 }
 }  // namespace cudf::detail

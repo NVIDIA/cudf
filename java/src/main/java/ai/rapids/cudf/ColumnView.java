@@ -2162,6 +2162,15 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * // result = [9, 16, 17, 21, 14], DType = INT64
    * }</pre>
    *
+   * Windows may also be given per row as columns of absolute row indices (see
+   * {@link WindowOptions.Builder#window(ColumnVector, ColumnVector)}); the same result as above
+   * is obtained with:
+   * <pre>{@code
+   * ColumnVector start = ColumnVector.fromInts(0, 0, 1, 2, 3);
+   * ColumnVector end   = ColumnVector.fromInts(2, 3, 4, 5, 5);
+   * WindowOptions options = WindowOptions.builder().minPeriods(2).window(start, end).build();
+   * }</pre>
+   *
    * @param op the operation to perform.
    * @param options various window function arguments.
    * @return Column containing aggregate function result.

@@ -31,11 +31,35 @@
 using ints_column      = cudf::test::fixed_width_column_wrapper<int32_t>;
 using size_type_column = cudf::test::fixed_width_column_wrapper<cudf::size_type>;
 
+/**
+ * @brief Convert window extents relative to the current row into absolute row indices.
+ *
+ * The expectations in this file are written relative to the current row `i` (`preceding` counts
+ * the current row). `make_range_windows` returns the absolute half-open window
+ * `[i - preceding + 1, i + following + 1)`.
+ */
+std::pair<size_type_column, size_type_column> relative_to_absolute(
+  cudf::column_view const& preceding, cudf::column_view const& following)
+{
+  auto prec = cudf::test::to_host<cudf::size_type>(preceding).first;
+  auto foll = cudf::test::to_host<cudf::size_type>(following).first;
+  for (cudf::size_type i = 0; i < static_cast<cudf::size_type>(prec.size()); ++i) {
+    prec[i] = i - prec[i] + 1;
+    foll[i] = i + foll[i] + 1;
+  }
+  return {size_type_column(prec.begin(), prec.end()), size_type_column(foll.begin(), foll.end())};
+}
+
+/**
+ * @brief Compare `make_range_windows` output against expectations written as relative extents.
+ */
 void expect_range_windows_equal(
   std::pair<std::unique_ptr<cudf::column>, std::unique_ptr<cudf::column>> const& result,
-  cudf::column_view const& expect_preceding,
-  cudf::column_view const& expect_following)
+  cudf::column_view const& expect_relative_preceding,
+  cudf::column_view const& expect_relative_following)
 {
+  auto const [expect_preceding, expect_following] =
+    relative_to_absolute(expect_relative_preceding, expect_relative_following);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
     std::get<0>(result)->view(), expect_preceding, cudf::test::debug_output_level::ALL_ERRORS);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
@@ -236,9 +260,12 @@ TEST(MultiOrderByRangeWindows, CurrentRowPeerDetectionAcrossAllNullPositions)
 
           auto const [preceding_host, _p_valid] = cudf::test::to_host<cudf::size_type>(*preceding);
           auto const [following_host, _f_valid] = cudf::test::to_host<cudf::size_type>(*following);
+          // make_range_windows returns absolute [start, end); convert back to extents relative to
+          // the current row so the expectation is independent of where the peer group lands.
           std::multiset<std::pair<cudf::size_type, cudf::size_type>> actual_pairs;
-          for (std::size_t i = 0; i < preceding_host.size(); ++i) {
-            actual_pairs.emplace(preceding_host[i], following_host[i]);
+          for (cudf::size_type i = 0; i < static_cast<cudf::size_type>(preceding_host.size());
+               ++i) {
+            actual_pairs.emplace(i - preceding_host[i] + 1, following_host[i] - i - 1);
           }
           EXPECT_EQ(actual_pairs, expected_pairs)
             << "Failed for orders=(" << static_cast<int>(order0) << ", " << static_cast<int>(order1)
@@ -314,10 +341,7 @@ struct UngroupedBase : cudf::test::BaseFixture {
   {
     auto result = cudf::make_range_windows(
       cudf::table_view{}, orderby, order, null_order, preceding, following);
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
-      std::get<0>(result)->view(), expect_preceding, cudf::test::debug_output_level::ALL_ERRORS);
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
-      std::get<1>(result)->view(), expect_following, cudf::test::debug_output_level::ALL_ERRORS);
+    expect_range_windows_equal(result, expect_preceding, expect_following);
   }
 };
 template <typename T>
@@ -857,10 +881,7 @@ struct GroupedBase : cudf::test::BaseFixture {
   {
     auto result = cudf::make_range_windows(
       cudf::table_view{{this->group_keys}}, orderby, order, null_order, preceding, following);
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
-      std::get<0>(result)->view(), expect_preceding, cudf::test::debug_output_level::ALL_ERRORS);
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
-      std::get<1>(result)->view(), expect_following, cudf::test::debug_output_level::ALL_ERRORS);
+    expect_range_windows_equal(result, expect_preceding, expect_following);
   }
 };
 

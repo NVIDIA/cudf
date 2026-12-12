@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "rolling_utils.cuh"
+
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/gather.hpp>
@@ -15,6 +17,7 @@
 
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/std/iterator>
 #include <cuda/stream>
 #include <thrust/transform.h>
 
@@ -32,8 +35,8 @@ namespace detail {
  * is set to `0` (since the result is `null`).
  */
 template <typename PrecedingIter, typename FollowingIter>
-std::unique_ptr<column> create_collect_offsets(size_type input_size,
-                                               PrecedingIter preceding_begin,
+std::unique_ptr<column> create_collect_offsets(PrecedingIter preceding_begin,
+                                               PrecedingIter preceding_end,
                                                FollowingIter following_begin,
                                                size_type min_periods,
                                                cuda::stream_ref stream,
@@ -41,29 +44,33 @@ std::unique_ptr<column> create_collect_offsets(size_type input_size,
 {
   // Materialize offsets column.
   auto static constexpr size_data_type = data_type{type_to_id<size_type>()};
-  auto sizes                           = make_fixed_width_column(
-    size_data_type, input_size, mask_state::UNALLOCATED, stream, mr.as_temporary());
+  auto const num_windows =
+    static_cast<size_type>(cuda::std::distance(preceding_begin, preceding_end));
+  auto sizes = make_fixed_width_column(
+    size_data_type, num_windows, mask_state::UNALLOCATED, stream, mr.as_temporary());
   auto mutable_sizes = sizes->mutable_view();
 
-  // Consider the following preceding/following values:
-  //    preceding = [1,2,2,2,2]
-  //    following = [1,1,1,1,0]
-  // The sum of the vectors should yield the window sizes:
-  //  prec + foll = [2,3,3,3,2]
+  // Consider the following absolute window bounds:
+  //    preceding = [0,0,1,2,3]
+  //    following = [2,3,4,5,5]
+  // The difference yields the window sizes:
+  //  foll - prec = [2,3,3,3,2]
   //
   // If min_periods=2, all rows have at least `min_periods` observations.
   // But if min_periods=3, rows at indices 0 and 4 have too few observations, and must return
   // null. The sizes at these positions must be 0, i.e.
-  //  prec + foll = [0,3,3,3,0]
-  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
-                    preceding_begin,
-                    preceding_begin + input_size,
-                    following_begin,
-                    mutable_sizes.begin<size_type>(),
-                    cuda::proclaim_return_type<size_type>(
-                      [min_periods] __device__(auto const preceding, auto const following) {
-                        return (preceding + following) < min_periods ? 0 : (preceding + following);
-                      }));
+  //        sizes = [0,3,3,3,0]
+  thrust::transform(
+    cudf::detail::exec_policy_nosync(stream, mr),
+    preceding_begin,
+    preceding_end,
+    following_begin,
+    mutable_sizes.begin<size_type>(),
+    cuda::proclaim_return_type<size_type>(
+      [min_periods] __device__(size_type const preceding, size_type const following) {
+        auto const size = rolling::window_size(preceding, following);
+        return size < min_periods ? 0 : size;
+      }));
 
   // Convert `sizes` to an offsets column, via inclusive_scan():
   auto offsets_column = std::get<0>(cudf::detail::make_offsets_child_column(
@@ -77,8 +84,8 @@ std::unique_ptr<column> create_collect_offsets(size_type input_size,
  *
  *  If
  *         input col == [A,B,C,D,E]
- *    and  preceding == [1,2,2,2,2],
- *    and  following == [1,1,1,1,0],
+ *    and  preceding == [0,0,1,2,3],
+ *    and  following == [2,3,4,5,5],
  *  then,
  *        collect result       == [ [A,B], [A,B,C], [B,C,D], [C,D,E], [D,E] ]
  *   i.e. result offset column == [0,2,5,8,11,13],
@@ -120,7 +127,7 @@ std::unique_ptr<column> create_collect_gather_map(column_view const& child_offse
         auto group_start_offset = d_offsets[group];
         auto relative_index     = i - group_start_offset;
 
-        return (group - d_prev[group] + 1) + relative_index;
+        return d_prev[group] + relative_index;
       }));
   return gather_map;
 }
@@ -148,6 +155,7 @@ template <typename PrecedingIter, typename FollowingIter>
 std::unique_ptr<column> rolling_collect_list(column_view const& input,
                                              column_view const& default_outputs,
                                              PrecedingIter preceding_begin,
+                                             PrecedingIter preceding_end,
                                              FollowingIter following_begin,
                                              size_type min_periods,
                                              null_policy null_handling,
@@ -157,11 +165,12 @@ std::unique_ptr<column> rolling_collect_list(column_view const& input,
   CUDF_EXPECTS(default_outputs.is_empty(),
                "COLLECT_LIST window function does not support default values.");
 
-  if (input.is_empty()) return empty_like(input);
+  auto const num_windows =
+    static_cast<size_type>(cuda::std::distance(preceding_begin, preceding_end));
 
   // Materialize collect list's offsets.
-  auto offsets =
-    create_collect_offsets(input.size(), preceding_begin, following_begin, min_periods, stream, mr);
+  auto offsets = create_collect_offsets(
+    preceding_begin, preceding_end, following_begin, min_periods, stream, mr);
 
   // Map each element of the collect() result's child column
   // to the index where it appears in the input.
@@ -192,14 +201,14 @@ std::unique_ptr<column> rolling_collect_list(column_view const& input,
 
   auto [null_mask, null_count] = valid_if(
     cuda::counting_iterator<size_type>{0},
-    cuda::counting_iterator<size_type>{input.size()},
+    cuda::counting_iterator<size_type>{num_windows},
     [preceding_begin, following_begin, min_periods] __device__(auto i) {
-      return (preceding_begin[i] + following_begin[i]) >= min_periods;
+      return rolling::window_size(preceding_begin[i], following_begin[i]) >= min_periods;
     },
     stream,
     mr);
 
-  return make_lists_column(input.size(),
+  return make_lists_column(num_windows,
                            std::move(offsets),
                            std::move(gather_output->release()[0]),
                            null_count,

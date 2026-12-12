@@ -275,11 +275,40 @@ class Rolling(GetAttrGetItemMixin, _RollingBase, Reducible):
             center=self.center,
         )
 
-    @functools.cached_property
+    @property
     def _plc_windows(self) -> WindowTypePair:
         """
         Return the preceding and following windows to pass into
         pylibcudf.rolling.rolling_window
+
+        For ungrouped integer windows these are the (relative) integer window
+        sizes, which select the fixed-size rolling window path. Otherwise they
+        are columns of absolute ``[start, end)`` row indices.
+        """
+        if isinstance(self.window, int) and self._group_keys is None:
+            return self._fixed_window_sizes
+        return self._plc_window_columns
+
+    @functools.cached_property
+    def _fixed_window_sizes(self) -> tuple[int, int]:
+        """
+        Integer preceding (including the current row) and following window
+        sizes for an integer ``window``.
+        """
+        assert isinstance(self.window, int)
+        if self.center:
+            pre = (self.window // 2) + 1
+            fwd = self.window - pre
+        else:
+            pre = self.window
+            fwd = 0
+        return pre, fwd
+
+    @functools.cached_property
+    def _plc_window_columns(self) -> tuple[plc.Column, plc.Column]:
+        """
+        Return columns of the absolute ``[start, end)`` row indices of each
+        row's window.
         """
         if isinstance(self.window, (int, pd.Timedelta)):
             if isinstance(self.window, pd.Timedelta):
@@ -297,17 +326,7 @@ class Rolling(GetAttrGetItemMixin, _RollingBase, Reducible):
                 fwd = 0
                 orderby_obj = self.obj.index._column.astype(np.dtype(np.int64))
             else:
-                if self.center:
-                    pre = (self.window // 2) + 1
-                    fwd = self.window - pre
-                else:
-                    pre = self.window
-                    fwd = 0
-                if self._group_keys is None:
-                    # If we're doing ungrouped rolling window with
-                    # integer offsets, no need to create
-                    # preceding/following columns.
-                    return pre, fwd
+                pre, fwd = self._fixed_window_sizes
                 # TODO: Expose cudf::grouped_rolling_window and use
                 # that instead (perhaps), or implement an equivalent
                 # to make_range_windows that takes integer window
@@ -329,56 +348,26 @@ class Rolling(GetAttrGetItemMixin, _RollingBase, Reducible):
                 plc.rolling.BoundedClosed(plc.Scalar.from_py(fwd)),
             )
         elif isinstance(self.window, BaseIndexer):
+            n = len(self.obj)
+            # get_window_bounds returns absolute [start, end) row indices.
             start, end = self.window.get_window_bounds(
-                num_values=len(self.obj),
+                num_values=n,
                 min_periods=self.min_periods,
                 center=self.center,
                 closed=None,
                 step=None,
             )
-            start = as_column(start, dtype=SIZE_TYPE_DTYPE)
-            end = as_column(end, dtype=SIZE_TYPE_DTYPE)
-
-            idx = ColumnBase.from_range(range(len(start)))
-            preceding_window = (idx - start + np.int32(1)).astype(
-                SIZE_TYPE_DTYPE
-            )
-            following_window = (end - idx - np.int32(1)).astype(
-                SIZE_TYPE_DTYPE
-            )
+            start = np.clip(start, 0, n)
+            end = np.clip(end, 0, n)
             return (
-                preceding_window.plc_column,
-                following_window.plc_column,
+                as_column(start, dtype=SIZE_TYPE_DTYPE).plc_column,
+                as_column(end, dtype=SIZE_TYPE_DTYPE).plc_column,
             )
         else:
             raise ValueError(
                 "self.window should have been an int, BaseIndexer, or a pandas.Timedelta "
                 f"not {type(self.window).__name__}"
             )
-
-    def _window_start_end(self) -> tuple[cupy.ndarray, cupy.ndarray]:
-        """
-        Return the absolute ``[start, end)`` row indices of each row's window
-        as ``size_type`` cupy arrays, used by the UDF (``apply``) kernel path.
-        """
-        n = len(self.obj)
-        idx = cupy.arange(n, dtype=SIZE_TYPE_DTYPE)
-        pre, fwd = self._plc_windows
-        if isinstance(pre, int):
-            start = idx - (pre - 1)
-            end = idx + (fwd + 1)
-        else:
-            preceding = cupy.asarray(
-                ColumnBase.from_pylibcudf(pre).astype(SIZE_TYPE_DTYPE).values
-            )
-            following = cupy.asarray(
-                ColumnBase.from_pylibcudf(fwd).astype(SIZE_TYPE_DTYPE).values
-            )
-            start = idx - preceding + np.int32(1)
-            end = idx + following + np.int32(1)
-        start = cupy.clip(start, 0, n).astype(SIZE_TYPE_DTYPE)
-        end = cupy.clip(end, 0, n).astype(SIZE_TYPE_DTYPE)
-        return start, end
 
     def _apply_agg_column(
         self, source_column: ColumnBase, agg_name: str | Callable, **agg_kwargs
@@ -393,7 +382,10 @@ class Rolling(GetAttrGetItemMixin, _RollingBase, Reducible):
         if callable(agg_name):
             from cudf.core.udf.rolling_utils import jit_rolling_apply
 
-            start, end = self._window_start_end()
+            start, end = (
+                cupy.asarray(ColumnBase.from_pylibcudf(c).values)
+                for c in self._plc_window_columns
+            )
             return jit_rolling_apply(
                 source_column, start, end, min_periods, agg_name
             )

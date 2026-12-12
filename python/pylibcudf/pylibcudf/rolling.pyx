@@ -210,11 +210,14 @@ cpdef Column rolling_window(
     source : Column
         The column to perform the rolling window operation on.
     preceding_window : Union[Column, size_type]
-        The column containing the preceding window sizes or a scalar value
-        indicating the sizes of all windows.
+        Either a column of absolute row indices giving the (inclusive) start
+        of each row's window, or a scalar giving the number of rows preceding
+        and including each row in its window.
     following_window : Union[Column, size_type]
-        The column containing the following window sizes or a scalar value
-        indicating the sizes of all windows.
+        Either a column of absolute row indices giving the (exclusive) end of
+        each row's window, or a scalar giving the number of rows following
+        each row in its window. A window whose start is at or after its end
+        is empty.
     min_periods : int
         The minimum number of periods to include in the result.
     agg : Aggregation
@@ -227,7 +230,10 @@ cpdef Column rolling_window(
     Returns
     -------
     Column
-        The result of the rolling window operation.
+        The result of the rolling window operation. If the windows are given
+        as columns, the result has one row per window, which need not match
+        the number of rows in ``source``; LEAD, LAG and ROW_NUMBER require
+        exactly one window per row of ``source``.
     """
     cdef unique_ptr[column] result
     # TODO: Consider making all the conversion functions nogil functions that
@@ -319,8 +325,9 @@ cpdef tuple[Column, Column] make_range_windows(
     Returns
     -------
     tuple[Column, Column]
-        A tuple of preceding and following columns that define the window bounds
-        for each row suitable for passing to `rolling_window`.
+        A tuple of preceding and following columns giving each row's window as
+        absolute row indices ``[preceding[i], following[i])``, suitable for
+        passing to `rolling_window`.
     """
     cdef pair[unique_ptr[column], unique_ptr[column]] result
 

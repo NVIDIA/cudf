@@ -14,6 +14,7 @@
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/aggregation.hpp>
+#include <cudf/column/column_factories.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/dictionary/dictionary_factories.hpp>
 #include <cudf/dictionary/encode.hpp>
@@ -401,10 +402,24 @@ class RollingTest : public cudf::test::BaseFixture {
 
     // wrap windows
     if (preceding_window.size() > 1) {
+      // The windows are written relative to the current row. Convert them to absolute half-open
+      // windows clamped to the column. Reversed windows (start > end) are passed through as-is,
+      // and must be treated as empty.
+      auto const num_rows = input.size();
+      std::vector<cudf::size_type> starts(num_rows);
+      std::vector<cudf::size_type> ends(num_rows);
+      for (cudf::size_type i = 0; i < num_rows; ++i) {
+        auto const p     = preceding_window[i % preceding_window.size()];
+        auto const f     = following_window[i % following_window.size()];
+        auto const start = std::min(num_rows, std::max(0, i - p + 1));
+        auto const end   = std::min(num_rows, std::max(0, i + f + 1));
+        starts[i]        = start;
+        ends[i]          = end;
+      }
       cudf::test::fixed_width_column_wrapper<cudf::size_type> preceding_window_wrapper(
-        preceding_window.begin(), preceding_window.end());
-      cudf::test::fixed_width_column_wrapper<cudf::size_type> following_window_wrapper(
-        following_window.begin(), following_window.end());
+        starts.begin(), starts.end());
+      cudf::test::fixed_width_column_wrapper<cudf::size_type> following_window_wrapper(ends.begin(),
+                                                                                       ends.end());
 
       EXPECT_NO_THROW(
         output = cudf::rolling_window(
@@ -488,11 +503,12 @@ class RollingTest : public cudf::test::BaseFixture {
       min_periods = std::max(min_periods, 1);  // at least one observation is required
 
       // compute bounds
-      auto preceding_window       = preceding_window_col[i % preceding_window_col.size()];
-      auto following_window       = following_window_col[i % following_window_col.size()];
-      cudf::size_type start       = std::min(num_rows, std::max(0, i - preceding_window + 1));
-      cudf::size_type end         = std::min(num_rows, std::max(0, i + following_window + 1));
-      cudf::size_type start_index = std::min(start, end);
+      auto preceding_window = preceding_window_col[i % preceding_window_col.size()];
+      auto following_window = following_window_col[i % following_window_col.size()];
+      cudf::size_type start = std::min(num_rows, std::max(0, i - preceding_window + 1));
+      cudf::size_type end   = std::min(num_rows, std::max(0, i + following_window + 1));
+      // A reversed window (start > end) is empty.
+      cudf::size_type start_index = start;
       cudf::size_type end_index   = std::max(start, end);
 
       // aggregate
@@ -534,11 +550,12 @@ class RollingTest : public cudf::test::BaseFixture {
       min_periods = std::max(min_periods, 1);  // at least one observation is required
 
       // compute bounds
-      auto preceding_window       = preceding_window_col[i % preceding_window_col.size()];
-      auto following_window       = following_window_col[i % following_window_col.size()];
-      cudf::size_type start       = std::min(num_rows, std::max(0, i - preceding_window + 1));
-      cudf::size_type end         = std::min(num_rows, std::max(0, i + following_window + 1));
-      cudf::size_type start_index = std::min(start, end);
+      auto preceding_window = preceding_window_col[i % preceding_window_col.size()];
+      auto following_window = following_window_col[i % following_window_col.size()];
+      cudf::size_type start = std::min(num_rows, std::max(0, i - preceding_window + 1));
+      cudf::size_type end   = std::min(num_rows, std::max(0, i + following_window + 1));
+      // A reversed window (start > end) is empty.
+      cudf::size_type start_index = start;
       cudf::size_type end_index   = std::max(start, end);
 
       // aggregate
@@ -896,10 +913,8 @@ TYPED_TEST(RollingMinMaxNaNTest, NaNPropagates)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_max, fixed_max->view());
 
   // the same windows specified per row exercise the variable-size window path
-  auto const preceding =
-    cudf::test::fixed_width_column_wrapper<cudf::size_type>{{1, 2, 2, 2, 2, 2, 2, 2}};
-  auto const following =
-    cudf::test::fixed_width_column_wrapper<cudf::size_type>{{0, 0, 0, 0, 0, 0, 0, 0}};
+  auto const [preceding, following] =
+    relative_to_absolute_windows({1, 2, 2, 2, 2, 2, 2, 2}, {0, 0, 0, 0, 0, 0, 0, 0});
   auto const variable_min = cudf::rolling_window(
     input, preceding, following, 1, *cudf::make_min_aggregation<cudf::rolling_aggregation>());
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_min, variable_min->view());
@@ -1509,6 +1524,15 @@ TEST_F(RollingDictionaryTest, Count)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_row_number, got_row_number->view());
 }
 
+TEST_F(RollingDictionaryTest, CountWithNoWindows)
+{
+  auto const input = cudf::make_empty_column(cudf::type_id::DICTIONARY32);
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const bounds{};
+  auto const count = cudf::make_count_aggregation<cudf::rolling_aggregation>();
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::rolling_window(*input, bounds, bounds, 0, *count), bounds);
+}
+
 TEST_F(RollingDictionaryTest, MinMax)
 {
   cudf::test::dictionary_column_wrapper<std::string> input(
@@ -1553,6 +1577,307 @@ TEST_F(RollingDictionaryTest, LeadLag)
 
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_lead, got_lead->view());
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_lag, got_lag->view());
+}
+
+// A window whose start lies after its end is empty (SQL semantics), e.g. ROWS BETWEEN 1 PRECEDING
+// AND 3 PRECEDING.
+class RollingReversedWindowTest : public cudf::test::BaseFixture {};
+
+TEST_F(RollingReversedWindowTest, VariableWindows)
+{
+  using cudf::test::iterators::no_nulls;
+  using cudf::test::iterators::nulls_at;
+  using lcw = cudf::test::lists_column_wrapper<int32_t>;
+  cudf::test::fixed_width_column_wrapper<int32_t> const input{1, 2, 3, 4, 5};
+  // Windows: [0, 2), [3, 1), [2, 2), [5, 3), [1, 5)
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const preceding{0, 3, 2, 5, 1};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const following{2, 1, 2, 3, 5};
+
+  auto const run = [&](cudf::size_type min_periods, cudf::rolling_aggregation const& agg) {
+    return cudf::rolling_window(input, preceding, following, min_periods, agg);
+  };
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(0, *cudf::make_count_aggregation<cudf::rolling_aggregation>(cudf::null_policy::INCLUDE)),
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>({2, 0, 0, 0, 4}, no_nulls()));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(0, *cudf::make_count_aggregation<cudf::rolling_aggregation>()),
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>({2, 0, 0, 0, 4}, no_nulls()));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(1, *cudf::make_sum_aggregation<cudf::rolling_aggregation>()),
+    cudf::test::fixed_width_column_wrapper<int64_t>({3, 0, 0, 0, 14}, nulls_at({1, 2, 3})));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(1, *cudf::make_min_aggregation<cudf::rolling_aggregation>()),
+    cudf::test::fixed_width_column_wrapper<int32_t>({1, 0, 0, 0, 2}, nulls_at({1, 2, 3})));
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    *run(0, *cudf::make_variance_aggregation<cudf::rolling_aggregation>()),
+    cudf::test::fixed_width_column_wrapper<double>({0.5, 0.0, 0.0, 0.0, 5.0 / 3.0},
+                                                   nulls_at({1, 2, 3})));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(0, *cudf::make_nth_element_aggregation<cudf::rolling_aggregation>(0)),
+    cudf::test::fixed_width_column_wrapper<int32_t>({1, 0, 0, 0, 2}, nulls_at({1, 2, 3})));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(0, *cudf::make_nth_element_aggregation<cudf::rolling_aggregation>(-1)),
+    cudf::test::fixed_width_column_wrapper<int32_t>({2, 0, 0, 0, 5}, nulls_at({1, 2, 3})));
+  // With min_periods = 0, empty windows produce valid empty lists.
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(0, *cudf::make_collect_list_aggregation<cudf::rolling_aggregation>()),
+    lcw({{1, 2}, {}, {}, {}, {2, 3, 4, 5}}, no_nulls()));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(1, *cudf::make_collect_list_aggregation<cudf::rolling_aggregation>()),
+    lcw({{1, 2}, {}, {}, {}, {2, 3, 4, 5}}, nulls_at({1, 2, 3})));
+}
+
+TEST_F(RollingReversedWindowTest, FixedWindows)
+{
+  using cudf::test::iterators::all_nulls;
+  using cudf::test::iterators::no_nulls;
+  cudf::test::fixed_width_column_wrapper<int32_t> const input{1, 2, 3, 4, 5, 6};
+  // ROWS BETWEEN 1 PRECEDING AND 3 PRECEDING
+  auto constexpr preceding = 2;
+  auto constexpr following = -4;
+  auto const count =
+    cudf::make_count_aggregation<cudf::rolling_aggregation>(cudf::null_policy::INCLUDE);
+  auto const sum = cudf::make_sum_aggregation<cudf::rolling_aggregation>();
+  auto const expect_count =
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 0, 0, 0, 0, 0}, no_nulls());
+  auto const expect_sum =
+    cudf::test::fixed_width_column_wrapper<int64_t>({0, 0, 0, 0, 0, 0}, all_nulls());
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::rolling_window(input, preceding, following, 0, *count),
+                                 expect_count);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::rolling_window(input, preceding, following, 1, *sum),
+                                 expect_sum);
+
+  cudf::test::fixed_width_column_wrapper<int32_t> const keys{0, 0, 0, 1, 1, 1};
+  auto const group_keys = cudf::table_view{{keys}};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *cudf::grouped_rolling_window(group_keys, input, preceding, following, 0, *count),
+    expect_count);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *cudf::grouped_rolling_window(group_keys, input, preceding, following, 1, *sum), expect_sum);
+}
+
+// The number of windows (and hence output rows) is independent of the input size.
+class RollingWindowCountTest : public cudf::test::BaseFixture {};
+
+TEST_F(RollingWindowCountTest, FewerWindowsThanRows)
+{
+  using cudf::test::iterators::no_nulls;
+  using cudf::test::iterators::null_at;
+  using cudf::test::iterators::nulls_at;
+  using lcw = cudf::test::lists_column_wrapper<int32_t>;
+  cudf::test::fixed_width_column_wrapper<int32_t> const input({1, 2, 3, 4, 5}, null_at(2));
+  // Windows: [0, 5), [1, 3), [4, 2)
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const preceding{0, 1, 4};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const following{5, 3, 2};
+
+  auto const run = [&](cudf::column_view const& values,
+                       cudf::size_type min_periods,
+                       cudf::rolling_aggregation const& agg) {
+    return cudf::rolling_window(values, preceding, following, min_periods, agg);
+  };
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(input,
+         0,
+         *cudf::make_count_aggregation<cudf::rolling_aggregation>(cudf::null_policy::INCLUDE)),
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>({5, 2, 0}, no_nulls()));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(input, 0, *cudf::make_count_aggregation<cudf::rolling_aggregation>()),
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>({4, 1, 0}, no_nulls()));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(input, 1, *cudf::make_sum_aggregation<cudf::rolling_aggregation>()),
+    cudf::test::fixed_width_column_wrapper<int64_t>({12, 2, 0}, null_at(2)));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(input, 0, *cudf::make_nth_element_aggregation<cudf::rolling_aggregation>(0)),
+    cudf::test::fixed_width_column_wrapper<int32_t>({1, 2, 0}, null_at(2)));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(input, 0, *cudf::make_nth_element_aggregation<cudf::rolling_aggregation>(-1)),
+    cudf::test::fixed_width_column_wrapper<int32_t>({5, 0, 0}, nulls_at({1, 2})));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(input, 0, *cudf::make_collect_list_aggregation<cudf::rolling_aggregation>()),
+    lcw({{{1, 2, 3, 4, 5}, null_at(2)}, {{2, 3}, null_at(1)}, {}}, no_nulls()));
+  // EQUIVALENT: the child keeps the (now all-valid) null mask gathered from the input, which the
+  // lists wrapper does not reproduce.
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    *run(
+      input,
+      0,
+      *cudf::make_collect_list_aggregation<cudf::rolling_aggregation>(cudf::null_policy::EXCLUDE)),
+    lcw({{1, 2, 4, 5}, {2}, {}}, no_nulls()));
+
+  // MIN on strings goes via ARGMIN and a gather.
+  cudf::test::strings_column_wrapper const strings{"e", "d", "c", "b", "a"};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(strings, 1, *cudf::make_min_aggregation<cudf::rolling_aggregation>()),
+    cudf::test::strings_column_wrapper({"a", "c", ""}, null_at(2)));
+}
+
+TEST_F(RollingWindowCountTest, MoreWindowsThanRows)
+{
+  using cudf::test::iterators::no_nulls;
+  using cudf::test::iterators::null_at;
+  using lcw = cudf::test::lists_column_wrapper<int32_t>;
+  cudf::test::fixed_width_column_wrapper<int32_t> const input{10, 20, 30};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const preceding{0, 0, 1, 2, 3, 0, 1};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const following{3, 1, 2, 3, 3, 2, 3};
+
+  auto const run = [&](cudf::size_type min_periods, cudf::rolling_aggregation const& agg) {
+    return cudf::rolling_window(input, preceding, following, min_periods, agg);
+  };
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(0, *cudf::make_count_aggregation<cudf::rolling_aggregation>(cudf::null_policy::INCLUDE)),
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>({3, 1, 1, 1, 0, 2, 2}, no_nulls()));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(1, *cudf::make_sum_aggregation<cudf::rolling_aggregation>()),
+    cudf::test::fixed_width_column_wrapper<int64_t>({60, 10, 20, 30, 0, 30, 50}, null_at(4)));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(1, *cudf::make_collect_list_aggregation<cudf::rolling_aggregation>()),
+    lcw({{10, 20, 30}, {10}, {20}, {30}, {}, {10, 20}, {20, 30}}, null_at(4)));
+}
+
+TEST_F(RollingWindowCountTest, EmptyInputNonEmptyWindows)
+{
+  using cudf::test::iterators::all_nulls;
+  using cudf::test::iterators::no_nulls;
+  using lcw = cudf::test::lists_column_wrapper<int32_t>;
+  cudf::test::fixed_width_column_wrapper<int32_t> const input{};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const preceding{0, 0};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const following{0, 0};
+
+  auto const run = [&](cudf::size_type min_periods, cudf::rolling_aggregation const& agg) {
+    return cudf::rolling_window(input, preceding, following, min_periods, agg);
+  };
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(0, *cudf::make_count_aggregation<cudf::rolling_aggregation>(cudf::null_policy::INCLUDE)),
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 0}, no_nulls()));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(1, *cudf::make_sum_aggregation<cudf::rolling_aggregation>()),
+    cudf::test::fixed_width_column_wrapper<int64_t>({0, 0}, all_nulls()));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(0, *cudf::make_collect_list_aggregation<cudf::rolling_aggregation>()),
+    lcw({lcw::initializer_type{}, lcw::initializer_type{}}, no_nulls()));
+}
+
+TEST_F(RollingWindowCountTest, CurrentRowAggregationsRequireOneWindowPerRow)
+{
+  cudf::test::fixed_width_column_wrapper<int32_t> const input{1, 2, 3, 4, 5};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const preceding{0, 1, 2};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const following{1, 2, 3};
+  cudf::test::strings_column_wrapper const strings{"a", "b", "c", "d", "e"};
+
+  for (cudf::column_view const& values : {cudf::column_view{input}, cudf::column_view{strings}}) {
+    EXPECT_THROW(cudf::rolling_window(values,
+                                      preceding,
+                                      following,
+                                      0,
+                                      *cudf::make_lead_aggregation<cudf::rolling_aggregation>(1)),
+                 cudf::logic_error);
+    EXPECT_THROW(
+      cudf::rolling_window(
+        values, preceding, following, 0, *cudf::make_lag_aggregation<cudf::rolling_aggregation>(1)),
+      cudf::logic_error);
+  }
+  EXPECT_THROW(
+    cudf::rolling_window(input,
+                         preceding,
+                         following,
+                         0,
+                         *cudf::make_row_number_aggregation<cudf::rolling_aggregation>()),
+    cudf::logic_error);
+}
+
+// LEAD/LAG read the source row only if it lies in [start, end), which also need not contain the
+// current row. Empty (including reversed) windows always produce null.
+class RollingCurrentRowWindowBoundsTest : public cudf::test::BaseFixture {};
+
+TEST_F(RollingCurrentRowWindowBoundsTest, ReversedFixedWindows)
+{
+  using cudf::test::iterators::all_nulls;
+  // preceding = following = -1: row i has window [i + 2, i), which is empty.
+  cudf::test::fixed_width_column_wrapper<int32_t> const ints{10, 20, 30};
+  cudf::test::strings_column_wrapper const strings{"a", "b", "c"};
+  auto const lead = cudf::make_lead_aggregation<cudf::rolling_aggregation>(1);
+  auto const lag  = cudf::make_lag_aggregation<cudf::rolling_aggregation>(1);
+
+  for (auto const* agg : {lead.get(), lag.get()}) {
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+      *cudf::rolling_window(ints, -1, -1, 0, *agg),
+      cudf::test::fixed_width_column_wrapper<int32_t>({0, 0, 0}, all_nulls()));
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+      *cudf::rolling_window(strings, -1, -1, 0, *agg),
+      cudf::test::strings_column_wrapper({"", "", ""}, all_nulls()));
+  }
+}
+
+TEST_F(RollingCurrentRowWindowBoundsTest, SourceOutsideWindow)
+{
+  using cudf::test::iterators::nulls_at;
+  // Windows: [2, 4), [3, 2), [0, 4), [0, 2)
+  //  LEAD(1) sources: 1 (< start), 2 (empty window), 3, 4 (>= end)
+  //  LAG(1) sources: -1 (< start), 0 (empty window), 1, 2 (>= end)
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const preceding{2, 3, 0, 0};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const following{4, 2, 4, 2};
+  cudf::test::fixed_width_column_wrapper<int32_t> const ints{10, 20, 30, 40};
+  cudf::test::strings_column_wrapper const strings{"a", "b", "c", "d"};
+  auto const lead = cudf::make_lead_aggregation<cudf::rolling_aggregation>(1);
+  auto const lag  = cudf::make_lag_aggregation<cudf::rolling_aggregation>(1);
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *cudf::rolling_window(ints, preceding, following, 0, *lead),
+    cudf::test::fixed_width_column_wrapper<int32_t>({0, 0, 40, 0}, nulls_at({0, 1, 3})));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *cudf::rolling_window(ints, preceding, following, 0, *lag),
+    cudf::test::fixed_width_column_wrapper<int32_t>({0, 0, 20, 0}, nulls_at({0, 1, 3})));
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    *cudf::rolling_window(strings, preceding, following, 0, *lead),
+    cudf::test::strings_column_wrapper({"", "", "d", ""}, nulls_at({0, 1, 3})));
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    *cudf::rolling_window(strings, preceding, following, 0, *lag),
+    cudf::test::strings_column_wrapper({"", "", "b", ""}, nulls_at({0, 1, 3})));
+}
+
+TEST_F(RollingCurrentRowWindowBoundsTest, NestedLeadLagZeroOffsetWithEmptyWindow)
+{
+  using lcw = cudf::test::lists_column_wrapper<int32_t>;
+
+  // Row 0 has window [0, 1), and row 1 has an empty window [1, 1).
+  lcw const input{{10, 20}, {30, 40}};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const preceding{0, 1};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const following{1, 1};
+  lcw const expected({{10, 20}, {}}, cudf::test::iterators::null_at(1));
+  auto const lead = cudf::make_lead_aggregation<cudf::rolling_aggregation>(0);
+  auto const lag  = cudf::make_lag_aggregation<cudf::rolling_aggregation>(0);
+
+  for (auto const* agg : {lead.get(), lag.get()}) {
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::rolling_window(input, preceding, following, 0, *agg),
+                                   expected);
+  }
+}
+
+// ROW_NUMBER is the position of the current row in its window, and null if the window does not
+// contain the current row.
+TEST_F(RollingCurrentRowWindowBoundsTest, RowNumberRequiresCurrentRowInWindow)
+{
+  using cudf::test::iterators::all_nulls;
+  using cudf::test::iterators::nulls_at;
+  cudf::test::fixed_width_column_wrapper<int32_t> const input{10, 20, 30, 40};
+  auto const row_number = cudf::make_row_number_aggregation<cudf::rolling_aggregation>();
+
+  // Windows: [2, 4) (after current), [3, 2) (reversed), [0, 4), [0, 2) (before current)
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const preceding{2, 3, 0, 0};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const following{4, 2, 4, 2};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *cudf::rolling_window(input, preceding, following, 0, *row_number),
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 0, 3, 0}, nulls_at({0, 1, 3})));
+
+  // preceding = following = -1: row i has window [i + 2, i), which is empty.
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *cudf::rolling_window(input, -1, -1, 0, *row_number),
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 0, 0, 0}, all_nulls()));
 }
 
 CUDF_TEST_PROGRAM_MAIN()

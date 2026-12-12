@@ -236,6 +236,8 @@ std::pair<std::unique_ptr<column>, std::unique_ptr<column>> make_range_windows(
  *   this function updates the valid bitmask of the column to indicate which elements are valid.
  *
  * @note Windows near the endpoints of the input are automatically clamped to be in-bounds.
+ * @note If the window start lies after its end (`following_window < 1 - preceding_window`), the
+ * window is empty, matching SQL semantics for such frames.
  *
  * Notes on return column types:
  * - The returned column for count aggregation always has `INT32` type.
@@ -419,6 +421,9 @@ struct window_bounds {
  *   1. preceding=1  => Window starts at the current row.
  *   2. preceding=0  => Window starts at 1 past the current row.
  *   3. preceding=-1 => Window starts at 2 past the current row. Etc.
+ *
+ * If the window start lies after its end (`following_window < 1 - preceding_window`), the window
+ * is empty, matching SQL semantics for such frames.
  *
  * @param[in] group_keys The (pre-sorted) grouping columns
  * @param[in] input The input column (to be aggregated)
@@ -703,36 +708,36 @@ std::unique_ptr<table> grouped_range_rolling_window(
 /**
  * @brief  Applies a variable-size rolling window function to the values in a column.
  *
- * This function aggregates values in a window around each element i of the input column, and
- * invalidates the bit mask for element i if there are not enough observations. The window size is
- * dynamic (varying for each element). This matches Pandas' API for DataFrame.rolling with a few
- * notable differences:
- * - instead of the center flag it uses a two-part window to allow for more flexible windows.
- *   The total window size = `preceding_window + following_window`. Element `i` uses elements
- *   `[i-preceding_window+1, i+following_window]` to do the window computation.
- * - instead of storing NA/NaN for output rows that do not meet the minimum number of observations
- *   this function updates the valid bitmask of the column to indicate which elements are valid.
- * - support for dynamic rolling windows, i.e. window size can be specified for each element using
- *   an additional array.
- *
+ * This function aggregates values in a window of the @p input column defined by the ith
+ * rows of @p preceding_window and @p following_window, and
+ * invalidates the bit mask for output row i if there are not enough observations. The
+ * window size is dynamic (varying for each row).
  * The returned column for count aggregation always has INT32 type. All other operators return a
  * column of the same type as the input. Therefore it is suggested to convert integer column types
  * (especially low-precision integers) to `FLOAT32` or `FLOAT64` before doing a rolling `MEAN`.
  *
- * @note All entries in `preceding_window` and `following_window` must produce window extents that
- * are in-bounds for the `input`. That is, for all `i`, it is required that the set of rows defined
- * by the interval `[i - preceding_window[i] + 1, ..., i + following_window[i] + 1)` is a subset of
- * `[0, input.size())`.
+ * The window extents are specified in absolute rows that index the @p input column. The
+ * number of output rows is therefore given by the number of rows in the window
+ * specification, and not the input column. That is, each output row `i` is an aggregation
+ * over a window of @p input defined by the half-open interval `[preceding_window[i],
+ * following_window[i])`. Thus, it is required that, for all `i`, `0 <=
+ * preceding_window[i] <= input.size()` and `0 <= following_window[i] <= input.size()`. If
+ * `preceding_window[i] >= following_window[i]` the window is empty (matching SQL semantics for
+ * frames whose start lies after their end).
+ *
+ * Aggregations that refer to the current row (LEAD, LAG, and ROW_NUMBER) are only defined when
+ * there is exactly one window per input row, i.e. `preceding_window.size() == input.size()`.
  *
  * @throws cudf::logic_error if window column type is not INT32
+ * @throws cudf::logic_error if `preceding_window` and `following_window` have different sizes
+ * @throws cudf::logic_error if `agg` is LEAD, LAG, or ROW_NUMBER and
+ * `preceding_window.size() != input.size()`
  *
  * @param[in] input The input column
- * @param[in] preceding_window A non-nullable column of INT32 window sizes in the forward direction.
- *                             `preceding_window[i]` specifies preceding window size for
- *                             element `i`.
- * @param[in] following_window A non-nullable column of INT32 window sizes in the backward
- *                             direction. `following_window[i]` specifies following window size
- *                             for element `i`.
+ * @param[in] preceding_window A non-nullable column of INT32 absolute row indices.
+ *                             `preceding_window[i]` is the (inclusive) start of window `i`.
+ * @param[in] following_window A non-nullable column of INT32 absolute row indices.
+ *                             `following_window[i]` is the (exclusive) end of window `i`.
  * @param[in] min_periods Minimum number of valid (non-null) observations in window required to
  *                        produce a valid result. If the number of valid observations is less than
  *                        `min_periods`, the result for element `i` is null, except when
@@ -744,7 +749,8 @@ std::unique_ptr<table> grouped_range_rolling_window(
  * @param[in] stream CUDA stream used for device memory operations and kernel launches
  * @param[in] mr Device memory resource used to allocate the returned column's device memory
  *
- * @returns   A nullable output column containing the rolling window results
+ * @returns   A nullable output column with `preceding_window.size()` rows containing the rolling
+ *            window results
  */
 std::unique_ptr<column> rolling_window(
   column_view const& input,

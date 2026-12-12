@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "rolling_utils.cuh"
+
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -92,10 +94,6 @@ std::unique_ptr<column> compute_lead_lag_for_nested(aggregation::Kind op,
   CUDF_EXPECTS(default_outputs.is_empty() || (input.size() == default_outputs.size()),
                "Number of defaults must match input column.");
 
-  // For LEAD(0)/LAG(0), no computation need be performed.
-  // Return copy of input.
-  if (row_offset == 0) { return std::make_unique<column>(input, stream, mr); }
-
   // Algorithm:
   //
   // 1. Construct gather_map with the LEAD/LAG offset applied to the indices.
@@ -104,7 +102,7 @@ std::unique_ptr<column> compute_lead_lag_for_nested(aggregation::Kind op,
   //    would select the input column, unchanged.
   //
   //    For LEAD(2), the following gather_map is used:
-  //        {3, 4, 5, 6, ..., N-1, NULL_INDEX, NULL_INDEX}
+  //        {2, 3, 4, ..., N-1, NULL_INDEX, NULL_INDEX}
   //    where `NULL_INDEX` selects `NULL` for the gather.
   //
   //    Similarly, LAG(2) is implemented using the following gather_map:
@@ -123,7 +121,7 @@ std::unique_ptr<column> compute_lead_lag_for_nested(aggregation::Kind op,
     size_data_type, input.size(), mask_state::UNALLOCATED, stream, mr.as_temporary());
   auto gather_map = gather_map_column->mutable_view();
 
-  auto const input_size = input.size();
+  // Positive and one-past-the-end, so the gather below nullifies it.
   auto const null_index = input.size();
   if (op == aggregation::LEAD) {
     thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
@@ -131,8 +129,9 @@ std::unique_ptr<column> compute_lead_lag_for_nested(aggregation::Kind op,
                       cuda::counting_iterator<size_type>{input.size()},
                       gather_map.begin<size_type>(),
                       cuda::proclaim_return_type<size_type>(
-                        [following, input_size, null_index, row_offset] __device__(size_type i) {
-                          return (row_offset > following[i]) ? null_index : (i + row_offset);
+                        [preceding, following, null_index, row_offset] __device__(size_type i) {
+                          return rolling::lead_lag_source_index<aggregation::LEAD>(
+                            i, preceding[i], following[i], row_offset, null_index);
                         }));
   } else {
     thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
@@ -140,8 +139,9 @@ std::unique_ptr<column> compute_lead_lag_for_nested(aggregation::Kind op,
                       cuda::counting_iterator<size_type>{input.size()},
                       gather_map.begin<size_type>(),
                       cuda::proclaim_return_type<size_type>(
-                        [preceding, input_size, null_index, row_offset] __device__(size_type i) {
-                          return (row_offset > (preceding[i] - 1)) ? null_index : (i - row_offset);
+                        [preceding, following, null_index, row_offset] __device__(size_type i) {
+                          return rolling::lead_lag_source_index<aggregation::LAG>(
+                            i, preceding[i], following[i], row_offset, null_index);
                         }));
   }
 

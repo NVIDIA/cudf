@@ -3860,8 +3860,9 @@ public class ColumnVectorTest extends CudfTestBase {
 
   @Test
   void testWindowDynamicNegative() {
-    try (ColumnVector precedingCol = ColumnVector.fromInts(1, 2, 3, 4, 4);
-         ColumnVector followingCol = ColumnVector.fromInts(-1, -1, -1, -1, 0)) {
+    // Absolute [start, end) row indices: windows end before the current row (except the last).
+    try (ColumnVector precedingCol = ColumnVector.fromInts(0, 0, 0, 0, 1);
+         ColumnVector followingCol = ColumnVector.fromInts(0, 1, 2, 3, 5)) {
       try (WindowOptions window = WindowOptions.builder()
           .minPeriods(2).window(precedingCol, followingCol).build()) {
         try (ColumnVector v1 = ColumnVector.fromInts(5, 4, 7, 6, 8);
@@ -3890,8 +3891,9 @@ public class ColumnVectorTest extends CudfTestBase {
 
   @Test
   void testWindowDynamic() {
-    try (ColumnVector precedingCol = ColumnVector.fromInts(1, 2, 3, 1, 2);
-         ColumnVector followingCol = ColumnVector.fromInts(2, 2, 2, 1, 0)) {
+    // Absolute [start, end) row indices of each row's window.
+    try (ColumnVector precedingCol = ColumnVector.fromInts(0, 0, 0, 3, 3);
+         ColumnVector followingCol = ColumnVector.fromInts(3, 4, 5, 5, 5)) {
       try (WindowOptions window = WindowOptions.builder().minPeriods(2)
           .window(precedingCol, followingCol).build()) {
         try (ColumnVector v1 = ColumnVector.fromInts(5, 4, 7, 6, 8);

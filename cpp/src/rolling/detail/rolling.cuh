@@ -33,9 +33,12 @@
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
+#include <cuda/std/iterator>
 #include <cuda/stream>
 
+#include <limits>
 #include <memory>
+#include <stdexcept>
 
 namespace cudf {
 
@@ -184,6 +187,9 @@ rolling_preprocessor::operator()<aggregation::NTH_ELEMENT>(data_type, aggregatio
  *
  * @tparam PrecedingWindowIterator Type of iterator for preceding window bounds
  * @tparam FollowingWindowIterator Type of iterator for following window bounds
+ *
+ * The windows are `[preceding_window_begin[i], following_window_begin[i])` for `i` in
+ * `[0, distance(preceding_window_begin, preceding_window_end))`.
  */
 template <typename PrecedingWindowIterator, typename FollowingWindowIterator>
 struct rolling_postprocessor {
@@ -191,6 +197,7 @@ struct rolling_postprocessor {
   column_view const& default_outputs;
   data_type result_type;
   PrecedingWindowIterator preceding_window_begin;
+  PrecedingWindowIterator preceding_window_end;
   FollowingWindowIterator following_window_begin;
   int min_periods;
   cuda::stream_ref stream;
@@ -232,6 +239,7 @@ struct rolling_postprocessor {
     return rolling_collect_list(input,
                                 default_outputs,
                                 preceding_window_begin,
+                                preceding_window_end,
                                 following_window_begin,
                                 min_periods,
                                 collect_agg._null_handling,
@@ -247,6 +255,7 @@ struct rolling_postprocessor {
     auto const collected_list = rolling_collect_list(input,
                                                      default_outputs,
                                                      preceding_window_begin,
+                                                     preceding_window_end,
                                                      following_window_begin,
                                                      min_periods,
                                                      collect_agg._null_handling,
@@ -305,6 +314,7 @@ struct rolling_postprocessor {
              ? rolling::nth_element<null_policy::EXCLUDE>(nth_agg._n,
                                                           input,
                                                           preceding_window_begin,
+                                                          preceding_window_end,
                                                           following_window_begin,
                                                           min_periods,
                                                           stream,
@@ -312,6 +322,7 @@ struct rolling_postprocessor {
              : rolling::nth_element<null_policy::INCLUDE>(nth_agg._n,
                                                           input,
                                                           preceding_window_begin,
+                                                          preceding_window_end,
                                                           following_window_begin,
                                                           min_periods,
                                                           stream,
@@ -334,10 +345,9 @@ struct rolling_postprocessor {
  * @param[out] output Output column device view
  * @param[out] output_valid_count Output count of valid values
  * @param[in] device_operator The operator used to perform a single window operation
- * @param[in] preceding_window_begin Rolling window size iterator, accumulates from
- *            in_col[i-preceding_window + 1] to in_col[i] inclusive
- * @param[in] following_window_begin Rolling window size iterator in the forward
- *            direction, accumulates from in_col[i] to in_col[i+following_window] inclusive
+ * @param[in] num_windows The number of windows (and hence output rows)
+ * @param[in] preceding_window_begin Iterator of absolute (inclusive) window starts
+ * @param[in] following_window_begin Iterator of absolute (exclusive) window ends
  */
 template <typename OutputType,
           int block_size,
@@ -351,6 +361,7 @@ __launch_bounds__(block_size) CUDF_KERNEL
                    mutable_column_device_view output,
                    size_type* __restrict__ output_valid_count,
                    DeviceRollingOperator device_operator,
+                   size_type num_windows,
                    PrecedingWindowIterator preceding_window_begin,
                    FollowingWindowIterator following_window_begin)
 {
@@ -359,19 +370,16 @@ __launch_bounds__(block_size) CUDF_KERNEL
 
   size_type warp_valid_count{0};
 
-  auto const num_rows = input.size();
-  auto active_threads = __ballot_sync(0xffff'ffffu, i < num_rows);
-  while (i < num_rows) {
+  auto active_threads = __ballot_sync(0xffff'ffffu, i < num_windows);
+  while (i < num_windows) {
     // The caller is required to provide window bounds that will
     // result in indexing that is in-bounds for the column. Therefore all
     // of these calculations cannot overflow and we can do everything
-    // in size_type arithmetic. Moreover, we require that start <=
-    // end, i.e., the window is never "reversed" though it may be empty.
-    auto const preceding_window = preceding_window_begin[i];
-    auto const following_window = following_window_begin[i];
-
-    size_type const start = i - preceding_window + 1;
-    size_type const end   = i + following_window + 1;
+    // in size_type arithmetic. A reversed window (start > end) is
+    // empty (SQL semantics), so normalise it to [start, start) here
+    // and the operators may assume start <= end.
+    size_type const start = preceding_window_begin[i];
+    size_type const end   = cuda::std::max(start, size_type{following_window_begin[i]});
 
     // aggregate
     // TODO: We should explore using shared memory to avoid redundant loads.
@@ -392,7 +400,7 @@ __launch_bounds__(block_size) CUDF_KERNEL
 
     // process next element
     i += stride;
-    active_threads = __ballot_sync(active_threads, i < num_rows);
+    active_threads = __ballot_sync(active_threads, i < num_windows);
   }
 
   // sum the valid counts across the whole block
@@ -414,6 +422,7 @@ struct rolling_window_launcher {
   std::unique_ptr<column> operator()(column_view const& input,
                                      column_view const& default_outputs,
                                      PrecedingWindowIterator preceding_window_begin,
+                                     PrecedingWindowIterator preceding_window_end,
                                      FollowingWindowIterator following_window_begin,
                                      int min_periods,
                                      [[maybe_unused]] rolling_aggregation const& agg,
@@ -430,8 +439,10 @@ struct rolling_window_launcher {
                                     size_type,
                                     device_storage_type_t<target_type_t<InputType, op>>>;
 
+      auto const num_windows =
+        static_cast<size_type>(cuda::std::distance(preceding_window_begin, preceding_window_end));
       auto output =
-        make_fixed_width_column(out_type, input.size(), mask_state::UNINITIALIZED, stream, mr);
+        make_fixed_width_column(out_type, num_windows, mask_state::UNINITIALIZED, stream, mr);
 
       auto const d_inp_ptr         = column_device_view::create(input, stream);
       auto const d_default_out_ptr = column_device_view::create(default_outputs, stream);
@@ -439,7 +450,7 @@ struct rolling_window_launcher {
       auto d_valid_count = cudf::detail::device_scalar<size_type>{0, stream, mr.get_temporary_mr()};
 
       auto constexpr block_size = 256;
-      auto const grid           = cudf::detail::grid_1d(input.size(), block_size);
+      auto const grid           = cudf::detail::grid_1d(num_windows, block_size);
 
       gpu_rolling<OutType, block_size>
         <<<grid.num_blocks, block_size, 0, stream.get()>>>(*d_inp_ptr,
@@ -448,6 +459,7 @@ struct rolling_window_launcher {
                                                            *d_out_ptr,
                                                            d_valid_count.data(),
                                                            device_op,
+                                                           num_windows,
                                                            preceding_window_begin,
                                                            following_window_begin);
       CUDF_CUDA_TRY(cudaGetLastError());
@@ -481,6 +493,7 @@ struct rolling_window_launcher {
   std::unique_ptr<column> operator()(column_view const&,
                                      column_view const&,
                                      PrecedingWindowIterator,
+                                     PrecedingWindowIterator,
                                      FollowingWindowIterator,
                                      int,
                                      rolling_aggregation const&,
@@ -506,6 +519,7 @@ struct dispatch_rolling {
   std::unique_ptr<column> operator()(column_view const& input,
                                      column_view const& default_outputs,
                                      PrecedingWindowIterator preceding_window_begin,
+                                     PrecedingWindowIterator preceding_window_end,
                                      FollowingWindowIterator following_window_begin,
                                      size_type min_periods,
                                      rolling_aggregation const& agg,
@@ -526,6 +540,7 @@ struct dispatch_rolling {
                               input,
                               default_outputs,
                               preceding_window_begin,
+                              preceding_window_end,
                               following_window_begin,
                               min_periods,
                               dynamic_cast<rolling_aggregation const&>(*preprocessed_aggs[0]),
@@ -539,6 +554,7 @@ struct dispatch_rolling {
                                                      default_outputs,
                                                      result_type,
                                                      preceding_window_begin,
+                                                     preceding_window_end,
                                                      following_window_begin,
                                                      min_periods,
                                                      stream,
@@ -548,19 +564,34 @@ struct dispatch_rolling {
 };
 
 /**
- * @copydoc cudf::rolling_window(column_view const& input,
- *                               PrecedingWindowIterator preceding_window_begin,
- *                               FollowingWindowIterator following_window_begin,
- *                               size_type min_periods,
- *                               rolling_aggregation const& agg,
- *                               cudf::memory_resources mr)
+ * @brief Apply a rolling aggregation over a sequence of windows of `input`.
  *
+ * Output row `i` aggregates the rows of `input` in the half-open interval
+ * `[preceding_window_begin[i], following_window_begin[i])`, for `i` in `[0, num_windows)` where
+ * `num_windows = distance(preceding_window_begin, preceding_window_end)`. The number of windows is
+ * independent of `input.size()`, except for aggregations that refer to the current row (LEAD,
+ * LAG, ROW_NUMBER), which require one window per input row.
+ *
+ * Window bounds must lie in `[0, input.size()]`; a window with start >= end is empty.
+ *
+ * @throws cudf::logic_error if `agg` is LEAD, LAG, or ROW_NUMBER and `num_windows != input.size()`.
+ *
+ * @param input The column to aggregate
+ * @param default_outputs Per-row default values for LEAD/LAG (or empty)
+ * @param preceding_window_begin Iterator to the first absolute (inclusive) window start
+ * @param preceding_window_end Iterator one past the last absolute window start
+ * @param following_window_begin Iterator to the first absolute (exclusive) window end
+ * @param min_periods Minimum number of observations in a window for a valid result
+ * @param agg The rolling aggregation
  * @param stream CUDA stream used for device memory operations and kernel launches.
+ * @param mr Device memory resource used to allocate the returned column's device memory
+ * @return A column with `num_windows` rows
  */
 template <typename PrecedingWindowIterator, typename FollowingWindowIterator>
 std::unique_ptr<column> rolling_window(column_view const& input,
                                        column_view const& default_outputs,
                                        PrecedingWindowIterator preceding_window_begin,
+                                       PrecedingWindowIterator preceding_window_end,
                                        FollowingWindowIterator following_window_begin,
                                        size_type min_periods,
                                        rolling_aggregation const& agg,
@@ -570,7 +601,18 @@ std::unique_ptr<column> rolling_window(column_view const& input,
   static_assert(warp_size == cudf::detail::size_in_bits<cudf::bitmask_type>(),
                 "bitmask_type size does not match CUDA warp size");
 
-  if (input.is_empty()) { return cudf::detail::empty_output_for_rolling_aggregation(input, agg); }
+  auto const num_windows = cuda::std::distance(preceding_window_begin, preceding_window_end);
+  CUDF_EXPECTS(num_windows >= 0 && num_windows <= std::numeric_limits<size_type>::max(),
+               "Number of windows exceeds the column size limit",
+               std::overflow_error);
+
+  if (agg.kind == aggregation::LEAD || agg.kind == aggregation::LAG ||
+      agg.kind == aggregation::ROW_NUMBER) {
+    CUDF_EXPECTS(num_windows == input.size(),
+                 "LEAD, LAG, and ROW_NUMBER require exactly one window per input row");
+  }
+
+  if (num_windows == 0) { return cudf::detail::empty_output_for_rolling_aggregation(input, agg); }
 
   if (cudf::is_dictionary(input.type())) {
     CUDF_EXPECTS(agg.kind == aggregation::COUNT_ALL || agg.kind == aggregation::COUNT_VALID ||
@@ -592,6 +634,7 @@ std::unique_ptr<column> rolling_window(column_view const& input,
                                input,
                                default_outputs,
                                preceding_window_begin,
+                               preceding_window_end,
                                following_window_begin,
                                min_periods,
                                agg,

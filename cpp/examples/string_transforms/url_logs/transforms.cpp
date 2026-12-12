@@ -22,6 +22,8 @@
 
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
+#include <cuda/memory_resource>
+
 #include <url_log_fragments.hpp>
 
 #include <chrono>
@@ -526,7 +528,7 @@ try {
   auto upstream_mr   = cudf::get_current_device_resource_ref();
   // Tracks setup, measured work, and output
   rmm::mr::statistics_resource_adaptor whole_stats{upstream_mr};
-  auto whole_mr = rmm::device_async_resource_ref{whole_stats};
+  auto whole_mr = cuda::mr::device_resource_ref{whole_stats};
   cudf::set_current_device_resource(whole_mr);
 
   nvtxRangePush("url_log_setup");
@@ -546,7 +548,7 @@ try {
 
   // Tracks measured work; nested allocations also update whole_stats.
   rmm::mr::statistics_resource_adaptor measured_stats{whole_mr};
-  auto measured_mr   = rmm::device_async_resource_ref{measured_stats};
+  auto measured_mr   = cuda::mr::device_resource_ref{measured_stats};
   auto run_transform = [&](cudf::memory_resources mr) {
     if (impl == "regex") {
       return run_regex(input_view, stream, mr);

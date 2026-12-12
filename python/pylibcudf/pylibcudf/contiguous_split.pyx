@@ -27,7 +27,10 @@ from pylibcudf.libcudf.contiguous_split cimport (
 )
 from pylibcudf.libcudf.table.table cimport table
 from pylibcudf.libcudf.table.table_view cimport table_view
-from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
+from pylibcudf.libcudf.utilities.memory_resource cimport (
+    memory_resources,
+    to_device_resource_ref,
+)
 from pylibcudf.libcudf.utilities.span cimport device_span
 
 from rmm.pylibrmm.device_buffer cimport DeviceBuffer
@@ -198,7 +201,10 @@ cdef class ChunkedPack:
             input.view(),
             user_buffer_size,
             _stream.view().get(),
-            memory_resources(temp_mr.get_mr(), temp_mr.get_mr()),
+            memory_resources(
+                to_device_resource_ref(temp_mr.get_mr()),
+                to_device_resource_ref(temp_mr.get_mr()),
+            ),
         )
 
         cdef ChunkedPack out = ChunkedPack.__new__(ChunkedPack)
@@ -365,7 +371,7 @@ cpdef PackedColumns pack(Table input, object stream: CudaStreamLike | None = Non
     cdef table_view c_input = input.view()
     with nogil:
         pack = move(make_unique[packed_columns](
-            cpp_pack(c_input, _cs, mr.get_mr())
+            cpp_pack(c_input, _cs, to_device_resource_ref(mr.get_mr()))
         ))
     return PackedColumns.from_libcudf(move(pack), _stream, mr)
 

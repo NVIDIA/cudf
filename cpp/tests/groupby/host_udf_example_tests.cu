@@ -20,6 +20,7 @@
 
 #include <cuda/buffer>
 #include <cuda/iterator>
+#include <cuda/memory_resource>
 #include <cuda/std/concepts>
 #include <cuda/std/limits>
 #include <cuda/std/tuple>
@@ -192,8 +193,8 @@ struct resource_checking_groupby_udf : host_udf_groupby_example {
 
   void expect_resources(cudf::memory_resources mr) const
   {
-    EXPECT_TRUE(mr.get_output_mr() == rmm::device_async_resource_ref{harness.output_mr()});
-    EXPECT_TRUE(mr.get_temporary_mr() == rmm::device_async_resource_ref{harness.temporary_mr()});
+    EXPECT_TRUE(mr.get_output_mr() == cuda::mr::device_resource_ref{harness.output_mr()});
+    EXPECT_TRUE(mr.get_temporary_mr() == cuda::mr::device_resource_ref{harness.temporary_mr()});
   }
 
   cudf::test::memory_resource_test_harness& harness;

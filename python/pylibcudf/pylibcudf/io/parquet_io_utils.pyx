@@ -31,6 +31,7 @@ from pylibcudf.libcudf.io.text cimport byte_range_info
 from pylibcudf.libcudf.utilities.device_buffer cimport (
     device_buffer as cuda_device_buffer,
 )
+from pylibcudf.libcudf.utilities.memory_resource cimport to_device_resource_ref
 from pylibcudf.libcudf.utilities.span cimport device_span
 from pylibcudf.utils cimport _get_memory_resource, _get_stream
 from typing import TYPE_CHECKING
@@ -118,7 +119,7 @@ cpdef list fetch_bloom_filters_to_device(
             std_span[const_byte_range_info](ranges_vec.data(), ranges_vec.size()),
             policy,
             _stream.view().get(),
-            _mr.get_mr(),
+            to_device_resource_ref(_mr.get_mr()),
         )
 
     cdef gpumemoryview owner_gv = _from_cuda_byte_buffer(
@@ -200,7 +201,7 @@ cpdef list fetch_byte_ranges_to_device(
             std_span[const_byte_range_info](ranges_vec.data(), ranges_vec.size()),
             policy,
             _stream.view().get(),
-            _mr.get_mr(),
+            to_device_resource_ref(_mr.get_mr()),
         )
 
     cdef gpumemoryview owner_gv = _from_cuda_byte_buffer(

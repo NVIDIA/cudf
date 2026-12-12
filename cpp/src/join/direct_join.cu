@@ -19,6 +19,7 @@
 #include <cub/device/device_transform.cuh>
 #include <cuda/buffer>
 #include <cuda/iterator>
+#include <cuda/memory_resource>
 #include <cuda/std/tuple>
 #include <cuda/stream>
 
@@ -75,7 +76,7 @@ cuda::device_buffer<size_type> build_lookup(column_view const& right_keys,
                                             std::size_t capacity,
                                             bool initialize,
                                             cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr)
+                                            cuda::mr::device_resource_ref mr)
 {
   auto lookup = cuda::device_buffer<size_type>(stream, mr, capacity, cuda::no_init);
   if (initialize) {

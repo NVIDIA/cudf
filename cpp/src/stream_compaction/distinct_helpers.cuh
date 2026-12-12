@@ -13,7 +13,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/exec_policy.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cuco/operator.hpp>
 #include <cuda/buffer>

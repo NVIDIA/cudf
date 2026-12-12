@@ -1223,7 +1223,7 @@ std::variant<column_view, scalar_column_view> get_column_view(column_input const
 
 // Due to the AST expression tree structure, we can't generate the IR without the target
 // tables
-transform_args ast_converter::compute_table(
+transform_args lower_transform(
   target target_id,
   std::span<std::reference_wrapper<ast::expression const> const> expressions,
   cudf::lto_fragments fragments,
@@ -1292,18 +1292,18 @@ transform_args ast_converter::compute_table(
   return result;
 }
 
-transform_args ast_converter::filter(target target_id,
-                                     ast::expression const& expr,
-                                     cudf::lto_fragments fragments,
-                                     table_view const& left_table,
-                                     table_view const& right_table,
-                                     std::string_view function_name,
-                                     cuda::stream_ref stream,
-                                     cudf::memory_resources mr)
+transform_args lower_filter(target target_id,
+                            ast::expression const& expr,
+                            cudf::lto_fragments fragments,
+                            table_view const& left_table,
+                            table_view const& right_table,
+                            std::string_view function_name,
+                            cuda::stream_ref stream,
+                            cudf::memory_resources mr)
 {
   auto filter = ast::detail::predicate{expr};
   std::array<std::reference_wrapper<ast::expression const>, 1> expressions{filter};
-  return compute_table(
+  return lower_transform(
     target_id, expressions, fragments, left_table, right_table, function_name, stream, mr);
 }
 

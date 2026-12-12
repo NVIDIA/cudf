@@ -8,17 +8,11 @@ from typing import TYPE_CHECKING
 
 from cudf_polars.dsl.ir import IR
 from cudf_polars.dsl.tracing import log_do_evaluate
-from cudf_polars.streaming.dispatch import lower_ir_node
-from cudf_polars.streaming.utils import _dynamic_planning_on
 
 if TYPE_CHECKING:
-    from collections.abc import MutableMapping
-
     from cudf_polars.containers import DataFrame
     from cudf_polars.dsl.expr import NamedExpr
     from cudf_polars.dsl.ir import IRExecutionContext
-    from cudf_polars.streaming.dispatch import LowerIRTransformer
-    from cudf_polars.streaming.parallel import PartitionInfo
     from cudf_polars.typing import Schema
 
 
@@ -64,34 +58,3 @@ class Shuffle(IR):
         """Evaluate and return a dataframe."""
         # Single-partition Shuffle evaluation is a no-op
         return df
-
-
-@lower_ir_node.register(Shuffle)
-def _(
-    ir: Shuffle, rec: LowerIRTransformer
-) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
-    # Simple lower_ir_node handling for the default hash-based shuffle.
-    # More-complex logic (e.g. joining and sorting) should
-    # be handled separately.
-    from cudf_polars.streaming.parallel import PartitionInfo
-
-    (child,) = ir.children
-
-    # Check for dynamic planning - may have more partitions at runtime
-    config_options = rec.state["config_options"]
-    new_child, pi = rec(child)
-    already_partitioned = ir.keys == pi[new_child].partitioned_on
-    single_partition = pi[new_child].count == 1 and not _dynamic_planning_on(
-        config_options
-    )
-    if single_partition or already_partitioned:
-        # Already shuffled
-        return new_child, pi
-    new_node = ir.reconstruct([new_child])
-    pi[new_node] = PartitionInfo(
-        # Default shuffle preserves partition count
-        count=pi[new_child].count,
-        # Add partitioned_on info
-        partitioned_on=ir.keys,
-    )
-    return new_node, pi

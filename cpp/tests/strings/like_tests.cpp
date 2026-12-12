@@ -11,7 +11,40 @@
 #include <cudf/strings/contains.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 
+#include <string>
+
 struct StringsLikeTests : public cudf::test::BaseFixture {};
+
+TEST_F(StringsLikeTests, TrailingNullCharacter)
+{
+  // Exercise both sides of the 72-byte row/warp dispatch boundary.
+  for (auto const length : {8, 71, 72, 96}) {
+    SCOPED_TRACE(length);
+    auto const prefix = std::string(length, 'a');
+    auto const nul    = std::string(1, '\0');
+    auto const input  = cudf::test::strings_column_wrapper(
+      {prefix, prefix + nul, prefix + nul + nul, prefix + "é", prefix + "é" + nul});
+    auto const sv = cudf::strings_column_view(input);
+
+    auto const expected =
+      cudf::test::fixed_width_column_wrapper<bool>({false, true, false, false, false});
+    auto results = cudf::strings::like(sv, std::string_view(prefix + nul), "\\");
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+
+    auto const patterns = cudf::test::strings_column_wrapper(
+      {prefix + nul, prefix + nul, prefix + nul + nul, prefix + "é" + nul, prefix + "é" + nul});
+    auto const expected_patterns =
+      cudf::test::fixed_width_column_wrapper<bool>({false, true, true, false, true});
+    results =
+      cudf::strings::like(sv, cudf::strings_column_view(patterns), cudf::string_scalar("\\"));
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected_patterns);
+
+    auto const expected_mid =
+      cudf::test::fixed_width_column_wrapper<bool>({false, true, true, false, false});
+    results = cudf::strings::like(sv, std::string_view("%a" + nul + "%"), "\\");
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected_mid);
+  }
+}
 
 TEST_F(StringsLikeTests, Basic)
 {
@@ -329,6 +362,55 @@ TEST_F(StringsLikeTests, Escape)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
   results = cudf::strings::like(sv, std::string_view("%a^_b"), escape);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+}
+
+TEST_F(StringsLikeTests, EscapedEscape)
+{
+  // check both the row-per-thread (short) and warp-parallel (long) code paths
+  for (auto const n : {2, 24}) {
+    std::string dirs;
+    for (int i = 0; i < n; ++i) {
+      dirs += "dir/";
+    }
+    auto input    = cudf::test::strings_column_wrapper({"C:\\" + dirs, "D:\\" + dirs, "C:" + dirs});
+    auto const sv = cudf::strings_column_view(input);
+    auto expected = cudf::test::fixed_width_column_wrapper<bool>({true, false, false});
+
+    auto results = cudf::strings::like(sv, std::string_view("C:\\\\%"), std::string_view("\\"));
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+    results  = cudf::strings::like(sv, std::string_view("%\\\\%/"), std::string_view("\\"));
+    expected = cudf::test::fixed_width_column_wrapper<bool>({true, true, false});
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+
+    input   = cudf::test::strings_column_wrapper({"C:!" + dirs, "D:!" + dirs, "C:" + dirs});
+    results = cudf::strings::like(
+      cudf::strings_column_view(input), std::string_view("C:!!%"), std::string_view("!"));
+    expected = cudf::test::fixed_width_column_wrapper<bool>({true, false, false});
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+  }
+}
+
+TEST_F(StringsLikeTests, OverlappingSuffix)
+{
+  // check both the row-per-thread (short) and warp-parallel (long) code paths
+  for (auto const n : {2, 24}) {
+    std::string dirs;
+    for (int i = 0; i < n; ++i) {
+      dirs += "dir/";
+    }
+    auto input = cudf::test::strings_column_wrapper(
+      {dirs + "前界後", dirs + "前界界後", dirs + "前界別", dirs + "ab", dirs + "aab"});
+    auto patterns = cudf::test::strings_column_wrapper(
+      {dirs + "前界%界後", dirs + "前界%界後", dirs + "前界%後", dirs + "a%ab", dirs + "a%ab"});
+    auto results =
+      cudf::strings::like(cudf::strings_column_view(input), cudf::strings_column_view(patterns));
+    auto expected = cudf::test::fixed_width_column_wrapper<bool>({false, true, false, false, true});
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+
+    results  = cudf::strings::like(cudf::strings_column_view(input), dirs + "前界%界後");
+    expected = cudf::test::fixed_width_column_wrapper<bool>({false, true, false, false, false});
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+  }
 }
 
 TEST_F(StringsLikeTests, MultiplePatterns)

@@ -16,6 +16,7 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/stream>
 
@@ -96,14 +97,14 @@ std::unique_ptr<column> pad(strings_column_view const& input,
                             side_type side,
                             std::string_view fill_char,
                             cuda::stream_ref stream,
-                            rmm::device_async_resource_ref mr)
+                            cudf::memory_resources mr)
 {
   if (input.is_empty()) return make_empty_column(type_id::STRING);
   CUDF_EXPECTS(!fill_char.empty(), "fill_char parameter must not be empty");
   auto d_fill_char          = char_utf8{0};
   auto const fill_char_size = to_char_utf8(fill_char.data(), d_fill_char);
 
-  auto d_strings = column_device_view::create(input.parent(), stream);
+  auto d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
 
   auto [offsets_column, chars] = [&] {
     if (side == side_type::LEFT) {
@@ -119,7 +120,7 @@ std::unique_ptr<column> pad(strings_column_view const& input,
 
   return make_strings_column(input.size(),
                              std::move(offsets_column),
-                             chars.release(),
+                             std::move(chars),
                              input.null_count(),
                              cudf::detail::copy_bitmask(input.parent(), stream, mr));
 }
@@ -178,17 +179,17 @@ struct zfill_fn {
 std::unique_ptr<column> zfill(strings_column_view const& input,
                               size_type width,
                               cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr)
+                              cudf::memory_resources mr)
 {
   if (input.is_empty()) return make_empty_column(type_id::STRING);
 
-  auto d_strings               = column_device_view::create(input.parent(), stream);
+  auto d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
   auto [offsets_column, chars] = make_strings_children(
     zfill_fn<constant_width>{*d_strings, constant_width{width}}, input.size(), stream, mr);
 
   return make_strings_column(input.size(),
                              std::move(offsets_column),
-                             chars.release(),
+                             std::move(chars),
                              input.null_count(),
                              cudf::detail::copy_bitmask(input.parent(), stream, mr));
 }
@@ -196,15 +197,15 @@ std::unique_ptr<column> zfill(strings_column_view const& input,
 std::unique_ptr<column> zfill_by_widths(strings_column_view const& input,
                                         column_view const& widths,
                                         cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cudf::memory_resources mr)
 {
   if (input.is_empty()) { return make_empty_column(type_id::STRING); }
   CUDF_EXPECTS(widths.size() == input.size(),
                "widths column must be the same size as the input column",
                std::invalid_argument);
 
-  auto d_strings = column_device_view::create(input.parent(), stream);
-  auto d_widths  = column_device_view::create(widths, stream);
+  auto d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
+  auto d_widths  = column_device_view::create(widths, stream, mr.as_temporary());
 
   auto [offsets_column, chars] = make_strings_children(
     zfill_fn<column_width>{*d_strings, column_width{*d_widths}}, input.size(), stream, mr);
@@ -213,7 +214,7 @@ std::unique_ptr<column> zfill_by_widths(strings_column_view const& input,
     cudf::detail::bitmask_and(table_view({input.parent(), widths}), stream, mr);
 
   return make_strings_column(
-    input.size(), std::move(offsets_column), chars.release(), null_count, std::move(null_mask));
+    input.size(), std::move(offsets_column), std::move(chars), null_count, std::move(null_mask));
 }
 
 }  // namespace detail
@@ -225,7 +226,7 @@ std::unique_ptr<column> pad(strings_column_view const& input,
                             side_type side,
                             std::string_view fill_char,
                             cuda::stream_ref stream,
-                            rmm::device_async_resource_ref mr)
+                            cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::pad(input, width, side, fill_char, stream, mr);
@@ -234,7 +235,7 @@ std::unique_ptr<column> pad(strings_column_view const& input,
 std::unique_ptr<column> zfill(strings_column_view const& input,
                               size_type width,
                               cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr)
+                              cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::zfill(input, width, stream, mr);
@@ -243,7 +244,7 @@ std::unique_ptr<column> zfill(strings_column_view const& input,
 std::unique_ptr<column> zfill_by_widths(strings_column_view const& input,
                                         column_view const& widths,
                                         cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::zfill_by_widths(input, widths, stream, mr);

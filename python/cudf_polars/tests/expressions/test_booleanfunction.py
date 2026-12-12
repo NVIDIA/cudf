@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from typing import TYPE_CHECKING
 
 import pytest
@@ -265,6 +265,32 @@ def test_boolean_is_in(engine: pl.GPUEngine, expr):
     assert_gpu_result_equal(q, engine=engine)
 
 
+@pytest.mark.parametrize(
+    "needles, haystack",
+    [
+        pytest.param(pl.Series([1, 2, 3], dtype=pl.Int32()), [3, 1], id="int32"),
+        pytest.param(pl.Series([1, 2, 3], dtype=pl.UInt8()), [3, 1], id="uint8"),
+        pytest.param(
+            pl.Series([1.0, 2.0, 3.0], dtype=pl.Float32()), [3.0, 1.0], id="float32"
+        ),
+        pytest.param(
+            pl.Series(
+                [datetime(2020, 1, 1), datetime(2020, 1, 2)], dtype=pl.Datetime("ms")
+            ),
+            [datetime(2020, 1, 2)],
+            id="datetime_ms",
+        ),
+    ],
+)
+def test_boolean_is_in_list_literal_non_default_dtype(
+    engine: pl.GPUEngine, needles, haystack
+):
+    # Polars types the list as List of the column's dtype, which is not the
+    # dtype its Python values infer as.
+    q = pl.LazyFrame({"a": needles}).select(pl.col("a").is_in(haystack))
+    assert_gpu_result_equal(q, engine=engine)
+
+
 @pytest.mark.parametrize("expr", [pl.Expr.and_, pl.Expr.or_, pl.Expr.xor])
 def test_boolean_kleene_logic(engine: pl.GPUEngine, expr):
     ldf = pl.LazyFrame(
@@ -311,9 +337,10 @@ def test_expr_is_in_only_null(engine: pl.GPUEngine, needles, nulls_equal):
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_expr_is_in_only_nulls_string(engine: pl.GPUEngine):
+@pytest.mark.parametrize("nulls_equal", [False, True])
+def test_expr_is_in_only_nulls_string(engine: pl.GPUEngine, nulls_equal):
     ldf = pl.LazyFrame({"a": ["x", None, "y"]})
-    q = ldf.select(pl.col("a").is_in([None, None], nulls_equal=True))
+    q = ldf.select(pl.col("a").is_in([None, None], nulls_equal=nulls_equal))
     assert_gpu_result_equal(q, engine=engine)
 
 

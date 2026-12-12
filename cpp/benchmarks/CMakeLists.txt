@@ -8,28 +8,38 @@
 find_package(Threads REQUIRED)
 
 add_library(
-  cudf_datagen STATIC common/generate_input.cu common/generate_skewed_data.cpp
-                      common/generate_nested_types.cpp
+  cudf_benchmark_helpers common/generate_input.cu common/generate_skewed_data.cpp
+                         common/generate_nested_types.cpp
 )
-target_compile_features(cudf_datagen PUBLIC cxx_std_20 cuda_std_20)
+set_target_properties(cudf_benchmark_helpers PROPERTIES INSTALL_RPATH "\$ORIGIN")
+target_link_libraries(cudf_benchmark_helpers PUBLIC cudf::cudftestutil)
+cudf_link_test_frameworks(cudf_benchmark_helpers ${BUILD_SHARED_LIBS} nvbench::nvbench)
 
+target_compile_features(cudf_benchmark_helpers PUBLIC cxx_std_20 cuda_std_20)
 target_compile_options(
-  cudf_datagen PUBLIC "$<$<COMPILE_LANGUAGE:CXX>:${CUDF_CXX_FLAGS};${CUDF_CXX_TEST_FLAGS}>"
-                      "$<$<COMPILE_LANGUAGE:CUDA>:${CUDF_CUDA_FLAGS}>"
+  cudf_benchmark_helpers
+  PUBLIC "$<$<COMPILE_LANGUAGE:CXX>:${CUDF_CXX_FLAGS};${CUDF_CXX_TEST_FLAGS}>"
+         "$<$<COMPILE_LANGUAGE:CUDA>:${CUDF_CUDA_FLAGS}>"
 )
-
 target_link_libraries(
-  cudf_datagen
-  PUBLIC GTest::gmock GTest::gtest nvbench::nvbench Threads::Threads cudf cudf::cudftestutil
-         nvtx3::nvtx3-cpp
+  cudf_benchmark_helpers
+  PUBLIC Threads::Threads cudf nvtx3::nvtx3-cpp
   PRIVATE $<TARGET_NAME_IF_EXISTS:conda_env>
 )
-
 target_include_directories(
-  cudf_datagen
+  cudf_benchmark_helpers
   PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>" "$<BUILD_INTERFACE:${CUDF_SOURCE_DIR}>"
          "$<BUILD_INTERFACE:${CUDF_SOURCE_DIR}/src>"
 )
+
+if(BUILD_SHARED_LIBS)
+  install(
+    TARGETS cudf_benchmark_helpers
+    LIBRARY DESTINATION ${lib_dir}
+            COMPONENT benchmarking
+            EXCLUDE_FROM_ALL
+  )
+endif()
 
 add_library(
   ndsh_data_generator STATIC
@@ -64,8 +74,8 @@ add_library(
                                common/nvbench_utilities.cpp
 )
 target_link_libraries(
-  cudf_benchmark_common PRIVATE cudf_datagen $<TARGET_NAME_IF_EXISTS:conda_env> GTest::gmock
-                                GTest::gtest kvikio::kvikio
+  cudf_benchmark_common PRIVATE cudf_benchmark_helpers $<TARGET_NAME_IF_EXISTS:conda_env>
+                                kvikio::kvikio
 )
 
 add_custom_command(
@@ -84,16 +94,15 @@ function(ConfigureNVBench CMAKE_BENCH_NAME)
   set_target_properties(
     ${CMAKE_BENCH_NAME}
     PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<BUILD_INTERFACE:${CUDF_BINARY_DIR}/benchmarks>"
-               INSTALL_RPATH "\$ORIGIN/../../../lib"
+               INSTALL_RPATH "\$ORIGIN/../../../${lib_dir}"
   )
   target_link_libraries(
-    ${CMAKE_BENCH_NAME}
-    PRIVATE cudf_benchmark_common ndsh_data_generator cudf_datagen nvbench::nvbench
-            $<TARGET_NAME_IF_EXISTS:conda_env> cudf::cudftestutil_objects
+    ${CMAKE_BENCH_NAME} PRIVATE cudf_benchmark_common ndsh_data_generator cudf_benchmark_helpers
+                                $<TARGET_NAME_IF_EXISTS:conda_env>
   )
   install(
     TARGETS ${CMAKE_BENCH_NAME}
-    COMPONENT testing
+    COMPONENT benchmarking
     DESTINATION bin/benchmarks/libcudf
     EXCLUDE_FROM_ALL
   )
@@ -164,6 +173,8 @@ ConfigureNVBench(
   join/mixed_join.cpp
   join/multiplicity_join.cpp
   join/sort_merge_join.cpp
+  join/streaming_hash_join.cpp
+  join/streaming_join.cpp
 )
 
 # ##################################################################################################
@@ -483,6 +494,7 @@ ConfigureNVBench(
   string/find.cpp
   string/find_instance.cpp
   string/find_multiple.cpp
+  string/find_skewed.cpp
   string/intcast.cpp
   string/join_strings.cpp
   string/lengths.cpp
@@ -520,7 +532,7 @@ target_link_libraries(MULTIBYTE_SPLIT_NVBENCH PRIVATE ZLIB::ZLIB)
 # ##################################################################################################
 # * decimal benchmark
 # ---------------------------------------------------------------------------------
-ConfigureNVBench(DECIMAL_NVBENCH decimal/convert_floating.cpp)
+ConfigureNVBench(DECIMAL_NVBENCH decimal/convert_floating.cpp decimal/divide_decimal.cpp)
 
 # ##################################################################################################
 # * reshape benchmark

@@ -77,7 +77,6 @@ if TYPE_CHECKING:
     from cudf_polars.engine.core import T
     from cudf_polars.engine.options import StreamingOptions
     from cudf_polars.engine.persisted_result import PersistedQueryResult
-    from cudf_polars.quent._context import QuentQueryWorkerState
     from cudf_polars.streaming.parallel import ConfigOptions
     from cudf_polars.utils.config import StreamingExecutor
 
@@ -201,7 +200,6 @@ def evaluate_pipeline_ray_mode(
                     ir_ref,
                     actor_config_options,
                     collect_metadata=collect_metadata,
-                    quent_context=config_options.executor.quent_context,
                     query_id=query_id,
                 )
                 for rank in rank_actors
@@ -389,6 +387,7 @@ class RankActor:
                 self._quent_worker_runtime = None
         if quent_context is not None and collector_address is not None:
             assert self._comm is not None
+            assert self._ctx is not None
             self._quent_worker_runtime = QuentWorkerRuntime.create(
                 quent_context,
                 collector_address,
@@ -396,6 +395,7 @@ class RankActor:
                 rank=self._comm.rank,
                 nranks=self._nranks,
                 instance_name=f"RankActor-{self._worker_id.hex[:8]}",
+                buffer_resource=self._ctx.br(),
             )
 
     def reset(
@@ -474,6 +474,8 @@ class RankActor:
         # to the now-shutdown Context.
         self._mr = self._ctx.br().device_mr_adaptor()
         rmm.mr.set_current_device_resource(self._mr)
+        if self._quent_worker_runtime is not None:
+            self._quent_worker_runtime._record_current_memory_limits(self._ctx.br())
 
     def shutdown(self) -> None:
         """
@@ -485,16 +487,23 @@ class RankActor:
         if self._kvikio_monitor is not None:
             self._kvikio_monitor.stop()
             self._kvikio_monitor = None
-        self._py_executor.shutdown(wait=True, cancel_futures=True)
         # Release resources in dependency order before exit_actor() terminates
         # the process. Shut down the Context explicitly on the same thread
         # that constructed it.
         try:
-            # Drop persisted partitions before tearing down the Context.
-            rank_local_store.close_all()
+            # Stop Python producers before the Quent runtime disables BufferResource
+            # recording, then tear down the Context.
+            steps: list[Callable[[], object]] = [
+                lambda: self._py_executor.shutdown(wait=True, cancel_futures=True),
+                rank_local_store.close_all,
+            ]
+            if self._quent_worker_runtime is not None:
+                steps.append(self._quent_worker_runtime.close)
             if self._ctx is not None:
-                self._ctx.shutdown()
+                steps.append(self._ctx.shutdown)
+            run_cleanup_steps("Ray worker teardown failed", *steps)
         finally:
+            self._quent_worker_runtime = None
             self._ctx = None
             self._comm = None
             self._mr = None
@@ -564,7 +573,6 @@ class RankActor:
         config_options: ConfigOptions[StreamingExecutor],
         *,
         collect_metadata: bool,
-        quent_context: cudf_polars.quent.QuentConfig | None,
         query_id: uuid.UUID,
     ) -> tuple[int, pl.DataFrame, list[ChannelMetadata] | None]:
         """
@@ -583,8 +591,6 @@ class RankActor:
             Executor configuration forwarded from the client.
         collect_metadata
             If ``True``, collect channel metadata during execution.
-        quent_context
-            The client's current quent context.
         query_id
             Unique identifier for the query, propagated into actor traces.
 
@@ -610,12 +616,6 @@ class RankActor:
         # object store (pickle / Arrow IPC). The DataFrame is already on CPU at
         # this point (to_polars() copies the result off-GPU), so no GPU memory
         # crosses process boundaries.
-        quent_query_worker_state: QuentQueryWorkerState | None = None
-        if quent_context is not None:
-            assert self._quent_worker_runtime is not None
-            quent_query_worker_state = self._quent_worker_runtime.query_worker_state(
-                query_id
-            )
         # evaluate_on_rank always collects metadata internally so we can read
         # metadata[-1].duplicated to decide whether to suppress this rank's
         # output. The client concatenates each rank's result, so without this
@@ -630,7 +630,7 @@ class RankActor:
             self._py_executor,
             ir,
             config_options,
-            quent_query_worker_state=quent_query_worker_state,
+            quent_worker_runtime=self._quent_worker_runtime,
             query_id=query_id,
         )
         gpu_df = drop_if_replicated(gpu_df, self._comm.rank, metadata)
@@ -673,12 +673,6 @@ class RankActor:
         """
         if self._ctx is None or self._comm is None:
             raise RuntimeError("setup_worker must be called before execute_persisted")
-        quent_query_worker_state = None
-        if config_options.executor.quent_context is not None:
-            assert self._quent_worker_runtime is not None
-            quent_query_worker_state = self._quent_worker_runtime.query_worker_state(
-                query_id
-            )
         return persisted_result.evaluate_and_persist(
             uid,
             self._ctx,
@@ -690,7 +684,7 @@ class RankActor:
             # Partitions are gathered to the client and concatenated, so a
             # duplicated output is deduplicated to a single copy.
             deduplicate_replicated=True,
-            quent_query_worker_state=quent_query_worker_state,
+            quent_worker_runtime=self._quent_worker_runtime,
         )
 
     def drop_persisted(self, uid: str, query_id: uuid.UUID) -> None:
@@ -1309,10 +1303,13 @@ class RayEngine(StreamingEngine):
             ).values()
         )
 
-    # TODO: adopt polars' Engine.execute(lf, *, optimizations) contract so we can
-    # return our own result type from LazyFrame.execute(engine=...) too (See https://github.com/NVIDIA/cudf/issues/22917).
     @unstable()
-    def execute(self, lf: pl.LazyFrame) -> PersistedQueryResult:  # type: ignore[override]
+    def execute(
+        self,
+        lf: pl.LazyFrame,
+        *,
+        optimizations: pl.QueryOptFlags | None = None,
+    ) -> PersistedQueryResult:
         """
         Execute a :class:`~polars.LazyFrame` and return a distributed result.
 
@@ -1324,6 +1321,9 @@ class RayEngine(StreamingEngine):
         ----------
         lf
             The lazy query to execute.
+        optimizations
+            Optimization passes to apply before execution. If ``None``, the
+            default optimizations apply.
 
         Returns
         -------
@@ -1337,4 +1337,6 @@ class RayEngine(StreamingEngine):
         ...     df = result.lazy().filter(pl.col("x") > 0).collect(engine=engine)
         """
         backend = RayPersistedBackend(self._store_uid, self.rank_actors)
-        return execute_persisted_query(self, lf, backend, self._store_uid)
+        return execute_persisted_query(
+            self, lf, backend, self._store_uid, optimizations
+        )

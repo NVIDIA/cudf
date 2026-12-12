@@ -7,11 +7,10 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/valid_if.cuh>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/traits.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cuda/buffer>
 #include <cuda/iterator>
@@ -62,22 +61,19 @@ template <typename TargetType, typename TransformFunc>
 std::unique_ptr<column> compute_variance_std(TransformFunc&& transform_fn,
                                              size_type size,
                                              cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr)
+                                             cudf::memory_resources mr)
 {
   auto output = make_numeric_column(
     data_type(type_to_id<TargetType>()), size, mask_state::UNALLOCATED, stream, mr);
 
   // Since we may have new null rows depending on the group count, we need to generate a new null
   // mask from scratch.
-  cuda::device_buffer<bool> validity(
-    stream, cudf::get_current_device_resource_ref(), size, cuda::no_init);
+  cuda::device_buffer<bool> validity(stream, mr.get_temporary_mr(), size, cuda::no_init);
 
   auto const out_it =
     cuda::make_zip_iterator(output->mutable_view().begin<TargetType>(), validity.begin());
-  thrust::tabulate(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                   out_it,
-                   out_it + size,
-                   transform_fn);
+  thrust::tabulate(
+    cudf::detail::exec_policy_nosync(stream, mr), out_it, out_it + size, transform_fn);
 
   auto [null_mask, null_count] =
     cudf::detail::valid_if(validity.begin(), validity.end(), cuda::std::identity{}, stream, mr);
@@ -92,7 +88,7 @@ std::unique_ptr<column> compute_variance(column_view const& m2,
                                          column_view const& count,
                                          size_type ddof,
                                          cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         cudf::memory_resources mr)
 {
   check_input_types(m2, count);
 
@@ -111,7 +107,7 @@ std::unique_ptr<column> compute_std(column_view const& m2,
                                     column_view const& count,
                                     size_type ddof,
                                     cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
+                                    cudf::memory_resources mr)
 {
   check_input_types(m2, count);
 

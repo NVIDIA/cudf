@@ -8,15 +8,12 @@ import warnings
 from pickle import dumps
 from typing import TYPE_CHECKING, Any
 
-import cachetools
 import cupy as cp
-import llvmlite.binding as ll
 import numpy as np
 from cuda.bindings import runtime
 from numba_cuda_mlir import cuda, models
 from numba_cuda_mlir.models import register_model
 from numba_cuda_mlir.numba_cuda import types as nb_types
-from numba_cuda_mlir.numba_cuda.descriptor import cuda_target
 from numba_cuda_mlir.numba_cuda.np import numpy_support
 from numba_cuda_mlir.numba_cuda.typing.typeof import typeof
 from numba_cuda_mlir.types import CPointer, Record, Tuple, int64, void
@@ -84,9 +81,6 @@ JIT_SUPPORTED_TYPES = (
 LIBCUDF_BITMASK_TYPE = numpy_support.from_dtype(SIZE_TYPE_DTYPE)
 MASK_BITSIZE = SIZE_TYPE_DTYPE.itemsize * 8
 
-precompiled: cachetools.LRUCache = cachetools.LRUCache(maxsize=32)
-
-
 DEPRECATED_SM_REGEX = "Architectures prior to '<compute/sm>_75' are deprecated"
 
 
@@ -119,17 +113,23 @@ def _supported_cols_from_frame(frame, supported_types=JIT_SUPPORTED_TYPES):
     }
 
 
+def _column_data_type(col):
+    """The numba type of a column's data buffer as seen by a UDF kernel.
+
+    A C-contiguous array for fixed-width dtypes; a pointer to ``mlir_string``
+    for string columns.
+    """
+    if _is_string_dtype(col.dtype):
+        return CPointer(mlir_string)
+    return numpy_support.from_dtype(col.dtype)[::1]
+
+
 def _masked_array_type_from_col(col):
     """
     Return kernel arg type per column: Array for unmasked, Tuple(data, mask) for masked.
     Matches original numba extension: unmasked -> single array, masked -> unpacked (d, m).
     """
-    if _is_string_dtype(col.dtype):
-        col_type = CPointer(mlir_string)
-    else:
-        nb_scalar_ty = numpy_support.from_dtype(col.dtype)
-        col_type = nb_scalar_ty[::1]
-
+    col_type = _column_data_type(col)
     if col.mask is None:
         return col_type
     return Tuple((col_type, LIBCUDF_BITMASK_TYPE[::1]))
@@ -255,6 +255,31 @@ def _get_input_args_from_frame(fr: IndexedFrame) -> list:
     return args + offsets
 
 
+def _get_columns_tuple_from_frame(fr: IndexedFrame) -> tuple:
+    """Build the ``columns`` kernel argument for the metaprogrammed kernels.
+
+    One ``(data, mask, offset)`` entry per supported column. ``mask`` is an
+    empty bitmask array for columns without a validity mask (the kernel checks
+    ``mask.size == 0``); ``offset`` carries the column's slice offset.
+    """
+    columns = []
+    for col in _supported_cols_from_frame(fr).values():
+        if _is_string_dtype(col.dtype):
+            data = ManagedStrArrayWrapper(
+                column_to_mlir_string_array_init_heap(col.plc_column)
+            )
+        else:
+            data = _buffer_as_dtyped_view(col.data, len(col), col.dtype)
+        if col.mask is not None:
+            mask_itemsize = np.dtype(SIZE_TYPE_DTYPE).itemsize
+            mask_n = col.mask.size // mask_itemsize
+            mask = _buffer_as_dtyped_view(col.mask, mask_n, SIZE_TYPE_DTYPE)
+        else:
+            mask = cp.empty(0, dtype=SIZE_TYPE_DTYPE)
+        columns.append((data, mask, col.offset))
+    return tuple(columns)
+
+
 def _output_args_for_udf_kernel(ans_col, ans_mask, n):
     """Build output_args for kernel launch. Mask as writable array for numba_cuda_mlir kernel."""
     with ans_mask.data.access(mode="write"):
@@ -310,28 +335,20 @@ def _make_free_string_kernel():
     return free_mlir_string_array
 
 
-# The only supported data layout in NVVM.
-# See: https://docs.nvidia.com/cuda/nvvm-ir-spec/index.html?#data-layout
-_nvvm_data_layout = (
-    "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-"
-    "i128:128:128-f32:32:32-f64:64:64-v16:16:16-v32:32:32-"
-    "v64:64:64-v128:128:128-n16:32:64"
-)
-
-
 def _get_extensionty_size(ty):
     """
     Return the size of an extension type in bytes.
-    MLIR-path types (MLIRStringType, GroupType) define
-    _extensionty_size and are handled here without using the Numba/CUDA
-    data model.
+
+    Extension types (e.g. MLIRStringType, CooperativeArrayType) must define
+    ``_extensionty_size`` to match their device struct layout.
     """
     size = getattr(type(ty), "_extensionty_size", None)
-    if size is not None:
-        return size
-    target_data = ll.create_target_data(_nvvm_data_layout)
-    llty = cuda_target.target_context.data_model_manager[ty].get_value_type()
-    return llty.get_abi_size(target_data)
+    if size is None:
+        raise TypeError(
+            f"{type(ty).__name__} must define _extensionty_size to be used "
+            "as a UDF extension type"
+        )
+    return size
 
 
 def initfunc(f):

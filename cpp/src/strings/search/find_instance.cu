@@ -83,7 +83,7 @@ std::unique_ptr<column> find_instance(strings_column_view const& input,
                                       string_scalar const& target,
                                       size_type instance,
                                       cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      cudf::memory_resources mr)
 {
   CUDF_EXPECTS(
     instance >= 0, "Parameter instance must be positive integer or zero.", std::invalid_argument);
@@ -100,7 +100,7 @@ std::unique_ptr<column> find_instance(strings_column_view const& input,
   if (input.size() == input.null_count()) { return results; }
 
   auto d_target  = target.value(stream);
-  auto d_strings = column_device_view::create(input.parent(), stream);
+  auto d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
   auto d_results = results->mutable_view().data<size_type>();
 
   constexpr thread_index_type block_size = 256;
@@ -120,7 +120,7 @@ std::unique_ptr<column> find_instance(strings_column_view const& input,
                                       string_scalar const& target,
                                       size_type instance,
                                       cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::find_instance(input, target, instance, stream, mr);

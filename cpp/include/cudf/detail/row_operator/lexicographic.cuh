@@ -29,9 +29,9 @@
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
-#include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda/buffer>
 #include <cuda/std/concepts>
 #include <cuda/std/limits>
 #include <cuda/std/optional>
@@ -49,6 +49,20 @@ namespace CUDF_EXPORT cudf {
 namespace detail::row::lexicographic {
 
 using optional_dremel_view = cuda::std::optional<detail::dremel_device_view const>;
+
+// Self comparisons share column scales, but custom comparators may inspect decimal metadata.
+template <typename PhysicalElementComparator>
+auto self_physical_element_comparator(PhysicalElementComparator comparator)
+{
+  if constexpr (cuda::std::is_same_v<PhysicalElementComparator, physical_element_comparator<>>) {
+    return physical_element_comparator<true>{};
+  } else if constexpr (cuda::std::is_same_v<PhysicalElementComparator,
+                                            sorting_physical_element_comparator<>>) {
+    return sorting_physical_element_comparator<true>{};
+  } else {
+    return comparator;
+  }
+}
 
 // The has_nested_columns template parameter of the device_row_comparator is
 // necessary to help the compiler optimize our code. Without it, the list and
@@ -99,7 +113,7 @@ using optional_dremel_view = cuda::std::optional<detail::dremel_device_view cons
  */
 template <bool has_nested_columns,
           typename Nullate,
-          typename PhysicalElementComparator = sorting_physical_element_comparator>
+          typename PhysicalElementComparator = sorting_physical_element_comparator<>>
 class device_row_comparator {
  public:
   friend class self_comparator;
@@ -671,18 +685,18 @@ struct preprocessed_table {
    *        any lists-of-structs column having floating-point children using `cudf::rank`
    */
   preprocessed_table(table_device_view_owner&& table,
-                     rmm::device_uvector<order>&& column_order,
-                     rmm::device_uvector<null_order>&& null_precedence,
-                     rmm::device_uvector<size_type>&& depths,
+                     cuda::device_buffer<order>&& column_order,
+                     cuda::device_buffer<null_order>&& null_precedence,
+                     cuda::device_buffer<size_type>&& depths,
                      std::vector<detail::dremel_data>&& dremel_data,
-                     rmm::device_uvector<detail::dremel_device_view>&& dremel_device_views,
+                     cuda::device_buffer<detail::dremel_device_view>&& dremel_device_views,
                      std::vector<std::unique_ptr<column>>&& transformed_columns,
                      bool has_ranked_children);
 
   preprocessed_table(table_device_view_owner&& table,
-                     rmm::device_uvector<order>&& column_order,
-                     rmm::device_uvector<null_order>&& null_precedence,
-                     rmm::device_uvector<size_type>&& depths,
+                     cuda::device_buffer<order>&& column_order,
+                     cuda::device_buffer<null_order>&& null_precedence,
+                     cuda::device_buffer<size_type>&& depths,
                      std::vector<std::unique_ptr<column>>&& transformed_columns,
                      bool has_ranked_children);
 
@@ -745,8 +759,11 @@ struct preprocessed_table {
   template <typename PhysicalElementComparator>
   void check_physical_element_comparator()
   {
+    // Equal scales do not affect the built-in ordering of preprocessed integer ranks.
     if constexpr (!cuda::std::is_same_v<PhysicalElementComparator,
-                                        sorting_physical_element_comparator>) {
+                                        sorting_physical_element_comparator<>> &&
+                  !cuda::std::is_same_v<PhysicalElementComparator,
+                                        sorting_physical_element_comparator<true>>) {
       CUDF_EXPECTS(!_has_ranked_children,
                    "The input table has nested type children and they were transformed using a "
                    "different type of physical element comparator.");
@@ -755,12 +772,12 @@ struct preprocessed_table {
 
  private:
   table_device_view_owner const _t;
-  rmm::device_uvector<order> const _column_order;
-  rmm::device_uvector<null_order> const _null_precedence;
-  rmm::device_uvector<size_type> const _depths;
+  cuda::device_buffer<order> const _column_order;
+  cuda::device_buffer<null_order> const _null_precedence;
+  cuda::device_buffer<size_type> const _depths;
 
   cuda::std::optional<std::vector<detail::dremel_data>> _dremel_data;
-  cuda::std::optional<rmm::device_uvector<detail::dremel_device_view>> _dremel_device_views;
+  cuda::std::optional<cuda::device_buffer<detail::dremel_device_view>> _dremel_device_views;
 
   std::vector<std::unique_ptr<column>> _transformed_columns;
 
@@ -847,13 +864,14 @@ class self_comparator {
    */
   template <bool has_nested_columns,
             typename Nullate,
-            typename PhysicalElementComparator = sorting_physical_element_comparator>
+            typename PhysicalElementComparator = sorting_physical_element_comparator<>>
   auto less(Nullate nullate = {}, PhysicalElementComparator comparator = {}) const
   {
     d_t->check_physical_element_comparator<PhysicalElementComparator>();
+    auto element_comparator = self_physical_element_comparator(comparator);
 
     return less_comparator{
-      device_row_comparator<has_nested_columns, Nullate, PhysicalElementComparator>{
+      device_row_comparator<has_nested_columns, Nullate, decltype(element_comparator)>{
         nullate,
         *d_t,
         *d_t,
@@ -862,19 +880,20 @@ class self_comparator {
         d_t->depths(),
         d_t->column_order(),
         d_t->null_precedence(),
-        comparator}};
+        element_comparator}};
   }
 
   /// @copydoc less()
   template <bool has_nested_columns,
             typename Nullate,
-            typename PhysicalElementComparator = sorting_physical_element_comparator>
+            typename PhysicalElementComparator = sorting_physical_element_comparator<>>
   auto less_equivalent(Nullate nullate = {}, PhysicalElementComparator comparator = {}) const
   {
     d_t->check_physical_element_comparator<PhysicalElementComparator>();
+    auto element_comparator = self_physical_element_comparator(comparator);
 
     return less_equivalent_comparator{
-      device_row_comparator<has_nested_columns, Nullate, PhysicalElementComparator>{
+      device_row_comparator<has_nested_columns, Nullate, decltype(element_comparator)>{
         nullate,
         *d_t,
         *d_t,
@@ -883,7 +902,7 @@ class self_comparator {
         d_t->depths(),
         d_t->column_order(),
         d_t->null_precedence(),
-        comparator}};
+        element_comparator}};
   }
 
  private:
@@ -1020,7 +1039,7 @@ class two_table_comparator {
    */
   template <bool has_nested_columns,
             typename Nullate,
-            typename PhysicalElementComparator = sorting_physical_element_comparator>
+            typename PhysicalElementComparator = sorting_physical_element_comparator<>>
   auto less(Nullate nullate = {}, PhysicalElementComparator comparator = {}) const
   {
     d_left_table->check_physical_element_comparator<PhysicalElementComparator>();
@@ -1042,7 +1061,7 @@ class two_table_comparator {
   /// @copydoc less()
   template <bool has_nested_columns,
             typename Nullate,
-            typename PhysicalElementComparator = sorting_physical_element_comparator>
+            typename PhysicalElementComparator = sorting_physical_element_comparator<>>
   auto less_equivalent(Nullate nullate = {}, PhysicalElementComparator comparator = {}) const
   {
     d_left_table->check_physical_element_comparator<PhysicalElementComparator>();

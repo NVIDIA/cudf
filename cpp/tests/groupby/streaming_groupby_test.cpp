@@ -13,6 +13,7 @@
 #include <cudf/aggregation.hpp>
 #include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/detail/aggregation/aggregation.hpp>
 #include <cudf/groupby.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/table/table.hpp>
@@ -33,6 +34,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <thread>
 #include <tuple>
@@ -166,6 +168,69 @@ TEST_F(StreamingGroupbyTest, MemoryResource)
   streaming_agg.aggregate(batch);
 
   EXPECT_GT(mr.get_bytes_counter().peak, 0);
+}
+
+TEST_F(StreamingGroupbyTest, AggregateAndMergeMemoryResources)
+{
+  auto harness      = cudf::test::memory_resource_test_harness{};
+  auto const stream = cudf::get_default_stream();
+  cudf::test::fixed_width_column_wrapper<int32_t> keys{{1, 2, 3, 1, 4}, {1, 1, 1, 1, 0}};
+  cudf::test::fixed_width_column_wrapper<int32_t> values{10, 20, 30, 40, 50};
+  cudf::table_view batch{{keys, values}};
+  auto reqs = single_agg_req(1, cudf::make_sum_aggregation<cudf::groupby_aggregation>());
+
+  cudf::groupby::streaming_groupby lhs(
+    KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS, cudf::null_policy::EXCLUDE, harness.output_mr());
+  cudf::groupby::streaming_groupby rhs(
+    KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS, cudf::null_policy::EXCLUDE, harness.output_mr());
+  {
+    auto current_scope = harness.fail_on_current_device_resource_use();
+    lhs.aggregate(batch, stream, harness.resources());
+    rhs.aggregate(batch, stream, harness.resources());
+    lhs.merge(rhs, stream, harness.resources());
+    harness.synchronize(stream);
+  }
+  harness.expect_output_allocations_live(stream);
+  harness.expect_temporary_allocation_activity(stream);
+  harness.expect_temporary_allocations_released(stream);
+
+  auto [result_keys, results] = lhs.finalize(stream);
+  verify_against_groupby(result_keys, results, {batch, batch}, KEY_COL, reqs);
+}
+
+TEST_F(StreamingGroupbyTest, NullableStructKeyMemoryResources)
+{
+  auto harness      = cudf::test::memory_resource_test_harness{};
+  auto const stream = cudf::get_default_stream();
+  // The child has a null mask but no nulls, so preprocessing ANDs the parent and child masks
+  // without counting child nulls in get_sliced_child, which allocates from the current resource.
+  cudf::test::fixed_width_column_wrapper<int32_t> child{{1, 2, 3, 1, 4, 2}, {1, 1, 1, 1, 1, 1}};
+  cudf::test::fixed_width_column_wrapper<int32_t> parent_validity{{0, 0, 0, 0, 0, 0},
+                                                                  {1, 1, 1, 1, 0, 1}};
+  cudf::column_view keys{cudf::data_type{cudf::type_id::STRUCT},
+                         6,
+                         nullptr,
+                         cudf::column_view{parent_validity}.null_mask(),
+                         1,
+                         0,
+                         {child}};
+  cudf::test::fixed_width_column_wrapper<int32_t> values{10, 20, 30, 40, 50, 60};
+  cudf::table_view batch{{keys, values}};
+  auto reqs = single_agg_req(1, cudf::make_sum_aggregation<cudf::groupby_aggregation>());
+
+  cudf::groupby::streaming_groupby streaming_agg(
+    KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS, cudf::null_policy::INCLUDE, harness.output_mr());
+  {
+    auto current_scope = harness.fail_on_current_device_resource_use();
+    streaming_agg.aggregate(batch, stream, harness.resources());
+    harness.synchronize(stream);
+  }
+  harness.expect_output_allocations_live(stream);
+  harness.expect_temporary_allocation_activity(stream);
+  harness.expect_temporary_allocations_released(stream);
+
+  auto [result_keys, results] = streaming_agg.finalize(stream);
+  verify_against_groupby(result_keys, results, {batch}, KEY_COL, reqs, cudf::null_policy::INCLUDE);
 }
 
 TEST_F(StreamingGroupbyTest, SumTwoBatches)
@@ -550,7 +615,7 @@ TYPED_TEST(StreamingGroupbyFloatingPointTest, MinMaxNaNAndSignedZerosInOneWarp)
   auto constexpr nan = std::numeric_limits<T>::quiet_NaN();
   cudf::test::fixed_width_column_wrapper<int32_t> input_keys{0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 3};
   cudf::test::fixed_width_column_wrapper<T> input_values{
-    nan, -T{0}, T{0}, nan, T{0}, T{0}, -T{0}, -T{0}, T{-2}, -T{0}, T{0}, T{3}};
+    nan, -T{0}, T{0}, nan, T{0}, -T{0}, -T{0}, T{0}, T{-2}, -T{0}, T{0}, T{3}};
   std::vector<cudf::groupby::streaming_aggregation_request> requests;
   requests.push_back(make_req(1, cudf::make_min_aggregation<cudf::groupby_aggregation>()));
   requests.push_back(make_req(1, cudf::make_max_aggregation<cudf::groupby_aggregation>()));
@@ -566,13 +631,13 @@ TYPED_TEST(StreamingGroupbyFloatingPointTest, MinMaxNaNAndSignedZerosInOneWarp)
       cudf::gather(cudf::table_view{{results[i].results.front()->view()}}, *order);
     EXPECT_EQ(sorted->get_column(0).null_count(), 0);
     auto const values = cudf::test::to_host<T>(sorted->view().column(0)).first;
-    // NaN/finite ties and mixed zero signs depend on atomic update order. Check the allowed
-    // results, and use uniform zero groups to verify signs without imposing an update order.
-    EXPECT_TRUE(std::isnan(values[0]) || values[0] == T{0});
+    // NaN propagates and -0 is less than +0, independent of the atomic update order:
+    // groups 1 and 2 mix zero signs, so MIN (i == 0) is -0 and MAX is +0
+    EXPECT_TRUE(std::isnan(values[0]));
     EXPECT_EQ(values[1], T{0});
-    EXPECT_FALSE(std::signbit(values[1]));
+    EXPECT_EQ(std::signbit(values[1]), i == 0);
     EXPECT_EQ(values[2], T{0});
-    EXPECT_TRUE(std::signbit(values[2]));
+    EXPECT_EQ(std::signbit(values[2]), i == 0);
     EXPECT_EQ(values[3], i == 0 ? T{-2} : T{3});
   }
 }
@@ -1402,6 +1467,44 @@ TEST_F(StreamingGroupbyTest, ManySmallBatches)
 
   auto [keys, results] = streaming_agg.finalize();
   verify_against_groupby(keys, results, batches, KEY_COL, reqs);
+}
+
+template <typename T>
+struct StreamingGroupbyMeanOverflowTest : public cudf::test::BaseFixture {};
+
+using mean_overflow_types = cudf::test::Types<int64_t, uint64_t>;
+TYPED_TEST_SUITE(StreamingGroupbyMeanOverflowTest, mean_overflow_types);
+
+// Each batch and each merged object adds to a SUM that wraps V while the MEAN of the same column
+// accumulates in double. A group with only null values has a null SUM and MEAN.
+TYPED_TEST(StreamingGroupbyMeanOverflowTest, SumWrapsWhileMeanDoesNot)
+{
+  using K = int32_t;
+  using V = TypeParam;
+
+  auto constexpr max = std::numeric_limits<V>::max();
+
+  std::vector<cudf::groupby::streaming_aggregation_request> reqs;
+  reqs.push_back(make_req(1, cudf::make_sum_aggregation<cudf::groupby_aggregation>()));
+  reqs.push_back(make_req(1, cudf::make_mean_aggregation<cudf::groupby_aggregation>()));
+  cudf::groupby::streaming_groupby worker1(KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS);
+  cudf::groupby::streaming_groupby worker2(KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS);
+  for (int b = 0; b < 3; ++b) {
+    cudf::test::fixed_width_column_wrapper<K> keys{0, 0, 1, 2};
+    cudf::test::fixed_width_column_wrapper<V> vals{{max, max, static_cast<V>(b), V{7}},
+                                                   {true, true, true, false}};
+    (b < 2 ? worker1 : worker2).aggregate(cudf::table_view{{keys, vals}});
+  }
+  worker1.merge(worker2);
+  auto [keys, results] = worker1.finalize();
+
+  using S                = cudf::detail::target_type_t<V, cudf::aggregation::SUM>;
+  auto const wrapped_sum = static_cast<S>(6 * static_cast<uint64_t>(max));
+  cudf::test::fixed_width_column_wrapper<K> ek{0, 1, 2};
+  cudf::test::fixed_width_column_wrapper<S> e_sum{{wrapped_sum, S{3}, S{0}}, {true, true, false}};
+  cudf::test::fixed_width_column_wrapper<double> e_mean{{static_cast<double>(max), 1.0, 0.0},
+                                                        {true, true, false}};
+  check(keys, results, cudf::table_view{{ek}}, {e_sum, e_mean});
 }
 
 // Test that exceeding distinct-key capacity throws.

@@ -34,7 +34,7 @@ struct bitwise_group_reduction_functor {
                                      device_span<size_type const> group_labels,
                                      size_type num_groups,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr) const
+                                     cudf::memory_resources mr) const
 
   {
     auto result =
@@ -73,8 +73,7 @@ struct bitwise_group_reduction_functor {
     }
 
     if (values.has_nulls()) {
-      cuda::device_buffer<bool> validity(
-        stream, cudf::get_current_device_resource_ref(), num_groups, cuda::no_init);
+      cuda::device_buffer<bool> validity(stream, mr.get_temporary_mr(), num_groups, cuda::no_init);
       do_reduction(cudf::detail::make_validity_iterator(*d_values_ptr),
                    validity.begin(),
                    cuda::std::logical_or{});
@@ -101,7 +100,7 @@ std::unique_ptr<column> group_bitwise(bitwise_op bit_op,
                                       device_span<size_type const> group_labels,
                                       size_type num_groups,
                                       cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      cudf::memory_resources mr)
 {
   return cudf::type_dispatcher(values.type(),
                                bitwise_group_reduction_functor{},

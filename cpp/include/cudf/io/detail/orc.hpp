@@ -51,7 +51,7 @@ class reader {
   explicit reader(std::vector<std::unique_ptr<cudf::io::datasource>>&& sources,
                   orc_reader_options const& options,
                   cuda::stream_ref stream,
-                  rmm::device_async_resource_ref mr);
+                  cudf::memory_resources mr);
 
   /**
    * @brief Destructor explicitly declared to avoid inlining in header
@@ -76,7 +76,7 @@ class chunked_reader {
  public:
   /**
    * @copydoc cudf::io::chunked_orc_reader::chunked_orc_reader(std::size_t, std::size_t, size_type,
-   * orc_reader_options const&, cuda::stream_ref, rmm::device_async_resource_ref)
+   * orc_reader_options const&, cuda::stream_ref, cudf::memory_resources)
    *
    * @param sources Input `datasource` objects to read the dataset from
    */
@@ -86,10 +86,10 @@ class chunked_reader {
                           std::vector<std::unique_ptr<cudf::io::datasource>>&& sources,
                           orc_reader_options const& options,
                           cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr);
+                          cudf::memory_resources mr);
   /**
    * @copydoc cudf::io::chunked_orc_reader::chunked_orc_reader(std::size_t, std::size_t,
-   * orc_reader_options const&, cuda::stream_ref, rmm::device_async_resource_ref)
+   * orc_reader_options const&, cuda::stream_ref, cudf::memory_resources)
    *
    * @param sources Input `datasource` objects to read the dataset from
    */
@@ -98,7 +98,7 @@ class chunked_reader {
                           std::vector<std::unique_ptr<cudf::io::datasource>>&& sources,
                           orc_reader_options const& options,
                           cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr);
+                          cudf::memory_resources mr);
 
   /**
    * @brief Destructor explicitly-declared to avoid inlined in header.
@@ -136,11 +136,13 @@ class writer {
    * @param options Settings for controlling writing behavior
    * @param mode Option to write at once or in chunks
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
    */
   explicit writer(std::unique_ptr<cudf::io::data_sink> sink,
                   orc_writer_options const& options,
                   cudf::io::detail::single_write_mode mode,
-                  cuda::stream_ref stream);
+                  cuda::stream_ref stream,
+                  cudf::memory_resources mr);
 
   /**
    * @brief Constructor with chunked writer options.
@@ -149,11 +151,13 @@ class writer {
    * @param options Settings for controlling writing behavior
    * @param mode Option to write at once or in chunks
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
    */
   explicit writer(std::unique_ptr<cudf::io::data_sink> sink,
                   chunked_orc_writer_options const& options,
                   cudf::io::detail::single_write_mode mode,
-                  cuda::stream_ref stream);
+                  cuda::stream_ref stream,
+                  cudf::memory_resources mr);
 
   /**
    * @brief Destructor explicitly declared to avoid inlining in header

@@ -136,7 +136,7 @@ struct probe_dispatch {
 
 bool is_supported_on_type(data_type type)
 {
-  return cudf::is_integral_not_bool(type) || cudf::is_timestamp(type) || cudf::is_duration(type);
+  return cudf::is_integral_not_bool(type) || cudf::is_chrono(type);
 }
 
 bool is_supported_by_type(data_type type)

@@ -41,14 +41,8 @@ struct single_expression_equality : expression_equality<has_nulls> {
     // 2. The predicate evaluated on the relevant columns (already encoded in the evaluator)
     // evaluates to true.
     if (this->equality_probe(lhs_index_type{left_index}, rhs_index_type{right_index})) {
-      // For the AST evaluator, we need to map back to left/right table semantics
-      auto const left_table_idx  = this->swap_tables ? right_index : left_index;
-      auto const right_table_idx = this->swap_tables ? left_index : right_index;
-      this->evaluator.evaluate(output_dest,
-                               static_cast<size_type>(left_table_idx),
-                               static_cast<size_type>(right_table_idx),
-                               0,
-                               this->thread_intermediate_storage);
+      this->evaluator.evaluate(
+        output_dest, left_index, right_index, 0, this->thread_intermediate_storage);
       return (output_dest.is_valid() && output_dest.value());
     }
     return false;

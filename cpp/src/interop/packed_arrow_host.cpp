@@ -905,9 +905,10 @@ column_node plan_column(ArrowSchema const* schema,
                              });
       break;
     case type_id::DICTIONARY32: {
-      node.kind        = data_kind::parent;
-      auto const* keys = src.view->dictionary;
-      auto const types = detail::get_dictionary_indices_types(view.storage_type, keys->length);
+      node.kind           = data_kind::parent;
+      auto const* keys    = src.view->dictionary;
+      auto const num_keys = detail::checked_row_count(keys->length);
+      auto const types    = detail::get_dictionary_indices_types(view.storage_type, num_keys);
       // The keys of a cudf dictionary are not null, and the values of null Arrow string views
       // need not point into the data
       CUDF_EXPECTS(null_count({keys, keys->offset, keys->length}) == 0,

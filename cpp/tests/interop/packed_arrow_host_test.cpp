@@ -992,7 +992,7 @@ struct PackFromArrowHostTest : public PackedArrowHostTest {
     std::vector<uint8_t> metadata;
     {
       auto const scope = harness.fail_on_current_device_resource_use();
-      data.resize(cudf::experimental::packed_size_from_arrow_host(schema, input));
+      data.assign(cudf::experimental::packed_size_from_arrow_host(schema, input), uint8_t{0xAA});
       metadata = cudf::experimental::pack_from_arrow_host(schema, input, data);
     }
 
@@ -1590,6 +1590,25 @@ TEST_F(PackFromArrowHostTest, InvalidArrays)
   lists.array->children[0]->length  = std::numeric_limits<int64_t>::max() / 2 + 1;
   EXPECT_THROW(std::ignore = lists.packed_size(), std::overflow_error);
   lists.array->children[0]->length = 1;
+
+  // More dictionary keys than cudf supports, also in a table without rows
+  auto keys = make_table(
+    1,
+    [](ArrowSchema* schema) {
+      NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(schema->children[0], NANOARROW_TYPE_INT32));
+      NANOARROW_THROW_NOT_OK(ArrowSchemaAllocateDictionary(schema->children[0]));
+      NANOARROW_THROW_NOT_OK(
+        ArrowSchemaInitFromType(schema->children[0]->dictionary, NANOARROW_TYPE_INT32));
+    },
+    0,
+    [](ArrowArray*, int) {},
+    [](ArrowArray* a) {
+      NANOARROW_THROW_NOT_OK(ArrowArrayAppendInt(a->children[0]->dictionary, 1));
+    });
+  EXPECT_NO_THROW(std::ignore = keys.packed_size());
+  keys.array->children[0]->dictionary->length =
+    int64_t{std::numeric_limits<cudf::size_type>::max()} + 1;
+  EXPECT_THROW(std::ignore = keys.packed_size(), std::overflow_error);
 }
 
 TEST_F(PackFromArrowHostTest, UnsupportedArrowTypes)

@@ -11,6 +11,7 @@
 #include <cudf/ast/expressions.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/io/parquet_schema.hpp>
+#include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/span.hpp>
 
@@ -20,8 +21,10 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace cudf::io::parquet::detail {
@@ -111,6 +114,19 @@ template <operator_transform mode>
  * @return Whether the expression yields `BOOL8`
  */
 [[nodiscard]] bool is_boolean_valued(ast::expression const& expr);
+
+/**
+ * @brief Whether a bloom filter or a dictionary page can be queried for an equality predicate
+ * between a column and a literal
+ *
+ * @throws cudf::logic_error if the literal's type differs from the column's
+ *
+ * @param column_type Output type of the column
+ * @param literal Literal compared against the column
+ * @return Whether the predicate can be queried
+ */
+[[nodiscard]] bool is_membership_queryable(cudf::data_type column_type,
+                                           ast::literal const& literal);
 
 /**
  * @brief Collects column names from the expression ignoring the `skip_names`
@@ -237,63 +253,25 @@ class parquet_filter_normalizer : public ast::detail::expression_transformer {
 };
 
 /**
- * @brief Collects lists of equality predicate literals in the AST expression, one list per input
- * table column. This is used in row group filtering based on bloom filters.
- */
-class equality_literals_collector : public ast::detail::expression_transformer {
- public:
-  equality_literals_collector() = default;
-
-  equality_literals_collector(ast::expression const& expr,
-                              cudf::host_span<cudf::data_type const> output_dtypes,
-                              cudf::host_span<cudf::size_type const> output_column_schemas = {},
-                              cudf::host_span<SchemaElement const> schema_tree             = {});
-
-  /**
-   * @copydoc ast::detail::expression_transformer::visit(ast::literal const& )
-   */
-  std::reference_wrapper<ast::expression const> visit(ast::literal const& expr) override;
-
-  /**
-   * @copydoc ast::detail::expression_transformer::visit(ast::column_reference const& )
-   */
-  std::reference_wrapper<ast::expression const> visit(ast::column_reference const& expr) override;
-
-  /**
-   * @copydoc ast::detail::expression_transformer::visit(ast::column_name_reference const& )
-   */
-  std::reference_wrapper<ast::expression const> visit(
-    ast::column_name_reference const& expr) override;
-
-  /**
-   * @copydoc ast::detail::expression_transformer::visit(ast::operation const& )
-   */
-  std::reference_wrapper<ast::expression const> visit(ast::operation const& expr) override;
-
-  /**
-   * @brief Vectors of equality literals in the AST expression, one per input table column
-   *
-   * @return Vectors of equality literals, one per input table column
-   */
-  [[nodiscard]] std::vector<std::vector<ast::literal*>> get_literals() &&;
-
- protected:
-  cudf::host_span<cudf::data_type const> _output_dtypes;
-  std::vector<std::vector<ast::literal*>> _literals;
-
- private:
-  cudf::host_span<cudf::size_type const> _output_column_schemas;
-  cudf::host_span<SchemaElement const> _schema_tree;
-};
-
-/**
- * @brief Offsets every column referencein an expression by the specified value
+ * @brief Converts a normalized Parquet filter expression into one evaluated on the decoded rows
  *
+ * Offsets every column reference by `offset` to account for the prepended columns, and replaces
+ * `IS_NULL` on the `k`-th distinct nested column with a reference to column `num_columns + k`,
+ * where `num_columns` is the number of input columns. The caller must append `is_null` of each
+ * input column whose index `get_converted_expr()` returns, in order, to the input columns.
  */
-class offset_column_references : public ast::detail::expression_transformer {
+class row_filter_expression_converter : public ast::detail::expression_transformer {
  public:
-  offset_column_references(std::optional<std::reference_wrapper<ast::expression const>> expr,
-                           size_type offset);
+  /**
+   * @brief Constructs and converts the filter expression
+   *
+   * @param expr Normalized filter expression
+   * @param offset Number of prepended columns in the input table
+   * @param col_types Types of all input columns, including the prepended ones
+   */
+  row_filter_expression_converter(ast::expression const& expr,
+                                  size_type offset,
+                                  std::span<data_type const> col_types);
 
   /**
    * @copydoc ast::detail::expression_transformer::visit(ast::literal const& )
@@ -317,17 +295,21 @@ class offset_column_references : public ast::detail::expression_transformer {
     ast::column_name_reference const& expr) override;
 
   /**
-   * @brief Returns the converted AST expression
+   * @brief Moves out the converted expression along with the input columns that need a null check
    *
-   * @return Converted expression, if an input expression was provided
+   * @return Tuple of the AST tree owning the converted expression's nodes, the converted
+   * expression, and the indices of the input columns whose `is_null` must be appended, in order
    */
-  [[nodiscard]] std::optional<std::reference_wrapper<ast::expression const>> get_converted_expr()
-    const;
+  [[nodiscard]] std::
+    tuple<ast::tree, std::reference_wrapper<ast::expression const>, std::vector<size_type>>
+    get_converted_expr() &&;
 
  private:
+  size_type _offset;
+  std::span<data_type const> _col_types;
   ast::tree _tree;
-  std::optional<std::reference_wrapper<ast::expression const>> _converted_expr;
-  size_type _offset{0};
+  std::reference_wrapper<ast::expression const> _converted_expr;
+  std::vector<size_type> _null_check_cols;
 };
 
 /**
@@ -445,6 +427,81 @@ class parquet_expression_simplifier {
 };
 
 /**
+ * @brief Collects lists of equality predicate literals in the AST expression, one list per input
+ * table column. This is used in row group filtering based on bloom filters.
+ */
+class equality_literals_collector : public parquet_expression_simplifier {
+ public:
+  /**
+   * @brief Collects the equality literals in `expr` that bloom filters can be queried for
+   *
+   * @param expr Filter expression to collect from
+   * @param output_dtypes Output data types of the table columns
+   * @param bloom_hash_mismatch_mask Boolean span indicating if output columns cannot use bloom
+   * filters, or empty to skip the check
+   */
+  equality_literals_collector(ast::expression const& expr,
+                              std::span<cudf::data_type const> output_dtypes,
+                              std::span<bool const> bloom_hash_mismatch_mask = {});
+
+  /**
+   * @brief Returns vectors of collected literals and their comparison operators in the AST
+   * expression, one per input table column
+   *
+   * @return A pair of vectors of collected literals and their comparison operators, one per input
+   * table column
+   */
+  [[nodiscard]] std::pair<std::vector<std::vector<ast::literal*>>,
+                          std::vector<std::vector<ast::ast_operator>>>
+  get_literals_and_operators() &&;
+
+  /**
+   * @brief Whether the membership filter built from the collected literals can prune anything
+   *
+   * @return Whether any row groups can be pruned by the filter
+   */
+  [[nodiscard]] bool can_filter() const;
+
+ protected:
+  /**
+   * @brief Constructs a collector without walking for derived classes
+   */
+  equality_literals_collector(std::span<cudf::data_type const> output_dtypes,
+                              std::span<bool const> bloom_hash_mismatch_mask);
+
+  /**
+   * @brief Simplifies `expr` and collects literals and operators from it
+   *
+   * @param expr Filter expression to simplify and collect from
+   */
+  void collect(ast::expression const& expr);
+
+  /**
+   * @copydoc parquet_expression_simplifier::simplify_comparison
+   *
+   * A bloom filter only evaluates if a row group may be present, so we can only evaluate equality
+   * comparisons against literals.
+   */
+  [[nodiscard]] simplified_expression_opt simplify_comparison(ast::ast_operator op,
+                                                              ast::column_reference const& col_ref,
+                                                              ast::literal const& literal) override;
+
+  std::vector<std::vector<ast::literal*>> _literals;
+  std::vector<std::vector<ast::ast_operator>> _operators;
+
+ private:
+  /**
+   * @brief Collects literals and operators from the simplified expression
+   *
+   * @param simplified_expr Simplified expression whose leaves are `col op lit` comparisons
+   */
+  void collect_surviving_predicates(ast::expression const& simplified_expr);
+
+  std::span<bool const> _bloom_hash_mismatch_mask;
+  bool _can_filter{false};
+};
+
+/**
  * @brief Maps indices of (all or selected) columns to their names
  *
  * @param options Parquet reader options
@@ -480,6 +537,7 @@ class parquet_expression_simplifier {
  * @param ast_expr StatsAST or BloomfilterAST expression to filter with
  * @param input_row_group_indices Lists of input row groups to read, one per source
  * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Memory resources used for temporary allocations
  *
  * @return Collected filtered row group indices, one vector per source, if any. A std::nullopt if
  * all row groups are required or if the computed predicate is all nulls
@@ -487,7 +545,24 @@ class parquet_expression_simplifier {
 [[nodiscard]] std::optional<std::vector<std::vector<size_type>>> collect_filtered_row_group_indices(
   cudf::table_view ast_table,
   std::reference_wrapper<ast::expression const> ast_expr,
-  host_span<std::vector<size_type> const> input_row_group_indices,
-  cuda::stream_ref stream);
+  std::span<std::vector<size_type> const> input_row_group_indices,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr);
+
+/**
+ * @brief Whether column values of the physical `type` may be wider than `width` bytes
+ */
+[[nodiscard]] inline bool is_column_wider_than(Type const type,
+                                               int32_t const type_length,
+                                               std::size_t const width)
+{
+  switch (type) {
+    case Type::INT32: return width < sizeof(int32_t);
+    case Type::INT64: return width < sizeof(int64_t);
+    case Type::FIXED_LEN_BYTE_ARRAY: return std::cmp_less(width, type_length);
+    case Type::BYTE_ARRAY: return width < sizeof(__int128_t);
+    default: return false;
+  }
+}
 
 }  // namespace cudf::io::parquet::detail

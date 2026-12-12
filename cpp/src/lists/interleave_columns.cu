@@ -9,23 +9,22 @@
 #include <cudf/detail/gather.cuh>
 #include <cudf/detail/get_value.cuh>
 #include <cudf/detail/iterator.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/valid_if.cuh>
 #include <cudf/lists/lists_column_view.hpp>
 #include <cudf/strings/detail/strings_column_factories.cuh>
 #include <cudf/table/table_device_view.cuh>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
-#include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
-
+#include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/stream>
 #include <thrust/copy.h>
 #include <thrust/execution_policy.h>
 #include <thrust/for_each.h>
-#include <thrust/scan.h>
 #include <thrust/transform.h>
 
 namespace cudf {
@@ -36,11 +35,11 @@ namespace {
  * @brief Generate list offsets and list validities for the output lists column from the table_view
  * of the input lists columns.
  */
-std::pair<std::unique_ptr<column>, rmm::device_uvector<int8_t>>
+std::pair<std::unique_ptr<column>, cuda::device_buffer<int8_t>>
 generate_list_offsets_and_validities(table_view const& input,
                                      bool has_null_mask,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr)
+                                     cudf::memory_resources mr)
 {
   auto const num_cols         = input.num_columns();
   auto const num_rows         = input.num_rows();
@@ -53,11 +52,12 @@ generate_list_offsets_and_validities(table_view const& input,
   auto const d_offsets = list_offsets->mutable_view().template begin<int32_t>();
 
   // The array of int8_t to store validities for list elements.
-  auto validities = rmm::device_uvector<int8_t>(has_null_mask ? num_output_lists : 0, stream);
+  cuda::device_buffer<int8_t> validities(
+    stream, mr.get_temporary_mr(), has_null_mask ? num_output_lists : 0, cuda::no_init);
 
   // Compute list sizes and validities.
   thrust::transform(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    cudf::detail::exec_policy_nosync(stream, mr),
     cuda::counting_iterator<size_type>{0},
     cuda::counting_iterator<size_type>{num_output_lists},
     d_offsets,
@@ -91,11 +91,11 @@ generate_list_offsets_and_validities(table_view const& input,
  */
 std::unique_ptr<column> concatenate_and_gather_lists(host_span<column_view const> columns_to_concat,
                                                      cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr)
+                                                     cudf::memory_resources mr)
 {
   // Concatenate all columns into a single (temporary) column.
   auto const concatenated_col =
-    cudf::detail::concatenate(columns_to_concat, stream, cudf::get_current_device_resource_ref());
+    cudf::detail::concatenate(columns_to_concat, stream, mr.as_temporary());
 
   // The number of input columns is known to be non-zero thus it's safe to call `front()` here.
   auto const num_cols       = columns_to_concat.size();
@@ -121,7 +121,7 @@ std::unique_ptr<column> concatenate_and_gather_lists(host_span<column_view const
 }
 
 // Error case when no other overload or specialization is available
-template <typename T, typename Enable = void>
+template <typename T>
 struct interleave_list_entries_impl {
   template <typename... Args>
   std::unique_ptr<column> operator()(Args&&...)
@@ -182,24 +182,24 @@ struct compute_string_sizes_and_interleave_lists_fn {
   }
 };
 
-template <typename T>
-struct interleave_list_entries_impl<T, std::enable_if_t<std::is_same_v<T, cudf::string_view>>> {
+template <cudf::concepts::string_view T>
+struct interleave_list_entries_impl<T> {
   std::unique_ptr<column> operator()(table_view const& input,
                                      column_view const& output_list_offsets,
                                      size_type num_output_lists,
                                      size_type num_output_entries,
                                      bool,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr) const noexcept
+                                     cudf::memory_resources mr) const noexcept
   {
     auto const table_dv_ptr   = table_device_view::create(input, stream);
     auto const d_list_offsets = output_list_offsets.template begin<int32_t>();
 
-    rmm::device_uvector<cudf::strings::detail::string_index_pair> indices(num_output_entries,
-                                                                          stream);
+    cuda::device_buffer<cudf::strings::detail::string_index_pair> indices(
+      stream, mr.get_temporary_mr(), num_output_entries, cuda::no_init);
     auto comp_fn =
       compute_string_sizes_and_interleave_lists_fn{*table_dv_ptr, d_list_offsets, indices.data()};
-    thrust::for_each_n(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::for_each_n(cudf::detail::exec_policy_nosync(stream, mr),
                        cuda::counting_iterator<size_type>{0},
                        num_output_lists,
                        comp_fn);
@@ -207,15 +207,15 @@ struct interleave_list_entries_impl<T, std::enable_if_t<std::is_same_v<T, cudf::
   }
 };
 
-template <typename T>
-struct interleave_list_entries_impl<T, std::enable_if_t<cudf::is_fixed_width<T>()>> {
+template <cudf::concepts::fixed_width T>
+struct interleave_list_entries_impl<T> {
   std::unique_ptr<column> operator()(table_view const& input,
                                      column_view const& output_list_offsets,
                                      size_type num_output_lists,
                                      size_type num_output_entries,
                                      bool data_has_null_mask,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr) const noexcept
+                                     cudf::memory_resources mr) const noexcept
   {
     auto const num_cols     = input.num_columns();
     auto const table_dv_ptr = table_device_view::create(input, stream);
@@ -229,11 +229,11 @@ struct interleave_list_entries_impl<T, std::enable_if_t<cudf::is_fixed_width<T>(
     auto output_dv_ptr = mutable_column_device_view::create(*output, stream);
 
     // The array of int8_t to store entry validities.
-    auto validities =
-      rmm::device_uvector<int8_t>(data_has_null_mask ? num_output_entries : 0, stream);
+    auto validities = cuda::device_buffer<int8_t>(
+      stream, mr.get_temporary_mr(), data_has_null_mask ? num_output_entries : 0, cuda::no_init);
 
     thrust::for_each_n(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      cudf::detail::exec_policy_nosync(stream, mr),
       cuda::counting_iterator<size_type>{0},
       num_output_lists,
       [num_cols,
@@ -294,7 +294,7 @@ struct interleave_list_entries_fn {
                                      size_type num_output_entries,
                                      bool data_has_null_mask,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr) const
+                                     cudf::memory_resources mr) const
   {
     return interleave_list_entries_impl<T>{}(input,
                                              output_list_offsets,
@@ -315,7 +315,7 @@ struct interleave_list_entries_fn {
 std::unique_ptr<column> interleave_columns(table_view const& input,
                                            bool has_null_mask,
                                            cuda::stream_ref stream,
-                                           rmm::device_async_resource_ref mr)
+                                           cudf::memory_resources mr)
 {
   auto const entry_type = lists_column_view(*input.begin()).child().type();
   for (auto const& col : input) {

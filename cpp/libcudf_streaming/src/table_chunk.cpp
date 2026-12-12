@@ -7,15 +7,15 @@
 
 #include <cudf_streaming/table_chunk.hpp>
 
-#include <rmm/mr/per_device_resource.hpp>
-
 #include <rapidsmpf/cuda_stream.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
+#include <rapidsmpf/memory/spill_events.hpp>
 #include <rapidsmpf/statistics.hpp>
 #include <rapidsmpf/stream_ordered_timing.hpp>
 #include <rapidsmpf/streaming/core/lineariser.hpp>
 
 #include <cassert>
+#include <chrono>
 #include <memory>
 
 namespace cudf_streaming {
@@ -23,17 +23,17 @@ namespace cudf_streaming {
 namespace {
 
 /**
- * @brief Pack an available table chunk into host or pinned host memory.
+ * @brief Pack an available table chunk into host, pinned host, or disk memory.
  *
  * @param chunk The available table chunk to pack.
- * @param reservation Host or pinned host memory reservation.
+ * @param reservation Host, pinned host, or disk memory reservation.
  * @param spill Whether the table is leaving device memory, in which case it is
  * recorded as a spill.
  * @return A new, unavailable `table_chunk` holding the packed table.
  */
-table_chunk pack_into_host(table_chunk const& chunk,
-                           rapidsmpf::MemoryReservation& reservation,
-                           bool spill)
+table_chunk pack_into_reservation(table_chunk const& chunk,
+                                  rapidsmpf::MemoryReservation& reservation,
+                                  bool spill)
 {
   rapidsmpf::BufferResource* br = reservation.br();
 
@@ -56,9 +56,8 @@ table_chunk pack_into_host(table_chunk const& chunk,
     // update the provided `reservation`
     br->release(reservation, nbytes);
     // The data leaves device memory here rather than through `BufferResource`, so a
-    // spill is recorded by handing the buffer a token. An empty table packs to a
-    // default-constructed `device_buffer`, which ignores the pinned resource and frees
-    // nothing, so it gets none.
+    // spill is recorded by handing the buffer a token. Empty buffers free no memory,
+    // so they get none.
     auto spill_token =
       spill && nbytes > 0 ? std::make_shared<rapidsmpf::SpillTrackToken>() : nullptr;
     auto host_buffer =
@@ -68,7 +67,7 @@ table_chunk pack_into_host(table_chunk const& chunk,
   }
 
   // We use libcudf's pack() to serialize `table_view()` into a packed_columns and then
-  // move the packed_columns' gpu_data to a new host buffer.
+  // move the packed_columns' gpu_data to a new host or disk buffer.
   // TODO: use `cudf::chunked_pack()` with a bounce buffer. Currently, `cudf::pack()`
   // allocates device memory we haven't reserved.
   auto packed_columns = cudf::pack(chunk.table_view(), chunk.stream(), br->device_mr());
@@ -76,11 +75,11 @@ table_chunk pack_into_host(table_chunk const& chunk,
     std::move(packed_columns.metadata),
     br->move(std::move(packed_columns.gpu_data), chunk.stream()));
   if (spill) {
-    // `BufferResource::move` records leaving device memory as a spill.
+    // `BufferResource::move` tracks spill residence time. The container records
+    // the spill event once it has committed the new chunk.
     packed_data->data = br->move(std::move(packed_data->data), reservation);
   } else {
-    // Copied rather than moved, since moving the intermediate buffer out of device
-    // memory would be recorded as a spill.
+    // Copying does not start a spill residence interval for the intermediate buffer.
     auto const nbytes = packed_data->data->size;
     auto host         = br->make_buffer(nbytes, chunk.stream(), reservation);
     rapidsmpf::buffer_copy(br->statistics(), *host, *packed_data->data, nbytes);
@@ -97,7 +96,7 @@ table_chunk::table_chunk(std::unique_ptr<cudf::table> table, cuda::stream_ref st
   RAPIDSMPF_EXPECTS(table_ != nullptr, "table pointer cannot be null", std::invalid_argument);
   table_view_ = table_->view();
   data_alloc_size_[static_cast<std::size_t>(rapidsmpf::MemoryType::DEVICE)] =
-    cudf::packed_size(*table_view_, stream_, rmm::mr::get_current_device_resource_ref());
+    cudf::packed_size(*table_view_, stream_);
   make_available_cost_ = 0;
 }
 
@@ -111,7 +110,7 @@ table_chunk::table_chunk(cudf::table_view table_view,
     is_spillable_{static_cast<bool>(exclusive_view)}
 {
   data_alloc_size_[static_cast<std::size_t>(rapidsmpf::MemoryType::DEVICE)] =
-    cudf::packed_size(table_view, stream_, rmm::mr::get_current_device_resource_ref());
+    cudf::packed_size(table_view, stream_);
   make_available_cost_ = 0;
 }
 
@@ -120,7 +119,6 @@ table_chunk::table_chunk(std::unique_ptr<rapidsmpf::PackedData> packed_data)
 {
   RAPIDSMPF_EXPECTS(
     packed_data_ != nullptr, "packed data pointer cannot be null", std::invalid_argument);
-  RAPIDSMPF_EXPECTS(!packed_data_->empty(), "packed data cannot be empty", std::invalid_argument);
   // Initialize stream_ here rather than in the member-initializer list to avoid
   // dereferencing packed_data_ before the null check above.
   stream_ = packed_data_->data->stream();
@@ -131,7 +129,7 @@ table_chunk::table_chunk(std::unique_ptr<rapidsmpf::PackedData> packed_data)
   } else {
     // table data is in device memory. We can trivially unpack it and make it
     // available.
-    table_view_          = cudf::unpack(packed_data_->metadata->data(),
+    table_view_          = cudf::unpack(*packed_data_->metadata,
                                reinterpret_cast<std::uint8_t const*>(packed_data_->data->data()));
     make_available_cost_ = 0;
   }
@@ -145,21 +143,23 @@ table_chunk::table_chunk(table_chunk&& other) noexcept
     data_alloc_size_(other.data_alloc_size_),
     make_available_cost_(other.make_available_cost_),
     stream_(other.stream_),
-    is_spillable_(other.is_spillable_)
+    is_spillable_(other.is_spillable_),
+    has_python_table_owner_(std::exchange(other.has_python_table_owner_, false))
 {
 }
 
 table_chunk& table_chunk::operator=(table_chunk&& other) noexcept
 {
   if (this != &other) {
-    owner_               = std::move(other.owner_);
-    table_               = std::move(other.table_);
-    packed_data_         = std::move(other.packed_data_);
-    table_view_          = std::exchange(other.table_view_, std::nullopt);
-    data_alloc_size_     = other.data_alloc_size_;
-    make_available_cost_ = other.make_available_cost_;
-    stream_              = other.stream_;
-    is_spillable_        = other.is_spillable_;
+    owner_                  = std::move(other.owner_);
+    table_                  = std::move(other.table_);
+    packed_data_            = std::move(other.packed_data_);
+    table_view_             = std::exchange(other.table_view_, std::nullopt);
+    data_alloc_size_        = other.data_alloc_size_;
+    make_available_cost_    = other.make_available_cost_;
+    stream_                 = other.stream_;
+    is_spillable_           = other.is_spillable_;
+    has_python_table_owner_ = std::exchange(other.has_python_table_owner_, false);
   }
   return *this;
 }
@@ -183,9 +183,19 @@ table_chunk table_chunk::make_available(rapidsmpf::MemoryReservation& reservatio
   RAPIDSMPF_EXPECTS(reservation.mem_type() == rapidsmpf::MemoryType::DEVICE,
                     "device memory reservation is required");
   RAPIDSMPF_EXPECTS(packed_data_ != nullptr, "packed data pointer cannot be null");
+  auto* br          = reservation.br();
   auto packed_data  = std::move(packed_data_);
-  packed_data->data = reservation.br()->move(std::move(packed_data->data), reservation);
-  return table_chunk{std::move(packed_data)};
+  auto const source = packed_data->data->mem_type();
+  auto const nbytes = packed_data->data->size;
+  auto const start  = std::chrono::steady_clock::now();
+  packed_data->data = br->move(std::move(packed_data->data), reservation);
+  auto available    = table_chunk{std::move(packed_data)};
+  rapidsmpf::SpillRecorder{*br, {.trigger = reservation.reservation_context()}}.record(
+    {.source_type      = source,
+     .destination_type = rapidsmpf::MemoryType::DEVICE,
+     .bytes            = nbytes,
+     .start            = start});
+  return available;
 }
 
 table_chunk table_chunk::make_available(rapidsmpf::MemoryReservation&& reservation)
@@ -195,9 +205,16 @@ table_chunk table_chunk::make_available(rapidsmpf::MemoryReservation&& reservati
 }
 
 coro::task<table_chunk> table_chunk::make_available(
-  std::shared_ptr<rapidsmpf::streaming::Context> ctx, std::int64_t net_memory_delta)
+  std::shared_ptr<rapidsmpf::streaming::Context> ctx,
+  std::int64_t net_memory_delta,
+  rapidsmpf::ReservationContext reservation_context)
 {
-  co_return make_available(co_await reserve_memory(ctx, make_available_cost(), net_memory_delta));
+  co_return make_available(co_await reserve_memory(ctx,
+                                                   make_available_cost(),
+                                                   net_memory_delta,
+                                                   rapidsmpf::MemoryType::DEVICE,
+                                                   std::nullopt,
+                                                   reservation_context));
 }
 
 cudf::table_view table_chunk::table_view() const
@@ -221,8 +238,8 @@ table_chunk table_chunk::copy(rapidsmpf::MemoryReservation& reservation) const
   //    into the reservation-specified memory type using libcudf:
   //    a. DEVICE       - cudf-copy table_view() into device memory.
   //    b. PINNED_HOST  - cudf::pack table_view() directly into pinned memory.
-  //    c. HOST         - cudf::pack table_view() into intermediate device
-  //                      memory and then copy to host memory.
+  //    c. HOST / DISK  - cudf::pack table_view() into intermediate device
+  //                      memory and then copy to host or disk memory.
   //
   // 2. The chunk data is already packed (packed_data_ != nullptr).
   //    Use buffer_copy() to copy the packed data into the reservation-
@@ -250,7 +267,8 @@ table_chunk table_chunk::copy(rapidsmpf::MemoryReservation& reservation) const
       }
       case rapidsmpf::MemoryType::PINNED_HOST:  // Case 1b.
       case rapidsmpf::MemoryType::HOST:         // Case 1c.
-        return pack_into_host(*this, reservation, /* spill = */ false);
+      case rapidsmpf::MemoryType::DISK:         // Case 1c.
+        return pack_into_reservation(*this, reservation, /* spill = */ false);
       default: RAPIDSMPF_FAIL("MemoryType: unknown");
     }
   }
@@ -275,7 +293,9 @@ table_chunk table_chunk::move(rapidsmpf::MemoryReservation& reservation)
   table_chunk src               = std::move(*this);
   rapidsmpf::BufferResource* br = reservation.br();
   if (src.packed_data_ != nullptr) {
-    // `BufferResource::move` records leaving device memory as a spill.
+    if (reservation.mem_type() == rapidsmpf::MemoryType::DEVICE && !src.is_available()) {
+      return src.make_available(reservation);
+    }
     auto packed_data  = std::move(src.packed_data_);
     packed_data->data = br->move(std::move(packed_data->data), reservation);
     return table_chunk{std::move(packed_data)};
@@ -283,7 +303,9 @@ table_chunk table_chunk::move(rapidsmpf::MemoryReservation& reservation)
   switch (reservation.mem_type()) {
     case rapidsmpf::MemoryType::DEVICE: return src;
     case rapidsmpf::MemoryType::PINNED_HOST:
-    case rapidsmpf::MemoryType::HOST: return pack_into_host(src, reservation, /* spill = */ true);
+    case rapidsmpf::MemoryType::HOST:
+    case rapidsmpf::MemoryType::DISK:
+      return pack_into_reservation(src, reservation, /* spill = */ true);
     default: RAPIDSMPF_FAIL("MemoryType: unknown");
   }
 }

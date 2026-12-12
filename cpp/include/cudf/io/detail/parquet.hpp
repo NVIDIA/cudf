@@ -55,13 +55,13 @@ class reader {
    * @param parquet_metadatas Pre-materialized Parquet file metadata(s). Read from sources if empty
    * @param options Settings for controlling reading behavior
    * @param stream CUDA stream used for device memory operations and kernel launches.
-   * @param mr Device memory resource to use for device memory allocation
+   * @param mr Memory resources used to allocate temporary and output device memory
    */
   explicit reader(std::vector<std::unique_ptr<cudf::io::datasource>>&& sources,
                   std::vector<FileMetaData>&& parquet_metadatas,
                   parquet_reader_options const& options,
                   cuda::stream_ref stream,
-                  rmm::device_async_resource_ref mr);
+                  cudf::memory_resources mr);
 
   /**
    * @brief Destructor explicitly-declared to avoid inlined in header
@@ -140,7 +140,7 @@ class chunked_reader : private reader {
    * @param parquet_metadatas Pre-materialized Parquet file metadata(s). Read from sources if empty
    * @param options Settings for controlling reading behavior
    * @param stream CUDA stream used for device memory operations and kernel launches
-   * @param mr Device memory resource to use for device memory allocation
+   * @param mr Memory resources used to allocate temporary and output device memory
    */
   explicit chunked_reader(std::size_t chunk_read_limit,
                           std::size_t pass_read_limit,
@@ -148,7 +148,7 @@ class chunked_reader : private reader {
                           std::vector<parquet::FileMetaData>&& parquet_metadatas,
                           parquet_reader_options const& options,
                           cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr);
+                          cudf::memory_resources mr);
 
   /**
    * @brief Destructor explicitly-declared to avoid inlined in header.
@@ -186,11 +186,13 @@ class writer {
    * @param options Settings for controlling writing behavior
    * @param mode Option to write at once or in chunks
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
    */
   explicit writer(std::vector<std::unique_ptr<data_sink>> sinks,
                   parquet_writer_options const& options,
                   cudf::io::detail::single_write_mode mode,
-                  cuda::stream_ref stream);
+                  cuda::stream_ref stream,
+                  cudf::memory_resources mr);
 
   /**
    * @brief Constructor for writer to handle chunked parquet options.
@@ -199,13 +201,15 @@ class writer {
    * @param options Settings for controlling writing behavior for chunked writer
    * @param mode Option to write at once or in chunks
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
    *
    * @return A parquet-compatible blob that contains the data for all rowgroups in the list
    */
   explicit writer(std::vector<std::unique_ptr<data_sink>> sinks,
                   chunked_parquet_writer_options const& options,
                   cudf::io::detail::single_write_mode mode,
-                  cuda::stream_ref stream);
+                  cuda::stream_ref stream,
+                  cudf::memory_resources mr);
 
   /**
    * @brief Destructor explicitly-declared to avoid inlined in header
@@ -254,7 +258,7 @@ class writer {
  * @return parquet_metadata with parquet schema, number of rows, number of row groups and key-value
  * metadata.
  */
-parquet_metadata read_parquet_metadata(host_span<std::unique_ptr<datasource> const> sources);
+parquet_metadata read_parquet_metadata(std::span<std::unique_ptr<datasource> const> sources);
 
 /**
  * @brief Constructs FileMetaData objects from parquet dataset

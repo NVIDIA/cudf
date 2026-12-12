@@ -8,7 +8,8 @@
 
 #include <cudf/detail/row_operator/equality.cuh>
 #include <cudf/detail/row_operator/hashing.cuh>
-#include <cudf/detail/row_operator/primitive_row_operators.cuh>
+#include <cudf/detail/row_operator/primitive_equality.cuh>
+#include <cudf/detail/row_operator/primitive_hashing.cuh>
 
 #include <cuda/std/utility>
 
@@ -16,6 +17,11 @@
 #include <utility>
 
 namespace cudf::detail {
+
+// Construction compares the build table with itself; every probe entry point
+// validates exact recursive types, including decimal scales.
+using hash_csr_physical_equality_comparator =
+  cudf::detail::row::equality::nan_equal_physical_equality_comparator<true>;
 
 /**
  * @brief Equality comparator for hash table probing with row-level equality.
@@ -86,11 +92,13 @@ decltype(auto) dispatch_join_comparator(
     cudf::detail::row::equality::two_table_comparator{preprocessed_left, preprocessed_right};
 
   if (cudf::detail::has_nested_columns(left_table)) {
-    auto const d_equal = row_comparator.equal_to<true>(left_nulls, compare_nulls);
+    auto const d_equal = row_comparator.equal_to<true>(
+      left_nulls, compare_nulls, hash_csr_physical_equality_comparator{});
     return std::forward<Fn>(fn)(pair_equal{d_equal}, d_hasher);
   }
 
-  auto const d_equal = row_comparator.equal_to<false>(left_nulls, compare_nulls);
+  auto const d_equal = row_comparator.equal_to<false>(
+    left_nulls, compare_nulls, hash_csr_physical_equality_comparator{});
   return std::forward<Fn>(fn)(pair_equal{d_equal}, d_hasher);
 }
 

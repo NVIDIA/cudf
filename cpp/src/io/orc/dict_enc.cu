@@ -14,6 +14,7 @@
 #include <cudf/io/orc_types.hpp>
 
 #include <cuda/atomic>
+#include <cuda/cmath>
 #include <cuda/stream>
 
 #include <algorithm>
@@ -64,8 +65,7 @@ void rowgroup_char_counts(device_2dspan<size_type> counts,
   CUDF_CUDA_TRY(
     cudaOccupancyMaxPotentialBlockSize(&min_grid_size, &block_size, rowgroup_char_counts_kernel));
   auto const num_blocks =
-    cudf::util::div_rounding_up_unsafe<unsigned int>(num_rowgroups, block_size) *
-    str_col_indexes.size();
+    cuda::ceil_div<unsigned int, unsigned int>(num_rowgroups, block_size) * str_col_indexes.size();
 
   rowgroup_char_counts_kernel<<<num_blocks, block_size, 0, stream.get()>>>(
     counts, orc_columns, rowgroup_bounds, str_col_indexes);
@@ -103,16 +103,13 @@ int blocks_per_dictionary(Kernel kernel,
   // chosen empirically to speed up narrow tables without slowing down wide ones.
   constexpr int target_waves = 4;
 
-  int blocks_per_sm = 0;
-  CUDF_CUDA_TRY(
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, kernel, block_size, 0));
   // Blocks sharing a hash map cost locality and atomic contention, so this drops to one block per
   // dictionary once the dictionaries alone fill the device
-  auto const budget =
-    target_waves * blocks_per_sm * cudf::detail::num_multiprocessors() / num_dictionaries;
+  auto const budget = target_waves * cudf::detail::max_resident_blocks(kernel, block_size) /
+                      static_cast<thread_index_type>(num_dictionaries);
   auto const blocks_to_cover =
-    std::max(cudf::util::div_rounding_up_safe(max_dict_rows, block_size), size_type{1});
-  return std::clamp<int>(budget, 1, blocks_to_cover);
+    std::max(cudf::detail::div_rounding_up_safe(max_dict_rows, block_size), size_type{1});
+  return static_cast<int>(std::clamp<thread_index_type>(budget, 1, blocks_to_cover));
 }
 
 /**

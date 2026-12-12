@@ -8,6 +8,7 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/testing_main.hpp>
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/column/column_factories.hpp>
@@ -25,8 +26,13 @@
 #include <cstring>
 #include <format>
 #include <limits>
+#include <map>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace avf = cudf::test::apache_variant_fixtures;
@@ -169,8 +175,10 @@ static std::unique_ptr<cudf::column> make_status_buffer(cudf::size_type num_rows
   auto col = cudf::make_numeric_column(
     cudf::data_type{cudf::type_id::UINT8}, num_rows, cudf::mask_state::UNALLOCATED);
   if (num_rows > 0) {
-    CUDF_CUDA_TRY(
-      cudaMemset(col->mutable_view().data<uint8_t>(), 0, static_cast<std::size_t>(num_rows)));
+    CUDF_CUDA_TRY(cudaMemsetAsync(col->mutable_view().data<uint8_t>(),
+                                  0,
+                                  static_cast<std::size_t>(num_rows),
+                                  cudf::test::get_default_stream().get()));
   }
   return col;
 }
@@ -385,7 +393,9 @@ TEST_F(ExtractVariantFieldTest, ApacheObjectNested)
   check("$.observation.value.temperature", int8_t{123});
   check("$.species.name", "lava monster");
   check("$.species.population", int16_t{6789});
+  check("$.species.population", int64_t{6789});
   check("$.id", int8_t{1});
+  check("$.id", int32_t{1});
 }
 
 TEST_F(ExtractVariantFieldTest, ApacheObjectEmpty)
@@ -620,7 +630,8 @@ inline std::vector<std::string> make_numeric_keys(int n)
 // self-contained within this test file for dynamic row counts.
 inline cudf::test::structs_column_wrapper wrap_multi_row_variant(
   std::vector<std::vector<uint8_t>> const& meta_rows,
-  std::vector<std::vector<uint8_t>> const& val_rows)
+  std::vector<std::vector<uint8_t>> const& val_rows,
+  std::vector<bool> const& validity = {})
 {
   auto build_list = [](std::vector<std::vector<uint8_t>> const& rows) {
     auto const n = static_cast<cudf::size_type>(rows.size());
@@ -642,7 +653,7 @@ inline cudf::test::structs_column_wrapper wrap_multi_row_variant(
   std::vector<std::unique_ptr<cudf::column>> children;
   children.emplace_back(build_list(meta_rows));
   children.emplace_back(build_list(val_rows));
-  return cudf::test::structs_column_wrapper{std::move(children)};
+  return cudf::test::structs_column_wrapper{std::move(children), validity};
 }
 
 // Build a V1 VARIANT metadata blob for the given ordered string dictionary.
@@ -1328,6 +1339,314 @@ TEST_F(GetVariantFieldTest, EmptyInput)
   EXPECT_EQ(cudf::lists_column_view{got->view()}.child().type().id(), cudf::type_id::UINT8);
 }
 
+namespace {
+
+// One status buffer per path, kept alongside the views handed to the batched APIs
+struct status_buffers {
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  std::vector<cudf::mutable_column_view> views;
+
+  status_buffers(std::size_t num_paths, cudf::size_type num_rows)
+  {
+    columns.reserve(num_paths);
+    views.reserve(num_paths);
+    for (std::size_t path_idx = 0; path_idx < num_paths; ++path_idx) {
+      columns.push_back(make_status_buffer(num_rows));
+      views.push_back(columns.back()->mutable_view());
+    }
+  }
+};
+
+// Checks each path's status column against its expected values, naming the path on a mismatch
+void expect_path_statuses(std::span<std::string_view const> paths,
+                          status_buffers const& status,
+                          std::vector<std::vector<uint8_t>> const& expected)
+{
+  ASSERT_EQ(status.columns.size(), expected.size());
+  for (std::size_t path_idx = 0; path_idx < expected.size(); ++path_idx) {
+    SCOPED_TRACE("path: " + std::string{paths[path_idx]});
+    expect_status_values(*status.columns[path_idx], expected[path_idx]);
+  }
+}
+
+// The batched APIs must agree with the single-path API applied to each path in turn, which is what
+// most of the tests below check: the single-path behavior is the specification. Both the values and
+// the per-row statuses are compared, since the batched walk derives a status for a whole subtree
+// from its prefix rather than resolving each path on its own
+void expect_matches_looped_get(cudf::column_view const& variant,
+                               std::vector<std::string> const& paths)
+{
+  auto const stream = cudf::test::get_default_stream();
+  std::vector<std::string_view> const path_views(paths.begin(), paths.end());
+
+  status_buffers status{paths.size(), variant.size()};
+  auto const got =
+    cudf::io::parquet::experimental::get_variant_fields(variant, path_views, status.views, stream);
+  ASSERT_EQ(got->num_columns(), static_cast<cudf::size_type>(paths.size()));
+
+  for (std::size_t path_idx = 0; path_idx < paths.size(); ++path_idx) {
+    SCOPED_TRACE(std::string{"path: "} + paths[path_idx]);
+    auto const expected_status = make_status_buffer(variant.size());
+    auto const expected        = cudf::io::parquet::experimental::get_variant_field(
+      variant, paths[path_idx], expected_status->mutable_view(), stream);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(got->get_column(static_cast<cudf::size_type>(path_idx)),
+                                   *expected);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*status.columns[path_idx], *expected_status);
+  }
+}
+
+}  // namespace
+
+struct GetVariantFieldsTest : public cudf::test::BaseFixture {};
+
+TEST_F(GetVariantFieldsTest, DuplicateAndPrefixPaths)
+{
+  // "$.observation" is both a requested output and the prefix of another path, and appears twice
+  auto const col = make_apache_variant(avf::object_nested);
+  expect_matches_looped_get(
+    col, {"$.observation", "$.observation.time", "$.observation", "$.observation.value"});
+}
+
+TEST_F(GetVariantFieldsTest, TrieTooLargeForSharedMemory)
+{
+  // Enough paths that the trie arrays no longer fit the shared memory the walk stages them in, so
+  // they are read from global memory instead. The fields that resolve sit at both ends, so the
+  // output mapping is checked across the whole of the larger arrays
+  auto paths = std::vector<std::string>{"x", "y", "z"};
+  for (int i = 0; i < 4000; ++i) {
+    paths.push_back(std::format("$.field_{}", i));
+  }
+  paths.push_back("$.y");
+  expect_matches_looped_get(make_xyz_three_row_variant(), paths);
+}
+
+TEST_F(GetVariantFieldsTest, WideAndDeepTrieUsesGlobalScratch)
+{
+  // Global scratch over a trie whose slots mostly resolve: a 20-level nest of
+  // single-field objects, where each level is both a requested output and the parent of a sibling
+  // path that misses. Several slots therefore share a depth and each has to find its own parent,
+  // which the chain in LargeMixedInputUsesGlobalScratch cannot check because none of it resolves
+  constexpr int depth = 20;
+  auto const keys     = make_numeric_keys(depth + 1);
+  auto value          = enc_int32(7);
+  for (int level = depth - 1; level >= 0; --level) {
+    value = build_single_field_object(/*fid=*/static_cast<uint8_t>(level), value);
+  }
+  auto const col = wrap_single_variant(build_metadata(keys, /*sorted=*/true), value);
+
+  // The last key is in the dictionary but in no object, so the sibling paths fail at their own
+  // step rather than inheriting a failed prefix
+  auto const missing_key = std::format(".k{:02}", depth);
+  std::vector<std::string> paths;
+  std::string prefix = "$";
+  for (int level = 0; level < depth; ++level) {
+    prefix += std::format(".k{:02}", level);
+    paths.push_back(prefix);
+    paths.push_back(prefix + missing_key);
+  }
+  expect_matches_looped_get(col, paths);
+}
+
+namespace {
+
+// Kinds of rows in the large mixed input: a null row, an empty value blob, `{k00: row}`, and
+// `{k00: row, k01: {k02: -row}}`
+enum class row_kind { NULL_ROW, EMPTY_ROW, ONE_KEY, TWO_KEYS };
+
+[[nodiscard]] row_kind kind_of(cudf::size_type row)
+{
+  constexpr std::array kinds{row_kind::NULL_ROW,
+                             row_kind::EMPTY_ROW,
+                             row_kind::ONE_KEY,
+                             row_kind::TWO_KEYS,
+                             row_kind::TWO_KEYS};
+  return kinds[row % kinds.size()];
+}
+
+// Checks the batched outputs against values derived on the host, over enough rows that the walk,
+// the valid-row count and the fused copy all span many blocks and bitmask words. The row count is
+// not a multiple of 32, and it exceeds both one counting block's share of a mask and the thread
+// count of the capped global-scratch grid. Every path in `chain` extends `$.k01.k02`, which holds
+// an INT32, so none of them resolves. The paths are listed out of trie order, so outputs are not
+// in slot order
+void expect_large_mixed_input(std::vector<std::string> const& chain)
+{
+  constexpr cudf::size_type num_rows = 100'003;
+  auto const stream                  = cudf::test::get_default_stream();
+
+  auto const meta = build_metadata(make_numeric_keys(4), /*sorted=*/true);
+  std::vector<std::vector<uint8_t>> val_rows(num_rows);
+  std::vector<bool> row_valid(num_rows, true);
+  for (cudf::size_type row = 0; row < num_rows; ++row) {
+    auto const k00 = enc_int32(row);
+    switch (kind_of(row)) {
+      case row_kind::NULL_ROW: row_valid[row] = false; break;
+      case row_kind::EMPTY_ROW: break;
+      case row_kind::ONE_KEY: val_rows[row] = build_single_field_object(/*fid=*/0, k00); break;
+      case row_kind::TWO_KEYS: {
+        auto const k01 = build_single_field_object(/*fid=*/2, enc_int32(-row));
+        auto& out      = val_rows[row];
+        out            = {make_variant_object_header(),
+                          0x02,
+                          0x00,
+                          0x01,
+                          0x00,
+                          static_cast<uint8_t>(k00.size()),
+                          static_cast<uint8_t>(k00.size() + k01.size())};
+        out.insert(out.end(), k00.begin(), k00.end());
+        out.insert(out.end(), k01.begin(), k01.end());
+      }
+    }
+  }
+  auto const col =
+    wrap_multi_row_variant(std::vector<std::vector<uint8_t>>(num_rows, meta), val_rows, row_valid);
+
+  constexpr std::size_t k02_path = 1;
+  constexpr std::size_t k00_path = 2;
+  std::vector<std::string> paths{"$.k01.k03", "$.k01.k02", "k00"};
+  paths.insert(paths.end(), chain.begin(), chain.end());
+
+  // The value `path_idx` locates in a row of `kind`, if any
+  auto const expected_value =
+    [](std::size_t path_idx, row_kind kind, cudf::size_type row) -> std::optional<int32_t> {
+    if (path_idx == k00_path && (kind == row_kind::ONE_KEY || kind == row_kind::TWO_KEYS)) {
+      return row;
+    }
+    if (path_idx == k02_path && kind == row_kind::TWO_KEYS) { return -row; }
+    return std::nullopt;
+  };
+  std::vector<std::string_view> const path_views(paths.begin(), paths.end());
+  status_buffers status{paths.size(), num_rows};
+  auto const got =
+    cudf::io::parquet::experimental::get_variant_fields(col, path_views, status.views, stream);
+
+  for (std::size_t path_idx = 0; path_idx < paths.size(); ++path_idx) {
+    SCOPED_TRACE(std::string{"path: "} + paths[path_idx]);
+    std::vector<int32_t> values(num_rows);
+    std::vector<bool> valid(num_rows);
+    std::vector<uint8_t> statuses(num_rows);
+    for (cudf::size_type row = 0; row < num_rows; ++row) {
+      auto const kind  = kind_of(row);
+      auto const value = expected_value(path_idx, kind, row);
+      values[row]      = value.value_or(0);
+      valid[row]       = value.has_value();
+      switch (kind) {
+        case row_kind::NULL_ROW: statuses[row] = ST_ROW_NULL; break;
+        case row_kind::EMPTY_ROW: statuses[row] = ST_MALFORMED; break;
+        default: statuses[row] = value.has_value() ? ST_SUCCESS : ST_MISSING;
+      }
+    }
+    auto const got_column = got->get_column(static_cast<cudf::size_type>(path_idx)).view();
+    EXPECT_EQ(got_column.null_count(), std::count(valid.begin(), valid.end(), false));
+    auto const casted = cudf::io::parquet::experimental::cast_variant(
+      got_column, cudf::data_type{cudf::type_id::INT32}, std::nullopt, stream);
+    cudf::test::fixed_width_column_wrapper<int32_t> const expected(
+      values.begin(), values.end(), valid.begin());
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*casted, expected);
+    expect_status_values(*status.columns[path_idx], statuses);
+  }
+}
+
+}  // namespace
+
+TEST_F(GetVariantFieldsTest, LargeMixedInput) { expect_large_mixed_input({}); }
+
+TEST_F(GetVariantFieldsTest, LargeMixedInputUsesGlobalScratch)
+{
+  // A chain deeper than the per-thread stack, so the walk runs on the capped global-scratch grid
+  std::vector<std::string> chain{"$.k01.k02.s0"};
+  for (int i = 1; i < 20; ++i) {
+    chain.push_back(std::format("{}.s{}", chain.back(), i));
+  }
+  expect_large_mixed_input(chain);
+}
+
+TEST_F(GetVariantFieldsTest, NoPathsYieldsNoColumns)
+{
+  auto const col = make_xyz_three_row_variant();
+  auto const got = cudf::io::parquet::experimental::get_variant_fields(
+    col, std::vector<std::string_view>{}, {}, cudf::test::get_default_stream());
+  EXPECT_EQ(got->num_columns(), 0);
+}
+
+TEST_F(GetVariantFieldsTest, EmptyInput)
+{
+  auto const stream  = cudf::test::get_default_stream();
+  auto const variant = cudf::empty_like(make_xyz_three_row_variant());
+
+  std::vector<std::string_view> const paths{"x", "$.y.z"};
+  auto const got = cudf::io::parquet::experimental::get_variant_fields(*variant, paths, {}, stream);
+
+  ASSERT_EQ(got->num_columns(), 2);
+  for (auto const& column : got->view()) {
+    EXPECT_EQ(column.type().id(), cudf::type_id::LIST);
+    EXPECT_EQ(column.size(), 0);
+    EXPECT_EQ(cudf::lists_column_view{column}.child().type().id(), cudf::type_id::UINT8);
+  }
+
+  status_buffers status{paths.size(), variant->size()};
+  auto const with_status =
+    cudf::io::parquet::experimental::get_variant_fields(*variant, paths, status.views, stream);
+  ASSERT_EQ(with_status->num_columns(), 2);
+  for (auto const& column : status.columns) {
+    EXPECT_EQ(column->size(), 0);
+  }
+}
+
+TEST_F(GetVariantFieldsTest, MalformedPathThrows)
+{
+  auto const col = make_xyz_three_row_variant();
+  auto const bad = std::vector<std::string_view>{"x", "$.a[", "y"};
+  EXPECT_THROW(static_cast<void>(cudf::io::parquet::experimental::get_variant_fields(
+                 col, bad, {}, cudf::test::get_default_stream())),
+               std::invalid_argument);
+}
+
+struct ExtractVariantFieldsTest : public cudf::test::BaseFixture {};
+
+TEST_F(ExtractVariantFieldsTest, SharedPrefixesTypedValues)
+{
+  auto const col = make_apache_variant(avf::object_nested);
+  std::vector<std::string_view> const paths{"$.observation.location",
+                                            "$.observation.value.temperature",
+                                            "$.species.population",
+                                            "$.species.nope"};
+  std::vector<cudf::data_type> const types{cudf::data_type{cudf::type_id::STRING},
+                                           cudf::data_type{cudf::type_id::INT8},
+                                           cudf::data_type{cudf::type_id::INT16},
+                                           cudf::data_type{cudf::type_id::STRING}};
+
+  auto const got = cudf::io::parquet::experimental::extract_variant_fields(
+    col, paths, types, {}, cudf::test::get_default_stream());
+
+  ASSERT_EQ(got->num_columns(), 4);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(got->get_column(0),
+                                 cudf::test::strings_column_wrapper({"In the Volcano"}));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(got->get_column(1),
+                                 cudf::test::fixed_width_column_wrapper<int8_t>{int8_t{123}});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(got->get_column(2),
+                                 cudf::test::fixed_width_column_wrapper<int16_t>{int16_t{6789}});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(got->get_column(3),
+                                 cudf::test::strings_column_wrapper({"donotread"}, {false}));
+}
+
+TEST_F(ExtractVariantFieldsTest, InvalidDesiredTypesThrow)
+{
+  auto const col = make_xyz_three_row_variant();
+  std::vector<std::string_view> const paths{"x", "y"};
+  auto const extract = [&](std::vector<cudf::data_type> const& types) {
+    return cudf::io::parquet::experimental::extract_variant_fields(
+      col, paths, types, {}, cudf::test::get_default_stream());
+  };
+
+  EXPECT_THROW(static_cast<void>(extract({cudf::data_type{cudf::type_id::INT32}})),
+               std::invalid_argument);
+  // Only the last path's type is unsupported
+  EXPECT_THROW(static_cast<void>(extract({cudf::data_type{cudf::type_id::INT32},
+                                          cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}})),
+               std::invalid_argument);
+}
+
 template <typename T, std::size_t M, std::size_t V>
 std::unique_ptr<cudf::column> cast_apache_primitive(avf::fixture<M, V> const& fixture)
 {
@@ -1379,6 +1698,38 @@ TEST_F(CastVariantTest, ApachePrimitiveFloats)
 
   cast(avf::primitive_float, float{1234567936.0f});
   cast(avf::primitive_double, double{1234567890.1234});
+}
+
+TEST_F(CastVariantTest, ApachePrimitiveTimestamps)
+{
+  using us          = cudf::timestamp_us;
+  using ns          = cudf::timestamp_ns;
+  auto const expect = [](auto got, auto expected) {
+    cudf::test::fixed_width_column_wrapper<decltype(expected)> col{expected};
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*got, col);
+  };
+  // The timezone-adjusted and NTZ encodings both decode into the timestamp of the same unit.
+  expect(cast_apache_primitive<us>(avf::primitive_timestamp), us{us::duration{0x000632E7DD9752E0}});
+  expect(cast_apache_primitive<us>(avf::primitive_timestampntz),
+         us{us::duration{0x000632E48348C2E0}});
+  expect(cast_apache_primitive<ns>(avf::primitive_timestamp_nanos),
+         ns{ns::duration{0x1805AFB76C3A4115}});
+  expect(cast_apache_primitive<ns>(avf::primitive_timestampntz_nanos),
+         ns{ns::duration{0x1805AFB76C3A4115}});
+  // No unit conversion: a mismatched unit or a plain int64 yields null with TYPE_MISMATCH.
+  auto const expect_mismatch = [](cudf::type_id target, auto const& fixture) {
+    auto const stream = cudf::test::get_default_stream();
+    auto col          = make_apache_variant(fixture);
+    auto const value  = cudf::structs_column_view{col}.get_sliced_child(1, stream);
+    auto status       = make_status_buffer(value.size());
+    auto got          = cudf::io::parquet::experimental::cast_variant(
+      value, cudf::data_type{target}, status->mutable_view(), stream);
+    EXPECT_EQ(got->null_count(), 1);
+    expect_status_values(*status, {ST_MISMATCH});
+  };
+  expect_mismatch(cudf::type_id::TIMESTAMP_NANOSECONDS, avf::primitive_timestamp);
+  expect_mismatch(cudf::type_id::TIMESTAMP_MICROSECONDS, avf::primitive_timestamp_nanos);
+  expect_mismatch(cudf::type_id::TIMESTAMP_MICROSECONDS, avf::primitive_int64);
 }
 
 TEST_F(CastVariantTest, ApachePrimitiveBooleans)
@@ -1509,6 +1860,45 @@ TYPED_TEST(CastVariantDecimalTest, WidthsAreInterchangeable)
 
   cudf::test::fixed_point_column_wrapper<Rep> expected{{1234, 1234, 1234}, expected_scale};
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*got, expected);
+}
+
+template <typename T>
+struct CastVariantIntegerTest : public cudf::test::BaseFixture {};
+using VariantIntegerTypes = cudf::test::Types<int8_t, int16_t, int32_t, int64_t>;
+TYPED_TEST_SUITE(CastVariantIntegerTest, VariantIntegerTypes);
+
+// Writers pick the narrowest width per value, so one column can mix all four, and every encoded
+// width decodes into whichever integer target was asked for while the value fits.
+TYPED_TEST(CastVariantIntegerTest, WidthsAreInterchangeable)
+{
+  using T            = TypeParam;
+  constexpr auto min = std::numeric_limits<T>::min();
+  constexpr auto max = std::numeric_limits<T>::max();
+  auto const stream  = cudf::test::get_default_stream();
+
+  std::vector<std::vector<uint8_t>> val_rows{
+    enc_int8(-5), enc_int16(-5), enc_int32(-5), enc_int64(-5), enc_int64(min), enc_int64(max)};
+  std::vector<T> expected_values{-5, -5, -5, -5, min, max};
+  std::vector<bool> expected_validity(val_rows.size(), true);
+  std::vector<uint8_t> expected_status(val_rows.size(), ST_SUCCESS);
+  if constexpr (!std::is_same_v<T, int64_t>) {
+    val_rows.insert(val_rows.end(), {enc_int64(int64_t{min} - 1), enc_int64(int64_t{max} + 1)});
+    expected_values.insert(expected_values.end(), {0, 0});
+    expected_validity.insert(expected_validity.end(), {false, false});
+    expected_status.insert(expected_status.end(), {ST_OVERFLOW, ST_OVERFLOW});
+  }
+  auto col = wrap_multi_row_variant(
+    std::vector<std::vector<uint8_t>>(val_rows.size(), build_metadata({})), val_rows);
+  auto const values = cudf::structs_column_view{col}.get_sliced_child(1, stream);
+
+  auto status = make_status_buffer(values.size());
+  auto got    = cudf::io::parquet::experimental::cast_variant(
+    values, cudf::data_type{cudf::type_to_id<T>()}, status->mutable_view(), stream, cmr());
+
+  cudf::test::fixed_width_column_wrapper<T> expected(
+    expected_values.begin(), expected_values.end(), expected_validity.begin());
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*got, expected);
+  expect_status_values(*status, expected_status);
 }
 
 TEST_F(CastVariantTest, Decimal16FullRange)
@@ -1741,7 +2131,7 @@ TEST_F(CastVariantTest, UnsupportedTypeThrows)
                                        cudf::type_id::UINT64,
                                        cudf::type_id::TIMESTAMP_DAYS,
                                        cudf::type_id::TIMESTAMP_SECONDS,
-                                       cudf::type_id::TIMESTAMP_MICROSECONDS,
+                                       cudf::type_id::TIMESTAMP_MILLISECONDS,
                                        cudf::type_id::DURATION_SECONDS};
 
   // Empty input: the early-return path must still validate the type.
@@ -1768,9 +2158,8 @@ TEST_F(CastVariantTest, UnsupportedTypeThrows)
 TEST_F(CastVariantTest, CastSourceTargetMatrix)
 {
   // Exhaustively covers (source physical type) x (supported target) casts. Expected behaviour:
-  //   - integer targets: only a source whose physical type has the *exact* same width decodes;
-  //   every
-  //     other source (including narrower/wider ints and the decimals) yields null.
+  //   - integer targets: an integer source of any width decodes when its value fits the target;
+  //     every other source (including the decimals) yields null.
   //   - STRING target: short_string and long_string sources decode; every other source yields null.
   //   - decimal target: every decimal width decodes; every other source yields null.
   auto const stream = cudf::test::get_default_stream();
@@ -1800,16 +2189,19 @@ TEST_F(CastVariantTest, CastSourceTargetMatrix)
     return cudf::test::lists_column_wrapper<uint8_t>(b.begin(), b.end());
   };
 
-  // Integer targets: exactly one source label decodes to `match_value`; the rest are null.
-  auto check_int_target = [&]<typename T>(char const* match_label, T match_value) {
+  // Integer targets: each integer source decodes to its value when it fits; the rest are null.
+  std::map<std::string, int64_t> const int_source_values{
+    {"int8", 42}, {"int16", 1234}, {"int32", 123456}, {"int64", 1234567890123456789LL}};
+  auto check_int_target = [&]<typename T>() {
     auto const target = cudf::data_type{cudf::type_to_id<T>()};
     for (auto const& src : sources) {
-      SCOPED_TRACE(std::string{"int target "} + match_label + ", source " + src.label);
+      SCOPED_TRACE(std::format("int{} target, source {}", sizeof(T) * 8, src.label));
       auto values = values_of(src.bytes);
       auto got =
         cudf::io::parquet::experimental::cast_variant(values, target, std::nullopt, stream);
-      if (std::string_view{src.label} == match_label) {
-        cudf::test::fixed_width_column_wrapper<T> const expected{match_value};
+      auto const it = int_source_values.find(src.label);
+      if (it != int_source_values.end() && std::in_range<T>(it->second)) {
+        cudf::test::fixed_width_column_wrapper<T> const expected{static_cast<T>(it->second)};
         CUDF_TEST_EXPECT_COLUMNS_EQUAL(*got, expected);
       } else {
         ASSERT_EQ(got->size(), 1);
@@ -1817,10 +2209,10 @@ TEST_F(CastVariantTest, CastSourceTargetMatrix)
       }
     }
   };
-  check_int_target.template operator()<int8_t>("int8", int8_t{42});
-  check_int_target.template operator()<int16_t>("int16", int16_t{1234});
-  check_int_target.template operator()<int32_t>("int32", int32_t{123456});
-  check_int_target.template operator()<int64_t>("int64", int64_t{1234567890123456789LL});
+  check_int_target.template operator()<int8_t>();
+  check_int_target.template operator()<int16_t>();
+  check_int_target.template operator()<int32_t>();
+  check_int_target.template operator()<int64_t>();
 
   // STRING target: short_string and long_string decode; every other source is null.
   auto const string_type = cudf::data_type{cudf::type_id::STRING};
@@ -2479,10 +2871,6 @@ TEST_F(GetVariantTypeIdTest, MultiWordNullMask)
             static_cast<cudf::size_type>(list_null_rows.size() + unknown_header_rows.size()));
 }
 
-// ---------------------------------------------------------------------------
-// GetVariantField status tests
-// ---------------------------------------------------------------------------
-
 struct GetVariantFieldStatusTest : public cudf::test::BaseFixture {};
 
 TEST_F(GetVariantFieldStatusTest, SqlNullInputProducesRowNullStatus)
@@ -2660,10 +3048,6 @@ TEST_F(GetVariantFieldStatusTest, EmptyInput)
   EXPECT_EQ(got->size(), 0);
 }
 
-// ---------------------------------------------------------------------------
-// CastVariant status tests
-// ---------------------------------------------------------------------------
-
 struct CastVariantStatusTest : public cudf::test::BaseFixture {};
 
 namespace {
@@ -2706,7 +3090,7 @@ TEST_F(CastVariantStatusTest, TypeMismatchStatus)
 {
   // Type mismatch → type_mismatch status
   auto stream = cudf::test::get_default_stream();
-  auto values = make_value_col(enc_int8(5));  // INT8 cast to INT32 target → mismatch
+  auto values = make_value_col(enc_float64(5.0));  // FLOAT64 cast to INT32 target → mismatch
   auto status = make_status_buffer(cudf::column_view{values}.size());
   auto got    = cudf::io::parquet::experimental::cast_variant(
     values, cudf::data_type{cudf::type_id::INT32}, status->mutable_view(), stream, cmr());
@@ -2741,7 +3125,7 @@ TEST_F(CastVariantStatusTest, SqlNullInputProducesRowNullStatus)
                             cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   // Mask row 1 SQL null
   auto null_mask = cudf::create_null_mask(2, cudf::mask_state::ALL_VALID, stream, cmr());
-  cudf::set_null_mask(reinterpret_cast<cudf::bitmask_type*>(null_mask.data()), 1, 2, false);
+  cudf::set_null_mask(null_mask.data(), 1, 2, false);
   stream.sync();
   values_col->set_null_mask(std::move(null_mask), 1);
 
@@ -2866,6 +3250,37 @@ TEST_F(CastVariantStatusTest, DecimalStatusTracking)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*got, expected);
 }
 
+TEST_F(CastVariantStatusTest, IntegerStatusTracking)
+{
+  // A narrowing decode, a variant null, a non-integer primitive, an overflow, and the malformed
+  // forms.
+  auto stream = cudf::test::get_default_stream();
+
+  auto truncated_payload = enc_int32(1234);
+  truncated_payload.pop_back();
+
+  std::vector<std::vector<uint8_t>> const val_rows{
+    enc_int64(-100),       // success (fits an int8)
+    enc_null(),            // variant_null
+    enc_decimal4(100, 0),  // type_mismatch (recognized non-integer primitive)
+    enc_int16(300),        // overflow (does not fit an int8)
+    {},                    // malformed (empty blob)
+    truncated_payload};    // malformed (payload shorter than the width implies)
+  auto col =
+    wrap_multi_row_variant(std::vector<std::vector<uint8_t>>(6, build_metadata({})), val_rows);
+  auto values = cudf::structs_column_view{col}.get_sliced_child(1, stream);
+
+  auto status = make_status_buffer(values.size());
+  auto got    = cudf::io::parquet::experimental::cast_variant(
+    values, cudf::data_type{cudf::type_id::INT8}, status->mutable_view(), stream, cmr());
+
+  expect_status_values(
+    *status, {ST_SUCCESS, ST_VNULL, ST_MISMATCH, ST_OVERFLOW, ST_MALFORMED, ST_MALFORMED});
+  cudf::test::fixed_width_column_wrapper<int8_t> expected{
+    {-100, 0, 0, 0, 0, 0}, {true, false, false, false, false, false}};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*got, expected);
+}
+
 TEST_F(CastVariantStatusTest, StringStatusTracking)
 {
   // Status for string target: short_string, variant_null, type_mismatch, malformed long_string,
@@ -2921,10 +3336,6 @@ TEST_F(CastVariantStatusTest, EmptyInput)
   EXPECT_EQ(status->size(), 0);
   EXPECT_EQ(got->size(), 0);
 }
-
-// ---------------------------------------------------------------------------
-// ExtractVariantField status tests (end-to-end: extraction + decode)
-// ---------------------------------------------------------------------------
 
 struct ExtractVariantFieldStatusTest : public cudf::test::BaseFixture {};
 
@@ -3010,3 +3421,62 @@ TEST_F(ExtractVariantFieldStatusTest, MissingNestedPathStatus)
   expect_status_values(*status, {ST_MISSING});
   EXPECT_EQ(got->null_count(), 1);
 }
+
+// The batched status columns are checked against the single-path ones for every path of every case
+// in expect_matches_looped_get; the cases here pin down the values that agreement rests on
+
+struct GetVariantFieldsStatusTest : public cudf::test::BaseFixture {};
+
+TEST_F(GetVariantFieldsStatusTest, FailedPrefixReasonReachesItsWholeSubtree)
+{
+  // "$.a" is a VARIANT null, so the paths below it are missing_path rather than the malformed
+  // status that probing the empty value they inherit would give
+  auto const m      = build_metadata({"a"});
+  auto const v      = build_single_field_object(/*fid=*/0, enc_null());
+  auto const col    = wrap_single_variant(m, v);
+  auto const stream = cudf::test::get_default_stream();
+
+  std::vector<std::string_view> const paths{"$.a", "$.a.b", "$.a.b.c", "$.a[0]"};
+  status_buffers status{paths.size(), cudf::column_view{col}.size()};
+  auto const got = expns::get_variant_fields(col, paths, status.views, stream, cmr());
+
+  ASSERT_EQ(got->num_columns(), 4);
+  expect_path_statuses(paths, status, {{ST_VNULL}, {ST_MISSING}, {ST_MISSING}, {ST_MISSING}});
+}
+
+TEST_F(GetVariantFieldsStatusTest, StatusColumnCountMismatchThrows)
+{
+  auto const col = make_xyz_three_row_variant();
+  std::vector<std::string_view> const paths{"x", "y"};
+  status_buffers too_few{1, cudf::column_view{col}.size()};
+  EXPECT_THROW(static_cast<void>(expns::get_variant_fields(
+                 col, paths, too_few.views, cudf::test::get_default_stream(), cmr())),
+               std::invalid_argument);
+}
+
+struct ExtractVariantFieldsStatusTest : public cudf::test::BaseFixture {};
+
+TEST_F(ExtractVariantFieldsStatusTest, CastStatusReachesBatchedOutput)
+{
+  auto const col    = make_xyz_three_row_variant();
+  auto const stream = cudf::test::get_default_stream();
+
+  // "y" as INT32 is a type mismatch where it resolves, so the cast's own status has to reach the
+  // batched output too. "x" holds INT32 values, which an INT64 target accepts.
+  std::vector<std::string_view> const paths{"x", "y", "nope"};
+  std::vector<cudf::data_type> const types{cudf::data_type{cudf::type_id::INT64},
+                                           cudf::data_type{cudf::type_id::INT32},
+                                           cudf::data_type{cudf::type_id::STRING}};
+
+  status_buffers status{paths.size(), cudf::column_view{col}.size()};
+  auto const got = expns::extract_variant_fields(col, paths, types, status.views, stream, cmr());
+
+  ASSERT_EQ(got->num_columns(), 3);
+  expect_path_statuses(paths,
+                       status,
+                       {{ST_SUCCESS, ST_SUCCESS, ST_MISSING},
+                        {ST_MISMATCH, ST_MISSING, ST_MISMATCH},
+                        {ST_MISSING, ST_MISSING, ST_MISSING}});
+}
+
+CUDF_TEST_PROGRAM_MAIN()

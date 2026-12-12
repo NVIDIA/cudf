@@ -22,7 +22,7 @@ std::tuple<std::unique_ptr<cudf::table>, std::unique_ptr<cudf::table>> hybrid_sc
   std::optional<std::vector<std::string>> const& payload_column_names,
   bool case_sensitive_names,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   auto options = cudf::io::parquet_reader_options::builder()
                    .filter(filter_expression)
@@ -69,7 +69,7 @@ std::unique_ptr<cudf::table> hybrid_scan_multifile_single_step(
   std::optional<std::vector<std::string>> const& column_names,
   bool case_sensitive_names,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   auto options = cudf::io::parquet_reader_options::builder()
                    .filter(filter_expression)
@@ -98,7 +98,7 @@ chunked_hybrid_scan_multifile(cudf::io::source_info const& source_info,
                               std::optional<std::vector<std::string>> const& payload_column_names,
                               bool case_sensitive_names,
                               cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr)
+                              cudf::memory_resources mr)
 {
   auto options = cudf::io::parquet_reader_options::builder()
                    .filter(filter_expression)
@@ -106,9 +106,11 @@ chunked_hybrid_scan_multifile(cudf::io::source_info const& source_info,
                    .build();
   if (payload_column_names.has_value()) { options.set_column_names(payload_column_names.value()); }
 
+  // Build the reader from shared, pre-parsed multi-file metadata
   auto inputs = multifile_inputs(source_info);
-  auto reader =
-    cudf::io::parquet::experimental::hybrid_scan_multifile{inputs.footer_byte_spans, options};
+  auto const metadata =
+    cudf::io::parquet::experimental::hybrid_scan_metadata{inputs.footer_byte_spans};
+  auto reader = cudf::io::parquet::experimental::hybrid_scan_multifile{metadata, options};
   setup_page_indexes(reader, inputs);
 
   auto const input_row_groups = reader.all_row_groups(options);
@@ -165,7 +167,7 @@ chunked_sparse_hybrid_scan_multifile(
   std::optional<std::vector<std::string>> const& payload_column_names,
   bool case_sensitive_names,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   auto options = cudf::io::parquet_reader_options::builder()
                    .filter(filter_expression)
@@ -208,14 +210,14 @@ chunked_sparse_hybrid_scan_multifile(
     reader.payload_pages_byte_ranges(row_groups, row_mask->view(), options, stream);
   auto payload_page_data = fetch_multisource_device_data(inputs, payload_page_ranges, stream, mr);
 
-  reader.setup_chunking_for_payload_columns(chunk_read_limit,
-                                            pass_read_limit,
-                                            row_groups,
-                                            row_mask->view(),
-                                            payload_page_data.flat_spans,
-                                            options,
-                                            stream,
-                                            mr);
+  reader.setup_chunking_for_payload_pages(chunk_read_limit,
+                                          pass_read_limit,
+                                          row_groups,
+                                          row_mask->view(),
+                                          payload_page_data.flat_spans,
+                                          options,
+                                          stream,
+                                          mr);
   while (reader.has_next_table_chunk()) {
     payload_tables.push_back(reader.materialize_payload_columns_chunk(row_mask->view()).tbl);
   }
@@ -230,7 +232,7 @@ std::unique_ptr<cudf::table> chunked_hybrid_scan_multifile_single_step(
   std::optional<std::vector<std::string>> const& column_names,
   bool case_sensitive_names,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   auto options = cudf::io::parquet_reader_options::builder()
                    .filter(filter_expression)

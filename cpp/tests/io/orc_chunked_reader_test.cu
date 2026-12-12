@@ -34,7 +34,6 @@
 #include <rmm/exec_policy.hpp>
 
 #include <cuda/iterator>
-#include <cuda/stream>
 
 #include <ranges>
 
@@ -71,7 +70,7 @@ auto write_file(std::vector<std::unique_ptr<cudf::column>>& input_columns,
       auto const [null_mask, null_count] =
         cudf::test::detail::make_null_mask(valid_iter + offset, valid_iter + col->size() + offset);
       col = cudf::structs::detail::superimpose_and_sanitize_nulls(
-        reinterpret_cast<cudf::bitmask_type const*>(null_mask.data()),
+        null_mask.data(),
         null_count,
         std::move(col),
         cudf::get_default_stream(),
@@ -635,8 +634,7 @@ TEST_F(OrcChunkedReaderTest, TestChunkedReadWithListsNoNulls)
     //
     // However, `segmented_row_bit_count` used in chunked reader returns 200000,
     // thus we consider as having only 200000 bytes in total.
-    auto const template_lists = int32s_lists_col{
-      int32s_lists_col{}, int32s_lists_col{0}, int32s_lists_col{1, 2}, int32s_lists_col{3, 4, 5}};
+    auto const template_lists = int32s_lists_col{{}, {0}, {1, 2}, {3, 4, 5}};
 
     auto const gather_values = std::views::iota(int32_t{0}) |
                                std::views::transform([&](int32_t i) -> int32_t { return i % 4; });
@@ -721,10 +719,10 @@ TEST_F(OrcChunkedReaderTest, TestChunkedReadWithListsHavingNulls)
     // thus we consider as having only 142500 bytes in total.
     auto const template_lists =
       int32s_lists_col{// these will all be null
-                       int32s_lists_col{},
-                       int32s_lists_col{0},
-                       int32s_lists_col{1, 2},
-                       int32s_lists_col{3, 4, 5, 6, 7, 8, 9} /* this list will be nullified out */};
+                       {},
+                       {0},
+                       {1, 2},
+                       {3, 4, 5, 6, 7, 8, 9} /* this list will be nullified out */};
     auto const gather_values = std::views::iota(int32_t{0}) |
                                std::views::transform([&](int32_t i) -> int32_t { return i % 4; });
     auto const gather_iter = gather_values.begin();
@@ -813,9 +811,8 @@ TEST_F(OrcChunkedReaderTest, TestChunkedReadWithStructsOfLists)
       auto const str_iter = str_values.begin();
       child_columns.emplace_back(strings_col{str_iter, str_iter + num_rows}.release());
 
-      auto const template_lists = int32s_lists_col{
-        int32s_lists_col{}, int32s_lists_col{0}, int32s_lists_col{0, 1}, int32s_lists_col{0, 1, 2}};
-      auto const gather_values = std::views::iota(int32_t{0}) |
+      auto const template_lists = int32s_lists_col{{}, {0}, {0, 1}, {0, 1, 2}};
+      auto const gather_values  = std::views::iota(int32_t{0}) |
                                  std::views::transform([&](int32_t i) -> int32_t { return i % 4; });
       auto const gather_iter = gather_values.begin();
       auto const gather_map  = int32s_col(gather_iter, gather_iter + num_rows);
@@ -1247,7 +1244,7 @@ struct char_values {
 TEST_F(OrcChunkedReaderInputLimitTest, ListType)
 {
   // this test runs over 3 hours when racecheck is used
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP(); }
+  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Takes over 3 hours under racecheck"; }
 
   int constexpr num_rows  = 25'000'000;
   int constexpr list_size = 4;
@@ -1313,7 +1310,7 @@ TEST_F(OrcChunkedReaderInputLimitTest, ListType)
 TEST_F(OrcChunkedReaderInputLimitTest, MixedColumnsHavingList)
 {
   // this test runs over 3 hours when racecheck is used
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP(); }
+  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Takes over 3 hours under racecheck"; }
 
   int constexpr num_rows  = 25'000'000;
   int constexpr list_size = 4;
@@ -1356,11 +1353,12 @@ TEST_F(OrcChunkedReaderInputLimitTest, MixedColumnsHavingList)
                     iter + num_rows + 1,
                     str_offset_col->mutable_view().begin<int>(),
                     offset_gen{str_size});
-  rmm::device_buffer str_chars(num_chars, stream);
+  cuda::device_buffer<char> str_chars(
+    stream, cudf::get_current_device_resource_ref(), num_chars, cuda::no_init);
   thrust::transform(rmm::exec_policy_nosync(stream),
                     iter,
                     iter + num_chars,
-                    static_cast<int8_t*>(str_chars.data()),
+                    reinterpret_cast<int8_t*>(str_chars.data()),
                     char_values{});
   auto const str_col =
     cudf::make_strings_column(num_rows,
@@ -1483,7 +1481,7 @@ TEST_F(OrcChunkedReaderInputLimitTest, ReadWithRowSelection)
 TEST_F(OrcChunkedReaderInputLimitTest, SizeTypeRowsOverflow)
 {
   // this test runs over 3 hours when racecheck is used
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP(); }
+  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Takes over 3 hours under racecheck"; }
 
   using data_type = int16_t;
   using data_col  = cudf::test::fixed_width_column_wrapper<data_type, int64_t>;

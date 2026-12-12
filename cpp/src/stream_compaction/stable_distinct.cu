@@ -5,12 +5,14 @@
 
 #include <cudf/detail/copy_if.cuh>
 #include <cudf/detail/stream_compaction.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
+#include <cuda/buffer>
 #include <cuda/iterator>
 #include <thrust/scatter.h>
 #include <thrust/uninitialized_fill.h>
@@ -24,18 +26,14 @@ std::unique_ptr<table> stable_distinct(table_view const& input,
                                        null_equality nulls_equal,
                                        nan_equality nans_equal,
                                        cuda::stream_ref stream,
-                                       rmm::device_async_resource_ref mr)
+                                       cudf::memory_resources mr)
 {
   if (input.num_rows() == 0 or input.num_columns() == 0 or keys.empty()) {
     return empty_like(input);
   }
 
-  auto const distinct_indices = detail::distinct_indices(input.select(keys),
-                                                         keep,
-                                                         nulls_equal,
-                                                         nans_equal,
-                                                         stream,
-                                                         cudf::get_current_device_resource_ref());
+  auto const distinct_indices = detail::distinct_indices(
+    input.select(keys), keep, nulls_equal, nans_equal, stream, mr.as_temporary());
 
   // The only difference between this implementation and the unstable version
   // is that the stable implementation must retain the input order. The
@@ -45,23 +43,25 @@ std::unique_ptr<table> stable_distinct(table_view const& input,
   // the need to sort the distinct indices, which is slower.
 
   auto const output_markers = [&] {
-    auto markers = rmm::device_uvector<bool>(input.num_rows(), stream);
+    auto markers =
+      cuda::device_buffer<bool>(stream, mr.get_temporary_mr(), input.num_rows(), cuda::no_init);
     thrust::uninitialized_fill(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-      markers.begin(),
-      markers.end(),
-      false);
+      cudf::detail::exec_policy_nosync(stream, mr), markers.begin(), markers.end(), false);
     thrust::scatter(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      cudf::detail::exec_policy_nosync(stream, mr),
       cuda::constant_iterator<bool>(true, 0),
-      cuda::constant_iterator<bool>(true, static_cast<size_type>(distinct_indices.size())),
-      distinct_indices.begin(),
+      cuda::constant_iterator<bool>(true, static_cast<size_type>(distinct_indices.second)),
+      distinct_indices.first.begin(),
       markers.begin());
     return markers;
   }();
 
-  return cudf::detail::apply_mask(
-    input, cudf::device_span<bool const>(output_markers), mask_type::RETENTION, stream, mr);
+  return cudf::detail::apply_mask(input,
+                                  cudf::device_span<bool const>(output_markers),
+                                  mask_type::RETENTION,
+                                  null_policy::EXCLUDE,
+                                  stream,
+                                  mr);
 }
 
 }  // namespace detail
@@ -72,7 +72,7 @@ std::unique_ptr<table> stable_distinct(table_view const& input,
                                        null_equality nulls_equal,
                                        nan_equality nans_equal,
                                        cuda::stream_ref stream,
-                                       rmm::device_async_resource_ref mr)
+                                       cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::stable_distinct(input, keys, keep, nulls_equal, nans_equal, stream, mr);

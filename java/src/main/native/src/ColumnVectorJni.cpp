@@ -452,7 +452,7 @@ JNIEXPORT void JNICALL Java_ai_rapids_cudf_ColumnVector_deleteCudfColumn(JNIEnv*
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    delete reinterpret_cast<cudf::column*>(handle);
+    cudf::jni::safe_delete<cudf::column>(handle);
   }
   JNI_CATCH(env, );
 }
@@ -500,17 +500,4 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnVector_makeEmptyCudfColumn(JNI
   JNI_CATCH(env, 0);
 }
 
-JNIEXPORT jint JNICALL Java_ai_rapids_cudf_ColumnVector_getNativeNullCountColumn(JNIEnv* env,
-                                                                                 jobject j_object,
-                                                                                 jlong handle)
-{
-  JNI_NULL_CHECK(env, handle, "native handle is null", 0);
-  JNI_TRY
-  {
-    cudf::jni::auto_set_device(env);
-    cudf::column* column = reinterpret_cast<cudf::column*>(handle);
-    return static_cast<jint>(column->null_count());
-  }
-  JNI_CATCH(env, 0);
-}
 }  // extern "C"

@@ -13,7 +13,8 @@
 
 #include <cooperative_groups.h>
 #include <cuda/barrier>
-#include <cuda/std/algorithm>
+#include <cuda/cmath>
+#include <cuda/std/algorithm.upper_bound.h>
 #include <cuda/std/iterator>
 #include <cuda/std/memory>
 #include <cuda/std/span>
@@ -87,7 +88,7 @@ __device__ inline void decode(level_t* const output,
   // we are not starting/ending exactly on a run boundary
   uint8_t const* cur;
   if (is_literal_run(level_run)) {
-    int const effective_offset = cudf::util::round_down_safe(run_offset, 8);
+    int const effective_offset = cuda::round_down(run_offset, 8);
     int const lead_values      = (run_offset - effective_offset);
     decode_output_pos -= lead_values;
     remain += lead_values;
@@ -224,6 +225,9 @@ struct rle_stream {
   int fill_index;
   int decode_index;
 
+  // Values of the next run already skipped by `skip_runs`
+  int first_run_skip;
+
   // Optional shared-memory staging of the encoded byte stream. When init() is
   // given a scratch buffer large enough to hold [start, end), the stream is
   // copied into it once (block-cooperatively) and cur/end are rebased into
@@ -277,10 +281,11 @@ struct rle_stream {
 
     output_pos = 0;
 
-    total_values = _total_values;
-    cur_values   = 0;
-    fill_index   = 0;
-    decode_index = -1;  // signals the first iteration. Nothing to decode.
+    total_values   = _total_values;
+    cur_values     = 0;
+    fill_index     = 0;
+    decode_index   = -1;  // signals the first iteration. Nothing to decode.
+    first_run_skip = 0;
 
     cudf_assert(stage_capacity >= 0 and stage_capacity <= smem_stage_size);
 
@@ -319,11 +324,11 @@ struct rle_stream {
     if (is_literal_run(run.level_run)) {
       // from the parquet spec: literal runs always come in multiples of 8 values.
       run.size = (run.level_run >> 1) * 8;
-      run_bytes += util::div_rounding_up_unsafe(run.size * level_bits, 8);
+      run_bytes += cuda::ceil_div(run.size * level_bits, 8);
     } else {
       // repeated value run
       run.size = (run.level_run >> 1);
-      run_bytes += util::div_rounding_up_unsafe(level_bits, 8);
+      run_bytes += cuda::ceil_div(level_bits, 8);
     }
 
     return run_bytes;
@@ -344,8 +349,10 @@ struct rle_stream {
       auto& run           = runs[rolling_index<run_buffer_size>(fill_index)];
       int const run_bytes = get_rle_run_info(run);
 
-      run.remaining  = run.size;
+      // the first run may start partway through, after values skipped by `skip_runs`
+      run.remaining  = run.size - first_run_skip;
       run.output_pos = output_pos;
+      first_run_skip = 0;
 
       cur += run_bytes;
       output_pos += run.size;
@@ -500,7 +507,7 @@ struct rle_stream {
     int const lane        = warp.thread_rank();
     int const warp_id     = warp.meta_group_rank();
     int const num_warps   = warp.meta_group_size();
-    int const value_width = cudf::util::div_rounding_up_unsafe(level_bits, 8);
+    int const value_width = cuda::ceil_div(level_bits, 8);
     // Bit mask used to extract a single level from a bit-packed literal-run
     // payload word. Invariant across the whole call; hoisted out of the
     // phase-2 expand loop to keep it out of the hot register set.
@@ -581,7 +588,7 @@ struct rle_stream {
 
       if (chunk_runs == 0) { break; }
 
-      int const per = cudf::util::div_rounding_up_safe(chunk_total, num_warps);
+      int const per = cudf::detail::div_rounding_up_safe(chunk_total, num_warps);
       int const lo  = warp_id * per;
       int const hi  = min(lo + per, chunk_total);
       if (lo < hi) {
@@ -733,7 +740,9 @@ struct rle_stream {
       int run_bytes = get_rle_run_info(run);
 
       if ((output_pos + run.size) > target_count) {
-        return output_pos;  // bail! we've reached the starting run
+        // bail! we've reached the starting run. Its first values are skipped when it is decoded
+        first_run_skip = target_count - output_pos;
+        return target_count;
       }
 
       // skip this run

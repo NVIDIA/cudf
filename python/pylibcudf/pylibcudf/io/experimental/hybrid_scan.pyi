@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Sequence
+from collections.abc import Buffer, Iterable, Sequence
 from enum import IntEnum
 
 from rmm.pylibrmm.memory_resource import DeviceMemoryResource
@@ -14,24 +14,31 @@ from pylibcudf.io.types import TableWithMetadata
 from pylibcudf.span import Span
 from pylibcudf.utils import CudaStreamLike
 
-try:
-    from collections.abc import Buffer
-except ImportError:
-    from typing_extensions import Buffer
-
 class UseDataPageMask(IntEnum):
     YES = 1
     NO = 0
 
+class ReadColumnsMode(IntEnum):
+    FILTER_COLUMNS = 0
+    PAYLOAD_COLUMNS = 1
+    ALL_COLUMNS = 2
+
 class HybridScanMetadata:
     @staticmethod
-    def from_footer_bytes(
-        footer_bytes: Buffer, options: ParquetReaderOptions
-    ) -> HybridScanMetadata: ...
+    def from_footer_bytes(footer_bytes: Buffer) -> HybridScanMetadata: ...
     @staticmethod
     def from_parquet_metadata(
-        metadata: FileMetaData, options: ParquetReaderOptions
+        metadata: FileMetaData,
     ) -> HybridScanMetadata: ...
+    @staticmethod
+    def from_footers(footer_bytes: Iterable[Buffer]) -> HybridScanMetadata: ...
+    @staticmethod
+    def combine(
+        metadatas: Iterable[HybridScanMetadata],
+    ) -> HybridScanMetadata: ...
+    def num_sources(self) -> int: ...
+    def slice(self, begin: int, end: int) -> HybridScanMetadata: ...
+    def select(self, source_indices: Iterable[int]) -> HybridScanMetadata: ...
 
 class HybridScanReader:
     def __init__(
@@ -42,7 +49,9 @@ class HybridScanReader:
         metadata: FileMetaData, options: ParquetReaderOptions
     ) -> HybridScanReader: ...
     @staticmethod
-    def from_metadata(metadata: HybridScanMetadata) -> HybridScanReader: ...
+    def from_metadata(
+        metadata: HybridScanMetadata, options: ParquetReaderOptions
+    ) -> HybridScanReader: ...
     def parquet_metadata(self) -> FileMetaData: ...
     def page_index_byte_range(self) -> ByteRangeInfo: ...
     def setup_page_index(self, page_index_bytes: Buffer) -> None: ...
@@ -106,6 +115,13 @@ class HybridScanReader:
     def payload_column_chunks_byte_ranges(
         self, row_group_indices: list[int], options: ParquetReaderOptions
     ) -> list[ByteRangeInfo]: ...
+    def payload_pages_byte_ranges(
+        self,
+        row_group_indices: list[int],
+        row_mask: Column,
+        options: ParquetReaderOptions,
+        stream: CudaStreamLike | None = None,
+    ) -> list[ByteRangeInfo]: ...
     def materialize_payload_columns(
         self,
         row_group_indices: list[int],
@@ -155,13 +171,26 @@ class HybridScanReader:
         stream: CudaStreamLike | None = None,
         mr: DeviceMemoryResource | None = None,
     ) -> None: ...
+    def setup_chunking_for_payload_pages(
+        self,
+        chunk_read_limit: int,
+        pass_read_limit: int,
+        row_group_indices: list[int],
+        row_mask: Column,
+        page_data: Sequence[Span | None],
+        options: ParquetReaderOptions,
+        stream: CudaStreamLike | None = None,
+        mr: DeviceMemoryResource | None = None,
+    ) -> None: ...
     def materialize_payload_columns_chunk(
         self,
         row_mask: Column,
     ) -> TableWithMetadata: ...
     def construct_row_group_passes(
         self,
+        columns_mode: ReadColumnsMode,
         row_group_indices: list[int],
         pass_read_limit: int,
+        options: ParquetReaderOptions,
     ) -> list[list[int]]: ...
     def has_next_table_chunk(self) -> bool: ...

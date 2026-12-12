@@ -135,12 +135,13 @@ column_view_base::column_view_base(data_type type,
 
 size_type column_view_base::null_count(size_type begin,
                                        size_type end,
-                                       cuda::stream_ref stream) const
+                                       cuda::stream_ref stream,
+                                       cudf::memory_resources mr) const
 {
   CUDF_EXPECTS((begin >= 0) && (end <= size()) && (begin <= end), "Range is out of bounds.");
   return (null_count() == 0)
            ? 0
-           : cudf::detail::null_count(null_mask(), offset() + begin, offset() + end, stream);
+           : cudf::detail::null_count(null_mask(), offset() + begin, offset() + end, stream, mr);
 }
 
 bool is_shallow_equivalent(column_view const& lhs, column_view const& rhs)
@@ -195,7 +196,7 @@ mutable_column_view::operator column_view() const
 {
   // Convert children to immutable views
   std::vector<column_view> child_views(num_children());
-  std::copy(std::cbegin(mutable_children), std::cend(mutable_children), std::begin(child_views));
+  std::ranges::copy(mutable_children, std::begin(child_views));
   return column_view{_type, _size, _data, _null_mask, _null_count, _offset, std::move(child_views)};
 }
 

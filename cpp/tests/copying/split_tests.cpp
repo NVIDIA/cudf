@@ -6,9 +6,12 @@
 #include <tests/copying/slice_tests.cuh>
 
 #include <cudf_test/base_fixture.hpp>
+#include <cudf_test/byte_literals.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/large_memory.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 #include <cudf_test/type_list_utilities.hpp>
 #include <cudf_test/type_lists.hpp>
@@ -26,12 +29,15 @@
 
 #include <rmm/device_buffer.hpp>
 
+#include <cuda/buffer>
 #include <cuda/iterator>
 
 #include <array>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 std::vector<cudf::size_type> splits_to_indices(std::vector<cudf::size_type> splits,
@@ -161,6 +167,36 @@ template <typename T>
 struct SplitTest : public cudf::test::BaseFixture {};
 
 TYPED_TEST_SUITE(SplitTest, cudf::test::NumericTypes);
+
+struct SplitMemoryResourcesTest : public cudf::test::BaseFixture {};
+
+TEST_F(SplitMemoryResourcesTest, NullCounts)
+{
+  auto harness      = cudf::test::memory_resource_test_harness{};
+  auto const stream = cudf::get_default_stream();
+  cudf::test::fixed_width_column_wrapper<int32_t> col{{1, 2, 3, 4, 5, 6}, {1, 0, 1, 1, 0, 1}};
+  cudf::table_view const tbl{{col}};
+  std::vector<cudf::size_type> const splits{2};
+
+  auto const [column_splits, table_splits] = [&] {
+    auto current_scope = harness.fail_on_current_device_resource_use();
+    auto result        = std::pair{cudf::split(col, splits, stream, harness.resources()),
+                            cudf::split(tbl, {2}, stream, harness.resources())};
+    harness.synchronize(stream);
+    return result;
+  }();
+  harness.expect_resource_usage(0,
+                                {cudf::test::output_allocation_expectation::EXACT,
+                                 cudf::test::temporary_allocation_expectation::SOME},
+                                stream);
+
+  ASSERT_EQ(column_splits.size(), 2);
+  ASSERT_EQ(table_splits.size(), 2);
+  EXPECT_EQ(column_splits[0].null_count(), 1);
+  EXPECT_EQ(column_splits[1].null_count(), 1);
+  EXPECT_EQ(table_splits[0].column(0).null_count(), 1);
+  EXPECT_EQ(table_splits[1].column(0).null_count(), 1);
+}
 
 TYPED_TEST(SplitTest, SplitEndLessThanSize)
 {
@@ -748,8 +784,8 @@ void split_lists(SplitFunc Split, CompareFunc Compare, bool split = true)
                                              {6},
                                              {7, 8},
                                              {9, 10, 11},
-                                             LCW{},
-                                             LCW{},
+                                             {},
+                                             {},
                                              {-1, -2, -3, -4, -5},
                                              {-10},
                                              {-100, -200}};
@@ -762,8 +798,8 @@ void split_lists(SplitFunc Split, CompareFunc Compare, bool split = true)
       expected.push_back(LCW{{1, 2, 3}});
       expected.push_back(LCW{{4, 5}, {6}, {7, 8}});
       expected.push_back(LCW{{9, 10, 11}});
-      expected.push_back(LCW{LCW{}});
-      expected.push_back(LCW{LCW{}, {-1, -2, -3, -4, -5}, {-10}});
+      expected.push_back(LCW{{}});
+      expected.push_back(LCW{{}, {-1, -2, -3, -4, -5}, {-10}});
       expected.push_back(LCW{{-100, -200}});
 
       auto result = Split(list, splits);
@@ -781,11 +817,11 @@ void split_lists(SplitFunc Split, CompareFunc Compare, bool split = true)
 
   {
     cudf::test::lists_column_wrapper<T> list{{{1, 2, 3}, {4, 5}},
-                                             {LCW{}, LCW{}, {7, 8}, LCW{}},
-                                             {LCW{6}},
-                                             {{7, 8}, {9, 10, 11}, LCW{}},
-                                             {LCW{}, {-1, -2, -3, -4, -5}},
-                                             {LCW{}},
+                                             {{}, {}, {7, 8}, {}},
+                                             {{6}},
+                                             {{7, 8}, {9, 10, 11}, {}},
+                                             {{}, {-1, -2, -3, -4, -5}},
+                                             {{}},
                                              {{-10}, {-100, -200}}};
 
     if (split) {
@@ -793,9 +829,9 @@ void split_lists(SplitFunc Split, CompareFunc Compare, bool split = true)
 
       std::vector<cudf::test::lists_column_wrapper<T>> expected;
       expected.push_back(LCW{{{1, 2, 3}, {4, 5}}});
-      expected.push_back(LCW{{LCW{}, LCW{}, {7, 8}, LCW{}}, {LCW{6}}});
-      expected.push_back(LCW{{{7, 8}, {9, 10, 11}, LCW{}}});
-      expected.push_back(LCW{{LCW{}, {-1, -2, -3, -4, -5}}, {LCW{}}, {{-10}, {-100, -200}}});
+      expected.push_back(LCW{{{}, {}, {7, 8}, {}}, {{6}}});
+      expected.push_back(LCW{{{7, 8}, {9, 10, 11}, {}}});
+      expected.push_back(LCW{{{}, {-1, -2, -3, -4, -5}}, {{}}, {{-10}, {-100, -200}}});
 
       auto result = Split(list, splits);
       EXPECT_EQ(expected.size(), result.size());
@@ -824,8 +860,8 @@ void split_lists_with_nulls(SplitFunc Split, CompareFunc Compare, bool split = t
                                              {6},
                                              {{7, 8}, valids},
                                              {9, 10, 11},
-                                             LCW{},
-                                             LCW{},
+                                             {},
+                                             {},
                                              {{-1, -2, -3, -4, -5}, valids},
                                              {-10},
                                              {{-100, -200}, valids}};
@@ -838,8 +874,8 @@ void split_lists_with_nulls(SplitFunc Split, CompareFunc Compare, bool split = t
       expected.push_back(LCW{{1, 2, 3}});
       expected.push_back(LCW{{4, 5}, {6}, {{7, 8}, valids}});
       expected.push_back(LCW{{9, 10, 11}});
-      expected.push_back(LCW{LCW{}});
-      expected.push_back(LCW{LCW{}, {{-1, -2, -3, -4, -5}, valids}, {-10}});
+      expected.push_back(LCW{{}});
+      expected.push_back(LCW{{}, {{-1, -2, -3, -4, -5}, valids}, {-10}});
       expected.push_back(LCW{{{-100, -200}, valids}});
 
       auto result = Split(list, splits);
@@ -857,11 +893,11 @@ void split_lists_with_nulls(SplitFunc Split, CompareFunc Compare, bool split = t
 
   {
     cudf::test::lists_column_wrapper<T> list{{{{1, 2, 3}, valids}, {4, 5}},
-                                             {{LCW{}, LCW{}, {7, 8}, LCW{}}, valids},
-                                             {{{6}}},
-                                             {{{7, 8}, {{9, 10, 11}, valids}, LCW{}}, valids},
-                                             {{LCW{}, {-1, -2, -3, -4, -5}}, valids},
-                                             {LCW{}},
+                                             {{{}, {}, {7, 8}, {}}, valids},
+                                             {{6}},
+                                             {{{7, 8}, {{9, 10, 11}, valids}, {}}, valids},
+                                             {{{}, {-1, -2, -3, -4, -5}}, valids},
+                                             {{}},
                                              {{-10}, {-100, -200}}};
 
     if (split) {
@@ -869,10 +905,9 @@ void split_lists_with_nulls(SplitFunc Split, CompareFunc Compare, bool split = t
 
       std::vector<cudf::test::lists_column_wrapper<T>> expected;
       expected.push_back(LCW{{{{1, 2, 3}, valids}, {4, 5}}});
-      expected.push_back(LCW{{{LCW{}, LCW{}, {7, 8}, LCW{}}, valids}, {{{6}}}});
-      expected.push_back(LCW{{{{7, 8}, {{9, 10, 11}, valids}, LCW{}}, valids}});
-      expected.push_back(
-        LCW{{{LCW{}, {-1, -2, -3, -4, -5}}, valids}, {LCW{}}, {{-10}, {-100, -200}}});
+      expected.push_back(LCW{{{{}, {}, {7, 8}, {}}, valids}, {{6}}});
+      expected.push_back(LCW{{{{7, 8}, {{9, 10, 11}, valids}, {}}, valids}});
+      expected.push_back(LCW{{{{}, {-1, -2, -3, -4, -5}}, valids}, {{}}, {{-10}, {-100, -200}}});
 
       auto result = Split(list, splits);
       EXPECT_EQ(expected.size(), result.size());
@@ -1083,14 +1118,14 @@ void split_nested_struct_of_list(SplitFunc Split, CompareFunc Compare, bool spli
   // 3. List column
   std::vector<bool> list_validity{true, true, true, true, true, false, true, false, true};
   cudf::test::lists_column_wrapper<float> list({{{1, 2, 3}, {4}},
-                                                {{-1, -2}, LCW{}},
-                                                LCW{},
+                                                {{-1, -2}, {}},
+                                                {},
                                                 {{10}, {20, 30, 40}, {100, -100}},
-                                                {LCW{}, LCW{}, {8, 9}},
-                                                LCW{},
+                                                {{}, {}, {8, 9}},
+                                                {},
                                                 {{8}, {10, 9, 8, 7, 6, 5}},
-                                                {{5, 6}, LCW{}, {8}},
-                                                {LCW{-3, 4, -5}}},
+                                                {{5, 6}, {}, {8}},
+                                                {{-3, 4, -5}}},
                                                list_validity.begin());
 
   // Assemble struct column.
@@ -1107,15 +1142,15 @@ void split_nested_struct_of_list(SplitFunc Split, CompareFunc Compare, bool spli
     auto expected_ages  = create_expected_columns_for_splits<int>(splits, ages, ages_validity);
     std::vector<cudf::test::lists_column_wrapper<float>> expected_lists;
     expected_lists.push_back(LCW({{{1, 2, 3}, {4}}}));
-    expected_lists.push_back(LCW({{{-1, -2}, LCW{}}, LCW{}}));
+    expected_lists.push_back(LCW({{{-1, -2}, {}}, {}}));
     std::vector<bool> ex_v{true, true, false, true, false};
     expected_lists.push_back(LCW({{{10}, {20, 30, 40}, {100, -100}},
-                                  {LCW{}, LCW{}, {8, 9}},
-                                  LCW{},
+                                  {{}, {}, {8, 9}},
+                                  {},
                                   {{8}, {10, 9, 8, 7, 6, 5}},
-                                  {{5, 6}, LCW{}, {8}}},
+                                  {{5, 6}, {}, {8}}},
                                  ex_v.begin()));
-    expected_lists.push_back(LCW({{LCW{-3, 4, -5}}}));
+    expected_lists.push_back(LCW({{{-3, 4, -5}}}));
 
     auto expected_struct_validity = create_expected_validity(splits, struct_validity);
     EXPECT_EQ(expected_names.size(), result.size());
@@ -1136,7 +1171,6 @@ template <typename SplitFunc, typename CompareFunc>
 void split_nested_list_of_structs(SplitFunc Split, CompareFunc Compare, bool split = true)
 {
   // List<Struct<List<>>
-  using LCW = cudf::test::lists_column_wrapper<cudf::string_view>;
 
   // 1. String "names" column.
   std::vector<std::string> names{"Vimes",
@@ -1221,22 +1255,22 @@ void split_nested_list_of_structs(SplitFunc Split, CompareFunc Compare, bool spl
                                   true};
   cudf::test::lists_column_wrapper<cudf::string_view> list(
     {{"ab", "cd", "ef"},
-     LCW{"gh"},
+     {"gh"},
      {"ijk", "lmn"},
-     LCW{},
-     LCW{"o"},
+     {},
+     {"o"},
      {"pqr", "stu", "vwx"},
      {"yz", "aaaa"},
-     LCW{"bbbb"},
+     {"bbbb"},
      {"cccc", "ddd", "eee", "fff", "ggg", "hh"},
      {"b", "cdr", "efh", "um"},
-     LCW{"gh", "iu"},
+     {"gh", "iu"},
      {"lmn"},
-     LCW{"org"},
-     LCW{},
+     {"org"},
+     {},
      {"stu", "vwx"},
      {"yz", "aaaa", "kem"},
-     LCW{"bbbb"},
+     {"bbbb"},
      {"cccc", "eee", "faff", "jiea", "fff", "ggg", "hh"}},
     list_validity.begin());
 
@@ -1375,12 +1409,13 @@ std::vector<cudf::packed_table> do_chunked_pack(cudf::table_view const& input)
 {
   auto mr = cudf::get_current_device_resource_ref();
 
-  rmm::device_buffer bounce_buff(1 * 1024 * 1024, cudf::get_default_stream(), mr);
+  cuda::device_buffer<std::byte> bounce_buff(
+    cudf::get_default_stream(), mr, 1 * 1024 * 1024, cuda::no_init);
   auto bounce_buff_span =
-    cudf::device_span<uint8_t>(static_cast<uint8_t*>(bounce_buff.data()), bounce_buff.size());
+    cudf::device_span<uint8_t>(reinterpret_cast<uint8_t*>(bounce_buff.data()), bounce_buff.size());
 
   auto chunked_pack =
-    cudf::chunked_pack::create(input, bounce_buff_span.size(), cudf::get_default_stream(), mr);
+    cudf::chunked_pack::create(input, bounce_buff_span.size(), cudf::get_default_stream());
 
   // right size the final buffer
   rmm::device_buffer final_buff(
@@ -1427,7 +1462,8 @@ TEST_F(ContiguousSplitZeroColumnTest, PreservesRowCount)
 
   // With splits: each partition's row count comes from the split boundaries, and
   // unpacking preserves it.
-  auto const split = cudf::contiguous_split(input, {3});
+  std::vector<cudf::size_type> splits{3};
+  auto const split = cudf::contiguous_split(input, std::span<cudf::size_type const>{splits});
   ASSERT_EQ(split.size(), 2);
   EXPECT_EQ(split[0].table.num_columns(), 0);
   EXPECT_EQ(split[0].table.num_rows(), 3);
@@ -1436,28 +1472,34 @@ TEST_F(ContiguousSplitZeroColumnTest, PreservesRowCount)
   EXPECT_EQ(cudf::unpack(split[1].data).num_rows(), 4);
 
   // No splits: a single partition with all the rows.
-  auto const whole = cudf::contiguous_split(input, {});
+  auto const whole = cudf::contiguous_split(input, std::span<cudf::size_type const>{});
   ASSERT_EQ(whole.size(), 1);
   EXPECT_EQ(whole[0].table.num_rows(), 7);
   EXPECT_EQ(cudf::unpack(whole[0].data).num_rows(), 7);
 
   // A genuinely empty (0 columns, 0 rows) table still produces no outputs.
   cudf::table_view empty{std::vector<cudf::column_view>{}, 0};
-  EXPECT_TRUE(cudf::contiguous_split(empty, {}).empty());
+  EXPECT_TRUE(cudf::contiguous_split(empty, std::span<cudf::size_type const>{}).empty());
 }
 
 TEST_F(ContiguousSplitZeroColumnTest, InvalidSplitsThrow)
 {
   cudf::table_view input{std::vector<cudf::column_view>{}, 7};
-  EXPECT_THROW(cudf::contiguous_split(input, {8}), std::out_of_range);         // beyond row count
-  EXPECT_THROW(cudf::contiguous_split(input, {5, 3}), std::invalid_argument);  // non-monotonic
+
+  std::vector<cudf::size_type> bad_end{8};
+  std::vector<cudf::size_type> bad_order{5, 3};
+
+  EXPECT_THROW(cudf::contiguous_split(input, std::span<cudf::size_type const>{bad_end}),
+               std::out_of_range);
+
+  EXPECT_THROW(cudf::contiguous_split(input, std::span<cudf::size_type const>{bad_order}),
+               std::invalid_argument);
 }
 
 TEST_F(ContiguousSplitZeroColumnTest, ChunkedPackPreservesRowCount)
 {
   cudf::table_view input{std::vector<cudf::column_view>{}, 7};
-  auto mr = cudf::get_current_device_resource_ref();
-  auto cp = cudf::chunked_pack::create(input, 1 * 1024 * 1024, cudf::get_default_stream(), mr);
+  auto cp = cudf::chunked_pack::create(input, 1 * 1024 * 1024, cudf::get_default_stream());
   // No device data to copy: zero total size and no chunks.
   EXPECT_EQ(cp->get_total_contiguous_size(), 0u);
   EXPECT_FALSE(cp->has_next());
@@ -1473,7 +1515,7 @@ TYPED_TEST(ContiguousSplitTest, LongColumn)
 {
   split_custom_column<TypeParam>(
     [](cudf::table_view const& t, std::vector<cudf::size_type> const& splits) {
-      return cudf::contiguous_split(t, splits);
+      return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
     },
     [](cudf::table_view const& expected, cudf::packed_table const& result) {
       std::for_each(cuda::counting_iterator<cudf::size_type>{0},
@@ -1490,7 +1532,7 @@ TYPED_TEST(ContiguousSplitTest, LongColumn)
 
   split_custom_column<TypeParam>(
     [](cudf::table_view const& t, std::vector<cudf::size_type> const& splits) {
-      return cudf::contiguous_split(t, splits);
+      return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
     },
     [](cudf::table_view const& expected, cudf::packed_table const& result) {
       std::for_each(cuda::counting_iterator<cudf::size_type>{0},
@@ -1545,7 +1587,7 @@ TYPED_TEST(ContiguousSplitTest, LongColumnBigSplits)
 {
   split_custom_column<TypeParam>(
     [](cudf::table_view const& t, std::vector<cudf::size_type> const& splits) {
-      return cudf::contiguous_split(t, splits);
+      return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
     },
     [](cudf::table_view const& expected, cudf::packed_table const& result) {
       std::for_each(cuda::counting_iterator<cudf::size_type>{0},
@@ -1561,7 +1603,7 @@ TYPED_TEST(ContiguousSplitTest, LongColumnBigSplits)
 
   split_custom_column<TypeParam>(
     [](cudf::table_view const& t, std::vector<cudf::size_type> const& splits) {
-      return cudf::contiguous_split(t, splits);
+      return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
     },
     [](cudf::table_view const& expected, cudf::packed_table const& result) {
       std::for_each(cuda::counting_iterator<cudf::size_type>{0},
@@ -1585,7 +1627,7 @@ cuda::counting_iterator{10000});
 
   split_custom_column<TypeParam>(
     [](cudf::table_view const& t, std::vector<cudf::size_type> const& splits) {
-      return cudf::contiguous_split(t, splits);
+      return cudf::contiguous_split(t,std::span<cudf::size_type const>{splits});
     },
     [](cudf::table_view const& expected, cudf::packed_table const& result) {
       std::for_each(cuda::counting_iterator<cudf::size_type>{0},
@@ -1610,7 +1652,7 @@ TEST_F(ContiguousSplitUntypedTest, ProgressiveSizes)
   for (int idx = 0; idx < col_size; idx++) {
     split_custom_column<uint8_t>(
       [](cudf::table_view const& t, std::vector<cudf::size_type> const& splits) {
-        return cudf::contiguous_split(t, splits);
+        return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
       },
       [](cudf::table_view const& expected, cudf::packed_table const& result) {
         std::for_each(cuda::counting_iterator<cudf::size_type>{0},
@@ -1626,7 +1668,7 @@ TEST_F(ContiguousSplitUntypedTest, ProgressiveSizes)
 
     split_custom_column<uint8_t>(
       [](cudf::table_view const& t, std::vector<cudf::size_type> const& splits) {
-        return cudf::contiguous_split(t, splits);
+        return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
       },
       [](cudf::table_view const& expected, cudf::packed_table const& result) {
         std::for_each(cuda::counting_iterator<cudf::size_type>{0},
@@ -1682,6 +1724,34 @@ TEST_F(ContiguousSplitUntypedTest, ProgressiveSizesChunked)
   }
 }
 
+TEST_F(ContiguousSplitUntypedTest, SplitPointsSubspan)
+{
+  cudf::test::fixed_width_column_wrapper<int32_t> values{10, 20, 30, 40, 50, 60, 70, 80};
+  cudf::table_view input({values});
+
+  std::vector<cudf::size_type> offsets{0, 3, 5};
+
+  std::span<cudf::size_type const> cuts(offsets.data() + 1, offsets.size() - 1);
+
+  auto result = cudf::contiguous_split(input, cuts);
+
+  ASSERT_EQ(result.size(), 3);
+
+  cudf::test::fixed_width_column_wrapper<int32_t> first{10, 20, 30};
+  cudf::test::fixed_width_column_wrapper<int32_t> second{40, 50};
+  cudf::test::fixed_width_column_wrapper<int32_t> third{60, 70, 80};
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(first, result[0].table.column(0));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(second, result[1].table.column(0));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(third, result[2].table.column(0));
+  auto listed = cudf::contiguous_split(input, {3, 5});
+  ASSERT_EQ(listed.size(), result.size());
+
+  for (std::size_t i = 0; i < result.size(); ++i) {
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(result[i].table, listed[i].table);
+  }
+}
+
 TEST_F(ContiguousSplitUntypedTest, ValidityRepartition)
 {
   // it is tricky to actually get the internal repartitioning/load-balancing code to add new splits
@@ -1699,7 +1769,8 @@ TEST_F(ContiguousSplitUntypedTest, ValidityRepartition)
   col->set_null_mask(std::move(null_mask), null_count);
 
   cudf::table_view t({*col});
-  auto result   = cudf::contiguous_split(t, {num_rows / 2});
+  std::vector<cudf::size_type> splits{num_rows / 2};
+  auto result   = cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
   auto expected = cudf::split(t, {num_rows / 2});
   ASSERT_EQ(result.size(), expected.size());
 
@@ -1733,7 +1804,9 @@ TEST_F(ContiguousSplitUntypedTest, ValidityEdgeCase)
   // to be < 32 full bits, making sure we don't unintentionally read past the end of the input
   auto col = cudf::make_numeric_column(
     cudf::data_type{cudf::type_id::INT32}, 512, cudf::mask_state::ALL_VALID);
-  auto result   = cudf::contiguous_split(cudf::table_view{{*col}}, {510});
+  std::vector<cudf::size_type> splits{510};
+  auto result =
+    cudf::contiguous_split(cudf::table_view{{*col}}, std::span<cudf::size_type const>{splits});
   auto expected = cudf::split(cudf::table_view{{*col}}, {510});
 
   EXPECT_EQ(expected.size(), result.size());
@@ -1770,15 +1843,17 @@ TEST_F(ContiguousSplitUntypedTest, ManyBuffersPreserveValidity)
   }
 
   cudf::table const input{std::move(columns)};
-  auto const result = cudf::contiguous_split(input, std::vector<cudf::size_type>(9, 0));
+  auto const result = cudf::contiguous_split(
+    input, std::span<cudf::size_type const>{std::vector<cudf::size_type>(9, 0)});
 
   ASSERT_EQ(result.size(), 10);
   CUDF_TEST_EXPECT_TABLES_EQUAL(input, result.back().table);
 }
 
-// This test requires about 25GB of device memory when used with the arena allocator
-TEST_F(ContiguousSplitUntypedTest, DISABLED_VeryLargeColumnTest)
+TEST_F(ContiguousSplitUntypedTest, VeryLargeColumnTest)
 {
+  using namespace cudf::test::literals;
+  CUDF_TEST_REQUIRE_DEVICE_MEMORY_OR_SKIP(16_GiB);
   // tests an edge case where buf.elements * buf.element_size overflows an INT32.
   auto col = cudf::make_fixed_width_column(
     cudf::data_type{cudf::type_id::INT64}, 400 * 1024 * 1024, cudf::mask_state::UNALLOCATED);
@@ -1786,9 +1861,10 @@ TEST_F(ContiguousSplitUntypedTest, DISABLED_VeryLargeColumnTest)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*col, result[0].table.column(0));
 }
 
-// This test requires about 25GB of device memory when used with the arena allocator
-TEST_F(ContiguousSplitUntypedTest, DISABLED_VeryLargeColumnTestChunked)
+TEST_F(ContiguousSplitUntypedTest, VeryLargeColumnTestChunked)
 {
+  using namespace cudf::test::literals;
+  CUDF_TEST_REQUIRE_DEVICE_MEMORY_OR_SKIP(16_GiB);
   // tests an edge case where buf.elements * buf.element_size overflows an INT32.
   auto col = cudf::make_fixed_width_column(
     cudf::data_type{cudf::type_id::INT64}, 400 * 1024 * 1024, cudf::mask_state::UNALLOCATED);
@@ -1796,10 +1872,11 @@ TEST_F(ContiguousSplitUntypedTest, DISABLED_VeryLargeColumnTestChunked)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*col, result[0].table.column(0));
 }
 
-// Disabled as this test requires about 7GB of device memory.
 // See https://github.com/NVIDIA/cudf/issues/20876 for more info.
-TEST_F(ContiguousSplitUntypedTest, DISABLED_ChunkedPackNextReturnValueOver2GB)
+TEST_F(ContiguousSplitUntypedTest, ChunkedPackNextReturnValueOver2GB)
 {
+  using namespace cudf::test::literals;
+  CUDF_TEST_REQUIRE_DEVICE_MEMORY_OR_SKIP(8_GiB);
   auto const mr = cudf::get_current_device_resource_ref();
 
   // 270M INT64 elements = 270 * 1024 * 1024 * 8 = 2,264,924,160 bytes > INT32_MAX
@@ -1816,18 +1893,63 @@ TEST_F(ContiguousSplitUntypedTest, DISABLED_ChunkedPackNextReturnValueOver2GB)
   // The bug only manifests when a single next() call returns >2GB.
   auto const bounce_size = expected_total_size + (1024 * 1024);
 
-  auto chunked_packer = cudf::chunked_pack::create(tv, bounce_size, cudf::get_default_stream(), mr);
+  auto chunked_packer = cudf::chunked_pack::create(tv, bounce_size, cudf::get_default_stream());
 
   EXPECT_EQ(chunked_packer->get_total_contiguous_size(), expected_total_size);
   EXPECT_TRUE(chunked_packer->has_next());
 
-  rmm::device_buffer bounce_buff(bounce_size, cudf::get_default_stream(), mr);
+  cuda::device_buffer<std::byte> bounce_buff(
+    cudf::get_default_stream(), mr, bounce_size, cuda::no_init);
   auto const bounce_span =
-    cudf::device_span<uint8_t>(static_cast<uint8_t*>(bounce_buff.data()), bounce_buff.size());
+    cudf::device_span<uint8_t>(reinterpret_cast<uint8_t*>(bounce_buff.data()), bounce_buff.size());
 
   auto const bytes_copied = chunked_packer->next(bounce_span);
   EXPECT_EQ(bytes_copied, expected_total_size);
   EXPECT_FALSE(chunked_packer->has_next());
+}
+
+TEST_F(ContiguousSplitUntypedTest, ChunkedPackUsesTemporaryResource)
+{
+  auto harness = cudf::test::memory_resource_test_harness{};
+  auto stream  = cudf::test::get_default_stream();
+  auto setup   = cudf::memory_resources{harness.setup_mr(), harness.setup_mr()};
+  cudf::test::fixed_width_column_wrapper<int32_t> values{
+    {1, 2, 3, 4}, {true, false, true, true}, stream, setup};
+  cudf::test::strings_column_wrapper strings{
+    {"one", "two", "three", "four"}, {true, false, true, true}, stream, setup};
+  cudf::table_view input{{values, strings}};
+
+  std::size_t constexpr bounce_size = 1 * 1024 * 1024;
+  cuda::device_buffer<uint8_t> bounce_buff(stream, harness.setup_mr(), bounce_size, cuda::no_init);
+  rmm::device_buffer packed_data(
+    cudf::packed_size(input, stream, setup), stream, harness.setup_mr());
+
+  std::unique_ptr<std::vector<uint8_t>> metadata;
+  {
+    auto const scope  = harness.fail_on_current_device_resource_use();
+    auto const packer = cudf::chunked_pack::create(input, bounce_size, stream, harness.resources());
+    EXPECT_EQ(packer->get_total_contiguous_size(), packed_data.size());
+    std::size_t offset = 0;
+    while (packer->has_next()) {
+      auto const bytes_copied =
+        packer->next(cudf::device_span<uint8_t>(bounce_buff.data(), bounce_buff.size()));
+      CUDF_CUDA_TRY(cudaMemcpyAsync(static_cast<uint8_t*>(packed_data.data()) + offset,
+                                    bounce_buff.data(),
+                                    bytes_copied,
+                                    cudaMemcpyDefault,
+                                    stream.get()));
+      offset += bytes_copied;
+    }
+    metadata = packer->build_metadata();
+    harness.synchronize(stream);
+  }
+
+  harness.expect_resource_usage(0,
+                                {cudf::test::output_allocation_expectation::EXACT,
+                                 cudf::test::temporary_allocation_expectation::SOME},
+                                stream);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(
+    input, cudf::unpack(metadata->data(), static_cast<uint8_t const*>(packed_data.data())));
 }
 
 TEST_F(ContiguousSplitUntypedTest, OffsetAlignment)
@@ -1847,7 +1969,7 @@ TEST_F(ContiguousSplitUntypedTest, OffsetAlignment)
       for (size_t cidx = 0; cidx < row_counts.size(); cidx++) {
         std::vector<int> splits{row_index_start[ridx], row_index_start[ridx] + row_counts[cidx]};
 
-        auto res      = cudf::contiguous_split(tbl, splits);
+        auto res      = cudf::contiguous_split(tbl, std::span<cudf::size_type const>{splits});
         auto expected = cudf::split(tbl, splits);
 
         for (size_t idx = 0; idx < expected.size(); idx++) {
@@ -1866,7 +1988,7 @@ TEST_F(ContiguousSplitUntypedTest, OffsetAlignment)
     auto long_str =
       cudf::make_strings_column(12,
                                 long_offsets.release(),
-                                std::move(*contents.data),
+                                std::move(*contents.data).template as_type<char>(),
                                 0,
                                 cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
     cudf::strings_column_view scv(*long_str);
@@ -1877,7 +1999,7 @@ TEST_F(ContiguousSplitUntypedTest, OffsetAlignment)
       for (size_t cidx = 0; cidx < row_counts.size(); cidx++) {
         std::vector<int> splits{row_index_start[ridx], row_index_start[ridx] + row_counts[cidx]};
 
-        auto res      = cudf::contiguous_split(tbl, splits);
+        auto res      = cudf::contiguous_split(tbl, std::span<cudf::size_type const>{splits});
         auto expected = cudf::split(tbl, splits);
 
         for (size_t idx = 0; idx < expected.size(); idx++) {
@@ -1895,7 +2017,7 @@ TEST_F(ContiguousSplitStringTableTest, StringWithInvalids)
 {
   split_string_with_invalids(
     [](cudf::table_view const& t, std::vector<cudf::size_type> const& splits) {
-      return cudf::contiguous_split(t, splits);
+      return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
     },
     [](cudf::table_view const& expected, cudf::packed_table const& result) {
       CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.table);
@@ -1930,7 +2052,7 @@ TEST_F(ContiguousSplitStringTableTest, EmptyInputColumn)
 
   {
     std::vector<cudf::size_type> splits;
-    auto result = cudf::contiguous_split(src_table, splits);
+    auto result = cudf::contiguous_split(src_table, std::span<cudf::size_type const>{splits});
     ASSERT_EQ(result.size(), 1);
 
     CUDF_TEST_EXPECT_TABLES_EQUIVALENT(src_table, result[0].table);
@@ -1945,7 +2067,7 @@ TEST_F(ContiguousSplitStringTableTest, EmptyInputColumn)
 
   {
     std::vector<cudf::size_type> splits{0, 0, 0, 0};
-    auto result = cudf::contiguous_split(src_table, splits);
+    auto result = cudf::contiguous_split(src_table, std::span<cudf::size_type const>{splits});
     ASSERT_EQ(result.size(), 5);
 
     for (auto& idx : result) {
@@ -1958,7 +2080,7 @@ TEST_F(ContiguousSplitStringTableTest, EmptyOutputColumn)
 {
   split_empty_output_strings_column_value(
     [](cudf::table_view const& t, std::vector<cudf::size_type> const& splits) {
-      return cudf::contiguous_split(t, splits);
+      return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
     },
     [](cudf::packed_table const& t, int num_cols) { EXPECT_EQ(t.table.num_columns(), num_cols); });
 }
@@ -1977,7 +2099,7 @@ TEST_F(ContiguousSplitStringTableTest, NullStringColumn)
 {
   split_null_input_strings_column_value(
     [](cudf::table_view const& t, std::vector<cudf::size_type> const& splits) {
-      return cudf::contiguous_split(t, splits);
+      return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
     },
     [](cudf::table const& expected, cudf::packed_table const& result) {
       CUDF_TEST_EXPECT_TABLES_EQUAL(expected.view(), result.table);
@@ -1993,7 +2115,7 @@ TYPED_TEST(ContiguousSplitTableTest, SplitEndLessThanSize)
 {
   split_end_less_than_size<TypeParam>(
     [](cudf::table_view const& t, std::vector<cudf::size_type> const& splits) {
-      return cudf::contiguous_split(t, splits);
+      return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
     },
     [](cudf::table_view const& expected, cudf::packed_table const& result) {
       CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.table);
@@ -2004,7 +2126,7 @@ TYPED_TEST(ContiguousSplitTableTest, SplitEndToSize)
 {
   split_end_to_size<TypeParam>(
     [](cudf::table_view const& t, std::vector<cudf::size_type> const& splits) {
-      return cudf::contiguous_split(t, splits);
+      return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
     },
     [](cudf::table_view const& expected, cudf::packed_table const& result) {
       CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.table);
@@ -2016,7 +2138,7 @@ struct ContiguousSplitTableCornerCases : public SplitTest<int8_t> {};
 TEST_F(ContiguousSplitTableCornerCases, EmptyTable)
 {
   split_empty_table([](cudf::table_view const& t, std::vector<cudf::size_type> const& splits) {
-    return cudf::contiguous_split(t, splits);
+    return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
   });
 }
 
@@ -2030,28 +2152,28 @@ TEST_F(ContiguousSplitTableCornerCases, EmptyTableChunked)
 TEST_F(ContiguousSplitTableCornerCases, EmptyIndices)
 {
   split_empty_indices([](cudf::table_view const& t, std::vector<cudf::size_type> const& splits) {
-    return cudf::contiguous_split(t, splits);
+    return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
   });
 }
 
 TEST_F(ContiguousSplitTableCornerCases, InvalidSetOfIndices)
 {
   split_invalid_indices([](cudf::table_view const& t, std::vector<cudf::size_type> const& splits) {
-    return cudf::contiguous_split(t, splits);
+    return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
   });
 }
 
 TEST_F(ContiguousSplitTableCornerCases, ImproperRange)
 {
   split_improper_range([](cudf::table_view const& t, std::vector<cudf::size_type> const& splits) {
-    return cudf::contiguous_split(t, splits);
+    return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
   });
 }
 
 TEST_F(ContiguousSplitTableCornerCases, NegativeValue)
 {
   split_negative_value([](cudf::table_view const& t, std::vector<cudf::size_type> const& splits) {
-    return cudf::contiguous_split(t, splits);
+    return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
   });
 }
 
@@ -2059,7 +2181,7 @@ TEST_F(ContiguousSplitTableCornerCases, EmptyOutputColumn)
 {
   split_empty_output_column_value(
     [](cudf::table_view const& t, std::vector<cudf::size_type> const& splits) {
-      return cudf::contiguous_split(t, splits);
+      return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
     },
     [](cudf::packed_table const& t, int num_cols) { EXPECT_EQ(t.table.num_columns(), num_cols); });
 }
@@ -2107,7 +2229,7 @@ TEST_F(ContiguousSplitTableCornerCases, MixedColumnTypes)
 
   std::vector<cudf::size_type> splits{5};
 
-  auto result   = cudf::contiguous_split(tbl, splits);
+  auto result   = cudf::contiguous_split(tbl, std::span<cudf::size_type const>{splits});
   auto expected = cudf::split(tbl, splits);
 
   for (unsigned long index = 0; index < expected.size(); index++) {
@@ -2183,14 +2305,12 @@ TEST_F(ContiguousSplitTableCornerCases, PreSplitTable)
 {
   auto valids = cudf::test::iterators::valids_at_multiples_of(2);
 
-  using LCW = cudf::test::lists_column_wrapper<int>;
-
   cudf::test::lists_column_wrapper<int> col0{{{1, 2, 3}, {4, 5}},
-                                             {{LCW{}, LCW{}, {7, 8}, LCW{}}, valids},
-                                             {{{6}}},  // NOLINT
-                                             {{{7, 8}, LCW{}, {{9, 10, 11}, valids}}, valids},
-                                             {{{-1, -2, -3, -4, -5}, LCW{}}, valids},
-                                             {LCW{}},
+                                             {{{}, {}, {7, 8}, {}}, valids},
+                                             {{6}},
+                                             {{{7, 8}, {}, {{9, 10, 11}, valids}}, valids},
+                                             {{{-1, -2, -3, -4, -5}, {}}, valids},
+                                             {{}},
                                              {{-10}, {-100, -200}}};
 
   cudf::test::strings_column_wrapper col1{
@@ -2212,7 +2332,7 @@ TEST_F(ContiguousSplitTableCornerCases, PreSplitTable)
   {
     std::vector<cudf::size_type> splits{1, 4};
 
-    auto result   = cudf::contiguous_split(pre_split[1], splits);
+    auto result   = cudf::contiguous_split(pre_split[1], std::span<cudf::size_type const>{splits});
     auto expected = cudf::split(pre_split[1], splits);
 
     for (size_t index = 0; index < expected.size(); index++) {
@@ -2223,7 +2343,7 @@ TEST_F(ContiguousSplitTableCornerCases, PreSplitTable)
   {
     std::vector<cudf::size_type> splits{0, 5};
 
-    auto result   = cudf::contiguous_split(pre_split[1], splits);
+    auto result   = cudf::contiguous_split(pre_split[1], std::span<cudf::size_type const>{splits});
     auto expected = cudf::split(pre_split[1], splits);
 
     for (size_t index = 0; index < expected.size(); index++) {
@@ -2273,7 +2393,7 @@ TEST_F(ContiguousSplitTableCornerCases, PreSplitTableLarge)
     create_expected_columns_for_splits<int>(splits, post_split_elements, post_split_valids);
 
   cudf::table_view t({split_cols[1]});
-  auto result = cudf::contiguous_split(t, splits);
+  auto result = cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
 
   EXPECT_EQ(expected.size(), result.size());
 
@@ -2297,7 +2417,8 @@ TEST_F(ContiguousSplitTableCornerCases, PreSplitList)
     auto pre_split = cudf::split(list, {2});
 
     cudf::table_view t({pre_split[1]});
-    auto result   = cudf::contiguous_split(t, {3, 4});
+    std::vector<cudf::size_type> splits{3, 4};
+    auto result   = cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
     auto expected = cudf::split(t, {3, 4});
 
     auto iter = cuda::counting_iterator<cudf::size_type>{0};
@@ -2322,7 +2443,8 @@ TEST_F(ContiguousSplitTableCornerCases, PreSplitList)
     auto pre_split = cudf::split(*list, {2});
 
     cudf::table_view t({pre_split[1]});
-    auto result   = cudf::contiguous_split(t, {3, 4});
+    std::vector<cudf::size_type> splits{3, 4};
+    auto result   = cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
     auto expected = cudf::split(t, {3, 4});
 
     auto iter = cuda::counting_iterator<cudf::size_type>{0};
@@ -2362,7 +2484,8 @@ TEST_F(ContiguousSplitTableCornerCases, PreSplitStructs)
     auto iter = cuda::counting_iterator<cudf::size_type>{0};
     std::for_each(iter, iter + pre_split.size(), [&](cudf::size_type index) {
       cudf::table_view t({pre_split[index]});
-      auto result   = cudf::contiguous_split(t, {1});
+      std::vector<cudf::size_type> splits{1};
+      auto result   = cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
       auto expected = cudf::split(t, {1});
 
       CUDF_TEST_EXPECT_TABLES_EQUIVALENT(result[0].table, expected[0]);
@@ -2391,7 +2514,8 @@ TEST_F(ContiguousSplitTableCornerCases, PreSplitStructs)
     auto pre_split = cudf::split(col, {2});
 
     cudf::table_view t({pre_split[1]});
-    auto result   = cudf::contiguous_split(t, {3, 4});
+    std::vector<cudf::size_type> splits{3, 4};
+    auto result   = cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
     auto expected = cudf::split(t, {3, 4});
 
     auto iter = cuda::counting_iterator<cudf::size_type>{0};
@@ -2417,10 +2541,10 @@ TEST_F(ContiguousSplitTableCornerCases, NestedEmpty)
     cudf::table_view src_table({static_cast<cudf::column_view>(*list)});
 
     std::vector<cudf::size_type> splits({0});
-    EXPECT_NO_THROW(contiguous_split(src_table, splits));
+    EXPECT_NO_THROW(contiguous_split(src_table, std::span<cudf::size_type const>{splits}));
 
     std::vector<cudf::size_type> splits2({1});
-    EXPECT_NO_THROW(contiguous_split(src_table, splits2));
+    EXPECT_NO_THROW(contiguous_split(src_table, std::span<cudf::size_type const>{splits2}));
 
     EXPECT_NO_THROW(do_chunked_pack(src_table));
   }
@@ -2440,10 +2564,10 @@ TEST_F(ContiguousSplitTableCornerCases, NestedEmpty)
     cudf::table_view src_table({static_cast<cudf::column_view>(*list)});
 
     std::vector<cudf::size_type> splits({0});
-    EXPECT_NO_THROW(contiguous_split(src_table, splits));
+    EXPECT_NO_THROW(contiguous_split(src_table, std::span<cudf::size_type const>{splits}));
 
     std::vector<cudf::size_type> splits2({1});
-    EXPECT_NO_THROW(contiguous_split(src_table, splits2));
+    EXPECT_NO_THROW(contiguous_split(src_table, std::span<cudf::size_type const>{splits2}));
 
     EXPECT_NO_THROW(do_chunked_pack(src_table));
   }
@@ -2463,10 +2587,10 @@ TEST_F(ContiguousSplitTableCornerCases, NestedEmpty)
     cudf::table_view src_table({static_cast<cudf::column_view>(*list)});
 
     std::vector<cudf::size_type> splits({0});
-    EXPECT_NO_THROW(contiguous_split(src_table, splits));
+    EXPECT_NO_THROW(contiguous_split(src_table, std::span<cudf::size_type const>{splits}));
 
     std::vector<cudf::size_type> splits2({1});
-    EXPECT_NO_THROW(contiguous_split(src_table, splits2));
+    EXPECT_NO_THROW(contiguous_split(src_table, std::span<cudf::size_type const>{splits2}));
 
     EXPECT_NO_THROW(do_chunked_pack(src_table));
   }
@@ -2486,10 +2610,10 @@ TEST_F(ContiguousSplitTableCornerCases, NestedEmpty)
     cudf::table_view src_table({static_cast<cudf::column_view>(*list)});
 
     std::vector<cudf::size_type> splits({0});
-    EXPECT_NO_THROW(contiguous_split(src_table, splits));
+    EXPECT_NO_THROW(contiguous_split(src_table, std::span<cudf::size_type const>{splits}));
 
     std::vector<cudf::size_type> splits2({1});
-    EXPECT_NO_THROW(contiguous_split(src_table, splits2));
+    EXPECT_NO_THROW(contiguous_split(src_table, std::span<cudf::size_type const>{splits2}));
 
     EXPECT_NO_THROW(do_chunked_pack(src_table));
   }
@@ -2511,10 +2635,10 @@ TEST_F(ContiguousSplitTableCornerCases, NestedEmpty)
     cudf::table_view src_table({static_cast<cudf::column_view>(*list)});
 
     std::vector<cudf::size_type> splits({0});
-    EXPECT_NO_THROW(contiguous_split(src_table, splits));
+    EXPECT_NO_THROW(contiguous_split(src_table, std::span<cudf::size_type const>{splits}));
 
     std::vector<cudf::size_type> splits2({1});
-    EXPECT_NO_THROW(contiguous_split(src_table, splits2));
+    EXPECT_NO_THROW(contiguous_split(src_table, std::span<cudf::size_type const>{splits2}));
 
     EXPECT_NO_THROW(do_chunked_pack(src_table));
   }
@@ -2541,7 +2665,7 @@ TEST_F(ContiguousSplitTableCornerCases, SplitEmpty)
   auto sliced = cudf::split(t, {0});
 
   {
-    auto result = cudf::contiguous_split(sliced[0], {});
+    auto result = cudf::contiguous_split(sliced[0], std::span<cudf::size_type const>{});
     CUDF_TEST_EXPECT_TABLES_EQUIVALENT(sliced[0], result[0].table);
   }
 
@@ -2552,12 +2676,15 @@ TEST_F(ContiguousSplitTableCornerCases, SplitEmpty)
   }
 
   {
-    auto result = cudf::contiguous_split(sliced[0], {0});
+    std::vector<cudf::size_type> splits{0};
+    auto result = cudf::contiguous_split(sliced[0], std::span<cudf::size_type const>{splits});
     CUDF_TEST_EXPECT_TABLES_EQUIVALENT(sliced[0], result[0].table);
   }
 
   {
-    EXPECT_THROW(cudf::contiguous_split(sliced[0], {1}), std::out_of_range);
+    std::vector<cudf::size_type> bad_end{1};
+    EXPECT_THROW(cudf::contiguous_split(sliced[0], std::span<cudf::size_type const>{bad_end}),
+                 std::out_of_range);
   }
 }
 
@@ -2571,9 +2698,11 @@ TEST_F(ContiguousSplitTableCornerCases, OutBufferToSmall)
 TEST_F(ContiguousSplitTableCornerCases, ChunkSpanTooSmall)
 {
   auto chunked_pack = cudf::chunked_pack::create({}, 1 * 1024 * 1024);
-  rmm::device_buffer buff(
-    1 * 1024, cudf::test::get_default_stream(), cudf::get_current_device_resource_ref());
-  cudf::device_span<uint8_t> too_small(static_cast<uint8_t*>(buff.data()), buff.size());
+  cuda::device_buffer<std::byte> buff(cudf::test::get_default_stream(),
+                                      cudf::get_current_device_resource_ref(),
+                                      1 * 1024,
+                                      cuda::no_init);
+  cudf::device_span<uint8_t> too_small(reinterpret_cast<uint8_t*>(buff.data()), buff.size());
   std::size_t copied = 0;
   // throws because we created chunked_contig_split with 1MB, but we are giving
   // it a 1KB span here
@@ -2584,9 +2713,11 @@ TEST_F(ContiguousSplitTableCornerCases, ChunkSpanTooSmall)
 TEST_F(ContiguousSplitTableCornerCases, EmptyTableHasNextFalse)
 {
   auto chunked_pack = cudf::chunked_pack::create({}, 1 * 1024 * 1024);
-  rmm::device_buffer buff(
-    1 * 1024 * 1024, cudf::test::get_default_stream(), cudf::get_current_device_resource_ref());
-  cudf::device_span<uint8_t> bounce_buff(static_cast<uint8_t*>(buff.data()), buff.size());
+  cuda::device_buffer<std::byte> buff(cudf::test::get_default_stream(),
+                                      cudf::get_current_device_resource_ref(),
+                                      1 * 1024 * 1024,
+                                      cuda::no_init);
+  cudf::device_span<uint8_t> bounce_buff(reinterpret_cast<uint8_t*>(buff.data()), buff.size());
   EXPECT_EQ(chunked_pack->has_next(), false);  // empty input table
   std::size_t copied = 0;
   EXPECT_THROW(copied = chunked_pack->next(bounce_buff), cudf::logic_error);
@@ -2597,9 +2728,11 @@ TEST_F(ContiguousSplitTableCornerCases, ExhaustedHasNextFalse)
 {
   cudf::test::strings_column_wrapper a{"abc", "def", "ghi", "jkl", "mno", "", "st", "uvwx"};
   cudf::table_view t({a});
-  rmm::device_buffer buff(
-    1 * 1024 * 1024, cudf::test::get_default_stream(), cudf::get_current_device_resource_ref());
-  cudf::device_span<uint8_t> bounce_buff(static_cast<uint8_t*>(buff.data()), buff.size());
+  cuda::device_buffer<std::byte> buff(cudf::test::get_default_stream(),
+                                      cudf::get_current_device_resource_ref(),
+                                      1 * 1024 * 1024,
+                                      cuda::no_init);
+  cudf::device_span<uint8_t> bounce_buff(reinterpret_cast<uint8_t*>(buff.data()), buff.size());
   auto chunked_pack = cudf::chunked_pack::create(t, buff.size());
   EXPECT_EQ(chunked_pack->has_next(), true);
   std::size_t copied = chunked_pack->next(bounce_buff);
@@ -2617,7 +2750,7 @@ TEST_F(ContiguousSplitNestedTypesTest, Lists)
   split_lists<int>(
     [](cudf::column_view const& c, std::vector<cudf::size_type> const& splits) {
       cudf::table_view t({c});
-      return cudf::contiguous_split(t, splits);
+      return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
     },
     [](cudf::column_view const& expected, cudf::packed_table const& result) {
       CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, result.table.column(0));
@@ -2642,7 +2775,7 @@ TEST_F(ContiguousSplitNestedTypesTest, ListsWithNulls)
   split_lists_with_nulls<int>(
     [](cudf::column_view const& c, std::vector<cudf::size_type> const& splits) {
       cudf::table_view t({c});
-      return cudf::contiguous_split(t, splits);
+      return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
     },
     [](cudf::column_view const& expected, cudf::packed_table const& result) {
       CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, result.table.column(0));
@@ -2668,7 +2801,7 @@ TEST_F(ContiguousSplitNestedTypesTest, Structs)
     false,
     [](cudf::column_view const& c, std::vector<cudf::size_type> const& splits) {
       cudf::table_view t({c});
-      return cudf::contiguous_split(t, splits);
+      return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
     },
     [](cudf::column_view const& expected, cudf::packed_table const& result) {
       CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, result.table.column(0));
@@ -2695,7 +2828,7 @@ TEST_F(ContiguousSplitNestedTypesTest, StructsWithNulls)
     true,
     [](cudf::column_view const& c, std::vector<cudf::size_type> const& splits) {
       cudf::table_view t({c});
-      return cudf::contiguous_split(t, splits);
+      return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
     },
     [](cudf::column_view const& expected, cudf::packed_table const& result) {
       CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, result.table.column(0));
@@ -2721,7 +2854,7 @@ TEST_F(ContiguousSplitNestedTypesTest, StructsNoChildren)
   split_structs_no_children(
     [](cudf::column_view const& c, std::vector<cudf::size_type> const& splits) {
       cudf::table_view t({c});
-      return cudf::contiguous_split(t, splits);
+      return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
     },
     [](cudf::column_view const& expected, cudf::packed_table const& result) {
       CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, result.table.column(0));
@@ -2746,7 +2879,7 @@ TEST_F(ContiguousSplitNestedTypesTest, StructsOfList)
   split_nested_struct_of_list(
     [](cudf::column_view const& c, std::vector<cudf::size_type> const& splits) {
       cudf::table_view t({c});
-      return cudf::contiguous_split(t, splits);
+      return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
     },
     [](cudf::column_view const& expected, cudf::packed_table const& result) {
       CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, result.table.column(0));
@@ -2771,7 +2904,7 @@ TEST_F(ContiguousSplitNestedTypesTest, ListOfStruct)
   split_nested_list_of_structs(
     [](cudf::column_view const& c, std::vector<cudf::size_type> const& splits) {
       cudf::table_view t({c});
-      return cudf::contiguous_split(t, splits);
+      return cudf::contiguous_split(t, std::span<cudf::size_type const>{splits});
     },
     [](cudf::column_view const& expected, cudf::packed_table const& result) {
       CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, result.table.column(0));
@@ -2815,7 +2948,7 @@ void split_and_verify_dictionaries(cudf::table_view const& input,
                                    ProjectFunc Project)
 {
   auto const expected = cudf::split(input, splits);
-  auto const result   = cudf::contiguous_split(input, splits);
+  auto const result   = cudf::contiguous_split(input, std::span<cudf::size_type const>{splits});
   ASSERT_EQ(expected.size(), result.size());
   for (std::size_t i = 0; i < result.size(); ++i) {
     verify_dictionaries(Project(expected[i]), Project(result[i].table));
@@ -2906,7 +3039,8 @@ TEST_F(ContiguousSplitNestedTypesTest, DictionaryOfDictionary)
 
   cudf::table_view const src({*outer});
   auto const expected = cudf::split(src, {3});
-  auto const result   = cudf::contiguous_split(src, {3});
+  std::vector<cudf::size_type> splits{3};
+  auto const result = cudf::contiguous_split(src, std::span<cudf::size_type const>{splits});
   ASSERT_EQ(expected.size(), result.size());
   for (std::size_t i = 0; i < result.size(); ++i) {
     verify(expected[i].column(0), result[i].table.column(0));
@@ -2921,7 +3055,7 @@ TEST_F(ContiguousSplitLongStrings, LongOffsets)
   cudf::table_view tbl({*str});
 
   {
-    auto res      = cudf::contiguous_split(tbl, {});
+    auto res      = cudf::contiguous_split(tbl, std::span<cudf::size_type const>{});
     auto expected = cudf::split(tbl, {});
 
     for (size_t idx = 0; idx < expected.size(); idx++) {
@@ -2931,7 +3065,7 @@ TEST_F(ContiguousSplitLongStrings, LongOffsets)
 
   {
     std::vector<int> splits{3, 7};
-    auto res      = cudf::contiguous_split(tbl, splits);
+    auto res      = cudf::contiguous_split(tbl, std::span<cudf::size_type const>{splits});
     auto expected = cudf::split(tbl, splits);
 
     for (size_t idx = 0; idx < expected.size(); idx++) {
@@ -2956,7 +3090,7 @@ TEST_F(ContiguousSplitLongStrings, LongOffsetsNested)
 
   cudf::table_view tbl({*list});
   std::vector<int> splits{2, 3};
-  auto res      = cudf::contiguous_split(tbl, splits);
+  auto res      = cudf::contiguous_split(tbl, std::span<cudf::size_type const>{splits});
   auto expected = cudf::split(tbl, splits);
 
   for (size_t idx = 0; idx < expected.size(); idx++) {
@@ -2970,7 +3104,7 @@ TEST_F(ContiguousSplitLongStrings, DISABLED_LongOffsetsAndChars)
 
   std::vector<int> splits{3, 7};
   cudf::table_view tbl({*str});
-  auto res      = cudf::contiguous_split(tbl, splits);
+  auto res      = cudf::contiguous_split(tbl, std::span<cudf::size_type const>{splits});
   auto expected = cudf::split(tbl, splits);
 
   for (size_t idx = 0; idx < expected.size(); idx++) {
@@ -2989,7 +3123,7 @@ TEST_F(ContiguousSplitLongStrings, DISABLED_LongOffsetsAndCharsNested)
 
   cudf::table_view tbl({*list});
   std::vector<int> splits{2, 3};
-  auto res      = cudf::contiguous_split(tbl, splits);
+  auto res      = cudf::contiguous_split(tbl, std::span<cudf::size_type const>{splits});
   auto expected = cudf::split(tbl, splits);
 
   for (size_t idx = 0; idx < expected.size(); idx++) {

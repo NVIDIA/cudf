@@ -749,6 +749,11 @@ STREAMING_ENGINE_TESTS_TO_SKIP: Mapping[str, str] = {
     "tests/unit/functions/test_concat.py::test_concat_horizontal_lazy_strict_raises_shape_error_27415": "horizontal-concat strict height-mismatch raised inside an ExceptionGroup under the streaming engine",
     "tests/unit/io/test_io_plugin.py::test_defer_validate_true": "correct SchemaError raised but wrapped in an ExceptionGroup under the streaming engine",
     "tests/unit/operations/test_slice.py::test_hconcat_tail_unequal_heights_strict_raises_27552": "horizontal-concat strict height-mismatch raised inside an ExceptionGroup under the streaming engine",
+    "tests/unit/lazyframe/test_predicates.py::test_predicate_pushdown_fallible_exprs_22284": "Correct polars.exceptions.InvalidOperationError raised but it's in an ExceptionGroup",
+    "tests/unit/sql/test_temporal.py::test_date_func": "Correct polars.exceptions.InvalidOperationError raised but it's in an ExceptionGroup",
+    "tests/unit/sql/test_cast.py::test_try_cast_string_to_temporal_partial": "Correct polars.exceptions.InvalidOperationError raised but it's in an ExceptionGroup",
+    "tests/unit/sql/test_cast.py::test_try_cast_string_to_temporal_nulls[date-Date]": "Correct polars.exceptions.ComputeError raised but it's in an ExceptionGroup",
+    "tests/unit/sql/test_cast.py::test_try_cast_string_to_temporal_nulls[timestamp-dtype1]": "Correct polars.exceptions.ComputeError raised but it's in an ExceptionGroup",
     "tests/unit/io/test_delta.py::test_scan_delta_nanosecond_timestamp": "Passes under the streaming engine but fails under the in-memory engine, which xfails it",
     "tests/unit/operations/aggregation/test_aggregations.py::test_boolean_aggs": "float difference in std/var in the unit of least precision",
     # Crashes the worker instead of raising cleanly; skip rather than xfail

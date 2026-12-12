@@ -2308,15 +2308,15 @@ def to_parquet(
             native_field = (
                 "index" if check_unnamed_index else "__index_level_0__"
             )
+            keys = partition_cols or partitioning
+            if isinstance(keys, ds.Partitioning):
+                keys = keys.schema.names
             if (
                 is_range_index
                 and index is not False
                 and physical_range_field is None
             ):
                 # Earlier writers materialized even named ranges under the generated field.
-                keys = partition_cols or partitioning
-                if isinstance(keys, ds.Partitioning):
-                    keys = keys.schema.names
                 if isinstance(keys, (list, tuple)) and native_field in keys:
                     physical_range_field = native_field
             if physical_range_field == native_field:
@@ -2338,6 +2338,23 @@ def to_parquet(
                     schema=schema,
                     preserve_index=True if index is None else index,
                 )
+            if (
+                pa_table.num_rows
+                and pa_table.num_columns
+                and isinstance(keys, (list, tuple))
+            ):
+                fields = set(pa_table.column_names)
+                partition_fields = set(keys)
+                if isinstance(partitioning, ds.Partitioning):
+                    # Arrow permits explicit partition schemas to declare absent fields.
+                    partition_fields.intersection_update(fields)
+                if fields == partition_fields:
+                    # Arrow removes the partition keys and writes zero-row footers
+                    # when no physical column remains to carry the row count.
+                    raise ValueError(
+                        "An index-only Parquet dataset needs at least one non-partition field "
+                        "to preserve its rows"
+                    )
         else:
             if (
                 physical_range_field is None

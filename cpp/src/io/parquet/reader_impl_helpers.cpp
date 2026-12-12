@@ -777,54 +777,65 @@ void metadata::setup_page_index(std::span<uint8_t const> page_index_bytes, int64
     }
   };
 
-  // Use parallel processing only if we have enough columns to justify the overhead
-  constexpr std::size_t parallel_threshold = 256;
-  auto const total_column_chunks           = all_column_chunks.size();
-  if (total_column_chunks >= parallel_threshold) {
-    // Dynamically calculate number of tasks based the number or row groups and columns
-    constexpr std::size_t min_tasks = 4;
-    constexpr std::size_t max_tasks = 32;
-    auto const ratio                = static_cast<double>(total_column_chunks) / parallel_threshold;
-    // Scale the number of tasks and task size evenly (e.g. quadrupling the number of elements
-    // doubles both the number of tasks and the task size)
-    auto const multiplier = std::size_t(1) << (static_cast<size_t>(std::log2(ratio)) / 2);
+  // If parsing fails partway, reset the page index of all column chunks so that none of them
+  // keeps a partially parsed index, and rethrow. Worker tasks are joined by `tasks_guard`
+  // before the catch block runs.
+  try {
+    // Use parallel processing only if we have enough columns to justify the overhead
+    constexpr std::size_t parallel_threshold = 256;
+    auto const total_column_chunks           = all_column_chunks.size();
+    if (total_column_chunks >= parallel_threshold) {
+      // Dynamically calculate number of tasks based the number or row groups and columns
+      constexpr std::size_t min_tasks = 4;
+      constexpr std::size_t max_tasks = 32;
+      auto const ratio = static_cast<double>(total_column_chunks) / parallel_threshold;
+      // Scale the number of tasks and task size evenly (e.g. quadrupling the number of elements
+      // doubles both the number of tasks and the task size)
+      auto const multiplier = std::size_t(1) << (static_cast<size_t>(std::log2(ratio)) / 2);
 
-    auto const num_tasks              = std::clamp(min_tasks * multiplier, min_tasks, max_tasks);
-    auto const column_chunks_per_task = total_column_chunks / num_tasks;
-    auto const remainder              = total_column_chunks % num_tasks;
+      auto const num_tasks              = std::clamp(min_tasks * multiplier, min_tasks, max_tasks);
+      auto const column_chunks_per_task = total_column_chunks / num_tasks;
+      auto const remainder              = total_column_chunks % num_tasks;
 
-    std::vector<std::future<void>> tasks;
-    cudf::detail::futures_wait_guard tasks_guard{tasks};
-    tasks.reserve(num_tasks);
+      std::vector<std::future<void>> tasks;
+      cudf::detail::futures_wait_guard tasks_guard{tasks};
+      tasks.reserve(num_tasks);
 
-    std::size_t start_idx = 0;
-    for (std::size_t task_id = 0; task_id < num_tasks; ++task_id) {
-      auto const task_size = column_chunks_per_task + (task_id < remainder ? 1 : 0);
-      auto const end_idx   = start_idx + task_size;
+      std::size_t start_idx = 0;
+      for (std::size_t task_id = 0; task_id < num_tasks; ++task_id) {
+        auto const task_size = column_chunks_per_task + (task_id < remainder ? 1 : 0);
+        auto const end_idx   = start_idx + task_size;
 
-      if (start_idx >= total_column_chunks) break;
+        if (start_idx >= total_column_chunks) break;
 
-      tasks.emplace_back(cudf::detail::host_worker_pool().submit_task(
-        [&all_column_chunks, &read_column_indexes, start_idx, end_idx]() {
-          CompactProtocolReader local_cp;
+        tasks.emplace_back(cudf::detail::host_worker_pool().submit_task(
+          [&all_column_chunks, &read_column_indexes, start_idx, end_idx]() {
+            CompactProtocolReader local_cp;
 
-          for (size_t i = start_idx; i < end_idx && i < all_column_chunks.size(); ++i) {
-            read_column_indexes(local_cp, all_column_chunks[i].get());
-          }
-        }));
+            for (size_t i = start_idx; i < end_idx && i < all_column_chunks.size(); ++i) {
+              read_column_indexes(local_cp, all_column_chunks[i].get());
+            }
+          }));
 
-      start_idx = end_idx;
+        start_idx = end_idx;
+      }
+
+      for (auto& task : tasks) {
+        task.get();
+      }
+    } else {
+      CompactProtocolReader cp(page_index_bytes.data(), page_index_bytes.size());
+      // For small numbers of columns, use sequential processing to avoid overhead
+      for (auto& col_ref : all_column_chunks) {
+        read_column_indexes(cp, col_ref.get());
+      }
     }
-
-    for (auto& task : tasks) {
-      task.get();
-    }
-  } else {
-    CompactProtocolReader cp(page_index_bytes.data(), page_index_bytes.size());
-    // For small numbers of columns, use sequential processing to avoid overhead
+  } catch (...) {
     for (auto& col_ref : all_column_chunks) {
-      read_column_indexes(cp, col_ref.get());
+      col_ref.get().column_index.reset();
+      col_ref.get().offset_index.reset();
     }
+    throw;
   }
 
   is_page_index_setup_ = true;

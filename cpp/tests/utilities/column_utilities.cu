@@ -29,10 +29,11 @@
 #include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/std/bit>
 #include <cuda/std/cmath>
 #include <cuda/std/concepts>
 #include <cuda/std/iterator>
-#include <cuda/std/limits>
+#include <cuda/std/type_traits>
 #include <cuda/stream>
 #include <thrust/copy.h>
 #include <thrust/equal.h>
@@ -388,6 +389,24 @@ class corresponding_rows_unequal {
   DeviceComparator comp;
 };
 
+/**
+ * @brief Number of representable steps between two non-NaN floating-point values.
+ *
+ * Signed zeros are zero steps apart; infinity is one step beyond the largest finite value.
+ */
+template <typename T>
+__device__ auto float_distance(T x, T y)
+{
+  using uint_t = cuda::std::conditional_t<sizeof(T) == sizeof(float), uint32_t, uint64_t>;
+  constexpr uint_t sign_mask = uint_t{1} << (sizeof(T) * 8 - 1);
+  auto const ux              = cuda::std::bit_cast<uint_t>(x);
+  auto const uy              = cuda::std::bit_cast<uint_t>(y);
+
+  if ((ux & sign_mask) == (uy & sign_mask)) { return ux > uy ? ux - uy : uy - ux; }
+  // Clearing the sign bit gives the distance from zero in the IEEE representation.
+  return (ux & ~sign_mask) + (uy & ~sign_mask);
+}
+
 template <typename DeviceComparator>
 class corresponding_rows_not_equivalent {
   column_device_view lhs_row_indices;
@@ -425,17 +444,12 @@ class corresponding_rows_not_equivalent {
         T const x = lhs.element<T>(lhs_index);
         T const y = rhs.element<T>(rhs_index);
 
-        // Must handle inf and nan separately
-        if (cuda::std::isinf(x) || cuda::std::isinf(y)) {
-          return x != y;  // comparison of (inf==inf) returns true
-        } else if (cuda::std::isnan(x) || cuda::std::isnan(y)) {
+        // Must handle nan separately
+        if (cuda::std::isnan(x) || cuda::std::isnan(y)) {
           return cuda::std::isnan(x) !=
                  cuda::std::isnan(y);  // comparison of (nan==nan) returns false
         } else {
-          T const abs_x_minus_y = cuda::std::abs(x - y);
-          return abs_x_minus_y >= cuda::std::numeric_limits<T>::min() &&
-                 abs_x_minus_y >
-                   cuda::std::numeric_limits<T>::epsilon() * cuda::std::abs(x + y) * fp_ulps;
+          return float_distance(x, y) > cuda::std::make_unsigned_t<size_type>(fp_ulps);
         }
       } else {
         // if either is null, then the inequality was checked already

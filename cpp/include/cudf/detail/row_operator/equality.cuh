@@ -36,7 +36,10 @@ namespace detail::row::equality {
  * @brief Equality comparator functor that compares physical values rather than logical
  * elements like lists, strings, or structs. It evaluates `NaN` not equal to all other values for
  * IEEE-754 compliance.
+ *
+ * @tparam EqualScale Whether corresponding decimal values are known to have identical scales
  */
+template <bool EqualScale = false>
 struct physical_equality_comparator {
   /**
    * @brief Operator for equality comparisons.
@@ -50,14 +53,21 @@ struct physical_equality_comparator {
   template <typename Element>
   __device__ constexpr bool operator()(Element const lhs, Element const rhs) const noexcept
   {
-    return lhs == rhs;
+    if constexpr (EqualScale && cudf::is_fixed_point<Element>()) {
+      return lhs.value() == rhs.value();
+    } else {
+      return lhs == rhs;
+    }
   }
 };
 
 /**
  * @brief Equality comparator functor that compares physical values rather than logical
  * elements like lists, strings, or structs. It evaluates `NaN` as equal to other `NaN`s.
+ *
+ * @tparam EqualScale Whether corresponding decimal values are known to have identical scales
  */
+template <bool EqualScale = false>
 struct nan_equal_physical_equality_comparator {
   /**
    * @brief Operator for equality comparison of non-floating point values.
@@ -69,7 +79,11 @@ struct nan_equal_physical_equality_comparator {
   template <typename Element>
   __device__ constexpr bool operator()(Element const lhs, Element const rhs) const noexcept
   {
-    return lhs == rhs;
+    if constexpr (EqualScale && cudf::is_fixed_point<Element>()) {
+      return lhs.value() == rhs.value();
+    } else {
+      return lhs == rhs;
+    }
   }
 
   /**
@@ -111,7 +125,7 @@ struct nan_equal_physical_equality_comparator {
  */
 template <bool has_nested_columns,
           typename Nullate,
-          typename PhysicalEqualityComparator = nan_equal_physical_equality_comparator>
+          typename PhysicalEqualityComparator = nan_equal_physical_equality_comparator<>>
 class device_row_comparator {
   friend class self_comparator;
   friend class two_table_comparator;
@@ -416,7 +430,7 @@ class self_comparator {
   self_comparator(table_view const& t,
                   cuda::stream_ref stream,
                   rmm::device_async_resource_ref temp_mr)
-    : d_t(preprocessed_table::create(t, stream, temp_mr))
+    : d_t(preprocessed_table::create(t, stream, cudf::memory_resources{temp_mr, temp_mr}))
   {
   }
 
@@ -458,7 +472,7 @@ class self_comparator {
    */
   template <bool has_nested_columns,
             typename Nullate,
-            typename PhysicalEqualityComparator = nan_equal_physical_equality_comparator>
+            typename PhysicalEqualityComparator = nan_equal_physical_equality_comparator<>>
   auto equal_to(Nullate nullate                       = {},
                 null_equality nulls_are_equal         = null_equality::EQUAL,
                 PhysicalEqualityComparator comparator = {}) const noexcept
@@ -576,7 +590,7 @@ class two_table_comparator {
    */
   template <bool has_nested_columns,
             typename Nullate,
-            typename PhysicalEqualityComparator = nan_equal_physical_equality_comparator>
+            typename PhysicalEqualityComparator = nan_equal_physical_equality_comparator<>>
   auto equal_to(Nullate nullate                       = {},
                 null_equality nulls_are_equal         = null_equality::EQUAL,
                 PhysicalEqualityComparator comparator = {}) const noexcept

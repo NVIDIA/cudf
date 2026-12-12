@@ -1945,6 +1945,43 @@ public class TableTest extends CudfTestBase {
   }
 
   @Test
+  void testReadParquetMultiHostBuffersWithEmptyMiddleBuffer() throws Exception {
+    long totalSize = TEST_PARQUET_FILE_CHUNKED_READ.length();
+    long chunkSize = 16 * 1024;
+    int numDataChunks = (int) ((totalSize + chunkSize - 1) / chunkSize);
+    int emptyIdx = numDataChunks / 2;
+    int totalBuffers = numDataChunks + 1;
+    java.nio.file.Path path = TEST_PARQUET_FILE_CHUNKED_READ.toPath();
+
+    try (CloseableArray<HostMemoryBuffer> buffers =
+             CloseableArray.wrap(new HostMemoryBuffer[totalBuffers])) {
+      try (SeekableByteChannel channel = Files.newByteChannel(path, StandardOpenOption.READ)) {
+        long remaining = totalSize;
+        for (int i = 0; i < totalBuffers; i++) {
+          if (i == emptyIdx) {
+            buffers.set(i, HostMemoryBuffer.allocate(0));
+            continue;
+          }
+          long sliceSize = Math.min(chunkSize, remaining);
+          HostMemoryBuffer buf = HostMemoryBuffer.allocate(sliceSize);
+          buffers.set(i, buf);
+          ByteBuffer bb = buf.asByteBuffer();
+          while (bb.hasRemaining()) {
+            if (channel.read(bb) == -1) {
+              throw new EOFException("Unexpected EOF while reading chunk " + i);
+            }
+          }
+          remaining -= sliceSize;
+        }
+      }
+      try (Table expected = Table.readParquet(TEST_PARQUET_FILE_CHUNKED_READ);
+           Table actual = Table.readParquet(ParquetOptions.DEFAULT, buffers.getArray())) {
+        assertTablesAreEqual(expected, actual);
+      }
+    }
+  }
+
+  @Test
   void testChunkedReadParquetFromDataSource() throws IOException {
     try (MultiBufferDataSource source = sourceFrom(TEST_PARQUET_FILE_CHUNKED_READ);
          ParquetChunkedReader reader = new ParquetChunkedReader(240000, ParquetOptions.DEFAULT, source)) {
@@ -5095,6 +5132,80 @@ public class TableTest extends CudfTestBase {
           }
           assertTrue(expected.isEmpty());
         }
+      }
+    }
+  }
+
+  @Test
+  void testHashPartitionIndices() {
+    final int count = 1024 * 1024;
+    final int numParts = 5;
+    try (ColumnVector aIn = ColumnVector.build(DType.INT64, count, Range.appendLongs(count));
+         ColumnVector bIn = ColumnVector.build(DType.INT32, count, (b) -> {
+           for (int i = 0; i < count; i++) {
+             b.append(i / 2);
+           }
+         });
+         Table input = new Table(aIn, bIn)) {
+      for (boolean stable : new boolean[]{true, false}) {
+        try (HashPartitionIndices indices = input.onColumns(1).hashPartitionIndices(numParts, stable);
+             PartitionedTable expected = input.onColumns(1).hashPartition(numParts);
+             Table gathered = input.gather(indices.getGatherMap());
+             HostColumnVector mapHost = indices.getGatherMap().copyToHost();
+             HostColumnVector gatheredA = gathered.getColumn(0).copyToHost();
+             HostColumnVector expectedA = expected.getColumn(0).copyToHost()) {
+          int[] offsets = indices.getPartitionOffsets();
+          assertEquals(numParts + 1, offsets.length);
+          assertEquals(0, offsets[0]);
+          assertEquals(count, offsets[numParts]);
+          assertEquals(DType.INT32, indices.getGatherMap().getType());
+          assertEquals(count, indices.getGatherMap().getRowCount());
+          assertArrayEquals(expected.getPartitions(), offsets);
+          for (int p = 0; p < numParts; p++) {
+            HashSet<Long> expectedRows = new HashSet<>();
+            HashSet<Long> actualRows = new HashSet<>();
+            for (int i = offsets[p]; i < offsets[p + 1]; i++) {
+              expectedRows.add(expectedA.getLong(i));
+              actualRows.add(gatheredA.getLong(i));
+              if (stable && i > offsets[p]) {
+                assertTrue(mapHost.getInt(i - 1) < mapHost.getInt(i));
+              }
+            }
+            assertEquals(expectedRows, actualRows, "partition " + p);
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  void testHashPartitionIndicesStableSeed() {
+    try (Table input = new Table.TestBuilder()
+             .column(5, 3, 5, 1, 3, 5, null, 1, null)
+             .build();
+         HashPartitionIndices indices =
+             input.onColumns(0).hashPartitionIndices(HashType.MURMUR3, 3, true, 42);
+         PartitionedTable expected = input.onColumns(0).hashPartition(HashType.MURMUR3, 3, 42);
+         Table gathered = input.gather(indices.getGatherMap());
+         HostColumnVector mapHost = indices.getGatherMap().copyToHost();
+         HostColumnVector gatheredHost = gathered.getColumn(0).copyToHost();
+         HostColumnVector expectedHost = expected.getColumn(0).copyToHost()) {
+      int[] offsets = indices.getPartitionOffsets();
+      assertArrayEquals(expected.getPartitions(), offsets);
+      // hashPartition does not preserve row order within a partition, so compare value counts
+      for (int p = 0; p + 1 < offsets.length; p++) {
+        Map<Integer, Integer> expectedCounts = new HashMap<>();
+        Map<Integer, Integer> actualCounts = new HashMap<>();
+        for (int i = offsets[p]; i < offsets[p + 1]; i++) {
+          Integer expectedValue = expectedHost.isNull(i) ? null : expectedHost.getInt(i);
+          Integer actualValue = gatheredHost.isNull(i) ? null : gatheredHost.getInt(i);
+          expectedCounts.merge(expectedValue, 1, Integer::sum);
+          actualCounts.merge(actualValue, 1, Integer::sum);
+          if (i > offsets[p]) {
+            assertTrue(mapHost.getInt(i - 1) < mapHost.getInt(i));
+          }
+        }
+        assertEquals(expectedCounts, actualCounts, "partition " + p);
       }
     }
   }

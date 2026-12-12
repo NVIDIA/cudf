@@ -21,6 +21,7 @@ from rapidsmpf.streaming.core.spillable_messages import SpillableMessages
 
 from cudf_polars.dsl.cpu_evaluate import evaluate_ir
 from cudf_polars.dsl.ir import IR, Empty, HConcat
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
     ir_context_for_node,
@@ -30,6 +31,7 @@ from cudf_polars.streaming.actor_graph.partitioning import maybe_remap_partition
 from cudf_polars.streaming.actor_graph.tracing import send_chunk
 from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
+    _copy_shared_output_columns,
     _leading_order_keys,
     chunk_to_frame,
     chunkwise_evaluate,
@@ -197,6 +199,14 @@ async def default_node_multi(
         ready_chunks: list[TableChunk | None] = [None] * n_children
         chunk_count: list[int] = [0] * n_children
 
+        def evaluate(*dfs: DataFrame) -> TableChunk:
+            df = evaluate_ir(ir, *dfs, context=ir_context)
+            # The actor keeps the input chunks to reuse after a channel drains.
+            table = _copy_shared_output_columns(df, *dfs)
+            return TableChunk.from_pylibcudf_table(
+                table, df.stream, exclusive_view=True, br=context.br()
+            )
+
         # Recv/send data.
         while True:
             # Receive from all non-finished channels
@@ -233,6 +243,9 @@ async def default_node_multi(
                 chunks,
                 reserve_extra=sum(chunk.data_alloc_size() for chunk in chunks),
                 net_memory_delta=0,
+                reservation_context=ir_context.maybe_reservation_context(
+                    ReservationSite.MULTI_EVALUATE
+                ),
             )
             ready_chunks[:] = available
             dfs = [
@@ -250,18 +263,16 @@ async def default_node_multi(
             ]
             del chunks, available
             with opaque_memory_usage(extra):
-                df = await ir_context.to_thread(
-                    evaluate_ir, ir, *dfs, context=ir_context
-                )
+                output_chunk = await ir_context.to_thread(evaluate, *dfs)
                 del dfs
-            output_chunk = TableChunk.from_pylibcudf_table(
-                df.table,
-                df.stream,
-                exclusive_view=True,
-                br=context.br(),
+            await send_chunk(
+                context,
+                ch_out,
+                output_chunk,
+                seq_num,
+                reservation_context=ir_context.channel_reservation_context(),
+                tracer=tracer,
             )
-            del df
-            await send_chunk(context, ch_out, output_chunk, seq_num, tracer=tracer)
             seq_num += 1
 
         # Drain the output channel
@@ -300,7 +311,9 @@ async def fanout_node_bounded(
         chs_in=(ch_in,),
         chs_out=chs_out,
         ir_context=ir_context,
-    ):
+    ) as actor_scope:
+        ir_context = actor_scope.require_ir_context()
+        channel_reservation_context = ir_context.channel_reservation_context()
         # Forward metadata to all outputs.
         metadata = await recv_metadata(ch_in, context)
         await gather_in_task_group(
@@ -315,6 +328,9 @@ async def fanout_node_bounded(
                 TableChunk.from_message(msg, br=context.br()),
                 reserve_extra=0,
                 net_memory_delta=0,
+                reservation_context=ir_context.maybe_reservation_context(
+                    ReservationSite.FANOUT_BOUNDED
+                ),
             )
             seq_num = msg.sequence_number
             for ch_out in chs_out:
@@ -329,6 +345,7 @@ async def fanout_node_bounded(
                             br=context.br(),
                         ),
                     ),
+                    reservation_context=channel_reservation_context,
                 )
             del table_chunk
 
@@ -374,7 +391,9 @@ async def fanout_node_unbounded(
         chs_in=(ch_in,),
         chs_out=chs_out,
         ir_context=ir_context,
-    ):
+    ) as actor_scope:
+        ir_context = actor_scope.require_ir_context()
+        channel_reservation_context = ir_context.channel_reservation_context()
         # Forward metadata to all outputs.
         metadata = await recv_metadata(ch_in, context)
         await gather_in_task_group(
@@ -383,7 +402,13 @@ async def fanout_node_unbounded(
 
         # Spillable FIFO buffer for each output channel
         output_buffers: list[SpillableMessages] = [
-            SpillableMessages(context.br()) for _ in chs_out
+            SpillableMessages(
+                context.br(),
+                reservation_context=ir_context.maybe_reservation_context(
+                    ReservationSite.FANOUT_UNBOUNDED_BUFFER
+                ),
+            )
+            for _ in chs_out
         ]
         num_outputs = len(chs_out)
 
@@ -420,7 +445,9 @@ async def fanout_node_unbounded(
                 if buffer_ids[idx]:
                     mid = buffer_ids[idx].pop(0)
                     msg: Message[TableChunk] = output_buffers[idx].extract(mid=mid)
-                    await chs_out[idx].send(context, msg)
+                    await chs_out[idx].send(
+                        context, msg, reservation_context=channel_reservation_context
+                    )
 
             async def drain_output(idx: int) -> None:
                 """Drain output channel idx."""
@@ -501,7 +528,11 @@ async def fanout_node_unbounded(
                             )
                             try:
                                 memory_reservation = context.br().reserve_or_fail(
-                                    total_copy_cost, mem_types
+                                    total_copy_cost,
+                                    mem_types,
+                                    reservation_context=ir_context.maybe_reservation_context(
+                                        ReservationSite.FANOUT_UNBOUNDED_COPY
+                                    ),
                                 )
                             except RuntimeError:
                                 # Nothing fit. Overbook on host rather than fail the query.
@@ -509,6 +540,9 @@ async def fanout_node_unbounded(
                                     MemoryType.HOST,
                                     total_copy_cost,
                                     allow_overbooking=True,
+                                    reservation_context=ir_context.maybe_reservation_context(
+                                        ReservationSite.FANOUT_UNBOUNDED_COPY
+                                    ),
                                 )
 
                             # Copy message for each output buffer
@@ -635,7 +669,14 @@ async def empty_node(
             df.table, df.stream, exclusive_view=True, br=context.br()
         )
         del df
-        await send_chunk(context, ch_out, chunk, 0, tracer=actor_scope.tracer)
+        await send_chunk(
+            context,
+            ch_out,
+            chunk,
+            0,
+            reservation_context=ir_context.channel_reservation_context(),
+            tracer=actor_scope.tracer,
+        )
 
         await ch_out.drain(context)
 
@@ -707,7 +748,7 @@ async def metadata_drain_node(
     context: Context,
     ir_context: IRExecutionContext,
     ch_in: Channel[TableChunk],
-    ch_out: Any,
+    ch_out: Channel[TableChunk],
     metadata_collector: list[ChannelMetadata] | None,
 ) -> None:
     """
@@ -733,7 +774,10 @@ async def metadata_drain_node(
         chs_in=(ch_in,),
         chs_out=(ch_out,),
         ir_context=ir_context,
-    ):
+    ) as actor_scope:
+        reservation_context = (
+            actor_scope.require_ir_context().channel_reservation_context()
+        )
         # Drain metadata channel (we don't need it after this point)
         msg = await ch_in.recv_metadata(context)
         if msg is None:
@@ -744,6 +788,6 @@ async def metadata_drain_node(
             metadata_collector.append(metadata)
 
         while (msg := await ch_in.recv(context)) is not None:
-            await ch_out.send(context, msg)
+            await ch_out.send(context, msg, reservation_context=reservation_context)
 
         await ch_out.drain(context)

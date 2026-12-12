@@ -56,7 +56,6 @@
 #include <iterator>
 #include <memory>
 #include <numeric>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -435,11 +434,7 @@ void write_chunked_begin(data_sink* out_sink,
     //   it must be double-quoted
     // - if the header name includes a double-quote, it must be escaped
     //   with a 2nd double-quote
-    std::stringstream ss;
-    std::transform(
-      column_names.begin(),
-      column_names.end(),
-      std::ostream_iterator<std::string>(ss, std::string{delimiter}.c_str()),
+    auto const format_name =
       [delimiter, quote_names, &contains_terminator_character](std::string name) {
         char const quote = '\"';
         if (!quote_names || name.empty() ||  // raw or empty header
@@ -461,13 +456,12 @@ void write_chunked_begin(data_sink* out_sink,
           name.insert(name.end(), quote);
         }
         return name;
-      });
-
-    // add line terminator
-    std::string header = ss.str();
-    if (!header.empty()) {
-      header.erase(header.end() - 1);  // remove extra final delimiter
+      };
+    std::string header;
+    for (auto const& name : column_names) {
+      header.append(format_name(name)).push_back(delimiter);
     }
+    if (!header.empty()) { header.pop_back(); }
     header.append(terminator);
 
     auto const compression = options.get_compression();

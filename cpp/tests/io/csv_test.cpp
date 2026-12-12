@@ -508,6 +508,26 @@ TEST_F(CsvWriterTest, RejectAmbiguousUnquotedHeader)
   EXPECT_EQ(contents, original);
 }
 
+TEST_F(CsvWriterTest, NullByteHeaderDelimiter)
+{
+  using namespace std::string_literals;
+  auto const strings = cudf::test::strings_column_wrapper{"v"};
+  auto const table   = cudf::table_view{{strings, strings}};
+  for (auto const style : {cudf::io::quote_style::NONE, cudf::io::quote_style::MINIMAL}) {
+    std::vector<char> output;
+    auto options = cudf::io::csv_writer_options::builder(cudf::io::sink_info(&output), table)
+                     .names({"left", "ZaX"})
+                     .inter_column_delimiter('\0')
+                     .line_terminator("aa")
+                     .quoting(style)
+                     .build();
+    cudf::io::write_csv(options);
+    auto const expected =
+      style == cudf::io::quote_style::NONE ? "left\0ZaXaav\0vaa"s : "left\0\"ZaX\"aav\0vaa"s;
+    EXPECT_EQ(std::string(output.begin(), output.end()), expected);
+  }
+}
+
 TEST_F(CsvWriterTest, UnquotedGeneratedColumnNames)
 {
   auto const strings = cudf::test::strings_column_wrapper{"value"};

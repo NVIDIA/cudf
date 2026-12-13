@@ -2684,43 +2684,38 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                                 f"operator '{fn[2:-2]}' not implemented for bool dtypes"
                             )
 
-                # pandas 3.1 dispatches column-wise operations through the
-                # Series' extension array, preserving its nullable dtype.
-                def _nullable_operand(col: ColumnBase) -> ColumnBase:
-                    if col.dtype.kind not in "biuf":
-                        return col
-                    left_dtype = getattr(col.dtype, "numpy_dtype", col.dtype)
-                    right_dtype = other.dtype.numpy_dtype
-                    # Arithmetic promotes bool to its numeric partner.
-                    if left_dtype.kind == "b":
-                        dtype = right_dtype
-                    elif right_dtype.kind == "b":
-                        dtype = left_dtype
-                    else:
-                        dtype = find_common_type([left_dtype, right_dtype])
-                    source_dtype = (
-                        col.dtype
-                        if isinstance(col.dtype, pd.ArrowDtype)
-                        else other.dtype
-                    )
-                    if isinstance(source_dtype, pd.ArrowDtype) and (
-                        col.dtype.kind != "b" and other.dtype.kind != "b"
-                    ):
+                # Promotion depends only on the two dtypes. Resolve each
+                # distinct left dtype once for this Series broadcast.
+                @functools.cache
+                def _nullable_dtype(left):
+                    right = other.dtype
+                    source = left if isinstance(left, pd.ArrowDtype) else right
+                    left_numpy = getattr(left, "numpy_dtype", left)
+                    if left.kind == "b":
+                        dtype = right.numpy_dtype
+                    elif right.kind == "b":
+                        dtype = left_numpy
+                    elif isinstance(source, pd.ArrowDtype):
                         # Arrow promotes integer/float pairs to the float's
                         # width, including int64 combined with float32.
-                        dtype = pd.ArrowDtype(
+                        return pd.ArrowDtype(
                             pc.add(
+                                pa.array([], type=cudf_dtype_to_pa_type(left)),
                                 pa.array(
-                                    [], type=cudf_dtype_to_pa_type(col.dtype)
-                                ),
-                                pa.array(
-                                    [], type=cudf_dtype_to_pa_type(other.dtype)
+                                    [], type=cudf_dtype_to_pa_type(right)
                                 ),
                             ).type
                         )
-                    return col.astype(
-                        get_dtype_of_same_kind(source_dtype, dtype)
-                    )
+                    else:
+                        dtype = find_common_type(
+                            [left_numpy, right.numpy_dtype]
+                        )
+                    return get_dtype_of_same_kind(source, dtype)
+
+                def _nullable_operand(col: ColumnBase) -> ColumnBase:
+                    if col.dtype.kind not in "biuf":
+                        return col
+                    return col.astype(_nullable_dtype(col.dtype))
 
                 lhs = lhs._from_columns_like_self(
                     _nullable_operand(col) for col in lhs.columns

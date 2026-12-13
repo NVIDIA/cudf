@@ -12,8 +12,6 @@
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
-
 #include <cuda/buffer>
 
 #include <memory>
@@ -22,12 +20,12 @@
 namespace cudf::detail {
 
 template <typename Hasher>
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 hash_join<Hasher>::join_retrieve_selected(cudf::table_view const& left_keys,
                                           cudf::selection_view const& left_selection,
                                           cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr) const
+                                          cudf::memory_resources mr) const
 {
   CUDF_FUNC_RANGE();
 
@@ -37,8 +35,8 @@ hash_join<Hasher>::join_retrieve_selected(cudf::table_view const& left_keys,
                "probe_selected requires a single-axis selection over left_keys");
 
   if (left_selection.num_rows == 0 || _is_empty) {
-    return std::pair(std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr),
-                     std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr));
+    return std::pair(std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()),
+                     std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()));
   }
 
   auto const temp_mr     = cudf::get_current_device_resource_ref();
@@ -76,16 +74,16 @@ hash_join<Hasher>::join_retrieve_selected(cudf::table_view const& left_keys,
                              probe_rows);
   }
 
-  auto [offsets, join_size] = hash_csr_match_offsets(match_counts, stream);
+  auto [offsets, join_size] = hash_csr_match_offsets(match_counts, stream, mr);
   return hash_csr_retrieve_selected(
     join_size, offsets, probe_groups, selection, _impl->csr(), stream, mr);
 }
 
-template std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                   std::unique_ptr<rmm::device_uvector<size_type>>>
+template std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                   std::unique_ptr<cuda::device_buffer<size_type>>>
 hash_join<hash_join_hasher>::join_retrieve_selected(cudf::table_view const&,
                                                     cudf::selection_view const&,
                                                     cuda::stream_ref,
-                                                    rmm::device_async_resource_ref) const;
+                                                    cudf::memory_resources) const;
 
 }  // namespace cudf::detail

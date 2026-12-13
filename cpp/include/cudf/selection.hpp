@@ -11,13 +11,13 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_uvector.hpp>
-
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -141,7 +141,7 @@ class selection {
    * @param map Output row to source row; its size becomes the selection row count.
    * @param sorted Whether present rows ascend in source-row order.
    */
-  explicit selection(rmm::device_uvector<size_type>&& map, bool sorted = false);
+  explicit selection(cuda::device_buffer<size_type>&& map, bool sorted = false);
 
   /**
    * @brief Explicit selection from an owned map with per-row presence bits.
@@ -154,8 +154,8 @@ class selection {
    * @param sorted Whether present rows ascend in source-row order.
    * @throws cudf::logic_error if `presence` is non-empty and does not cover all rows.
    */
-  selection(rmm::device_uvector<size_type>&& map,
-            rmm::device_uvector<bitmask_type>&& presence,
+  selection(cuda::device_buffer<size_type>&& map,
+            cuda::device_buffer<bitmask_type>&& presence,
             bool sorted = false);
 
   /**
@@ -163,7 +163,7 @@ class selection {
    *
    * @param segments `runs + 1` non-decreasing boundaries in `[0, num_rows]`.
    */
-  void set_segments(rmm::device_uvector<size_type>&& segments);
+  void set_segments(cuda::device_buffer<size_type>&& segments);
 
   /**
    * @brief Returns a view whose spans stay valid for the lifetime of this object.
@@ -179,10 +179,11 @@ class selection {
   size_type _num_rows{};
   row_map_view _view{};
   std::vector<row_map_view> _views;  ///< Stable storage backing the spans returned by view().
-  // Zero-size on default construction; owning ctors move real buffers in.
-  rmm::device_uvector<size_type> _map{0, cudf::get_default_stream()};
-  rmm::device_uvector<bitmask_type> _presence{0, cudf::get_default_stream()};
-  rmm::device_uvector<size_type> _segments{0, cudf::get_default_stream()};
+  // Optional wrappers: cuda::device_buffer has no default constructor, and the owning
+  // constructors are the only sites that materialize these buffers.
+  std::optional<cuda::device_buffer<size_type>> _map;
+  std::optional<cuda::device_buffer<bitmask_type>> _presence;
+  std::optional<cuda::device_buffer<size_type>> _segments;
 };
 
 /**

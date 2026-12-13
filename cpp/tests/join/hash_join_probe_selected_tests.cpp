@@ -15,10 +15,12 @@
 #include <cudf/selection.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_uvector.hpp>
 
+#include <cuda/buffer>
 #include <cuda/stream_ref>
 
 #include <algorithm>
@@ -43,17 +45,18 @@ namespace {
 using maybe_index = std::optional<cudf::size_type>;
 
 template <typename T>
-rmm::device_uvector<T> to_device(std::vector<T> const& host)
+cuda::device_buffer<T> to_device(std::vector<T> const& host)
 {
-  auto dev = rmm::device_uvector<T>(host.size(), test_stream);
+  auto dev = cuda::device_buffer<T>(
+    test_stream, cudf::get_current_device_resource_ref(), host.size(), cuda::no_init);
   if (not host.empty()) {
     cudf::detail::cuda_memcpy_async<T>(
-      cudf::device_span<T>{dev}, cudf::host_span<T const>{host}, test_stream);
+      cudf::device_span<T>{dev.data(), dev.size()}, cudf::host_span<T const>{host}, test_stream);
   }
   return dev;
 }
 
-std::vector<cudf::size_type> to_host(rmm::device_uvector<cudf::size_type> const& dev)
+std::vector<cudf::size_type> to_host(cuda::device_buffer<cudf::size_type> const& dev)
 {
   auto host = std::vector<cudf::size_type>(dev.size());
   if (not host.empty()) {
@@ -72,10 +75,11 @@ std::unique_ptr<cudf::selection> explicit_selection(
   std::vector<cudf::size_type> const& host_map,
   std::vector<cudf::size_type> const& absent_rows = {})
 {
-  auto map      = to_device(host_map);
-  auto presence = rmm::device_uvector<cudf::bitmask_type>(0, test_stream);
+  auto map = to_device(host_map);
+  auto presence =
+    cuda::device_buffer<cudf::bitmask_type>(test_stream, cudf::get_current_device_resource_ref());
   if (not absent_rows.empty()) {
-    auto const num_rows = static_cast<cudf::bitmask_type>(host_map.size());
+    auto const num_rows = static_cast<cudf::size_type>(host_map.size());
     auto words = std::vector<cudf::bitmask_type>((num_rows + 31) / 32, ~cudf::bitmask_type{0});
     for (auto const row : absent_rows) {
       words[row / 32] &= ~(cudf::bitmask_type{1} << (row % 32));

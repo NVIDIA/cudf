@@ -179,12 +179,12 @@ class hash_join {
    * the result of performing an inner join between the selected rows of `left_keys` and the
    * build keys.
    */
-  [[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                          std::unique_ptr<rmm::device_uvector<size_type>>>
+  [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                          std::unique_ptr<cuda::device_buffer<size_type>>>
   probe_selected(cudf::table_view const& left_keys,
                  cudf::selection_view const& left_selection,
-                 cuda::stream_ref stream           = cudf::get_default_stream(),
-                 rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref()) const;
+                 cuda::stream_ref stream   = cudf::get_default_stream(),
+                 cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
 
   /**
    * Returns the row indices that can be used to construct the result of performing

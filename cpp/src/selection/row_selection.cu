@@ -10,10 +10,10 @@
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/selection.cuh>
 #include <cudf/detail/utilities/assert.cuh>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/cuda.hpp>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
-#include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/selection.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
@@ -22,6 +22,7 @@
 #include <rmm/exec_policy.hpp>
 
 #include <cuda/atomic>
+#include <cuda/buffer>
 #include <cuda/iterator>
 #include <thrust/binary_search.h>
 #include <thrust/copy.h>
@@ -36,6 +37,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -62,46 +64,47 @@ selection::selection(size_type offset, size_type stride, size_type num_rows) : _
   _views       = {_view};
 }
 
-selection::selection(rmm::device_uvector<size_type>&& map, bool sorted)
+selection::selection(cuda::device_buffer<size_type>&& map, bool sorted)
   : _num_rows{static_cast<size_type>(map.size())}, _map{std::move(map)}
 {
-  CUDF_EXPECTS(_map.size() <= static_cast<size_t>(std::numeric_limits<size_type>::max()),
+  CUDF_EXPECTS(_map->size() <= static_cast<size_t>(std::numeric_limits<size_type>::max()),
                "Explicit selection exceeds the size_type row count");
   _view.kind   = row_map_kind::EXPLICIT;
-  _view.map    = device_span<size_type const>(_map.data(), _map.size());
+  _view.map    = device_span<size_type const>(_map->data(), _map->size());
   _view.sorted = sorted;
   _views       = {_view};
 }
 
-selection::selection(rmm::device_uvector<size_type>&& map,
-                     rmm::device_uvector<bitmask_type>&& presence,
+selection::selection(cuda::device_buffer<size_type>&& map,
+                     cuda::device_buffer<bitmask_type>&& presence,
                      bool sorted)
   : _num_rows{static_cast<size_type>(map.size())},
     _map{std::move(map)},
     _presence{std::move(presence)}
 {
-  CUDF_EXPECTS(_map.size() <= static_cast<size_t>(std::numeric_limits<size_type>::max()),
+  CUDF_EXPECTS(_map->size() <= static_cast<size_t>(std::numeric_limits<size_type>::max()),
                "Explicit selection exceeds the size_type row count");
   CUDF_EXPECTS(
-    _presence.is_empty() || _presence.size() >= (static_cast<size_t>(_num_rows) + 31) / 32,
+    _presence->empty() || _presence->size() >= (static_cast<size_t>(_num_rows) + 31) / 32,
     "Presence bitmask does not cover the selection row count");
   _view.kind     = row_map_kind::EXPLICIT;
-  _view.map      = device_span<size_type const>(_map.data(), _map.size());
-  _view.presence = device_span<bitmask_type const>(_presence.data(), _presence.size());
+  _view.map      = device_span<size_type const>(_map->data(), _map->size());
+  _view.presence = device_span<bitmask_type const>(_presence->data(), _presence->size());
   _view.sorted   = sorted;
   _views         = {_view};
 }
 
-void selection::set_segments(rmm::device_uvector<size_type>&& segments)
+void selection::set_segments(cuda::device_buffer<size_type>&& segments)
 {
   _segments = std::move(segments);
 }
 
 selection_view selection::view() const
 {
-  return {_num_rows,
-          std::span<row_map_view const>(_views),
-          device_span<size_type const>(_segments.data(), _segments.size())};
+  auto segments_span = _segments.has_value()
+                         ? device_span<size_type const>(_segments->data(), _segments->size())
+                         : device_span<size_type const>{};
+  return {_num_rows, std::span<row_map_view const>(_views), segments_span};
 }
 
 selected_table::selected_table(std::vector<table_view>&& sources,
@@ -245,7 +248,7 @@ std::unique_ptr<selection> select_if(selection_view const& rows,
   auto const count = static_cast<size_type>(end - surviving.begin());
 
   auto const axis = rows.maps[0];
-  auto map_out    = rmm::device_uvector<size_type>(count, stream, out_mr);
+  auto map_out    = cuda::device_buffer<size_type>(stream, out_mr, count, cuda::no_init);
   if (count > 0) {
     thrust::transform(policy,
                       surviving.begin(),
@@ -257,16 +260,16 @@ std::unique_ptr<selection> select_if(selection_view const& rows,
                       });
   }
 
-  auto presence_out = rmm::device_uvector<bitmask_type>(0, stream, out_mr);
+  std::optional<cuda::device_buffer<bitmask_type>> presence_out;
   if (not axis.presence.empty() and count > 0) {
     auto const words = (static_cast<size_t>(count) + 31) / 32;
     presence_out =
-      cudf::detail::make_zeroed_device_uvector_async<bitmask_type>(words, stream, out_mr);
+      cudf::detail::make_zeroed_device_buffer_async<bitmask_type>(words, stream, out_mr);
     thrust::for_each(
       policy,
       counting,
       counting + count,
-      [axis, surviving_data = surviving.data(), presence_data = presence_out.data()] __device__(
+      [axis, surviving_data = surviving.data(), presence_data = presence_out->data()] __device__(
         size_type j) {
         auto const input_row = surviving_data[j];
         if (row_is_present(axis, input_row)) {
@@ -278,24 +281,27 @@ std::unique_ptr<selection> select_if(selection_view const& rows,
 
   // Preserve the run structure: prefix sums of the survival flags give the surviving
   // count at every original boundary, so empty runs stay empty in the output.
-  auto segments_out = rmm::device_uvector<size_type>(0, stream, out_mr);
+  std::optional<cuda::device_buffer<size_type>> segments_out;
   if (not rows.segments.empty()) {
     auto const num_runs = static_cast<size_type>(rows.segments.size()) - 1;
     auto prefix         = rmm::device_uvector<size_type>(num_rows + 1, stream, temp_mr);
     thrust::exclusive_scan(policy, flags.begin(), flags.end(), prefix.begin(), size_type{0});
     thrust::fill(policy, prefix.begin() + num_rows, prefix.begin() + num_rows + 1, count);
-    segments_out = rmm::device_uvector<size_type>(num_runs + 1, stream, out_mr);
+    segments_out = cuda::device_buffer<size_type>(stream, out_mr, num_runs + 1, cuda::no_init);
     thrust::transform(policy,
                       counting,
                       counting + (num_runs + 1),
-                      segments_out.begin(),
+                      segments_out->begin(),
                       [prefix_data = prefix.data(), segments = rows.segments] __device__(
                         size_type run) -> size_type { return prefix_data[segments[run]]; });
   }
 
-  auto result =
-    std::make_unique<selection>(std::move(map_out), std::move(presence_out), axis.sorted);
-  if (not segments_out.is_empty()) { result->set_segments(std::move(segments_out)); }
+  auto result = std::make_unique<selection>(std::move(map_out),
+                                            presence_out.has_value()
+                                              ? std::move(*presence_out)
+                                              : cuda::device_buffer<bitmask_type>{stream, out_mr},
+                                            axis.sorted);
+  if (segments_out.has_value()) { result->set_segments(std::move(*segments_out)); }
   return result;
 }
 
@@ -329,7 +335,7 @@ std::unique_ptr<selection> select_ranges(selection_view const& parent,
   }
 
   // Run starts double as the output segments; the trailing entry is the total.
-  auto run_starts = cudf::detail::make_zeroed_device_uvector_async<size_type>(
+  auto run_starts = cudf::detail::make_zeroed_device_buffer_async<size_type>(
     static_cast<size_t>(parent.num_rows) + 1, stream, out_mr);
   if (parent.num_rows > 0) {
     // The exclusive scan of the lengths IS the run-start array (start_i = sum of the
@@ -338,9 +344,12 @@ std::unique_ptr<selection> select_ranges(selection_view const& parent,
       policy, lengths.begin(), lengths.end(), run_starts.begin(), size_type{0});
   }
   auto const total = thrust::reduce(policy, lengths.begin(), lengths.end(), size_type{0});
-  run_starts.set_element(parent.num_rows, total, stream);
+  cudf::detail::cuda_memcpy_async<size_type>(
+    cudf::device_span<size_type>{run_starts.data() + parent.num_rows, 1},
+    cudf::host_span<size_type const>{&total, 1},
+    stream);
 
-  auto map = rmm::device_uvector<size_type>(total, stream, out_mr);
+  auto map = cuda::device_buffer<size_type>(stream, out_mr, total, cuda::no_init);
   if (total > 0) {
     auto const run_starts_data = run_starts.data();
     auto const offsets_data    = offsets.data();
@@ -364,132 +373,6 @@ std::unique_ptr<selection> select_ranges(selection_view const& parent,
   auto result = std::make_unique<selection>(std::move(map), /*sorted=*/true);
   result->set_segments(std::move(run_starts));
   return result;
-}
-
-std::unique_ptr<selection> compose(selection_view const& level2,
-                                   selection_view const& level1,
-                                   cuda::stream_ref stream,
-                                   cudf::memory_resources mr)
-{
-  validate_selection_view(level2);
-  validate_selection_view(level1);
-  CUDF_EXPECTS(level2.maps.size() == 1 and level1.maps.size() == 1,
-               "Multi-axis selections are not supported yet");
-
-  auto const out_mr   = mr.get_output_mr();
-  auto const temp_mr  = mr.get_temporary_mr();
-  auto const num_rows = level2.num_rows;
-  auto const& m2      = level2.maps[0];
-  auto const& m1      = level1.maps[0];
-
-  auto map = rmm::device_uvector<size_type>(num_rows, stream, out_mr);
-
-  // An EXPLICIT level may carry out-of-bounds entries even with an empty presence span;
-  // the kernel records such rows as absent, so the presence buffer must exist to hold them.
-  auto const need_presence = m2.kind == row_map_kind::EXPLICIT or m1.kind == row_map_kind::EXPLICIT;
-  auto presence            = rmm::device_uvector<bitmask_type>(0, stream, out_mr);
-  if (need_presence and num_rows > 0) {
-    presence = cudf::detail::make_zeroed_device_uvector_async<bitmask_type>(
-      (static_cast<size_t>(num_rows) + 31) / 32, stream, out_mr);
-  }
-
-  if (num_rows > 0) {
-    auto const config = grid_1d(num_rows, compose_threads_per_block);
-    compose_rows_kernel<<<config.num_blocks, config.num_threads_per_block, 0, stream.get()>>>(
-      m2, m1, level1.num_rows, map.data(), need_presence ? presence.data() : nullptr, num_rows);
-
-    if (need_presence) {
-      // Drop the presence buffer when no row was actually absent: an all-present chain must
-      // stay indistinguishable from a stock gather, whose output is non-nullable.
-      auto absent_count =
-        cudf::detail::make_zeroed_device_uvector_async<size_type>(1, stream, temp_mr);
-      auto const counting = cuda::counting_iterator<size_type>{0};
-      absent_count.set_element(
-        0,
-        thrust::transform_reduce(
-          rmm::exec_policy_nosync(stream, temp_mr),
-          counting,
-          counting + num_rows,
-          [presence_data = presence.data()] __device__(size_type i) -> size_type {
-            return ((presence_data[i / 32] >> (i % 32)) & bitmask_type{1}) == 0 ? size_type{1}
-                                                                                : size_type{0};
-          },
-          size_type{0},
-          thrust::plus<size_type>{}),
-        stream);
-      size_type host_absent{};
-      cudf::detail::cuda_memcpy_async<size_type>(
-        cudf::host_span<size_type>{&host_absent, 1},
-        cudf::device_span<size_type const>(absent_count.data(), 1),
-        stream);
-      cudf::detail::sync_stream(stream);
-      if (host_absent == 0) { presence = rmm::device_uvector<bitmask_type>(0, stream, out_mr); }
-    }
-  }
-
-  auto result =
-    std::make_unique<selection>(std::move(map), std::move(presence), m2.sorted and m1.sorted);
-
-  // The output rows are level2's rows, so its run structure carries over.
-  if (not level2.segments.empty()) {
-    auto segments = rmm::device_uvector<size_type>(level2.segments.size(), stream, out_mr);
-    thrust::copy(rmm::exec_policy_nosync(stream, temp_mr),
-                 level2.segments.begin(),
-                 level2.segments.end(),
-                 segments.begin());
-    result->set_segments(std::move(segments));
-  }
-  return result;
-}
-
-std::unique_ptr<table> gather(selected_table_view const& selected,
-                              cuda::stream_ref stream,
-                              cudf::memory_resources mr)
-{
-  auto const& rows = selected.rows;
-  validate_selection_view(rows);
-  CUDF_EXPECTS(rows.maps.size() == selected.sources.size(),
-               "One row-map axis per source is required");
-  for (auto const& binding : selected.columns) {
-    CUDF_EXPECTS(
-      binding.source >= 0 and binding.source < static_cast<size_type>(selected.sources.size()),
-      "Column binding source index out of range");
-    CUDF_EXPECTS(
-      binding.column >= 0 and binding.column < selected.sources[binding.source].num_columns(),
-      "Column binding column index out of range");
-  }
-
-  auto const temp_mr  = mr.get_temporary_mr();
-  auto const num_rows = rows.num_rows;
-  auto out            = std::vector<std::unique_ptr<column>>(selected.columns.size());
-
-  for (size_t s = 0; s < selected.sources.size(); ++s) {
-    auto positions = std::vector<size_type>{};
-    auto bound     = std::vector<column_view>{};
-    for (size_t b = 0; b < selected.columns.size(); ++b) {
-      if (selected.columns[b].source == static_cast<size_type>(s)) {
-        positions.push_back(static_cast<size_type>(b));
-        bound.push_back(selected.sources[s].column(selected.columns[b].column));
-      }
-    }
-    if (bound.empty()) { continue; }
-
-    // Out-of-bounds sentinel for absent rows under NULLIFY; never negative.
-    auto const absent_sentinel = selected.sources[s].num_rows();
-    auto map = resolve_rows(rows.maps[s], num_rows, absent_sentinel, stream, temp_mr);
-    // Absence is carried only by the presence bit, so an empty presence vector means every
-    // resolved entry is in-bounds and the output must keep stock-gather nullability (a
-    // nullable source still propagates its nulls under DONT_CHECK).
-    auto const bounds = rows.maps[s].presence.empty() ? out_of_bounds_policy::DONT_CHECK
-                                                      : out_of_bounds_policy::NULLIFY;
-    auto gathered =
-      gather(table_view{bound}, map.begin(), map.begin() + num_rows, bounds, stream, mr);
-    auto released = gathered->release();
-    for (size_t i = 0; i < positions.size(); ++i) {
-      out[positions[i]] = std::move(released[i]);
-    }
-  }
-  return std::make_unique<table>(std::move(out), num_rows);
 }
 
 }  // namespace detail

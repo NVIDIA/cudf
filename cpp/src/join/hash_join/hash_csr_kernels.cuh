@@ -460,14 +460,14 @@ hash_csr_retrieve(bool is_outer,
  * composes with downstream selection gathers. Every output row comes from a present selection
  * row with a nonzero match count, so resolution is always valid.
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 hash_csr_retrieve_selected(std::size_t output_size,
                            device_span<cuda::std::int64_t const> offsets,
                            device_span<size_type const> probe_groups,
                            row_map_view selection,
                            csr_ref csr,
                            cuda::stream_ref stream,
-                           rmm::device_async_resource_ref mr);
+                           cudf::memory_resources mr);
 
 }  // namespace cudf::detail

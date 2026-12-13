@@ -15,8 +15,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_buffer.hpp>
-
 #include <cuda/buffer>
 #include <cuda/std/cstdint>
 #include <cuda/stream>
@@ -98,12 +96,12 @@ class hash_join {
   /**
    * @copydoc cudf::hash_join::probe_selected
    */
-  [[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                          std::unique_ptr<rmm::device_uvector<size_type>>>
+  [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                          std::unique_ptr<cuda::device_buffer<size_type>>>
   join_retrieve_selected(cudf::table_view const& left_keys,
                          cudf::selection_view const& left_selection,
                          cuda::stream_ref stream,
-                         rmm::device_async_resource_ref mr) const;
+                         cudf::memory_resources mr) const;
 
   /**
    * @copydoc cudf::hash_join::left_join

@@ -7819,10 +7819,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 return spec
 
             # pandas 3.1 matches dtype instances exactly. Use its public
-            # matcher on empty columns containing only dtype metadata;
-            # the actual column values stay on the device.
-            metadata = {}
-            for position, (_, dtype) in enumerate(self._dtypes):
+            # matcher once per distinct dtype, leaving the data on device.
+            dtype_ids = {}
+            column_ids = []
+            native_ids = set()
+            for _, dtype in self._dtypes:
+                # Equal pandas dtypes can represent different cuDF types.
+                included = native_match(dtype, include_native)
                 if (
                     isinstance(dtype, CategoricalDtype)
                     and not exact_categories
@@ -7845,48 +7848,43 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         if cudf.get_option("mode.pandas_compatible")
                         else pd.ArrowDtype(cudf_dtype_to_pa_type(dtype))
                     )
-                metadata[position] = pd.Series([], dtype=dtype)
-            meta_frame = pd.DataFrame(metadata)
+                key = (dtype, included)
+                dtype_id = dtype_ids.setdefault(key, len(dtype_ids))
+                column_ids.append(dtype_id)
+                if included:
+                    native_ids.add(dtype_id)
+            meta_frame = pd.DataFrame(
+                {
+                    i: pd.Series([], dtype=dtype)
+                    for (dtype, _), i in dtype_ids.items()
+                }
+            )
             include = [pandas_spec(spec) for spec in include]
             exclude = [pandas_spec(spec) for spec in exclude]
             if not include and include_native:
-                # With only native selectors in include, apply any
-                # pandas exclusions just to the selected columns.
-                positions = [
-                    i
-                    for i, (_, dt) in enumerate(self._dtypes)
-                    if native_match(dt, include_native)
-                ]
-                if exclude:
-                    positions = (
-                        meta_frame[positions]
-                        .select_dtypes(exclude=exclude)
-                        .columns
-                    )
+                selected = set()
             elif include or exclude or not exclude_native:
-                positions = meta_frame.select_dtypes(
-                    include=include, exclude=exclude
-                ).columns
-                if include_native:
-                    extra = [
-                        i
-                        for i, (_, dt) in enumerate(self._dtypes)
-                        if native_match(dt, include_native)
-                    ]
-                    if exclude:
-                        extra = (
-                            meta_frame[extra]
-                            .select_dtypes(exclude=exclude)
-                            .columns
-                        )
-                    positions = positions.union(extra, sort=False)
+                selected = set(
+                    meta_frame.select_dtypes(
+                        include=include, exclude=exclude
+                    ).columns
+                )
             else:
-                positions = meta_frame.columns
-            selected = set(positions)
+                selected = set(meta_frame.columns)
+
+            if include_native and exclude:
+                selected.update(
+                    meta_frame[list(native_ids)]
+                    .select_dtypes(exclude=exclude)
+                    .columns
+                )
+            else:
+                selected.update(native_ids)
             positions = [
                 i
                 for i, (_, dt) in enumerate(self._dtypes)
-                if i in selected and not native_match(dt, exclude_native)
+                if column_ids[i] in selected
+                and not native_match(dt, exclude_native)
             ]
             result = self.iloc[:, positions]
             if not positions and self._data.rangeindex:
@@ -7939,8 +7937,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 return (entry,)
             dtype = pandas_dtype(entry)
             if (
-                not PANDAS_GE_31
-                and isinstance(dtype, np.dtype)
+                isinstance(dtype, np.dtype)
                 and dtype.kind in "mM"
                 and np.datetime_data(dtype)[0] not in {"generic", "ns"}
             ):

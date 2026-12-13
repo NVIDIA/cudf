@@ -1011,7 +1011,7 @@ class DatetimeColumn(TemporalBaseColumn):
         )
         is_arrow = isinstance(self.dtype, pd.ArrowDtype)
         dtype = get_compatible_timezone(pd.DatetimeTZDtype(self.time_unit, tz))
-        tzname = str(dtype.tz)
+        tzname = dtype.tz.key
         ambiguous_col, nonexistent_col = self._find_ambiguous_and_nonexistent(
             tzname
         )
@@ -1041,6 +1041,13 @@ class DatetimeColumn(TemporalBaseColumn):
         # Avoid re-computing local times from UTC times
         result._local_time = localized
         return result
+
+    def _with_timezone(self, dtype: pd.DatetimeTZDtype) -> DatetimeTZColumn:
+        """Attach a time zone to ticks that are already expressed in UTC."""
+        with self.access(mode="read", scope="internal"):
+            return cast(
+                "DatetimeTZColumn", ColumnBase.create(self.plc_column, dtype)
+            )
 
     def tz_convert(self, tz: str | None) -> DatetimeColumn:
         raise TypeError(
@@ -1162,7 +1169,8 @@ class DatetimeTZColumn(DatetimeColumn):
         self, dtype: pd.ArrowDtype | pd.DatetimeTZDtype
     ) -> DatetimeColumn:
         if isinstance(dtype, pd.DatetimeTZDtype):
-            dtype = get_compatible_timezone(dtype)
+            if self.tz != dtype.tz:
+                dtype = get_compatible_timezone(dtype)
             if dtype.unit != self.time_unit:
                 casted_plc = (
                     super()

@@ -1708,7 +1708,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/period/test_join.py::TestJoin::test_join_self[left]": "TODO: Add a reason for failure",
     "tests/indexes/period/test_join.py::TestJoin::test_join_self[outer]": "TODO: Add a reason for failure",
     "tests/indexes/period/test_join.py::TestJoin::test_join_self[right]": "TODO: Add a reason for failure",
-    "tests/indexes/period/test_partial_slicing.py::TestPeriodIndex::test_range_slice_outofbounds[date_range]": "AssertionError: (<Day>, None)",
     "tests/indexes/ranges/test_indexing.py::TestGetIndexer::test_get_indexer_limit": "AssertionError: numpy array are different",
     "tests/indexes/ranges/test_indexing.py::TestGetIndexer::test_get_indexer_missing_value_casting_string_dtype": "AssertionError: numpy array are different",
     "tests/indexes/ranges/test_join.py::TestJoin::test_join_self[inner]": "TODO: Add a reason for failure",

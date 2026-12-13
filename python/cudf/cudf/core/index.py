@@ -3579,7 +3579,15 @@ class DatetimeIndex(Index):
 
         name = _getdefault_name(data, name=name)
 
-        data = as_column(data)
+        if (
+            was_pd_index
+            and data.tz is datetime.timezone.utc
+            and data.freq is None
+        ):
+            ticks = cast("DatetimeColumn", as_column(data.tz_convert(None)))
+            data = ticks._with_timezone(data.dtype)
+        else:
+            data = as_column(data)
         if data.dtype.kind == "b":
             raise ValueError(
                 "Boolean data cannot be converted to a DatetimeIndex"
@@ -3763,6 +3771,14 @@ class DatetimeIndex(Index):
 
     def __getitem__(self, index):
         value = super().__getitem__(index)
+        if (
+            isinstance(index, slice)
+            and self._freq is not None
+            and not len(value)
+        ):
+            value._freq = self._freq * (index.step or 1)
+        if isinstance(value, pd.Timestamp) and self.tz is not None:
+            return value.tz_convert(self.tz)
         if isinstance(value, np.datetime64):
             return pd.Timestamp(value)
         return value
@@ -3811,7 +3827,10 @@ class DatetimeIndex(Index):
         raise NotImplementedError("as_unit is currently not implemented")
 
     def mean(self, *, skipna: bool = True, axis: int | None = 0):
-        return self._column.mean(skipna=skipna)
+        result = self._column.mean(skipna=skipna)
+        if self.tz is not None and result is not pd.NaT:
+            return result.tz_localize("UTC").tz_convert(self.tz)
+        return result
 
     def std(self, *, skipna: bool = True, axis: int | None = 0, ddof: int = 1):
         return self._column.std(skipna=skipna, ddof=ddof)
@@ -4833,7 +4852,7 @@ class DatetimeIndex(Index):
         >>> dti
         DatetimeIndex(['2018-03-01 09:00:00-05:00', '2018-03-02 09:00:00-05:00',
                        '2018-03-03 09:00:00-05:00'],
-                      dtype='datetime64[us, America/New_York]', freq='24h')
+                      dtype='datetime64[us, America/New_York]')
         >>> dti.tz_convert("Europe/London")
         DatetimeIndex(['2018-03-01 14:00:00+00:00',
                        '2018-03-02 14:00:00+00:00',

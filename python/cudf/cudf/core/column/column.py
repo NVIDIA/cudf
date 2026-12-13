@@ -462,7 +462,10 @@ def _wrap_and_validate(col: plc.Column, dtype: DtypeObj) -> plc.Column:
             plc.TypeId.TIMESTAMP_NANOSECONDS,
         }
         if isinstance(dtype, pd.DatetimeTZDtype):
-            if dtype != get_compatible_timezone(dtype):
+            if (
+                dtype.tz is not datetime.timezone.utc
+                and dtype != get_compatible_timezone(dtype)
+            ):
                 raise ValueError(
                     f"DatetimeTZDtype {dtype} has a non-zoneinfo timezone. "
                     "Normalize with get_compatible_timezone before calling "
@@ -2350,6 +2353,11 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         elif len(self) == 0:
             if isinstance(dtype, np.dtype) and dtype.kind == "U":
                 dtype = np.dtype("object")
+            elif (
+                isinstance(dtype, pd.DatetimeTZDtype)
+                and getattr(self.dtype, "tz", None) != dtype.tz
+            ):
+                dtype = get_compatible_timezone(dtype)
             result = (
                 self if self.dtype == dtype else column_empty(0, dtype=dtype)
             )

@@ -1140,9 +1140,11 @@ def date_range(
             dtype
         )
 
-    return DatetimeIndex._from_column(res, name=name, freq=freq).tz_localize(
-        tz
-    )
+    # A generated range has an explicit frequency. Localizing an existing
+    # DatetimeIndex may instead discard its frequency at a DST transition.
+    if tz is not None:
+        res = cast("DatetimeColumn", res).tz_localize(tz)
+    return DatetimeIndex._from_column(res, name=name, freq=freq)
 
 
 def _has_fixed_frequency(freq: DateOffset) -> bool:

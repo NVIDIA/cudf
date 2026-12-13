@@ -9665,12 +9665,15 @@ def _align_indices(lhs, rhs):
     if mixed_zones:
         # A mixed-zone outer join sorts UTC instants and matches repeated
         # labels even when the two axes started in the same order.
-        lhs = DataFrame._from_data(
-            lhs._data, index=lhs.index.tz_convert("UTC")
-        )
-        rhs = DataFrame._from_data(
-            rhs._data, index=rhs.index.tz_convert("UTC")
-        )
+        def in_utc(frame):
+            source = frame.index._column
+            dtype = pd.DatetimeTZDtype(source.time_unit, "UTC")
+            index = DatetimeIndex._from_column(
+                source._with_timezone(dtype), name=frame.index.name
+            )
+            return DataFrame._from_data(frame._data, index=index)
+
+        lhs, rhs = in_utc(lhs), in_utc(rhs)
     lhs_out, rhs_out = lhs, rhs
     same = lhs.index.equals(rhs.index)
     if mixed_zones:

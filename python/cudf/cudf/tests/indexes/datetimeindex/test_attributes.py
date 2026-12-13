@@ -316,3 +316,5 @@ def test_utc_dtype_identity_preserved_in_pandas_mode():
     with cudf.option_context("mode.pandas_compatible", True):
         actual = cudf.DatetimeIndex(source)
         assert actual.dtype.tz is source.dtype.tz
+        assert actual[0].tz is source[0].tz
+        assert actual.mean() == source.mean()

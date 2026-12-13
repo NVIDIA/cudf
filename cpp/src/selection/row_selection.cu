@@ -598,25 +598,29 @@ void advance_join_chain(join_chain& chain,
   auto const positions_axis =
     output.positions_identity
       ? row_map_view{row_map_kind::IDENTITY, 0, 1, {}, {}, false}
-      : row_map_view{
-          row_map_kind::EXPLICIT,
-          0,
-          1,
-          device_span<size_type const>(output.positions->data(), output.positions->size()),
-          output.positions_presence
-            ? device_span<bitmask_type const>(output.positions_presence->data(),
-                                              output.positions_presence->size())
-            : device_span<bitmask_type const>{},
-          false};
+      : row_map_view{row_map_kind::EXPLICIT,
+                     0,
+                     1,
+                     // A zero-row non-identity output has no buffer; the span is empty and no
+                     // output row exists to resolve.
+                     output.positions ? device_span<size_type const>(output.positions->data(),
+                                                                     output.positions->size())
+                                      : device_span<size_type const>{},
+                     output.positions_presence
+                       ? device_span<bitmask_type const>(output.positions_presence->data(),
+                                                         output.positions_presence->size())
+                       : device_span<bitmask_type const>{},
+                     false};
 
   auto const num_rows = output.num_rows;
   if (chain._num_rows == 0) {
     // Fresh chain: the positions map becomes the fact axis (output rows -> fact source
-    // rows). An identity positions map leaves the fact axis IDENTITY and must cover no
-    // rows, or the chain state would claim output rows that resolve nothing.
-    CUDF_EXPECTS(not output.positions_identity or num_rows == 0,
-                 "An identity output cannot seed a chain (it resolves no fact rows)");
-    if (not output.positions_identity) {
+    // rows). An identity positions map keeps the fact axis IDENTITY over num_rows.
+    if (output.positions_identity) {
+      chain._num_rows      = num_rows;
+      chain._fact_identity = true;
+      chain._views.push_back(row_map_view{row_map_kind::IDENTITY, 0, 1, {}, {}, false});
+    } else {
       chain._maps.insert(chain._maps.begin(), std::move(*output.positions));
       chain._presences.insert(
         chain._presences.begin(),
@@ -628,8 +632,25 @@ void advance_join_chain(join_chain& chain,
   } else if (not output.positions_identity) {
     // The link reshapes the output row space: reindex every accumulated axis by the new
     // positions map, conjoining absence. An IDENTITY fact axis reindexed by `positions`
-    // IS `positions` itself, so it adopts the buffer instead of launching a kernel.
+    // IS `positions` itself, so it adopts the buffer; the dim axes must still be reindexed
+    // into the output row space.
     if (chain._fact_identity) {
+      // An identity fact has no map buffer, so every _maps entry is a dim axis and all of
+      // them must move into the new output row space.
+      for (size_t i = 0; i < chain._maps.size(); ++i) {
+        auto const view = row_map_view{
+          row_map_kind::EXPLICIT,
+          0,
+          1,
+          device_span<size_type const>(chain._maps[i]->data(), chain._maps[i]->size()),
+          chain._presences[i] ? device_span<bitmask_type const>(chain._presences[i]->data(),
+                                                                chain._presences[i]->size())
+                              : device_span<bitmask_type const>{},
+          false};
+        auto reindexed = reindex_axis(view, chain._num_rows, positions_axis, num_rows, stream, mr);
+        chain._maps[i] = std::move(reindexed.map);
+        chain._presences[i] = std::move(reindexed.presence);
+      }
       chain._maps.insert(chain._maps.begin(), std::move(*output.positions));
       chain._presences.insert(
         chain._presences.begin(),
@@ -717,7 +738,14 @@ join_chain::join_chain(selection_view const& initial_fact,
   CUDF_EXPECTS(initial_fact.num_rows > 0, "A chain seed selection must be non-empty");
 
   auto const& axis = initial_fact.maps.front();
-  if (axis.kind == row_map_kind::IDENTITY) { return; }  // Identity seed = default chain.
+  if (axis.kind == row_map_kind::IDENTITY) {
+    // Identity seed: no map buffer to clone; the fact axis is the identity over the seed's
+    // row count and carries the seed's presence.
+    _num_rows      = initial_fact.num_rows;
+    _fact_identity = true;
+    _views.push_back(row_map_view{row_map_kind::IDENTITY, 0, 1, {}, {}, false});
+    return;
+  }
 
   // Clone the axis into owning buffers: the caller's selection may die after construction.
   auto map = cuda::device_buffer<size_type>(

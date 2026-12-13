@@ -175,7 +175,8 @@ void launch_chain_left_dup(cuda::std::int64_t output_size,
 // Left-outer chain link, 1:1 fast path: one output row per selection row in selection order;
 // the right map carries the row's single match, or a sentinel with a clear presence bit when
 // unmatched. Positions is the identity over the selection rows, so the caller omits the
-// buffer (out_positions == nullptr) and the chain's fact axis stays IDENTITY.
+// buffer (out_positions == nullptr) and the chain's fact axis stays IDENTITY. When every row
+// matched, right_map_presence is null (all present) and no presence bit is written.
 CUDF_KERNEL void chain_left_kernel(size_type num_probe_rows,
                                    size_type const* probe_groups,
                                    size_type const* match_counts,
@@ -193,7 +194,9 @@ CUDF_KERNEL void chain_left_kernel(size_type num_probe_rows,
       continue;
     }
     out_right_map[index] = csr.values[csr.begin(probe_groups[index])];
-    atomicOr(right_map_presence + index / 32, bitmask_type{1} << (index % 32));
+    if (right_map_presence != nullptr) {
+      atomicOr(right_map_presence + index / 32, bitmask_type{1} << (index % 32));
+    }
   }
 }
 
@@ -544,15 +547,27 @@ selected_join_output hash_join<Hasher>::left_join_selected_impl(
   if (left_selection.num_rows == 0) { return make_chain_output(stream, mr, 0); }
   if (_is_empty) {
     // An empty build matches nothing: one unmatched output row per PRESENT selection row,
-    // all unmatched. The positions axis is identity and the right map is absent everywhere;
-    // absent selection positions emit nothing (they are not chain rows).
-    auto const selection_axis = left_selection.maps.front();
-    auto const present_rows =
-      static_cast<std::size_t>(left_selection.num_rows) -
-      static_cast<std::size_t>(count_absent_selection_rows(left_selection, stream, mr));
-    auto result = make_chain_output(stream, mr, present_rows);
-    result.positions.reset();
-    result.positions_identity = true;
+    // all unmatched, and the right map is absent everywhere. With no absent selection rows
+    // the output rows ARE the selection rows, so positions stays the identity (zero-copy
+    // fast path); with absent rows compacted out, positions carries the explicit PRESENT
+    // selection positions so the fact axis resolves output rows to source rows.
+    auto const absent_rows = count_absent_selection_rows(left_selection, stream, mr);
+    auto result            = make_chain_output(stream, mr, left_selection.num_rows - absent_rows);
+    if (absent_rows == 0) {
+      result.positions.reset();
+      result.positions_identity = true;
+    } else if (result.num_rows != 0) {
+      auto const selection_axis = left_selection.maps.front();
+      cudf::detail::copy_if_async(
+        cuda::counting_iterator<size_type>{0},
+        cuda::counting_iterator<size_type>{left_selection.num_rows},
+        result.positions->begin(),
+        cuda::proclaim_return_type<bool>([selection_axis] __device__(size_type row) {
+          return row_is_present(selection_axis, row);
+        }),
+        stream,
+        mr.as_temporary());
+    }
     thrust::fill_n(cudf::detail::exec_policy_nosync(stream, mr.as_temporary()),
                    result.right_map->begin(),
                    result.right_map->size(),
@@ -576,41 +591,54 @@ selected_join_output hash_join<Hasher>::left_join_selected_impl(
     /*matched_groups=*/nullptr,
     /*matched_build_rows=*/nullptr);
 
-  // 1:1 fast path: every selection row is present and matched exactly one build row, so
-  // the output is one row per selection row in selection order and positions is the
-  // identity — omit the positions buffer entirely so the chain's fact axis stays IDENTITY.
-  // join_size == num_rows alone is not enough (one duplicate and one miss cancel); the max
-  // count of 1 pins every row to exactly one match, which also implies no absent rows.
+  // 1:0-or-1 fast path: every selection row is PRESENT and matched at most one build row, so
+  // every selection row emits exactly one output row (its match, or an unmatched sentinel)
+  // in selection order — the fact axis is preserved over the selection rows (LeftOuter
+  // algebra), so positions stays the identity and the buffer is omitted. A duplicate match
+  // (max_count > 1) or an absent selection row falls through to the general path; when no
+  // row missed (join_size == num_rows), the right map is all-present and carries no
+  // presence buffer at all.
   auto const max_count = thrust::reduce(cudf::detail::exec_policy_nosync(stream, mr.as_temporary()),
                                         match_counts.begin(),
                                         match_counts.end(),
                                         size_type{0},
                                         thrust::maximum<size_type>{});
   auto const one_to_one =
-    join_size == static_cast<std::size_t>(left_selection.num_rows) and max_count == size_type{1};
+    max_count <= size_type{1} and count_absent_selection_rows(left_selection, stream, mr) == 0;
   if (one_to_one) {
     auto result     = make_chain_output(stream, mr, left_selection.num_rows);
     result.num_rows = left_selection.num_rows;
     result.positions.reset();
     result.positions_identity = true;
-    auto presence             = cudf::detail::make_zeroed_device_buffer_async<bitmask_type>(
-      presence_words(result.num_rows), stream, mr);
-    auto const left_config = cudf::detail::grid_1d{result.num_rows, hash_csr_block_size};
-    chain_left_kernel<<<left_config.num_blocks, hash_csr_block_size, 0, stream.get()>>>(
-      result.num_rows,
-      probe_groups.data(),
-      match_counts.data(),
-      _impl->csr(),
-      /*out_positions=*/nullptr,
-      result.right_map->data(),
-      presence.data());
-    CUDF_CUDA_TRY(cudaGetLastError());
-    result.right_map_presence = std::make_unique<cuda::device_buffer<bitmask_type>>(
-      stream, mr.get_output_mr(), presence.size(), cuda::no_init);
-    CUDF_CUDA_TRY(cudf::detail::memcpy_async(result.right_map_presence->data(),
-                                             presence.data(),
-                                             presence.size() * sizeof(bitmask_type),
-                                             stream.get()));
+    if (join_size < static_cast<std::size_t>(left_selection.num_rows)) {
+      result.right_map_presence = std::make_unique<cuda::device_buffer<bitmask_type>>(
+        stream, mr.get_output_mr(), presence_words(result.num_rows), cuda::no_init);
+      CUDF_CUDA_TRY(cudaMemsetAsync(result.right_map_presence->data(),
+                                    0,
+                                    result.right_map_presence->size() * sizeof(bitmask_type),
+                                    stream.get()));
+      auto const left_config = cudf::detail::grid_1d{result.num_rows, hash_csr_block_size};
+      chain_left_kernel<<<left_config.num_blocks, hash_csr_block_size, 0, stream.get()>>>(
+        result.num_rows,
+        probe_groups.data(),
+        match_counts.data(),
+        _impl->csr(),
+        /*out_positions=*/nullptr,
+        result.right_map->data(),
+        result.right_map_presence->data());
+      CUDF_CUDA_TRY(cudaGetLastError());
+    } else {
+      auto const left_config = cudf::detail::grid_1d{result.num_rows, hash_csr_block_size};
+      chain_left_kernel<<<left_config.num_blocks, hash_csr_block_size, 0, stream.get()>>>(
+        result.num_rows,
+        probe_groups.data(),
+        match_counts.data(),
+        _impl->csr(),
+        /*out_positions=*/nullptr,
+        result.right_map->data(),
+        /*right_map_presence=*/nullptr);
+      CUDF_CUDA_TRY(cudaGetLastError());
+    }
     return result;
   }
 
@@ -831,14 +859,27 @@ selected_join_output hash_join<Hasher>::full_join_selected_impl(
     return result;
   }
   if (_is_empty) {
-    // No build rows: one unmatched-selection row per PRESENT selection row (positions
-    // identity); absent selection positions emit nothing (they are not chain rows).
-    auto const present_rows =
-      static_cast<std::size_t>(left_selection.num_rows) -
-      static_cast<std::size_t>(count_absent_selection_rows(left_selection, stream, mr));
-    auto result = make_chain_output(stream, mr, present_rows);
-    result.positions.reset();
-    result.positions_identity = true;
+    // No build rows: one unmatched-selection row per PRESENT selection row and the right
+    // map is absent everywhere. With no absent selection rows the output rows ARE the
+    // selection rows, so positions stays the identity (zero-copy fast path); with absent
+    // rows compacted out, positions carries the explicit PRESENT selection positions.
+    auto const absent_rows = count_absent_selection_rows(left_selection, stream, mr);
+    auto result            = make_chain_output(stream, mr, left_selection.num_rows - absent_rows);
+    if (absent_rows == 0) {
+      result.positions.reset();
+      result.positions_identity = true;
+    } else if (result.num_rows != 0) {
+      auto const selection_axis = left_selection.maps.front();
+      cudf::detail::copy_if_async(
+        cuda::counting_iterator<size_type>{0},
+        cuda::counting_iterator<size_type>{left_selection.num_rows},
+        result.positions->begin(),
+        cuda::proclaim_return_type<bool>([selection_axis] __device__(size_type row) {
+          return row_is_present(selection_axis, row);
+        }),
+        stream,
+        mr.as_temporary());
+    }
     thrust::fill_n(cudf::detail::exec_policy_nosync(stream, mr.as_temporary()),
                    result.right_map->begin(),
                    result.right_map->size(),
@@ -972,8 +1013,9 @@ selected_join_output hash_join<Hasher>::full_join_selected_impl(
   // rows and the build tail all carry real build rows. Guard the tail launch: when every
   // build row matched, the tail is empty and grid_1d{0} would throw.
   auto const absent_selection =
-    (static_cast<std::size_t>(left_selection.num_rows) -
-     static_cast<std::size_t>(count_matched_rows(match_counts, stream, mr)));
+    static_cast<std::size_t>(left_selection.num_rows) -
+    static_cast<std::size_t>(count_absent_selection_rows(left_selection, stream, mr)) -
+    static_cast<std::size_t>(count_matched_rows(match_counts, stream, mr));
   if (absent_selection != 0) {
     result.right_map_presence = std::make_unique<cuda::device_buffer<bitmask_type>>(
       stream, out_mr, presence_words(result.num_rows), cuda::no_init);
@@ -981,6 +1023,17 @@ selected_join_output hash_join<Hasher>::full_join_selected_impl(
                                              matched_presence.data(),
                                              matched_presence.size() * sizeof(bitmask_type),
                                              stream.get()));
+    // The head copies only the full_size words; the tail words behind the build tail must
+    // be zeroed before chain_mark_head_kernel OR-marks into them (uninitialized RMW).
+    auto const tail_words =
+      presence_words(result.num_rows) - presence_words(static_cast<size_type>(full_size));
+    if (tail_words != 0) {
+      thrust::fill_n(
+        cudf::detail::exec_policy_nosync(stream, temp_mr),
+        result.right_map_presence->begin() + presence_words(static_cast<size_type>(full_size)),
+        tail_words,
+        bitmask_type{0});
+    }
     auto const tail_rows = static_cast<size_type>(result.num_rows - full_size);
     if (tail_rows != 0) {
       auto const tail_config = cudf::detail::grid_1d{tail_rows, hash_csr_block_size};

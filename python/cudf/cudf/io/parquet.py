@@ -1614,22 +1614,38 @@ def _read_parquet(
                 use_pandas_metadata=True,
                 **kwargs,
             )
+        schema = table.schema
+        time_fields = [
+            (i, field)
+            for i, field in enumerate(schema)
+            if pa.types.is_time(field.type)
+        ]
+        # set_column copies every field reference. With many TIME fields,
+        # materializing the Python lists once is cheaper than repeated copies.
+        batch_conversion = len(time_fields) > 32
+        if batch_conversion:
+            fields = list(schema)
+            arrays = table.columns
         duration_types = {}
-        for i, field in enumerate(table.schema):
-            if pa.types.is_time(field.type):
-                # The native Parquet reader represents TIME as a duration.
-                # Convert the stored ticks before pandas boxes them as
-                # datetime.time, which cannot represent days or nanoseconds.
-                ticks = table.column(i)
-                if pa.types.is_time32(field.type):
-                    ticks = ticks.cast(pa.int32())
-                duration = pa.duration(field.type.unit)
-                table = table.set_column(
-                    i,
-                    field.with_type(duration),
-                    ticks.cast(pa.int64()).cast(duration),
-                )
-                duration_types[field.name] = duration
+        for i, field in time_fields:
+            # Convert the ticks before pandas boxes them as datetime.time,
+            # which cannot represent days or nanoseconds.
+            ticks = table.column(i)
+            if pa.types.is_time32(field.type):
+                ticks = ticks.cast(pa.int32())
+            duration = pa.duration(field.type.unit)
+            values = ticks.cast(pa.int64()).cast(duration)
+            duration_types[field.name] = duration
+            field = field.with_type(duration)
+            if batch_conversion:
+                fields[i] = field
+                arrays[i] = values
+            else:
+                table = table.set_column(i, field, values)
+        if batch_conversion:
+            table = pa.Table.from_arrays(
+                arrays, schema=pa.schema(fields)
+            ).replace_schema_metadata(schema.metadata)
 
         metadata = table.schema.metadata or {}
         if duration_types and b"pandas" in metadata:

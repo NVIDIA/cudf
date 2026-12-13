@@ -7561,6 +7561,15 @@ def _drop_rows_by_labels(
         # but we need to preserve the type of
         # index being returned, Hence this type-cast.
         res.index = res.index.astype(orig_index_type)
+        if (
+            isinstance(obj.index, cudf.DatetimeIndex)
+            and obj.index.freq is not None
+            and (
+                res.index.equals(obj.index[: len(res)])
+                or res.index.equals(obj.index[len(obj) - len(res) :])
+            )
+        ):
+            res.index._freq = obj.index.freq
         res._attrs = obj.attrs
         return res
 

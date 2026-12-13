@@ -10,6 +10,17 @@ from cudf.testing import assert_eq
 from cudf.testing._utils import assert_exceptions_equal, ignore_inplace_warning
 
 
+@pytest.mark.parametrize("removed", [slice(3), slice(3, None), slice(1, 3)])
+def test_drop_datetime_labels_frequency(removed):
+    index = pd.date_range("2024-01-01", periods=6, freq="h", tz="US/Eastern")
+    series = pd.Series(range(6), index=index)
+    actual = cudf.from_pandas(series)
+    actual = actual.drop(actual.index[removed])
+    expected = series.drop(index[removed])
+    assert actual.index.freq == expected.index.freq
+    assert_eq(actual, expected)
+
+
 @ignore_inplace_warning("Series.drop")
 @pytest.mark.parametrize(
     "ps",

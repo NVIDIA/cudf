@@ -4565,7 +4565,15 @@ class DatetimeIndex(Index):
             # Keep the declared frequency when pandas validates it. Several
             # offsets can describe the same dates (e.g. 144h and 6D).
             try:
-                result.freq = _validate_freq(self._freq)
+                freq = _validate_freq(self._freq)
+                if (
+                    isinstance(freq, pd.offsets.Week)
+                    and freq.weekday is None
+                    and len(result)
+                ):
+                    # A relative week has no anchor until applied to dates.
+                    freq = pd.offsets.Week(freq.n, weekday=result[0].weekday())
+                result.freq = freq
             except (TypeError, ValueError):
                 if len(result) >= 3:
                     result.freq = (

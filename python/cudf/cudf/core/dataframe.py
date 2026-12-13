@@ -873,6 +873,8 @@ def _array_to_column_accessor(
     data: np.ndarray | cupy.ndarray,
     columns: pd.Index | None,
     nan_as_null: bool,
+    *,
+    dtype: Dtype | None = None,
 ) -> ColumnAccessor:
     """Convert a 1D or 2D numpy or cupy array to a ColumnAccessor for DataFrame.__init__"""
     if data.ndim not in {1, 2}:
@@ -893,7 +895,11 @@ def _array_to_column_accessor(
         columns_labels = pd.RangeIndex(data.shape[1])
     ca = ColumnAccessor(
         {
-            column_label: as_column(data[:, i], nan_as_null=nan_as_null)
+            column_label: as_column(
+                data[:, i],
+                nan_as_null=nan_as_null,
+                dtype=cudf.dtype(dtype) if dtype is not None else None,
+            )
             for column_label, i in zip(
                 columns_labels, range(data.shape[1]), strict=True
             )
@@ -1173,6 +1179,23 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if isinstance(data, Iterator) and not is_scalar(data):
             data = list(data)
 
+        if (
+            isinstance(data, pd.Series)
+            and data.name is not None
+            and columns is not None
+            and not columns.isin([data.name]).any()
+            and get_option("mode.pandas_compatible")
+        ):
+            # The named Series contributes no values. Import only the requested
+            # axes and empty columns, preserving pandas' dtype for missing data.
+            data = pd.DataFrame(
+                data,
+                index=None if index is None else index.to_pandas(),
+                columns=columns,
+                dtype=dtype,
+            )
+            index = columns = None
+
         second_index = None
         second_columns = None
         attrs = None
@@ -1181,15 +1204,32 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             attrs = deepcopy(data.attrs)
             allows_duplicate_labels = data.flags.allows_duplicate_labels
             if isinstance(data, pd.DataFrame):
-                cols = {
-                    # Pass the Series (not ``col_value.array``) so that
-                    # ``as_column`` sees the column's explicit dtype. For an
-                    # object-dtype string column with nulls this preserves
-                    # ``object`` rather than inferring ``str`` in
-                    # pandas-compatible mode, matching ``cudf.Series(col)``.
-                    i: as_column(col_value, nan_as_null=nan_as_null)
-                    for i, (_, col_value) in enumerate(data.items())
-                }
+                if columns is not None:
+                    data = data.reindex(columns=columns)
+                if (
+                    index is not None
+                    and get_option("mode.pandas_compatible")
+                    and any(
+                        isinstance(dt, np.dtype) and not dt.isnative
+                        for dt in data.dtypes
+                    )
+                ):
+                    # pandas aligns host rows before casting non-native buffers.
+                    data = data.reindex(index=index.to_pandas())
+                    index = None
+                cols = {}
+                for i, (_, col_value) in enumerate(data.items()):
+                    if (
+                        isinstance(col_value.dtype, np.dtype)
+                        and not col_value.dtype.isnative
+                    ):
+                        cols[i] = Series(
+                            col_value, dtype=dtype, nan_as_null=nan_as_null
+                        )._column
+                    else:
+                        # Passing the Series retains explicit object dtype for
+                        # string columns with nulls in pandas-compatible mode.
+                        cols[i] = as_column(col_value, nan_as_null=nan_as_null)
                 new_idx = from_pandas(data.index, nan_as_null=nan_as_null)
                 df = type(self)._from_data(cols, new_idx)
                 # Checks duplicate columns and sets column metadata
@@ -1200,7 +1240,17 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             second_columns = columns
         elif isinstance(data, (Series, pd.Series)):
             if isinstance(data, pd.Series):
-                data = Series(data, nan_as_null=nan_as_null)
+                if (
+                    data.name is None
+                    and index is not None
+                    and dtype is not None
+                    and get_option("mode.pandas_compatible")
+                ):
+                    # pandas selects rows before casting an unnamed Series.
+                    # Named Series use its dict-of-columns constructor instead.
+                    data = data.reindex(index=index.to_pandas())
+                    index = None
+                data = Series(data, dtype=dtype, nan_as_null=nan_as_null)
             index, second_index = data.index, index
             # Series.name is not None and Series.name in columns
             #   -> align
@@ -1310,7 +1360,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             arr_interface = data.__array_interface__
             if len(arr_interface["descr"]) == 1:
                 col_accessor = _array_to_column_accessor(
-                    np.asarray(data, order="F"), columns, nan_as_null
+                    np.asarray(data, order="F"),
+                    columns,
+                    nan_as_null,
+                    dtype=dtype
+                    if not np.dtype(arr_interface["typestr"]).isnative
+                    else None,
                 )
                 if index is None:
                     index = cudf.RangeIndex(arr_interface["shape"][0])
@@ -9544,6 +9599,11 @@ def from_pandas(obj, nan_as_null=no_default):
     if isinstance(obj, pd.DataFrame):
         return DataFrame(obj, nan_as_null=nan_as_null)
     elif isinstance(obj, pd.Series):
+        dtype = obj.dtype
+        if isinstance(dtype, np.dtype) and not dtype.isnative:
+            return Series(
+                obj, dtype=dtype.newbyteorder("="), nan_as_null=nan_as_null
+            )
         return Series(obj, nan_as_null=nan_as_null)
     # This carveout for cudf.pandas is undesirable, but fixes crucial issues
     # for core RAPIDS projects like cuML and cuGraph that rely on

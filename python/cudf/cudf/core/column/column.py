@@ -3746,6 +3746,13 @@ def as_column(
             return result_column
         elif arbitrary.dtype.kind in "biuf":
             if not arbitrary.dtype.isnative:
+                if cudf.get_option("mode.pandas_compatible") and (
+                    dtype is None
+                    or (isinstance(dtype, np.dtype) and not dtype.isnative)
+                ):
+                    raise NotImplementedError(
+                        "Non-native byte-order dtypes require pandas storage"
+                    )
                 # Not supported by pylibcudf
                 arbitrary = arbitrary.astype(arbitrary.dtype.newbyteorder("="))
             result_column = ColumnBase.create(

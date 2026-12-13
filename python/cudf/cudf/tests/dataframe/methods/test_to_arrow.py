@@ -1,5 +1,7 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -206,6 +208,59 @@ def test_dataframe_roundtrip_arrow_struct_dtype(data):
     expected = cudf.DataFrame.from_arrow(table)
 
     assert_eq(gdf, expected)
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_to_arrow_multiindex_columns_keeps_physical_row_index(compatible):
+    source = pd.DataFrame(
+        [[1, 2]],
+        index=pd.Index([3], name="row"),
+        columns=pd.MultiIndex.from_tuples([("a", "u"), ("b", "v")]),
+    )
+    with (
+        cudf.option_context("mode.pandas_compatible", compatible),
+        warnings.catch_warnings(),
+    ):
+        warnings.simplefilter("error", pd.errors.Pandas4Warning)
+        table = cudf.from_pandas(source).to_arrow(preserve_index=True)
+    pd.testing.assert_frame_equal(table.to_pandas(), source)
+
+
+@pytest.mark.parametrize("spec", ["columns", "arrow", "tuple"])
+@pytest.mark.parametrize("data_key", [False, True])
+def test_pyarrow_dataset_partitions_by_generated_index_field(
+    tmp_path, spec, data_key
+):
+    import pyarrow.dataset as ds
+    import pyarrow.parquet as pq
+
+    key = "__index_level_0__"
+    frame = pd.DataFrame({"value": [42, 43]}, index=pd.RangeIndex(5, 9, 2))
+    if data_key:
+        frame[key] = [10, 11]
+    if spec == "columns":
+        kwargs = {"partition_cols": [key]}
+    elif spec == "tuple":
+        kwargs = {"partitioning": (key,), "partitioning_flavor": "hive"}
+    else:
+        kwargs = {
+            "partitioning": ds.partitioning(
+                pa.schema([(key, pa.int64())]), flavor="hive"
+            )
+        }
+    storage = tmp_path / "actual"
+    cudf.from_pandas(frame).to_parquet(storage, engine="pyarrow", **kwargs)
+    values_by_partition = {}
+    for part in storage.glob(f"{key}=*/*.parquet"):
+        values = pq.ParquetFile(part).read(columns=["value"])["value"]
+        values_by_partition.setdefault(part.parent.name, []).extend(
+            values.to_pylist()
+        )
+    expected_keys = frame[key] if data_key else frame.index
+    assert values_by_partition == {
+        f"{key}={label}": [value]
+        for label, value in zip(expected_keys, frame["value"], strict=True)
+    }
 
 
 @pytest.mark.parametrize(

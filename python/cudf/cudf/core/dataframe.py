@@ -6496,7 +6496,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         b: [[4,5,6]]
         """
 
-        data = self
+        out = super().to_arrow()
         index_descr: Sequence[dict[str, Any]] | Sequence[str] = []
         write_index = preserve_index is not False
         keep_range_index = write_index and preserve_index is None
@@ -6516,7 +6516,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             else:
                 if isinstance(index, cudf.RangeIndex):
                     index = index._as_int_index()
-                    index.name = "__index_level_0__"
+                    for level in itertools.count():
+                        field_name = f"__index_level_{level}__"
+                        if field_name not in out.column_names:
+                            index.name = field_name
+                            break
                 if isinstance(index, MultiIndex):
                     index_descr = index._column_names
                     index_levels = index.levels
@@ -6524,17 +6528,21 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     index_descr = (
                         index.names if index.name is not None else ("index",)
                     )
-                data = data.copy(deep=False)
                 for gen_name, col_name in zip(
                     index_descr, index._column_names, strict=True
                 ):
-                    data._insert(
-                        data.shape[1],
-                        gen_name,
-                        index._data[col_name],
+                    field_name = str(gen_name)
+                    if field_name in out.column_names:
+                        raise ValueError(
+                            f"cannot insert {field_name}, already exists"
+                        )
+                    column = index._data[col_name].to_arrow()
+                    out = (
+                        out.append_column(field_name, column)
+                        if out.num_columns
+                        else pa.table({field_name: column})
                     )
 
-        out = super(DataFrame, data).to_arrow()
         # PyArrow stubs don't recognize pandas_compat attribute
         metadata = pa.pandas_compat.construct_metadata(  # type: ignore[attr-defined]
             columns_to_convert=[self[col] for col in self._column_names],

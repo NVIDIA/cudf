@@ -296,7 +296,117 @@ std::unique_ptr<selection> compose(
   selection_view const& level1,
   cuda::stream_ref stream   = cudf::get_default_stream(),
   cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+/**
+ * @brief The join type of one link in a join chain, driving the chain-state algebra.
+ *
+ * `INNER` produces one output row per match and reindexes the whole accumulated state;
+ * `LEFT_OUTER` preserves the fact axis 1:1 and appends its right map with absence;
+ * `RIGHT_OUTER` and `FULL_OUTER` are chain-final only (the caller materializes or falls
+ * back to a stock join before them) and reindex the accumulated state by their output.
+ */
+enum class chain_join_type : int8_t { INNER, LEFT_OUTER, RIGHT_OUTER, FULL_OUTER };
 
+/**
+ * @brief The per-join link a selected probe returns: output rows in selection-position
+ * space plus the matched build rows.
+ *
+ * `positions` maps each output row to its `left_selection` row; `right_map` maps each
+ * output row to its matched build row. Each axis carries presence bits exactly when at
+ * least one row is absent, mirroring `selection`'s contract.
+ */
+struct selected_join_output {
+  std::unique_ptr<cuda::device_buffer<size_type>> positions;  ///< Selection row per output row
+  std::unique_ptr<cuda::device_buffer<size_type>> right_map;  ///< Build row per output row
+  std::unique_ptr<cuda::device_buffer<bitmask_type>> positions_presence;  ///< Empty = all present
+  std::unique_ptr<cuda::device_buffer<bitmask_type>> right_map_presence;  ///< Empty = all present
+  size_type num_rows = 0;                                                 ///< Number of output rows
+};
+
+class join_chain;
+
+namespace detail {
+void advance_join_chain(join_chain& chain,
+                        chain_join_type join_type,
+                        selected_join_output const& output,
+                        cuda::stream_ref stream,
+                        cudf::memory_resources mr);
+selection_view join_chain_view(join_chain const& chain);
+}  // namespace detail
+
+/**
+ * @brief The accumulated state of a selected join chain.
+ *
+ * Holds the fact axis (resolves output rows to the fact source's rows) and one dim axis
+ * per joined dimension (resolves output rows to that dim table's rows, absent where the
+ * join produced no match). `advance` applies the per-join-type algebra: INNER composes
+ * the fact axis and every accumulated dim axis by the new join's positions map and
+ * appends the new dim axis; LEFT_OUTER preserves everything and appends; RIGHT_OUTER and
+ * FULL_OUTER reindex by the new join's positions map (fact and dims) and append — they
+ * are valid as the LAST advance of a chain only, since afterwards the output row space is
+ * right-major and no further left-side join can be expressed.
+ */
+class join_chain {
+ public:
+  join_chain() = default;
+
+  /**
+   * @brief Applies one join's link to the chain state.
+   *
+   * @param join_type The join kind of this link.
+   * @param output The probe output of this join, in the chain's current selection space.
+   * @param stream CUDA stream used for device memory operations and kernel launches.
+   * @param mr Memory resources for returned and temporary allocations.
+   * @throws cudf::logic_error if a RIGHT_OUTER or FULL_OUTER link follows another link
+   * (chain-final rule), or if `output` is malformed.
+   */
+  void advance(chain_join_type join_type,
+               selected_join_output const& output,
+               cuda::stream_ref stream,
+               cudf::memory_resources mr)
+  {
+    detail::advance_join_chain(*this, join_type, output, stream, mr);
+  }
+
+  /**
+   * @brief Returns a view whose spans stay valid for the lifetime of this object.
+   *
+   * The view has one map axis per accumulated source: axis 0 is the fact axis, axes 1..
+   * are the dim axes in join order.
+   */
+  [[nodiscard]] selection_view view() const { return detail::join_chain_view(*this); }
+
+  /**
+   * @brief Number of output rows of the chain state.
+   */
+  [[nodiscard]] size_type size() const noexcept { return _num_rows; }
+
+ private:
+  friend void detail::advance_join_chain(
+    join_chain&, chain_join_type, selected_join_output const&, cuda::stream_ref, memory_resources);
+  friend selection_view detail::join_chain_view(join_chain const&);
+
+  size_type _num_rows = 0;
+  std::vector<row_map_view> _views;  ///< Fact axis first, then dim axes in join order.
+  // Owning storage backing the views handed out by view(); buffers move in on advance.
+  std::vector<std::optional<cuda::device_buffer<size_type>>> _maps;
+  std::vector<std::optional<cuda::device_buffer<bitmask_type>>> _presences;
+  bool _finalized = false;  ///< True after a RIGHT_OUTER/FULL_OUTER advance.
+};
+
+/**
+ * @brief Materializes the bound columns of `selected` at its selected rows.
+ *
+ * Absent rows produce nulls in every bound column; present rows gather their bound
+ * source column values (source nulls stay null). The output columns follow
+ * `selected.columns` order and the output row count is `selected.rows.num_rows`.
+ *
+ * @param selected Sources, column bindings, and row selection to materialize.
+ * @param stream CUDA stream used for device memory operations and kernel launches.
+ * @param mr Memory resources for returned and temporary allocations.
+ * @return Owning table with the bound columns gathered at the selected rows.
+ * @throws cudf::logic_error if the axis count does not match the source count, a
+ * binding names a nonexistent source or column, or the selection is malformed.
+ */
 /**
  * @brief Materializes the bound columns of `selected` at its selected rows.
  *

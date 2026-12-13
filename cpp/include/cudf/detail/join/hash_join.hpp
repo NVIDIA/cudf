@@ -104,6 +104,38 @@ class hash_join {
                          cudf::memory_resources mr) const;
 
   /**
+   * @copydoc cudf::hash_join::probe_selected_chain
+   */
+  [[nodiscard]] cudf::selected_join_output probe_selected_chain_impl(
+    cudf::table_view const& left_keys,
+    cudf::selection_view const& left_selection,
+    cuda::stream_ref stream,
+    cudf::memory_resources mr) const;
+  /**
+   * @copydoc cudf::hash_join::left_join_selected
+   */
+  [[nodiscard]] cudf::selected_join_output left_join_selected_impl(
+    cudf::table_view const& left_keys,
+    cudf::selection_view const& left_selection,
+    cuda::stream_ref stream,
+    cudf::memory_resources mr) const;
+  /**
+   * @copydoc cudf::hash_join::right_join_selected
+   */
+  [[nodiscard]] cudf::selected_join_output right_join_selected_impl(
+    cudf::table_view const& left_keys,
+    cudf::selection_view const& left_selection,
+    cuda::stream_ref stream,
+    cudf::memory_resources mr) const;
+  /**
+   * @copydoc cudf::hash_join::full_join_selected
+   */
+  [[nodiscard]] cudf::selected_join_output full_join_selected_impl(
+    cudf::table_view const& left_keys,
+    cudf::selection_view const& left_selection,
+    cuda::stream_ref stream,
+    cudf::memory_resources mr) const;
+  /**
    * @copydoc cudf::hash_join::left_join
    */
   [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,

@@ -120,6 +120,84 @@ class hash_join {
             cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
+   * @brief Probes the build keys with the selected rows of `left_keys` and returns the
+   * chain link of an inner join: one output row per match, in selection-position space.
+   *
+   * `positions` maps each output row to its `left_selection` row (no absence); `right_map`
+   * maps each output row to its matched build row (no absence). Duplicate matches are
+   * preserved with full multiplicity. The result feeds `join_chain::advance` with
+   * `chain_join_type::INNER`.
+   *
+   * @throws As `probe_selected`.
+   *
+   * @return The inner-join chain link.
+   */
+  selected_join_output probe_selected_chain(
+    cudf::table_view const& left_keys,
+    cudf::selection_view const& left_selection,
+    cuda::stream_ref stream   = cudf::get_default_stream(),
+    cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
+  /**
+   * @brief Probes the build keys with the selected rows of `left_keys` and returns the
+   * chain link of a left-outer join.
+   *
+   * The output has one row per `left_selection` row in selection order (the chain's fact
+   * axis is preserved 1:1): `positions` is the identity selection over the selection rows
+   * and `right_map` carries, per selection row, the build row of the first match in
+   * unspecified order with a clear presence bit when the row matched nothing — the absence
+   * that the boundary gather turns into the SQL NULL fill. Duplicate build matches appear
+   * once per output row; the multiplicity-preserving inner probe is
+   * `probe_selected_chain`/`probe_selected`.
+   *
+   * @throws As `probe_selected`.
+   *
+   * @return The left-outer chain link.
+   */
+  selected_join_output left_join_selected(
+    cudf::table_view const& left_keys,
+    cudf::selection_view const& left_selection,
+    cuda::stream_ref stream   = cudf::get_default_stream(),
+    cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
+  /**
+   * @brief Probes the build keys with the selected rows of `left_keys` and returns the
+   * chain link of a right-outer join (chain-final use only).
+   *
+   * The output is right-major: matched rows first (one per match, in selection order),
+   * then unmatched build rows in build-row order. `positions` maps each matched output row
+   * to its `left_selection` row and marks the unmatched tail absent; `right_map` maps every
+   * output row to its build row. The chain reindexes the accumulated axes by `positions`
+   * (absence conjoins), matching stock right-outer semantics.
+   *
+   * @throws As `probe_selected`.
+   *
+   * @return The right-outer chain link.
+   */
+  selected_join_output right_join_selected(
+    cudf::table_view const& left_keys,
+    cudf::selection_view const& left_selection,
+    cuda::stream_ref stream   = cudf::get_default_stream(),
+    cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
+  /**
+   * @brief Probes the build keys with the selected rows of `left_keys` and returns the
+   * chain link of a full-outer join (chain-final use only).
+   *
+   * The output follows stock full-join row order: matched rows (one per match, in
+   * selection order), then unmatched selection rows (one per row, in selection order,
+   * right side absent), then unmatched build rows in build-row order (left side absent).
+   * `positions` carries the selection row of the first two populations and marks the
+   * unmatched-build tail absent; `right_map` carries the build row everywhere except the
+   * unmatched-selection population.
+   *
+   * @throws As `probe_selected`.
+   *
+   * @return The full-outer chain link.
+   */
+  selected_join_output full_join_selected(
+    cudf::table_view const& left_keys,
+    cudf::selection_view const& left_selection,
+    cuda::stream_ref stream   = cudf::get_default_stream(),
+    cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
+  /**
    * Returns the row indices that can be used to construct the result of performing
    * an inner join between two tables. @see cudf::inner_join().
    *

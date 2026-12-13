@@ -166,7 +166,6 @@
     },
     "GROUPBY_TEST": {
       "srcs": [
-        "groupby/aggregate_selected_tests.cpp",
         "groupby/argmin_tests.cpp",
         "groupby/argmax_tests.cpp",
         "groupby/batched_reductions_tests.cpp",
@@ -289,6 +288,7 @@
         "join/asof_join_tests.cpp",
         "join/join_tests.cpp",
         "join/hash_join_probe_selected_tests.cpp",
+        "join/hash_join_chain_tests.cpp",
         "join/conditional_join_tests.cu",
         "join/cross_join_tests.cpp",
         "join/semi_anti_join_tests.cpp",

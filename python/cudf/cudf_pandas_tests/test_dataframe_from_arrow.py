@@ -1,0 +1,182 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+from contextlib import ExitStack
+
+import numpy as np
+import pandas as xpd
+import pyarrow as pa
+import pytest
+
+from cudf.core._compat import PANDAS_GE_31
+from cudf.pandas import LOADED
+from cudf.pandas.fast_slow_proxy import NotImplementedFallbackError, _State
+from cudf.pandas.module_accelerator import disable_module_accelerator
+from cudf.testing import assert_eq
+
+if not LOADED:
+    raise ImportError("These tests must be run with cudf.pandas loaded")
+
+pd = xpd._fsproxy_slow
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion policy"
+)
+def test_from_arrow_uses_pandas_conversion_policy(monkeypatch):
+    table = pa.table({"a": pa.array(["a", "b", None])})
+    with ExitStack() as stack:
+        with pytest.warns(
+            pd.errors.Pandas4Warning, match="future.infer_string"
+        ):
+            stack.enter_context(
+                pd.option_context("future.infer_string", False)
+            )
+        with disable_module_accelerator():
+            expected = pd.DataFrame.from_arrow(table)
+        with monkeypatch.context() as patch:
+            patch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+            with pytest.raises(
+                NotImplementedFallbackError, match="pandas dtype handling"
+            ):
+                xpd.DataFrame.from_arrow(table)
+        monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+        actual = xpd.DataFrame.from_arrow(table)
+        assert actual._fsproxy_state is _State.SLOW
+    with disable_module_accelerator():
+        pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
+    assert actual["a"].dtype == expected["a"].dtype
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion policy"
+)
+@pytest.mark.parametrize("values", [[1, 2], [1, None], ["a", None]])
+def test_from_arrow_supported_stays_on_gpu(values, monkeypatch):
+    table = pa.table({"a": values})
+    with disable_module_accelerator():
+        expected = pd.DataFrame.from_arrow(table)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    actual = xpd.DataFrame.from_arrow(table)
+    assert actual._fsproxy_state is _State.FAST
+    assert actual._fsproxy_wrapped["a"].dtype == expected["a"].dtype
+    assert_eq(actual._fsproxy_slow, expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
+def test_from_arrow_preserves_duplicate_names(monkeypatch):
+    table = pa.Table.from_arrays([[1, 2], [3, 4]], names=["a", "a"])
+    with disable_module_accelerator():
+        expected = pd.DataFrame.from_arrow(table)
+    with monkeypatch.context() as patch:
+        patch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        with pytest.raises(
+            NotImplementedFallbackError, match="unique column names"
+        ):
+            xpd.DataFrame.from_arrow(table)
+    with monkeypatch.context() as fallback:
+        fallback.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+        actual = xpd.DataFrame.from_arrow(table)
+    assert actual._fsproxy_state is _State.SLOW
+    assert_eq(actual._fsproxy_wrapped, expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
+@pytest.mark.parametrize(
+    "index",
+    [
+        pd.RangeIndex(6, 10, 2, name="rows"),
+        pd.Index([9, 3], name="rows"),
+        pd.Index([9, 3]),
+        pd.Index([True, False], name="rows"),
+        pd.DatetimeIndex(["2001-01-01", "2024-01-01"], name="rows"),
+    ],
+)
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_from_arrow_index_metadata(index, unit, monkeypatch):
+    with disable_module_accelerator():
+        source = pd.DataFrame(
+            {
+                "value": [1.5, 2.5],
+                "flag": [True, False],
+                "time": np.array(
+                    ["2024-01-01T12:00:12.987654321", "NaT"],
+                    dtype=f"M8[{unit}]",
+                ),
+            },
+            index=index,
+        )
+        source.columns.name = "columns"
+        table = pa.Table.from_pandas(source)
+        expected = pd.DataFrame.from_arrow(data=table)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    actual = xpd.DataFrame.from_arrow(data=table)
+    assert actual._fsproxy_state is _State.FAST
+    with disable_module_accelerator():
+        pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
+@pytest.mark.parametrize(
+    "source",
+    [
+        pd.DataFrame({"a": pd.array([1, None], dtype="Int64")}),
+        pd.DataFrame({"a": pd.array([True, False], dtype="boolean")}),
+        pd.DataFrame({"a": pd.array([True, None], dtype="boolean")}),
+        pd.DataFrame({4: [1, 2]}),
+    ],
+)
+def test_from_arrow_requires_metadata_conversion(source, monkeypatch):
+    with disable_module_accelerator():
+        table = pa.Table.from_pandas(source)
+        expected = pd.DataFrame.from_arrow(table)
+    monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+    actual = xpd.DataFrame.from_arrow(table)
+    assert actual._fsproxy_state is _State.SLOW
+    with disable_module_accelerator():
+        pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    with pytest.raises(NotImplementedFallbackError, match="schema handling"):
+        xpd.DataFrame.from_arrow(table)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
+@pytest.mark.parametrize("as_index", [False, True])
+def test_from_arrow_restores_timezone_from_pandas_metadata(
+    as_index, monkeypatch
+):
+    with disable_module_accelerator():
+        frame = pd.DataFrame(
+            {
+                "time": pd.date_range(
+                    "2001", periods=2, tz="US/Eastern", unit="ns"
+                ),
+                "value": [1, 2],
+            }
+        )
+        if as_index:
+            frame = frame.set_index("time")
+        table = pa.Table.from_pandas(frame)
+        i = table.schema.get_field_index("time")
+        table = table.set_column(
+            i, "time", table.column(i).cast(pa.timestamp("ns"))
+        )
+        expected = pd.DataFrame.from_arrow(table)
+    with monkeypatch.context() as fallback:
+        fallback.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+        actual = xpd.DataFrame.from_arrow(table)
+    with disable_module_accelerator():
+        pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
+@pytest.mark.parametrize("offset,size", [(0, 3), (1, 2), (0, 0)])
+def test_from_arrow_keeps_rows_without_columns(offset, size, monkeypatch):
+    table = pa.table({"a": [0, 1, 2]}).select([]).slice(offset, size)
+    with disable_module_accelerator():
+        expected = pd.DataFrame.from_arrow(data=table)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    actual = xpd.DataFrame.from_arrow(data=table)
+    assert actual._fsproxy_state is _State.FAST
+    with disable_module_accelerator():
+        pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)

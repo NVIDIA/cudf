@@ -263,7 +263,11 @@ class _ResampleGrouping(_Grouping):
         elif len(result) == len(index):
             result = result.sort_index()
         else:
-            observed = index._column.isin(result.index._column)
+            observed = (
+                index._column.isin(result.index._column)
+                if any(kind in self._reduction_identities for kind in func)
+                else None
+            )
             result = result._align_to_index(
                 index, how="right", sort=False, allow_non_unique=True
             )

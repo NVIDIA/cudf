@@ -305,16 +305,17 @@ class TimeDeltaColumn(TemporalBaseColumn):
         return result
 
     def total_seconds(self) -> ColumnBase:
-        if PANDAS_GE_31 and isinstance(self.dtype, pd.ArrowDtype):
-            per_second = (
+        if PANDAS_GE_31:
+            ticks = self.astype(self._UNDERLYING_DTYPE)
+            dtype = get_dtype_of_same_kind(self.dtype, np.dtype(np.float64))
+            if self.time_unit == "s":
+                return ticks.astype(dtype)
+            pps = (
                 1_000_000_000 // unit_to_nanoseconds_conversion[self.time_unit]
             )
-            return (self.astype(self._UNDERLYING_DTYPE) / per_second).astype(
-                pd.ArrowDtype(pa.float64())
-            )
-        if PANDAS_GE_31:
-            pps = int(1e9 // unit_to_nanoseconds_conversion[self.time_unit])
-            ticks = self.astype(self._UNDERLYING_DTYPE).fillna(0).values
+            if isinstance(self.dtype, pd.ArrowDtype):
+                return (ticks / pps).astype(dtype)
+            ticks = ticks.fillna(0).values
             seconds, residual = cp.divmod(ticks, pps)
             floor = seconds.astype(cp.float64)
             result = floor + residual / pps
@@ -337,9 +338,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
             column = as_column(result, nan_as_null=False).set_mask(
                 mask, self.null_count
             )
-            return column.astype(
-                get_dtype_of_same_kind(self.dtype, np.dtype(np.float64))
-            )
+            return column.astype(dtype)
         conversion = unit_to_nanoseconds_conversion[self.time_unit] / 1e9
         # Typecast to decimal128 to avoid floating point precision issues
         # https://github.com/NVIDIA/cudf/issues/17664

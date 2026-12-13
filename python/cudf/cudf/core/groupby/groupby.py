@@ -1359,9 +1359,11 @@ class GroupBy(Serializable, Reducible, Scannable):
         )
 
         is_scan = _is_all_scan_aggregate(normalized_aggs)
+        resample_reduction = not is_scan and isinstance(
+            self.grouping, _ResampleGrouping
+        )
         has_empty_bins = (
-            not is_scan
-            and isinstance(self.grouping, _ResampleGrouping)
+            resample_reduction
             and get_option("mode.pandas_compatible")
             and len(self.grouping.bin_labels) > len(result_index)
         )
@@ -1369,7 +1371,10 @@ class GroupBy(Serializable, Reducible, Scannable):
         multilevel = _is_multi_agg(func)
         data = {}
         output_kinds = (
-            {} if self._selection is not None or func is None else None
+            {}
+            if resample_reduction
+            and (self._selection is not None or func is None)
+            else None
         )
         for col_name, aggs, cols, orig_dtype in zip(
             column_names,
@@ -1490,11 +1495,7 @@ class GroupBy(Serializable, Reducible, Scannable):
                         )
 
                 result_col = ColumnBase.create(plc_result, create_dtype)
-                if (
-                    isinstance(self.grouping, _ResampleGrouping)
-                    and not is_scan
-                    and agg_kind in {"SUM", "PRODUCT"}
-                ):
+                if resample_reduction and agg_kind in {"SUM", "PRODUCT"}:
                     # libcudf marks an all-null reduction null but leaves
                     # arithmetic NaNs valid. Apply the identity before pandas
                     # dtype conversion can turn those NaNs into missing values.
@@ -1596,7 +1597,12 @@ class GroupBy(Serializable, Reducible, Scannable):
         if self._sort and not is_scan:
             result = result.sort_index()
         else:
-            if get_option("mode.pandas_compatible") and not is_scan:
+            # Resample reductions already order their results by time bin.
+            if (
+                output_kinds is None
+                and not is_scan
+                and get_option("mode.pandas_compatible")
+            ):
                 # Even with `sort=False`, pandas guarantees that
                 # groupby preserves the order of rows within each group.
                 left_cols = self.grouping.keys.drop_duplicates()._columns

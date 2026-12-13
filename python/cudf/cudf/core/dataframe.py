@@ -116,9 +116,7 @@ from cudf.core.udf.mlir_backend.row_function import DataFrameApplyKernel
 from cudf.errors import MixedTypeError
 from cudf.options import get_option
 from cudf.utils import docutils, ioutils, queryutils
-from cudf.utils._warnings import (
-    _warn_pandas_31_deprecation,
-)
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     SIZE_TYPE_DTYPE,
@@ -179,19 +177,17 @@ def _resolve_join_suffixes(lsuffix, rsuffix, suffixes):
             raise ValueError(
                 "Cannot specify both 'suffixes' and 'lsuffix'/'rsuffix'."
             )
-        resolved_suffixes = suffixes
-    else:
-        resolved_suffixes = (
-            lsuffix if lsuffix is not no_default else "",
-            rsuffix if rsuffix is not no_default else "",
-        )
+        return suffixes
     if legacy_suffixes:
         _warn_pandas_31_deprecation(
             "The 'lsuffix' and 'rsuffix' keywords in DataFrame.join are "
             "deprecated and will be removed in a future version. "
             "Use the 'suffixes' keyword instead."
         )
-    return resolved_suffixes
+    return (
+        lsuffix if lsuffix is not no_default else "",
+        rsuffix if rsuffix is not no_default else "",
+    )
 
 
 def _shape_mismatch_error(x, y):
@@ -2457,28 +2453,16 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             ) and isinstance(obj.index, cudf.RangeIndex)
 
         if join == "inner":
-            sets_of_column_names = [set(obj._column_names) for obj in objs]
+            intersecting_columns = set(objs[0]._column_names)
+            for obj in objs[1:]:
+                intersecting_columns.intersection_update(obj._column_names)
 
-            intersecting_columns = functools.reduce(
-                set.intersection, sets_of_column_names
-            )
-            union_of_columns = functools.reduce(
-                set.union, sets_of_column_names
-            )
-            non_intersecting_columns = union_of_columns.symmetric_difference(
-                intersecting_columns
-            )
-
-            # Get an ordered list of the intersecting columns to preserve input
-            # order, which is promised by pandas for inner joins.
-            ordered_intersecting_columns = [
+            # Every common column is in the first frame, in the desired order.
+            names = [
                 name
-                for obj in objs
-                for name in obj._column_names
+                for name in objs[0]._column_names
                 if name in intersecting_columns
             ]
-
-            names = dict.fromkeys(ordered_intersecting_columns).keys()
 
             if axis == 0:
                 if ignore_index and (
@@ -2495,8 +2479,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
                 # remove columns not present in all objs
                 for obj in objs:
-                    for name in non_intersecting_columns:
-                        obj._drop_column(name, errors="ignore")
+                    for name in obj._column_names:
+                        if name not in intersecting_columns:
+                            obj._drop_column(name)
         elif join == "outer":
             # Get a list of the unique table column names
             names = [name for f in objs for name in f._column_names]
@@ -3039,43 +3024,38 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                                 f"operator '{fn[2:-2]}' not implemented for bool dtypes"
                             )
 
-                # pandas 3.1 dispatches column-wise operations through the
-                # Series' extension array, preserving its nullable dtype.
-                def _nullable_operand(col: ColumnBase) -> ColumnBase:
-                    if col.dtype.kind not in "biuf":
-                        return col
-                    left_dtype = getattr(col.dtype, "numpy_dtype", col.dtype)
-                    right_dtype = other.dtype.numpy_dtype
-                    # Arithmetic promotes bool to its numeric partner.
-                    if left_dtype.kind == "b":
-                        dtype = right_dtype
-                    elif right_dtype.kind == "b":
-                        dtype = left_dtype
-                    else:
-                        dtype = find_common_type([left_dtype, right_dtype])
-                    source_dtype = (
-                        col.dtype
-                        if isinstance(col.dtype, pd.ArrowDtype)
-                        else other.dtype
-                    )
-                    if isinstance(source_dtype, pd.ArrowDtype) and (
-                        col.dtype.kind != "b" and other.dtype.kind != "b"
-                    ):
+                # Promotion depends only on the two dtypes. Resolve each
+                # distinct left dtype once for this Series broadcast.
+                @functools.cache
+                def _nullable_dtype(left):
+                    right = other.dtype
+                    source = left if isinstance(left, pd.ArrowDtype) else right
+                    left_numpy = getattr(left, "numpy_dtype", left)
+                    if left.kind == "b":
+                        dtype = right.numpy_dtype
+                    elif right.kind == "b":
+                        dtype = left_numpy
+                    elif isinstance(source, pd.ArrowDtype):
                         # Arrow promotes integer/float pairs to the float's
                         # width, including int64 combined with float32.
-                        dtype = pd.ArrowDtype(
+                        return pd.ArrowDtype(
                             pc.add(
+                                pa.array([], type=cudf_dtype_to_pa_type(left)),
                                 pa.array(
-                                    [], type=cudf_dtype_to_pa_type(col.dtype)
-                                ),
-                                pa.array(
-                                    [], type=cudf_dtype_to_pa_type(other.dtype)
+                                    [], type=cudf_dtype_to_pa_type(right)
                                 ),
                             ).type
                         )
-                    return col.astype(
-                        get_dtype_of_same_kind(source_dtype, dtype)
-                    )
+                    else:
+                        dtype = find_common_type(
+                            [left_numpy, right.numpy_dtype]
+                        )
+                    return get_dtype_of_same_kind(source, dtype)
+
+                def _nullable_operand(col: ColumnBase) -> ColumnBase:
+                    if col.dtype.kind not in "biuf":
+                        return col
+                    return col.astype(_nullable_dtype(col.dtype))
 
                 lhs = lhs._from_columns_like_self(
                     _nullable_operand(col) for col in lhs.columns
@@ -8559,10 +8539,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 return spec
 
             # pandas 3.1 matches dtype instances exactly. Use its public
-            # matcher on empty columns containing only dtype metadata;
-            # the actual column values stay on the device.
-            metadata = {}
-            for position, (_, dtype) in enumerate(self._dtypes):
+            # matcher once per distinct dtype, leaving the data on device.
+            dtype_ids = {}
+            column_ids = []
+            native_ids = set()
+            for _, dtype in self._dtypes:
+                # Equal pandas dtypes can represent different cuDF types.
+                included = native_match(dtype, include_native)
                 if (
                     isinstance(dtype, CategoricalDtype)
                     and not exact_categories
@@ -8585,48 +8568,43 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         if cudf.get_option("mode.pandas_compatible")
                         else pd.ArrowDtype(cudf_dtype_to_pa_type(dtype))
                     )
-                metadata[position] = pd.Series([], dtype=dtype)
-            meta_frame = pd.DataFrame(metadata)
+                key = (dtype, included)
+                dtype_id = dtype_ids.setdefault(key, len(dtype_ids))
+                column_ids.append(dtype_id)
+                if included:
+                    native_ids.add(dtype_id)
+            meta_frame = pd.DataFrame(
+                {
+                    i: pd.Series([], dtype=dtype)
+                    for (dtype, _), i in dtype_ids.items()
+                }
+            )
             include = [pandas_spec(spec) for spec in include]
             exclude = [pandas_spec(spec) for spec in exclude]
             if not include and include_native:
-                # With only native selectors in include, apply any
-                # pandas exclusions just to the selected columns.
-                positions = [
-                    i
-                    for i, (_, dt) in enumerate(self._dtypes)
-                    if native_match(dt, include_native)
-                ]
-                if exclude:
-                    positions = (
-                        meta_frame[positions]
-                        .select_dtypes(exclude=exclude)
-                        .columns
-                    )
+                selected = set()
             elif include or exclude or not exclude_native:
-                positions = meta_frame.select_dtypes(
-                    include=include, exclude=exclude
-                ).columns
-                if include_native:
-                    extra = [
-                        i
-                        for i, (_, dt) in enumerate(self._dtypes)
-                        if native_match(dt, include_native)
-                    ]
-                    if exclude:
-                        extra = (
-                            meta_frame[extra]
-                            .select_dtypes(exclude=exclude)
-                            .columns
-                        )
-                    positions = positions.union(extra, sort=False)
+                selected = set(
+                    meta_frame.select_dtypes(
+                        include=include, exclude=exclude
+                    ).columns
+                )
             else:
-                positions = meta_frame.columns
-            selected = set(positions)
+                selected = set(meta_frame.columns)
+
+            if include_native and exclude:
+                selected.update(
+                    meta_frame[list(native_ids)]
+                    .select_dtypes(exclude=exclude)
+                    .columns
+                )
+            else:
+                selected.update(native_ids)
             positions = [
                 i
                 for i, (_, dt) in enumerate(self._dtypes)
-                if i in selected and not native_match(dt, exclude_native)
+                if column_ids[i] in selected
+                and not native_match(dt, exclude_native)
             ]
             result = self.iloc[:, positions]
             if not positions and self._data.rangeindex:
@@ -8679,8 +8657,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 return (entry,)
             dtype = pandas_dtype(entry)
             if (
-                not PANDAS_GE_31
-                and isinstance(dtype, np.dtype)
+                isinstance(dtype, np.dtype)
                 and dtype.kind in "mM"
                 and np.datetime_data(dtype)[0] not in {"generic", "ns"}
             ):

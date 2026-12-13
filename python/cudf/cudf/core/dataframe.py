@@ -53,6 +53,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils, reshape
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
@@ -107,6 +108,7 @@ from cudf.core.udf.mlir_backend.row_function import DataFrameApplyKernel
 from cudf.errors import MixedTypeError
 from cudf.options import get_option
 from cudf.utils import docutils, ioutils, queryutils
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     SIZE_TYPE_DTYPE,
@@ -2060,7 +2062,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         """
         new_df = self.copy(deep=False)
         for k, v in kwargs.items():
-            new_df[k] = v(new_df) if callable(v) else v
+            key = new_df._new_column_key(k, assign=True)
+            new_df[key] = v(new_df) if callable(v) else v
         return new_df
 
     @classmethod
@@ -3990,6 +3993,32 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         "Use ._insert with ignore_index=True to avoid expensive index "
         "equality checking and reindexing when the data is already aligned."
     )
+    def _new_column_key(self, key: Hashable, *, assign: bool) -> Hashable:
+        if not self._data.multiindex:
+            return key
+        if isinstance(key, tuple):
+            if len(key) != self._data.nlevels:
+                raise ValueError(
+                    "Item must have length equal to number of levels."
+                )
+            return key
+        if not PANDAS_GE_31 or key in self._data.to_pandas_index:
+            return key
+        if get_option("mode.pandas_compatible"):
+            raise NotImplementedError(
+                "Deprecated MultiIndex expansion requires pandas insertion semantics"
+            )
+        hint = "Use a full-length tuple key instead."
+        if assign:
+            key = (key,) + ("",) * (self._data.nlevels - 1)
+            hint = f"DataFrame.assign cannot take a tuple key; use df[{key}] = ... instead."
+        _warn_pandas_31_deprecation(
+            "Setting a new column on a DataFrame with a MultiIndex using a "
+            "key that is not a full-length tuple is deprecated and will raise "
+            f"in a future version. {hint}"
+        )
+        return key
+
     @_performance_tracking
     def insert(
         self,
@@ -4038,6 +4067,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             If False, a reindexing operation is performed if
             `value.index` is not equal to `self.index`.
         """
+        name = self._new_column_key(name, assign=False)
         num_cols = self._num_columns
         if loc < 0:
             loc += num_cols + 1
@@ -4104,9 +4134,15 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         ),
                         verify=False,
                     )
+                    self._data = ca
+                elif self._data.multiindex:
+                    # The first labels determine the level dtypes, while the
+                    # empty axis already specifies the number and names of levels.
+                    self._data = ColumnAccessor(
+                        {}, multiindex=True, level_names=self._data.level_names
+                    )
                 else:
-                    ca = ColumnAccessor({})
-                self._data = ca
+                    self._data = ColumnAccessor({})
                 self._index = RangeIndex(length)
 
         elif isinstance(value, (pd.Series, Series)):

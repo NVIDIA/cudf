@@ -14,6 +14,7 @@ from statistics import median
 
 import pytest
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas.fast_slow_proxy import (
     _fast_function_call,
     _slow_function_call,
@@ -1042,7 +1043,9 @@ NODEIDS_THAT_FAIL = {
     "tests/frame/indexing/test_indexing.py::TestDataFrameIndexing::test_setitem_boolean": "TODO: Add a reason for failure",
     "tests/frame/indexing/test_indexing.py::test_adding_new_conditional_column_with_string[object-False]": "TODO: Add a reason for failure",
     "tests/frame/indexing/test_insert.py::TestDataFrameInsert::test_insert": "TODO: Add a reason for failure",
-    "tests/frame/indexing/test_insert.py::TestDataFrameInsert::test_insert_delete_mixed_multiindex_columns": "AssertionError: DataFrame.columns level [1] are different",
+    "tests/frame/indexing/test_insert.py::TestDataFrameInsert::test_insert_delete_mixed_multiindex_columns": "AssertionError: DataFrame.columns level [1] are different"
+    if not PANDAS_GE_31
+    else None,
     "tests/frame/indexing/test_mask.py::TestDataFrameMask::test_mask_inplace": "assert None is              0            1            2\n0  0.189053382          NaN          NaN\n1          NaN  1....",
     "tests/frame/indexing/test_setitem.py::TestDataFrameSetItem::test_setitem_list_missing_columns[columns3-box3-expected3]": "TODO: Add a reason for failure",
     "tests/frame/indexing/test_setitem.py::TestDataFrameSetItemWithExpansion::test_setitem_listlike_views": "TODO: Add a reason for failure",

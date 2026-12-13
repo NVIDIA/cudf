@@ -310,7 +310,7 @@ class ColumnAccessor(MutableMapping):
     @property
     def nlevels(self) -> int:
         if len(self) == 0:
-            return 0
+            return len(self._level_names or ()) if self.multiindex else 0
         if not self.multiindex:
             return 1
         else:

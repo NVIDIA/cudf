@@ -4101,18 +4101,25 @@ def test_parquet_range_window_uses_open_files(
 
 @pytest.mark.parametrize("low_memory", [False, True])
 @pytest.mark.parametrize("selection", [{"nrows": 0}, {"row_groups": [[]]}])
+@pytest.mark.parametrize("physical", [False, True])
 def test_parquet_named_empty_fragment_projection(
-    tmp_path, low_memory, selection
+    tmp_path, low_memory, selection, physical
 ):
     frame = pd.DataFrame(
         {"v": [1, 2, 3]}, index=pd.RangeIndex(10, 16, 2, name="rows")
     )
-    path = tmp_path / "part.parquet"
-    frame.to_parquet(path)
+    if physical:
+        cudf.from_pandas(frame).to_parquet(tmp_path, engine="pyarrow")
+    else:
+        frame.to_parquet(tmp_path / "part.parquet")
     with cudf.option_context("io.parquet.low_memory", low_memory):
-        result = cudf.read_parquet(path, columns=[], **selection)
+        result = cudf.read_parquet(tmp_path, columns=[], **selection)
     assert result.shape == (0, 0)
-    if PYARROW_GE_26:
+    if physical:
+        pd.testing.assert_index_equal(
+            result.index.to_pandas(), pd.Index([], dtype="int64", name="rows")
+        )
+    elif PYARROW_GE_26:
         pd.testing.assert_index_equal(
             result.index.to_pandas(), frame.index[:0], exact=True
         )

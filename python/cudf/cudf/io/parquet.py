@@ -2740,6 +2740,7 @@ def _process_metadata(
                 )
             df = df.drop(columns=index_col)
             df.index = idx
+            recover_empty_rows = False
         else:
             if use_pandas_metadata:
                 df.index.names = index_col

@@ -1063,6 +1063,17 @@ class DatetimeTZColumn(DatetimeColumn):
         )
         return rounded_local.tz_localize(str(self.tz))
 
+    def element_indexing(self, index: int) -> ScalarLike:
+        value = super().element_indexing(index)
+        if (
+            isinstance(value, pd.Timestamp)
+            and isinstance(self.dtype, pd.DatetimeTZDtype)
+            and value.tz is not self.dtype.tz
+        ):
+            # Arrow timestamps carry a zone name, not the column's tzinfo object.
+            return value.tz_convert(self.dtype.tz)
+        return value
+
     def to_pandas(
         self,
         *,

@@ -2949,6 +2949,38 @@ class RangeIndex(Index):
             start, stop, step = reverse.start, reverse.stop, reverse.step
 
         target_array = target_col.values
+        if target_array.dtype.kind in "iu":
+            locs = cupy.full(len(target_array), -1, dtype=np.int64)
+            if not len(self):
+                return locs
+
+            limits = np.iinfo(target_array.dtype)
+            if start > limits.max or stop <= limits.min:
+                return locs
+            # Intersect the range with the target dtype before subtracting so
+            # even a range spanning more than 2**64 has exact unsigned offsets.
+            skipped = max(0, (limits.min - start + step - 1) // step)
+            start += skipped * step
+            if start >= stop or start > limits.max:
+                return locs
+            if start + step >= stop or start + step > limits.max:
+                position = (
+                    skipped if step == self.step else len(self) - 1 - skipped
+                )
+                locs[target_array == start] = position
+                return locs
+            valid = target_array >= start
+            if stop <= limits.max:
+                valid &= target_array < stop
+            offsets = target_array.astype(np.uint64) - np.uint64(start % 2**64)
+            valid &= offsets % np.uint64(step) == 0
+            locs[valid] = skipped + (offsets[valid] // np.uint64(step)).astype(
+                np.int64
+            )
+            if step != self.step:
+                locs[valid] = len(self) - 1 - locs[valid]
+            return locs
+
         locs = target_array - start
         valid = (locs % step == 0) & (locs >= 0) & (target_array < stop)
         locs[~valid] = -1
@@ -2957,7 +2989,21 @@ class RangeIndex(Index):
         if step != self.step:
             # Reversed
             locs[valid] = len(self) - 1 - locs[valid]
-        return locs
+        return locs.astype(np.int64)
+
+    @copy_docstring(Index.take)
+    def take(
+        self, indices, axis=0, allow_fill: bool = True, fill_value=None
+    ) -> Self:
+        result = super().take(
+            indices, axis=axis, allow_fill=allow_fill, fill_value=fill_value
+        )
+        if len(result) == 1 and not result._column.has_nulls():
+            start = int(result[0])
+            return type(self)(
+                start, start + self.step, self.step, name=self.name
+            )
+        return cast("Self", self._try_reconstruct_range_index(result))
 
     @_performance_tracking
     def get_loc(self, key) -> int:
@@ -3111,10 +3157,23 @@ class RangeIndex(Index):
         # RangeIndex instead of a materialized Index.
         if not index._column.has_nulls():
             if len(index) > 1:
+                start = int(index[0])
+                step = int(index[1]) - start
+                last = int(index[-1])
+                limits = np.iinfo(np.int64)
+                if not step or not all(
+                    limits.min <= value <= limits.max
+                    for value in (start, step, last)
+                ):
+                    return index
                 uniques = cupy.unique(cupy.diff(index.values))
-                if len(uniques) == 1 and (diff := uniques[0].get()) != 0:
-                    new_range = range(index[0], index[-1] + diff, diff)
-                    return type(self)(new_range, name=index.name)
+                if len(uniques) == 1 and int(uniques[0].get()) == step:
+                    new_range = range(start, last + step, step)
+                    try:
+                        if len(new_range) == len(index):
+                            return type(self)(new_range, name=index.name)
+                    except (OverflowError, ValueError):
+                        pass
             elif index.dtype == np.dtype(np.int64):
                 # 0- and 1-element results are always representable as a
                 # range, but only when int64: a narrower dtype means the

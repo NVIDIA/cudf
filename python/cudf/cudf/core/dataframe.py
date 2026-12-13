@@ -3734,6 +3734,26 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 )
             else:
                 idx = Index._from_column(data_to_add[0], name=names[0])
+            if get_option("mode.pandas_compatible"):
+                if isinstance(keys[0], (cudf.RangeIndex, pd.RangeIndex)):
+                    idx = cudf.RangeIndex(
+                        keys[0].start,
+                        keys[0].stop,
+                        keys[0].step,
+                        name=names[0],
+                    )
+                elif (
+                    isinstance(idx.dtype, np.dtype)
+                    and idx.dtype.kind == "i"
+                    and len(idx) != 1
+                ):
+                    candidate = cudf.RangeIndex(
+                        0
+                    )._try_reconstruct_range_index(
+                        idx.astype(np.dtype(np.int64))
+                    )
+                    if isinstance(candidate, cudf.RangeIndex):
+                        idx = candidate
         else:
             idx = MultiIndex._from_data(dict(enumerate(data_to_add)))
             idx.names = names
@@ -3743,9 +3763,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if verify_integrity and not idx.is_unique:
             raise ValueError(f"Values in Index are not unique: {idx}")
 
-        if to_drop:
-            for name in to_drop:
-                df._drop_column(name)
+        for name in dict.fromkeys(to_drop):
+            df._drop_column(name)
 
         df.index = idx
         return df if not inplace else None

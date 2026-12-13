@@ -392,6 +392,25 @@ def read_csv(
     return df
 
 
+def _csv_column_names(table, index, na_rep):
+    table_names = (
+        na_rep if name is None or pd.isnull(name) else name
+        for name in table._column_names
+    )
+    iter_names = (
+        itertools.chain(table.index.names, table_names)
+        if index
+        else table_names
+    )
+    all_names = list(iter_names)
+    return [
+        '""'
+        if (name in (None, "") and len(all_names) == 1)
+        else (str(name) if name not in (None, "") else "")
+        for name in all_names
+    ]
+
+
 @_performance_tracking
 @ioutils.doc_to_csv()
 def to_csv(
@@ -485,6 +504,19 @@ def to_csv(
                 "Dataframe doesn't have the labels provided in columns"
             )
 
+    if header and quoting == csv.QUOTE_NONE:
+        col_names = _csv_column_names(df, index, na_rep)
+        raw_header = sep.join(col_names)
+        special = {sep, "\r", "\n"}
+        if get_option("mode.pandas_compatible"):
+            special.update(lineterminator or "")
+        if any(not special.isdisjoint(name) for name in col_names) or (
+            lineterminator
+            and (raw_header + lineterminator).find(lineterminator)
+            != len(raw_header)
+        ):
+            raise csv.Error("need to escape, but no escapechar set")
+
     for _, dtype in df._dtypes:
         if isinstance(dtype, (ListDtype, StructDtype)):
             raise NotImplementedError(
@@ -571,24 +603,7 @@ def _plc_write_csv(
 
     with access_columns(*columns_list, mode="read", scope="internal"):
         columns = [col.plc_column for col in columns_list]
-        col_names = []
-        if header:
-            table_names = (
-                na_rep if name is None or pd.isnull(name) else name
-                for name in table._column_names
-            )
-            iter_names = (
-                itertools.chain(table.index.names, table_names)
-                if index
-                else table_names
-            )
-            all_names = list(iter_names)
-            col_names = [
-                '""'
-                if (name in (None, "") and len(all_names) == 1)
-                else (str(name) if name not in (None, "") else "")
-                for name in all_names
-            ]
+        col_names = _csv_column_names(table, index, na_rep) if header else []
         try:
             # Map csv.QUOTE_* to QuoteStyle
             quote_style = (

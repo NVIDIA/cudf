@@ -1581,6 +1581,66 @@ def test_csv_writer_buffer():
     assert_eq(result, gdf)
 
 
+@pytest.mark.parametrize(
+    "labels, terminator",
+    [
+        (["left,right"], "<>"),
+        (["first<>second"], "<>"),
+        (["line\nbreak"], "<>"),
+        (["tailab"], "aba"),
+        (["café"], "éé"),
+        (["prefixx", "yrow"], "x,y"),
+    ],
+)
+@pytest.mark.parametrize("chunksize", [None, 1])
+@pytest.mark.parametrize("remote", [False, True])
+def test_csv_writer_rejects_ambiguous_unquoted_header(
+    tmp_path, labels, terminator, chunksize, remote
+):
+    import fsspec
+
+    fs = fsspec.filesystem("memory" if remote else "file")
+    path = str(tmp_path / "existing.csv")
+    fs.pipe(path, b"original")
+    destination = f"memory://{path}" if remote else path
+    pdf = pd.DataFrame({label: ["one", "two"] for label in labels})
+    with cudf.option_context("mode.pandas_compatible", True):
+        df = cudf.from_pandas(pdf)
+        kwargs = {
+            "index": False,
+            "quoting": csv.QUOTE_NONE,
+            "lineterminator": terminator,
+            "chunksize": chunksize,
+        }
+        with pytest.raises(csv.Error, match="need to escape"):
+            df.to_csv(destination, **kwargs)
+        assert fs.cat(path) == b"original"
+        rows = pdf.to_csv(index=False, header=False, lineterminator="\n")
+        assert df.to_csv(header=False, **kwargs) == rows.replace(
+            "\n", terminator
+        )
+
+
+@pytest.mark.parametrize(
+    "label, terminator", [("left<", "<>"), ("和日", "前日")]
+)
+def test_csv_writer_unquoted_header_with_partial_terminator(label, terminator):
+    pdf = pd.DataFrame({label: ["value"]})
+    kwargs = {
+        "index": False,
+        "quoting": csv.QUOTE_NONE,
+        "lineterminator": terminator,
+    }
+    with pytest.raises(csv.Error, match="need to escape") as expected:
+        pdf.to_csv(**kwargs)
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(csv.Error) as got,
+    ):
+        cudf.from_pandas(pdf).to_csv(**kwargs)
+    assert str(got.value) == str(expected.value)
+
+
 def test_csv_writer_numeric_data(numeric_types_as_str, tmp_path):
     pdf_df_fname = tmp_path / "pdf_df_1.csv"
     gdf_df_fname = tmp_path / "gdf_df_1.csv"

@@ -132,8 +132,7 @@ CUDF_KERNEL void chain_left_dup_kernel(cuda::std::int64_t output_size,
                                        csr_ref csr,
                                        size_type* out_positions,
                                        size_type* out_right_map,
-                                       bitmask_type* right_map_presence,
-                                       bitmask_type* positions_presence);
+                                       bitmask_type* right_map_presence);
 
 // Launches the warp-window duplicate left-outer retrieve over max(count,1) offsets.
 void launch_chain_left_dup(cuda::std::int64_t output_size,
@@ -145,7 +144,6 @@ void launch_chain_left_dup(cuda::std::int64_t output_size,
                            size_type* out_positions,
                            size_type* out_right_map,
                            bitmask_type* right_map_presence,
-                           bitmask_type* positions_presence,
                            cuda::stream_ref stream)
 {
   if (output_size == 0) { return; }
@@ -156,8 +154,8 @@ void launch_chain_left_dup(cuda::std::int64_t output_size,
     output_size, static_cast<cuda::std::int64_t>(outputs_per_block));
   auto const num_blocks = static_cast<cuda::std::uint32_t>(
     cuda::std::max<cuda::std::int64_t>(requested_blocks, min_blocks));
-  auto const num_warps = static_cast<cuda::std::int64_t>(num_blocks) * hash_csr_warps_per_block;
-  auto const outputs_per_warp = cudf::detail::div_rounding_up_safe(output_size, num_warps);
+  auto const outputs_per_warp = cudf::detail::div_rounding_up_safe(
+    output_size, static_cast<cuda::std::int64_t>(num_blocks) * hash_csr_warps_per_block);
   chain_left_dup_kernel<<<num_blocks, hash_csr_block_size, 0, stream.get()>>>(output_size,
                                                                               num_probe_rows,
                                                                               outputs_per_warp,
@@ -167,8 +165,7 @@ void launch_chain_left_dup(cuda::std::int64_t output_size,
                                                                               csr,
                                                                               out_positions,
                                                                               out_right_map,
-                                                                              right_map_presence,
-                                                                              positions_presence);
+                                                                              right_map_presence);
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 
@@ -202,8 +199,10 @@ CUDF_KERNEL void chain_left_kernel(size_type num_probe_rows,
 
 // Left-outer chain link with duplicate build matches: emits max(count, 1) rows per selection
 // row (stock left_join multiplicity) via the warp-window retrieve pattern. Matched output
-// rows mark the right-map presence bit; unmatched-selection rows emit one sentinel row whose
-// positions bit stays set (the row exists) and whose right-map bit stays clear.
+// rows mark the right-map presence bit; an unmatched selection row emits one sentinel row
+// whose right-map bit stays clear. Positions carries no presence buffer: every emitted row
+// comes from a real selection row, so the gathered fact columns stay non-nullable like a
+// stock left-join gather.
 CUDF_KERNEL void chain_left_dup_kernel(cuda::std::int64_t output_size,
                                        size_type num_probe_rows,
                                        cuda::std::int64_t outputs_per_warp,
@@ -213,8 +212,7 @@ CUDF_KERNEL void chain_left_dup_kernel(cuda::std::int64_t output_size,
                                        csr_ref csr,
                                        size_type* out_positions,
                                        size_type* out_right_map,
-                                       bitmask_type* right_map_presence,
-                                       bitmask_type* positions_presence)
+                                       bitmask_type* right_map_presence)
 {
   auto const warp = cooperative_groups::tiled_partition<cudf::detail::warp_size>(
     cooperative_groups::this_thread_block());
@@ -248,7 +246,6 @@ CUDF_KERNEL void chain_left_dup_kernel(cuda::std::int64_t output_size,
     auto const local_match      = static_cast<size_type>(output_index - offsets[probe_row]);
     auto const count            = match_counts[probe_row];
     out_positions[output_index] = probe_row;
-    atomicOr(positions_presence + output_index / 32, bitmask_type{1} << (output_index % 32));
     if (local_match >= count) {
       // The unmatched-selection fill row past the row's real matches.
       out_right_map[output_index] = JoinNoMatch;
@@ -660,9 +657,17 @@ selected_join_output hash_join<Hasher>::left_join_selected_impl(
   auto const [full_offsets, full_size] = hash_csr_match_offsets(clamped_counts, stream, mr);
   auto result                          = make_chain_output(stream, mr, full_size);
   result.num_rows                      = static_cast<size_type>(full_size);
+  // Right-map presence exists only when a present selection row missed its match; an
+  // all-present selection row always emits at least one output row, so a nonzero absent
+  // count is exactly "some emitted row carries the sentinel". Positions carries no
+  // presence buffer (every emitted row came from a real selection row), keeping the
+  // gathered fact columns non-nullable like a stock left-join gather.
+  auto const absent_selection = count_absent_selection_rows(left_selection, stream, mr);
+  if (static_cast<std::size_t>(left_selection.num_rows) ==
+      static_cast<std::size_t>(absent_selection)) {
+    return result;
+  }
   auto matched_presence = cudf::detail::make_zeroed_device_buffer_async<bitmask_type>(
-    presence_words(result.num_rows), stream, mr.as_temporary());
-  auto positions_presence = cudf::detail::make_zeroed_device_buffer_async<bitmask_type>(
     presence_words(result.num_rows), stream, mr.as_temporary());
   auto const out_mr = mr.get_output_mr();
 
@@ -675,7 +680,6 @@ selected_join_output hash_join<Hasher>::left_join_selected_impl(
                         result.positions->data(),
                         result.right_map->data(),
                         matched_presence.data(),
-                        positions_presence.data(),
                         stream);
 
   result.right_map_presence = std::make_unique<cuda::device_buffer<bitmask_type>>(
@@ -683,12 +687,6 @@ selected_join_output hash_join<Hasher>::left_join_selected_impl(
   CUDF_CUDA_TRY(cudf::detail::memcpy_async(result.right_map_presence->data(),
                                            matched_presence.data(),
                                            matched_presence.size() * sizeof(bitmask_type),
-                                           stream.get()));
-  result.positions_presence = std::make_unique<cuda::device_buffer<bitmask_type>>(
-    stream, out_mr, positions_presence.size(), cuda::no_init);
-  CUDF_CUDA_TRY(cudf::detail::memcpy_async(result.positions_presence->data(),
-                                           positions_presence.data(),
-                                           positions_presence.size() * sizeof(bitmask_type),
                                            stream.get()));
   return result;
 }

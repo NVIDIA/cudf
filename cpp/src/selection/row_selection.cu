@@ -588,7 +588,7 @@ void advance_join_chain(join_chain& chain,
   CUDF_EXPECTS(output.right_map != nullptr, "Join output must carry the right-map axis");
   CUDF_EXPECTS(static_cast<size_type>(output.right_map->size()) == output.num_rows,
                "Join output axes must match the output row count");
-  CUDF_EXPECTS(output.positions != nullptr or output.positions_identity or output.num_rows == 0,
+  CUDF_EXPECTS(output.positions != nullptr or output.positions_identity,
                "A non-identity join output must carry the positions axis");
   CUDF_EXPECTS(output.positions == nullptr or
                  static_cast<size_type>(output.positions->size()) == output.num_rows,
@@ -598,22 +598,19 @@ void advance_join_chain(join_chain& chain,
   auto const positions_axis =
     output.positions_identity
       ? row_map_view{row_map_kind::IDENTITY, 0, 1, {}, {}, false}
-      : row_map_view{row_map_kind::EXPLICIT,
-                     0,
-                     1,
-                     // A zero-row non-identity output has no buffer; the span is empty and no
-                     // output row exists to resolve.
-                     output.positions ? device_span<size_type const>(output.positions->data(),
-                                                                     output.positions->size())
-                                      : device_span<size_type const>{},
-                     output.positions_presence
-                       ? device_span<bitmask_type const>(output.positions_presence->data(),
-                                                         output.positions_presence->size())
-                       : device_span<bitmask_type const>{},
-                     false};
+      : row_map_view{
+          row_map_kind::EXPLICIT,
+          0,
+          1,
+          device_span<size_type const>(output.positions->data(), output.positions->size()),
+          output.positions_presence
+            ? device_span<bitmask_type const>(output.positions_presence->data(),
+                                              output.positions_presence->size())
+            : device_span<bitmask_type const>{},
+          false};
 
   auto const num_rows = output.num_rows;
-  if (chain._num_rows == 0) {
+  if (chain._views.empty()) {
     // Fresh chain: the positions map becomes the fact axis (output rows -> fact source
     // rows). An identity positions map keeps the fact axis IDENTITY over num_rows.
     if (output.positions_identity) {

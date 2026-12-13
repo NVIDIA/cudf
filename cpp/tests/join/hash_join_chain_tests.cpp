@@ -422,10 +422,18 @@ std::pair<std::unique_ptr<cudf::column>, std::unique_ptr<cudf::column>> expected
     right_values.push_back(bld.has_value() ? right_vals[*bld] : 0);
     right_valid.push_back(bld.has_value());
   }
-  auto left_col = cudf::test::fixed_width_column_wrapper<int32_t>(
-    left_values.begin(), left_values.end(), left_valid.begin());
-  auto right_col = cudf::test::fixed_width_column_wrapper<int32_t>(
-    right_values.begin(), right_values.end(), right_valid.begin());
+  // An all-valid expectation must be non-nullable, so the validity argument is passed only
+  // when some row is absent (a full validity list creates a nullable column).
+  auto left_col =
+    std::any_of(left_valid.begin(), left_valid.end(), [](bool v) { return not v; })
+      ? cudf::test::fixed_width_column_wrapper<int32_t>(
+          left_values.begin(), left_values.end(), left_valid.begin())
+      : cudf::test::fixed_width_column_wrapper<int32_t>(left_values.begin(), left_values.end());
+  auto right_col =
+    std::any_of(right_valid.begin(), right_valid.end(), [](bool v) { return not v; })
+      ? cudf::test::fixed_width_column_wrapper<int32_t>(
+          right_values.begin(), right_values.end(), right_valid.begin())
+      : cudf::test::fixed_width_column_wrapper<int32_t>(right_values.begin(), right_values.end());
   return {left_col.release(), right_col.release()};
 }
 
@@ -1669,7 +1677,8 @@ TEST_F(ChainSelectedTest, DupLeftOuterAllPresentGatherNullability)
   ASSERT_EQ(gathered->num_rows(), 3);
   EXPECT_FALSE(gathered->get_column(0).view().nullable())
     << "fact column must be non-nullable when every output row came from a present row";
-  // Row order and dim fill: oracle pairs [ (0,absent), (1,0), (1,1) ].
+  // Row order and dim fill: oracle pairs [ (0,absent), (1,0), (1,1) ]; the fact column is
+  // all-valid (non-nullable) and the dim column carries the NULL fill row.
   auto pairs               = out_rows{{maybe_index{0}, std::nullopt},
                                       {maybe_index{1}, maybe_index{0}},
                                       {maybe_index{1}, maybe_index{1}}};

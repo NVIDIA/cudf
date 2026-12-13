@@ -81,6 +81,7 @@ from cudf.utils.utils import _EQUALITY_OPS, _is_same_name
 
 if TYPE_CHECKING:
     from collections.abc import Hashable, Iterable, MutableMapping
+    from datetime import tzinfo
     from types import NotImplementedType
 
     from cudf._typing import (
@@ -4810,8 +4811,16 @@ class DatetimeProperties(BaseDatelikeProperties):
     daysinmonth = days_in_month
 
     @property
-    def tz(self) -> str | None:
-        return self.series._column.tz
+    def tz(self) -> tzinfo | None:
+        col = self.series._column
+        if (
+            cudf.get_option("mode.pandas_compatible")
+            and isinstance(col.dtype, pd.ArrowDtype)
+            and pa.types.is_timestamp(col.dtype.pyarrow_dtype)
+            and (zone := col.dtype.pyarrow_dtype.tz) is not None
+        ):
+            return pd.DatetimeTZDtype(col.time_unit, zone).tz
+        return col.tz
 
     @property
     def freq(self) -> str | None:
@@ -5224,9 +5233,28 @@ class DatetimeProperties(BaseDatelikeProperties):
     def tz_localize(
         self,
         tz: str | None,
-        ambiguous: Literal["NaT"] = "NaT",
-        nonexistent: Literal["NaT"] = "NaT",
+        ambiguous: Literal["raise", "NaT"] | NoDefault = no_default,
+        nonexistent: Literal["raise", "NaT", "shift_forward", "shift_backward"]
+        | NoDefault = no_default,
     ) -> Series:
+        arrow_compatible = (
+            cudf.get_option("mode.pandas_compatible")
+            and isinstance(self.series.dtype, pd.ArrowDtype)
+            and pa.types.is_timestamp(self.series.dtype.pyarrow_dtype)
+        )
+        if arrow_compatible:
+            if ambiguous is not no_default and ambiguous != "raise":
+                raise NotImplementedError(f"{ambiguous=} is not supported")
+            if nonexistent is not no_default and nonexistent not in {
+                "raise",
+                "shift_backward",
+                "shift_forward",
+            }:
+                raise NotImplementedError(f"{nonexistent=} is not supported")
+        if ambiguous is no_default:
+            ambiguous = "raise" if arrow_compatible else "NaT"
+        if nonexistent is no_default:
+            nonexistent = "raise" if arrow_compatible else "NaT"
         return self._return_result_like_self(
             self.series._column.tz_localize(tz, ambiguous, nonexistent)
         )

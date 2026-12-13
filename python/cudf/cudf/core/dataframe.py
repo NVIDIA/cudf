@@ -2104,28 +2104,16 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             ) and isinstance(obj.index, cudf.RangeIndex)
 
         if join == "inner":
-            sets_of_column_names = [set(obj._column_names) for obj in objs]
+            intersecting_columns = set(objs[0]._column_names)
+            for obj in objs[1:]:
+                intersecting_columns.intersection_update(obj._column_names)
 
-            intersecting_columns = functools.reduce(
-                set.intersection, sets_of_column_names
-            )
-            union_of_columns = functools.reduce(
-                set.union, sets_of_column_names
-            )
-            non_intersecting_columns = union_of_columns.symmetric_difference(
-                intersecting_columns
-            )
-
-            # Get an ordered list of the intersecting columns to preserve input
-            # order, which is promised by pandas for inner joins.
-            ordered_intersecting_columns = [
+            # Every common column is in the first frame, in the desired order.
+            names = [
                 name
-                for obj in objs
-                for name in obj._column_names
+                for name in objs[0]._column_names
                 if name in intersecting_columns
             ]
-
-            names = dict.fromkeys(ordered_intersecting_columns).keys()
 
             if axis == 0:
                 if ignore_index and (
@@ -2142,8 +2130,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
                 # remove columns not present in all objs
                 for obj in objs:
-                    for name in non_intersecting_columns:
-                        obj._drop_column(name, errors="ignore")
+                    for name in obj._column_names:
+                        if name not in intersecting_columns:
+                            obj._drop_column(name)
         elif join == "outer":
             # Get a list of the unique table column names
             names = [name for f in objs for name in f._column_names]

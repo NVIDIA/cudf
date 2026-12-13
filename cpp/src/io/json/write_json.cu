@@ -169,7 +169,7 @@ struct escape_strings_fn {
       cudf::strings::detail::make_strings_children(*this, size, stream, mr);
 
     return cudf::make_strings_column(
-      size, std::move(offsets_column), chars.release(), null_count, std::move(null_mask));
+      size, std::move(offsets_column), std::move(chars), null_count, std::move(null_mask));
   }
 };
 
@@ -368,7 +368,8 @@ std::unique_ptr<column> struct_to_strings(table_view const& strings_columns,
 
   // gather from offset and create a new string column
   auto old_offsets = strings_column_view(joined_col->view()).offsets();
-  rmm::device_uvector<size_type> row_string_offsets(num_rows + 1, stream, mr.get_output_mr());
+  cuda::device_buffer<size_type> row_string_offsets(
+    stream, mr.get_output_mr(), num_rows + 1, cuda::no_init);
   auto const d_strview_offsets = cudf::detail::make_counting_transform_iterator(
     0, cuda::proclaim_return_type<size_type>([num_strviews_per_row] __device__(size_type const i) {
       return i * num_strviews_per_row;
@@ -383,7 +384,7 @@ std::unique_ptr<column> struct_to_strings(table_view const& strings_columns,
     num_rows,
     std::make_unique<cudf::column>(
       std::move(row_string_offsets), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0),
-    std::move(*chars_data),
+    std::move(*chars_data).template as_type<char>(),
     0,
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
@@ -535,7 +536,8 @@ std::unique_ptr<column> join_list_of_strings(lists_column_view const& lists_stri
 
   // gather from offset and create a new string column
   auto old_offsets = strings_column_view(joined_col->view()).offsets();
-  rmm::device_uvector<size_type> row_string_offsets(num_offsets, stream, mr.get_output_mr());
+  cuda::device_buffer<size_type> row_string_offsets(
+    stream, mr.get_output_mr(), num_offsets, cuda::no_init);
   thrust::gather(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
                  d_strview_offsets.begin(),
                  d_strview_offsets.end(),
@@ -546,7 +548,7 @@ std::unique_ptr<column> join_list_of_strings(lists_column_view const& lists_stri
     num_lists,
     std::make_unique<cudf::column>(
       std::move(row_string_offsets), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0),
-    std::move(*chars_data),
+    std::move(*chars_data).template as_type<char>(),
     lists_strings.null_count(),
     cudf::detail::copy_bitmask(lists_strings.parent(), stream, mr));
 }

@@ -4,6 +4,8 @@
 from collections.abc import Mapping
 from typing import Any
 
+class _CudaDeviceBuffer: ...
+
 class gpumemoryview:
     def __init__(self, data: Any): ...
     @property

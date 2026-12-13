@@ -19,6 +19,7 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <cuda/buffer>
 #include <cuda/stream>
 
 namespace cudf {
@@ -56,7 +57,7 @@ struct replace_regex_fn {
     auto last_pos = itr;
 
     // copy input to output replacing strings as we go
-    while (mxn-- > 0 && itr.position() <= nchars && !prog.is_empty()) {
+    while (mxn-- > 0 && itr.position() <= nchars) {
       auto const match = prog.find(prog_idx, d_str, itr);
       if (!match) { break; }  // no more matches
 
@@ -105,22 +106,21 @@ std::unique_ptr<column> replace_re(strings_column_view const& input,
 
   auto [fp, literal] = prog.get_literal_fast_path();
   if (fp == literal_fast_path::LITERAL_ONLY) {
-    auto const target =
-      cudf::string_scalar(literal, true, stream, cudf::get_current_device_resource_ref());
+    auto const target = cudf::string_scalar(literal, true, stream, mr.as_temporary());
     return replace(input, target, replacement, maxrepl, stream, mr);
   }
 
   auto const d_repl    = string_view(replacement.data(), replacement.size());
-  auto const d_prog    = regex_device_builder::create_prog_device(prog, stream);
-  auto const d_strings = column_device_view::create(input.parent(), stream);
+  auto const d_prog    = regex_device_builder::create_prog_device(prog, stream, mr.as_temporary());
+  auto const d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
 
   auto [offsets_column, chars] = [&] {
     if (regex_device_builder::glushkov_fast_path_supported(prog)) {
-      auto d_prog = regex_device_builder::create_gkprog_device(prog, stream);
+      auto d_prog = regex_device_builder::create_gkprog_device(prog, stream, mr.as_temporary());
       return make_strings_children(
         replace_regex_fn{*d_strings, d_repl, maxrepl}, *d_prog, input.size(), stream, mr);
     } else {
-      auto d_prog = regex_device_builder::create_prog_device(prog, stream);
+      auto d_prog = regex_device_builder::create_prog_device(prog, stream, mr.as_temporary());
       return make_strings_children(
         replace_regex_fn{*d_strings, d_repl, maxrepl}, *d_prog, input.size(), stream, mr);
     }
@@ -128,7 +128,7 @@ std::unique_ptr<column> replace_re(strings_column_view const& input,
 
   return make_strings_column(input.size(),
                              std::move(offsets_column),
-                             chars.release(),
+                             std::move(chars),
                              input.null_count(),
                              cudf::detail::copy_bitmask(input.parent(), stream, mr));
 }

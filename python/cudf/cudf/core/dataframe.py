@@ -3989,10 +3989,6 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         self._propagate_metadata(out)
         return self._mimic_inplace(out, inplace=inplace)
 
-    @_external_only_api(
-        "Use ._insert with ignore_index=True to avoid expensive index "
-        "equality checking and reindexing when the data is already aligned."
-    )
     def _new_column_key(self, key: Hashable, *, assign: bool) -> Hashable:
         if not self._data.multiindex:
             return key
@@ -4019,6 +4015,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         )
         return key
 
+    @_external_only_api(
+        "Use ._insert with ignore_index=True to avoid expensive index "
+        "equality checking and reindexing when the data is already aligned."
+    )
     @_performance_tracking
     def insert(
         self,

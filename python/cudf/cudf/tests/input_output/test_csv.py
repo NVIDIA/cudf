@@ -1660,23 +1660,58 @@ def test_csv_writer_terminator_sep(lineterminator, sep, cudf_mixed_dataframe):
 
 
 @pytest.mark.parametrize(
+    "quoting, header",
+    [(csv.QUOTE_MINIMAL, '"right>edge"'), (csv.QUOTE_NONE, "right>edge")],
+)
+def test_csv_writer_custom_terminator_header_quote_style(quoting, header):
+    frame = cudf.DataFrame({"right>edge": ["value"]})
+    assert (
+        frame.to_csv(index=False, lineterminator="<>", quoting=quoting)
+        == f"{header}<>value<>"
+    )
+
+
+@pytest.mark.parametrize("terminator", ["-", ":|", "日-"])
+@pytest.mark.parametrize("chunksize", [None, 1])
+def test_csv_writer_timestamp_strings_custom_terminator(terminator, chunksize):
+    pdf = pd.DataFrame(
+        {
+            "時": [
+                "2024-01-01 00:00:00",
+                "2024-01-02 01:30:00",
+                "2024-01-03 00:00:00",
+            ],
+            "日:": ["ordinary", 'quoted"日', "前日後"],
+        }
+    )
+    options = {
+        "index": False,
+        "lineterminator": terminator,
+        "chunksize": chunksize,
+    }
+    assert cudf.from_pandas(pdf).to_csv(**options) == pdf.to_csv(**options)
+
+
+@pytest.mark.parametrize(
+    "label, terminator", [("left<", "<>"), ("和日", "前日")]
+)
+def test_csv_writer_raw_header_with_partial_terminator(label, terminator):
+    with cudf.option_context("mode.pandas_compatible", False):
+        result = cudf.DataFrame({label: ["value"]}).to_csv(
+            index=False, quoting=csv.QUOTE_NONE, lineterminator=terminator
+        )
+    assert result == f"{label}{terminator}value{terminator}"
+
+
+@pytest.mark.parametrize(
     "lineterminator", ["\r\n", "ABC", "\t\t", np.str_("\r\n")]
 )
-def test_csv_writer_multichar_terminator(lineterminator, cudf_mixed_dataframe):
-    df = cudf_mixed_dataframe
-
-    default_terminator_csv = StringIO()
-    df.to_csv(default_terminator_csv)
-
-    # Need to check manually since readers don't support
-    # multicharacter line terminators
-    expected = default_terminator_csv.getvalue().replace("\n", lineterminator)
-
-    buffer = StringIO()
-    df.to_csv(buffer, lineterminator=lineterminator)
-    got = buffer.getvalue()
-
-    assert_eq(expected, got)
+def test_csv_writer_multichar_terminator(
+    lineterminator, cudf_mixed_dataframe, pd_mixed_dataframe
+):
+    result = cudf_mixed_dataframe.to_csv(lineterminator=lineterminator)
+    expected = pd_mixed_dataframe.to_csv(lineterminator=lineterminator)
+    assert result == expected
 
 
 @pytest.mark.parametrize(

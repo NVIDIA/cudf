@@ -3933,6 +3933,193 @@ def test_parquet_row_groups_stepped_range_index(tmp_path, kwargs, rows):
     assert_eq(expected, got)
 
 
+def _check_range_projection(result, expected, columns):
+    if columns is None:
+        pd.testing.assert_frame_equal(result.to_pandas(), expected)
+    elif PYARROW_GE_26:
+        assert result.shape == (len(expected), 0)
+        pd.testing.assert_index_equal(
+            result.index.to_pandas(), expected.index, exact="equiv"
+        )
+    else:
+        assert result.shape == (0, 0)
+
+
+@pytest.mark.parametrize("selection", [slice(None), slice(1, 3)])
+def test_read_single_fragment_low_memory_range_index(tmp_path, selection):
+    frame = pd.DataFrame(
+        {"value": [8, 9, 10, 11]},
+        index=pd.RangeIndex(22, 10, -3, name="rows"),
+    )
+    path = tmp_path / "part.parquet"
+    frame.to_parquet(path, row_group_size=1)
+    kwargs = {} if selection.start is None else {"skip_rows": 1, "nrows": 2}
+    with cudf.option_context("io.parquet.low_memory", True):
+        result = cudf.read_parquet(path, _chunk_read_limit=1, **kwargs)
+    pd.testing.assert_frame_equal(result.to_pandas(), frame.iloc[selection])
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize(
+    "kwargs, rows",
+    [
+        ({}, slice(None)),
+        ({"skip_rows": 2, "nrows": 2}, slice(2, 4)),
+        ({"row_groups": [[2, 0], [1]]}, [2, 0, 4]),
+    ],
+)
+@pytest.mark.parametrize("columns", [None, []])
+@pytest.mark.parametrize("use_pandas_metadata", [True, False])
+def test_read_multiple_parquet_range_indexes(
+    tmp_path, low_memory, kwargs, rows, columns, use_pandas_metadata
+):
+    frames = [
+        pd.DataFrame(
+            {"v": [1, 2, 3]}, index=pd.RangeIndex(10, 16, 2, name="rows")
+        ),
+        pd.DataFrame(
+            {"v": [4, 5]}, index=pd.RangeIndex(30, 26, -2, name="rows")
+        ),
+    ]
+    paths = [tmp_path / "a.parquet", tmp_path / "b.parquet"]
+    for frame, path in zip(frames, paths, strict=True):
+        frame.to_parquet(path, row_group_size=1)
+    expected = pd.concat(frames).iloc[rows]
+    if not use_pandas_metadata:
+        # Explicit groups use file positions. Windows use dataset positions.
+        expected.index = (
+            pd.Index([2, 0, 1])
+            if "row_groups" in kwargs
+            else pd.RangeIndex(5)[rows]
+        )
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(
+            paths,
+            columns=columns,
+            _chunk_read_limit=1,
+            use_pandas_metadata=use_pandas_metadata,
+            **kwargs,
+        )
+    _check_range_projection(result, expected, columns)
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("copies", [1, 2])
+@pytest.mark.parametrize("columns", [None, []])
+@pytest.mark.parametrize("window", [False, True])
+def test_read_ignores_copied_full_range(
+    tmp_path, low_memory, copies, columns, window
+):
+    frame = pd.DataFrame(
+        {"value": [0, 1, 2, 3]}, index=pd.RangeIndex(10, 14, name="rows")
+    )
+    table = pa.Table.from_pandas(frame)
+    paths = [tmp_path / f"{i}.parquet" for i in range(copies)]
+    for i, path in enumerate(paths):
+        pq.write_table(table.slice(2 * i, 2), path)
+    kwargs = {"skip_rows": 1, "nrows": 1} if window else {}
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(paths, columns=columns, **kwargs)
+    expected = frame.iloc[: 2 * copies].reset_index(drop=True)
+    if window:
+        expected = expected.iloc[1:2]
+    _check_range_projection(result, expected, columns)
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("external", ["default", "stale"])
+@pytest.mark.parametrize(
+    "kwargs, labels, values, name",
+    [
+        ({}, [10, 12, 2, 3], [0, 1, 2, 3], None),
+        ({"nrows": 2}, [10, 12], [0, 1], "rows"),
+        ({"row_groups": [[1], [0]]}, [12, 0], [1, 2], None),
+    ],
+)
+def test_parquet_mixed_range_descriptors(
+    tmp_path, low_memory, external, kwargs, labels, values, name
+):
+    first, second = tmp_path / "a.parquet", tmp_path / "b.parquet"
+    pd.DataFrame(
+        {"value": [0, 1]}, index=pd.RangeIndex(10, 14, 2, name="rows")
+    ).to_parquet(first, row_group_size=1)
+    source = pd.DataFrame({"value": [2, 3, 4, 5]})
+    if external == "stale":
+        source.index = pd.RangeIndex(20, 28, 2, name="rows")
+    else:
+        source = source.iloc[:2]
+    pq.write_table(
+        pa.Table.from_pandas(source).slice(0, 2), second, row_group_size=1
+    )
+
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet([first, second], **kwargs).to_pandas()
+    assert result.index.tolist() == labels
+    assert result.index.name == name
+    assert result["value"].tolist() == values
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("replace_at", ["after_footer", "after_data"])
+def test_parquet_range_window_uses_open_files(
+    tmp_path, monkeypatch, low_memory, replace_at
+):
+    import pylibcudf as plc
+
+    frames = [
+        pd.DataFrame({"v": [1, 2, 3]}, index=pd.RangeIndex(10, 16, 2)),
+        pd.DataFrame({"v": [4, 5]}, index=pd.RangeIndex(30, 26, -2)),
+    ]
+    files = [tmp_path / "a.parquet", tmp_path / "b.parquet"]
+    for frame, path in zip(frames, files, strict=True):
+        frame.to_parquet(path)
+    replacement = tmp_path / "next.parquet"
+    pd.DataFrame({"v": [100, 200]}).to_parquet(replacement)
+    module, name = (
+        (plc.io.parquet_metadata, "read_parquet_footers")
+        if replace_at == "after_footer"
+        else (cudf.io.parquet, "_process_metadata")
+    )
+    original = getattr(module, name)
+
+    def replace(*args, **kwargs):
+        if replace_at == "after_data":
+            replacement.replace(files[0])
+        result = original(*args, **kwargs)
+        if replace_at == "after_footer":
+            replacement.replace(files[0])
+        return result
+
+    monkeypatch.setattr(module, name, replace)
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(files, skip_rows=2, nrows=2)
+    assert not replacement.exists()
+    pd.testing.assert_frame_equal(
+        result.to_pandas(), pd.concat(frames).iloc[2:4]
+    )
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("selection", [{"nrows": 0}, {"row_groups": [[]]}])
+def test_parquet_named_empty_fragment_projection(
+    tmp_path, low_memory, selection
+):
+    frame = pd.DataFrame(
+        {"v": [1, 2, 3]}, index=pd.RangeIndex(10, 16, 2, name="rows")
+    )
+    path = tmp_path / "part.parquet"
+    frame.to_parquet(path)
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(path, columns=[], **selection)
+    assert result.shape == (0, 0)
+    if PYARROW_GE_26:
+        pd.testing.assert_index_equal(
+            result.index.to_pandas(), frame.index[:0], exact=True
+        )
+        assert result.index.start == frame.index.start
+        assert result.index.step == frame.index.step
+
+
 def test_parquet_nested_struct_list():
     buffer = BytesIO()
     data = {

@@ -698,6 +698,12 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
         indexing_utils.validate_scalar_key(
             key, "Invalid call for scalar access (getting)!"
         )
+        if not isinstance(key, tuple):
+            raise pd.errors.InvalidIndexError(
+                ".at-based indexing can only have scalar indexers; use .loc instead"
+                if PANDAS_GE_31
+                else f"You can only assign a scalar value not a {type(value)}"
+            )
         return super().__setitem__(key, value)
 
 

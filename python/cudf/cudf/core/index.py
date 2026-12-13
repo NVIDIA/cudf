@@ -29,6 +29,7 @@ from cudf.api.types import (
     is_list_like,
     is_scalar,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import copying, sorting
 from cudf.core.accessors import StringMethods
 from cudf.core.column import (
@@ -1913,7 +1914,12 @@ class Index(SingleColumnFrame):
                 "is specified."
             )
 
-        needle = as_column(target)
+        # Preserve the inferred numeric dtype of an all-NaN target sequence.
+        # Null matching and inexact lookup use the same missing-value mask.
+        if isinstance(target, (list, tuple)) and method is not None:
+            needle = as_column(target, nan_as_null=False).nans_to_nulls()
+        else:
+            needle = as_column(target)
         result = as_column(
             -1,
             length=len(needle),
@@ -1947,6 +1953,15 @@ class Index(SingleColumnFrame):
                 right_plc, dtype=dtype_from_pylibcudf_column(right_plc)
             )
         result = result._scatter_by_column(scatter_map, indices)
+        unmatched_nulls = (
+            needle.isnull() & (result == -1)
+            if (
+                PANDAS_GE_31
+                and method is not None
+                and needle.has_nulls(include_nan=needle.dtype.kind == "f")
+            )
+            else None
+        )
         result_series = cudf.Series._from_column(result)
 
         if method in {"ffill", "bfill", "pad", "backfill"}:
@@ -1970,6 +1985,10 @@ class Index(SingleColumnFrame):
                 "{['ffill'/'pad', 'bfill'/'backfill', 'nearest', None]}"
             )
 
+        if unmatched_nulls is not None:
+            result_series = result_series.where(
+                ~cudf.Series._from_column(unmatched_nulls), -1
+            )
         return self._return_get_indexer_result(result_series.to_cupy())
 
     @_performance_tracking

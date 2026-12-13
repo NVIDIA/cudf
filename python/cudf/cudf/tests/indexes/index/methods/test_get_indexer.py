@@ -1,10 +1,13 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import cupy as cp
+import numpy as np
 import pandas as pd
 import pytest
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 from cudf.testing._utils import assert_exceptions_equal
 
@@ -157,3 +160,20 @@ def test_get_indexer_invalid(idx1, idx2):
     assert_eq(
         idx1.get_indexer(idx2), idx1.to_pandas().get_indexer(idx2.to_pandas())
     )
+
+
+@pytest.mark.parametrize(
+    "method", ["pad", "ffill", "backfill", "bfill", "nearest"]
+)
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("nan_as_null", [True, False])
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 missing-target fill semantics"
+)
+def test_get_indexer_inexact_nan_target(method, dtype, nan_as_null):
+    source = pd.Index([1, 2, 3, 4, 5], dtype=dtype)
+    target = [0.0, np.nan, 3.0, np.nan]
+    actual_target = cudf.Index(target, nan_as_null=nan_as_null)
+    expected = source.get_indexer(target, method=method)
+    actual = cudf.from_pandas(source).get_indexer(actual_target, method=method)
+    np.testing.assert_array_equal(expected, cp.asnumpy(actual))

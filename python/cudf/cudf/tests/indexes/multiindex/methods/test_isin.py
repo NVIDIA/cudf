@@ -1,10 +1,11 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import pandas as pd
 import pytest
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 from cudf.testing._utils import assert_exceptions_equal
 
@@ -84,3 +85,44 @@ def test_isin_multiindex(data, values, level, err):
             rfunc_args_and_kwargs=([values], {"level": level}),
             check_exception_type=False,
         )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31,
+    reason="pandas 3.1 validates every MultiIndex tuple width",
+)
+@pytest.mark.parametrize(
+    "values",
+    [
+        [("foo", "one", "B"), ("bar",)],
+        [("foo", "one")],
+        [("foo", "one", "B"), ("bar", "two", "A", "x")],
+    ],
+)
+def test_multiindex_isin_rejects_each_malformed_tuple(values):
+    source = pd.MultiIndex.from_product(
+        [["foo", "bar"], ["one", "two"], ["A", "B"]]
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"MultiIndex\.isin expects an iterable of tuples of length 3",
+    ):
+        source.isin(values)
+    with pytest.raises(
+        ValueError,
+        match=r"MultiIndex\.isin expects an iterable of tuples of length 3",
+    ):
+        cudf.from_pandas(source).isin(values)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 validates membership entries"
+)
+def test_isin_checks_scalar_entries_and_accepts_array_like_tuples():
+    source = pd.MultiIndex.from_tuples([("a", 1), ("b", 2)])
+    actual = cudf.from_pandas(source)
+    for bad in (None, "ab", 1):
+        for axis in (source, actual):
+            with pytest.raises(ValueError, match=r"a scalar .* at position 1"):
+                axis.isin([("b", 2), bad])
+    assert_eq(actual.isin([["a", 1]]), source.isin([["a", 1]]))

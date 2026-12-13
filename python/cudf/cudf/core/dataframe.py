@@ -1217,19 +1217,17 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     # pandas aligns host rows before casting non-native buffers.
                     data = data.reindex(index=index.to_pandas())
                     index = None
-                cols = {}
-                for i, (_, col_value) in enumerate(data.items()):
-                    if (
-                        isinstance(col_value.dtype, np.dtype)
-                        and not col_value.dtype.isnative
-                    ):
-                        cols[i] = Series(
-                            col_value, dtype=dtype, nan_as_null=nan_as_null
-                        )._column
-                    else:
-                        # Passing the Series retains explicit object dtype for
-                        # string columns with nulls in pandas-compatible mode.
-                        cols[i] = as_column(col_value, nan_as_null=nan_as_null)
+                # Keep the Series local to the comprehension. A live column
+                # view triggers pandas copy-on-write if index conversion fails.
+                cols = {
+                    i: Series(
+                        col_value, dtype=dtype, nan_as_null=nan_as_null
+                    )._column
+                    if isinstance(col_value.dtype, np.dtype)
+                    and not col_value.dtype.isnative
+                    else as_column(col_value, nan_as_null=nan_as_null)
+                    for i, (_, col_value) in enumerate(data.items())
+                }
                 new_idx = from_pandas(data.index, nan_as_null=nan_as_null)
                 df = type(self)._from_data(cols, new_idx)
                 # Checks duplicate columns and sets column metadata

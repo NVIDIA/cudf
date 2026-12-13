@@ -261,3 +261,78 @@ def test_index_only_field_on_subtree_root(tmp_path):
             existing_data_behavior="delete_matching",
         )
     assert pq.read_table(tmp_path).equals(table)
+
+
+@pytest.mark.parametrize(
+    "rows,schema",
+    [
+        (pd.RangeIndex(3, name="row"), pa.schema([])),
+        (
+            pd.MultiIndex.from_tuples([(1, 2)], names=["a", "b"]),
+            pa.schema([("a", pa.int64())]),
+        ),
+    ],
+)
+def test_incomplete_schema_preserves_existing_file(tmp_path, rows, schema):
+    path = tmp_path / "existing.parquet"
+    path.write_bytes(b"original")
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(ValueError, match="index levels"),
+    ):
+        cudf.from_pandas(pd.DataFrame(index=rows)).to_parquet(
+            path, engine="pyarrow", schema=schema
+        )
+    assert path.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("backend", ["file", "memory"])
+def test_append_named_physical_range(tmp_path, compatible, backend):
+    import fsspec
+
+    path = str(tmp_path / "append")
+    fs = fsspec.filesystem(backend)
+    data = pd.DataFrame(
+        {"value": [10, 20, 30, 40]}, index=pd.RangeIndex(1, 5, name="rows")
+    )
+    pq.write_to_dataset(
+        pa.Table.from_pandas(data.iloc[:2], preserve_index=True),
+        path,
+        filesystem=fs,
+    )
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        cudf.from_pandas(data.iloc[2:]).to_parquet(
+            path, engine="pyarrow", filesystem=fs
+        )
+    result = pq.read_table(path, filesystem=fs).to_pandas()
+    pd.testing.assert_frame_equal(result.sort_index(), data)
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_append_preserves_incompatible_physical_index(tmp_path, conflict):
+    original = pd.DataFrame({"v": [1]}, index=pd.Index([2], name="row"))
+    path = tmp_path / "old.parquet"
+    original.to_parquet(path)
+    before = path.read_bytes()
+    data = {"v": [3]}
+    if conflict:
+        data["row"] = [4]
+    incoming = cudf.DataFrame(data, index=cudf.RangeIndex(1, name="other"))
+    with pytest.raises(ValueError, match="Parquet index"):
+        incoming.to_parquet(tmp_path, engine="pyarrow")
+    assert list(tmp_path.iterdir()) == [path]
+    assert path.read_bytes() == before
+
+
+def test_full_directory_replacement_ignores_old_schema(tmp_path):
+    old = tmp_path / "old.parquet"
+    old.write_bytes(b"invalid footer")
+    frame = cudf.DataFrame({"v": [1]}, index=cudf.RangeIndex(1, name="row"))
+    frame.to_parquet(
+        tmp_path, engine="pyarrow", existing_data_behavior="delete_matching"
+    )
+    assert not old.exists()
+    pd.testing.assert_frame_equal(
+        pq.read_table(tmp_path).to_pandas(), frame.to_pandas()
+    )

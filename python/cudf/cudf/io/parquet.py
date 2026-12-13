@@ -1666,8 +1666,21 @@ def _pyarrow_destination(path, filesystem, storage_options):
     return _parquet_fsspec_path(path, storage_options)
 
 
+def _existing_parquet_index_fields(path, filesystem):
+    import pyarrow.dataset as ds
+
+    dataset = ds.dataset(path, filesystem=filesystem, format="parquet")
+    metadata = dataset.schema.pandas_metadata
+    names = metadata.get("index_columns", []) if metadata else []
+    if names and isinstance(names[0], dict):
+        raise ValueError(
+            "Cannot append a physical index to a metadata-only RangeIndex"
+        )
+    return names
+
+
 def _index_only_parquet_table(
-    df, path, filesystem, index, partition_cols, options, existing
+    df, index, partition_cols, options, existing_fields
 ):
     import pyarrow as pa
     import pyarrow.dataset as ds
@@ -1690,22 +1703,9 @@ def _index_only_parquet_table(
         if schema is not None
         else not fields or native_field in fields
     )
-    if existing and len(df) and index is not False:
-        # cuDF and pandas use different physical names for a named range
-        # or an unnamed ordinary index. Reuse the dataset's existing field.
-        dataset = ds.dataset(
-            path,
-            filesystem=filesystem,
-            format="parquet",
-            exclude_invalid_files=True,
-        )
-        metadata = dataset.schema.pandas_metadata
-        if metadata and (names := metadata.get("index_columns")):
-            if isinstance(names[0], dict):
-                raise ValueError(
-                    "Cannot append a physical index to a metadata-only RangeIndex"
-                )
-            use_native = ambiguous and names == [native_field]
+    if existing_fields:
+        # pandas and cuDF can use different physical names for the same index.
+        use_native = ambiguous and existing_fields == [native_field]
 
     table = pa.Table.from_pandas(
         _empty_frame_to_pandas_for_parquet(df),
@@ -1913,9 +1913,14 @@ def to_parquet(
                 path, filesystem, storage_options
             )
 
-        if index_only:
-            import pyarrow as pa
-            import pyarrow.dataset as ds
+        named_range = (
+            engine == "pyarrow"
+            and isinstance(df.index, RangeIndex)
+            and df.index.name is not None
+            and index is not False
+        )
+        existing_fields = []
+        if index_only or named_range:
             import pyarrow.fs as fs
 
             existing = isinstance(path, str) and (
@@ -1923,6 +1928,34 @@ def to_parquet(
                 if isinstance(filesystem, fs.FileSystem)
                 else filesystem.isdir(path)
             )
+            behavior = kwargs.get("existing_data_behavior")
+            # A full directory replacement has no surviving schema. Arrow
+            # skips directory preparation for an empty subtree root.
+            replace_all = (
+                behavior == "delete_matching"
+                and path
+                and not partition_cols
+                and kwargs.get("partitioning") is None
+            )
+            if (
+                existing
+                and len(df)
+                and index is not False
+                and behavior != "error"
+                and not replace_all
+            ):
+                existing_fields = _existing_parquet_index_fields(
+                    path, filesystem
+                )
+                if any(field in df._data for field in existing_fields):
+                    raise ValueError(
+                        "A data column conflicts with the existing Parquet index field"
+                    )
+
+        if index_only:
+            import pyarrow as pa
+            import pyarrow.dataset as ds
+
             dataset_options = inspect.signature(
                 ds.write_dataset
             ).parameters.keys() - {
@@ -1942,6 +1975,16 @@ def to_parquet(
                 # to carry the row count in the Parquet footer.
                 if index is None and len(frame):
                     index = True
+                schema = kwargs.get("schema")
+                if (
+                    index
+                    and len(frame)
+                    and schema is not None
+                    and len(set(schema.names)) != frame.index.nlevels
+                ):
+                    raise ValueError(
+                        "The schema must preserve all index levels"
+                    )
                 if args or kwargs or compression != "snappy":
                     # Validate before pandas can truncate an existing file.
                     probe = kwargs.copy()
@@ -1970,11 +2013,23 @@ def to_parquet(
                     "PyArrow dataset options require a directory path"
                 )
             pa_table = _index_only_parquet_table(
-                df, path, filesystem, index, partition_cols, kwargs, existing
+                df, index, partition_cols, kwargs, existing_fields
             )
         else:
+            if named_range and existing_fields == [str(df.index.name)]:
+                # pandas stores a named physical range under its logical name.
+                df = df.copy(deep=False)
+                df.index = df.index._as_int_index()
             pa_table = df.to_arrow(
                 preserve_index=True if index is None else index
+            )
+        if (
+            existing_fields
+            and pa_table.schema.pandas_metadata["index_columns"]
+            != existing_fields
+        ):
+            raise ValueError(
+                "Cannot append an incompatible physical Parquet index"
             )
         # Type ignore: mypy complains about potential duplicate arguments from *args
         # but our API design allows passing additional args/kwargs to pyarrow

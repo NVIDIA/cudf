@@ -100,8 +100,16 @@ def _align_decimal_float_for_comparison(
 
 def _contains_array_input(expression: expr.Expr) -> bool:
     """Return whether an expression consumes an Array-typed input."""
+    # Array columns that are direct inputs of an ArrayFunction are consumed by it.
+    allowed = {
+        id(child)
+        for node in traversal([expression])
+        if isinstance(node, expr.ArrayFunction)
+        for child in node.children
+        if isinstance(child, expr.Col)
+    }
     return any(
-        _contains_dtype(node.dtype.polars_type, (pl.Array,))
+        _contains_dtype(node.dtype.polars_type, (pl.Array,)) and id(node) not in allowed
         for node in traversal([expression])
     )
 
@@ -1568,6 +1576,16 @@ def _translate_function(
             options,
             *(translator.translate_expr(n=n, schema=schema) for n in node.input),
         )
+    elif isinstance(name, plrs._expr_nodes.ArrayFunction):
+        return expr.ArrayFunction(
+            dtype,
+            expr.ArrayFunction.Name.from_polars(name),
+            options,
+            *(
+                translator.translate_expr(n=n, schema=schema, allow_passthrough=True)
+                for n in node.input
+            ),
+        )
     elif isinstance(name, plrs._expr_nodes.ListFunction):
         # Unwrapping an implode in group_by or rolling turns its list input
         # into the element-wise column, so list functions above it would
@@ -1991,7 +2009,10 @@ def _(
         if translator._list_literals_as_elements and not _contains_nested_lists(
             node.value
         ):
-            return expr.LiteralColumn(dtype, pl.Series(node.value))
+            return expr.LiteralColumn(
+                dtype,
+                pl.Series(node.value, dtype=cast("pl.List", dtype.polars_type).inner),
+            )
         if isinstance(cast("pl.List", dtype.polars_type).inner, pl.Null):
             raise NotImplementedError("List literals of null values are not supported")
         return expr.LiteralColumn(

@@ -29,6 +29,7 @@ from cudf.api.types import (
     is_list_like,
     is_scalar,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import copying, sorting
 from cudf.core.accessors import StringMethods
 from cudf.core.column import (
@@ -3291,10 +3292,32 @@ class RangeIndex(Index):
         else:
             shift = int(side == "left")
 
-        offset = (value - ri.start - shift) // ri.step + 1
+        if PANDAS_GE_31 and isinstance(value, (float, np.floating)):
+            if np.isnan(value) or (len(ri) and value > ri[-1]):
+                offset = len(ri)
+            elif not len(ri) or value < ri.start:
+                offset = 0
+            else:
+                numerator, denominator = value.as_integer_ratio()
+                quotient, remainder = divmod(
+                    numerator - ri.start * denominator,
+                    ri.step * denominator,
+                )
+                # A descending range reverses the insertion side as well.
+                left_side = (side == "left") != flip
+                offset = quotient + (bool(remainder) if left_side else 1)
+        else:
+            offset = (value - ri.start - shift) // ri.step + 1
         if flip:
             offset = len(ri) - offset
-        return max(min(len(ri), offset), 0)
+        result = max(min(len(ri), offset), 0)
+        if (
+            PANDAS_GE_31
+            and cudf.get_option("mode.pandas_compatible")
+            and not pd.get_option("future.python_scalars")
+        ):
+            return np.intp(result)
+        return result
 
     @_performance_tracking
     def _factorize(

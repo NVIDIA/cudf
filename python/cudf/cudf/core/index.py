@@ -1040,7 +1040,12 @@ class Index(SingleColumnFrame):
             if not len(other):
                 lhs, rhs = rhs, lhs
 
-            return lhs._get_reconciled_name_object(rhs).astype(common_dtype)
+            result = lhs._get_reconciled_name_object(rhs)
+            return (
+                result
+                if result.dtype == common_dtype
+                else result.astype(common_dtype)
+            )
 
         res_name = _get_result_name(self.name, other.name)
 

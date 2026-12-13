@@ -19,6 +19,18 @@ def test_intersect_regular_imported_datetime_ranges(length, offset):
     assert actual.to_numpy().tolist() == expected.to_numpy().tolist()
 
 
+@pytest.mark.parametrize("empty_left", [True, False])
+def test_intersect_empty_timezone_range(empty_left):
+    source = pd.date_range(
+        "2000-01-01", periods=3, freq="min", tz="Asia/Tokyo"
+    )
+    left, right = (source[:0], source) if empty_left else (source, source[:0])
+    expected = left.intersection(right)
+    actual = cudf.from_pandas(left).intersection(cudf.from_pandas(right))
+    assert actual.freq == expected.freq
+    assert actual.to_arrow().equals(pa.Array.from_pandas(expected))
+
+
 @pytest.mark.parametrize(
     "right_indexer", [slice(None), slice(None, None, 3), [0, 4, 5, 10, 14]]
 )

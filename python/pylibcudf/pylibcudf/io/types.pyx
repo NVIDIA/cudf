@@ -699,6 +699,26 @@ cdef class SinkInfo:
         (that are not all io.IOBase instances) will raise a ValueError.
     """
 
+    @staticmethod
+    def open_file(path: str | os.PathLike[str]) -> SinkInfo:
+        """Open one native file sink for reuse across successive writes.
+
+        The file is truncated when opened and remains open while the sink or
+        any writer options referencing it are alive.
+        """
+        # Match the path normalization and UTF-8 encoding in SinkInfo([path]).
+        cdef str filename = (
+            os.path.expanduser(path) if isinstance(path, os.PathLike) else path
+        )
+        cdef string filepath = filename.encode()
+        cdef SinkInfo result = SinkInfo.__new__(SinkInfo)
+        cdef unique_ptr[data_sink] file_sink
+        with nogil:
+            file_sink = data_sink.create(filepath)
+            result.sink_storage.push_back(move(file_sink))
+            result.c_obj = sink_info(result.sink_storage.back().get())
+        return result
+
     def __init__(
         self,
         list sinks: (

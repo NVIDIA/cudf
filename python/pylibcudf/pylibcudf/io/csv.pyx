@@ -708,6 +708,28 @@ cpdef TableWithMetadata read_csv(
     return tbl_meta
 
 
+cdef class _ScopedFileSink:
+    """Own a native file sink until its CSV export finishes."""
+
+    cdef SinkInfo file
+
+    def __cinit__(self, SinkInfo file not None):
+        self.file = file
+
+    def close(self):
+        self.file = None
+
+
+cdef SinkInfo _writer_sink(object owner):
+    if isinstance(owner, _ScopedFileSink):
+        if (<_ScopedFileSink>owner).file is None:
+            raise ValueError("CSV file sink is closed")
+        return (<_ScopedFileSink>owner).file
+    if owner is None:
+        raise TypeError("A CSV writer requires a sink")
+    return owner
+
+
 # TODO: Implement the remaining methods
 cdef class CsvWriterOptions:
     """The settings to use for ``write_csv``
@@ -715,14 +737,14 @@ cdef class CsvWriterOptions:
     For details, see :cpp:class:`cudf::io::csv_writer_options`
     """
     @staticmethod
-    def builder(SinkInfo sink, Table table) -> CsvWriterOptionsBuilder:
+    def builder(sink, Table table) -> CsvWriterOptionsBuilder:
         """Create a CsvWriterOptionsBuilder object
 
         For details, see :cpp:func:`cudf::io::csv_writer_options::builder`
 
         Parameters
         ----------
-        sink : SinkInfo
+        sink : SinkInfo or _ScopedFileSink
             The sink used for writer output
         table : Table
             Table to be written to output
@@ -735,7 +757,8 @@ cdef class CsvWriterOptions:
         cdef CsvWriterOptionsBuilder csv_builder = CsvWriterOptionsBuilder.__new__(
             CsvWriterOptionsBuilder
         )
-        csv_builder.c_obj = csv_writer_options.builder(sink.c_obj, table.view())
+        cdef SinkInfo file = _writer_sink(sink)
+        csv_builder.c_obj = csv_writer_options.builder(file.c_obj, table.view())
         csv_builder.table = table
         csv_builder.sink = sink
         return csv_builder
@@ -965,6 +988,9 @@ cpdef void write_csv(
     """
     cdef Stream s = _get_stream(stream)
     cdef cudaStream_t _cs = s.view().get()
+    # The native options borrow the file. Keep it alive through this call
+    # even if another thread closes the scope while the GIL is released.
+    cdef SinkInfo _file = _writer_sink(options.sink)
     with nogil:
         cpp_write_csv(move(options.c_obj), _cs)
 

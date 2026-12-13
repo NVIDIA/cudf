@@ -3,6 +3,7 @@
 import operator
 import re
 import weakref
+from collections import namedtuple
 from contextlib import contextmanager
 
 import cupy as cp
@@ -14,6 +15,42 @@ from numba_cuda_mlir import cuda
 import cudf
 from cudf.testing import assert_eq
 from cudf.testing._utils import assert_exceptions_equal, expect_warning_if
+
+
+@pytest.mark.parametrize("multi_rows", [False, True])
+def test_loc_multiindex_column_slice_lexsort_depth(multi_rows):
+    columns = pd.MultiIndex.from_tuples(
+        [("a", "foo"), ("a", "bar"), ("b", "foo"), ("b", "bah")]
+    )
+    index = pd.MultiIndex.from_tuples([("x", 0)]) if multi_rows else ["x"]
+    expected = pd.DataFrame([[1, 2, 3, 4]], index=index, columns=columns)
+    actual = cudf.from_pandas(expected)
+    key = ("x", ("a", slice("foo")))
+    with pytest.raises(
+        pd.errors.UnsortedIndexError, match="lexsort depth 1"
+    ) as error:
+        expected.loc[key]
+    with pytest.raises(pd.errors.UnsortedIndexError) as result:
+        actual.loc[key]
+    assert str(result.value) == str(error.value)
+    assert_eq(
+        expected.sort_index(axis=1).loc[key],
+        actual.sort_index(axis=1).loc[key],
+    )
+
+
+@pytest.mark.parametrize("length", [1, 3])
+def test_loc_multiindex_row_key_uses_every_level(length):
+    index = pd.MultiIndex.from_tuples(
+        [("x", "a", "z"), ("x", "b", "other"), ("x", "c", "z")][:length],
+        names=["first", "middle", "last"],
+    )
+    expected = pd.DataFrame({"value": range(length)}, index=index)
+    actual = cudf.from_pandas(expected)
+    assert_eq(expected.loc["x", :, "z"], actual.loc["x", :, "z"])
+    for frame in (expected, actual):
+        with pytest.raises(KeyError, match="missing"):
+            frame.loc["x", :, "missing"]
 
 
 def test_dataframe_midx_columns_loc():
@@ -80,7 +117,6 @@ def test_multiindex_wildcard_selection_all():
     assert_eq(expect, got)
 
 
-@pytest.mark.xfail(reason="Not yet properly supported.")
 def test_multiindex_wildcard_selection_partial():
     midx = cudf.MultiIndex.from_tuples(
         [(c1, c2) for c1 in "abc" for c2 in "ab"]
@@ -1667,3 +1703,72 @@ def test_loc_one_level_multiindex_keeps_frame():
     )
     gdf = cudf.from_pandas(pdf)
     assert_eq(pdf.loc["a"], gdf.loc["a"])
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        ("a", [1]),
+        ("a", [1], slice(None)),
+        ("a", [1], [True, False] * 4),
+        ("a", [1], np.array([False, True] * 4)),
+    ],
+)
+@pytest.mark.parametrize("series", [False, True])
+def test_nested_list_slices_and_masks_preserve_levels(key, series):
+    index = pd.MultiIndex.from_product(
+        [["a", "b"], [1, 2], ["x", "y"]], names=["l", "m", "n"]
+    )
+    expected = pd.DataFrame({"v": range(len(index))}, index=index)
+    actual = cudf.from_pandas(expected)
+    if series:
+        expected = expected["v"].loc[key]
+        actual = actual["v"].loc[key]
+    else:
+        expected = expected.loc[key, :]
+        actual = actual.loc[key, :]
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("mask_level", [0, 1, 2])
+def test_nested_boolean_selector_preserves_source_order(mask_level):
+    axis = pd.MultiIndex.from_product([["a", "b"], [1, 2], ["x", "y"]])
+    frame = pd.DataFrame({"v": range(len(axis))}, index=axis)
+    keys = [["b", "a"], [2, 1], ["y", "x"]]
+    keys[mask_level] = [True, True, True, False, True, False, True, True]
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame).loc[tuple(keys), :]
+    assert_eq(frame.loc[tuple(keys), :], actual)
+
+
+def test_multiindex_column_slice_keeps_unused_levels():
+    axis = pd.MultiIndex(
+        levels=[["unused", "A", "B"], ["y", "x"]],
+        codes=[[1, 2], [1, 0]],
+        names=["letter", "field"],
+    )
+    frame = pd.DataFrame([[1, 2]], columns=axis)
+    key = (slice("A", "A"), slice(None))
+    actual = cudf.from_pandas(frame).loc[:, key].columns
+    expected = frame.loc[:, key].columns
+    for left, right in zip(actual.levels, expected.levels, strict=True):
+        pd.testing.assert_index_equal(left, right)
+
+
+@pytest.mark.parametrize("ncols", [0, 1, 2])
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize(
+    "rows", [("A", ["a", "b"]), (["A", "B"], "a"), (slice(None), "a")]
+)
+def test_loc_multiindex_scalar_level_with_list(rows, named, ncols):
+    index = pd.MultiIndex.from_product(
+        [["A", "B"], ["a", "b", "c"]], names=["first", "second"]
+    )
+    expected = pd.DataFrame(
+        np.arange(6 * ncols).reshape(6, ncols), index=index
+    )
+    if named:
+        rows = namedtuple("Indexer", index.names)(*rows)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(expected)
+        assert_eq(expected.loc[rows, :], actual.loc[rows, :])

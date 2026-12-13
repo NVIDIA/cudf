@@ -83,20 +83,6 @@ struct aggregation_result {
 };
 
 /**
- * @brief Request for groupby aggregation(s) on one bound column of a row selection.
- *
- * `column` indexes `selected_table_view::columns`. The aggregated values are read
- * through the row selection at that binding: a present selection row contributes its
- * bound source value with source validity ANDed with the presence bit, and an absent
- * selection row contributes a null value. The group membership of each selection row
- * is determined by the key columns given to `groupby::aggregate_selected`.
- */
-struct selected_aggregation_request {
-  size_type column;  ///< Index into `selected_table_view::columns` of the measure column
-  std::vector<std::unique_ptr<groupby_aggregation>> aggregations;  ///< Desired aggregations
-};
-
-/**
  * @brief Groups values by keys and computes aggregations on those groups.
  *
  * Grouping metadata is cached across calls using the temporary resource supplied when the
@@ -198,55 +184,6 @@ class groupby {
     cuda::stream_ref stream   = cudf::get_default_stream(),
     cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
-  /**
-   * @brief Performs grouped aggregations over a row selection.
-   *
-   * The keys and the measures are bound columns of one `selected_table_view`; the
-   * group membership of each selection row is determined by the key columns
-   * `key_columns`, which index `selected.columns`. The group keys of a selection row
-   * are its bound key-column values, read through the selection; a row absent from
-   * the selection reads as null in every key and measure column. Null keys are
-   * grouped according to `null_handling`.
-   *
-   * Measures are reduced through the selection's row maps and are never
-   * materialized. A present selection row contributes its bound source value with
-   * source validity ANDed with the presence bit; an absent selection row contributes
-   * a null value to every aggregation, so it counts in COUNT_ALL but not in
-   * COUNT_VALID, and a group whose rows are all absent or null yields a null SUM
-   * rather than zero.
-   *
-   * The returned `table` contains the distinct key rows (materialized internally),
-   * one per group; element `i` across all aggregation results belongs to the group
-   * at row `i` of the key table. As with `aggregate`, the row order is arbitrary.
-   * Each partial result column holds one row per group, so a downstream merge stage
-   * can consume the pair as a dense `[keys, partials]` buffer with a schema that is
-   * identical across batches.
-   *
-   * An empty selection yields zero groups rather than an error.
-   *
-   * @throws cudf::logic_error If the selection is malformed, an axis is missing for
-   * a source, a binding names a nonexistent source or column, `key_columns` is
-   * empty or names a nonexistent column, or a request names a nonexistent column or
-   * carries a null or unsupported aggregation (unsupported kinds include compound
-   * aggregations such as MEAN, and dictionary measure columns).
-   *
-   * @param selected Sources, column bindings, and row selection to aggregate over
-   * @param key_columns Indices into `selected.columns` of the group key columns
-   * @param requests The bound columns to aggregate and the aggregations to perform
-   * @param null_handling Indicates whether selection rows with null keys are included
-   * @param stream CUDA stream used for device memory operations and kernel launches.
-   * @param mr Memory resources for returned data and temporary storage
-   * @return Pair containing the table with each group's distinct key and
-   * a vector of aggregation_results for each request in the same order as
-   * specified in `requests`.
-   */
-  static std::pair<std::unique_ptr<table>, std::vector<aggregation_result>> aggregate_selected(
-    selected_table_view const& selected,
-    host_span<size_type const> key_columns,
-    std::span<selected_aggregation_request const> requests,
-    null_policy null_handling = null_policy::INCLUDE,
-    cuda::stream_ref stream   = cudf::get_default_stream(),
-    cudf::memory_resources mr = cudf::get_current_device_resource_ref());
   /**
    * @brief Performs grouped scans on the specified values.
    *

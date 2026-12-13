@@ -167,7 +167,6 @@ add_library(
   src/PackedColumnMetadataJni.cpp
   src/RmmJni.cpp
   src/ScalarJni.cpp
-  src/SelectedAggregateJni.cpp
   src/TableJni.cpp
   src/VariantUtilsJni.cpp
   src/aggregation128_utils.cu

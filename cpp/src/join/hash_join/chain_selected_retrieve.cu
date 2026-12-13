@@ -263,7 +263,6 @@ CUDF_KERNEL void chain_left_dup_kernel(cuda::std::int64_t output_size,
 // present exactly on matched rows. Absent selection rows claim no slot (their clamped count
 // is 0 and their offsets are empty), so the kernel must skip them entirely.
 CUDF_KERNEL void chain_full_kernel(size_type num_probe_rows,
-                                   row_map_view selection,
                                    cuda::std::int64_t const* offsets,
                                    size_type const* probe_groups,
                                    size_type const* match_counts,
@@ -898,7 +897,6 @@ selected_join_output hash_join<Hasher>::full_join_selected_impl(
       cudf::detail::div_rounding_up_safe(static_cast<cuda::std::int64_t>(full_size), num_warps);
     chain_full_kernel<<<num_blocks, hash_csr_block_size, 0, stream.get()>>>(
       left_selection.num_rows,
-      selection_axis,
       full_offsets.data(),
       probe_groups.data(),
       match_counts.data(),

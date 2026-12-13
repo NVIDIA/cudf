@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime
 import itertools
+import math
 import operator
 import warnings
 from collections import Counter
@@ -29,6 +30,7 @@ from cudf.api.types import (
     is_list_like,
     is_scalar,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import copying, sorting
 from cudf.core.accessors import StringMethods
 from cudf.core.column import (
@@ -3683,6 +3685,77 @@ class DatetimeIndex(Index):
         result._freq = _validate_freq(freq)
         return result
 
+    def _intersection(self, other, sort: bool | None = None) -> Index:
+        if not isinstance(other, DatetimeIndex) or self.dtype != other.dtype:
+            return super()._intersection(other, sort)
+        if not len(self) or not len(other):
+            return super()._intersection(other, sort)
+        if self.freq is None or other.freq is None:
+            # Removing a timezone can leave gaps or repeated wall times.
+            # If the left index is increasing, preserve that order in the join.
+            ordered = self.is_monotonic_increasing
+            result = super()._intersection(other, True if ordered else sort)
+            if (
+                ordered
+                and self.tz is None
+                and isinstance(result, DatetimeIndex)
+                and len(result) >= 3
+            ):
+                try:
+                    result._freq = result.inferred_freq
+                except NotImplementedError:
+                    # The GPU can infer fixed strides and common calendar
+                    # frequencies; irregular dates need no cached frequency.
+                    pass
+            return result
+        if not (
+            isinstance(self.freq, (pd.offsets.Tick, pd.offsets.Day))
+            and self.freq.n > 0
+            and isinstance(other.freq, (pd.offsets.Tick, pd.offsets.Day))
+            and other.freq.n > 0
+        ):
+            return super()._intersection(other, sort)
+
+        # Both inputs are increasing. Sorting the join output also preserves
+        # the left index's order when the caller requests sort=False.
+        result = super()._intersection(other, sort=True)
+        if not isinstance(result, DatetimeIndex):
+            return result
+        variable_zone = self.tz is not None and self.tz.utcoffset(None) is None
+        ticks = isinstance(self.freq, pd.offsets.Tick) and isinstance(
+            other.freq, pd.offsets.Tick
+        )
+        step = math.lcm(self.freq.nanos, other.freq.nanos)
+        if ticks and not variable_zone:
+            result._freq = (
+                self.freq * (step // self.freq.nanos)
+                if len(result)
+                else self.freq
+            )
+        elif (
+            self.freq == other.freq
+            and self.freq.n == 1
+            and (
+                not PANDAS_GE_31
+                or (self[0].time(), self[0].nanosecond)
+                == (other[0].time(), other[0].nanosecond)
+            )
+        ):
+            result._freq = self.freq
+        elif len(result) >= 3:
+            if ticks and step < pd.Timedelta(days=1).value:
+                result._freq = self.freq * (step // self.freq.nanos)
+            else:
+                # Calendar frequencies depend on local dates across transitions.
+                values = result._column.to_pandas()
+                freq = (
+                    pd.tseries.frequencies.infer_freq_str(values)
+                    if PANDAS_GE_31
+                    else pd.infer_freq(values)
+                )
+                result._freq = pd.tseries.frequencies.to_offset(freq)
+        return result
+
     def __getitem__(self, index):
         value = super().__getitem__(index)
         if isinstance(value, np.datetime64):
@@ -4689,7 +4762,7 @@ class DatetimeIndex(Index):
         >>> tz_aware
         DatetimeIndex(['2018-03-01 09:00:00-05:00', '2018-03-02 09:00:00-05:00',
                        '2018-03-03 09:00:00-05:00'],
-                      dtype='datetime64[us, America/New_York]', freq='24h')
+                      dtype='datetime64[us, America/New_York]')
 
         Ambiguous or nonexistent datetimes are converted to NaT.
 
@@ -4710,8 +4783,24 @@ class DatetimeIndex(Index):
         to 'NaT'.
         """
         result_col = self._column.tz_localize(tz, ambiguous, nonexistent)
+        freq = self._freq
+        if freq is not None:
+            # Localization may change the elapsed interval between ticks.
+            preserves_freq = (
+                str(getattr(result_col.dtype, "tz", None)) == "UTC"
+                or (self.tz is None and tz is None)
+                or (len(result_col) == 1 and not result_col.null_count)
+                or (
+                    PANDAS_GE_31
+                    and not isinstance(freq, pd.offsets.Tick)
+                    and nonexistent in ("raise", "NaT")
+                    and not result_col.null_count
+                )
+            )
+            if not preserves_freq:
+                freq = None
         return DatetimeIndex._from_column(
-            result_col, name=self.name, freq=self._freq
+            result_col, name=self.name, freq=freq
         )
 
     def tz_convert(self, tz: str | None) -> Self:

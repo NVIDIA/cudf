@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import datetime
+import io
 import itertools
 import operator
+import tokenize
 import warnings
 from collections import Counter
 from collections.abc import Hashable, MutableMapping
@@ -29,6 +31,7 @@ from cudf.api.types import (
     is_list_like,
     is_scalar,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import copying, sorting
 from cudf.core.accessors import StringMethods
 from cudf.core.column import (
@@ -2021,6 +2024,14 @@ class Index(SingleColumnFrame):
         else:
             preprocess = self
 
+        if (
+            PANDAS_GE_31
+            and cudf.get_option("mode.pandas_compatible")
+            and isinstance(self, DatetimeIndex)
+            and preprocess is self
+        ):
+            return repr(self.to_pandas())
+
         # TODO: Change below usages accordingly to
         # utilize `Index.to_string` once it is implemented
         # related issue : https://github.com/pandas-dev/pandas/issues/35389
@@ -2042,6 +2053,14 @@ class Index(SingleColumnFrame):
                 output = (
                     output[:break_idx].replace("'", "") + output[break_idx:]
                 )
+            elif PANDAS_GE_31 or isinstance(
+                preprocess.dtype.categories.dtype, IntervalDtype
+            ):
+                # Decoding interval categories can lose the mask on pandas 3.0.
+                # pandas 3.1 can wrap categories and ordered metadata onto
+                # separate lines. Splicing their final line into a repr built
+                # from decoded values loses categorical types and ordering.
+                output = repr(preprocess.to_pandas())
             else:
                 # Too many non-unique categories will cause
                 # the output to take too long. In this case, we
@@ -2049,7 +2068,8 @@ class Index(SingleColumnFrame):
                 # and generate the repr separately and
                 # merge them.
                 pd_cats = pd.Categorical(
-                    preprocess._column._get_decategorized_column().to_pandas()
+                    preprocess._column._get_decategorized_column().to_pandas(),
+                    ordered=preprocess.dtype.ordered,
                 )
                 pd_preprocess = pd.CategoricalIndex(pd_cats)
                 data_repr = repr(pd_preprocess).split("\n")
@@ -2060,7 +2080,16 @@ class Index(SingleColumnFrame):
                 cats_repr = repr(pd_preprocess).split("\n")
                 output = "\n".join(data_repr[:-1] + cats_repr[-1:])
 
-            output = output.replace("nan", str(cudf.NA))
+            if "nan" in output:
+                # Only replace bare missing values. Category labels and index
+                # names are quoted Python strings and may themselves contain nan.
+                tokens = tokenize.generate_tokens(io.StringIO(output).readline)
+                output = tokenize.untokenize(
+                    token._replace(string=str(cudf.NA))
+                    if token.type == tokenize.NAME and token.string == "nan"
+                    else token
+                    for token in tokens
+                )
         elif preprocess._column.nullable:
             if is_dtype_obj_string(self.dtype):
                 output = repr(
@@ -2085,6 +2114,12 @@ class Index(SingleColumnFrame):
         # string by finding first occurrence of "(" in the output
         index_class_split_index = output.find("(")
         output = self.__class__.__name__ + output[index_class_split_index:]
+
+        if PANDAS_GE_31 and isinstance(self, CategoricalIndex):
+            old_length = f"length={len(preprocess)})"
+            if len(preprocess) != len(self) and output.endswith(old_length):
+                output = output[: -len(old_length)] + f"length={len(self)})"
+            return output
 
         lines = output.split("\n")
 
@@ -2677,6 +2712,8 @@ class RangeIndex(Index):
 
     @_performance_tracking
     def __repr__(self) -> str:
+        if PANDAS_GE_31:
+            return repr(self.to_pandas())
         return (
             f"{self.__class__.__name__}(start={self.start}, stop={self.stop}"
             f", step={self.step}"

@@ -2729,6 +2729,32 @@ class StringMethods(BaseAccessor):
             )
         )
 
+    def _split_expanded(
+        self, pat: str, n: int, regex: bool | None, *, reverse: bool
+    ) -> dict[int, StringColumn]:
+        if self._column.is_all_null:
+            if (
+                PANDAS_GE_31
+                and not len(self._column)
+                and isinstance(self._column.dtype, pd.ArrowDtype)
+                and isinstance(self._parent, cudf.Series)
+            ):
+                return {}
+            return {0: self._column.copy()}
+
+        if regex is True:
+            split_re = (
+                self._column.rsplit_re if reverse else self._column.split_re
+            )
+            data = split_re(pat, n)
+        else:
+            split = self._column.rsplit if reverse else self._column.split
+            data = split(
+                plc.Scalar.from_py(pat, dtype=plc.DataType(plc.TypeId.STRING)),
+                n,
+            )
+        return {} if len(data) == 1 and data[0].is_all_null else data
+
     def split(
         self,
         pat: str | None = None,
@@ -2887,29 +2913,7 @@ class StringMethods(BaseAccessor):
                     "cuDF cannot match pandas empty Index split results "
                     "with expand=True in mode.pandas_compatible"
                 )
-            elif (
-                PANDAS_GE_31
-                and isinstance(self._column.dtype, pd.ArrowDtype)
-                and isinstance(self._parent, cudf.Series)
-                and len(self._column) == 0
-            ):
-                result_table = {}
-            elif self._column.is_all_null:
-                result_table = {0: self._column.copy()}
-            else:
-                if regex is True:
-                    data = self._column.split_re(pat, n)
-                else:
-                    data = self._column.split(
-                        plc.Scalar.from_py(
-                            pat, dtype=plc.DataType(plc.TypeId.STRING)
-                        ),
-                        n,
-                    )
-                if len(data) == 1 and data[0].is_all_null:
-                    result_table = {}
-                else:
-                    result_table = data
+            result_table = self._split_expanded(pat, n, regex, reverse=False)
         else:
             self._check_pandas_list_result()
             if regex is True:
@@ -3075,29 +3079,7 @@ class StringMethods(BaseAccessor):
 
         result_table: StringColumn | dict[int, StringColumn]
         if expand:
-            if (
-                PANDAS_GE_31
-                and isinstance(self._column.dtype, pd.ArrowDtype)
-                and isinstance(self._parent, cudf.Series)
-                and len(self._column) == 0
-            ):
-                result_table = {}
-            elif self._column.is_all_null:
-                result_table = {0: self._column.copy()}
-            else:
-                if regex is True:
-                    data = self._column.rsplit_re(pat, n)
-                else:
-                    data = self._column.rsplit(
-                        plc.Scalar.from_py(
-                            pat, dtype=plc.DataType(plc.TypeId.STRING)
-                        ),
-                        n,
-                    )
-                if len(data) == 1 and data[0].is_all_null:
-                    result_table = {}
-                else:
-                    result_table = data
+            result_table = self._split_expanded(pat, n, regex, reverse=True)
         else:
             self._check_pandas_list_result()
             if regex is True:
@@ -3228,33 +3210,7 @@ class StringMethods(BaseAccessor):
             value is set.
 
         """
-        if expand is not True:
-            raise NotImplementedError(
-                "`expand=False` is currently not supported"
-            )
-
-        if sep is None:
-            sep = " "
-        if not isinstance(sep, str):
-            raise TypeError(
-                f"sep should be a string, but got {type(sep).__name__}"
-            )
-        if (
-            PANDAS_GE_31
-            and isinstance(self._column.dtype, pd.ArrowDtype)
-            and isinstance(self._parent, cudf.Series)
-            and self._column.is_all_null
-        ):
-            if not sep:
-                raise ValueError("empty separator")
-            data = {0: self._column.copy()} if len(self._column) else {}
-            return self._return_or_inplace(data, expand=expand)
-        return self._return_or_inplace(
-            self._column.partition(
-                plc.Scalar.from_py(sep, dtype=plc.DataType(plc.TypeId.STRING)),
-            ),
-            expand=expand,
-        )
+        return self._partition(sep, expand, reverse=False)
 
     def rpartition(
         self, sep: str = " ", expand: bool = True
@@ -3310,6 +3266,11 @@ class StringMethods(BaseAccessor):
                     ('Y', ' ', '999')],
                    )
         """
+        return self._partition(sep, expand, reverse=True)
+
+    def _partition(
+        self, sep: str, expand: bool, *, reverse: bool
+    ) -> Series | Index:
         if expand is not True:
             raise NotImplementedError(
                 "`expand=False` is currently not supported"
@@ -3327,10 +3288,16 @@ class StringMethods(BaseAccessor):
             and isinstance(self._parent, cudf.Series)
             and self._column.is_all_null
         ):
+            # Only partition validates the separator before skipping nulls.
+            if not reverse and not sep:
+                raise ValueError("empty separator")
             data = {0: self._column.copy()} if len(self._column) else {}
             return self._return_or_inplace(data, expand=expand)
+        partition = (
+            self._column.rpartition if reverse else self._column.partition
+        )
         return self._return_or_inplace(
-            self._column.rpartition(
+            partition(
                 plc.Scalar.from_py(sep, dtype=plc.DataType(plc.TypeId.STRING)),
             ),
             expand=expand,

@@ -581,6 +581,31 @@ TEST_F(ChainSelectedTest, LeftLinkPartialAbsentSelection)
     selection->view());
 }
 
+TEST_F(ChainSelectedTest, LeftLinkAbsentRowNextToExactMatches)
+{
+  auto const stream = test_stream;
+  // Pins the 1:1 fast path's load-bearing assumption: the count kernel must report zero
+  // match_counts for absent selection rows. An absent row adjacent to a fully matched 1:1
+  // region drops join_size below num_rows, routing the link through the duplicate path;
+  // if the kernel ever reported a garbage nonzero count for the absent row, the output
+  // here would gain a spurious extra row (and expect_link_equals would fail).
+  cudf::test::fixed_width_column_wrapper<int32_t> left_col{{1, 3, 5, 7}};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_col{{1, 5, 7}};
+  auto const left_keys  = cudf::table_view{{left_col}};
+  auto const right_keys = cudf::table_view{{right_col}};
+
+  auto joiner    = cudf::hash_join(right_keys, cudf::null_equality::EQUAL, stream);
+  auto selection = explicit_selection({0, 1, 2, 3}, {1});  // row 1 (value 3) absent.
+
+  auto result = joiner.left_join_selected(left_keys, selection->view(), stream);
+  // Present rows {0,2,3} each match exactly one build row; the absent row 1 emits nothing.
+  EXPECT_EQ(result.num_rows, 3);
+  expect_link_equals(
+    result,
+    oracle_left(left_keys, right_keys, {{0}, std::nullopt, {2}, {3}}, cudf::null_equality::EQUAL),
+    selection->view());
+}
+
 TEST_F(ChainSelectedTest, AllAbsentSelectionLeft)
 {
   auto const stream = test_stream;

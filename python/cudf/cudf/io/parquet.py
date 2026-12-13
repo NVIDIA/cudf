@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import inspect
 import io
 import itertools
 import json
@@ -44,6 +45,7 @@ from cudf.core.multiindex import MultiIndex
 from cudf.core.reshape import concat
 from cudf.options import get_option
 from cudf.utils import ioutils
+from cudf.utils.dtypes import np_dtypes_to_pandas_dtypes
 from cudf.utils.performance_tracking import _performance_tracking
 
 if TYPE_CHECKING:
@@ -1598,6 +1600,153 @@ def _read_parquet(
         )
 
 
+def _empty_frame_to_pandas_for_parquet(df: DataFrame) -> pd.DataFrame:
+    row_index = df.index
+    if not isinstance(row_index, RangeIndex):
+        # pandas converts NumPy integers with nulls to floats and booleans
+        # with nulls to object. Preserve their Arrow values and field types.
+        nullable_levels = {
+            name: col.astype(np_dtypes_to_pandas_dtypes[col.dtype])
+            for name, col in row_index._data.items()
+            if isinstance(col.dtype, np.dtype)
+            and col.dtype.kind in "biu"
+            and col.null_count
+        }
+        if nullable_levels:
+            df = df.copy(deep=False)
+            df.index = row_index._from_data_like_self(
+                dict(row_index._data) | nullable_levels
+            )
+    return df.to_pandas()
+
+
+def _parquet_fsspec_path(path, storage_options):
+    import fsspec
+
+    # Resolve the filesystem without expanding a literal dataset root as a glob.
+    if hasattr(fsspec.core, "url_to_fs"):
+        return fsspec.core.url_to_fs(path, **(storage_options or {}))
+
+    # fsspec 0.6 predates url_to_fs and chained filesystem URLs.
+    from fsspec.utils import update_storage_options
+
+    protocol, _ = fsspec.core.split_protocol(path)
+    cls = fsspec.get_filesystem_class(protocol)
+    options = cls._get_kwargs_from_urls(path)
+    update_storage_options(options, storage_options)
+    return cls(**options), cls._strip_protocol(path)
+
+
+def _pyarrow_destination(path, filesystem, storage_options):
+    import pyarrow as pa
+    from pyarrow import fs
+
+    if filesystem is not None and storage_options:
+        raise ValueError("Cannot combine filesystem and storage_options")
+    if not isinstance(path, str):
+        return filesystem, path
+    if isinstance(filesystem, str):
+        filesystem, prefix = fs.FileSystem.from_uri(filesystem)
+        if prefix:
+            if filesystem.get_file_info(prefix).type != fs.FileType.Directory:
+                raise ValueError(
+                    "The filesystem URI must refer to a directory"
+                )
+            filesystem = fs.SubTreeFileSystem(prefix, filesystem)
+    if filesystem is not None:
+        if not isinstance(filesystem, fs.FileSystem):
+            path = filesystem._strip_protocol(path)
+        return filesystem, path
+    if not storage_options:
+        try:
+            return fs.FileSystem.from_uri(path)
+        except pa.ArrowInvalid:
+            if "://" not in path and "::" not in path:
+                return fs.LocalFileSystem(), path
+    return _parquet_fsspec_path(path, storage_options)
+
+
+def _index_only_parquet_table(
+    df, path, filesystem, index, partition_cols, options, existing
+):
+    import pyarrow as pa
+    import pyarrow.dataset as ds
+
+    partitioning = partition_cols or options.get("partitioning")
+    fields = (
+        partitioning.schema.names
+        if isinstance(partitioning, ds.Partitioning)
+        else partitioning or ()
+    )
+    is_range = isinstance(df.index, RangeIndex)
+    native_field = "__index_level_0__" if is_range else "index"
+    ambiguous = is_range or (
+        not isinstance(df.index, MultiIndex) and df.index.name is None
+    )
+    schema = options.pop("schema", None)
+    # Match the native writer unless an explicit schema names the index.
+    use_native = ambiguous and (
+        schema.names == [native_field]
+        if schema is not None
+        else not fields or native_field in fields
+    )
+    if existing and len(df) and index is not False:
+        # cuDF and pandas use different physical names for a named range
+        # or an unnamed ordinary index. Reuse the dataset's existing field.
+        dataset = ds.dataset(
+            path,
+            filesystem=filesystem,
+            format="parquet",
+            exclude_invalid_files=True,
+        )
+        metadata = dataset.schema.pandas_metadata
+        if metadata and (names := metadata.get("index_columns")):
+            if isinstance(names[0], dict):
+                raise ValueError(
+                    "Cannot append a physical index to a metadata-only RangeIndex"
+                )
+            use_native = ambiguous and names == [native_field]
+
+    table = pa.Table.from_pandas(
+        _empty_frame_to_pandas_for_parquet(df),
+        preserve_index=index is not False,
+    )
+    if (
+        use_native
+        and index is not False
+        and table.column_names != [native_field]
+    ):
+        # Rename only the physical field. The index and column labels stay intact.
+        metadata = table.schema.pandas_metadata
+        metadata["index_columns"] = [native_field]
+        metadata["columns"][0]["field_name"] = native_field
+        table = table.rename_columns([native_field]).replace_schema_metadata(
+            {b"pandas": json.dumps(metadata)}
+        )
+    if schema is not None:
+        if schema.names != table.column_names:
+            raise ValueError(
+                "The supplied schema must preserve the existing "
+                f"{type(df.index).__name__} field"
+            )
+        table = table.cast(
+            schema.with_metadata(
+                table.schema.metadata | (schema.metadata or {})
+            )
+        )
+    if table.num_rows and table.num_columns:
+        columns = set(table.column_names)
+        partition_fields = set(fields)
+        if isinstance(partitioning, ds.Partitioning):
+            partition_fields &= columns
+        if columns == partition_fields:
+            raise ValueError(
+                "An index-only Parquet dataset needs at least one non-partition field "
+                "to preserve its rows"
+            )
+    return table
+
+
 @ioutils.doc_to_parquet()
 @_performance_tracking
 def to_parquet(
@@ -1744,11 +1893,6 @@ def to_parquet(
                 "partition_offsets will be ignored when engine is not cudf"
             )
 
-        # If index is empty set it to the expected default value of True
-        if index is None:
-            index = True
-
-        pa_table = df.to_arrow(preserve_index=index)
         # Check for conflicting arguments in kwargs
         if "root_path" in kwargs:
             raise ValueError(
@@ -1757,6 +1901,80 @@ def to_parquet(
         if "partition_cols" in kwargs:
             raise ValueError(
                 "'partition_cols' should be passed directly to to_parquet(), not in kwargs"
+            )
+        path = ioutils.stringify_pathlike(path)
+        index_only = (
+            engine == "pyarrow"
+            and not df._num_columns
+            and get_option("mode.pandas_compatible")
+        )
+        if engine == "pyarrow":
+            filesystem, path = _pyarrow_destination(
+                path, filesystem, storage_options
+            )
+
+        if index_only:
+            import pyarrow as pa
+            import pyarrow.dataset as ds
+            import pyarrow.fs as fs
+
+            existing = isinstance(path, str) and (
+                filesystem.get_file_info(path).type == fs.FileType.Directory
+                if isinstance(filesystem, fs.FileSystem)
+                else filesystem.isdir(path)
+            )
+            dataset_options = inspect.signature(
+                ds.write_dataset
+            ).parameters.keys() - {
+                "data",
+                "base_dir",
+                "format",
+                "file_options",
+                "schema",
+            }
+            if (
+                not existing
+                and partition_cols is None
+                and kwargs.keys().isdisjoint(dataset_options)
+            ):
+                frame = _empty_frame_to_pandas_for_parquet(df)
+                # A metadata-only range would leave no physical column
+                # to carry the row count in the Parquet footer.
+                if index is None and len(frame):
+                    index = True
+                if args or kwargs or compression != "snappy":
+                    # Validate before pandas can truncate an existing file.
+                    probe = kwargs.copy()
+                    if "metadata_collector" in probe:
+                        probe["metadata_collector"] = []
+                    with warnings.catch_warnings(record=True):
+                        frame.iloc[:0].to_parquet(
+                            pa.MockOutputStream(),
+                            *args,
+                            engine=engine,
+                            compression=compression,
+                            index=index,
+                            **probe,
+                        )
+                return frame.to_parquet(
+                    path,
+                    *args,
+                    engine=engine,
+                    compression=compression,
+                    index=index,
+                    filesystem=filesystem,
+                    **kwargs,
+                )
+            if not isinstance(path, str):
+                raise ValueError(
+                    "PyArrow dataset options require a directory path"
+                )
+            pa_table = _index_only_parquet_table(
+                df, path, filesystem, index, partition_cols, kwargs, existing
+            )
+        else:
+            pa_table = df.to_arrow(
+                preserve_index=True if index is None else index
             )
         # Type ignore: mypy complains about potential duplicate arguments from *args
         # but our API design allows passing additional args/kwargs to pyarrow

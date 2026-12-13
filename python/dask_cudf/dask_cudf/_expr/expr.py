@@ -191,13 +191,13 @@ def _patched_var(
 # TODO: Fix RepartitionQuantiles and remove this in cudf>24.06
 
 _original_get_divisions = _shuffle_module._get_divisions
-_original_calculate_divisions = _shuffle_module._calculate_divisions
+if PANDAS_GE_31:
+    _original_calculate_divisions = _shuffle_module._calculate_divisions
 
 
 def _patched_calculate_divisions(frame, other, *args, **kwargs):
     if (
-        PANDAS_GE_31
-        and isinstance(other._meta, (cudf.Series, cudf.Index))
+        isinstance(other._meta, (cudf.Series, cudf.Index))
         and other._meta.dtype.kind in "iu"
     ):
         # All-null integer partitions otherwise contribute NaN quantiles,
@@ -245,6 +245,7 @@ def _patch_dask_expr():
         CumulativeBlockwise._kwargs = PatchCumulativeBlockwise._kwargs
         Expr.var = _patched_var
         _shuffle_module._get_divisions = _patched_get_divisions
-        _shuffle_module._calculate_divisions = _patched_calculate_divisions
+        if PANDAS_GE_31:
+            _shuffle_module._calculate_divisions = _patched_calculate_divisions
         EnforceRuntimeDivisions._divisions = _patched_erd_divisions
         _PATCHED = True

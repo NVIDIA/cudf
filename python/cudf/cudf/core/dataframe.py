@@ -53,6 +53,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils, reshape
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
@@ -92,6 +93,8 @@ from cudf.core.index import (
 )
 from cudf.core.indexed_frame import (
     IndexedFrame,
+    _append_new_row,
+    _can_promote_expanding_integer,
     _check_duplicate_level_names,
     _FrameIndexer,
     _indices_from_labels,
@@ -355,9 +358,17 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
             # Validation and per-column assignment must reuse the same labels.
             key = (list(key[0]), key[1])
 
+        # Distinct NaN objects can denote the same column in pandas,
+        # even though lookup in the underlying mapping compares identity.
+        if is_scalar(key[1]) and pd.isna(key[1]):
+            pos = self._frame._data.to_pandas_index.get_indexer([key[1]])[0]
+            if pos != -1:
+                key = key[0], self._frame._data.names[pos]
         try:
             columns_df = self._frame._get_columns_by_label(key[1])
         except KeyError:
+            if is_scalar(key[0]) and is_scalar(key[1]) and is_scalar(value):
+                return self._insert_scalar_column(*key, value)
             if not self._frame.empty and isinstance(key[0], slice):
                 indexer = indexing_utils.find_label_range_or_mask(
                     key[0], self._frame.index
@@ -389,6 +400,7 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                 new_ser = new_ser._align_to_index(
                     self._frame.index, how="right"
                 )
+            self._check_new_boolean_column(new_ser)
 
             if len(self._frame) == 0:
                 self._frame.index = (
@@ -441,11 +453,83 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                     if not is_scalar(key[0]):
                         raise
                     if not columns_df._num_columns:
+                        if (
+                            PANDAS_GE_31
+                            and not self._frame._num_columns
+                            and isinstance(key[1], slice)
+                            and key[1] == slice(None)
+                        ):
+                            # There are no data columns to transfer. Let pandas
+                            # resolve the new index label and preserve its
+                            # RangeIndex, name, and dtype rules.
+                            index_frame = pd.DataFrame(
+                                index=self._frame.index.to_pandas()
+                            )
+                            index_frame.loc[key] = value
+                            self._frame.index = ensure_index(index_frame.index)
                         return
-                    # TODO: There is a potential bug here if the inplace modifications
-                    # done above fail half-way we are left with a partially modified
-                    # frame. Need to handle this case better.
+                    if self._try_staged_loc_append(
+                        key[0] if row_only else key, value
+                    ):
+                        return
+                    self.append_new_row(
+                        key,
+                        itertools.repeat(value, columns_df._num_columns),
+                        columns_df=columns_df,
+                    )
+
+            elif (
+                row_only
+                and is_scalar(key[0])
+                and isinstance(value, (list, tuple))
+                and key[0] not in self._frame.index
+                and all(is_scalar(item) for item in value)
+            ):
+                if not columns_df._num_columns:
+                    raise ValueError(
+                        "cannot set a frame with no defined columns"
+                    )
+                if len(value) != columns_df._num_columns:
+                    raise ValueError(
+                        "cannot set a row with mismatched columns"
+                    )
+                if self._try_staged_loc_append(key[0], value):
+                    return
+                if len(self._frame):
                     self.append_new_row(key, value, columns_df=columns_df)
+                else:
+                    # pandas infers the row's common dtype before splitting it
+                    # into columns. Mixed object rows infer each scalar separately.
+                    row = pd.Series(value)
+                    dtype = (
+                        None if row.dtype == np.dtype("object") else row.dtype
+                    )
+                    columns = [as_column([item], dtype=dtype) for item in row]
+                    if self._cast_warnings is not None:
+                        for i, (old, new) in enumerate(
+                            zip(self._frame._columns, columns, strict=True)
+                        ):
+                            if (
+                                old.dtype != new.dtype
+                                and old.dtype != np.dtype("object")
+                                and not new.is_all_null
+                            ):
+                                if (
+                                    old.dtype.kind in "iu"
+                                    and new.dtype.kind == "f"
+                                ):
+                                    columns[i] = _append_new_row(
+                                        old,
+                                        row.iloc[i],
+                                        cast_warnings=self._cast_warnings,
+                                    )
+                                elif not new.can_cast_safely(old.dtype):
+                                    self._cast_warnings.append(
+                                        (old.dtype, new.dtype)
+                                    )
+                    data = self._frame._data._from_columns_like_self(columns)
+                    index = self._index_with_new_label(key[0])
+                    self._frame._data, self._frame._index = data, index
 
             elif isinstance(value, cudf.DataFrame):
                 if value.shape != self._frame.loc[key[0]].shape:
@@ -555,6 +639,50 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                                 self._frame[col].loc[key[0]] = value
                             else:
                                 self._frame[col].loc[key[0]] = value[i]
+
+    def _insert_scalar_column(self, row, name, value):
+        frame = self._frame
+        if row in frame.index:
+            index = frame.index
+            data = frame._data.copy()
+        else:
+            index = self._index_with_new_label(row)
+            data = frame._data._from_columns_like_self(
+                self._expanded_columns({}, partial=True)
+            )
+        value_col = as_column(value, length=1)
+        dtype = value_col.dtype
+        if (
+            isinstance(dtype, np.dtype)
+            and dtype.kind in "iu"
+            and _can_promote_expanding_integer(value_col, value)
+        ):
+            dtype = np.dtype("float64")
+        series = Series._from_column(
+            column_empty(len(index), dtype), index=index
+        )
+        series.loc[row] = value
+        self._check_new_boolean_column(series)
+        if not len(data):
+            data.label_dtype = frame._data.to_pandas_index.insert(
+                0, name
+            ).dtype
+        data.insert(name, series._column)
+        frame._data, frame._index = data, index
+
+    @staticmethod
+    def _check_new_boolean_column(series):
+        if (
+            PANDAS_GE_31
+            and get_option("mode.pandas_compatible")
+            and series.dtype == np.dtype("bool")
+            and series._column.has_nulls()
+        ):
+            # pandas stores unassigned rows as object NaNs. A nullable
+            # boolean column would expose them as None in cudf.pandas.
+            raise NotImplementedError(
+                "Partial boolean column expansion with object NaN is not supported"
+            )
 
 
 class _DataFrameAtIndexer(_DataFrameLocIndexer):

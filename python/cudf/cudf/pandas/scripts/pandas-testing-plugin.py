@@ -14,6 +14,7 @@ from statistics import median
 
 import pytest
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas.fast_slow_proxy import (
     _fast_function_call,
     _slow_function_call,
@@ -743,7 +744,9 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-uint32-True]": "Failed: DID NOT RAISE <class 'TypeError'>",
     "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-uint64-True]": "Failed: DID NOT RAISE <class 'TypeError'>",
     "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-uint8-True]": "Failed: DID NOT RAISE <class 'TypeError'>",
-    "tests/extension/test_arrow.py::TestArrowArray::test_setitem_with_expansion_row[string]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different",
+    "tests/extension/test_arrow.py::TestArrowArray::test_setitem_with_expansion_row[string]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different"
+    if not PANDAS_GE_31
+    else None,
     "tests/extension/test_arrow.py::TestArrowArray::test_unstack[decimal128(7, 3)-frame-index1]": "AssertionError: DataFrame.iloc[:, 1] (column name='('A', 'B')') are different",
     "tests/extension/test_arrow.py::TestArrowArray::test_unstack[decimal128(7, 3)-frame-index2]": "AssertionError: DataFrame.iloc[:, 1] (column name='('A', 'B')') are different",
     "tests/extension/test_arrow.py::TestArrowArray::test_unstack[decimal128(7, 3)-frame-index3]": "AssertionError: DataFrame.iloc[:, 0] (column name='('A', 'A')') are different",
@@ -1006,10 +1009,18 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_string.py::TestStringArray::test_astype_own_type[string=string[pyarrow]-True-False]": "TODO: Add a reason for failure",
     "tests/extension/test_string.py::TestStringArray::test_astype_own_type[string=string[python]-False-False]": "TODO: Add a reason for failure",
     "tests/extension/test_string.py::TestStringArray::test_astype_own_type[string=string[python]-True-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_string.py::TestStringArray::test_setitem_with_expansion_row[string=str[python]-False]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different",
-    "tests/extension/test_string.py::TestStringArray::test_setitem_with_expansion_row[string=str[python]-True]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different",
-    "tests/extension/test_string.py::TestStringArray::test_setitem_with_expansion_row[string=string[python]-False]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different",
-    "tests/extension/test_string.py::TestStringArray::test_setitem_with_expansion_row[string=string[python]-True]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different",
+    "tests/extension/test_string.py::TestStringArray::test_setitem_with_expansion_row[string=str[python]-False]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_setitem_with_expansion_row[string=str[python]-True]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_setitem_with_expansion_row[string=string[python]-False]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different"
+    if not PANDAS_GE_31
+    else None,
+    "tests/extension/test_string.py::TestStringArray::test_setitem_with_expansion_row[string=string[python]-True]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different"
+    if not PANDAS_GE_31
+    else None,
     "tests/extension/test_string.py::TestStringArray::test_unstack[string=str[pyarrow]-False-frame-index1]": "AssertionError: DataFrame.iloc[:, 1] (column name='('A', 'B')') are different",
     "tests/extension/test_string.py::TestStringArray::test_unstack[string=str[pyarrow]-False-frame-index2]": "AssertionError: DataFrame.iloc[:, 1] (column name='('A', 'B')') are different",
     "tests/extension/test_string.py::TestStringArray::test_unstack[string=str[pyarrow]-False-frame-index3]": "AssertionError: DataFrame.iloc[:, 0] (column name='('A', 'A')') are different",
@@ -2719,7 +2730,9 @@ NODEIDS_THAT_FAIL = {
     "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[setitem-uint8]": "TODO: Add a reason for failure",
     "tests/series/indexing/test_setitem.py::TestSetitemTimedelta64IntoNumeric::test_index_where[int]": "TODO: Add a reason for failure",
     "tests/series/indexing/test_setitem.py::TestSetitemTimedelta64IntoNumeric::test_series_where[int]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemWithExpansion::test_setitem_enlarge_with_na[na5-target_na5-int64-object-2-False]": "AssertionError: Attributes of Series are different",
+    "tests/series/indexing/test_setitem.py::TestSetitemWithExpansion::test_setitem_enlarge_with_na[na5-target_na5-int64-object-2-False]": "AssertionError: Attributes of Series are different"
+    if not PANDAS_GE_31
+    else None,
     "tests/series/indexing/test_setitem.py::test_setitem_scalar_into_readonly_backing_data": "TODO: Add a reason for failure",
     "tests/series/indexing/test_setitem.py::test_setitem_slice_into_readonly_backing_data": "TODO: Add a reason for failure",
     "tests/series/indexing/test_where.py::test_where_inplace": "assert None is 0    0.189053382\n1            NaN\n2            NaN\n3            NaN\n4    1.799707383\ndtype: float64",

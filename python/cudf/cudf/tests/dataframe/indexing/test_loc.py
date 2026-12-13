@@ -126,7 +126,6 @@ def test_loc_setitem_list_11944():
     assert_eq(df, cdf)
 
 
-@pytest.mark.xfail(reason="https://github.com/NVIDIA/cudf/issues/12504")
 def test_loc_setitem_extend_empty_12504():
     df = pd.DataFrame(columns=["a"])
     cdf = cudf.from_pandas(df)

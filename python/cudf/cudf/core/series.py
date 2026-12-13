@@ -344,7 +344,8 @@ class _SeriesLocIndexer(_FrameIndexer):
                 and not isinstance(self._frame.index, cudf.MultiIndex)
                 and is_scalar(value)
             ):
-                self.append_new_row(key, value, column=True)
+                if not self._try_staged_loc_append(key, value):
+                    self.append_new_row(key, value)
                 return
             else:
                 raise e

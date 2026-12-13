@@ -52,6 +52,8 @@ cuda::device_buffer<T> to_device(std::vector<T> const& host)
   if (not host.empty()) {
     cudf::detail::cuda_memcpy_async<T>(
       cudf::device_span<T>{dev.data(), dev.size()}, cudf::host_span<T const>{host}, test_stream);
+    // The host source is a temporary here; the copy must finish before it dies.
+    cudf::detail::sync_stream(test_stream);
   }
   return dev;
 }

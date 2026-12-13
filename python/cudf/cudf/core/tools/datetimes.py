@@ -560,6 +560,7 @@ def _process_col(
         if (
             PANDAS_GE_31
             and col.dtype.kind == "u"
+            and col.dtype.itemsize == 8
             and unit in (None, "ns")
             and format is None
             and (col > np.iinfo(np.int64).max).any()
@@ -578,12 +579,15 @@ def _process_col(
                 unit_to_nanoseconds_conversion[unit]
                 // unit_to_nanoseconds_conversion["s"]
             )
-            if (col > int(np.iinfo(np.int64).max) // factor).any() or (
-                col <= int(np.iinfo(np.int64).min) // factor
-            ).any():
-                raise pd.errors.OutOfBoundsDatetime(
-                    f"cannot convert input with unit '{unit}'"
-                )
+            # Even uint32 weeks fit in signed seconds. For wider inputs,
+            # check both limits with one reduction before multiplying.
+            if col.dtype.itemsize == 8 and not col.is_all_null:
+                lo, hi = col.minmax()
+                limit = np.iinfo(np.int64).max // factor
+                if int(lo) < -limit or int(hi) > limit:
+                    raise pd.errors.OutOfBoundsDatetime(
+                        f"cannot convert input with unit '{unit}'"
+                    )
             col = col.astype(np.dtype("int64")) * factor
 
         if format is not None:

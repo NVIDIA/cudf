@@ -1011,7 +1011,7 @@ class DatetimeColumn(TemporalBaseColumn):
         )
         is_arrow = isinstance(self.dtype, pd.ArrowDtype)
         dtype = get_compatible_timezone(pd.DatetimeTZDtype(self.time_unit, tz))
-        tzname = dtype.tz.key
+        tzname = str(dtype.tz)
         ambiguous_col, nonexistent_col = self._find_ambiguous_and_nonexistent(
             tzname
         )

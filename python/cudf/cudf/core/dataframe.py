@@ -94,6 +94,7 @@ from cudf.core.indexed_frame import (
     IndexedFrame,
     _check_duplicate_level_names,
     _FrameIndexer,
+    _gather_map_from_positions,
     _indices_from_labels,
     doc_reset_index_template,
 )
@@ -9601,14 +9602,96 @@ if merge_doc is not None:
     )
 
 
+def _align_duplicate_datetime_rows(lhs, rhs):
+    # A repeated instant has one result per matching pair, in original
+    # left-row then right-row order. Sorting only by timestamp loses ties.
+    left_time, right_time = lhs.index._column, rhs.index._column
+    if left_time.dtype != right_time.dtype:
+        # An empty side contributes no ticks to the joined index resolution.
+        common = find_common_type(
+            [
+                np.dtype(f"M8[{col.time_unit}]")
+                for col in (left_time, right_time)
+                if len(col)
+            ]
+        )
+        dtype = pd.DatetimeTZDtype(np.datetime_data(common)[0], lhs.index.tz)
+        left_time, right_time = (
+            left_time.astype(dtype),
+            right_time.astype(dtype),
+        )
+    left = DataFrame._from_data(
+        {"time": left_time, "left": ColumnBase.from_range(range(len(lhs)))}
+    )
+    right = DataFrame._from_data(
+        {"time": right_time, "right": ColumnBase.from_range(range(len(rhs)))}
+    )
+    pairs = left.merge(right, how="outer", on="time").sort_values(
+        ["time", "left", "right"],
+        # A non-unique join sorts NaT first. An empty side instead sorts
+        # the surviving index, which puts NaT last.
+        na_position="first" if len(lhs) and len(rhs) else "last",
+    )
+    index = DatetimeIndex._from_column(
+        pairs._data["time"],
+        name=lhs.index.name if len(lhs) else rhs.index.name,
+    )
+    aligned = []
+    for frame, name in ((lhs, "left"), (rhs, "right")):
+        result = frame._gather(
+            _gather_map_from_positions(pairs._data[name], len(frame)),
+            keep_index=False,
+        )
+        result.index = index
+        aligned.append(result)
+    return tuple(aligned)
+
+
 def _align_indices(lhs, rhs):
     """
     Internal util to align the indices of two DataFrames. Returns a tuple of
     the aligned dataframes, or the original arguments if the indices are the
     same, or if rhs isn't a DataFrame.
     """
+    if not isinstance(rhs, DataFrame):
+        return lhs, rhs
+    mixed_zones = (
+        isinstance(lhs.index, DatetimeIndex)
+        and isinstance(rhs.index, DatetimeIndex)
+        and lhs.index.tz is not None
+        and rhs.index.tz is not None
+        and lhs.index.tz != rhs.index.tz
+    )
+    if mixed_zones:
+        # A mixed-zone outer join sorts UTC instants and matches repeated
+        # labels even when the two axes started in the same order.
+        lhs = DataFrame._from_data(
+            lhs._data, index=lhs.index.tz_convert("UTC")
+        )
+        rhs = DataFrame._from_data(
+            rhs._data, index=rhs.index.tz_convert("UTC")
+        )
     lhs_out, rhs_out = lhs, rhs
-    if isinstance(rhs, DataFrame) and not lhs.index.equals(rhs.index):
+    same = lhs.index.equals(rhs.index)
+    if mixed_zones:
+        if not lhs.index.is_unique or not rhs.index.is_unique:
+            return _align_duplicate_datetime_rows(lhs, rhs)
+        if same:
+            if lhs.index.is_monotonic_increasing:
+                return lhs, rhs
+            aligned_left, aligned_right = lhs.sort_index(), rhs.sort_index()
+            # Reversing a regular sequence preserves its offset alias (e.g. 24h).
+            freq = lhs.index.freq
+            aligned_left.index._freq = -freq if freq is not None else None
+            aligned_right.index = aligned_left.index
+            return aligned_left, aligned_right
+        if cudf.get_option("mode.pandas_compatible"):
+            # Joining unequal unique axes may retain or infer calendar offsets,
+            # including anchored weeks and custom business calendars.
+            raise NotImplementedError(
+                "Joining unequal mixed-timezone indexes requires pandas frequency inference"
+            )
+    if not same:
         df = lhs.merge(
             rhs,
             sort=True,

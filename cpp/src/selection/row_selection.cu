@@ -3,11 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- */
-
 #include "row_selection.hpp"
 
 #include <cudf/copying.hpp>
@@ -344,15 +339,13 @@ std::unique_ptr<selection> select_ranges(selection_view const& parent,
     static_cast<size_t>(parent.num_rows) + 1, stream, out_mr);
   if (parent.num_rows > 0) {
     // The exclusive scan of the lengths IS the run-start array (start_i = sum of the
-    // lengths before i); only the trailing slot is overwritten with the total.
+    // lengths before i); the padded scan writes the trailing total device-side, so no
+    // host-to-device copy ever reads stack-local memory after the frame exits.
     thrust::exclusive_scan(
       policy, lengths.begin(), lengths.end(), run_starts.begin(), size_type{0});
   }
   auto const total = thrust::reduce(policy, lengths.begin(), lengths.end(), size_type{0});
-  cudf::detail::cuda_memcpy_async<size_type>(
-    cudf::device_span<size_type>{run_starts.data() + parent.num_rows, 1},
-    cudf::host_span<size_type const>{&total, 1},
-    stream);
+  thrust::fill_n(policy, run_starts.begin() + parent.num_rows, 1, total);
 
   auto map = cuda::device_buffer<size_type>(stream, out_mr, total, cuda::no_init);
   if (total > 0) {
@@ -492,8 +485,6 @@ std::unique_ptr<selection> compose(selection_view const& level2,
     if (need_presence) {
       // Drop the presence buffer when no row was actually absent: an all-present chain must
       // stay indistinguishable from a stock gather, whose output is non-nullable.
-      auto absent_count =
-        cudf::detail::make_zeroed_device_buffer_async<size_type>(1, stream, mr.as_temporary());
       auto const counting = cuda::counting_iterator<size_type>{0};
       auto const absent   = thrust::transform_reduce(
         rmm::exec_policy_nosync(stream, temp_mr),
@@ -505,17 +496,8 @@ std::unique_ptr<selection> compose(selection_view const& level2,
         },
         size_type{0},
         thrust::plus<size_type>{});
-      cudf::detail::cuda_memcpy_async<size_type>(
-        cudf::device_span<size_type>{absent_count.data(), 1},
-        cudf::host_span<size_type const>{&absent, 1},
-        stream);
-      size_type host_absent{};
-      cudf::detail::cuda_memcpy_async<size_type>(
-        cudf::host_span<size_type>{&host_absent, 1},
-        cudf::device_span<size_type const>(absent_count.data(), 1),
-        stream);
       cudf::detail::sync_stream(stream);
-      if (host_absent == 0) { presence.reset(); }
+      if (absent == 0) { presence.reset(); }
     }
   }
 
@@ -569,6 +551,16 @@ std::unique_ptr<table> gather(selected_table_view const& selected,
     }
     if (bound.empty()) { continue; }
 
+    if (rows.maps[s].kind == row_map_kind::IDENTITY and
+        num_rows == selected.sources[s].num_rows()) {
+      // Output row i IS source row i and the row counts coincide: the gathered column IS
+      // the source column, so no index resolution and no gather.
+      for (size_t i = 0; i < positions.size(); ++i) {
+        out[positions[i]] = std::make_unique<column>(bound[i], stream, mr);
+      }
+      continue;
+    }
+
     // Out-of-bounds sentinel for absent rows under NULLIFY; never negative.
     auto const absent_sentinel = selected.sources[s].num_rows();
     auto map = resolve_rows(rows.maps[s], num_rows, absent_sentinel, stream, temp_mr);
@@ -589,64 +581,88 @@ std::unique_ptr<table> gather(selected_table_view const& selected,
 
 void advance_join_chain(join_chain& chain,
                         chain_join_type join_type,
-                        selected_join_output const& output,
+                        selected_join_output&& output,
                         cuda::stream_ref stream,
                         cudf::memory_resources mr)
 {
-  CUDF_EXPECTS(output.positions != nullptr and output.right_map != nullptr,
-               "Join output must carry both axes");
-  CUDF_EXPECTS(static_cast<size_type>(output.positions->size()) == output.num_rows and
-                 static_cast<size_type>(output.right_map->size()) == output.num_rows,
+  CUDF_EXPECTS(output.right_map != nullptr, "Join output must carry the right-map axis");
+  CUDF_EXPECTS(static_cast<size_type>(output.right_map->size()) == output.num_rows,
+               "Join output axes must match the output row count");
+  CUDF_EXPECTS(output.positions != nullptr or output.positions_identity or output.num_rows == 0,
+               "A non-identity join output must carry the positions axis");
+  CUDF_EXPECTS(output.positions == nullptr or
+                 static_cast<size_type>(output.positions->size()) == output.num_rows,
                "Join output axes must match the output row count");
   CUDF_EXPECTS(not chain._finalized, "No link may follow the chain's right/full outer final link");
 
-  // Axis views for the reindex pass: fact axis first, then the accumulated dims.
-  auto const positions_axis = row_map_view{
-    row_map_kind::EXPLICIT,
-    0,
-    1,
-    device_span<size_type const>(output.positions->data(), output.positions->size()),
-    output.positions_presence ? device_span<bitmask_type const>(output.positions_presence->data(),
-                                                                output.positions_presence->size())
-                              : device_span<bitmask_type const>{},
-    false};
-  auto const new_dim_axis = row_map_view{
-    row_map_kind::EXPLICIT,
-    0,
-    1,
-    device_span<size_type const>(output.right_map->data(), output.right_map->size()),
-    output.right_map_presence ? device_span<bitmask_type const>(output.right_map_presence->data(),
-                                                                output.right_map_presence->size())
-                              : device_span<bitmask_type const>{},
-    false};
+  auto const positions_axis =
+    output.positions_identity
+      ? row_map_view{row_map_kind::IDENTITY, 0, 1, {}, {}, false}
+      : row_map_view{
+          row_map_kind::EXPLICIT,
+          0,
+          1,
+          device_span<size_type const>(output.positions->data(), output.positions->size()),
+          output.positions_presence
+            ? device_span<bitmask_type const>(output.positions_presence->data(),
+                                              output.positions_presence->size())
+            : device_span<bitmask_type const>{},
+          false};
 
   auto const num_rows = output.num_rows;
-  if (chain._maps.empty()) {
-    // First link: the positions map IS the fact axis (output rows -> the chain's source
-    // selection rows), already in the new output space; absence rides along on it.
-    chain._maps.push_back(std::move(*output.positions));
-    chain._presences.push_back(
-      output.positions_presence
-        ? std::optional<cuda::device_buffer<bitmask_type>>{std::move(*output.positions_presence)}
-        : std::nullopt);
-    chain._num_rows = num_rows;
-  } else if (num_rows != chain._num_rows) {
-    // INNER/RIGHT_OUTER/FULL_OUTER change the output row space: reindex every accumulated
-    // axis (fact and dims) by the new join's positions map, conjoining absence.
-    auto new_maps      = std::vector<std::optional<cuda::device_buffer<size_type>>>{};
-    auto new_presences = std::vector<std::optional<cuda::device_buffer<bitmask_type>>>{};
-    new_maps.reserve(chain._views.size() + 1);
-    new_presences.reserve(chain._views.size() + 1);
-    for (auto const& prior : chain._views) {
-      auto reindexed = reindex_axis(prior, chain._num_rows, positions_axis, num_rows, stream, mr);
-      new_maps.push_back(std::move(reindexed.map));
-      new_presences.push_back(std::move(reindexed.presence));
+  if (chain._num_rows == 0) {
+    // Fresh chain: the positions map becomes the fact axis (output rows -> fact source
+    // rows). An identity positions map leaves the fact axis IDENTITY and must cover no
+    // rows, or the chain state would claim output rows that resolve nothing.
+    CUDF_EXPECTS(not output.positions_identity or num_rows == 0,
+                 "An identity output cannot seed a chain (it resolves no fact rows)");
+    if (not output.positions_identity) {
+      chain._maps.insert(chain._maps.begin(), std::move(*output.positions));
+      chain._presences.insert(
+        chain._presences.begin(),
+        output.positions_presence
+          ? std::optional<cuda::device_buffer<bitmask_type>>{std::move(*output.positions_presence)}
+          : std::nullopt);
+      chain._fact_identity = false;
     }
-    chain._maps      = std::move(new_maps);
-    chain._presences = std::move(new_presences);
-    chain._num_rows  = num_rows;
+  } else if (not output.positions_identity) {
+    // The link reshapes the output row space: reindex every accumulated axis by the new
+    // positions map, conjoining absence. An IDENTITY fact axis reindexed by `positions`
+    // IS `positions` itself, so it adopts the buffer instead of launching a kernel.
+    if (chain._fact_identity) {
+      chain._maps.insert(chain._maps.begin(), std::move(*output.positions));
+      chain._presences.insert(
+        chain._presences.begin(),
+        output.positions_presence
+          ? std::optional<cuda::device_buffer<bitmask_type>>{std::move(*output.positions_presence)}
+          : std::nullopt);
+      chain._fact_identity = false;
+    } else {
+      for (size_t i = 0; i < chain._maps.size(); ++i) {
+        auto const view = row_map_view{
+          row_map_kind::EXPLICIT,
+          0,
+          1,
+          device_span<size_type const>(chain._maps[i]->data(), chain._maps[i]->size()),
+          chain._presences[i] ? device_span<bitmask_type const>(chain._presences[i]->data(),
+                                                                chain._presences[i]->size())
+                              : device_span<bitmask_type const>{},
+          false};
+        auto reindexed = reindex_axis(view, chain._num_rows, positions_axis, num_rows, stream, mr);
+        chain._maps[i] = std::move(reindexed.map);
+        chain._presences[i] = std::move(reindexed.presence);
+      }
+    }
+  } else {
+    // Identity composition: output row j is selection row j, so the accumulated axes carry
+    // over unchanged and the output must cover exactly the chain's rows.
+    CUDF_EXPECTS(num_rows == chain._num_rows,
+                 "An identity join output must cover the chain's current rows");
   }
-  // Every join type appends its dim axis; LEFT_OUTER additionally keeps the fact axis 1:1.
+  chain._num_rows = num_rows;
+
+  // Every join type appends its dim axis; a 1:1 LEFT_OUTER additionally keeps the fact axis
+  // IDENTITY (handled above by leaving it untouched).
   chain._maps.push_back(std::move(*output.right_map));
   chain._presences.push_back(
     output.right_map_presence
@@ -654,6 +670,9 @@ void advance_join_chain(join_chain& chain,
       : std::nullopt);
 
   chain._views.clear();
+  if (chain._fact_identity) {
+    chain._views.push_back(row_map_view{row_map_kind::IDENTITY, 0, 1, {}, {}, false});
+  }
   for (size_t i = 0; i < chain._maps.size(); ++i) {
     auto& map      = *chain._maps[i];
     auto& presence = chain._presences[i];
@@ -675,7 +694,68 @@ selection_view join_chain_view(join_chain const& chain)
 {
   return {chain._num_rows, std::span<row_map_view const>(chain._views), {}};
 }
+
 }  // namespace detail
+
+namespace {
+// A member function cannot carry an extended __device__ lambda (nvcc requires the enclosing
+// class to allow its address to be taken), so the seed-clone helper lives at namespace scope.
+struct strided_seed_fn {
+  size_type offset;
+  size_type stride;
+  __device__ size_type operator()(size_type row) const { return offset + row * stride; }
+};
+}  // namespace
+
+join_chain::join_chain(selection_view const& initial_fact,
+                       cuda::stream_ref stream,
+                       cudf::memory_resources mr)
+{
+  cudf::detail::validate_selection_view(initial_fact);
+  CUDF_EXPECTS(initial_fact.maps.size() == 1,
+               "A chain seed requires a single-axis selection over the fact table");
+  CUDF_EXPECTS(initial_fact.num_rows > 0, "A chain seed selection must be non-empty");
+
+  auto const& axis = initial_fact.maps.front();
+  if (axis.kind == row_map_kind::IDENTITY) { return; }  // Identity seed = default chain.
+
+  // Clone the axis into owning buffers: the caller's selection may die after construction.
+  auto map = cuda::device_buffer<size_type>(
+    stream, mr.get_output_mr(), static_cast<std::size_t>(initial_fact.num_rows), cuda::no_init);
+  if (axis.kind == row_map_kind::STRIDED) {
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr.as_temporary()),
+                      cuda::counting_iterator<size_type>{0},
+                      cuda::counting_iterator<size_type>{initial_fact.num_rows},
+                      map.begin(),
+                      strided_seed_fn{axis.offset, axis.stride});
+  } else {
+    CUDF_CUDA_TRY(cudf::detail::memcpy_async(
+      map.data(), axis.map.data(), map.size() * sizeof(size_type), stream.get()));
+    cudf::detail::sync_stream(stream);
+  }
+  std::optional<cuda::device_buffer<bitmask_type>> presence;
+  if (not axis.presence.empty()) {
+    presence = cuda::device_buffer<bitmask_type>(
+      stream, mr.get_output_mr(), axis.presence.size(), cuda::no_init);
+    CUDF_CUDA_TRY(cudf::detail::memcpy_async(presence->data(),
+                                             axis.presence.data(),
+                                             presence->size() * sizeof(bitmask_type),
+                                             stream.get()));
+    cudf::detail::sync_stream(stream);
+  }
+  _maps.push_back(std::move(map));
+  _presences.push_back(std::move(presence));
+  _num_rows      = initial_fact.num_rows;
+  _fact_identity = false;
+  _views.push_back(row_map_view{
+    row_map_kind::EXPLICIT,
+    0,
+    1,
+    device_span<size_type const>(_maps[0]->data(), _maps[0]->size()),
+    _presences[0] ? device_span<bitmask_type const>(_presences[0]->data(), _presences[0]->size())
+                  : device_span<bitmask_type const>{},
+    false});
+}
 
 std::unique_ptr<selection> select_if(selection_view const& rows,
                                      column_view const& boolean_mask,

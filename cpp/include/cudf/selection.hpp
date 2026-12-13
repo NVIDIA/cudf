@@ -320,6 +320,15 @@ struct selected_join_output {
   std::unique_ptr<cuda::device_buffer<bitmask_type>> positions_presence;  ///< Empty = all present
   std::unique_ptr<cuda::device_buffer<bitmask_type>> right_map_presence;  ///< Empty = all present
   size_type num_rows = 0;                                                 ///< Number of output rows
+  /**
+   * @brief True when `positions` is the identity over `num_rows` rows.
+   *
+   * A 1:1 left-outer link emits output rows in selection order, so the positions map is
+   * `i -> i` and the buffer is omitted entirely. `advance` then stores the fact axis as
+   * IDENTITY, keeping subsequent probes and the boundary gather indirection-free.
+   * `positions` is null exactly when this is true and `num_rows > 0`.
+   */
+  bool positions_identity = false;
 };
 
 class join_chain;
@@ -327,7 +336,7 @@ class join_chain;
 namespace detail {
 void advance_join_chain(join_chain& chain,
                         chain_join_type join_type,
-                        selected_join_output const& output,
+                        selected_join_output&& output,
                         cuda::stream_ref stream,
                         cudf::memory_resources mr);
 selection_view join_chain_view(join_chain const& chain);
@@ -350,21 +359,40 @@ class join_chain {
   join_chain() = default;
 
   /**
+   * @brief Seeds the chain with an initial fact selection.
+   *
+   * The first link's probe output positions are in `initial_fact`'s selection-position
+   * space; seeding installs `initial_fact`'s axis as the fact axis so the first advance
+   * resolves output rows back to fact source rows. The axis is copied into owning
+   * device buffers, so `initial_fact`'s backing selection may die after construction.
+   *
+   * @param initial_fact The selection over the fact table the chain starts from.
+   * @param stream CUDA stream used for the device copy.
+   * @param mr Memory resources for the copied buffers.
+   */
+  join_chain(selection_view const& initial_fact,
+             cuda::stream_ref stream,
+             cudf::memory_resources mr);
+
+  /**
    * @brief Applies one join's link to the chain state.
+   *
+   * The output is consumed: its axis buffers move into the chain, so the caller must not
+   * reuse `output` afterwards.
    *
    * @param join_type The join kind of this link.
    * @param output The probe output of this join, in the chain's current selection space.
    * @param stream CUDA stream used for device memory operations and kernel launches.
    * @param mr Memory resources for returned and temporary allocations.
-   * @throws cudf::logic_error if a RIGHT_OUTER or FULL_OUTER link follows another link
-   * (chain-final rule), or if `output` is malformed.
+   * @throws cudf::logic_error if any link follows a finalized RIGHT_OUTER/FULL_OUTER
+   * chain, or if `output` is malformed.
    */
   void advance(chain_join_type join_type,
-               selected_join_output const& output,
+               selected_join_output&& output,
                cuda::stream_ref stream,
                cudf::memory_resources mr)
   {
-    detail::advance_join_chain(*this, join_type, output, stream, mr);
+    detail::advance_join_chain(*this, join_type, std::move(output), stream, mr);
   }
 
   /**
@@ -382,7 +410,7 @@ class join_chain {
 
  private:
   friend void detail::advance_join_chain(
-    join_chain&, chain_join_type, selected_join_output const&, cuda::stream_ref, memory_resources);
+    join_chain&, chain_join_type, selected_join_output&&, cuda::stream_ref, memory_resources);
   friend selection_view detail::join_chain_view(join_chain const&);
 
   size_type _num_rows = 0;
@@ -390,23 +418,10 @@ class join_chain {
   // Owning storage backing the views handed out by view(); buffers move in on advance.
   std::vector<std::optional<cuda::device_buffer<size_type>>> _maps;
   std::vector<std::optional<cuda::device_buffer<bitmask_type>>> _presences;
-  bool _finalized = false;  ///< True after a RIGHT_OUTER/FULL_OUTER advance.
+  bool _finalized     = false;  ///< True after a RIGHT_OUTER/FULL_OUTER advance.
+  bool _fact_identity = false;  ///< True while the fact axis is the identity over all rows.
 };
 
-/**
- * @brief Materializes the bound columns of `selected` at its selected rows.
- *
- * Absent rows produce nulls in every bound column; present rows gather their bound
- * source column values (source nulls stay null). The output columns follow
- * `selected.columns` order and the output row count is `selected.rows.num_rows`.
- *
- * @param selected Sources, column bindings, and row selection to materialize.
- * @param stream CUDA stream used for device memory operations and kernel launches.
- * @param mr Memory resources for returned and temporary allocations.
- * @return Owning table with the bound columns gathered at the selected rows.
- * @throws cudf::logic_error if the axis count does not match the source count, a
- * binding names a nonexistent source or column, or the selection is malformed.
- */
 /**
  * @brief Materializes the bound columns of `selected` at its selected rows.
  *

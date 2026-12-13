@@ -16,6 +16,7 @@
 #include <cuda/std/algorithm.max.h>
 #include <cuda/std/algorithm.min.h>
 #include <cuda/std/algorithm.upper_bound.h>
+#include <thrust/reduce.h>
 
 namespace cudf::detail {
 namespace {
@@ -171,16 +172,24 @@ struct padded_counts {
 }  // namespace
 
 std::pair<cuda::device_buffer<cuda::std::int64_t>, std::size_t> hash_csr_match_offsets(
-  device_span<size_type const> match_counts, cuda::stream_ref stream, cudf::memory_resources mr)
+  device_span<size_type const> match_counts,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr,
+  bool allocate)
 {
   auto const num_rows = static_cast<size_type>(match_counts.size());
   // 64-bit indices keep the end offset's index in range when there are INT32_MAX probe rows
   auto const sizes = cuda::transform_iterator(cuda::counting_iterator<cuda::std::int64_t>{0},
                                               padded_counts{match_counts.data(), num_rows});
   cuda::device_buffer<cuda::std::int64_t> offsets(
-    stream, mr.get_output_mr(), match_counts.size() + 1, cuda::no_init);
-  auto const output_size = cudf::detail::sizes_to_offsets(
-    sizes, sizes + num_rows + 1, offsets.begin(), 0, stream, mr.as_temporary());
+    stream, mr.get_output_mr(), allocate ? match_counts.size() + 1 : 0, cuda::no_init);
+  auto const output_size =
+    allocate ? cudf::detail::sizes_to_offsets(
+                 sizes, sizes + num_rows + 1, offsets.begin(), 0, stream, mr.as_temporary())
+             : thrust::reduce(cudf::detail::exec_policy_nosync(stream, mr.as_temporary()),
+                              match_counts.begin(),
+                              match_counts.end(),
+                              cuda::std::int64_t{0});
   return {std::move(offsets), static_cast<std::size_t>(output_size)};
 }
 
@@ -325,17 +334,19 @@ CUDF_INSTANTIATE_HASH_CSR_PROBE_COUNT(true, hash_csr_nested_equal, hash_csr_row_
 
 #undef CUDF_INSTANTIATE_HASH_CSR_PROBE_COUNT
 
-#define CUDF_INSTANTIATE_HASH_CSR_PROBE_SELECTED_COUNT(EQUAL, HASHER)                           \
-  template void launch_hash_csr_probe_selected_count_kernel<EQUAL, HASHER>(size_type,           \
-                                                                           row_map_view,        \
-                                                                           size_type,           \
-                                                                           bitmask_type const*, \
-                                                                           size_type*,          \
-                                                                           size_type*,          \
-                                                                           hash_table_ref,      \
-                                                                           csr_ref,             \
-                                                                           EQUAL,               \
-                                                                           HASHER,              \
+#define CUDF_INSTANTIATE_HASH_CSR_PROBE_SELECTED_COUNT(EQUAL, HASHER)                            \
+  template void launch_hash_csr_probe_selected_count_kernel<EQUAL, HASHER>(size_type,            \
+                                                                           row_map_view,         \
+                                                                           size_type,            \
+                                                                           bitmask_type const*,  \
+                                                                           size_type*,           \
+                                                                           size_type*,           \
+                                                                           cuda::std::uint32_t*, \
+                                                                           cuda::std::uint64_t*, \
+                                                                           hash_table_ref,       \
+                                                                           csr_ref,              \
+                                                                           EQUAL,                \
+                                                                           HASHER,               \
                                                                            cuda::stream_ref)
 
 CUDF_INSTANTIATE_HASH_CSR_PROBE_SELECTED_COUNT(hash_csr_primitive_equal, hash_csr_primitive_hasher);

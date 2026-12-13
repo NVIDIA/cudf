@@ -210,6 +210,8 @@ CUDF_KERNEL void hash_csr_probe_selected_count_kernel(size_type num_rows,
                                                       bitmask_type const* valid_rows,
                                                       size_type* probe_groups,
                                                       size_type* match_counts,
+                                                      cuda::std::uint32_t* matched_groups,
+                                                      cuda::std::uint64_t* matched_build_rows,
                                                       hash_table_ref map,
                                                       csr_ref csr,
                                                       Equal equal,
@@ -230,10 +232,23 @@ CUDF_KERNEL void hash_csr_probe_selected_count_kernel(size_type num_rows,
     }
 
     auto const found = group != CUDF_SIZE_TYPE_SENTINEL;
+    auto const count = found ? csr.size(static_cast<size_type>(group)) : size_type{0};
     if (probe_groups != nullptr) {
       probe_groups[index] = found ? static_cast<size_type>(group) : CUDF_SIZE_TYPE_SENTINEL;
     }
-    if (match_counts != nullptr) { match_counts[index] = found ? csr.size(group) : size_type{0}; }
+    if (match_counts != nullptr) { match_counts[index] = count; }
+    // Right/full chain links tally which build rows the probe covered so they can size their
+    // output exactly without a second pass, mirroring the stock outer-join tally.
+    if (found && matched_groups != nullptr) {
+      auto matched_group_ref =
+        cuda::atomic_ref<cuda::std::uint32_t, cuda::thread_scope_device>{matched_groups[group]};
+      auto expected = cuda::std::uint32_t{0};
+      if (matched_group_ref.compare_exchange_strong(
+            expected, cuda::std::uint32_t{1}, cuda::memory_order_relaxed)) {
+        cuda::atomic_ref<cuda::std::uint64_t, cuda::thread_scope_device>{*matched_build_rows}
+          .fetch_add(static_cast<cuda::std::uint64_t>(count), cuda::memory_order_relaxed);
+      }
+    }
   }
 }
 
@@ -328,6 +343,8 @@ void launch_hash_csr_probe_selected_count_kernel(size_type num_rows,
                                                  bitmask_type const* valid_rows,
                                                  size_type* probe_groups,
                                                  size_type* match_counts,
+                                                 cuda::std::uint32_t* matched_groups,
+                                                 cuda::std::uint64_t* matched_build_rows,
                                                  hash_table_ref map,
                                                  csr_ref csr,
                                                  Equal equal,
@@ -345,6 +362,8 @@ void launch_hash_csr_probe_selected_count_kernel(size_type num_rows,
                                                          valid_rows,
                                                          probe_groups,
                                                          match_counts,
+                                                         matched_groups,
+                                                         matched_build_rows,
                                                          map,
                                                          csr,
                                                          equal,
@@ -414,6 +433,8 @@ CUDF_EXTERN_HASH_CSR_PROBE_COUNT(true, hash_csr_nested_equal, hash_csr_row_hashe
     bitmask_type const*,                                                           \
     size_type*,                                                                    \
     size_type*,                                                                    \
+    cuda::std::uint32_t*,                                                          \
+    cuda::std::uint64_t*,                                                          \
     hash_table_ref,                                                                \
     csr_ref,                                                                       \
     EQUAL,                                                                         \
@@ -429,10 +450,16 @@ CUDF_EXTERN_HASH_CSR_PROBE_SELECTED_COUNT(hash_csr_nested_equal, hash_csr_row_ha
 /**
  * @brief Computes the output offset of each probe row from its match count
  *
+ * With `allocate == false` only the total is computed; the offsets buffer is empty. Callers
+ * that only need the output size skip the 8N-byte scan and its host sync.
+ *
  * @return One offset per probe row plus the end offset, and the total number of output pairs
  */
 std::pair<cuda::device_buffer<cuda::std::int64_t>, std::size_t> hash_csr_match_offsets(
-  device_span<size_type const> match_counts, cuda::stream_ref stream, cudf::memory_resources mr);
+  device_span<size_type const> match_counts,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr,
+  bool allocate = true);
 
 /**
  * @brief Emits the row index pairs of the probe rows from their output offsets and matching

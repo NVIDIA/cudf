@@ -570,6 +570,15 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
         indexing_utils.validate_scalar_key(
             key, "Invalid call for scalar access (getting)!"
         )
+        if not isinstance(key, tuple):
+            raise indexing_utils.invalid_at_indexer(
+                f"You can only assign a scalar value not a {type(value)}"
+            )
+        if len(key) != 2:
+            raise ValueError(
+                "Not enough indexers for scalar access (setting)!"
+            )
+        indexing_utils.warn_if_expanding_at(self._frame, key, value)
         return super().__setitem__(key, value)
 
 

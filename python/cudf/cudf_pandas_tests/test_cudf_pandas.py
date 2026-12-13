@@ -31,6 +31,7 @@ from numba import (
 
 from rmm import RMMError
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.errors import MixedTypeError
 from cudf.pandas import LOADED, Profiler
 from cudf.pandas.fast_slow_proxy import (
@@ -45,6 +46,7 @@ from cudf.pandas.fast_slow_proxy import (
     is_proxy_object,
 )
 from cudf.testing import assert_eq
+from cudf.testing._utils import expect_warning_if
 
 if not LOADED:
     raise ImportError("These tests must be run with cudf.pandas loaded")
@@ -1714,8 +1716,13 @@ def test_at_iat(indexer):
 
 def test_at_setitem_empty():
     df = xpd.DataFrame({"name": []}, dtype="float64")
-    df.at[0, "name"] = 1.0
-    df.at[0, "new"] = 2.0
+    for column, value in [("name", 1.0), ("new", 2.0)]:
+        with expect_warning_if(
+            PANDAS_GE_31,
+            warning=pd.errors.Pandas4Warning,
+            match="Setting a value on a DataFrame via .at",
+        ):
+            df.at[0, column] = value
     expected = pd.DataFrame({"name": [1.0], "new": [2.0]})
     tm.assert_frame_equal(df, expected)
 

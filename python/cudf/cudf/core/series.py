@@ -442,9 +442,10 @@ class _SeriesAtIndexer(_SeriesLocIndexer):
 
     @_performance_tracking
     def __setitem__(self, key, value):
-        indexing_utils.validate_scalar_key(
-            key, "Invalid call for scalar access (getting)!"
-        )
+        labels = key if isinstance(key, tuple) else (key,)
+        if any(not is_scalar(label) for label in labels):
+            raise indexing_utils.invalid_at_indexer(key)
+        indexing_utils.warn_if_expanding_at(self._frame, key, value)
         return super().__setitem__(key, value)
 
 

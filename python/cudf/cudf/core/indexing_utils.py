@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
@@ -11,18 +12,20 @@ import pandas as pd
 
 import pylibcudf as plc
 
-import cudf  # noqa: TC001 (used at runtime for cudf.DataFrame etc., not type-only)
+import cudf
 from cudf.api.types import (
     _is_scalar_or_zero_d_array,
     is_integer,
     is_list_like,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.column.column import as_column
 from cudf.core.copy_types import BooleanMask, GatherMap
 from cudf.core.dtypes import CategoricalDtype, IntervalDtype
 from cudf.core.index import Index
 from cudf.core.multiindex import MultiIndex
 from cudf.core.series import Series
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.dtypes import dtype_from_pylibcudf_column
 
 if TYPE_CHECKING:
@@ -94,6 +97,40 @@ def validate_scalar_key(key: Any, error_msg: str) -> None:
         for k in key:
             if is_list_like(k):
                 raise ValueError(error_msg)
+
+
+def invalid_at_indexer(legacy_error: object) -> pd.errors.InvalidIndexError:
+    if PANDAS_GE_31:
+        return pd.errors.InvalidIndexError(
+            ".at-based indexing can only have scalar indexers; use .loc instead"
+        )
+    return pd.errors.InvalidIndexError(legacy_error)
+
+
+def warn_if_expanding_at(
+    frame: DataFrame | Series, key: Any, value: Any
+) -> None:
+    if not PANDAS_GE_31:
+        return
+    if isinstance(frame, cudf.DataFrame):
+        if key[0] in frame.index and key[1] in frame._data.to_pandas_index:
+            return
+    elif (
+        key[0] if isinstance(key, tuple) and len(key) == 1 else key
+    ) in frame.index:
+        return
+
+    # Check support before warning so a pandas fallback warns only once.
+    # Re-evaluate the write on live data after any warning hook runs.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", pd.errors.Pandas4Warning)
+        frame.copy(deep=False).loc[key] = value
+    _warn_pandas_31_deprecation(
+        f"Setting a value on a {type(frame).__name__} via .at with a key "
+        "that does not exist in the index is deprecated "
+        "and will raise a KeyError in a future version. "
+        "Use .loc instead."
+    )
 
 
 def check_dict_or_set_indexers(key: Any) -> None:

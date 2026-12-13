@@ -4497,9 +4497,9 @@ class DatetimeIndex(Index):
         >>> import cudf
         >>> datetime_index = cudf.date_range("2017-12-30", periods=6, freq='W')
         >>> datetime_index
-        DatetimeIndex(['2017-12-30', '2018-01-06', '2018-01-13', '2018-01-20',
-                    '2018-01-27', '2018-02-03'],
-                      dtype='datetime64[us]', freq='W')
+        DatetimeIndex(['2017-12-31', '2018-01-07', '2018-01-14', '2018-01-21',
+                       '2018-01-28', '2018-02-04'],
+                      dtype='datetime64[us]', freq='W-SUN')
         >>> datetime_index.month_name()
         Index(['December', 'January', 'January', 'January', 'January', 'February'], dtype='str')
         """

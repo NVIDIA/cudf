@@ -108,9 +108,7 @@ from cudf.core.udf.mlir_backend.row_function import DataFrameApplyKernel
 from cudf.errors import MixedTypeError
 from cudf.options import get_option
 from cudf.utils import docutils, ioutils, queryutils
-from cudf.utils._warnings import (
-    _warn_pandas_31_deprecation,
-)
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     SIZE_TYPE_DTYPE,
@@ -170,19 +168,17 @@ def _resolve_join_suffixes(lsuffix, rsuffix, suffixes):
             raise ValueError(
                 "Cannot specify both 'suffixes' and 'lsuffix'/'rsuffix'."
             )
-        resolved_suffixes = suffixes
-    else:
-        resolved_suffixes = (
-            lsuffix if lsuffix is not no_default else "",
-            rsuffix if rsuffix is not no_default else "",
-        )
+        return suffixes
     if legacy_suffixes:
         _warn_pandas_31_deprecation(
             "The 'lsuffix' and 'rsuffix' keywords in DataFrame.join are "
             "deprecated and will be removed in a future version. "
             "Use the 'suffixes' keyword instead."
         )
-    return resolved_suffixes
+    return (
+        lsuffix if lsuffix is not no_default else "",
+        rsuffix if rsuffix is not no_default else "",
+    )
 
 
 def _shape_mismatch_error(x, y):

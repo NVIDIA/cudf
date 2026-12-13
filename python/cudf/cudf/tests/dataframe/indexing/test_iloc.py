@@ -498,3 +498,22 @@ def test_iloc_columns_with_cudf_object(obj):
     result = cudf.DataFrame(data).iloc[:, col_indexer]
     expected = pd.DataFrame(data).iloc[:, col_indexer.to_pandas()]
     assert_eq(result, expected)
+
+
+@pytest.mark.parametrize("periods", [0, 5])
+@pytest.mark.parametrize("step", [-2, 2, 8])
+@pytest.mark.parametrize("frame", [False, True])
+def test_stride_datetime_index_frequency(periods, step, frame):
+    index = pd.date_range(
+        "2024-03-29", periods=periods, freq="D", tz="Europe/Paris"
+    )
+    expected = pd.Series(range(periods), index=index, name="x")
+    if frame:
+        expected = expected.to_frame()
+    original = cudf.from_pandas(expected)
+    got = original.iloc[::step]
+    result = expected.iloc[::step]
+    assert_eq(got.to_numpy(), result.to_numpy())
+    assert got.index.to_arrow().to_pylist() == result.index.tolist()
+    assert got.index.freq == result.index.freq
+    assert original.index.freq == expected.index.freq

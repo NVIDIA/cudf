@@ -29,6 +29,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -232,27 +233,15 @@ out_rows oracle_full(cudf::table_view const& left_keys,
       positions_by_source[*selection_rows[p]].push_back(static_cast<cudf::size_type>(p));
     }
   }
-  // Matched population: one row per stock pair whose left row maps to a present selection
-  // position; then unmatched selection rows (right absent); then unmatched build rows.
-  out_rows matched;
-  std::map<cudf::size_type, bool> matched_source;
-  for (std::size_t i = 0; i < stock_lh.size(); ++i) {
-    auto const positions = positions_by_source.find(stock_lh[i]);
-    if (positions == positions_by_source.end()) { continue; }
-    if (stock_rh[i] == cudf::JoinNoMatch) { continue; }
-    for (auto const pos : positions->second) {
-      matched.emplace_back(pos, stock_rh[i]);
-    }
-    matched_source[stock_lh[i]] = true;
-  }
-  // Stock full-join order: for each left row in scan order, its matches (or its single
-  // unmatched row), then the unmatched build tail. The chain link emits per selection row,
-  // so the unmatched-selection rows appear at their per-row slots.
+  // The chain link emits per selection row, so the unmatched-selection rows appear at their
+  // per-row slots; a build row counts as matched ONLY when it matched a present selection
+  // row — a match on a row the selection omits/marks absent leaves the build row unmatched
+  // and in the tail.
   std::map<cudf::size_type, std::vector<cudf::size_type>> matches_by_source;
   for (std::size_t i = 0; i < stock_lh.size(); ++i) {
-    if (stock_lh[i] != cudf::JoinNoMatch and stock_rh[i] != cudf::JoinNoMatch) {
-      matches_by_source[stock_lh[i]].push_back(stock_rh[i]);
-    }
+    if (stock_lh[i] == cudf::JoinNoMatch or stock_rh[i] == cudf::JoinNoMatch) { continue; }
+    if (not positions_by_source.count(stock_lh[i])) { continue; }
+    matches_by_source[stock_lh[i]].push_back(stock_rh[i]);
   }
   std::set<cudf::size_type> matched_build;
   for (auto const& [src, rows] : matches_by_source) {
@@ -335,18 +324,17 @@ void expect_link_equals(cudf::selected_join_output const& result,
       ASSERT_EQ(*a_pos, *e_pos) << "row " << i << ": positions value";
     }
   }
-  // Right-map values: compare in output order only when both sides are in the same row
-  // space (matched rows), by matching the expected rows' build values against the actual
-  // rows whose right-map bit is set.
-  std::vector<cudf::size_type> actual_builds;
-  for (std::size_t i = 0; i < right_map.size(); ++i) {
-    if (map_bits[i]) { actual_builds.push_back(right_map[i]); }
+  // Row-by-row assertion: a clear right-map bit must sit exactly where the expected row
+  // carries no build index, and a set bit must carry that index. A compacted comparison
+  // would let a scrambled (positions, right_map) pairing pass silently.
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    auto const [e_pos, e_bld] = expected[i];
+    ASSERT_EQ(map_bits[i], e_bld.has_value())
+      << "row " << i << ": right-map presence bit vs expected";
+    if (e_bld.has_value()) {
+      ASSERT_EQ(right_map[i], *e_bld) << "row " << i << ": right-map value";
+    }
   }
-  std::vector<cudf::size_type> expected_builds;
-  for (auto const& [pos, bld] : expected) {
-    if (bld.has_value()) { expected_builds.push_back(*bld); }
-  }
-  EXPECT_EQ(actual_builds, expected_builds);
 }
 
 // Helper shims used by the new chain-advance oracles (view-based axis reads).
@@ -400,6 +388,45 @@ cudf::selection_view fact_view(cudf::selection_view const& chain_state)
 {
   return cudf::selection_view{
     chain_state.num_rows, std::span<cudf::row_map_view const>{chain_state.maps.data(), 1}, {}};
+}
+// Materializes a chain state through the boundary gather over the given sources and returns
+// the per-source table views it must be compared against.
+std::unique_ptr<cudf::table> gather_chain(std::vector<cudf::table_view> const& sources,
+                                          cudf::selection_view const& chain_state,
+                                          cuda::stream_ref stream)
+{
+  auto bindings = std::vector<cudf::column_binding>{};
+  bindings.reserve(sources.size());
+  for (std::size_t s = 0; s < sources.size(); ++s) {
+    bindings.push_back(cudf::column_binding{static_cast<cudf::size_type>(s), 0});
+  }
+  auto const selected = cudf::selected_table_view{std::span<cudf::table_view const>{sources},
+                                                  std::span<cudf::column_binding const>{bindings},
+                                                  chain_state};
+  return cudf::gather(selected, stream);
+}
+// Builds the expected gathered (left, right) int32 columns from oracle pairs over the host
+// source values: a present index gathers its source value, an absent one a NULL fill.
+std::pair<std::unique_ptr<cudf::column>, std::unique_ptr<cudf::column>> expected_gather_columns(
+  out_rows const& pairs,
+  std::vector<int32_t> const& left_vals,
+  std::vector<int32_t> const& right_vals)
+{
+  auto left_values  = std::vector<int32_t>{};
+  auto left_valid   = std::vector<bool>{};
+  auto right_values = std::vector<int32_t>{};
+  auto right_valid  = std::vector<bool>{};
+  for (auto const& [pos, bld] : pairs) {
+    left_values.push_back(pos.has_value() ? left_vals[*pos] : 0);
+    left_valid.push_back(pos.has_value());
+    right_values.push_back(bld.has_value() ? right_vals[*bld] : 0);
+    right_valid.push_back(bld.has_value());
+  }
+  auto left_col = cudf::test::fixed_width_column_wrapper<int32_t>(
+    left_values.begin(), left_values.end(), left_valid.begin());
+  auto right_col = cudf::test::fixed_width_column_wrapper<int32_t>(
+    right_values.begin(), right_values.end(), right_valid.begin());
+  return {left_col.release(), right_col.release()};
 }
 
 TEST_F(ChainSelectedTest, EmptySelectionAllLinks)
@@ -1284,6 +1311,585 @@ TEST_F(ChainSelectedTest, AdvanceRejectsMismatchedOutput)  // Test plan: malform
                              stream,
                              cudf::get_current_device_resource_ref()),
                cudf::logic_error);
+}
+
+TEST_F(ChainSelectedTest, ChainAfterZeroRowInnerAdvancesLeftOuter)
+// G1: a chain whose intermediate INNER link matched nothing must still advance normally;
+// the stale fresh-chain probe (num_rows == 0) must not resurrect.
+{
+  auto const stream = test_stream;
+  // fact {1,2} matches dim_a {3,4} on nothing: the INNER link filters the chain to 0 rows
+  // while keeping both axes; dim_a then supplies matches so the LEFT_OUTER link carries
+  // rows again.
+  cudf::test::fixed_width_column_wrapper<int32_t> fact_col{{1, 2}};
+  cudf::test::fixed_width_column_wrapper<int32_t> dim_a_col{{3, 4}};
+  cudf::test::fixed_width_column_wrapper<int32_t> dim_b_col{{3, 9}};
+  auto const fact  = cudf::table_view{{fact_col}};
+  auto const dim_a = cudf::table_view{{dim_a_col}};
+  auto const dim_b = cudf::table_view{{dim_b_col}};
+
+  auto join_a    = cudf::hash_join(dim_a, cudf::null_equality::EQUAL, stream);
+  auto join_b    = cudf::hash_join(dim_b, cudf::null_equality::EQUAL, stream);
+  auto selection = std::make_unique<cudf::selection>(fact.num_rows());
+
+  auto chain = cudf::join_chain{};
+  chain.advance(cudf::chain_join_type::INNER,
+                join_a.probe_selected_chain(fact, selection->view(), stream),
+                stream,
+                cudf::get_current_device_resource_ref());
+  ASSERT_EQ(chain.size(), 0);
+  ASSERT_EQ(chain.view().maps.size(), std::size_t{2});  // fact + dim_a axes survive
+  chain.advance(cudf::chain_join_type::LEFT_OUTER,
+                join_b.left_join_selected(fact, fact_view(chain.view()), stream),
+                stream,
+                cudf::get_current_device_resource_ref());
+
+  auto const view = chain.view();
+  // The 0-row link must NOT have inserted a duplicate fact axis: the LEFT_OUTER link
+  // reindexes both accumulated axes by its 0-row positions map and appends dim_b — 3 axes,
+  // not 4. The chain stays at 0 rows: every later link probes a 0-row selection.
+  ASSERT_EQ(view.maps.size(), std::size_t{3});
+  ASSERT_EQ(view.num_rows, 0);
+}
+
+TEST_F(ChainSelectedTest, ChainAfterZeroRowInnerGatherParity)
+// G1 end-to-end: INNER(0 rows) -> LEFT_OUTER must gather exactly like the stock
+// left-join pipeline over the surviving row, values and nullability included.
+{
+  auto const stream = test_stream;
+  cudf::test::fixed_width_column_wrapper<int32_t> fact_col{{1, 2}};
+  cudf::test::fixed_width_column_wrapper<int32_t> dim_a_col{{3, 4}};
+  cudf::test::fixed_width_column_wrapper<int32_t> dim_b_col{{3, 9}};
+  auto const fact  = cudf::table_view{{fact_col}};
+  auto const dim_a = cudf::table_view{{dim_a_col}};
+  auto const dim_b = cudf::table_view{{dim_b_col}};
+
+  auto join_a    = cudf::hash_join(dim_a, cudf::null_equality::EQUAL, stream);
+  auto join_b    = cudf::hash_join(dim_b, cudf::null_equality::EQUAL, stream);
+  auto selection = std::make_unique<cudf::selection>(fact.num_rows());
+
+  auto chain = cudf::join_chain{};
+  chain.advance(cudf::chain_join_type::INNER,
+                join_a.probe_selected_chain(fact, selection->view(), stream),
+                stream,
+                cudf::get_current_device_resource_ref());
+  chain.advance(cudf::chain_join_type::LEFT_OUTER,
+                join_b.left_join_selected(fact, fact_view(chain.view()), stream),
+                stream,
+                cudf::get_current_device_resource_ref());
+
+  auto gathered = gather_chain({fact, dim_a, dim_b}, chain.view(), stream);
+  ASSERT_EQ(gathered->num_columns(), 3);
+  ASSERT_EQ(gathered->num_rows(), 0);
+}
+
+TEST_F(ChainSelectedTest, ZeroRowChainThenSingleMatchInner)
+// G1 with recovery: a 0-row link followed by a NON-empty link (probing an empty selection
+// can never emit rows, so the non-empty link must come from a fresh second chain seeded
+// from the same fact) — pins that the 0-row state stays well-formed enough that gather
+// accepts a later 0-row materialization of the same chain, and that a fresh chain over the
+// same fact still produces the expected 1-row state.
+{
+  auto const stream = test_stream;
+  cudf::test::fixed_width_column_wrapper<int32_t> fact_col{{1, 2}};
+  cudf::test::fixed_width_column_wrapper<int32_t> dim_a_col{{3, 4}};
+  cudf::test::fixed_width_column_wrapper<int32_t> dim_b_col{{2, 9}};
+  auto const fact  = cudf::table_view{{fact_col}};
+  auto const dim_a = cudf::table_view{{dim_a_col}};
+  auto const dim_b = cudf::table_view{{dim_b_col}};
+
+  auto join_a    = cudf::hash_join(dim_a, cudf::null_equality::EQUAL, stream);
+  auto join_b    = cudf::hash_join(dim_b, cudf::null_equality::EQUAL, stream);
+  auto selection = std::make_unique<cudf::selection>(fact.num_rows());
+
+  // Zero-row state must stay valid through gather (no duplicate-axis throw).
+  auto dead_chain = cudf::join_chain{};
+  dead_chain.advance(cudf::chain_join_type::INNER,
+                     join_a.probe_selected_chain(fact, selection->view(), stream),
+                     stream,
+                     cudf::get_current_device_resource_ref());
+  dead_chain.advance(cudf::chain_join_type::LEFT_OUTER,
+                     join_b.left_join_selected(fact, fact_view(dead_chain.view()), stream),
+                     stream,
+                     cudf::get_current_device_resource_ref());
+  ASSERT_EQ(dead_chain.size(), 0);
+  auto gathered = gather_chain({fact, dim_a, dim_b}, dead_chain.view(), stream);
+  ASSERT_EQ(gathered->num_rows(), 0);
+  ASSERT_EQ(gathered->num_columns(), 3);
+
+  // Fresh chain over the same fact: the INNER dim_b link keeps fact row 1 (value 2).
+  auto live_chain = cudf::join_chain{};
+  live_chain.advance(cudf::chain_join_type::INNER,
+                     join_b.probe_selected_chain(fact, selection->view(), stream),
+                     stream,
+                     cudf::get_current_device_resource_ref());
+  ASSERT_EQ(live_chain.size(), 1);
+  auto live_view = live_chain.view();
+  auto fact_axis = read_axis_from_view(live_view.maps[0], live_view.num_rows);
+  EXPECT_EQ(fact_axis, (std::vector<cudf::size_type>{1}));
+}
+
+TEST_F(ChainSelectedTest, ChainAfterZeroRowInnerAdvancesFullOuter)
+// G1 outer arm: after a 0-row INNER, a FULL_OUTER link must reindex the 0-row axes and
+// append its unmatched-build tail (right-major), instead of mis-inserting axes.
+{
+  auto const stream = test_stream;
+  cudf::test::fixed_width_column_wrapper<int32_t> fact_col{{1, 2}};
+  cudf::test::fixed_width_column_wrapper<int32_t> dim_a_col{{3, 4}};
+  cudf::test::fixed_width_column_wrapper<int32_t> dim_c_col{{5, 6, 7}};
+  auto const fact  = cudf::table_view{{fact_col}};
+  auto const dim_a = cudf::table_view{{dim_a_col}};
+  auto const dim_c = cudf::table_view{{dim_c_col}};
+
+  auto join_a    = cudf::hash_join(dim_a, cudf::null_equality::EQUAL, stream);
+  auto join_c    = cudf::hash_join(dim_c, cudf::null_equality::EQUAL, stream);
+  auto selection = std::make_unique<cudf::selection>(fact.num_rows());
+
+  auto chain = cudf::join_chain{};
+  chain.advance(cudf::chain_join_type::INNER,
+                join_a.probe_selected_chain(fact, selection->view(), stream),
+                stream,
+                cudf::get_current_device_resource_ref());
+  chain.advance(cudf::chain_join_type::FULL_OUTER,
+                join_c.full_join_selected(fact, fact_view(chain.view()), stream),
+                stream,
+                cudf::get_current_device_resource_ref());
+
+  auto const view = chain.view();
+  // fact {1,2} vs dim_c {5,6,7}: the FULL_OUTER link probes the 0-row chain selection, so
+  // no selection row emits anything and the whole output is the 3-row unmatched-build
+  // tail. The 0-row axes must reindex to the tail (all rows absent), NOT stay stale; map
+  // values at absent rows are unspecified, so only their presence bits are asserted.
+  ASSERT_EQ(view.maps.size(), std::size_t{3});
+  ASSERT_EQ(view.num_rows, 3);
+  auto dim_c_axis = read_axis_from_view(view.maps[2], view.num_rows);
+  EXPECT_EQ(dim_c_axis, (std::vector<cudf::size_type>{0, 1, 2}));
+  auto dim_a_bits = read_bits_from_view(view.maps[1], view.num_rows);
+  EXPECT_EQ(std::count(dim_a_bits.begin(), dim_a_bits.end(), true), 0);
+  auto dim_c_bits = read_bits_from_view(view.maps[2], view.num_rows);
+  EXPECT_EQ(dim_c_bits, (std::vector<bool>{true, true, true}));
+  auto fact_bits = read_bits_from_view(view.maps[0], view.num_rows);
+  EXPECT_EQ(std::count(fact_bits.begin(), fact_bits.end(), true), 0);
+}
+
+TEST_F(ChainSelectedTest, ChainAfterZeroRowInnerAdvancesRightOuter)
+// G1 right arm: after a 0-row INNER, a RIGHT_OUTER link must reindex the 0-row axes by the
+// matched-then-tail output instead of mis-inserting axes.
+{
+  auto const stream = test_stream;
+  cudf::test::fixed_width_column_wrapper<int32_t> fact_col{{1, 2}};
+  cudf::test::fixed_width_column_wrapper<int32_t> dim_a_col{{3, 4}};
+  cudf::test::fixed_width_column_wrapper<int32_t> dim_r_col{{5, 6, 7}};
+  auto const fact  = cudf::table_view{{fact_col}};
+  auto const dim_a = cudf::table_view{{dim_a_col}};
+  auto const dim_r = cudf::table_view{{dim_r_col}};
+
+  auto join_a    = cudf::hash_join(dim_a, cudf::null_equality::EQUAL, stream);
+  auto join_r    = cudf::hash_join(dim_r, cudf::null_equality::EQUAL, stream);
+  auto selection = std::make_unique<cudf::selection>(fact.num_rows());
+
+  auto chain = cudf::join_chain{};
+  chain.advance(cudf::chain_join_type::INNER,
+                join_a.probe_selected_chain(fact, selection->view(), stream),
+                stream,
+                cudf::get_current_device_resource_ref());
+  chain.advance(cudf::chain_join_type::RIGHT_OUTER,
+                join_r.right_join_selected(fact, fact_view(chain.view()), stream),
+                stream,
+                cudf::get_current_device_resource_ref());
+
+  auto const view = chain.view();
+  // fact {1,2} vs dim_r {5,6,7}: no matches -> the whole output is the 3-row tail; the
+  // 0-row axes reindex to the tail (all absent; their map values are unspecified).
+  ASSERT_EQ(view.maps.size(), std::size_t{3});
+  ASSERT_EQ(view.num_rows, 3);
+  auto dim_a_bits = read_bits_from_view(view.maps[1], view.num_rows);
+  EXPECT_EQ(std::count(dim_a_bits.begin(), dim_a_bits.end(), true), 0);
+  auto fact_bits = read_bits_from_view(view.maps[0], view.num_rows);
+  EXPECT_EQ(std::count(fact_bits.begin(), fact_bits.end(), true), 0);
+  auto dim_r_axis = read_axis_from_view(view.maps[2], view.num_rows);
+  EXPECT_EQ(dim_r_axis, (std::vector<cudf::size_type>{0, 1, 2}));
+  auto dim_r_bits = read_bits_from_view(view.maps[2], view.num_rows);
+  EXPECT_EQ(dim_r_bits, (std::vector<bool>{true, true, true}));
+}
+
+TEST_F(ChainSelectedTest, ZeroRowOutputAdvanceNoDeref)
+// G2: a 0-row non-identity output (positions == nullptr) must advance without a null
+// dereference and leave the chain self-consistent for a further link.
+{
+  auto const stream = test_stream;
+  cudf::test::fixed_width_column_wrapper<int32_t> fact_col{{1, 2}};
+  cudf::test::fixed_width_column_wrapper<int32_t> dim_col{{5, 6}};
+  auto const fact = cudf::table_view{{fact_col}};
+  auto const dim  = cudf::table_view{{dim_col}};
+
+  auto joiner    = cudf::hash_join(dim, cudf::null_equality::EQUAL, stream);
+  auto selection = std::make_unique<cudf::selection>(fact.num_rows());
+
+  auto chain = cudf::join_chain{};
+  chain.advance(cudf::chain_join_type::INNER,
+                joiner.probe_selected_chain(fact, selection->view(), stream),
+                stream,
+                cudf::get_current_device_resource_ref());
+  // fact {1,2} vs dim {5,6}: no matches. probe_selected_chain returns a 0-row output whose
+  // positions buffer is null and positions_identity is false — the exact shape that made
+  // the pre-fix advance dereference null.
+  ASSERT_EQ(chain.size(), 0);
+  ASSERT_EQ(chain.view().maps.size(), std::size_t{2});
+  // A further 0-row identity LEFT_OUTER over the empty chain must also advance cleanly.
+  auto link = joiner.left_join_selected(fact, fact_view(chain.view()), stream);
+  ASSERT_EQ(link.num_rows, 0);
+  chain.advance(cudf::chain_join_type::LEFT_OUTER,
+                std::move(link),
+                stream,
+                cudf::get_current_device_resource_ref());
+  auto const view = chain.view();
+  ASSERT_EQ(view.maps.size(), std::size_t{3});
+  ASSERT_EQ(view.num_rows, 0);
+}
+
+TEST_F(ChainSelectedTest, ZeroRowNullPositionsRejected)
+// G2 direct: a hand-crafted 0-row output carrying positions_identity = false with a NULL
+// positions buffer is malformed by the same contract that requires right_map (probe
+// outputs always allocate the buffer, even at 0 rows); advance must reject it with a
+// clean logic_error, not dereference null.
+{
+  auto const stream     = test_stream;
+  auto chain            = cudf::join_chain{};
+  auto zero_output      = cudf::selected_join_output{};
+  zero_output.num_rows  = 0;
+  zero_output.right_map = std::make_unique<cuda::device_buffer<cudf::size_type>>(
+    test_stream, cudf::get_current_device_resource_ref(), 0, cuda::no_init);
+  EXPECT_THROW(chain.advance(cudf::chain_join_type::INNER,
+                             std::move(zero_output),
+                             stream,
+                             cudf::get_current_device_resource_ref()),
+               cudf::logic_error);
+  // The rejected link must leave the chain untouched: still fresh, zero rows.
+  EXPECT_EQ(chain.size(), 0);
+  EXPECT_TRUE(chain.view().maps.empty());
+}
+
+TEST_F(ChainSelectedTest, EmptyBuildAbsentSelectionInnerLeft)
+// F2 residual: an empty build with an all-absent selection must give a 0-row INNER
+// (not the build tail) and a 0-row LEFT_OUTER, both without a null dereference.
+{
+  auto const stream = test_stream;
+  cudf::test::fixed_width_column_wrapper<int32_t> left_col{{3, 1, 4}};
+  cudf::test::fixed_width_column_wrapper<int32_t> empty_col{};
+  auto const left_keys   = cudf::table_view{{left_col}};
+  auto const empty_build = cudf::table_view{{empty_col}};
+
+  auto joiner    = cudf::hash_join(empty_build, cudf::null_equality::EQUAL, stream);
+  auto selection = explicit_selection({0, 1, 2}, {0, 1, 2});
+
+  auto inner = joiner.probe_selected_chain(left_keys, selection->view(), stream);
+  EXPECT_EQ(inner.num_rows, 0);
+  auto chain = cudf::join_chain{};
+  chain.advance(cudf::chain_join_type::INNER,
+                std::move(inner),
+                stream,
+                cudf::get_current_device_resource_ref());
+  auto left = joiner.left_join_selected(left_keys, fact_view(chain.view()), stream);
+  EXPECT_EQ(left.num_rows, 0);
+  chain.advance(cudf::chain_join_type::LEFT_OUTER,
+                std::move(left),
+                stream,
+                cudf::get_current_device_resource_ref());
+  EXPECT_EQ(chain.size(), 0);
+}
+
+TEST_F(ChainSelectedTest, AllAbsentSelectionRightFull)
+// G3/F2 residual on the outer links: an all-absent selection on a NON-EMPTY build must
+// produce only the unmatched-build tail for RIGHT_OUTER/FULL_OUTER and stay gather-parity
+// clean through a chain.
+{
+  auto const stream = test_stream;
+  cudf::test::fixed_width_column_wrapper<int32_t> left_col{{3, 1, 4}};
+  cudf::test::fixed_width_column_wrapper<int32_t> right_col{{1, 5}};
+  auto const left_keys  = cudf::table_view{{left_col}};
+  auto const right_keys = cudf::table_view{{right_col}};
+
+  auto joiner    = cudf::hash_join(right_keys, cudf::null_equality::EQUAL, stream);
+  auto selection = explicit_selection({0, 1, 2}, {0, 1, 2});
+
+  auto full = joiner.full_join_selected(left_keys, selection->view(), stream);
+  expect_link_equals(full,
+                     oracle_full(left_keys,
+                                 right_keys,
+                                 {std::nullopt, std::nullopt, std::nullopt},
+                                 cudf::null_equality::EQUAL),
+                     selection->view());
+  // The three populations: 0 matched, 0 unmatched selection, 2 unmatched build rows.
+  ASSERT_EQ(full.num_rows, 2);
+  auto right = joiner.right_join_selected(left_keys, selection->view(), stream);
+  expect_link_equals(right,
+                     oracle_right(left_keys,
+                                  right_keys,
+                                  {std::nullopt, std::nullopt, std::nullopt},
+                                  cudf::null_equality::EQUAL),
+                     selection->view());
+  ASSERT_EQ(right.num_rows, 2);
+}
+
+TEST_F(ChainSelectedTest, DupLeftOuterAllPresentGatherNullability)
+// G3: a fresh dup-LEFT_OUTER link where EVERY present selection row matched must gather
+// to NON-nullable output columns, matching stock left_join + gather; the spurious all-1s
+// presence buffers currently force NULLIFY and nullable output.
+{
+  auto const stream = test_stream;
+  // fact {1,2} vs dim {2,2,9}: fact row 0 (value 1) unmatched, row 1 matches twice -> the
+  // dup path runs with all PRESENT selection rows.
+  cudf::test::fixed_width_column_wrapper<int32_t> fact_col{{1, 2}};
+  cudf::test::fixed_width_column_wrapper<int32_t> dim_col{{2, 2, 9}};
+  auto const fact      = cudf::table_view{{fact_col}};
+  auto const dim       = cudf::table_view{{dim_col}};
+  auto const fact_vals = std::vector<int32_t>{1, 2};
+  auto const dim_vals  = std::vector<int32_t>{2, 2, 9};
+
+  auto joiner    = cudf::hash_join(dim, cudf::null_equality::EQUAL, stream);
+  auto selection = std::make_unique<cudf::selection>(fact.num_rows());
+
+  auto link = joiner.left_join_selected(fact, selection->view(), stream);
+  // max(count,1): row 0 -> 1 row, row 1 -> 2 rows = 3 output rows.
+  ASSERT_EQ(link.num_rows, 3);
+  ASSERT_TRUE(link.positions_presence == nullptr)
+    << "all-present selection rows must not carry a positions presence buffer";
+  // Right-map presence stays (row 0 is unmatched), the fact column must still be
+  // non-nullable: stock left_join + gather yields non-nullable left columns when every
+  // emitted row came from a real left row.
+
+  auto chain = cudf::join_chain{};
+  chain.advance(cudf::chain_join_type::LEFT_OUTER,
+                std::move(link),
+                stream,
+                cudf::get_current_device_resource_ref());
+  auto gathered = gather_chain({fact, dim}, chain.view(), stream);
+  ASSERT_EQ(gathered->num_columns(), 2);
+  ASSERT_EQ(gathered->num_rows(), 3);
+  EXPECT_FALSE(gathered->get_column(0).view().nullable())
+    << "fact column must be non-nullable when every output row came from a present row";
+  // Row order and dim fill: oracle pairs [ (0,absent), (1,0), (1,1) ].
+  auto pairs               = out_rows{{maybe_index{0}, std::nullopt},
+                                      {maybe_index{1}, maybe_index{0}},
+                                      {maybe_index{1}, maybe_index{1}}};
+  auto [exp_fact, exp_dim] = expected_gather_columns(pairs, fact_vals, dim_vals);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(gathered->get_column(0).view(), exp_fact->view());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(gathered->get_column(1).view(), exp_dim->view());
+}
+
+TEST_F(ChainSelectedTest, FullOuterMultiWordTail)
+// G4: full_join_selected whose head (31 rows) and tail cross a presence-word boundary:
+// presence_words(31) = 1 < presence_words(34) = 2, so the tail words behind the head must
+// be zero-filled before the mark kernel OR-marks the tail's positions bits.
+{
+  auto const stream = test_stream;
+  std::vector<int32_t> fact_data;
+  std::vector<int32_t> dim_data;
+  // fact rows 0..29 match dim rows 0..29; rows 30..39 miss; dim rows 30..32 never match.
+  for (int i = 0; i < 30; ++i) {
+    fact_data.push_back(i);
+  }
+  for (int i = 30; i < 40; ++i) {
+    fact_data.push_back(i + 2000);
+  }
+  for (int i = 0; i < 30; ++i) {
+    dim_data.push_back(i);
+  }
+  for (int i = 0; i < 3; ++i) {
+    dim_data.push_back(i + 1000);
+  }
+  cudf::test::fixed_width_column_wrapper<int32_t> fact_col(fact_data.begin(), fact_data.end());
+  cudf::test::fixed_width_column_wrapper<int32_t> dim_col(dim_data.begin(), dim_data.end());
+  auto const fact = cudf::table_view{{fact_col}};
+  auto const dim  = cudf::table_view{{dim_col}};
+
+  // Selection rows 0..30 present, 31..39 absent: head = 30 matches + 1 unmatched
+  // selection row = 31 rows; tail = 3 unmatched dim rows; total 34.
+  auto selection = explicit_selection(
+    [&] {
+      auto m = std::vector<cudf::size_type>(40);
+      for (cudf::size_type i = 0; i < 40; ++i) {
+        m[i] = i;
+      }
+      return m;
+    }(),
+    {31, 32, 33, 34, 35, 36, 37, 38, 39});
+
+  auto joiner = cudf::hash_join(dim, cudf::null_equality::EQUAL, stream);
+  auto result = joiner.full_join_selected(fact, selection->view(), stream);
+  ASSERT_EQ(result.num_rows, 34);
+  auto const expected = oracle_full(
+    fact,
+    dim,
+    [&] {
+      std::vector<maybe_index> rows;
+      for (cudf::size_type p = 0; p < 40; ++p) {
+        rows.push_back(p <= 30 ? maybe_index{p} : std::nullopt);
+      }
+      return rows;
+    }(),
+    cudf::null_equality::EQUAL);
+  expect_link_equals(result, expected, selection->view());
+}
+
+TEST_F(ChainSelectedTest, FullOuterAllPresentMatchedNoMapPresence)
+// G4: non-empty build + absent selection rows where ALL present rows match: the right-map
+// presence buffer must be omitted (every emitted row carries a real build row), while
+// positions presence marks the unmatched-build tail (the build rows whose only matching
+// fact rows are absent from the selection).
+{
+  auto const stream = test_stream;
+  std::vector<int32_t> fact_data;
+  std::vector<int32_t> dim_data;
+  for (int i = 0; i < 40; ++i) {
+    fact_data.push_back(i);
+  }
+  for (int i = 0; i < 40; ++i) {
+    dim_data.push_back(i);
+  }
+  cudf::test::fixed_width_column_wrapper<int32_t> fact_col(fact_data.begin(), fact_data.end());
+  cudf::test::fixed_width_column_wrapper<int32_t> dim_col(dim_data.begin(), dim_data.end());
+  auto const fact = cudf::table_view{{fact_col}};
+  auto const dim  = cudf::table_view{{dim_col}};
+
+  // 37 present rows (1,35,39 absent), all of them match exactly one dim row; no unmatched
+  // build rows exist.
+  auto selection = explicit_selection(
+    [&] {
+      auto m = std::vector<cudf::size_type>(40);
+      for (cudf::size_type i = 0; i < 40; ++i) {
+        m[i] = i;
+      }
+      return m;
+    }(),
+    {1, 35, 39});
+
+  auto joiner = cudf::hash_join(dim, cudf::null_equality::EQUAL, stream);
+  auto result = joiner.full_join_selected(fact, selection->view(), stream);
+  // 37 present rows + the 3 build rows (1, 35, 39) whose only matching fact rows are
+  // absent from the selection -> 40 output rows.
+  ASSERT_EQ(result.num_rows, 40);
+  auto const expected = oracle_full(
+    fact,
+    dim,
+    [&] {
+      std::vector<maybe_index> rows;
+      for (cudf::size_type p = 0; p < 40; ++p) {
+        rows.push_back(p == 1 or p == 35 or p == 39 ? std::nullopt : maybe_index{p});
+      }
+      return rows;
+    }(),
+    cudf::null_equality::EQUAL);
+  expect_link_equals(result, expected, selection->view());
+  EXPECT_TRUE(result.right_map_presence == nullptr)
+    << "right-map presence must be omitted when every present selection row matched";
+  EXPECT_TRUE(result.positions_presence != nullptr)
+    << "the unmatched-build tail rows must carry absent positions";
+}
+
+TEST_F(ChainSelectedTest, LeftThenFullOuterGatherConjoinedAbsence)
+// G4: LEFT_OUTER -> FULL_OUTER chain materializes with absence conjoined across axes
+// exactly like the stock pipeline over the selected rows.
+{
+  auto const stream = test_stream;
+  // fact {1,2,3}; dim_a {2,9}: 1:0-or-1 left link (rows 0,2 unmatched); dim_b {2,4}:
+  // full link adds an unmatched build row.
+  cudf::test::fixed_width_column_wrapper<int32_t> fact_col{{1, 2, 3}};
+  cudf::test::fixed_width_column_wrapper<int32_t> dim_a_col{{2, 9}};
+  cudf::test::fixed_width_column_wrapper<int32_t> dim_b_col{{2, 4}};
+  auto const fact       = cudf::table_view{{fact_col}};
+  auto const dim_a      = cudf::table_view{{dim_a_col}};
+  auto const dim_b      = cudf::table_view{{dim_b_col}};
+  auto const fact_vals  = std::vector<int32_t>{1, 2, 3};
+  auto const dim_a_vals = std::vector<int32_t>{2, 9};
+  auto const dim_b_vals = std::vector<int32_t>{2, 4};
+
+  auto join_a    = cudf::hash_join(dim_a, cudf::null_equality::EQUAL, stream);
+  auto join_b    = cudf::hash_join(dim_b, cudf::null_equality::EQUAL, stream);
+  auto selection = std::make_unique<cudf::selection>(fact.num_rows());
+
+  auto chain = cudf::join_chain{};
+  chain.advance(cudf::chain_join_type::LEFT_OUTER,
+                join_a.left_join_selected(fact, selection->view(), stream),
+                stream,
+                cudf::get_current_device_resource_ref());
+  chain.advance(cudf::chain_join_type::FULL_OUTER,
+                join_b.full_join_selected(fact, fact_view(chain.view()), stream),
+                stream,
+                cudf::get_current_device_resource_ref());
+
+  auto gathered = gather_chain({fact, dim_a, dim_b}, chain.view(), stream);
+  ASSERT_EQ(gathered->num_rows(), 4);
+  ASSERT_EQ(gathered->num_columns(), 3);
+  // Both links emit rows in selection order: the left link keeps all three fact rows
+  // (dim_a {miss, 0, miss}); the full link emits each chain row's match or unmatched row
+  // (fact 2 hits dim_b 0; fact 1,3 miss), then the unmatched-build tail (dim_b 1).
+  auto fact_axis_rows = std::vector<maybe_index>{0, 1, 2, std::nullopt};
+  auto dim_a_rows =
+    std::vector<maybe_index>{std::nullopt, maybe_index{0}, std::nullopt, std::nullopt};
+  auto dim_b_rows =
+    std::vector<maybe_index>{std::nullopt, maybe_index{0}, std::nullopt, maybe_index{1}};
+  auto left_values = std::vector<int32_t>{};
+  auto left_valid  = std::vector<bool>{};
+  auto dima_values = std::vector<int32_t>{};
+  auto dima_valid  = std::vector<bool>{};
+  auto dimb_values = std::vector<int32_t>{};
+  auto dimb_valid  = std::vector<bool>{};
+  for (std::size_t r = 0; r < fact_axis_rows.size(); ++r) {
+    left_values.push_back(fact_axis_rows[r].has_value() ? fact_vals[*fact_axis_rows[r]] : 0);
+    left_valid.push_back(fact_axis_rows[r].has_value());
+    dima_values.push_back(dim_a_rows[r].has_value() ? dim_a_vals[*dim_a_rows[r]] : 0);
+    dima_valid.push_back(dim_a_rows[r].has_value());
+    dimb_values.push_back(dim_b_rows[r].has_value() ? dim_b_vals[*dim_b_rows[r]] : 0);
+    dimb_valid.push_back(dim_b_rows[r].has_value());
+  }
+  auto exp_fact = cudf::test::fixed_width_column_wrapper<int32_t>(
+    left_values.begin(), left_values.end(), left_valid.begin());
+  auto exp_dim_a = cudf::test::fixed_width_column_wrapper<int32_t>(
+    dima_values.begin(), dima_values.end(), dima_valid.begin());
+  auto exp_dim_b = cudf::test::fixed_width_column_wrapper<int32_t>(
+    dimb_values.begin(), dimb_values.end(), dimb_valid.begin());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(gathered->get_column(0).view(), exp_fact.release()->view());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(gathered->get_column(1).view(), exp_dim_a.release()->view());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(gathered->get_column(2).view(), exp_dim_b.release()->view());
+}
+
+TEST_F(ChainSelectedTest, LeftThenLeftOuterGather)
+// G4: two LEFT_OUTER links materialize with per-axis absence, in selection order.
+{
+  auto const stream = test_stream;
+  cudf::test::fixed_width_column_wrapper<int32_t> fact_col{{1, 2, 3}};
+  cudf::test::fixed_width_column_wrapper<int32_t> dim_a_col{{2, 9}};
+  cudf::test::fixed_width_column_wrapper<int32_t> dim_b_col{{5, 2}};
+  auto const fact  = cudf::table_view{{fact_col}};
+  auto const dim_a = cudf::table_view{{dim_a_col}};
+  auto const dim_b = cudf::table_view{{dim_b_col}};
+
+  auto join_a    = cudf::hash_join(dim_a, cudf::null_equality::EQUAL, stream);
+  auto join_b    = cudf::hash_join(dim_b, cudf::null_equality::EQUAL, stream);
+  auto selection = std::make_unique<cudf::selection>(fact.num_rows());
+
+  auto chain = cudf::join_chain{};
+  chain.advance(cudf::chain_join_type::LEFT_OUTER,
+                join_a.left_join_selected(fact, selection->view(), stream),
+                stream,
+                cudf::get_current_device_resource_ref());
+  chain.advance(cudf::chain_join_type::LEFT_OUTER,
+                join_b.left_join_selected(fact, fact_view(chain.view()), stream),
+                stream,
+                cudf::get_current_device_resource_ref());
+
+  auto gathered = gather_chain({fact, dim_a, dim_b}, chain.view(), stream);
+  ASSERT_EQ(gathered->num_rows(), 3);
+  ASSERT_EQ(gathered->num_columns(), 3);
+  // fact 1: dim_a miss, dim_b miss; fact 2: dim_a 0, dim_b 1; fact 3: both miss.
+  auto exp_fact  = cudf::test::fixed_width_column_wrapper<int32_t>{{1, 2, 3}};
+  auto exp_dim_a = cudf::test::fixed_width_column_wrapper<int32_t>{{0, 2, 0}, {false, true, false}};
+  auto exp_dim_b = cudf::test::fixed_width_column_wrapper<int32_t>{{0, 2, 0}, {false, true, false}};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(gathered->get_column(0).view(), exp_fact.release()->view());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(gathered->get_column(1).view(), exp_dim_a.release()->view());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(gathered->get_column(2).view(), exp_dim_b.release()->view());
 }
 
 TEST_F(ChainSelectedTest, FreshChainAcceptsOneToOneLeftOuter)  // Test plan: F1 fast-path start

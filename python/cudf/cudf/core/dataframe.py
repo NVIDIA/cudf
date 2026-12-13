@@ -53,6 +53,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils, reshape
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
@@ -4486,14 +4487,18 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         if columns:
             new_ca = result._data.rename_levels(mapper=columns, level=level)
-            # pandas' rename rebuilds the columns Index from the transformed
-            # labels (``Index(items, tupleize_cols=False)`` in
-            # ``_transform_index``), re-inferring dtypes rather than
-            # preserving the originals: renaming object-dtype columns to
-            # all-string labels yields ``str``, and MultiIndex level dtypes
-            # are likewise re-inferred.
             if new_ca.multiindex:
                 new_ca._level_dtypes = None
+            elif PANDAS_GE_31:
+                # pandas 3.1 preserves a label array's dtype when the renamed
+                # values fit. Resolve this using only the CPU column metadata;
+                # the original mapper has already run, so do not call it again.
+                renamed_labels = iter(new_ca.names)
+                new_ca.label_dtype = (
+                    pd.DataFrame(columns=self._data.to_pandas_index)
+                    .rename(columns=lambda _: next(renamed_labels))
+                    .columns.dtype
+                )
             else:
                 new_ca.label_dtype = pd.Index(
                     new_ca.names, tupleize_cols=False

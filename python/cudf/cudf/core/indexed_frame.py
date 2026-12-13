@@ -4109,7 +4109,7 @@ class IndexedFrame(Frame):
                 column_names = (
                     column_names
                     if column_names is not None
-                    else list(df._column_names)
+                    else df._data.to_pandas_index
                 )
                 df = cudf.DataFrame()
             else:
@@ -4159,9 +4159,12 @@ class IndexedFrame(Frame):
         index = index if index is not None else df.index
 
         label_dtype = None
+        level_dtypes = None
+        source_columns = None
         if column_names is None:
             names = list(df._column_names)
             level_names = self._data.level_names
+            level_dtypes = self._data.level_dtypes
             multiindex = self._data.multiindex
             rangeindex = self._data.rangeindex
             label_dtype = self._data.label_dtype
@@ -4169,9 +4172,13 @@ class IndexedFrame(Frame):
             if isinstance(column_names, (pd.MultiIndex, cudf.MultiIndex)):
                 multiindex = True
                 if isinstance(column_names, cudf.MultiIndex):
-                    names = list(iter(column_names.to_pandas()))
+                    source_columns = column_names.to_pandas()
                 else:
-                    names = list(iter(column_names))
+                    source_columns = column_names
+                names = list(source_columns)
+                level_dtypes = tuple(
+                    level.dtype for level in source_columns.levels
+                )
                 rangeindex = False
             else:
                 multiindex = False
@@ -4198,6 +4205,7 @@ class IndexedFrame(Frame):
                 # ``columns[:0]``, preserving the original columns' metadata
                 # (label dtype, names, RangeIndex/MultiIndex-ness).
                 level_names = self._data.level_names
+                level_dtypes = self._data.level_dtypes
                 multiindex = self._data.multiindex
                 rangeindex = self._data.rangeindex
                 label_dtype = self._data.label_dtype
@@ -4295,6 +4303,8 @@ class IndexedFrame(Frame):
                 cols,
                 multiindex=multiindex,
                 level_names=level_names,
+                level_dtypes=level_dtypes,
+                pandas_index=source_columns,
                 rangeindex=rangeindex,
                 label_dtype=label_dtype,
             ),

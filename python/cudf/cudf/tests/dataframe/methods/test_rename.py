@@ -4,6 +4,7 @@
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import cudf
@@ -80,14 +81,11 @@ def test_rename_reset_label_dtype():
     assert_eq(result, expected)
 
 
-def test_dataframe_rename_columns_reinfers_label_dtype():
-    # pandas rebuilds the columns Index from the transformed labels on
-    # rename, re-inferring its dtype (int8 -> int64) rather than
-    # preserving it.
+def test_dataframe_rename_columns_label_dtype_matches_pandas():
     gdf = cudf.DataFrame([[1, 2, 3]])
     gdf.columns = cudf.Index([4, 5, 6], dtype=np.int8)
     result = gdf.rename({4: 50}, axis="columns").columns
-    expected = pd.Index([50, 5, 6], dtype=np.int64)
+    expected = gdf.to_pandas().rename({4: 50}, axis="columns").columns
     assert_eq(result, expected)
 
 
@@ -174,3 +172,51 @@ def test_rename_for_level_unnamed_MultiIndex_dataframe(level):
 
     assert_eq(expect, got)
     assert got.index.nlevels == 2
+
+
+@pytest.mark.parametrize(
+    "dtype", ["Float32", "Float64", "Int64", pd.ArrowDtype(pa.float64())]
+)
+@pytest.mark.parametrize(
+    "mapper", [{1.0: 9.0}, {1.0: None}, lambda value: f"label_{value}"]
+)
+@pytest.mark.parametrize("inplace", [False, True])
+@ignore_inplace_warning("DataFrame.rename")
+def test_rename_extension_columns_matches_pandas(dtype, mapper, inplace):
+    columns = pd.Index([1, 2, 3], dtype=dtype, name="columns")
+    source = pd.DataFrame([[1, 2, 3]], columns=columns)
+    expected = source.rename(columns=mapper)
+    actual = cudf.from_pandas(source)
+    result = actual.rename(columns=mapper, inplace=inplace)
+    if inplace:
+        result = actual
+    pd.testing.assert_index_equal(expected.columns, result.columns, exact=True)
+    assert_eq(expected, result)
+
+
+def test_rename_calls_column_mapper_once_per_label():
+    source = pd.DataFrame(
+        [[1, 2]], columns=pd.Index([1.0, 2.0], dtype="Float64")
+    )
+    calls = []
+
+    def mapper(label):
+        calls.append(label)
+        return label + 1
+
+    actual = cudf.from_pandas(source).rename(columns=mapper)
+    assert len(calls) == len(source.columns)
+    assert_eq(source.rename(columns=lambda value: value + 1), actual)
+
+
+def test_rename_missing_nullable_column_to_string():
+    source = pd.DataFrame(
+        [[1, 2]], columns=pd.Index([1.0, pd.NA], dtype="Float64")
+    )
+
+    def mapper(label):
+        return "missing" if pd.isna(label) else label
+
+    expected = source.rename(columns=mapper)
+    actual = cudf.from_pandas(source).rename(columns=mapper)
+    pd.testing.assert_index_equal(expected.columns, actual.columns, exact=True)

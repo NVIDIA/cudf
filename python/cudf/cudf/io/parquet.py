@@ -1913,8 +1913,12 @@ def to_parquet(
                 path, filesystem, storage_options
             )
 
+        # A partitioned write can replace some files while keeping others.
+        # Its root schema need not describe the target partitions.
         named_range = (
-            engine == "pyarrow"
+            not partition_cols
+            and kwargs.get("partitioning") is None
+            and engine == "pyarrow"
             and isinstance(df.index, RangeIndex)
             and df.index.name is not None
             and index is not False

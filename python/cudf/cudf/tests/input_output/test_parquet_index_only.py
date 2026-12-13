@@ -336,3 +336,25 @@ def test_full_directory_replacement_ignores_old_schema(tmp_path):
     pd.testing.assert_frame_equal(
         pq.read_table(tmp_path).to_pandas(), frame.to_pandas()
     )
+
+
+@pytest.mark.parametrize("field", ["part", "__index_level_0__"])
+def test_partition_replacement_uses_target_schema(tmp_path, field):
+    old = tmp_path / f"{field}=7" / "part-0.parquet"
+    old.parent.mkdir()
+    frame = cudf.DataFrame({"v": [2]}, index=cudf.RangeIndex(7, 8, name="row"))
+    if field == "part":
+        old.write_bytes(b"unreadable footer")
+        frame["part"] = 7
+    else:
+        pd.DataFrame({"v": [1]}).to_parquet(old)
+    frame.to_parquet(
+        tmp_path,
+        engine="pyarrow",
+        partition_cols=[field],
+        basename_template="part-{i}.parquet",
+        existing_data_behavior="delete_matching"
+        if field == "part"
+        else "overwrite_or_ignore",
+    )
+    assert pq.ParquetFile(old).read()["v"].to_pylist() == [2]

@@ -1258,16 +1258,45 @@ RollingGroupBy = make_intermediate_proxy_type(
     else pd.core.window.rolling.RollingGroupby,
 )
 
+
+_PandasIlocIndexer = type(pd.DataFrame().iloc)
+
+
+def _set_dataframe_iloc_item(method, indexer, key, value):
+    if (
+        PANDAS_GE_31
+        and isinstance(indexer, _PandasIlocIndexer)
+        and isinstance(key, tuple)
+    ):
+        # pandas needs explicit sequences to select a rectangle when falling
+        # back on datetimelike blocks. cuDF can consume ranges directly.
+        key = tuple(
+            list(item) if isinstance(item, range) else item for item in key
+        )
+    return method(indexer, key, value)
+
+
+@functools.wraps(
+    _PandasIlocIndexer.__setitem__, assigned=("__name__", "__doc__")
+)
+def _DataFrameIlocIndexer__setitem__(self, key, value):
+    method = _FastSlowAttribute("__setitem__").__get__(None, type(self))
+    return _fast_slow_function_call(
+        _set_dataframe_iloc_item, method, self, key, value
+    )[0]
+
+
 _SeriesIlocIndexer = make_intermediate_proxy_type(
     "_SeriesIlocIndexer",
     cudf.core.series._SeriesIlocIndexer,
-    pd.core.indexing._iLocIndexer,
+    _PandasIlocIndexer,
 )
 
 _DataFrameIlocIndexer = make_intermediate_proxy_type(
     "_SeriesIlocIndexer",
     cudf.core.dataframe._DataFrameIlocIndexer,
-    pd.core.indexing._iLocIndexer,
+    _PandasIlocIndexer,
+    additional_attributes={"__setitem__": _DataFrameIlocIndexer__setitem__},
 )
 
 _SeriesLocIndexer = make_intermediate_proxy_type(

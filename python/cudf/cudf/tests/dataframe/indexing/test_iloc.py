@@ -10,6 +10,76 @@ import cudf
 from cudf.testing import assert_eq
 
 
+@pytest.mark.parametrize("dtype", ["int64", "float64", "datetime64[ns]"])
+@pytest.mark.parametrize(
+    "rows", [[2, 0], slice(1, 4), range(2), [True, False, True, False]]
+)
+@pytest.mark.parametrize("box", [np.asarray, cudf.Series, cudf.Index])
+def test_frame_iloc_single_column_vector_assignment(dtype, rows, box):
+    values = np.arange(12, dtype="int64").reshape(4, 3).astype(dtype)
+    expected = values.copy()
+    replacement = np.arange(100, 100 + len(expected[rows]), dtype="int64")
+    replacement = replacement.astype(dtype)
+    expected[rows, 1] = replacement
+    actual = cudf.DataFrame(values)
+    actual.iloc[rows, [1]] = box(replacement)
+    assert_eq(pd.DataFrame(expected), actual)
+
+
+@pytest.mark.parametrize("rows", [np.array(0), np.array([[0], [1]])])
+def test_frame_iloc_rejects_non_1d_rows_with_list_columns(rows):
+    actual = cudf.DataFrame(np.zeros((4, 3)))
+    with pytest.raises(ValueError, match="Cross index must be 1 dimensional"):
+        actual.iloc[rows, [1]] = [1.0, 2.0]
+    assert_eq(pd.DataFrame(np.zeros((4, 3))), actual)
+
+
+@pytest.mark.parametrize("dtype", ["int64", "datetime64[ns]"])
+@pytest.mark.parametrize("rows", [[2, 0], slice(None, None, -1)])
+@pytest.mark.parametrize(
+    "columns",
+    [slice(None, None, -1), slice(None, None, -2), slice(1, None, -1)],
+)
+def test_frame_iloc_reverse_columns_assignment(dtype, rows, columns):
+    values = np.arange(12, dtype="int64").reshape(4, 3).astype(dtype)
+    expected = values.copy()
+    width = expected[:, columns].shape[1]
+    replacement = np.arange(100, 100 + width, dtype="int64").astype(dtype)
+    expected[rows, columns] = replacement
+    actual = cudf.DataFrame(values)
+    actual.iloc[rows, columns] = replacement
+    assert_eq(pd.DataFrame(expected), actual)
+
+
+def test_iloc_numpy_integer_row_position():
+    expected = pd.DataFrame({"a": [1]})
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.iloc[np.int64(0), [0]] = 7
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("shape", [(2,), (2, 1), (2, 2)])
+def test_iloc_datetime_array_rectangle(shape):
+    from zoneinfo import ZoneInfo
+
+    def array(values):
+        return (
+            pd.array(values.ravel().view("datetime64[ns]"))
+            .tz_localize(ZoneInfo("UTC"))
+            .reshape(values.shape)
+        )
+
+    values = np.arange(12, dtype="int64").reshape(4, 3)
+    replacement = np.arange(100, 100 + np.prod(shape), dtype="int64").reshape(
+        shape
+    )
+    frame = cudf.from_pandas(pd.DataFrame(array(values)))
+    frame.iloc[range(2), range(2)] = array(replacement)
+    values[np.ix_([0, 1], [0, 1])] = replacement
+    assert_eq(pd.DataFrame(array(values)), frame)
+
+
 @pytest.fixture(scope="module")
 def multiindex_iloc_frames():
     rng = np.random.default_rng(seed=0)

@@ -594,6 +594,12 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
 
     @_performance_tracking
     def _setitem_tuple_arg(self, key, value):
+        if (
+            is_list_like(key[1])
+            and not is_integer(key[0])
+            and getattr(key[0], "ndim", 1) != 1
+        ):
+            raise ValueError("Cross index must be 1 dimensional")
         columns_df = self._frame._from_data(
             self._frame._data.select_by_index(key[1]), self._frame.index
         )
@@ -617,7 +623,9 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
         else:
             # TODO: consolidate code path with identical counterpart
             # in `_DataFrameLocIndexer.__setitem__`
-            if not is_column_like(value):
+            if not is_column_like(value) and not isinstance(
+                value, pd.arrays.DatetimeArray
+            ):
                 value = cupy.asarray(value)
             if getattr(value, "ndim", 1) == 2:
                 indexed_shape = columns_df.iloc[key[0]].shape
@@ -632,7 +640,11 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
                     for i, col in enumerate(columns_df._column_names):
                         self._frame._data[col][key[0]] = value[:, i]
             else:
-                if is_scalar(key[1]):
+                if is_scalar(key[1]) or (
+                    len(columns_df._column_names) == 1
+                    and not _is_scalar_or_zero_d_array(key[0])
+                    and len(value) == len(columns_df.iloc[key[0]])
+                ):
                     for col in columns_df._column_names:
                         self._frame[col].iloc[key[0]] = value
                 else:

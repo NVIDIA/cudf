@@ -333,3 +333,28 @@ def test_series_iloc_scalar_interval_return_pd_scalar(idx_method, key):
         result = getattr(obj, idx_method)[key]
     expected = getattr(obj.to_pandas(), idx_method)[key]
     assert result == expected
+
+
+@pytest.mark.parametrize(
+    "indexer",
+    [
+        slice(None, None, -1),
+        slice(None, None, -2),
+        slice(3, None, -1),
+        slice(-1, 0, -2),
+        slice(1, 4, -1),
+    ],
+)
+@pytest.mark.parametrize("scalar", [False, True])
+@pytest.mark.parametrize("dtype", ["int64", "datetime64[ns]"])
+def test_series_iloc_reverse_assignment(indexer, scalar, dtype):
+    values = np.arange(5, dtype="int64").astype(dtype)
+    expected = values.copy()
+    size = len(expected[indexer])
+    replacement = np.arange(10, 10 + size, dtype="int64").astype(dtype)
+    if scalar:
+        replacement = np.array(10, dtype="int64").astype(dtype)[()]
+    expected[indexer] = replacement
+    actual = cudf.Series(values)
+    actual.iloc[indexer] = replacement
+    assert_eq(pd.Series(expected), actual)

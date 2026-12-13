@@ -456,48 +456,40 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                     self.append_new_row(key, value, columns_df=columns_df)
 
             elif isinstance(value, cudf.DataFrame):
-                if value.shape != self._frame.loc[key[0]].shape:
-                    _shape_mismatch_error(
-                        value.shape,
-                        self._frame.loc[key[0]].shape,
-                    )
-                value_column_names = set(value._column_names)
                 row_key = key[0]
                 if (
-                    isinstance(row_key, (Series, pd.Series))
+                    isinstance(row_key, pd.Series)
                     and row_key.dtype.kind == "b"
                 ):
-                    # Align a boolean Series row mask to the frame's index by
-                    # label so the scatter targets the correct rows even when
-                    # the mask is reordered relative to the frame; NA mask
-                    # values are treated as not-selected.
                     row_key = Series(row_key)
-                    if not self._frame.index.equals(row_key.index):
-                        row_key = row_key.reindex(self._frame.index)
-                    row_key = row_key.fillna(False).astype("bool")
-                row_key_col = (
-                    as_column(row_key)
-                    if (is_list_like(row_key) or is_column_like(row_key))
-                    else None
+                # Use the same validated mask or positions as a .loc read.
+                # Gathering data columns just to check the shape is wasteful.
+                spec = indexing_utils.parse_row_loc_indexer(
+                    row_key, self._frame.index
                 )
-                if row_key_col is not None and row_key_col.dtype.kind == "b":
-                    # A boolean row mask must be used directly as the scatter
-                    # target; routing it through _indices_from_labels would
-                    # (mis)interpret True/False as integer index labels.
-                    # Align the RHS to the selected rows by label before
-                    # scattering, so a reordered RHS index assigns the right
-                    # value to each masked row.
-                    if row_key_col.has_nulls():
-                        row_key_col = row_key_col.fillna(False)
-                    target_index = self._frame.loc[row_key].index
-                    if not value.index.equals(target_index):
-                        value = value.reindex(target_index)
-                    scatter_map = row_key_col
+                scatter_map = target_index = None
+                if isinstance(spec, indexing_utils.MaskIndexer):
+                    scatter_map = spec.key.column
+                    if scatter_map.has_nulls():
+                        scatter_map = scatter_map.fillna(False)
+                    target_index = self._frame.index[scatter_map]
+                    shape = (len(target_index), self._frame._num_columns)
+                elif isinstance(spec, indexing_utils.MapIndexer):
+                    scatter_map = spec.key.column
+                    shape = (len(scatter_map), self._frame._num_columns)
                 else:
+                    shape = self._frame.loc[row_key].shape
+                if value.shape != shape:
+                    _shape_mismatch_error(value.shape, shape)
+                if scatter_map is None:
                     scatter_map = _indices_from_labels(self._frame, row_key)
+                if target_index is not None and not value.index.equals(
+                    target_index
+                ):
+                    value = value.reindex(target_index)
                 for col in columns_df._column_names:
                     self._column_for_setitem(col).iloc[scatter_map] = (
-                        value._data[col] if col in value_column_names else NA
+                        value._data.get(col, NA)
                     )
 
             else:

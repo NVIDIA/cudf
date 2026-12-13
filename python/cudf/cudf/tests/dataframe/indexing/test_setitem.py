@@ -878,13 +878,18 @@ def test_loc_setitem_series_rhs_label_aligned():
     assert_eq(pdf, gdf)
 
 
-def test_loc_setitem_bool_mask_dataframe_rhs_label_aligned():
-    # A DataFrame RHS assigned through a boolean row mask is aligned by
-    # label, so a reordered RHS leaves the frame unchanged.
-    pdf = pd.DataFrame({"x": list(range(5)), "y": list(range(5))})
+@pytest.mark.parametrize("datetime_index", [False, True])
+def test_loc_setitem_bool_mask_dataframe_rhs_label_aligned(datetime_index):
+    # A noncontiguous selection need not retain the index frequency.
+    pdf = pd.DataFrame(
+        {"x": list(range(5)), "y": list(range(5))},
+        index=pd.date_range("2026-01-01", periods=5)
+        if datetime_index
+        else None,
+    )
     gdf = cudf.from_pandas(pdf)
-    pval = pdf[["x", "y"]].sort_values("x", ascending=False)
-    gval = gdf[["x", "y"]].sort_values("x", ascending=False)
-    pdf.loc[[True] * 5, ["x", "y"]] = pval
-    gdf.loc[[True] * 5, ["x", "y"]] = gval
-    assert_eq(pdf, gdf)
+    mask = [True, False, False, True, True]
+    pval = pdf.loc[mask].iloc[::-1] + 10
+    pdf.loc[mask, ["x", "y"]] = pval
+    gdf.loc[mask, ["x", "y"]] = cudf.from_pandas(pval)
+    assert_eq(pdf.reset_index(), gdf.reset_index())

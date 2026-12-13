@@ -596,6 +596,26 @@ TEST_F(ChainSelectedTest, AllAbsentSelectionLeft)
   EXPECT_EQ(result.num_rows, 0);
 }
 
+TEST_F(ChainSelectedTest, EmptyBuildAbsentSelectionLeftFull)
+{
+  auto const stream = test_stream;
+  // Gate C1: with an empty build, absent selection positions must emit nothing; only the
+  // present rows survive as unmatched rows.
+  cudf::test::fixed_width_column_wrapper<int32_t> left_col{{3, 1, 4}};
+  cudf::test::fixed_width_column_wrapper<int32_t> empty_col{};
+  auto const left_keys   = cudf::table_view{{left_col}};
+  auto const empty_build = cudf::table_view{{empty_col}};
+
+  auto joiner    = cudf::hash_join(empty_build, cudf::null_equality::EQUAL, stream);
+  auto selection = explicit_selection({2, 1}, {1});  // position 1 absent.
+
+  auto left_result = joiner.left_join_selected(left_keys, selection->view(), stream);
+  EXPECT_EQ(left_result.num_rows, 1);
+
+  auto full_result = joiner.full_join_selected(left_keys, selection->view(), stream);
+  EXPECT_EQ(full_result.num_rows, 1);
+}
+
 TEST_F(ChainSelectedTest, OuterNullKeysEqual)
 {
   auto const stream = test_stream;

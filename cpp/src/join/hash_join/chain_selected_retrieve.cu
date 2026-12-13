@@ -114,10 +114,11 @@ CUDF_KERNEL void chain_mark_head_kernel(size_type num_rows, bitmask_type* presen
     auto const lo         = cuda::std::max(word_begin, base);
     auto const hi         = cuda::std::min(word_end, base + num_rows);
     if (lo >= hi) { continue; }
-    auto const mask =
-      lo == word_begin and hi == word_end
-        ? ~bitmask_type{0}
-        : (bitmask_type{1} << (hi - word_begin)) - (bitmask_type{1} << (lo - word_begin));
+    // A shift by the full word width is UB, so the hi == word_end arm avoids it.
+    auto const mask = lo == word_begin and hi == word_end ? ~bitmask_type{0}
+                      : hi == word_end                    ? ~bitmask_type{0} << (lo - word_begin)
+                                                          : (bitmask_type{1} << (hi - word_begin)) -
+                                           (bitmask_type{1} << (lo - word_begin));
     presence[word] |= mask;
   }
 }
@@ -396,6 +397,24 @@ probe_selected_counts(chain_probe_state const& state,
   return {std::move(probe_groups), std::move(match_counts), std::move(offsets), join_size};
 }
 
+// Counts the selection positions whose axis marks them absent (presence bit clear).
+size_type count_absent_selection_rows(cudf::selection_view const& left_selection,
+                                      cuda::stream_ref stream,
+                                      cudf::memory_resources mr)
+{
+  auto const selection_axis = left_selection.maps.front();
+  if (selection_axis.presence.empty()) { return size_type{0}; }
+  return thrust::transform_reduce(
+    cudf::detail::exec_policy_nosync(stream, mr.as_temporary()),
+    cuda::counting_iterator<size_type>{0},
+    cuda::counting_iterator<size_type>{left_selection.num_rows},
+    cuda::proclaim_return_type<size_type>([selection_axis] __device__(size_type row) {
+      return row_is_present(selection_axis, row) ? size_type{0} : size_type{1};
+    }),
+    size_type{0},
+    cuda::std::plus<size_type>{});
+}
+
 // Counts the probe rows with a nonzero match count.
 size_type count_matched_rows(device_span<size_type const> match_counts,
                              cuda::stream_ref stream,
@@ -525,9 +544,14 @@ selected_join_output hash_join<Hasher>::left_join_selected_impl(
 
   if (left_selection.num_rows == 0) { return make_chain_output(stream, mr, 0); }
   if (_is_empty) {
-    // An empty build matches nothing: one output row per selection row, all unmatched. The
-    // positions axis is identity and the right map is absent everywhere.
-    auto result = make_chain_output(stream, mr, left_selection.num_rows);
+    // An empty build matches nothing: one unmatched output row per PRESENT selection row,
+    // all unmatched. The positions axis is identity and the right map is absent everywhere;
+    // absent selection positions emit nothing (they are not chain rows).
+    auto const selection_axis = left_selection.maps.front();
+    auto const present_rows =
+      static_cast<std::size_t>(left_selection.num_rows) -
+      static_cast<std::size_t>(count_absent_selection_rows(left_selection, stream, mr));
+    auto result = make_chain_output(stream, mr, present_rows);
     result.positions.reset();
     result.positions_identity = true;
     thrust::fill_n(cudf::detail::exec_policy_nosync(stream, mr.as_temporary()),
@@ -808,8 +832,12 @@ selected_join_output hash_join<Hasher>::full_join_selected_impl(
     return result;
   }
   if (_is_empty) {
-    // No build rows: one unmatched-selection row per selection row (positions identity).
-    auto result = make_chain_output(stream, mr, left_selection.num_rows);
+    // No build rows: one unmatched-selection row per PRESENT selection row (positions
+    // identity); absent selection positions emit nothing (they are not chain rows).
+    auto const present_rows =
+      static_cast<std::size_t>(left_selection.num_rows) -
+      static_cast<std::size_t>(count_absent_selection_rows(left_selection, stream, mr));
+    auto result = make_chain_output(stream, mr, present_rows);
     result.positions.reset();
     result.positions_identity = true;
     thrust::fill_n(cudf::detail::exec_policy_nosync(stream, mr.as_temporary()),

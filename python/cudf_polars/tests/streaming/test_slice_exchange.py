@@ -38,7 +38,12 @@ def test_sparse_exchange_close_survives_cancellation(
             lambda *_args, **_kwargs: DelayedExchange(),
         )
         exchange = SparseExchange(
-            Mock(), Mock(rank=0, nranks=2), 0, sources=(1,), destinations=()
+            Mock(),
+            Mock(rank=0, nranks=2),
+            0,
+            sources=(1,),
+            destinations=(),
+            reservation_context=None,
         )
 
         if start_early:

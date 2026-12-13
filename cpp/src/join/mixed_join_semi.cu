@@ -10,7 +10,6 @@
 
 #include <cudf/ast/detail/expression_parser.hpp>
 #include <cudf/ast/expressions.hpp>
-#include <cudf/detail/algorithms/copy_if.cuh>
 #include <cudf/detail/cuco_helpers.hpp>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
@@ -27,7 +26,6 @@
 
 #include <cuda/buffer>
 #include <cuda/iterator>
-#include <cuda/std/iterator>
 #include <cuda/stream>
 
 #include <optional>
@@ -35,7 +33,7 @@
 namespace cudf {
 namespace detail {
 
-std::unique_ptr<rmm::device_uvector<size_type>> mixed_join_semi(
+std::unique_ptr<cuda::device_buffer<size_type>> mixed_join_semi(
   table_view const& left_equality,
   table_view const& right_equality,
   table_view const& left_conditional,
@@ -46,7 +44,6 @@ std::unique_ptr<rmm::device_uvector<size_type>> mixed_join_semi(
   cuda::stream_ref stream,
   cudf::memory_resources mr)
 {
-  cudf::memory_resources mrs{mr};
   CUDF_EXPECTS((join_type != join_kind::INNER_JOIN) and (join_type != join_kind::LEFT_JOIN) and
                  (join_type != join_kind::FULL_JOIN),
                "Inner, left, and full joins should use mixed_join.");
@@ -71,7 +68,7 @@ std::unique_ptr<rmm::device_uvector<size_type>> mixed_join_semi(
         return get_trivial_left_join_indices(left_conditional, 0, stream, mr).first;
       // Inner and left semi joins return empty output because no matches can exist.
       case join_kind::LEFT_SEMI_JOIN:
-        return std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr());
+        return std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr());
       default: CUDF_FAIL("Invalid join kind."); break;
     }
   } else if (left_num_rows == 0) {
@@ -79,7 +76,7 @@ std::unique_ptr<rmm::device_uvector<size_type>> mixed_join_semi(
       // Anti and semi joins both return empty sets.
       case join_kind::LEFT_ANTI_JOIN:
       case join_kind::LEFT_SEMI_JOIN:
-        return std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr());
+        return std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr());
       default: CUDF_FAIL("Invalid join kind."); break;
     }
   }
@@ -200,28 +197,13 @@ std::unique_ptr<rmm::device_uvector<size_type>> mixed_join_semi(
                          shmem_size_per_block,
                          stream);
 
-  auto gather_map =
-    std::make_unique<rmm::device_uvector<size_type>>(left.num_rows(), stream, mr.get_output_mr());
-
-  // gather_map_end will be the end of valid data in gather_map
-  auto gather_map_end = cudf::detail::copy_if(
-    cuda::counting_iterator<size_type>{0},
-    cuda::counting_iterator<size_type>{left.num_rows()},
-    left_table_keep_mask.begin(),
-    gather_map->begin(),
-    [join_type] __device__(bool keep_row) -> bool {
-      return keep_row == (join_type == join_kind::LEFT_SEMI_JOIN);
-    },
-    stream,
-    mrs.as_temporary());
-
-  gather_map->resize(cuda::std::distance(gather_map->begin(), gather_map_end), stream);
-  return gather_map;
+  return gather_join_matches(
+    left_table_keep_mask, join_type == join_kind::LEFT_SEMI_JOIN, stream, mr);
 }
 
 }  // namespace detail
 
-std::unique_ptr<rmm::device_uvector<size_type>> mixed_left_semi_join(
+std::unique_ptr<cuda::device_buffer<size_type>> mixed_left_semi_join(
   table_view const& left_equality,
   table_view const& right_equality,
   table_view const& left_conditional,
@@ -243,7 +225,7 @@ std::unique_ptr<rmm::device_uvector<size_type>> mixed_left_semi_join(
                                  mr);
 }
 
-std::unique_ptr<rmm::device_uvector<size_type>> mixed_left_anti_join(
+std::unique_ptr<cuda::device_buffer<size_type>> mixed_left_anti_join(
   table_view const& left_equality,
   table_view const& right_equality,
   table_view const& left_conditional,

@@ -253,7 +253,9 @@ CUDF_KERNEL void chain_left_dup_kernel(cuda::std::int64_t output_size,
     }
     auto const group            = probe_groups[probe_row];
     out_right_map[output_index] = csr.values[csr.begin(group) + local_match];
-    atomicOr(right_map_presence + output_index / 32, bitmask_type{1} << (output_index % 32));
+    if (right_map_presence != nullptr) {
+      atomicOr(right_map_presence + output_index / 32, bitmask_type{1} << (output_index % 32));
+    }
   }
 }
 
@@ -657,19 +659,22 @@ selected_join_output hash_join<Hasher>::left_join_selected_impl(
   auto const [full_offsets, full_size] = hash_csr_match_offsets(clamped_counts, stream, mr);
   auto result                          = make_chain_output(stream, mr, full_size);
   result.num_rows                      = static_cast<size_type>(full_size);
-  // Right-map presence exists only when a present selection row missed its match; an
-  // all-present selection row always emits at least one output row, so a nonzero absent
-  // count is exactly "some emitted row carries the sentinel". Positions carries no
-  // presence buffer (every emitted row came from a real selection row), keeping the
-  // gathered fact columns non-nullable like a stock left-join gather.
-  auto const absent_selection = count_absent_selection_rows(left_selection, stream, mr);
-  if (static_cast<std::size_t>(left_selection.num_rows) ==
-      static_cast<std::size_t>(absent_selection)) {
-    return result;
+  // Right-map presence exists only when some emitted row carries the unmatched sentinel.
+  // Absent selection rows contribute zero counts, so full_size - join_size is exactly the
+  // number of unmatched present selection rows. Positions carries no presence buffer
+  // (every emitted row came from a real selection row), keeping the gathered fact columns
+  // non-nullable like a stock left-join gather. The retrieve kernel runs in every case:
+  // it fills positions and the right map regardless of the mask.
+  auto const has_unmatched = full_size > join_size;
+  if (has_unmatched) {
+    auto const out_mr         = mr.get_output_mr();
+    result.right_map_presence = std::make_unique<cuda::device_buffer<bitmask_type>>(
+      stream, out_mr, presence_words(result.num_rows), cuda::no_init);
+    CUDF_CUDA_TRY(cudaMemsetAsync(result.right_map_presence->data(),
+                                  0,
+                                  result.right_map_presence->size() * sizeof(bitmask_type),
+                                  stream.get()));
   }
-  auto matched_presence = cudf::detail::make_zeroed_device_buffer_async<bitmask_type>(
-    presence_words(result.num_rows), stream, mr.as_temporary());
-  auto const out_mr = mr.get_output_mr();
 
   launch_chain_left_dup(static_cast<cuda::std::int64_t>(full_size),
                         left_selection.num_rows,
@@ -679,15 +684,8 @@ selected_join_output hash_join<Hasher>::left_join_selected_impl(
                         _impl->csr(),
                         result.positions->data(),
                         result.right_map->data(),
-                        matched_presence.data(),
+                        has_unmatched ? result.right_map_presence->data() : nullptr,
                         stream);
-
-  result.right_map_presence = std::make_unique<cuda::device_buffer<bitmask_type>>(
-    stream, out_mr, matched_presence.size(), cuda::no_init);
-  CUDF_CUDA_TRY(cudf::detail::memcpy_async(result.right_map_presence->data(),
-                                           matched_presence.data(),
-                                           matched_presence.size() * sizeof(bitmask_type),
-                                           stream.get()));
   return result;
 }
 

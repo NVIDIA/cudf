@@ -1687,6 +1687,82 @@ TEST_F(ChainSelectedTest, DupLeftOuterAllPresentGatherNullability)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(gathered->get_column(1).view(), exp_dim->view());
 }
 
+TEST_F(ChainSelectedTest, DupLeftOuterAllMatchedNoMapPresence)
+// G3-B: a dup-LEFT_OUTER link where EVERY present selection row matched must carry no
+// presence buffer on either axis, so the gathered dim column stays non-nullable like a
+// stock left_join + gather.
+{
+  auto const stream = test_stream;
+  // fact {1, 2} vs dim {1, 2, 2}: max_count = 2 forces the dup path; every present row
+  // matches (full_size == join_size == 3).
+  cudf::test::fixed_width_column_wrapper<int32_t> fact_col{{1, 2}};
+  cudf::test::fixed_width_column_wrapper<int32_t> dim_col{{1, 2, 2}};
+  auto const fact     = cudf::table_view{{fact_col}};
+  auto const dim      = cudf::table_view{{dim_col}};
+  auto const dim_vals = std::vector<int32_t>{1, 2, 2};
+
+  auto joiner    = cudf::hash_join(dim, cudf::null_equality::EQUAL, stream);
+  auto selection = std::make_unique<cudf::selection>(fact.num_rows());
+
+  auto link = joiner.left_join_selected(fact, selection->view(), stream);
+  // max(count,1): row 0 -> 1 row, row 1 -> 2 rows.
+  ASSERT_EQ(link.num_rows, 3);
+  EXPECT_TRUE(link.positions_presence == nullptr);
+  EXPECT_TRUE(link.right_map_presence == nullptr)
+    << "an all-matched dup link must not carry a right-map presence buffer";
+
+  auto chain = cudf::join_chain{};
+  chain.advance(cudf::chain_join_type::LEFT_OUTER,
+                std::move(link),
+                stream,
+                cudf::get_current_device_resource_ref());
+  auto gathered = gather_chain({fact, dim}, chain.view(), stream);
+  ASSERT_EQ(gathered->num_rows(), 3);
+  EXPECT_FALSE(gathered->get_column(0).view().nullable());
+  EXPECT_FALSE(gathered->get_column(1).view().nullable())
+    << "all-matched rows gather to non-nullable dim columns, like stock left_join + gather";
+  // Output rows in selection order: (0 -> build 0), (1 -> build 1), (1 -> build 2).
+  auto exp_fact = cudf::test::fixed_width_column_wrapper<int32_t>{{1, 2, 2}};
+  auto exp_dim  = cudf::test::fixed_width_column_wrapper<int32_t>{{1, 2, 2}};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(gathered->get_column(0).view(), exp_fact.release()->view());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(gathered->get_column(1).view(), exp_dim.release()->view());
+}
+
+TEST_F(ChainSelectedTest, AbsentSelectionAllMatchedNoMapPresence)
+// G3-B absent arm: an absent-selection LEFT_OUTER where every PRESENT selection row
+// matched must also omit the right-map presence buffer and gather non-nullable.
+{
+  auto const stream = test_stream;
+  // fact {1, 2, 3} with row 2 absent vs dim {1, 2}: the two present rows both match.
+  cudf::test::fixed_width_column_wrapper<int32_t> fact_col{{1, 2, 3}};
+  cudf::test::fixed_width_column_wrapper<int32_t> dim_col{{1, 2}};
+  auto const fact = cudf::table_view{{fact_col}};
+  auto const dim  = cudf::table_view{{dim_col}};
+
+  auto joiner    = cudf::hash_join(dim, cudf::null_equality::EQUAL, stream);
+  auto selection = explicit_selection({0, 1, 2}, {2});
+
+  auto link = joiner.left_join_selected(fact, selection->view(), stream);
+  ASSERT_EQ(link.num_rows, 2);
+  EXPECT_TRUE(link.positions_presence == nullptr);
+  EXPECT_TRUE(link.right_map_presence == nullptr)
+    << "all present rows matched: no right-map presence buffer";
+
+  auto chain = cudf::join_chain{};
+  chain.advance(cudf::chain_join_type::LEFT_OUTER,
+                std::move(link),
+                stream,
+                cudf::get_current_device_resource_ref());
+  auto gathered = gather_chain({fact, dim}, chain.view(), stream);
+  ASSERT_EQ(gathered->num_rows(), 2);
+  EXPECT_FALSE(gathered->get_column(1).view().nullable())
+    << "all-matched present rows gather to non-nullable dim columns";
+  auto exp_fact = cudf::test::fixed_width_column_wrapper<int32_t>{{1, 2}};
+  auto exp_dim  = cudf::test::fixed_width_column_wrapper<int32_t>{{1, 2}};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(gathered->get_column(0).view(), exp_fact.release()->view());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(gathered->get_column(1).view(), exp_dim.release()->view());
+}
+
 TEST_F(ChainSelectedTest, FullOuterMultiWordTail)
 // G4: full_join_selected whose head (31 rows) and tail cross a presence-word boundary:
 // presence_words(31) = 1 < presence_words(34) = 2, so the tail words behind the head must

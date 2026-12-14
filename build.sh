@@ -281,7 +281,7 @@ if buildAll || hasArg libcudf; then
 fi
 
 # If `RAPIDS_PY_VERSION` is set, use that as the lower-bound for the stable ABI CPython version
-# Only the pylibcudf and cudf builds use this setting.
+# Only the pylibcudf and cudf_streaming builds use this setting.
 PY_API_ARGS=()
 if [ -n "${RAPIDS_PY_VERSION:-}" ]; then
     RAPIDS_PY_API="cp${RAPIDS_PY_VERSION//./}"
@@ -306,7 +306,6 @@ if buildAll || hasArg cudf; then
     SKBUILD_CMAKE_ARGS="-DCMAKE_PREFIX_PATH=${INSTALL_PREFIX};-DCMAKE_LIBRARY_PATH=${LIBCUDF_BUILD_DIR};-DCMAKE_CUDA_ARCHITECTURES=${CUDF_CMAKE_CUDA_ARCHITECTURES};${EXTRA_CMAKE_ARGS[*]}" \
         python -m pip install \
             "${PYTHON_ARGS_FOR_INSTALL[@]}" \
-            "${PY_API_ARGS[@]}" \
             .
 fi
 

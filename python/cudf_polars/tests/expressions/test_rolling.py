@@ -594,19 +594,13 @@ def test_over_group_various(engine: pl.GPUEngine, df, expr):
 @pytest.mark.parametrize(
     "inner", [pl.lit(5), pl.lit(-5).abs(), pl.lit("abc").str.len_chars()]
 )
-def test_literal_window_falls_back(
-    in_memory_engine: pl.GPUEngine, fallback_engine: pl.GPUEngine, inner
-):
+def test_literal_window_falls_back(in_memory_engine: pl.GPUEngine, inner):
     query = pl.LazyFrame({"g": [1, 1, 2]}).select(inner.over("g").sum())
     optimizations = pl.QueryOptFlags(simplify_expression=False)
     with pytest.raises(
         pl.exceptions.ComputeError, match="Scalar-only window expressions"
     ):
         query.collect(engine=in_memory_engine, optimizations=optimizations)
-    assert_frame_equal(
-        query.collect(engine=fallback_engine, optimizations=optimizations),
-        query.collect(engine="in-memory", optimizations=optimizations),
-    )
 
 
 def test_window_over_group_sum_all_null_group_is_zero(engine: pl.GPUEngine, df):

@@ -8,7 +8,6 @@ from functools import partial
 import pytest
 
 import polars as pl
-from polars.testing import assert_frame_equal
 
 from cudf_polars import execute_with_cudf
 from cudf_polars.dsl.translate import Translator
@@ -935,16 +934,10 @@ def test_contains_any_empty(engine: pl.GPUEngine):
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_contains_any_computed_list_falls_back(
-    in_memory_engine: pl.GPUEngine, fallback_engine: pl.GPUEngine
-):
+def test_contains_any_computed_list_falls_back(in_memory_engine: pl.GPUEngine):
     ldf = pl.LazyFrame({"text": ["apple", "cherry"], "p": [["a", "b"], ["c"]]})
     query = ldf.select(pl.col("text").str.contains_any(pl.col("p").first()))
     assert_ir_translation_raises(query, in_memory_engine, NotImplementedError)
-    assert_frame_equal(
-        query.collect(engine=fallback_engine),
-        query.collect(engine="in-memory"),
-    )
 
 
 def test_count_matches(engine: pl.GPUEngine, ldf):

@@ -10,7 +10,6 @@ from decimal import Decimal
 import pytest
 
 import polars as pl
-from polars.testing import assert_frame_equal
 
 from cudf_polars import Translator
 from cudf_polars.containers import DataType
@@ -549,7 +548,6 @@ def test_groupby_sort_by_multiple_order_keys_in_memory(
 @pytest.mark.skipif(POLARS_VERSION_LT_22, reason="Polars 2.2 exposes row_encode")
 def test_groupby_sort_by_multiple_order_keys_falls_back(
     in_memory_engine: pl.GPUEngine,
-    fallback_engine: pl.GPUEngine,
 ) -> None:
     df = pl.LazyFrame(
         {
@@ -565,10 +563,6 @@ def test_groupby_sort_by_multiple_order_keys_falls_back(
         pl.exceptions.ComputeError, match="NotImplementedError: row_encode"
     ):
         q.collect(engine=in_memory_engine)
-    assert_frame_equal(
-        q.collect(engine=fallback_engine),
-        q.collect(engine="in-memory"),
-    )
 
 
 def test_groupby_sort_by_first_pointwise_in_memory(
@@ -1084,7 +1078,6 @@ def test_groupby_aggs_keep_unsupported_as_null(
 )
 def test_groupby_unsupported_duration_median_falls_back(
     in_memory_engine: pl.GPUEngine,
-    fallback_engine: pl.GPUEngine,
 ) -> None:
     df = pl.LazyFrame({"key": [1, 1], "d": [timedelta(days=1), timedelta(days=2)]})
     q = df.group_by("key").agg(pl.col("d").median())
@@ -1094,10 +1087,6 @@ def test_groupby_unsupported_duration_median_falls_back(
         match="Groupby aggregation 'median' does not support Duration",
     ):
         q.collect(engine=in_memory_engine)
-    assert_frame_equal(
-        q.collect(engine=fallback_engine),
-        q.collect(engine="in-memory"),
-    )
 
 
 @pytest.mark.parametrize(

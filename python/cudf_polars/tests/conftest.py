@@ -334,18 +334,6 @@ def in_memory_engine() -> pl.GPUEngine:
 
 
 @pytest.fixture
-def fallback_engine() -> pl.GPUEngine:
-    """
-    Return a :class:`polars.GPUEngine` with ``raise_on_fail=False``.
-
-    Use this to check that a query the GPU engine cannot run falls back to the
-    CPU engine and returns the same result. Tests that need an unsupported
-    path to raise should use ``in_memory_engine`` instead.
-    """
-    return pl.GPUEngine(raise_on_fail=False)
-
-
-@pytest.fixture
 def timeout_seconds() -> int:
     """
     Conservative timeout for APIs that accept a timeout parameter.

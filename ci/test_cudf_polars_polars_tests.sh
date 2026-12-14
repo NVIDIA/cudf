@@ -46,20 +46,11 @@ git clone https://github.com/pola-rs/polars.git --branch "${TAG}" --depth 1
 # Install requirements for running polars tests
 rapids-logger "Install polars test requirements"
 
-# The GPU suite does not need either Polars Cloud client.
-sed -i -e '/^polars-cloud$/d' -e '/^polars-nanook$/d' polars/py-polars/requirements-dev.txt
+# We don't need to pick up dependencies from polars-nanook, so we remove it.
+sed -i '/^polars-nanook$/d' polars/py-polars/requirements-dev.txt
 
 # torch-tests are currently excluded from the cudf-polars test selection.
 sed -i '/^torch$/d' polars/py-polars/requirements-ci.txt
-
-if [[ "${TAG}" == py-2.2.* ]]; then
-    # Polars 2.2 exercises Parquet writes with null fixed-size list values.
-    # https://github.com/apache/arrow/issues/35697
-    echo 'pyarrow>=25' >> "${PIP_CONSTRAINT}"
-else
-    # Pin pyarrow to avoid FutureWarning https://github.com/pola-rs/polars/pull/28323.
-    echo 'pyarrow<25' >> "${PIP_CONSTRAINT}"
-fi
 
 rapids-uv-pip install \
     "${CUDF_INSTALL_ARGS[@]}" \

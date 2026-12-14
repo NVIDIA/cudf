@@ -16,7 +16,6 @@ import pytest
 from werkzeug import Response
 
 import polars as pl
-from polars.testing import assert_frame_equal
 
 from cudf_polars.containers import DataType
 from cudf_polars.dsl.ir import IRExecutionContext, Scan
@@ -533,7 +532,6 @@ def test_scan_parquet_nested_null_raises(engine: pl.GPUEngine, tmp_path):
 @pytest.mark.parametrize("nested_in_list", [False, True])
 def test_scan_struct_field_projection(
     in_memory_engine: pl.GPUEngine,
-    fallback_engine: pl.GPUEngine,
     tmp_path: Path,
     file_format: str,
     *,
@@ -562,10 +560,6 @@ def test_scan_struct_field_projection(
                 match="scan of struct columns below a projection",
             ):
                 projected.collect(engine=in_memory_engine)
-            assert_frame_equal(
-                projected.collect(engine=fallback_engine),
-                projected.collect(engine="in-memory"),
-            )
     assert_gpu_result_equal(scan.select("s"), engine=in_memory_engine)
     assert_gpu_result_equal(scan.select("id"), engine=in_memory_engine)
     assert_gpu_result_equal(

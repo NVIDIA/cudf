@@ -31,8 +31,7 @@ reviews:
   review_status: false
 
   # Path-specific review instructions
-  # Note: Detailed C++/CUDA and Python review guidelines are in cpp/REVIEW_GUIDELINES.md and python/REVIEW_GUIDELINES.md,
-  # with package-specific additions in python/pylibcudf/REVIEW_GUIDELINES.md and python/cudf_polars/REVIEW_GUIDELINES.md
+  # Note: Detailed review guidelines are in the REVIEW_GUIDELINES.md files listed under knowledge_base.code_guidelines.
   path_instructions:
     - path: "docs/**/*"
       instructions: |
@@ -70,16 +69,21 @@ knowledge_base:
   opt_out: false
   code_guidelines:
     filePatterns:
-      - "REVIEW_GUIDELINES.md"
-      - "cpp/REVIEW_GUIDELINES.md"
-      - "python/REVIEW_GUIDELINES.md"
-      # Package-specific guidelines; each applies to its own directory tree
-      - "python/pylibcudf/REVIEW_GUIDELINES.md"
-      - "python/cudf_polars/REVIEW_GUIDELINES.md"
+      - files: "REVIEW_GUIDELINES.md"
+        applyTo: "**"
+      - files: "cpp/REVIEW_GUIDELINES.md"
+        applyTo: "cpp/**"
+      - files: "python/cudf/REVIEW_GUIDELINES.md"
+        applyTo: "python/cudf/**"
+      - files: "python/pylibcudf/REVIEW_GUIDELINES.md"
+        applyTo: "python/pylibcudf/**"
+      - files: "python/cudf_polars/REVIEW_GUIDELINES.md"
+        applyTo: "python/cudf_polars/**"
+      - files: "python/dask_cudf/REVIEW_GUIDELINES.md"
+        applyTo: "python/dask_cudf/**"
       - files: "cpp/doxygen/developer_guide/DEVELOPER_GUIDE.md"
         applyTo: "cpp/**"
       - files: "cpp/doxygen/developer_guide/TESTING.md"
         applyTo: "cpp/tests/**"
       - files: "cpp/doxygen/developer_guide/BENCHMARKING.md"
         applyTo: "cpp/benchmarks/**"
-      - "CONTRIBUTING.md"

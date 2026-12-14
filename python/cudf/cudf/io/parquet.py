@@ -1884,8 +1884,8 @@ def _get_groups_and_offsets(
         dropna=False,
     )._grouped()
     if not preserve_index:
-        grouped_df.reset_index(drop=True, inplace=True)
-    grouped_df.drop(columns=partition_cols, inplace=True)
+        grouped_df = grouped_df.reset_index(drop=True)
+    grouped_df = grouped_df.drop(columns=partition_cols)
     # Copy the entire keys df in one operation rather than using iloc
     part_names = (
         part_keys.take(part_offsets[:-1])
@@ -1936,6 +1936,13 @@ class ParquetWriter:
     store_schema : bool, default False
         If ``True``, enable computing and writing arrow schema to Parquet
         file footer's key-value metadata section for faithful round-tripping.
+    utc_timestamps : bool, default True
+        Value of ``isAdjustedToUTC`` in the Parquet logical type of
+        timestamp columns and duration columns written as ``TIME``.
+        With ``store_schema=True``, timestamps in the stored Arrow schema
+        have timezone ``"UTC"`` if ``True`` and no timezone if ``False``;
+        durations other than days are written as unannotated ``INT64`` and
+        are unaffected. The values themselves are not shifted.
 
     See Also
     --------
@@ -1955,6 +1962,7 @@ class ParquetWriter:
         max_dictionary_size: int = 1048576,
         use_dictionary: bool = True,
         store_schema: bool = False,
+        utc_timestamps: bool = True,
     ):
         filepaths_or_buffers = (
             list(filepath_or_buffer)
@@ -1973,6 +1981,7 @@ class ParquetWriter:
         self.max_dictionary_size = max_dictionary_size
         self.use_dictionary = use_dictionary
         self.write_arrow_schema = store_schema
+        self.utc_timestamps = utc_timestamps
 
     def write_table(self, table, partitions_info=None) -> None:
         """Writes a single table to the file"""
@@ -2079,6 +2088,7 @@ class ParquetWriter:
             .max_page_size_rows(self.max_page_size_rows)
             .max_dictionary_size(self.max_dictionary_size)
             .write_arrow_schema(self.write_arrow_schema)
+            .utc_timestamps(self.utc_timestamps)
             .build()
         )
         options.set_dictionary_policy(dict_policy)
@@ -2801,7 +2811,7 @@ def _process_metadata(
                 idx = MultiIndex.from_frame(
                     index_data, names=list(actual_index_names)
                 )
-            df.drop(columns=index_col, inplace=True)
+            df = df.drop(columns=index_col)
             df.index = idx
         else:
             if use_pandas_metadata:

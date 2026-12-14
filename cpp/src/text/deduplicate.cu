@@ -18,8 +18,6 @@
 
 #include <nvtext/deduplicate.hpp>
 
-#include <rmm/device_uvector.hpp>
-
 #include <cub/device/device_merge_sort.cuh>
 #include <cuda/buffer>
 #include <cuda/iterator>
@@ -145,26 +143,27 @@ struct collapse_overlaps_fn {
   }
 };
 
-std::unique_ptr<rmm::device_uvector<cudf::size_type>> build_suffix_array_fn(
+std::unique_ptr<cuda::device_buffer<cudf::size_type>> build_suffix_array_fn(
   cudf::device_span<char const> chars_span,
   cudf::size_type min_width,
   cuda::stream_ref stream,
   cudf::memory_resources mr)
 {
   auto const size = static_cast<cudf::size_type>(chars_span.size()) - min_width + (min_width > 0);
-  auto indices    = rmm::device_uvector<cudf::size_type>(size, stream, mr.get_output_mr());
+  auto indices    = std::make_unique<cuda::device_buffer<cudf::size_type>>(
+    stream, mr.get_output_mr(), size, cuda::no_init);
 
   auto const cmp_op = sort_comparator_fn{chars_span};
   auto const seq    = cuda::counting_iterator<cudf::size_type>{0};
   auto tmp_bytes    = std::size_t{0};
   cub::DeviceMergeSort::SortKeysCopy(
-    nullptr, tmp_bytes, seq, indices.begin(), indices.size(), cmp_op, stream.get());
+    nullptr, tmp_bytes, seq, indices->begin(), indices->size(), cmp_op, stream.get());
   auto tmp_stg =
     cuda::device_buffer<std::byte>(stream, mr.get_temporary_mr(), tmp_bytes, cuda::no_init);
   cub::DeviceMergeSort::SortKeysCopy(
-    tmp_stg.data(), tmp_bytes, seq, indices.begin(), indices.size(), cmp_op, stream.get());
+    tmp_stg.data(), tmp_bytes, seq, indices->begin(), indices->size(), cmp_op, stream.get());
 
-  return std::make_unique<rmm::device_uvector<cudf::size_type>>(std::move(indices));
+  return indices;
 }
 
 std::unique_ptr<cudf::column> resolve_duplicates_fn(
@@ -242,7 +241,7 @@ std::unique_ptr<cudf::column> resolve_duplicates_fn(
 
 }  // namespace
 
-std::unique_ptr<rmm::device_uvector<cudf::size_type>> build_suffix_array(
+std::unique_ptr<cuda::device_buffer<cudf::size_type>> build_suffix_array(
   cudf::strings_column_view const& input,
   cudf::size_type min_width,
   cuda::stream_ref stream,
@@ -538,7 +537,7 @@ std::unique_ptr<cudf::column> resolve_duplicates_pair(
 
 }  // namespace detail
 
-std::unique_ptr<rmm::device_uvector<cudf::size_type>> build_suffix_array(
+std::unique_ptr<cuda::device_buffer<cudf::size_type>> build_suffix_array(
   cudf::strings_column_view const& input,
   cudf::size_type min_width,
   cuda::stream_ref stream,

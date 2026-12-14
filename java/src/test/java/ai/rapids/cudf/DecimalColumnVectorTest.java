@@ -485,6 +485,17 @@ public class DecimalColumnVectorTest extends CudfTestBase {
       assertColumnsAreEqual(expected, result);
       assertColumnsAreEqual(expectedAllNull, allNull);
     }
+    DType tieType = DType.create(DType.DTypeEnum.DECIMAL64, -2);
+    // 1/8, 1/-8
+    try (Scalar lhs = Scalar.fromDecimal(0, 1L);
+         ColumnVector rhs = ColumnVector.decimalFromInts(0, 8, -8);
+         ColumnVector halfUp = lhs.divideDecimal(rhs, tieType, ErrorPolicy.NULLIFY, RoundMode.HALF_UP);
+         ColumnVector halfEven = lhs.divideDecimal(rhs, tieType, ErrorPolicy.NULLIFY, RoundMode.HALF_EVEN);
+         ColumnVector expectedHalfUp = ColumnVector.decimalFromLongs(-2, 13L, -13L);
+         ColumnVector expectedHalfEven = ColumnVector.decimalFromLongs(-2, 12L, -12L)) {
+      assertColumnsAreEqual(expectedHalfUp, halfUp);
+      assertColumnsAreEqual(expectedHalfEven, halfEven);
+    }
   }
 
   @Test

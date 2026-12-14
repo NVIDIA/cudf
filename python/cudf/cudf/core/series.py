@@ -231,33 +231,25 @@ class _SeriesIlocIndexer(_FrameIndexer):
                         f"Invalid value '{value}' for dtype '{dtype}'"
                     )
                 tmp_value = as_column(value)
-                if (
-                    self._frame.dtype.kind in "uifb"
-                    and tmp_value.dtype.kind == "O"
-                ):
+                if dtype.kind in "uifb" and tmp_value.dtype.kind == "O":
                     raise TypeError(
-                        f"Invalid value '{value!s}' for dtype "
-                        f"'{self._frame.dtype}'"
+                        f"Invalid value '{value!s}' for dtype '{dtype}'"
                     )
                 if (
-                    not tmp_value.can_cast_safely(self._frame.dtype)
-                    and not is_pandas_nullable_extension_dtype(
-                        self._frame.dtype
-                    )
+                    not tmp_value.can_cast_safely(dtype)
+                    and not is_pandas_nullable_extension_dtype(dtype)
                     and tmp_value.dtype.kind in "uifb"
                     and not (
-                        self._frame.dtype.kind == "b"
+                        dtype.kind == "b"
                         and tmp_value.dtype.kind != "b"
-                        or self._frame.dtype.kind != "b"
+                        or dtype.kind != "b"
                         and tmp_value.dtype.kind == "b"
                     )
                 ):
-                    to_dtype = find_common_type(
-                        (tmp_value.dtype, self._frame.dtype)
-                    )
-                    if to_dtype != self._frame.dtype:
+                    to_dtype = find_common_type((tmp_value.dtype, dtype))
+                    if to_dtype != dtype:
                         raise TypeError(
-                            f"Invalid value '{value}' for dtype '{self._frame.dtype}'"
+                            f"Invalid value '{value}' for dtype '{dtype}'"
                         )
                     if is_scalar(value):
                         tmp_value = tmp_value.astype(to_dtype)

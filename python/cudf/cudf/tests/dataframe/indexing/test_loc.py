@@ -263,6 +263,42 @@ def test_multiindex_loc(multiindex_loc_frames, key_tuple):
     assert_eq(expected, got)
 
 
+@pytest.mark.parametrize("missing_code", [False, True])
+def test_multiindex_loc_primitive_labels(missing_code):
+    index = pd.MultiIndex(
+        levels=[pd.Index([1, 2], dtype="int8"), ["a", "b", "unused"]],
+        codes=[[1, 0, 1, -1 if missing_code else 0], [1, 0, 1, 1]],
+    )
+    pdf = pd.DataFrame({"value": range(len(index))}, index=index)
+    gdf = cudf.from_pandas(pdf)
+    with cudf.option_context("mode.pandas_compatible", True):
+        for key in ((2,), (2, "b")):
+            with expect_pandas_performance_warning(key):
+                expected = pdf.loc[key, :]
+            assert_eq(expected, gdf.loc[key, :])
+        for key, missing in (
+            ((2, "a"), (2, "a")),
+            ((2, "unused"), (2, "unused")),
+            ((2, "missing"), "missing"),
+        ):
+            with pytest.raises(KeyError) as exc:
+                gdf.loc[key, :]
+            assert exc.value.args == (missing,)
+
+        with pytest.raises(OverflowError, match="300 out of bounds for int8"):
+            gdf.loc[(300,), :]
+
+
+def test_multiindex_loc_primitive_slice_bounds():
+    index = pd.MultiIndex.from_tuples([(1, "a"), (2, "b"), (2, "b")])
+    pdf = pd.DataFrame({"value": range(len(index))}, index=index)
+    gdf = cudf.from_pandas(pdf)
+    bounds = slice((1, "a"), (2, "b"))
+
+    with cudf.option_context("mode.pandas_compatible", True):
+        assert_eq(pdf.loc[bounds], gdf.loc[bounds])
+
+
 @pytest.mark.parametrize("second_val", [[0, 1], [1, 0]])
 def test_multiindex_compatible_ordering(second_val):
     indexer = (([1, 1], second_val), slice(None))

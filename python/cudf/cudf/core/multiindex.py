@@ -863,13 +863,23 @@ class MultiIndex(Index):
                         key, dtype=col.dtype, length=1
                     ).contains(col)
                     mask = matches if mask is None else mask & matches
-                indices = (
-                    ColumnBase.from_range(range(max_length))
-                    .astype(SIZE_TYPE_DTYPE)
-                    .apply_retention_mask(mask)
+                position_type = plc.DataType(plc.TypeId.INT32)
+                positions = ColumnBase.create(
+                    plc.filling.sequence(
+                        max_length,
+                        plc.Scalar.from_py(0, position_type),
+                        plc.Scalar.from_py(1, position_type),
+                    ),
+                    SIZE_TYPE_DTYPE,
                 )
+                indices = positions.apply_retention_mask(mask)
                 if len(indices):
                     return indices
+                # Distinguish an absent label from an absent combination.
+                for key, level in zip(row_tuple, index.levels, strict=False):
+                    if key not in level._column:
+                        raise KeyError(key)
+                raise KeyError(row_tuple)
 
         if pandas_compatible:
             # Build the lookup as the cartesian product, in key order, of the

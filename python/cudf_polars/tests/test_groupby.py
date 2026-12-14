@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import itertools
 import random
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
@@ -1081,15 +1081,15 @@ def test_groupby_aggs_keep_unsupported_as_null(
 @pytest.mark.skipif(
     POLARS_VERSION_LT_22, reason="Unsupported aggregations fall back on Polars 2.2"
 )
-def test_groupby_unsupported_date_mean_falls_back(
+def test_groupby_unsupported_duration_median_falls_back(
     in_memory_engine: pl.GPUEngine,
 ) -> None:
-    df = pl.LazyFrame({"key": [1, 1], "d": [date(2026, 1, 1), date(2026, 1, 2)]})
-    q = df.group_by("key").agg(pl.col("d").mean())
+    df = pl.LazyFrame({"key": [1, 1], "d": [timedelta(days=1), timedelta(days=2)]})
+    q = df.group_by("key").agg(pl.col("d").median())
 
     with pytest.raises(
         pl.exceptions.ComputeError,
-        match="Groupby aggregation 'mean' does not support Date",
+        match="Groupby aggregation 'median' does not support Duration",
     ):
         q.collect(engine=in_memory_engine)
     assert_frame_equal(

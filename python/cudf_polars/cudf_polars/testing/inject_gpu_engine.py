@@ -555,7 +555,6 @@ EXPECTED_FAILURES: dict[str, str] = {
     "tests/unit/sql/test_cast.py::test_cast_json": "str.json_path_match cannot tell a JSON null from the string null: https://github.com/NVIDIA/cudf/issues/26021",
     "tests/unit/sql/test_joins.py::test_join_on_decimal_mul_range_fused": "Decimal arithmetic in an IEJoin predicate raises an AST error: https://github.com/NVIDIA/cudf/issues/26025",
     "tests/unit/sql/test_literals.py::test_numeric_typed_literals": "is_in does not cast the list to the column dtype: https://github.com/NVIDIA/cudf/issues/26012",
-    "tests/unit/sql/test_macros.py::test_macro_arguments": "is_in does not cast the list to the column dtype: https://github.com/NVIDIA/cudf/issues/26012",
     "tests/unit/sql/test_numeric.py::test_exact_literal_semantics_same_for_every_sql_entry_point[f4 IN (2.5, 3.5)]": "is_in does not cast the list to the column dtype: https://github.com/NVIDIA/cudf/issues/26012",
     "tests/unit/sql/test_operators.py::test_in_list_compares_like_equality": "is_in does not cast the list to the column dtype: https://github.com/NVIDIA/cudf/issues/26012",
     "tests/unit/sql/test_set_ops.py::test_except_intersect_cast_overflow_raises[EXCEPT]": "Overflowing casts do not raise: https://github.com/NVIDIA/cudf/issues/24839",

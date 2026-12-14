@@ -15,6 +15,9 @@ jobs:
       - check-nightly-ci
       - changed-files
       - checks
+      - cpm-pilot-off
+      - cpm-pilot-cold
+      - cpm-pilot-warm
       - cmake-tests
       - cudf-polars-quent
       - conda-build

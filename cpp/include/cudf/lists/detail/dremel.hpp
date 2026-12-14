@@ -184,6 +184,7 @@ struct dremel_data {
  * `uint8_t` will be considered as the last level
  * @param stream CUDA stream used for device memory operations and kernel launches.
  * @param mr Device memory resources used to allocate the returned and temporary data
+ * @throws std::overflow_error if the number of level values exceeds the column size limit
  * @return A struct containing dremel data
  */
 dremel_data get_dremel_data(column_view input,
@@ -204,6 +205,7 @@ dremel_data get_dremel_data(column_view input,
  * `uint8_t` will be considered as the last level
  * @param stream CUDA stream used for device memory operations and kernel launches.
  * @param mr Device memory resources used to allocate the returned and temporary data
+ * @throws std::overflow_error if the number of level values exceeds the column size limit
  * @return A struct containing dremel data
  */
 dremel_data get_comparator_data(column_view input,

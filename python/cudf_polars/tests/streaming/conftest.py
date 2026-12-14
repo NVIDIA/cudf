@@ -4,20 +4,31 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.engine.spmd import SPMDEngine
-from cudf_polars.streaming.benchmarks.pdsds import PDSDSPolarsQueries
-from cudf_polars.streaming.benchmarks.pdsh import PDSHQueries
-from cudf_polars.streaming.benchmarks.utils import (
-    POLARS_VALIDATION_OPTIONS,
-    RunOptions,
-    ValidationMethod,
-    _add_dataset_args,
+
+# The cudf-benchmarks package is not built as a conda package yet, so the conda test
+# environments do not have it. The TPC tests need it and are skipped without it.
+# TODO: remove the skips when there is a conda package.
+HAS_CUDF_BENCHMARKS = importlib.util.find_spec("cudf_benchmarks") is not None
+collect_ignore = (
+    [] if HAS_CUDF_BENCHMARKS else ["test_tpc_cli.py", "test_tpcds.py", "test_tpch.py"]
 )
+
+if TYPE_CHECKING or HAS_CUDF_BENCHMARKS:
+    from cudf_benchmarks.polars.pdsds import PDSDSPolarsQueries
+    from cudf_benchmarks.polars.pdsh import PDSHQueries
+    from cudf_benchmarks.polars.utils import (
+        POLARS_VALIDATION_OPTIONS,
+        RunOptions,
+        ValidationMethod,
+        _add_dataset_args,
+    )
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -54,6 +65,8 @@ class PytestGroupAdapter:
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
+    if not HAS_CUDF_BENCHMARKS:
+        return
     group = parser.getgroup("TPC benchmark options")
     adapter = PytestGroupAdapter(group)
     StreamingOptions._add_cli_args(adapter)  # type: ignore[arg-type]

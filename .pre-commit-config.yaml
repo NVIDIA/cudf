@@ -64,6 +64,7 @@ repos:
                "python/pylibcudf/pylibcudf",
                "python/custreamz/custreamz",
                "python/cudf_kafka/cudf_kafka",
+               "python/cudf_benchmarks/cudf_benchmarks",
                "python/cudf_polars/cudf_polars",
                "python/cudf_polars/tests",
                "python/dask_cudf/dask_cudf"]

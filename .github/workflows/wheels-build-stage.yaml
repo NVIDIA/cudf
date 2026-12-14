@@ -26,6 +26,12 @@ on:
         default: "cpu16"
         required: false
         type: string
+      build-benchmarks:
+        # Build the cudf-benchmarks wheels instead of the cudf, dask-cudf and cudf-polars
+        # wheels. Pure wheels only.
+        default: false
+        required: false
+        type: boolean
       pure-wheel:
         default: false
         required: false
@@ -110,7 +116,9 @@ jobs:
         id: build-wheels
         run: |
           ulimit -n "$(ulimit -Hn)"
-          if [[ "${INPUTS_PURE_WHEEL}" == "true" ]]; then
+          if [[ "${INPUTS_PURE_WHEEL}" == "true" && "${INPUTS_BUILD_BENCHMARKS}" == "true" ]]; then
+            source ci/build_wheel_benchmarks.sh
+          elif [[ "${INPUTS_PURE_WHEEL}" == "true" ]]; then
             source ci/build_wheel_noarch.sh
           else
             source ci/build_wheel.sh
@@ -118,6 +126,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INPUTS_PURE_WHEEL: ${{ inputs.pure-wheel }}
+          INPUTS_BUILD_BENCHMARKS: ${{ inputs.build-benchmarks }}
         shell: bash -leo pipefail {0}
       - name: Save Cython cache
         # PRs restore this cache but do not create merge-ref-scoped entries.
@@ -148,7 +157,7 @@ jobs:
           name: ${{ steps.build-wheels.outputs.pylibcudf_artifact_name }}
           path: ${{ steps.build-wheels.outputs.pylibcudf_output_dir }}
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.pure-wheel
+        if: inputs.pure-wheel && !inputs.build-benchmarks
         with:
           if-no-files-found: error
           compression-level: 0
@@ -162,19 +171,34 @@ jobs:
           name: ${{ steps.build-wheels.outputs.cudf_streaming_artifact_name }}
           path: ${{ steps.build-wheels.outputs.cudf_streaming_output_dir }}
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.pure-wheel
+        if: inputs.pure-wheel && !inputs.build-benchmarks
         with:
           if-no-files-found: error
           compression-level: 0
           name: ${{ steps.build-wheels.outputs.dask_cudf_artifact_name }}
           path: ${{ steps.build-wheels.outputs.dask_cudf_output_dir }}
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.pure-wheel
+        if: inputs.pure-wheel && !inputs.build-benchmarks
         with:
           if-no-files-found: error
           compression-level: 0
           name: ${{ steps.build-wheels.outputs.cudf_polars_artifact_name }}
           path: ${{ steps.build-wheels.outputs.cudf_polars_output_dir }}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: inputs.pure-wheel && inputs.build-benchmarks
+        with:
+          if-no-files-found: error
+          compression-level: 0
+          name: ${{ steps.build-wheels.outputs.cudf_benchmarks_artifact_name }}
+          path: ${{ steps.build-wheels.outputs.cudf_benchmarks_output_dir }}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        # Only the newest CUDA major builds the CUDA-agnostic CPU wheel.
+        if: inputs.pure-wheel && inputs.build-benchmarks && steps.build-wheels.outputs.cudf_benchmarks_cpu_artifact_name != ''
+        with:
+          if-no-files-found: error
+          compression-level: 0
+          name: ${{ steps.build-wheels.outputs.cudf_benchmarks_cpu_artifact_name }}
+          path: ${{ steps.build-wheels.outputs.cudf_benchmarks_cpu_output_dir }}
       - name: Upload additional artifacts
         if: ${{ !cancelled() }}
         run: rapids-upload-artifacts-dir "cuda${RAPIDS_CUDA_VERSION%%.*}_$(arch)_py${RAPIDS_PY_VERSION//.}"

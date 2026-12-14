@@ -495,6 +495,74 @@ files:
       key: tpch
     includes:
       - test_cudf_polars_tpch
+  py_build_cudf_benchmarks:
+    output: pyproject
+    pyproject_dir: python/cudf_benchmarks
+    extras:
+      table: build-system
+    includes:
+      - rapids_build_setuptools
+  py_run_cudf_benchmarks:
+    output: pyproject
+    pyproject_dir: python/cudf_benchmarks
+    extras:
+      table: project
+    includes:
+      - run_cudf_benchmarks
+  py_run_cudf_benchmarks_polars:
+    output: pyproject
+    matrix:
+      cuda_suffixed: ["false"]
+    pyproject_dir: python/cudf_benchmarks
+    extras:
+      table: project.optional-dependencies
+      key: polars
+    includes:
+      - run_cudf_benchmarks_polars
+      - depends_on_cudf_polars
+      - depends_on_rapidsmpf
+      - depends_on_kvikio
+  py_run_cudf_benchmarks_pandas:
+    output: pyproject
+    matrix:
+      cuda_suffixed: ["false"]
+    pyproject_dir: python/cudf_benchmarks
+    extras:
+      table: project.optional-dependencies
+      key: pandas
+    includes:
+      - run_cudf_benchmarks_pandas
+      - depends_on_cudf
+  py_run_cudf_benchmarks_dask:
+    output: pyproject
+    pyproject_dir: python/cudf_benchmarks
+    extras:
+      table: project.optional-dependencies
+      key: dask
+    includes:
+      - run_cudf_benchmarks_dask
+  py_run_cudf_benchmarks_ray:
+    output: pyproject
+    pyproject_dir: python/cudf_benchmarks
+    extras:
+      table: project.optional-dependencies
+      key: ray
+    includes:
+      - depends_on_ray
+  py_build_cudf_benchmarks_cpu:
+    output: pyproject
+    pyproject_dir: python/cudf_benchmarks_cpu
+    extras:
+      table: build-system
+    includes:
+      - rapids_build_setuptools
+  py_run_cudf_benchmarks_cpu:
+    output: pyproject
+    pyproject_dir: python/cudf_benchmarks_cpu
+    extras:
+      table: project
+    includes:
+      - run_cudf_benchmarks_cpu
   py_build_dask_cudf:
     output: pyproject
     matrix:
@@ -1148,6 +1216,45 @@ dependencies:
       - output_types: [conda, requirements, constraints, pyproject]
         packages:
           - rapids-dask-dependency==27.2.*,>=0.0.0a0
+  run_cudf_benchmarks:
+    common:
+      - output_types: [conda, requirements, pyproject]
+        packages:
+          # 'nvtx' is imported at module scope by both the polars and pandas benchmarks.
+          - &nvtx nvtx>=0.2.1
+  run_cudf_benchmarks_polars:
+    common:
+      - output_types: [conda, requirements, pyproject]
+        packages:
+          - duckdb
+          # duckdb's ``.pl()`` needs pyarrow
+          - pyarrow>=19.0.0
+          - tpcgen-cli>=4.0.0
+  run_cudf_benchmarks_pandas:
+    common:
+      - output_types: [conda, requirements, pyproject]
+        packages:
+          - duckdb
+          - pandas
+          # duckdb's ``.pl()`` and ``pandas.read_parquet`` need pyarrow
+          - pyarrow>=19.0.0
+          - tpcgen-cli>=4.0.0
+  run_cudf_benchmarks_dask:
+    common:
+      - output_types: [conda, requirements, pyproject]
+        packages:
+          - rapids-dask-dependency==27.2.*,>=0.0.0a0
+  run_cudf_benchmarks_cpu:
+    common:
+      - output_types: [conda, requirements, pyproject]
+        packages:
+          - *nvtx
+          - polars>=2.0,<2.2
+          - duckdb
+          - pandas
+          # duckdb's ``.pl()`` and ``pandas.read_parquet`` need pyarrow
+          - pyarrow>=19.0.0
+          - tpcgen-cli>=4.0.0
   run_dask_cudf:
     common:
       - output_types: [conda, requirements, constraints, pyproject]
@@ -1904,7 +2011,24 @@ dependencies:
     common:
       - output_types: conda
         packages:
-          - cudf-polars==27.2.*,>=0.0.0a0
+          - &cudf_polars_unsuffixed cudf-polars==27.2.*,>=0.0.0a0
+    specific:
+      - output_types: [requirements, pyproject]
+        matrices:
+          - matrix:
+              cuda: "12.*"
+              cuda_suffixed: "true"
+            packages:
+              - cudf-polars-cu12==27.2.*,>=0.0.0a0
+          - matrix:
+              cuda: "13.*"
+              cuda_suffixed: "true"
+            packages:
+              - cudf-polars-cu13==27.2.*,>=0.0.0a0
+          - matrix:
+              cuda_suffixed: "false"
+            packages:
+              - *cudf_polars_unsuffixed
   depends_on_cudf_polars_quent:
     common:
       - output_types: conda

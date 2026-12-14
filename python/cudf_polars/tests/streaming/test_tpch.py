@@ -11,21 +11,21 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-
-from cudf_polars.streaming.benchmarks.pdsh import PDSHQueries
-from cudf_polars.streaming.benchmarks.utils import (
+from cudf_benchmarks.polars.pdsh import PDSHQueries
+from cudf_benchmarks.polars.utils import (
     FailedRecord,
     RunConfig,
     check_input_data_type,
     run_polars_query,
 )
+
 from cudf_polars.testing.engine_utils import warns_on_spmd
 
 if TYPE_CHECKING:
+    from cudf_benchmarks.polars.utils import RunOptions, ValidationMethod
     from pytest_subtests import SubTests
 
     from cudf_polars.engine.spmd import SPMDEngine
-    from cudf_polars.streaming.benchmarks.utils import RunOptions, ValidationMethod
 
 TPCH_SUFFIX = "/*.parquet"
 

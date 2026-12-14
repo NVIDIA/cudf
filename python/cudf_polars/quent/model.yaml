@@ -449,13 +449,11 @@ fsms:
 
       `trigger` is the Actor whose request caused the transfer, if any.
       `owner` is the Actor holding the data that moved. Either may be absent,
-      for example for periodic spilling or unattributed data. rapidsmpf does
-      not report an owner for unspills. The sites name where in each Actor the
-      request was made or the data was held.
+      for example for periodic spilling or unattributed data.
 
-      The interval is observed on the host and does not measure completion of
-      the CUDA work it enqueued, so `bytes` over its duration is a
-      host-observed rate, not a transfer bandwidth.
+      The duration is observed on the host and does not cover *completion* of of
+      the spill or unspill. So `bytes / duration` is just a host-observed rate,
+      and not a transfer bandwidth.
     states:
       transferring:
         initial: true

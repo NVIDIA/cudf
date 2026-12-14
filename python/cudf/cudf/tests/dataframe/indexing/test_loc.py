@@ -263,6 +263,9 @@ def test_multiindex_loc(multiindex_loc_frames, key_tuple):
     assert_eq(expected, got)
 
 
+@pytest.mark.filterwarnings(
+    "ignore:indexing past lexsort depth:pandas.errors.PerformanceWarning"
+)
 @pytest.mark.parametrize("missing_code", [False, True])
 def test_multiindex_loc_primitive_labels(missing_code):
     index = pd.MultiIndex(
@@ -273,9 +276,7 @@ def test_multiindex_loc_primitive_labels(missing_code):
     gdf = cudf.from_pandas(pdf)
     with cudf.option_context("mode.pandas_compatible", True):
         for key in ((2,), (2, "b")):
-            with expect_pandas_performance_warning(key):
-                expected = pdf.loc[key, :]
-            assert_eq(expected, gdf.loc[key, :])
+            assert_eq(pdf.loc[key, :], gdf.loc[key, :])
         for key, missing in (
             ((2, "a"), (2, "a")),
             ((2, "unused"), (2, "unused")),

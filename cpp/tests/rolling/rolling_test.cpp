@@ -1684,19 +1684,45 @@ TEST_F(RollingWindowCountTest, EmptyInputNonEmptyWindows)
   cudf::test::fixed_width_column_wrapper<cudf::size_type> const preceding{0, 0};
   cudf::test::fixed_width_column_wrapper<cudf::size_type> const following{0, 0};
 
-  auto const run = [&](cudf::size_type min_periods, cudf::rolling_aggregation const& agg) {
-    return cudf::rolling_window(input, preceding, following, min_periods, agg);
+  auto const run = [&](cudf::column_view const& values,
+                       cudf::size_type min_periods,
+                       cudf::rolling_aggregation const& agg) {
+    return cudf::rolling_window(values, preceding, following, min_periods, agg);
   };
 
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
-    *run(0, *cudf::make_count_aggregation<cudf::rolling_aggregation>(cudf::null_policy::INCLUDE)),
+    *run(input,
+         0,
+         *cudf::make_count_aggregation<cudf::rolling_aggregation>(cudf::null_policy::INCLUDE)),
     cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 0}, no_nulls()));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
-    *run(1, *cudf::make_sum_aggregation<cudf::rolling_aggregation>()),
+    *run(input, 1, *cudf::make_sum_aggregation<cudf::rolling_aggregation>()),
     cudf::test::fixed_width_column_wrapper<int64_t>({0, 0}, all_nulls()));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
-    *run(0, *cudf::make_collect_list_aggregation<cudf::rolling_aggregation>()),
+    *run(input, 0, *cudf::make_collect_list_aggregation<cudf::rolling_aggregation>()),
     lcw({lcw::initializer_type{}, lcw::initializer_type{}}, no_nulls()));
+
+  cudf::test::dictionary_column_wrapper<std::string> const typed_dict{};
+  auto const min = cudf::make_min_aggregation<cudf::rolling_aggregation>();
+  auto const max = cudf::make_max_aggregation<cudf::rolling_aggregation>();
+  for (auto const* agg : {min.get(), max.get()}) {
+    auto const result  = run(typed_dict, 1, *agg);
+    auto const decoded = cudf::dictionary::decode(cudf::dictionary_column_view(result->view()));
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*decoded,
+                                   cudf::test::strings_column_wrapper({"", ""}, all_nulls()));
+  }
+
+  auto const childless_dict = cudf::make_empty_column(cudf::type_id::DICTIONARY32);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(*childless_dict,
+         0,
+         *cudf::make_count_aggregation<cudf::rolling_aggregation>(cudf::null_policy::INCLUDE)),
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 0}, no_nulls()));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *run(*childless_dict, 1, *cudf::make_count_aggregation<cudf::rolling_aggregation>()),
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 0}, all_nulls()));
+  EXPECT_THROW(run(*childless_dict, 1, *min), cudf::logic_error);
+  EXPECT_THROW(run(*childless_dict, 1, *max), cudf::logic_error);
 }
 
 TEST_F(RollingWindowCountTest, CurrentRowAggregationsRequireOneWindowPerRow)

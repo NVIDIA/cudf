@@ -9,7 +9,6 @@
 #include <cudf/column/column_view.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
-#include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/rolling.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -46,10 +45,8 @@ std::unique_ptr<column> rolling_window(column_view const& input,
                                        cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  auto defaults =
-    cudf::is_dictionary(input.type()) ? dictionary_column_view(input).indices() : input;
   return detail::rolling_window(input,
-                                empty_like(defaults)->view(),
+                                empty_like(input)->view(),
                                 preceding_window,
                                 following_window,
                                 min_periods,

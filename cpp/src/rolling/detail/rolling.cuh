@@ -571,6 +571,8 @@ struct dispatch_rolling {
  * Window bounds must lie in `[0, input.size()]`; a window with start >= end is empty.
  *
  * @throws cudf::logic_error if `agg` is LEAD, LAG, or ROW_NUMBER and `num_windows != input.size()`.
+ * @throws cudf::logic_error if `input` is a childless dictionary column, `num_windows > 0`, and
+ * `agg` is MIN or MAX.
  *
  * @param input The column to aggregate
  * @param default_outputs Per-row default values for LEAD/LAG (or empty)
@@ -616,6 +618,9 @@ std::unique_ptr<column> rolling_window(column_view const& input,
                    agg.kind == aggregation::MAX || agg.kind == aggregation::LEAD ||
                    agg.kind == aggregation::LAG,
                  "Invalid aggregation for dictionary column");
+    CUDF_EXPECTS(
+      (agg.kind != aggregation::MIN && agg.kind != aggregation::MAX) || input.num_children() == 2,
+      "Dictionary column must have children for MIN/MAX aggregation");
   }
 
   if (agg.kind != aggregation::LEAD && agg.kind != aggregation::LAG) {

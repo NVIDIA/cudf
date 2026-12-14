@@ -732,6 +732,8 @@ std::unique_ptr<table> grouped_range_rolling_window(
  * @throws cudf::logic_error if `window_start` and `window_end` have different sizes
  * @throws cudf::logic_error if `agg` is LEAD, LAG, or ROW_NUMBER and
  * `window_start.size() != input.size()`
+ * @throws cudf::logic_error if `input` is a childless dictionary column, `window_start` is
+ * non-empty, and `agg` is MIN or MAX
  *
  * @param[in] input The input column
  * @param[in] window_start A non-nullable column of INT32 absolute row indices.

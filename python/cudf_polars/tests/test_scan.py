@@ -531,7 +531,7 @@ def test_scan_parquet_nested_null_raises(engine: pl.GPUEngine, tmp_path):
 @pytest.mark.parametrize("file_format", ["parquet", "ndjson"])
 @pytest.mark.parametrize("nested_in_list", [False, True])
 def test_scan_struct_field_projection(
-    in_memory_engine: pl.GPUEngine,
+    engine: pl.GPUEngine,
     tmp_path: Path,
     file_format: str,
     *,
@@ -552,19 +552,13 @@ def test_scan_struct_field_projection(
     projection = column.is_null() if nested_in_list else column.struct.field("a")
     query = scan.select(projection)
     if POLARS_VERSION_LT_22:
-        assert_gpu_result_equal(query, engine=in_memory_engine)
+        assert_gpu_result_equal(query, engine=engine)
     else:
         for projected in (query, scan.with_columns(s=projection)):
-            with pytest.raises(
-                pl.exceptions.ComputeError,
-                match="scan of struct columns below a projection",
-            ):
-                projected.collect(engine=in_memory_engine)
-    assert_gpu_result_equal(scan.select("s"), engine=in_memory_engine)
-    assert_gpu_result_equal(scan.select("id"), engine=in_memory_engine)
-    assert_gpu_result_equal(
-        scan.with_columns(next_id=pl.col("id") + 1), engine=in_memory_engine
-    )
+            assert_ir_translation_raises(projected, engine, NotImplementedError)
+    assert_gpu_result_equal(scan.select("s"), engine=engine)
+    assert_gpu_result_equal(scan.select("id"), engine=engine)
+    assert_gpu_result_equal(scan.with_columns(next_id=pl.col("id") + 1), engine=engine)
 
 
 def test_scan_parquet_only_row_index_raises(engine: pl.GPUEngine, df, tmp_path):

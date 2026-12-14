@@ -49,13 +49,11 @@ def test_hconcat_zero_width(engine: pl.GPUEngine, how):
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_hconcat_strict_empty_frame_is_neutral():
-    expected = pl.DataFrame({"a": [1, 2]})
-    schema = {"a": DataType(pl.Int64())}
-    children = Empty({}), DataFrameScan(schema, expected._df, None)
-    node = HConcat(schema, False, True, False, *children)  # noqa: FBT003
-    result = node.evaluate(cache={}, context=IRExecutionContext())
-    assert_frame_equal(result.to_polars(), expected)
+def test_hconcat_strict_empty_frame_is_neutral(in_memory_engine: pl.GPUEngine):
+    q = pl.concat(
+        [pl.LazyFrame(), pl.LazyFrame({"a": [1, 2]})], how="horizontal", strict=True
+    )
+    assert_gpu_result_equal(q, engine=in_memory_engine)
 
 
 def test_hconcat_should_broadcast():

@@ -3778,6 +3778,7 @@ TEST_F(OrcWriterTest, MultipleBlocksInStripeFooter)
   auto const result_view = result.tbl->view();
   std::vector<cudf::column_view> const result_columns(result_view.begin(), result_view.end());
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::concatenate(columns), *cudf::concatenate(result_columns));
+  CUDF_TEST_EXPECT_TABLE_PROPERTIES_EQUAL(expected, result_view);
 }
 
 TEST_F(OrcReaderTest, DeviceReadAsyncThrows)

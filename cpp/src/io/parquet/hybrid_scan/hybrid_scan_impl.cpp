@@ -232,9 +232,9 @@ hybrid_scan_reader_impl::hybrid_scan_reader_impl(
   _extended_metadata = static_cast<aggregate_reader_metadata*>(_metadata.get());
 }
 
-std::vector<FileMetaData> hybrid_scan_reader_impl::parquet_metadatas() const
+std::vector<std::shared_ptr<FileMetaData const>> hybrid_scan_reader_impl::parquet_metadatas() const
 {
-  return _extended_metadata->parquet_metadatas();
+  return _extended_metadata->get_parquet_metadatas();
 }
 
 std::vector<byte_range_info> hybrid_scan_reader_impl::page_index_byte_ranges() const

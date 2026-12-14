@@ -8,6 +8,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
+#include <cudf/detail/utilities/cuda.hpp>
 #include <cudf/io/experimental/variant.hpp>
 #include <cudf/io/experimental/variant_spec.hpp>
 #include <cudf/types.hpp>
@@ -15,7 +16,7 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_buffer.hpp>
+#include <cuda/buffer>
 
 #include <nvbench/nvbench.cuh>
 
@@ -314,7 +315,7 @@ void pad_to_equal_size(std::vector<uint8_t>& hit_val, std::vector<uint8_t>& miss
 std::unique_ptr<cudf::column> build_variant_column(std::span<std::span<uint8_t const>> meta_rows,
                                                    std::span<std::span<uint8_t const>> val_rows,
                                                    cuda::stream_ref stream,
-                                                   rmm::device_async_resource_ref mr)
+                                                   cudf::memory_resources mr)
 {
   auto const n = static_cast<cudf::size_type>(meta_rows.size());
 
@@ -333,8 +334,10 @@ std::unique_ptr<cudf::column> build_variant_column(std::span<std::span<uint8_t c
     }
 
     auto d_offsets =
-      rmm::device_buffer{offsets.data(), offsets.size() * sizeof(int32_t), stream, mr};
-    auto d_data = rmm::device_buffer{flat.data(), flat.size() * sizeof(uint8_t), stream, mr};
+      cuda::device_buffer<int32_t>{stream, mr.get_output_mr(), offsets.begin(), offsets.end()};
+    auto d_data =
+      cuda::device_buffer<uint8_t>{stream, mr.get_output_mr(), flat.begin(), flat.end()};
+    cudf::detail::sync_stream(stream);
 
     auto off_col =
       std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},

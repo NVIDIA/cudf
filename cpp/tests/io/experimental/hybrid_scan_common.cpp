@@ -22,8 +22,6 @@
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
-#include <rmm/device_buffer.hpp>
-
 #include <cuda/iterator>
 
 #include <algorithm>
@@ -193,11 +191,21 @@ cudf::io::source_info build_source_info(std::vector<std::vector<char>> const& fi
   return cudf::io::source_info(cudf::host_span<cudf::host_span<char const>>{spans});
 }
 
+std::vector<cudf::io::parquet::FileMetaData> copy_parquet_metadatas(
+  std::span<std::shared_ptr<cudf::io::parquet::FileMetaData const> const> metadatas)
+{
+  std::vector<cudf::io::parquet::FileMetaData> copies;
+  copies.reserve(metadatas.size());
+  std::ranges::transform(
+    metadatas, std::back_inserter(copies), [](auto const& metadata) { return *metadata; });
+  return copies;
+}
+
 void setup_page_indexes(cudf::io::parquet::experimental::hybrid_scan_multifile const& reader,
                         multifile_inputs const& inputs)
 {
   auto const page_index_byte_ranges = reader.page_index_byte_ranges();
-  std::vector<cudf::host_span<uint8_t const>> page_index_byte_spans;
+  std::vector<std::span<uint8_t const>> page_index_byte_spans;
   page_index_byte_spans.reserve(page_index_byte_ranges.size());
 
   auto const page_index_buffers =
@@ -205,10 +213,9 @@ void setup_page_indexes(cudf::io::parquet::experimental::hybrid_scan_multifile c
   std::transform(page_index_buffers.begin(),
                  page_index_buffers.end(),
                  std::back_inserter(page_index_byte_spans),
-                 [](auto const& buffer) { return cudf::host_span<uint8_t const>{*buffer}; });
+                 [](auto const& buffer) { return std::span<uint8_t const>{*buffer}; });
 
-  reader.setup_page_indexes(
-    cudf::host_span<cudf::host_span<uint8_t const> const>{page_index_byte_spans});
+  reader.setup_page_indexes(page_index_byte_spans);
 }
 
 std::vector<std::vector<cudf::io::text::byte_range_info>> group_byte_ranges_by_source(
@@ -238,7 +245,7 @@ multisource_device_data fetch_multisource_device_data(
   std::pair<std::vector<cudf::io::text::byte_range_info>, std::vector<cudf::size_type>> const&
     byte_ranges_and_source_map,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   auto const byte_ranges_per_source =
     group_byte_ranges_by_source(byte_ranges_and_source_map, inputs.datasources.size());
@@ -260,7 +267,7 @@ multisource_device_data fetch_multisource_device_data(
 
 std::unique_ptr<cudf::table> concatenate_tables(std::vector<std::unique_ptr<cudf::table>>&& tables,
                                                 cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr)
+                                                cudf::memory_resources mr)
 {
   if (tables.size() == 1) { return std::move(tables[0]); }
 
@@ -282,7 +289,7 @@ auto filter_row_groups_with_dictionaries_impl(InputType& inputs,
                                               ReaderType& reader,
                                               cudf::io::parquet_reader_options const& options,
                                               cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr)
+                                              cudf::memory_resources mr)
 {
   reader.reset_column_selection();
   auto const row_group_indices = reader.all_row_groups(options);
@@ -345,7 +352,7 @@ std::vector<cudf::size_type> filter_row_groups_with_dictionaries(
   cudf::io::parquet::experimental::hybrid_scan_reader& reader,
   cudf::io::parquet_reader_options const& options,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   return filter_row_groups_with_dictionaries_impl(datasource, reader, options, stream, mr);
 }
@@ -355,7 +362,7 @@ std::vector<std::vector<cudf::size_type>> filter_row_groups_with_dictionaries(
   cudf::io::parquet::experimental::hybrid_scan_multifile& reader,
   cudf::io::parquet_reader_options const& options,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   return filter_row_groups_with_dictionaries_impl(inputs, reader, options, stream, mr);
 }

@@ -9,9 +9,10 @@
 
 #include <cudf/contiguous_split.hpp>
 #include <cudf/join/join.hpp>
+#include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
-#include <rmm/device_uvector.hpp>
+#include <cuda/buffer>
 
 #include <memory>
 #include <utility>
@@ -23,6 +24,18 @@ static_assert(static_cast<int32_t>(cudf::join_kind::INNER_JOIN) == 0 &&
                 static_cast<int32_t>(cudf::join_kind::LEFT_JOIN) == 1 &&
                 static_cast<int32_t>(cudf::join_kind::FULL_JOIN) == 2,
               "cudf::join_kind values must match ai.rapids.cudf.JoinKind");
+
+/**
+ * @brief Build a table view over the column views whose handles are in a Java array.
+ *
+ * Releases the array before returning. The table view copies the column views but not their
+ * data: the columns' device memory must stay valid while the table view is in use.
+ *
+ * @param env The JNI environment
+ * @param j_column_views Java array of `cudf::column_view` handles
+ * @return a table view whose column `i` is the column view at index `i` of the array
+ */
+cudf::table_view table_view_over(JNIEnv* env, jlongArray j_column_views);
 
 /**
  * @brief Detach all columns from the specified table, and pointers to them as an array.
@@ -83,14 +96,14 @@ jlongArray convert_table_with_row_count_for_return(
  * @return a Java long array containing, at each index:
  *   0: Size of each gather map in bytes
  *   1: Device address of the gather map for the left table
- *   2: Host address of the rmm::device_buffer instance that owns the left gather map data
+ *   2: Host address of the cuda::device_buffer instance that owns the left gather map data
  *   3: Device address of the gather map for the right table
- *   4: Host address of the rmm::device_buffer instance that owns the right gather map data
+ *   4: Host address of the cuda::device_buffer instance that owns the right gather map data
  */
 jlongArray gather_maps_to_java(
   JNIEnv* env,
-  std::pair<std::unique_ptr<rmm::device_uvector<cudf::size_type>>,
-            std::unique_ptr<rmm::device_uvector<cudf::size_type>>> maps);
+  std::pair<std::unique_ptr<cuda::device_buffer<cudf::size_type>>,
+            std::unique_ptr<cuda::device_buffer<cudf::size_type>>> maps);
 
 //
 // ContiguousTable APIs

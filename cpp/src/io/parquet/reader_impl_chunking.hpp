@@ -81,7 +81,7 @@ struct subpass_intermediate_data {
   subpass_intermediate_data& operator=(subpass_intermediate_data const&) = delete;
   subpass_intermediate_data(subpass_intermediate_data&&)                 = default;
   subpass_intermediate_data& operator=(subpass_intermediate_data&&)      = default;
-  subpass_intermediate_data(cuda::stream_ref stream)
+  subpass_intermediate_data(cuda::stream_ref stream, cudf::memory_resources mr)
     : decomp_page_data(stream, cudf::get_current_device_resource_ref()),
       level_decode_data(stream, cudf::get_current_device_resource_ref()),
       flat_nz_map_data(stream, cudf::get_current_device_resource_ref()),
@@ -90,7 +90,7 @@ struct subpass_intermediate_data {
       page_src_index(stream, cudf::get_current_device_resource_ref(), 0, cuda::no_init),
       page_string_offset_indices(stream, cudf::get_current_device_resource_ref(), 0, cuda::no_init),
       string_offset_buffer(stream, cudf::get_current_device_resource_ref(), 0, cuda::no_init),
-      delta_temp_buf(stream, cudf::get_current_device_resource_ref(), 0, cuda::no_init),
+      delta_temp_buf(stream, mr.get_temporary_mr(), 0, cuda::no_init),
       page_nesting_info(0, stream, cudf::get_current_device_resource_ref()),
       page_nesting_decode_info(0, stream, cudf::get_current_device_resource_ref())
   {
@@ -175,7 +175,7 @@ struct pass_intermediate_data {
   {
   }
 
-  std::vector<rmm::device_buffer> raw_page_data{};
+  std::vector<cuda::device_buffer<uint8_t>> raw_page_data{};
 
   // rowgroup, chunk and page information for the current pass.
   std::vector<row_group_info> row_groups{};

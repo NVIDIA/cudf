@@ -15,8 +15,9 @@ if [[ "${1:-}" == "--audit" || "${1:-}" == "--publish-audit" ]]; then
     shift
     # Smaller pages avoid intermittent server errors on runs with many jobs.
     if ! rapids-retry --quiet gh api --paginate --slurp \
-        "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=latest&per_page=50" \
-        | jq '[.[].jobs[] | select(.name | startswith("cudf-polars-polars-tests"))]' \
+        "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=50" \
+        | jq -f ci/latest_job_executions.jq \
+        | jq '[.[] | select(.name | startswith("cudf-polars-polars-tests"))]' \
         > "${report_dir}/expected-jobs"; then
         fetch_status=1
     fi

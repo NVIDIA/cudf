@@ -891,6 +891,24 @@ def test_groupby_mean_type_promotion(engine: pl.GPUEngine, df: pl.LazyFrame) -> 
     assert_gpu_result_equal(q, engine=engine, check_row_order=False)
 
 
+def test_groupby_mean_duration(engine: pl.GPUEngine, df: pl.LazyFrame, time_unit):
+    q = df.group_by("key1").agg(
+        pl.col("uint16_with_null").cast(pl.Duration(time_unit)).mean()
+    )
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+
+
+@pytest.mark.parametrize(
+    "dtype", [pl.Date(), pl.Datetime("ms"), pl.Datetime("us"), pl.Datetime("ns")]
+)
+def test_groupby_temporal_mean_unsupported(
+    in_memory_engine: pl.GPUEngine, df: pl.LazyFrame, dtype: pl.DataType
+) -> None:
+    q = df.group_by("key1").agg(pl.col("datetime").cast(dtype).mean())
+
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
 def test_groupby_drop_nans_aggs(engine: pl.GPUEngine) -> None:
     df = pl.LazyFrame(
         {
@@ -1135,3 +1153,13 @@ def test_groupby_scalar_literal_expression(engine: pl.GPUEngine):
     lit = pl.lit(-1.5).abs()
     q = df.group_by("g", maintain_order=True).agg(a=lit, b=lit, c=pl.col("j").sum())
     assert_gpu_result_equal(q, engine=engine)
+
+
+def test_groupby_decimal_literal_expression_with_aggregation(engine: pl.GPUEngine):
+    df = pl.LazyFrame(
+        {"g": [1, 1, 2], "v": pl.Series([2, 4, 10]).cast(pl.Decimal(15, 2))}
+    )
+    q = pl.SQLContext({"t": df}).execute(
+        "SELECT g, (50 / 100.0) * max(v) AS scaled_max FROM t GROUP BY g"
+    )
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)

@@ -143,10 +143,10 @@ struct packed_metadata_access;
  * // Create a table_view
  * cudf::table_view tv = ...;
  *
- * // Choose a memory resource (optional). This memory resource is used for scratch/thrust temporary
+ * // Choose memory resources (optional). These are used for scratch/thrust temporary
  * // data. In memory constrained cases, this can be used to set aside scratch memory
  * // for `chunked_pack` at the beginning of a program.
- * auto mr = cudf::get_current_device_resource_ref();
+ * cudf::memory_resources mr = cudf::get_current_device_resource_ref();
  * cuda::stream_ref stream = cudf::get_default_stream();
  *
  * // Define a buffer size for each chunk: the larger the buffer is, the more SMs can be
@@ -193,14 +193,31 @@ class chunked_pack {
    * @param user_buffer_size buffer size (in bytes) that will be passed on `next`. Must be
    *                         at least 1MB
    * @param stream CUDA stream used for device memory operations and kernel launches
-   * @param temp_mr An optional memory resource to be used for temporary and scratch allocations
-   * only
+   * @param mr Device memory resources.
    */
-  explicit chunked_pack(
-    cudf::table_view const& input,
-    std::size_t user_buffer_size,
-    cuda::stream_ref stream                = cudf::get_default_stream(),
-    rmm::device_async_resource_ref temp_mr = cudf::get_current_device_resource_ref());
+  explicit chunked_pack(cudf::table_view const& input,
+                        std::size_t user_buffer_size,
+                        cuda::stream_ref stream   = cudf::get_default_stream(),
+                        cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+  /**
+   * @brief Construct a `chunked_pack` class.
+   *
+   * @deprecated Use the overload taking `cudf::memory_resources`, passing `temp_mr` as its
+   * temporary resource.
+   *
+   * @param input source `table_view` to pack
+   * @param user_buffer_size buffer size (in bytes) that will be passed on `next`. Must be
+   *                         at least 1MB
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param temp_mr Memory resource to be used for temporary and scratch allocations only
+   */
+  [[deprecated(
+    "Use the overload taking cudf::memory_resources, passing temp_mr as its temporary "
+    "resource.")]] explicit chunked_pack(cudf::table_view const& input,
+                                         std::size_t user_buffer_size,
+                                         cuda::stream_ref stream,
+                                         rmm::device_async_resource_ref temp_mr);
 
   /**
    * @brief Destructor that will be implemented as default. Declared with definition here because
@@ -249,7 +266,7 @@ class chunked_pack {
    * "input", where a buffer of `user_buffer_size` is filled with chunks of the
    * overall operation. This operation can be used in cases where GPU memory is constrained.
    *
-   * The memory resource (`temp_mr`) could be a special memory resource to be used in
+   * The temporary resource of `mr` could be a special memory resource to be used in
    * situations when GPU memory is low and we want scratch and temporary allocations to
    * happen from a small reserved pool of memory. Note that it defaults to the regular cuDF
    * per-device resource.
@@ -260,14 +277,39 @@ class chunked_pack {
    * @param user_buffer_size buffer size (in bytes) that will be passed on `next`. Must be
    *                         at least 1MB
    * @param stream CUDA stream used for device memory operations and kernel launches
-   * @param temp_mr RMM memory resource to be used for temporary and scratch allocations only
+   * @param mr Device memory resources.
    * @return a unique_ptr of chunked_pack
    */
   [[nodiscard]] static std::unique_ptr<chunked_pack> create(
     cudf::table_view const& input,
     std::size_t user_buffer_size,
-    cuda::stream_ref stream                = cudf::get_default_stream(),
-    rmm::device_async_resource_ref temp_mr = cudf::get_current_device_resource_ref());
+    cuda::stream_ref stream   = cudf::get_default_stream(),
+    cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+  /**
+   * @brief Creates a `chunked_pack` instance to perform a "pack" of the `table_view`
+   * "input", where a buffer of `user_buffer_size` is filled with chunks of the
+   * overall operation.
+   *
+   * @deprecated Use the overload taking `cudf::memory_resources`, passing `temp_mr` as its
+   * temporary resource.
+   *
+   * @throws cudf::logic_error When user_buffer_size is less than 1MB
+   *
+   * @param input source `table_view` to pack
+   * @param user_buffer_size buffer size (in bytes) that will be passed on `next`. Must be
+   *                         at least 1MB
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param temp_mr RMM memory resource to be used for temporary and scratch allocations only
+   * @return a unique_ptr of chunked_pack
+   */
+  [[deprecated(
+    "Use the overload taking cudf::memory_resources, passing temp_mr as its temporary "
+    "resource.")]] [[nodiscard]] static std::unique_ptr<chunked_pack>
+  create(cudf::table_view const& input,
+         std::size_t user_buffer_size,
+         cuda::stream_ref stream,
+         rmm::device_async_resource_ref temp_mr);
 
  private:
   // internal state of contiguous split
@@ -300,33 +342,57 @@ packed_columns pack(cudf::table_view const& input,
  *
  * @param input View of the table to compute the packed size for
  * @param stream CUDA stream used for device memory operations and kernel launches
- * @param temp_mr An optional memory resource to use for temporary allocations
+ * @param mr Device memory resources.
  * @return The size in bytes required to store the packed table data (not including metadata)
  */
-std::size_t packed_size(
-  cudf::table_view const& input,
-  cuda::stream_ref stream                = cudf::get_default_stream(),
-  rmm::device_async_resource_ref temp_mr = cudf::get_current_device_resource_ref());
+std::size_t packed_size(cudf::table_view const& input,
+                        cuda::stream_ref stream   = cudf::get_default_stream(),
+                        cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Compute the size in bytes of the contiguous memory buffer needed to pack the input table.
+ *
+ * @deprecated Use the overload taking `cudf::memory_resources`, passing `temp_mr` as its temporary
+ * resource.
+ *
+ * @param input View of the table to compute the packed size for
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param temp_mr Memory resource to use for temporary allocations
+ * @return The size in bytes required to store the packed table data (not including metadata)
+ */
+[[deprecated(
+  "Use the overload taking cudf::memory_resources, passing temp_mr as its temporary "
+  "resource.")]] std::size_t
+packed_size(cudf::table_view const& input,
+            cuda::stream_ref stream,
+            rmm::device_async_resource_ref temp_mr);
 
 namespace experimental {
 
 /**
  * @brief Compression algorithms supported by prepared pack operations.
  *
- * A concrete codec is applied to every block of a region, even when that expands the block.
+ * A concrete codec is applied to every block of a region, even when that expands the block, except
+ * that `cascaded_symmetric` leaves regions it cannot encode uncompressed.
  * Values are recorded in packed metadata and must not change.
  */
 enum class pack_compression : int32_t {
   none      = 0,  ///< Preserve the current uncompressed packed representation
-  automatic = 1,  ///< Cascaded, except that string characters and small regions stay
-                  ///< uncompressed, and so do blocks that Cascaded shrinks too little. Every
-                  ///< region stays uncompressed when `LIBCUDF_NVCOMP_POLICY` disables nvCOMP. A
-                  ///< table whose regions all stay uncompressed uses the uncompressed format.
-  cascaded = 2,   ///< nvCOMP Cascaded, on values of each region's native width and signedness.
-                  ///< Values wider than 64 bits, such as `DECIMAL128`, and string characters are
-                  ///< treated as bytes. Unavailable when `LIBCUDF_NVCOMP_POLICY` disables nvCOMP.
-  zstd   = 3,     ///< Zstandard
-  snappy = 4,     ///< Snappy
+  automatic = 1,  ///< `cascaded_symmetric`, except that small regions stay uncompressed, and so
+                  ///< do blocks that it shrinks too little. Every region stays uncompressed when
+                  ///< `LIBCUDF_NVCOMP_POLICY` disables nvCOMP. A table whose regions all stay
+                  ///< uncompressed uses the uncompressed format.
+  cascaded = 2,   ///< nvCOMP Cascaded in asymmetric mode, on values of each region's native width
+                  ///< and signedness. Values wider than 64 bits, such as `DECIMAL128`, and string
+                  ///< characters are treated as bytes. Unavailable when `LIBCUDF_NVCOMP_POLICY`
+                  ///< disables nvCOMP.
+  zstd               = 3,  ///< Zstandard
+  snappy             = 4,  ///< Snappy
+  cascaded_symmetric = 5,  ///< nvCOMP Cascaded in symmetric mode, which compresses several times
+                           ///< faster than `cascaded` at a slightly lower ratio. Applies to 32-
+                           ///< and 64-bit values; regions of other values, such as 8- and 16-bit
+                           ///< integers, `DECIMAL128` and string characters, stay uncompressed.
+                           ///< Unavailable when `LIBCUDF_NVCOMP_POLICY` disables nvCOMP.
 };
 
 /**
@@ -471,8 +537,8 @@ class pack_plan_builder {
    * @brief Consume the builder.
    *
    * @throw std::invalid_argument if a region's codec is not a `pack_compression` value
-   * @throw cudf::logic_error if a region's codec is `pack_compression::cascaded` and
-   * `LIBCUDF_NVCOMP_POLICY` disables nvCOMP
+   * @throw cudf::logic_error if a region's codec is `pack_compression::cascaded` or
+   * `pack_compression::cascaded_symmetric` and `LIBCUDF_NVCOMP_POLICY` disables nvCOMP
    *
    * @return The configured plan
    */
@@ -553,8 +619,8 @@ pack_plan_builder make_pack_plan_builder(
  *
  * @throw std::invalid_argument if `options.staging_buffer_bytes` is less than 1 MiB
  * @throw std::invalid_argument if `options.compression` is not a `pack_compression` value
- * @throw cudf::logic_error if `options.compression` is `pack_compression::cascaded` and
- * `LIBCUDF_NVCOMP_POLICY` disables nvCOMP
+ * @throw cudf::logic_error if `options.compression` is `pack_compression::cascaded` or
+ * `pack_compression::cascaded_symmetric` and `LIBCUDF_NVCOMP_POLICY` disables nvCOMP
  *
  * @param input View of the table to pack
  * @param options Compression and codec options

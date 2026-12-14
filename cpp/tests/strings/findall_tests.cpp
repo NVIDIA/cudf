@@ -255,6 +255,68 @@ TEST_F(StringsFindallTests, AlternationPriorityFirstWins)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 }
 
+TEST_F(StringsFindallTests, EmptyAlternative)
+{
+  // an empty alternative matches the empty string with the priority of its position
+  auto input = cudf::test::strings_column_wrapper({"xab", "xb", "ab", "b", "xa", "x", ""});
+  auto sv    = cudf::strings_column_view(input);
+  using LCW  = cudf::test::lists_column_wrapper<cudf::string_view>;
+
+  auto prog    = cudf::strings::regex_program::create("a|");
+  auto results = cudf::strings::findall(sv, *prog);
+  auto expected =
+    LCW({{"", "a", "", ""}, {"", "", ""}, {"a", "", ""}, {"", ""}, {"", "a", ""}, {"", ""}, {""}});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+
+  prog    = cudf::strings::regex_program::create("x|");
+  results = cudf::strings::findall(sv, *prog);
+  expected =
+    LCW({{"x", "", "", ""}, {"x", "", ""}, {"", "", ""}, {"", ""}, {"x", "", ""}, {"x", ""}, {""}});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+
+  // the operand before the group must not be used as an alternative
+  prog     = cudf::strings::regex_program::create("x(?:a|)");
+  results  = cudf::strings::findall(sv, *prog);
+  expected = LCW({{"xa"}, {"x"}, {}, {}, {"xa"}, {"x"}, {}});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+
+  prog     = cudf::strings::regex_program::create("x(?:|a)b");
+  results  = cudf::strings::findall(sv, *prog);
+  expected = LCW({{"xab"}, {"xb"}, {}, {}, {}, {}, {}});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+
+  prog     = cudf::strings::regex_program::create("x(?:a||b)");
+  results  = cudf::strings::findall(sv, *prog);
+  expected = LCW({{"xa"}, {"x"}, {}, {}, {"xa"}, {"x"}, {}});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+
+  // leading empty alternative
+  prog    = cudf::strings::regex_program::create("|a");
+  results = cudf::strings::findall(sv, *prog);
+  expected =
+    LCW({{"", "", "", ""}, {"", "", ""}, {"", "", ""}, {"", ""}, {"", "", ""}, {"", ""}, {""}});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+
+  prog               = cudf::strings::regex_program::create("|");
+  auto results_empty = cudf::strings::findall(sv, *prog);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results_empty->view(), expected);
+
+  // many converging empty alternatives should not take exponential time to compile
+  std::string pattern("|");
+  for (int i = 0; i < 1000; ++i) {
+    pattern += "(?:|)";
+  }
+  prog          = cudf::strings::regex_program::create(pattern);
+  results_empty = cudf::strings::findall(sv, *prog);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results_empty->view(), expected);
+
+  // empty capture group alternative
+  prog     = cudf::strings::regex_program::create("x(a|)");
+  results  = cudf::strings::findall(sv, *prog);
+  expected = LCW({{"a"}, {""}, {}, {}, {"a"}, {""}, {}});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+}
+
 TEST_F(StringsFindallTests, EmptyMatch)
 {
   auto input = cudf::test::strings_column_wrapper({" ", "hello world", "é\r\ny"});
@@ -274,6 +336,13 @@ TEST_F(StringsFindallTests, EmptyMatch)
   expected = LCW({{}, {"", "", "", ""}, {"", "", "", ""}});
   prog     = cudf::strings::regex_program::create("(\\b)");
   results  = cudf::strings::findall(sv, *prog);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+
+  // all-empty strings means the chars buffer has no allocation
+  auto empties = cudf::test::strings_column_wrapper({"", ""});
+  expected     = LCW({{""}, {""}});
+  prog         = cudf::strings::regex_program::create("a*");
+  results      = cudf::strings::findall(cudf::strings_column_view(empties), *prog);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 }
 

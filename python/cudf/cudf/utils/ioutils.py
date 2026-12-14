@@ -370,6 +370,9 @@ store_schema : bool, default False
     This cannot be used with ``int96_timestamps`` enabled as int96 timestamps
     are deprecated in arrow. Also, all decimal32 and decimal64 columns will be
     converted to decimal128 as arrow only supports decimal128 and decimal256 types.
+file_columns : set, optional, default None
+    If a struct column name is present in the set, that column will be
+    output with the Parquet ``FILE`` logical type.
 **kwargs
     Additional parameters will be passed to execution engines other
     than ``cudf``.
@@ -2158,8 +2161,13 @@ def _apply_predicate(op, val, col_stats):
             and val == col_max
         ):
             return False
-        if _apply_filter_bool_eq(val, col_stats):
-            return False
+        if "true_count" in col_stats and "false_count" in col_stats:
+            true_count = col_stats["true_count"]
+            false_count = col_stats["false_count"]
+            if (val is True and false_count == 0 and true_count > 0) or (
+                val is False and true_count == 0 and false_count > 0
+            ):
+                return False
     elif col_min is not None and (
         (op == "<" and val <= col_min) or (op == "<=" and val < col_min)
     ):

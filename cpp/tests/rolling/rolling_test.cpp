@@ -14,6 +14,7 @@
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/aggregation.hpp>
+#include <cudf/column/column_factories.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/dictionary/dictionary_factories.hpp>
 #include <cudf/dictionary/encode.hpp>
@@ -1523,6 +1524,15 @@ TEST_F(RollingDictionaryTest, Count)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_row_number, got_row_number->view());
 }
 
+TEST_F(RollingDictionaryTest, CountWithNoWindows)
+{
+  auto const input = cudf::make_empty_column(cudf::type_id::DICTIONARY32);
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const bounds{};
+  auto const count = cudf::make_count_aggregation<cudf::rolling_aggregation>();
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::rolling_window(*input, bounds, bounds, 0, *count), bounds);
+}
+
 TEST_F(RollingDictionaryTest, MinMax)
 {
   cudf::test::dictionary_column_wrapper<std::string> input(
@@ -1854,6 +1864,24 @@ TEST_F(RollingCurrentRowWindowBoundsTest, SourceOutsideWindow)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
     *cudf::rolling_window(strings, preceding, following, 0, *lag),
     cudf::test::strings_column_wrapper({"", "", "b", ""}, nulls_at({0, 1, 3})));
+}
+
+TEST_F(RollingCurrentRowWindowBoundsTest, NestedLeadLagZeroOffsetWithEmptyWindow)
+{
+  using lcw = cudf::test::lists_column_wrapper<int32_t>;
+
+  // Row 0 has window [0, 1), and row 1 has an empty window [1, 1).
+  lcw const input{{10, 20}, {30, 40}};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const preceding{0, 1};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const following{1, 1};
+  lcw const expected({{10, 20}, {}}, cudf::test::iterators::null_at(1));
+  auto const lead = cudf::make_lead_aggregation<cudf::rolling_aggregation>(0);
+  auto const lag  = cudf::make_lag_aggregation<cudf::rolling_aggregation>(0);
+
+  for (auto const* agg : {lead.get(), lag.get()}) {
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::rolling_window(input, preceding, following, 0, *agg),
+                                   expected);
+  }
 }
 
 // ROW_NUMBER is the position of the current row in its window, and null if the window does not

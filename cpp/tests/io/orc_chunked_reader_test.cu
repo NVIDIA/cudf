@@ -1244,7 +1244,7 @@ struct char_values {
 TEST_F(OrcChunkedReaderInputLimitTest, ListType)
 {
   // this test runs over 3 hours when racecheck is used
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP(); }
+  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Takes over 3 hours under racecheck"; }
 
   int constexpr num_rows  = 25'000'000;
   int constexpr list_size = 4;
@@ -1310,7 +1310,7 @@ TEST_F(OrcChunkedReaderInputLimitTest, ListType)
 TEST_F(OrcChunkedReaderInputLimitTest, MixedColumnsHavingList)
 {
   // this test runs over 3 hours when racecheck is used
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP(); }
+  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Takes over 3 hours under racecheck"; }
 
   int constexpr num_rows  = 25'000'000;
   int constexpr list_size = 4;
@@ -1353,11 +1353,12 @@ TEST_F(OrcChunkedReaderInputLimitTest, MixedColumnsHavingList)
                     iter + num_rows + 1,
                     str_offset_col->mutable_view().begin<int>(),
                     offset_gen{str_size});
-  rmm::device_buffer str_chars(num_chars, stream);
+  cuda::device_buffer<char> str_chars(
+    stream, cudf::get_current_device_resource_ref(), num_chars, cuda::no_init);
   thrust::transform(rmm::exec_policy_nosync(stream),
                     iter,
                     iter + num_chars,
-                    static_cast<int8_t*>(str_chars.data()),
+                    reinterpret_cast<int8_t*>(str_chars.data()),
                     char_values{});
   auto const str_col =
     cudf::make_strings_column(num_rows,
@@ -1480,7 +1481,7 @@ TEST_F(OrcChunkedReaderInputLimitTest, ReadWithRowSelection)
 TEST_F(OrcChunkedReaderInputLimitTest, SizeTypeRowsOverflow)
 {
   // this test runs over 3 hours when racecheck is used
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP(); }
+  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Takes over 3 hours under racecheck"; }
 
   using data_type = int16_t;
   using data_col  = cudf::test::fixed_width_column_wrapper<data_type, int64_t>;

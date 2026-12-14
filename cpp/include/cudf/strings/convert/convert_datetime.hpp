@@ -151,7 +151,7 @@ std::unique_ptr<column> is_timestamp(
  * | \%d | Day of the month: 01-31 |
  * | \%m | Month of the year: 01-12 |
  * | \%y | Year without century: 00-99 |
- * | \%Y | Year with century: 0001-9999 |
+ * | \%Y | Year with century: 0000-9999. Negative years are prefixed with '-' |
  * | \%H | 24-hour of the day: 00-23 |
  * | \%I | 12-hour of the day: 01-12 |
  * | \%M | Minute of the hour: 00-59|
@@ -165,7 +165,7 @@ std::unique_ptr<column> is_timestamp(
  * | \%U | Week of the year with Sunday as the first day: 00-53 |
  * | \%W | Week of the year with Monday as the first day: 00-53 |
  * | \%V | Week of the year per ISO-8601 format: 01-53 |
- * | \%G | Year based on the ISO-8601 weeks: 0000-9999 |
+ * | \%G | Year based on the ISO-8601 weeks: 0000-9999. Negative years are prefixed with '-' |
  * | \%p | AM/PM from `timestamp_names::am_str/pm_str` |
  * | \%a | Weekday abbreviation from the `names` parameter |
  * | \%A | Weekday from the `names` parameter |
@@ -177,6 +177,11 @@ std::unique_ptr<column> is_timestamp(
  *
  * No checking is done for invalid formats or invalid timestamp values.
  * All timestamps values are formatted to UTC.
+ *
+ * Years before 0000 use astronomical year numbering where year 0 is 1 BC, -1 is 2 BC, and so on.
+ * For example, the "%Y-%m-%d" format writes "-0044-03-15" for the date March 15, 45 BC.
+ * The "%y" specifier writes `year` modulo 100 using floor division so negative
+ * years match `strftime`. For example, -1970 writes "30" and -0044 writes "56".
  *
  * Any null input entry will result in a corresponding null entry in the output column.
  *

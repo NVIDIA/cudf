@@ -27,7 +27,9 @@
       "cudf.pandas": "Python",
       "cudf-polars": "Python",
       "pylibcudf": "Python",
-      "libcudf": "C++"
+      "libcudf": "C++",
+      "Java": "Java",
+      "CMake": "CMake"
     }
   },
   "primary_contact": "vyasr",

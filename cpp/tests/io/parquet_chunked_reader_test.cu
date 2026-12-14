@@ -1740,7 +1740,7 @@ struct bool_gen {
 TEST_F(ParquetChunkedReaderInputLimitTest, List)
 {
   // this test runs over 1 hour when racecheck is used
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP(); }
+  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Takes over 1 hour under racecheck"; }
 
   auto base_path      = temp_env->get_temp_filepath("list");
   auto test_filenames = input_limit_get_test_names(base_path);
@@ -1892,7 +1892,7 @@ struct char_values {
 TEST_F(ParquetChunkedReaderInputLimitTest, Mixed)
 {
   // this test runs over 1 hour when racecheck is used
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP(); }
+  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Takes over 1 hour under racecheck"; }
 
   auto base_path      = temp_env->get_temp_filepath("mixed_types");
   auto test_filenames = input_limit_get_test_names(base_path);
@@ -1937,11 +1937,12 @@ TEST_F(ParquetChunkedReaderInputLimitTest, Mixed)
                str_offset_iter + num_rows + 1,
                str_offset_col->mutable_view().begin<int>());
   auto str_iter = cudf::detail::make_counting_transform_iterator(0, char_values{});
-  rmm::device_buffer str_chars(num_chars, stream);
+  cuda::device_buffer<char> str_chars(
+    stream, cudf::get_current_device_resource_ref(), num_chars, cuda::no_init);
   thrust::copy(rmm::exec_policy_nosync(stream),
                str_iter,
                str_iter + num_chars,
-               static_cast<int8_t*>(str_chars.data()));
+               reinterpret_cast<int8_t*>(str_chars.data()));
   auto col2 =
     cudf::make_strings_column(num_rows,
                               std::move(str_offset_col),
@@ -2738,7 +2739,7 @@ TEST_F(ParquetReaderTest, BooleanList)
 TEST_F(ParquetReaderTest, ManyLargeLists)
 {
   // this test runs over 3 hours when racecheck is used
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP(); }
+  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Takes over 3 hours under racecheck"; }
 
   auto const stream = cudf::get_default_stream();
 

@@ -19,6 +19,7 @@ from rapidsmpf.streaming.core.message import Message
 from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.ir import IR, AsofJoin
 from cudf_polars.dsl.utils.naming import names_to_indices
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
 from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
@@ -51,7 +52,9 @@ from cudf_polars.utils.dtypes import make_empty_column
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator
 
+    from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
 
@@ -81,11 +84,14 @@ async def _gather_right(
     channel: Channel[TableChunk],
     *,
     collective_id: int,
+    reservation_context: ReservationContext | None,
 ) -> ChunkStore:
     """Gather right chunks into registered spillable storage in rank order."""
     store = ChunkStore(context)
     try:
-        async with AllGatherManager(context, comm, collective_id) as allgather:
+        async with AllGatherManager(
+            context, comm, collective_id, reservation_context=reservation_context
+        ) as allgather:
             with allgather.inserting() as inserter:
                 while (msg := await channel.recv(context)) is not None:
                     await inserter.insert(
@@ -368,10 +374,18 @@ class _AsofCursor:
             already_sorted=not ir.right_by or self.mode == "key",
         )
 
-    async def _non_null_right_chunk(self, chunk: TableChunk) -> TableChunk | None:
+    async def _non_null_right_chunk(
+        self, chunk: TableChunk
+    ) -> AvailableTableChunk | None:
         """Make one right chunk available and discard rows with null time."""
         chunk, _ = await make_table_chunks_available_or_wait(
-            self.context, chunk, reserve_extra=0, net_memory_delta=0
+            self.context,
+            chunk,
+            reserve_extra=0,
+            net_memory_delta=0,
+            reservation_context=self.ir_context.maybe_reservation_context(
+                ReservationSite.ASOF_PREPARE_RIGHT
+            ),
         )
         if not chunk.shape[0]:
             return None
@@ -380,6 +394,7 @@ class _AsofCursor:
         non_null = await run_with_reservation(
             self.context,
             self.ir_context,
+            ReservationSite.ASOF_PREPARE_RIGHT,
             chunk.data_alloc_size(),
             plc.stream_compaction.drop_nulls,
             chunk.table_view(),
@@ -399,6 +414,7 @@ class _AsofCursor:
             last_rows = await run_with_reservation(
                 self.context,
                 self.ir_context,
+                ReservationSite.ASOF_PREPARE_RIGHT,
                 current._size_bytes,
                 plc.stream_compaction.stable_distinct,
                 current.table,
@@ -412,6 +428,7 @@ class _AsofCursor:
             last_rows = await run_with_reservation(
                 self.context,
                 self.ir_context,
+                ReservationSite.ASOF_PREPARE_RIGHT,
                 current._size_bytes,
                 self._copy_last_right_row,
                 current,
@@ -444,6 +461,7 @@ class _AsofCursor:
             await run_with_reservation(
                 self.context,
                 self.ir_context,
+                ReservationSite.ASOF_VALIDATE_ORDER,
                 self.right_order.reservation_size(keys),
                 self.right_order.check,
                 keys,
@@ -459,6 +477,7 @@ class _AsofCursor:
                 right = await run_with_reservation(
                     self.context,
                     self.ir_context,
+                    ReservationSite.ASOF_PREPARE_RIGHT,
                     self.predecessor._size_bytes + right._size_bytes,
                     _concat,
                     self.predecessor,
@@ -476,6 +495,7 @@ class _AsofCursor:
             await run_with_reservation(
                 self.context,
                 self.ir_context,
+                ReservationSite.ASOF_PREPARE_RIGHT,
                 self.current._size_bytes
                 * (2 if self.ir.right_by and self.mode != "key" else 1),
                 self._prepare,
@@ -551,6 +571,7 @@ class _AsofCursor:
         return await run_with_reservation(
             self.context,
             self.ir_context,
+            ReservationSite.ASOF_PROBE,
             left._size_bytes + self.payload._size_bytes + output_payload + 8 * count,
             self._probe_part_sync,
             left,
@@ -569,6 +590,7 @@ class _AsofCursor:
             owned = await run_with_reservation(
                 self.context,
                 self.ir_context,
+                ReservationSite.DATA_EMIT,
                 result._size_bytes,
                 result.table.copy,
                 stream=result.stream,
@@ -592,7 +614,7 @@ class _AsofCursor:
         )
 
     async def observe_left(
-        self, left_chunk: TableChunk
+        self, left_chunk: AvailableTableChunk
     ) -> tuple[plc.Table | None, plc.Column | None]:
         """Track non-null left keys for local and rank-boundary checks."""
         if self.mode == "prepared":
@@ -606,6 +628,7 @@ class _AsofCursor:
             keys, positions = await run_with_reservation(
                 self.context,
                 self.ir_context,
+                ReservationSite.ASOF_PROBE,
                 sum(column.device_buffer_size() for column in keys.columns())
                 + positions_size,
                 self._searchable_left_keys,
@@ -616,6 +639,7 @@ class _AsofCursor:
             await run_with_reservation(
                 self.context,
                 self.ir_context,
+                ReservationSite.ASOF_VALIDATE_ORDER,
                 self.left_order.reservation_size(keys),
                 self.left_order.check,
                 keys,
@@ -654,10 +678,21 @@ class _AsofCursor:
             self.left_order.reservation_size(first[0]) if first is not None else 1
         )
         local = await run_with_reservation(
-            self.context, self.ir_context, endpoint_bytes, self._left_endpoint_chunk
+            self.context,
+            self.ir_context,
+            ReservationSite.ENDPOINTS_LOCAL,
+            endpoint_bytes,
+            self._left_endpoint_chunk,
         )
         stream = self.ir_context.get_cuda_stream()
-        async with AllGatherManager(self.context, comm, collective_id) as allgather:
+        async with AllGatherManager(
+            self.context,
+            comm,
+            collective_id,
+            reservation_context=self.ir_context.maybe_reservation_context(
+                ReservationSite.ENDPOINTS_ALLGATHER
+            ),
+        ) as allgather:
             with allgather.inserting() as inserter:
                 await inserter.insert(comm.rank, local)
             gathered = await allgather.extract_concatenated(
@@ -666,6 +701,7 @@ class _AsofCursor:
         if not await run_with_reservation(
             self.context,
             self.ir_context,
+            ReservationSite.ASOF_VALIDATE_ORDER,
             max(1, sum(column.device_buffer_size() for column in gathered.columns())),
             plc.sorting.is_sorted,
             gathered,
@@ -678,7 +714,7 @@ class _AsofCursor:
                 "please sort the 'expr/series/column' first"
             )
 
-    async def probe(self, left_chunk: TableChunk) -> TableChunk:
+    async def probe(self, left_chunk: AvailableTableChunk) -> TableChunk:
         """
         Probe one left chunk, advancing right windows as needed.
 
@@ -710,6 +746,7 @@ class _AsofCursor:
                     end = await run_with_reservation(
                         self.context,
                         self.ir_context,
+                        ReservationSite.ASOF_PROBE,
                         4 * left.num_rows + 32,
                         self._lower_bound,
                         left,
@@ -736,13 +773,20 @@ class _AsofCursor:
             if not self.right_order.validate:
                 continue
             chunk, _ = await make_table_chunks_available_or_wait(
-                self.context, packed_chunk, reserve_extra=0, net_memory_delta=0
+                self.context,
+                packed_chunk,
+                reserve_extra=0,
+                net_memory_delta=0,
+                reservation_context=self.ir_context.maybe_reservation_context(
+                    ReservationSite.ASOF_VALIDATE_ORDER
+                ),
             )
             keys = self._keys(chunk.table_view(), self.right_indices)
             if keys.columns()[-1].null_count():
                 keys = await run_with_reservation(
                     self.context,
                     self.ir_context,
+                    ReservationSite.ASOF_VALIDATE_ORDER,
                     sum(column.device_buffer_size() for column in keys.columns()),
                     plc.stream_compaction.drop_nulls,
                     keys,
@@ -753,6 +797,7 @@ class _AsofCursor:
             await run_with_reservation(
                 self.context,
                 self.ir_context,
+                ReservationSite.ASOF_VALIDATE_ORDER,
                 self.right_order.reservation_size(keys),
                 self.right_order.check,
                 keys,
@@ -787,7 +832,6 @@ async def asof_join_actor(
         context,
         chs_in=(ch_left, ch_right),
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
@@ -838,7 +882,13 @@ async def asof_join_actor(
                 # TODO: For large right inputs, use sparse exchange to send each rank
                 # its needed right rows and predecessor state instead of broadcasting.
                 right_store = await _gather_right(
-                    context, comm, ch_right, collective_id=right_gather_id
+                    context,
+                    comm,
+                    ch_right,
+                    collective_id=right_gather_id,
+                    reservation_context=ir_context.maybe_reservation_context(
+                        ReservationSite.BROADCAST_ALLGATHER
+                    ),
                 )
                 right_source = _iter_buffered_chunks(context, right_store)
             output_metadata = ChannelMetadata(
@@ -860,6 +910,7 @@ async def asof_join_actor(
                         ch_out,
                         TableChunk.from_message(msg, br=context.br()),
                         msg.sequence_number,
+                        reservation_context=ir_context.channel_reservation_context(),
                         tracer=tracer,
                     )
             else:
@@ -879,7 +930,13 @@ async def asof_join_actor(
                     while (msg := await ch_left.recv(context)) is not None:
                         chunk = TableChunk.from_message(msg, br=context.br())
                         chunk, _ = await make_table_chunks_available_or_wait(
-                            context, chunk, reserve_extra=0, net_memory_delta=0
+                            context,
+                            chunk,
+                            reserve_extra=0,
+                            net_memory_delta=0,
+                            reservation_context=ir_context.maybe_reservation_context(
+                                ReservationSite.ASOF_RESTORE_LEFT
+                            ),
                         )
                         if has_payload:
                             result = await cursor.probe(chunk)
@@ -891,6 +948,7 @@ async def asof_join_actor(
                             ch_out,
                             result,
                             msg.sequence_number,
+                            reservation_context=ir_context.channel_reservation_context(),
                             tracer=tracer,
                         )
                         del chunk, result

@@ -23,7 +23,13 @@ import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -7741,7 +7747,403 @@ void testGetJSONObjectWithInvalidQueries() {
                                           vector.getDeviceBufferFor(BufferType.VALIDITY),
                                           vector.getDeviceBufferFor(BufferType.OFFSET))) {
       assertEquals(vector.getNullCount(), view.getNullCount());
+      for (Optional<Long> unknown : Arrays.asList(
+          Optional.<Long>empty(), Optional.of(ColumnVector.UNKNOWN_NULL_COUNT))) {
+        BaseDeviceMemoryBuffer srcData = vector.getDeviceBufferFor(BufferType.DATA);
+        BaseDeviceMemoryBuffer srcValid = vector.getDeviceBufferFor(BufferType.VALIDITY);
+        DeviceMemoryBuffer dataCopy = srcData.sliceWithCopy(0, srcData.getLength());
+        DeviceMemoryBuffer validCopy = null;
+        try {
+          validCopy = srcValid.sliceWithCopy(0, srcValid.getLength());
+          try (ColumnVector fromBuffers = new ColumnVector(
+              DType.INT32, vector.getRowCount(), unknown, dataCopy, validCopy, null)) {
+            assertEquals(vector.getNullCount(), fromBuffers.getNullCount());
+            assertTrue(fromBuffers.hasValidityVector());
+          }
+        } finally {
+          if (validCopy != null && !validCopy.closed) {
+            validCopy.close();
+          }
+          if (!dataCopy.closed) {
+            dataCopy.close();
+          }
+        }
+      }
     }
+  }
+
+  @Test
+  public void testHasValidityVector() {
+    try (ColumnVector nonNull = ColumnVector.fromInts(1, 2, 3);
+         ColumnVector empty = ColumnVector.fromInts();
+         ColumnVector nullable = ColumnVector.fromBoxedInts(1, null, 3)) {
+      assertFalse(nonNull.hasValidityVector());
+      assertFalse(empty.hasValidityVector());
+      assertTrue(nullable.hasValidityVector());
+    }
+  }
+
+  @Test
+  public void testOffHeapStateCleanupAndNoWarnLeakExpected() {
+    ColumnVector.OffHeapState zeroState;
+    try (ColumnVector empty = new ColumnVector(DType.INT32, 0, Optional.of(0L), null, null, null)) {
+      zeroState = empty.offHeap;
+      assertFalse(zeroState.isClean());
+      empty.noWarnLeakExpected();
+      assertTrue(zeroState.isLeakExpected());
+    }
+    assertTrue(zeroState.isClean());
+
+    DeviceMemoryBuffer singleData = DeviceMemoryBuffer.allocate(4L * DType.INT32.getSizeInBytes());
+    ColumnVector.OffHeapState singleState;
+    try {
+      try (ColumnVector cv = new ColumnVector(DType.INT32, 4, Optional.of(0L), singleData, null, null)) {
+        singleState = cv.offHeap;
+        singleData.setEventHandler(refCount -> assertFalse(singleState.isClean()));
+        assertFalse(singleState.isClean());
+        assertFalse(singleData.cleaner.isLeakExpected());
+        cv.noWarnLeakExpected();
+        assertTrue(singleState.isLeakExpected());
+        assertTrue(singleData.cleaner.isLeakExpected());
+      }
+      assertTrue(singleState.isClean());
+      assertTrue(singleData.closed);
+    } finally {
+      if (!singleData.closed) {
+        singleData.close();
+      }
+    }
+
+    DeviceMemoryBuffer childData = DeviceMemoryBuffer.allocate(2L * DType.INT32.getSizeInBytes());
+    ColumnVector.OffHeapState listSingleState;
+    try (ColumnView childView = new ColumnView(DType.INT32, 2, Optional.of(0L), childData, null)) {
+      try (ColumnVector structCv = new ColumnVector(
+          DType.STRUCT, 2, Optional.of(0L), null, null, null,
+          Collections.singletonList(childData), new long[]{childView.getNativeView()})) {
+        listSingleState = structCv.offHeap;
+        assertFalse(listSingleState.isClean());
+        assertFalse(childData.cleaner.isLeakExpected());
+        structCv.noWarnLeakExpected();
+        assertTrue(listSingleState.isLeakExpected());
+        assertTrue(childData.cleaner.isLeakExpected());
+      }
+      assertTrue(listSingleState.isClean());
+      assertTrue(childData.closed);
+    } finally {
+      if (!childData.closed) {
+        childData.close();
+      }
+    }
+
+    DeviceMemoryBuffer multiData = DeviceMemoryBuffer.allocate(4L * DType.INT32.getSizeInBytes());
+    DeviceMemoryBuffer multiValid = null;
+    ColumnVector.OffHeapState multiState;
+    try {
+      multiValid = DeviceMemoryBuffer.allocate(ColumnView.getValidityBufferSize(4));
+      Cuda.memset(multiValid.getAddress(), (byte) 0xFF, multiValid.getLength());
+      try (ColumnVector cv = new ColumnVector(
+          DType.INT32, 4, Optional.empty(), multiData, multiValid, null)) {
+        multiState = cv.offHeap;
+        multiData.setEventHandler(refCount -> assertFalse(multiState.isClean()));
+        assertFalse(multiState.isClean());
+        assertEquals(0L, cv.getNullCount());
+        assertTrue(cv.hasValidityVector());
+        assertFalse(multiData.cleaner.isLeakExpected());
+        assertFalse(multiValid.cleaner.isLeakExpected());
+        cv.noWarnLeakExpected();
+        assertTrue(multiState.isLeakExpected());
+        assertTrue(multiData.cleaner.isLeakExpected());
+        assertTrue(multiValid.cleaner.isLeakExpected());
+      }
+      assertTrue(multiState.isClean());
+      assertTrue(multiData.closed);
+      assertTrue(multiValid.closed);
+    } finally {
+      if (multiValid != null && !multiValid.closed) {
+        multiValid.close();
+      }
+      if (!multiData.closed) {
+        multiData.close();
+      }
+    }
+
+    try (Table input = new Table.TestBuilder()
+             .column("a", null, "bc")
+             .column(1, 2, 3)
+             .build();
+         ContiguousTable packed = input.contiguousSplit()[0];
+         DeviceMemoryBuffer copiedBuf = packed.getBuffer().sliceWithCopy(0, packed.getBuffer().getLength())) {
+      ColumnVector.OffHeapState packedCol0State;
+      try (Table unpacked = Table.fromPackedTable(packed.getMetadataDirectBuffer(), copiedBuf)) {
+        assertEquals(3, copiedBuf.getRefCount());
+        ColumnVector strCol = unpacked.getColumn(0);
+        ColumnVector intCol = unpacked.getColumn(1);
+        packedCol0State = strCol.offHeap;
+        assertEquals(1L, strCol.getNullCount());
+        assertTrue(strCol.hasValidityVector());
+        assertEquals(0L, intCol.getNullCount());
+        assertFalse(intCol.hasValidityVector());
+        assertFalse(copiedBuf.cleaner.isLeakExpected());
+        strCol.noWarnLeakExpected();
+        assertTrue(packedCol0State.isLeakExpected());
+        assertTrue(copiedBuf.cleaner.isLeakExpected());
+      }
+      assertTrue(packedCol0State.isClean());
+      assertEquals(1, copiedBuf.getRefCount());
+    }
+  }
+
+  @Test
+  public void testOffHeapStateCleanupWhenBufferCloseThrows() {
+    DeviceMemoryBuffer singleData = DeviceMemoryBuffer.allocate(4L * DType.INT32.getSizeInBytes());
+    ColumnVector.OffHeapState singleState;
+    AtomicInteger singleCloseCalls = new AtomicInteger(0);
+    IllegalStateException singleBoom = new IllegalStateException("single buffer close failed");
+    try {
+      ColumnVector cv = new ColumnVector(DType.INT32, 4, Optional.of(0L), singleData, null, null);
+      singleState = cv.offHeap;
+      singleData.setEventHandler(refCount -> {
+        singleCloseCalls.incrementAndGet();
+        throw singleBoom;
+      });
+      RuntimeException ex = assertThrows(RuntimeException.class, cv::close);
+      assertSame(singleBoom, ex.getCause());
+      assertTrue(singleState.isClean());
+      assertTrue(singleData.closed);
+      assertEquals(1, singleCloseCalls.get());
+      assertFalse(singleState.clean(false));
+      assertEquals(1, singleCloseCalls.get());
+    } finally {
+      singleData.setEventHandler(null);
+      if (!singleData.closed) {
+        singleData.close();
+      }
+    }
+
+    DeviceMemoryBuffer multiData = DeviceMemoryBuffer.allocate(4L * DType.INT32.getSizeInBytes());
+    DeviceMemoryBuffer multiValid = null;
+    ColumnVector.OffHeapState multiState;
+    AtomicInteger dataCloseCalls = new AtomicInteger(0);
+    AtomicInteger validCloseCalls = new AtomicInteger(0);
+    IllegalStateException multiBoom = new IllegalStateException("multi buffer close failed");
+    try {
+      multiValid = DeviceMemoryBuffer.allocate(ColumnView.getValidityBufferSize(4));
+      Cuda.memset(multiValid.getAddress(), (byte) 0xFF, multiValid.getLength());
+      ColumnVector cv = new ColumnVector(
+          DType.INT32, 4, Optional.of(0L), multiData, multiValid, null);
+      multiState = cv.offHeap;
+      multiData.setEventHandler(refCount -> {
+        dataCloseCalls.incrementAndGet();
+        throw multiBoom;
+      });
+      multiValid.setEventHandler(refCount -> validCloseCalls.incrementAndGet());
+      RuntimeException ex = assertThrows(RuntimeException.class, cv::close);
+      assertSame(multiBoom, ex.getCause());
+      assertTrue(multiState.isClean());
+      assertTrue(multiData.closed);
+      assertTrue(multiValid.closed);
+      assertEquals(1, dataCloseCalls.get());
+      assertEquals(1, validCloseCalls.get());
+      assertFalse(multiState.clean(false));
+      assertEquals(1, dataCloseCalls.get());
+      assertEquals(1, validCloseCalls.get());
+    } finally {
+      multiData.setEventHandler(null);
+      if (multiValid != null) {
+        multiValid.setEventHandler(null);
+        if (!multiValid.closed) {
+          multiValid.close();
+        }
+      }
+      if (!multiData.closed) {
+        multiData.close();
+      }
+    }
+  }
+
+  @Test
+  public void testNativeOwnedOffHeapStateCleanup() {
+    ColumnVector.OffHeapState state;
+    try (ColumnVector input = ColumnVector.fromStrings("a", null, "bc");
+         ColumnVector expected = ColumnVector.fromStrings("A", null, "BC")) {
+      try (ColumnVector result = input.upper()) {
+        state = result.offHeap;
+        assertColumnsAreEqual(expected, result);
+        assertEquals(1L, result.getNullCount());
+        assertTrue(result.hasValidityVector());
+        assertFalse(state.isClean());
+        assertFalse(state.isLeakExpected());
+        result.noWarnLeakExpected();
+        assertTrue(state.isLeakExpected());
+      }
+      assertTrue(state.isClean());
+    }
+  }
+
+  @Test
+  public void testOffHeapStateNoWarnLeakExpectedNoDeadlockWithSharedBuffer()
+      throws InterruptedException {
+    try (Table input = new Table.TestBuilder()
+             .column("a", null, "bc")
+             .build();
+         ContiguousTable packed = input.contiguousSplit()[0]) {
+      DeviceMemoryBuffer copiedBuf =
+          packed.getBuffer().sliceWithCopy(0, packed.getBuffer().getLength());
+      Table unpacked = null;
+      Thread columnCloser = null;
+      Thread bufferCloser = null;
+      try {
+        unpacked = Table.fromPackedTable(packed.getMetadataDirectBuffer(), copiedBuf);
+        Table unpackedRef = unpacked;
+        ColumnVector strCol = unpacked.getColumn(0);
+        ColumnVector.OffHeapState packedColState = strCol.offHeap;
+        CountDownLatch inEventHandler = new CountDownLatch(1);
+        AtomicBoolean sawBlocked = new AtomicBoolean(false);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+
+        Thread colCloser = new Thread(() -> {
+          try {
+            assertTrue(inEventHandler.await(5, TimeUnit.SECONDS),
+                "Timed out waiting for buffer close EventHandler");
+            unpackedRef.close();
+          } catch (Throwable t) {
+            failure.compareAndSet(null, t);
+          }
+        });
+        colCloser.setDaemon(true);
+        columnCloser = colCloser;
+
+        copiedBuf.setEventHandler(refCount -> {
+          if (refCount == 1) {
+            inEventHandler.countDown();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (System.nanoTime() < deadline && failure.get() == null) {
+              if (colCloser.getState() == Thread.State.BLOCKED) {
+                sawBlocked.set(true);
+                break;
+              }
+              LockSupport.parkNanos(100_000L);
+            }
+            strCol.noWarnLeakExpected();
+          }
+        });
+
+        bufferCloser = new Thread(() -> {
+          try {
+            copiedBuf.close();
+          } catch (Throwable t) {
+            failure.compareAndSet(null, t);
+          }
+        });
+        bufferCloser.setDaemon(true);
+
+        columnCloser.start();
+        bufferCloser.start();
+        columnCloser.join(10_000);
+        bufferCloser.join(10_000);
+
+        assertFalse(columnCloser.isAlive(), "columnCloser deadlocked");
+        assertFalse(bufferCloser.isAlive(), "bufferCloser deadlocked");
+        assertNull(failure.get(), () -> "Unexpected concurrent failure: " + failure.get());
+        assertTrue(sawBlocked.get(), "Expected columnCloser to block on shared buffer lock");
+        assertTrue(packedColState.isClean());
+        assertTrue(packedColState.isLeakExpected());
+        assertTrue(copiedBuf.cleaner.isLeakExpected());
+        assertTrue(copiedBuf.closed);
+      } finally {
+        boolean threadsDone = (columnCloser == null || !columnCloser.isAlive())
+            && (bufferCloser == null || !bufferCloser.isAlive());
+        if (threadsDone) {
+          copiedBuf.setEventHandler(null);
+          if (unpacked != null) {
+            unpacked.close();
+          }
+          if (!copiedBuf.closed) {
+            copiedBuf.close();
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testOffHeapStateConcurrentIsCleanAndNoWarnLeakExpected() throws InterruptedException {
+    DeviceMemoryBuffer b1 = new DeviceMemoryBuffer(1L, 8L, (MemoryBuffer.MemoryBufferCleaner) null);
+    DeviceMemoryBuffer b2 = new DeviceMemoryBuffer(2L, 8L, (MemoryBuffer.MemoryBufferCleaner) null);
+    AtomicReference<ColumnVector.OffHeapState> current = new AtomicReference<>();
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    AtomicBoolean stop = new AtomicBoolean(false);
+    CountDownLatch readersReady = new CountDownLatch(2);
+    CountDownLatch cleanObserved = new CountDownLatch(1);
+    CountDownLatch leakObserved = new CountDownLatch(1);
+    AtomicLong cleanReads = new AtomicLong(0);
+    AtomicLong leakReads = new AtomicLong(0);
+
+    Thread cleanReader = new Thread(() -> {
+      readersReady.countDown();
+      try {
+        while (!stop.get()) {
+          ColumnVector.OffHeapState state = current.get();
+          if (state != null) {
+            state.isClean();
+            if (cleanReads.incrementAndGet() == 1) {
+              cleanObserved.countDown();
+            }
+          }
+        }
+      } catch (Throwable t) {
+        failure.compareAndSet(null, t);
+        cleanObserved.countDown();
+      }
+    });
+    Thread leakReader = new Thread(() -> {
+      readersReady.countDown();
+      try {
+        while (!stop.get()) {
+          ColumnVector.OffHeapState state = current.get();
+          if (state != null) {
+            state.noWarnLeakExpected();
+            if (leakReads.incrementAndGet() == 1) {
+              leakObserved.countDown();
+            }
+          }
+        }
+      } catch (Throwable t) {
+        failure.compareAndSet(null, t);
+        leakObserved.countDown();
+      }
+    });
+    cleanReader.setDaemon(true);
+    leakReader.setDaemon(true);
+    cleanReader.start();
+    leakReader.start();
+    try {
+      assertTrue(readersReady.await(5, TimeUnit.SECONDS),
+          "Timed out waiting for reader threads to start");
+      for (int i = 0; i < 20_000 && failure.get() == null; i++) {
+        long viewHandle = ColumnVector.initViewHandle(DType.INT32, 0, 0, null, null, null, null);
+        ColumnVector.OffHeapState state = new ColumnVector.OffHeapState(
+            b1, i % 2 == 0 ? null : b2, null, null, viewHandle);
+        current.set(state);
+        state.cleanImpl(false);
+        assertTrue(state.isClean());
+      }
+      if (failure.get() == null) {
+        assertTrue(cleanObserved.await(5, TimeUnit.SECONDS),
+            "Timed out waiting for isClean() reader");
+        assertTrue(leakObserved.await(5, TimeUnit.SECONDS),
+            "Timed out waiting for noWarnLeakExpected() reader");
+      }
+    } finally {
+      stop.set(true);
+      cleanReader.join(5_000);
+      leakReader.join(5_000);
+    }
+    assertFalse(cleanReader.isAlive(), "cleanReader did not terminate");
+    assertFalse(leakReader.isAlive(), "leakReader did not terminate");
+    assertNull(failure.get(), () -> "Unexpected concurrent failure: " + failure.get());
+    assertTrue(cleanReads.get() > 0, "Expected at least one isClean() read");
+    assertTrue(leakReads.get() > 0, "Expected at least one noWarnLeakExpected() read");
   }
 
   @Test
@@ -7749,6 +8151,7 @@ void testGetJSONObjectWithInvalidQueries() {
     ColumnVector vector = ColumnVector.fromBoxedInts(1, 2, 3);
     vector.close();
     assertThrows(NullPointerException.class, vector::getDeviceMemorySize);
+    assertThrows(NullPointerException.class, vector::hasValidityVector);
   }
 
   @Test

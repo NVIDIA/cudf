@@ -270,6 +270,22 @@ struct dispatch_to_flatbuf {
   template <cudf::concepts::nested T>
   void operator()()
   {
+    // A list<uint8> written as binary is a BYTE_ARRAY leaf in Parquet, so it is a binary field in
+    // the arrow schema as well
+    if constexpr (std::is_same_v<T, cudf::list_view>) {
+      if (col_meta.is_enabled_output_as_binary() and
+          col->children[1]->type().id() == cudf::type_id::UINT8) {
+        if (col_meta.is_type_length_set()) {
+          field_type_id = flatbuf::Type_FixedSizeBinary;
+          field_offset  = flatbuf::CreateFixedSizeBinary(fbb, col_meta.get_type_length()).Union();
+        } else {
+          field_type_id = flatbuf::Type_Binary;
+          field_offset  = flatbuf::CreateBinary(fbb).Union();
+        }
+        return;
+      }
+    }
+
     // Lists are represented differently in arrow and cuDF.
     // cuDF representation: List<int>: "col_name" : { "list", "element:int" } (2 children)
     // arrow schema representation: List<int>: "col_name" : { "list<item:int>" } (1 child)

@@ -116,7 +116,9 @@ def component(item, config):
     components = config["scope"].get("label_components", {})
     return next(
         (name for label, name in components.items() if label in labels),
-        config["scope"]["component"],
+        "Unclassified"
+        if config["scope"].get("all_open_prs")
+        else config["scope"]["component"],
     )
 
 
@@ -201,23 +203,33 @@ def make_action(
     }
 
 
+def in_scope(item, config):
+    scope = config["scope"]
+    if scope.get("all_open_prs") and (
+        item.get("pull_request") or "pull_request" in item["issue"]
+    ):
+        return True
+    return bool(
+        {label["name"] for label in item["issue"]["labels"]}
+        & set(scope["labels"])
+    )
+
+
 def candidates(item, config, policy, now, routing_history=None):
     issue = item["issue"]
-    labels = {label["name"] for label in issue["labels"]}
-    if not labels.intersection(config["scope"]["labels"]):
+    if not in_scope(item, config):
         return [], "No confirmed configured component label"
+    pr = item.get("pull_request")
+    if issue["state"] != "open" or (pr and pr["state"] != "open"):
+        return [], "Closed since selection"
+    if pr and pr["draft"]:
+        return [], "Draft"
     evidence = lifecycle(item, policy)
     row = classify(item, policy, now, routing_history, evidence)
-    if row["queue"] in {
-        "Closed since selection",
-        "Draft",
-        "Explicitly deferred",
-        "Outside intake queue",
-    }:
+    if row["queue"] in {"Explicitly deferred", "Outside intake queue"}:
         return [], row["queue"]
     primary = config["primary_contact"]
     result = []
-    pr = item.get("pull_request")
     previous_conflict = next(
         (
             action
@@ -279,7 +291,11 @@ def candidates(item, config, policy, now, routing_history=None):
                 else None
             )
             if team and (
-                individuals or team not in config["scope"]["team_slugs"]
+                individuals
+                or (
+                    not config["scope"].get("all_open_prs")
+                    and team not in config["scope"]["team_slugs"]
+                )
             ):
                 continue
             kind = "Assign reviewer" if team else "Review"
@@ -402,11 +418,18 @@ def notification_recipients(action, config):
 
 
 def slack_text(action, config, project_state):
+    private_trial = config["scope"].get("all_open_prs")
+
     def contact(login, required=True):
         users = {
             name.casefold(): member
             for name, member in config["slack"]["users"].items()
         }
+        if (
+            private_trial
+            and login.casefold() != config["primary_contact"].casefold()
+        ):
+            return f"<https://github.com/{login}|@{login}>"
         member = users.get(login.casefold())
         if member:
             return f"<@{member}>"
@@ -437,6 +460,10 @@ def slack_text(action, config, project_state):
         f"<{views.get('My actions', base)}|My outstanding actions>",
         f"<{views.get('Outstanding actions', base)}|Team queue>",
     ]
+    if "Late reviews" in views:
+        links.insert(0, f"<{views['Late reviews']}|Late reviews>")
+    if "All PRs" in views:
+        links.append(f"<{views['All PRs']}|All PRs>")
     kind = action["notification"]["kind"]
     lines = [
         f"{mention} — {action['kind']} needed for {config['repository']} #{action['number']}.",
@@ -493,7 +520,22 @@ def preview(
                 {"number": item["issue"]["number"], "reason": reason}
             )
     missing = set()
+    late_review_option = any(
+        field["name"] == "Attention"
+        and any(
+            option["name"] == "Late review"
+            for option in field.get("options", [])
+        )
+        for field in (project_state or {}).get("fields", [])
+    )
     for action in actions:
+        if (
+            late_review_option
+            and action["kind"] == "Review"
+            and action["overdue"]
+        ):
+            action["attention"] = "Late review"
+            action["project_fields"]["Attention"] = "Late review"
         previous = next(
             (
                 old
@@ -556,11 +598,15 @@ def render_markdown(plan):
         f"As of {plan['as_of']}; {len(plan['actions'])} proposed action cards.",
         "",
         "Candidates come from the saved sample, not the complete repository backlog. "
-        "Unlabeled issues require component classification before inclusion.",
+        "Unlabeled PRs are included in the full repository trial."
+        if plan["scope"].get("all_open_prs")
+        else "Unlabeled sources require component classification before inclusion.",
         "",
         "Reviewer/routing escalation clocks start at successful notification. "
         "Author follow-up deadlines use inactivity even before notification. "
-        "Required Slack mappings must be resolved before delivery.",
+        "The repo-wide DM trial shows other owners as GitHub links."
+        if plan["scope"].get("all_open_prs")
+        else "Required Slack mappings must be resolved before delivery.",
         "",
         "| Action | Owner | Waiting since | Attention | Notification proposal |",
         "| --- | --- | --- | --- | --- |",

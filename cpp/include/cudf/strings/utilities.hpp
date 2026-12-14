@@ -8,18 +8,20 @@
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <cuda/buffer>
+
 namespace CUDF_EXPORT cudf {
 namespace strings {
 
 /**
- * @brief Creates a string_view vector from a strings column.
+ * @brief Creates a device buffer of string_views from a strings column.
  *
  * @param strings Strings column instance.
  * @param stream CUDA stream used for device memory operations and kernel launches.
- * @param mr Device memory resource used to allocate the returned vector's device memory.
- * @return Device vector of string_views
+ * @param mr Memory resources used for temporary allocations and the returned buffer.
+ * @return Device buffer of string_views
  */
-rmm::device_uvector<string_view> create_string_vector_from_column(
+cuda::device_buffer<string_view> create_string_vector_from_column(
   cudf::strings_column_view const strings,
   cuda::stream_ref stream   = cudf::get_default_stream(),
   cudf::memory_resources mr = cudf::get_current_device_resource_ref());

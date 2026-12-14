@@ -1,14 +1,23 @@
 # cudf_polars Review Guidelines
 
-These guidelines apply only to `python/cudf_polars`. They complement
-`python/REVIEW_GUIDELINES.md` as library specific guidelines.
+These guidelines apply only to `python/cudf_polars`.
 
-Use the severity labels from `python/REVIEW_GUIDELINES.md` when you comment.
-Code examples are simplified mock code. Always report violations in this guide.
+Code examples are simplified mock code.
 
-## CUDA Streams
+## Correctness
 
-### Pass `stream` to every pylibcudf call
+Polars APIs executed with cudf_polars are expected to return the same results as the same APIs executed without cudf_polars
+across all supported Polars version of cudf_polars. Upon conflicting behavior across supported Polars versions, behavior of
+the latest supported minor version of Polars should be proritized.
+
+Polars source code, hosted at https://github.com/pola-rs/polars, should be used as the source of truth to understand Polars
+runtime implementation.
+
+## Specific review topics
+
+### CUDA Streams
+
+#### Pass `stream` to every pylibcudf call
 
 Every pylibcudf operation that accepts a `stream` argument and can enqueue or
 synchronize device work must receive that argument explicitly. Do not rely on
@@ -27,7 +36,7 @@ value = result.to_py(stream=stream)
 lit = plc.Scalar.from_py(0, dtype.plc_type, stream=stream)
 ```
 
-### Run work on several inputs inside `stream_ordered_after`
+#### Run work on several inputs inside `stream_ordered_after`
 
 Inputs can live on different streams. `stream_ordered_after` orders the new
 stream after every input and joins it back before the inputs are freed. A
@@ -54,7 +63,7 @@ Related rules:
   including on the error path.
 - Get streams from `ir_context.get_cuda_stream()`. Do not construct `Stream()`.
 
-### Every `stream.synchronize()` needs a reason
+#### Every `stream.synchronize()` needs a reason
 
 Synchronize only before freeing host memory used by an async copy, or
 before handing device memory to a consumer that does not know about
@@ -71,15 +80,15 @@ stream.synchronize()  # torch reads this memory on its own stream
 tensor = torch.from_dlpack(column)
 ```
 
-### Document stream requirements of helpers
+#### Document stream requirements of helpers
 
 A helper that takes device columns must say which stream its inputs must
 be valid on, and whether it syncs to the host internally. A collective
 helper must say that every rank has to call it.
 
-## Streaming Actors
+### Streaming Actors
 
-### Pass every channel to `shutdown_on_error`, grouped by role
+#### Pass every channel to `shutdown_on_error`, grouped by role
 
 This includes channels the actor creates itself: `Lineariser` inputs,
 replay channels, and side or filter channels. Side channels go in
@@ -88,7 +97,9 @@ replay channels, and side or filter channels. Side channels go in
 ```python
 # Bad: the replay channel is not shut down on error, so peers hang
 ch_replay = context.create_channel()
-async with shutdown_on_error(context, chs_in=(ch_in,), chs_out=(ch_out,), trace_ir=ir):
+async with shutdown_on_error(
+    context, chs_in=(ch_in,), chs_out=(ch_out,), ir_context=ir_context
+):
     ...
 
 # Good
@@ -98,13 +109,12 @@ async with shutdown_on_error(
     chs_in=(ch_in,),
     chs_out=(ch_out,),
     chs_aux=(ch_replay,),
-    trace_ir=ir,
     ir_context=ir_context,
 ) as actor_scope:
     ...
 ```
 
-### Offload blocking work with `ir_context.to_thread`
+#### Offload blocking work with `ir_context.to_thread`
 
 Run blocking or native work from an actor with `ir_context.to_thread`. It
 reuses the shared executor and drains the future on cancellation. Do not
@@ -119,7 +129,7 @@ with ThreadPoolExecutor() as pool:
 result = await ir_context.to_thread(ir.do_evaluate, *args, context=ir_context)
 ```
 
-### Keep message sequence numbers
+#### Keep message sequence numbers
 
 Actors that buffer or replay messages must keep the input
 `sequence_number`; use `replay_buffered_channel`. Two-input chunkwise
@@ -136,16 +146,16 @@ for i, msg in enumerate(buffered):
 assert left.sequence_number == right.sequence_number
 ```
 
-### Reuse shared streaming helpers
+#### Reuse shared streaming helpers
 
 Use `replay_buffered_channel`, `ChunkStore`, `names_to_indices`,
 `empty_table_chunk`, and `make_empty_column` instead of hand-written
 copies. Do not special-case `nranks == 1`: actors and collectives must be
 correct for one rank without a separate branch.
 
-## Device Memory and Spilling
+### Device Memory and Spilling
 
-### Reserve memory asynchronously, with a best-effort size
+#### Reserve memory asynchronously, with a best-effort size
 
 Every device allocation in an actor (unspill, pack, sort, concat, key
 evaluation) must be covered by an awaited reservation. A synchronous
@@ -165,12 +175,32 @@ table = chunk.make_available_and_spill(br, allow_overbooking=True)
 
 # Good
 with opaque_memory_usage(
-    await reserve_memory(context, size=input_bytes, net_memory_delta=0)
+    await reserve_memory(
+        context,
+        size=input_bytes,
+        net_memory_delta=0,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.EVALUATE_CHUNK
+        ),
+    )
 ):
     df = await ir_context.to_thread(ir.do_evaluate, *args, *dfs, context=ir_context)
 ```
 
-### Do not defeat spilling
+#### Attribute reservations to the actor and site
+
+Get the token from the actor-bound `IRExecutionContext` (the one returned by
+`actor_scope.require_ir_context()`). Call `ir_context.maybe_reservation_context(site)`
+with the [`ReservationSite`](cudf_polars/quent/_reservation_sites.py) that describes
+the operation. Pass the result explicitly as `reservation_context`, even when it
+is `None` because Quent tracing is off. If a helper has no `IRExecutionContext`,
+pass the token from its caller and forward it to the reservation API.
+
+For data-channel sends, use `ir_context.channel_reservation_context()`. It selects
+`ReservationSite.CHANNEL_BUFFER` so a later spill is attributed to the sender,
+separately from the reservation that produced or reloaded the chunk.
+
+#### Do not defeat spilling
 
 - Do not unspill a `TableChunk` only to read its size or row count. Both
   are available while the chunk is spilled.
@@ -179,6 +209,15 @@ with opaque_memory_usage(
 - Release device chunks before long host-only work.
 - Finish reading `chunk.table_view()` before moving the chunk into a
   `Message` or `ChunkStore`. Spilling can free the buffer after that.
+- Only `AvailableTableChunk` has `table_view()`. It is a type in the
+  `cudf_streaming` stubs, returned by `make_available*`,
+  `make_table_chunks_available_or_wait` and `from_pylibcudf_table`. Annotate
+  a chunk that is known to be on device as `AvailableTableChunk`, and check a
+  chunk with `TableChunk.is_available(chunk)`, which narrows it. Do not use
+  `cast` or `# type: ignore` to call `table_view()` on a `TableChunk`. mypy
+  does not catch `table_view()` after the chunk is consumed by a call such as
+  `make_available()`, or moved into a `Message` or `ChunkStore`, because the
+  variable keeps its type.
 
 ```python
 # Bad: unspills just to count rows
@@ -191,7 +230,7 @@ chunk = TableChunk.from_pylibcudf_table(
 del df
 ```
 
-### Install and restore the RMM resource with the shared helper
+#### Install and restore the RMM resource with the shared helper
 
 Swap memory resources only with the `set_memory_resource` context manager,
 which restores the previous one in `finally`. Engine `reset()` and reuse
@@ -208,13 +247,15 @@ with set_memory_resource(mr):
     ...
 ```
 
-## rapidsmpf Collectives
+### rapidsmpf Collectives
 
-### Always finish and release collectives
+#### Always finish and release collectives
 
 If a shuffle, allgather, or `SparseAlltoall` is never told that insertion
 is finished, the worker aborts. Finish insertion on every path, including
-errors and cancellation. Clear temporary `ChunkStore`s in `finally`.
+errors and cancellation. Use `ChunkStore` as a context manager at its final
+owner when practical. Producers that hand off a store must clean up failures
+before the handoff.
 
 Release every collective when it is no longer needed. Otherwise its
 unextracted data stays alive until the Python garbage collector frees it,
@@ -226,20 +267,32 @@ which can be long after the query ends. `ShuffleManager`,
 ```python
 # Bad: an exception in the loop skips insert_finished(), and the shuffler
 # is never released
-shuffle = ShuffleManager(context, comm, num_partitions, collective_id)
+shuffle = ShuffleManager(
+    context,
+    comm,
+    num_partitions,
+    collective_id,
+    reservation_context=reservation_context,
+)
 for chunks in partitioned_chunks:
     shuffle.shuffler.insert(chunks)
 await shuffle.shuffler.insert_finished()
 
 # Good
-async with ShuffleManager(context, comm, num_partitions, collective_id) as shuffle:
+async with ShuffleManager(
+    context,
+    comm,
+    num_partitions,
+    collective_id,
+    reservation_context=reservation_context,
+) as shuffle:
     async with shuffle.inserting() as inserter:
         for chunk in chunks:
             await inserter.insert_hash(chunk, columns_to_hash)
     ...  # extract
 ```
 
-### Collective IDs are deterministic and per query
+#### Collective IDs are deterministic and per query
 
 Register each new collective-using IR type with `ReserveOpIDs`. The number
 of reserved IDs must not depend on `nranks` or runtime state, because every
@@ -247,7 +300,7 @@ rank must get the same IDs. Do not share an ID between concurrent
 collectives, and do not release an ID before its collective is closed
 (`aclose()` has returned).
 
-### Every rank builds and runs the same graph
+#### Every rank builds and runs the same graph
 
 A branch that decides whether to enter a collective (barrier, allgather,
 context reset) must use a value every rank agrees on. Lowering and ID
@@ -267,9 +320,9 @@ Multi-input actors must receive metadata from all channels at once with
 `gather_in_task_group`, not one after another; shared fanouts otherwise
 deadlock.
 
-## Partitioning and Ordering Metadata
+### Partitioning and Ordering Metadata
 
-### Remap or drop partitioning when columns change
+#### Remap or drop partitioning when columns change
 
 A node that reorders, adds, drops, or recomputes columns must remap
 `HashScheme`/`OrderScheme` indices with `maybe_remap_partitioning`, or drop
@@ -284,7 +337,7 @@ await send_metadata(ch_out, ChannelMetadata(partitioning=input_meta.partitioning
 partitioning = maybe_remap_partitioning(ir, input_meta.partitioning, context=context)
 ```
 
-### Skip a shuffle only on a strict key match
+#### Skip a shuffle only on a strict key match
 
 Skipping a shuffle, sort, or reduction for input that is "already
 partitioned" requires the scheme's keys to match the node's keys, in
@@ -304,7 +357,7 @@ if partitioning_matches(meta.partitioning, keys=ir.keys, strict=True):
 
 (`partitioning_matches` is an illustrative name.)
 
-### Ordering and sortedness claims must be provable
+#### Ordering and sortedness claims must be provable
 
 - Mark an `Ordering` strict only if the boundaries are unique.
 - Assemble ordered partitions by concatenating key-range-ordered chunks,
@@ -312,7 +365,7 @@ if partitioning_matches(meta.partitioning, keys=ir.keys, strict=True):
 - Utilities that depend on ordering must raise when the requested ordering
   is not met.
 
-### Propagate sortedness flags only when the operation keeps the order
+#### Propagate sortedness flags only when the operation keeps the order
 
 - Call `set_sorted`/`sorted_like` only on results of order-preserving
   operations.
@@ -331,9 +384,9 @@ return Column(filtered, name=col.name)
 return Column(col.obj.copy(), name=col.name).sorted_like(col)
 ```
 
-## Multi-rank Semantics
+### Multi-rank Semantics
 
-### Dataset-wide operations are not per rank
+#### Dataset-wide operations are not per rank
 
 Global `Slice`, `head`, and `n_rows` limits must not be copied into
 per-rank or per-chunk nodes: slices do not commute with distribution.
@@ -349,7 +402,7 @@ lowered = Slice(schema, offset=0, length=10, child=local_scan)
 lowered = Slice(schema, offset=0, length=10, child=GlobalOrderedConcat(local_scan))
 ```
 
-### Join strategies must not drop rows
+#### Join strategies must not drop rows
 
 The join type decides which side can be broadcast. An inner join can
 broadcast either side. Left, semi, and anti joins can broadcast only the
@@ -372,24 +425,63 @@ if left_count == 1 or right_count == 1:
     return broadcast_join(...)
 ```
 
-### Empty ranks and side-effecting actors
+#### Require empty chunks only for a specific semantic or protocol reason
 
-- A rank or channel with no chunks must still send a correctly typed empty
-  chunk (`empty_table_chunk(ir, context, stream)`) and still take part in
-  collectives.
-- Sink, write, and callback actors must act on one rank only when the input
-  metadata is `duplicated`. The other ranks must still drain their input.
+A data channel may send metadata and then end without sending any data
+chunks. Distinguish **zero chunks**, **a zero-row chunk with a schema**, and
+**a zero-column table**. They are not always interchangeable, but an empty
+rank does not by itself require a data chunk.
+`ChannelMetadata.local_count` is an estimate, not an exact message-count
+promise: `local_count=1` alone does not require emitting an empty chunk.
 
-## Translation
+Require a correctly typed empty chunk only when a concrete consumer or
+operation needs it:
 
-### GPU results must match CPU Polars
+- **Evaluation on empty input must still produce a result.** Global reductions
+  such as `len()` and `sum()`, and scalar selections, can produce a row even
+  when their input has no rows. Evaluate the operation on a typed empty
+  input at the boundary responsible for that result; merely forwarding an
+  empty output chunk would lose the scalar result. `chunkwise_evaluate`
+  supports this through `handle_empty_input=True`.
+- **A protocol requires a data item for a partition, sequence slot, or
+  completion result.** For example, paired chunkwise joins require matching
+  partition sequence numbers, and sink actors emit an empty result chunk on
+  completion. Preserve the specific protocol; do not apply its requirement
+  to unrelated channels.
+- **Materialization needs the schema after receiving no data.** An AllGather
+  with no inserted chunks can produce a zero-column table. Restore the
+  expected schema with `empty_table_chunk` where that result becomes a typed
+  table. This does not require every input rank to insert an empty chunk.
+
+Otherwise, metadata followed by end-of-stream is sufficient. Pass-through,
+fanout, and replay actors do not need to manufacture data for an empty
+input. The final result collector can construct a typed empty result from
+`ir.schema` when no chunks arrive. Multi-input consumers may construct an
+empty operand locally, as `default_node_multi` does when another input has
+rows; upstream producers need not all emit placeholders.
+
+All ranks must still participate in required collectives and finish
+insertion, including ranks that insert zero chunks. A reviewer requesting
+an empty chunk must identify the consumer or protocol and explain the
+incorrect result or failure without it. An empty local rank or an estimated
+chunk count is insufficient evidence.
+
+#### Drain duplicated input in side-effecting actors
+
+Sink, write, and callback actors must act on one rank only when the input
+metadata is `duplicated`. The other ranks must still drain their input.
+
+### Translation
+
+#### GPU results must match CPU Polars
 
 Every Polars IR node and expression that the translator accepts must
-produce the same result on the GPU as on CPU Polars.
+produce the same result on the GPU as on CPU Polars. For example, a GroupBy
+`sum()` aggregation that handles nulls incorrectly gives wrong results.
 
-## Lowering and IR Structure
+### Lowering and IR Structure
 
-### Keep row alignment in streaming decomposition
+#### Keep row alignment in streaming decomposition
 
 Build `HConcat` with `hconcat_streaming_safe(...)`, not a hard-coded
 `streaming_safe=True`. Non-pointwise expressions on multi-partition input
@@ -403,7 +495,7 @@ reductions).
 _pointwise_fns = frozenset({"abs", "round", "unique"})
 ```
 
-### IR identity, `partition_info`, and serialization
+#### IR identity, `partition_info`, and serialization
 
 - When adding an IR field, keep `get_hashable` and `is_equal` consistent.
   Keep runtime cache state, such as prefetched metadata, out of IR identity.
@@ -418,15 +510,15 @@ class Scan(IR):
     _non_child = (..., "parquet_metadata")  # cache object becomes part of identity
 ```
 
-### Stay under the libcudf row limit
+#### Stay under the libcudf row limit
 
 Bound concatenation and chunk grouping by `CUDF_ROW_LIMIT`, using the
 actual accumulated row counts. Do not add new `2**31 - 1` literals. Do not
 limit chunk size and then concatenate all the per-chunk results anyway.
 
-## Expression Semantics and Polars Parity
+### Expression Semantics and Polars Parity
 
-### Validate at translation time
+#### Validate at translation time
 
 Expression `__init__` must reject input dtypes and literal arguments that the
 GPU path does not support, but CPU Polars accepts, with `NotImplementedError`.
@@ -448,12 +540,12 @@ def __init__(self, dtype, name, options, *children):
         raise NotImplementedError("non-literal n is not supported")
 ```
 
-### Unsupported is not the same as invalid
+#### Unsupported is not the same as invalid
 
 Unknown plan variants, options, and dtypes must raise
 `NotImplementedError` at translation. Invalid operations must raise the same exception as CPU Polars.
 
-### Broadcast scalars correctly
+#### Broadcast scalars correctly
 
 Broadcast length-1 or literal operands before passing them to libcudf with
 full-length columns. If every input is a scalar, the result has one row,
@@ -467,7 +559,7 @@ plc.Column.struct_from_children([lit.obj, a.obj])
 lit, a = broadcast(lit, a, target_length=df.num_rows, stream=stream)
 ```
 
-### Window (`over`) expressions
+#### Window (`over`) expressions
 
 Pattern matching must look past the direct child. A nested shape that is
 not supported must fall back instead of being applied globally.
@@ -475,7 +567,7 @@ Order-sensitive window functions (`cum_*`, `shift`, `diff`) without
 `order_by` must restore the per-group input order in multi-partition
 execution.
 
-### Result dtypes: cast with `Column.astype`
+#### Result dtypes: cast with `Column.astype`
 
 libcudf result types often differ from the Polars schema: `argmin` returns
 INT32, and integer `sum` returns INT64. Cast with
@@ -497,13 +589,13 @@ Streaming aggregation decompositions must keep one intermediate dtype
 between the partial and combine stages. Global counts use the Polars index
 dtype or 64-bit integers.
 
-### Zero rows and zero columns
+#### Zero rows and zero columns
 
 `do_evaluate` must work on 0-row input. Results with zero columns must keep `num_rows`.
 
-## Efficient pylibcudf Use
+### Efficient pylibcudf Use
 
-### Fuse elementwise chains and avoid materializing for a count
+#### Fuse elementwise chains and avoid materializing for a count
 
 - Chains of full-column `plc.binaryop`/`plc.unary` calls can often be one
   `plc.expressions` AST evaluated with `plc.transform.compute_column`.
@@ -528,7 +620,7 @@ expr = Op(ast_op.ADD, Op(ast_op.ABS, Op(ast_op.MUL, Col(0), Col(1))), Col(2))
 out = plc.transform.compute_column(plc.Table([a, b, c]), expr, stream=stream)
 ```
 
-### Do not convert to pyarrow
+#### Do not convert to pyarrow
 
 Do not convert pylibcudf or Polars objects to pyarrow objects, for example
 with a `to_arrow` method.
@@ -541,16 +633,16 @@ col = plc.Column.from_arrow(series.to_arrow(), stream=stream)
 col = plc.Column.from_arrow(series, stream=stream)
 ```
 
-### No per-chunk host round-trips or identity GPU work
+#### No per-chunk host round-trips or identity GPU work
 
 Avoid reading device scalars per chunk, running reductions only to choose a
 branch, and identity work such as identity gathers or rebuilding the same
 `DataFrame`. Hoist values that do not change within a query out of
 per-chunk loops.
 
-## Scans and Parquet
+### Scans and Parquet
 
-### Parquet metadata: fetch once, cache per path
+#### Parquet metadata: fetch once, cache per path
 
 Key footer caches by individual path, not `tuple(paths)`: lowering splits
 scans, so a tuple key misses. Do not read footers inside `IR.do_evaluate`.
@@ -567,9 +659,9 @@ for path, md in zip(ir.paths, metadata, strict=True):
     cache[path] = md
 ```
 
-## Configuration and Engines
+### Configuration and Engines
 
-### Resolve options once, in the config dataclasses
+#### Resolve options once, in the config dataclasses
 
 Resolve defaults, environment variables, and validation in the config
 dataclasses (`StreamingExecutor`, `ParquetOptions`, `StreamingOptions`), so
@@ -592,7 +684,7 @@ class StreamingExecutor:
     )
 ```
 
-### Do not change process-global state
+#### Do not change process-global state
 
 Library and engine code must not set `os.environ`, change third-party
 logger levels, or add global warning filters. Pass explicit parameters to
@@ -604,7 +696,7 @@ os.environ["UCX_TLS"] = "tcp"
 logging.getLogger("distributed").setLevel(logging.ERROR)
 ```
 
-### Keep SPMD, Dask, and Ray engines consistent
+#### Keep SPMD, Dask, and Ray engines consistent
 
 New behavior and options must reach every frontend; put shared logic in
 `StreamingEngine`. Engines must not mutate caller-supplied
@@ -619,7 +711,7 @@ executor_options.pop("cluster")
 executor_options = {k: v for k, v in executor_options.items() if k != "cluster"}
 ```
 
-### Engine lifecycle
+#### Engine lifecycle
 
 - `shutdown()` and `_reset()` are idempotent; methods on an engine that was
   shut down raise a clear `RuntimeError`.
@@ -631,17 +723,17 @@ executor_options = {k: v for k, v in executor_options.items() if k != "cluster"}
 - Dask: `Client.scheduler_info()` needs `n_workers=-1`; by default it
   reports at most 5 workers.
 
-## Dependencies and Polars Versions
+### Dependencies and Polars Versions
 
-### Optional dependencies stay optional
+#### Optional dependencies stay optional
 
-`import cudf_polars` must not import `ray`, `distributed`, `structlog`, or
-other optional packages. Keep `except ImportError` narrow. Tests that fake
+`import cudf_polars` must not import `ray`, `distributed`, or other optional
+packages. Keep `except ImportError` narrow. Tests that fake
 a missing package by changing `sys.modules` must run in a subprocess.
 
-## Testing
+### Testing
 
-### Do not hide row-order differences
+#### Do not hide row-order differences
 
 Do not `.sort()` results, or pass `check_row_order=False`, when Polars
 defines the row order. `assert_frame_equal` ignores sorted flags, so
@@ -656,7 +748,7 @@ assert_gpu_result_equal(q, engine=engine)
 assert got["a"].flags["SORTED_ASC"]
 ```
 
-### Use the shared engine fixtures
+#### Use the shared engine fixtures
 
 - Use `engine` for supported behavior, `streaming_engine` for
   streaming-only behavior, and `in_memory_engine` for translation errors.
@@ -691,7 +783,7 @@ def test_join(engine):
     assert_gpu_result_equal(q, engine=engine)
 ```
 
-### Use `in_memory_engine` for translation assertions
+#### Use `in_memory_engine` for translation assertions
 
 Tests that only check IR translation, such as
 `assert_ir_translation_raises`, must use the `in_memory_engine` fixture.

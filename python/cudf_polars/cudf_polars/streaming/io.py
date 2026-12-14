@@ -910,9 +910,8 @@ def _(
     # This forces downstream global operators to insert the required reduction
     # instead of evaluating chunkwise.
     #
-    # TODO: Remove this workaround once dynamic planning is mandatory. Under
-    # dynamic planning the runtime adapts to the real chunk count, so this
-    # lowering estimate no longer gates correctness.
+    # TODO: Remove this placeholder after the remaining count-dependent
+    # expression lowering and fanout decisions use runtime metadata.
     return ir, {ir: PartitionInfo(count=2)}
 
 

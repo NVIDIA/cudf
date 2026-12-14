@@ -7,6 +7,7 @@ from datetime import date, datetime
 import pytest
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
 from cudf_polars.testing.asserts import (
     assert_gpu_result_equal,
@@ -133,6 +134,9 @@ def test_as_list_rejects_temporal_to_string_coercion(
 def test_as_list_scalar_broadcast(engine: pl.GPUEngine) -> None:
     lf = pl.LazyFrame({"a": [1, 2, 3, 4, 5]})
     assert_gpu_result_equal(lf.select(pl.list(pl.col("a"), pl.lit(9))), engine=engine)
+    query = lf.select(pl.list(pl.lit(9), pl.col("a")).alias("result"))
+    expected = pl.DataFrame({"result": [[9, 1], [9, 2], [9, 3], [9, 4], [9, 5]]})
+    assert_frame_equal(query.collect(engine=engine), expected)
 
 
 @pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
@@ -151,11 +155,13 @@ def test_as_list_reduction_scalar(engine: pl.GPUEngine) -> None:
 
 
 @pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
-def test_as_list_leading_reduction_raises(in_memory_engine: pl.GPUEngine) -> None:
+def test_as_list_leading_reduction_broadcast(engine: pl.GPUEngine) -> None:
     lf = pl.LazyFrame({"a": [1, 2, 3, 4, 5], "b": [10, 20, 30, 40, 50]})
-    query = lf.select(pl.list(pl.col("a").sum(), "b"))
-    with pytest.raises(pl.exceptions.ShapeError):
-        query.collect(engine=in_memory_engine)
+    query = lf.select(pl.list(pl.col("a").sum(), "b").alias("result"))
+    expected = pl.DataFrame(
+        {"result": [[15, 10], [15, 20], [15, 30], [15, 40], [15, 50]]}
+    )
+    assert_frame_equal(query.collect(engine=engine), expected)
 
 
 @pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")

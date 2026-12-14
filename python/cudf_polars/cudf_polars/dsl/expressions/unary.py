@@ -1742,15 +1742,17 @@ class UnaryFunction(Expr):
                 else child
                 for child in children
             ]
-            row_count = children[0].size
-            if any(c.size != 1 and c.size != row_count for c in children[1:]):
+            as_list_non_unit_sizes = {
+                child.size for child in children if child.size != 1
+            }
+            if len(as_list_non_unit_sizes) > 1:
                 raise pl.exceptions.ShapeError(
                     "as_list inputs have incompatible lengths "
                     f"{[c.size for c in children]}"
                 )
             broadcasted = broadcast(
                 *children,
-                target_length=row_count,
+                target_length=next(iter(as_list_non_unit_sizes), None),
                 stream=df.stream,
             )
             row_count = broadcasted[0].size

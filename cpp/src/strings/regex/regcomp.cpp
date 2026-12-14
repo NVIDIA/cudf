@@ -1121,7 +1121,8 @@ class regex_compiler {
   void handle_operator(int token, int subid = 0)
   {
     if (token == RBRA) {
-      CUDF_EXPECTS(--_bracket_count >= 0, "invalid regex pattern: unmatched right parenthesis");
+      --_bracket_count;
+      CUDF_EXPECTS(_bracket_count >= 0, "invalid regex pattern: unmatched right parenthesis");
     }
     if (token == LBRA) {
       _bracket_count++;

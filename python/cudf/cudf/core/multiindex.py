@@ -815,7 +815,7 @@ class MultiIndex(Index):
             isinstance(row, slice) and row == slice(None) for row in row_tuple
         ):
             return ColumnBase.from_range(range(max_length))
-        # The pandas-matching lookup semantics below (cartesian-product of the
+        # The join path's pandas-matching semantics (cartesian-product of the
         # per-level keys, de-duplicated indexer labels, deterministic
         # result ordering, and strict KeyError for missing labels/combinations)
         # are intentionally gated on ``mode.pandas_compatible`` rather than
@@ -830,15 +830,11 @@ class MultiIndex(Index):
         #   * The per-level membership checks add a GPU scan per level, and the
         #     multi-level monotonic check needs a host round-trip
         #     (``to_pandas().apply(tuple, ...)``), on every ``.loc`` call.
-        #   * Classic mode preserves its historical lenient behavior (positional
+        #   * The classic join preserves its historical behavior (positional
         #     zip, no dedup, empty-result instead of KeyError on a missing
         #     combination).
         pandas_compatible = cudf.get_option("mode.pandas_compatible")
-        if (
-            pandas_compatible
-            and type(row_tuple) is tuple
-            and len(row_tuple) <= index.nlevels
-        ):
+        if type(row_tuple) is tuple and len(row_tuple) <= index.nlevels:
             columns = index._columns[: len(row_tuple)]
             if all(
                 not col.has_nulls()

@@ -162,6 +162,15 @@ void cuda_memcpy(host_span<T> dst, device_span<T const> src, cuda::stream_ref st
   cudf::detail::sync_stream(stream);
 }
 
+/**
+ * @brief Synchronizes @p stream during exception unwind, logging any failure without throwing.
+ *
+ * Kept out of line so callers including `cuda_memcpy.hpp` do not pull in `<cudf/logger.hpp>`.
+ * On a failed `cudaStreamSynchronize`, clears the secondary CUDA error via `cudaGetLastError()`
+ * and logs it via `CUDF_LOG_ERROR` without masking the in-flight exception.
+ *
+ * @param stream CUDA stream to synchronize during exception unwind
+ */
 void drain_stream_on_unwind(cuda::stream_ref stream) noexcept;
 
 /**

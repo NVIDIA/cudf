@@ -70,13 +70,15 @@ def test_sample_inputs_cleans_failed_samples(
     sample_channel = utils.ChunkSampler.sample_channel
     error_type = asyncio.CancelledError if failure == "cancellation" else RuntimeError
 
-    async def fail_sampling(self, ch_out):
-        result = await sample_channel(self, ch_out)
+    async def fail_sampling(self, ch_out, *, reservation_context):
+        result = await sample_channel(
+            self, ch_out, reservation_context=reservation_context
+        )
         if self.ch_in is channels[0] and failure != "aggregation":
             raise error_type("injected failure")
         return result
 
-    async def fail_aggregation(*args):
+    async def fail_aggregation(*args, **kwargs):
         raise error_type("injected failure")
 
     monkeypatch.setattr(utils.ChunkSampler, "sample_channel", fail_sampling)
@@ -101,6 +103,8 @@ def test_sample_inputs_cleans_failed_samples(
                     spmd_engine.comm,
                     [utils.ChunkSampler(context, ch, 1024, 1) for ch in channels],
                     0,
+                    reservation_context=None,
+                    channel_reservation_context=None,
                 ),
             )
         )

@@ -10,6 +10,7 @@ from cudf_streaming.channel_metadata import ChannelMetadata
 from cudf_streaming.table_chunk import TableChunk
 from rapidsmpf.streaming.core.actor import define_actor
 
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
 from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
@@ -96,7 +97,14 @@ async def concatenate_actor(
         if need_global_repartition:
             # Close channels on errors before waiting for the collective.
             async with (
-                AllGatherManager(context, comm, collective_id) as allgather,
+                AllGatherManager(
+                    context,
+                    comm,
+                    collective_id,
+                    reservation_context=ir_context.maybe_reservation_context(
+                        ReservationSite.ALLGATHER_PARTITIONS
+                    ),
+                ) as allgather,
                 shutdown_channels_on_error(context, ch_in, ch_out),
             ):
                 with allgather.inserting() as inserter:
@@ -121,14 +129,32 @@ async def concatenate_actor(
                 (merged_chunk,) = chunks
             else:
                 merged_chunk = await concat_batch(
-                    chunks, context, ir.schema, ir_context
+                    chunks,
+                    context,
+                    ir.schema,
+                    ir_context,
+                    site=ReservationSite.CONCATENATE_INPUTS,
                 )
             del chunks
-            await send_chunk(context, ch_out, merged_chunk, 0, tracer=tracer)
+            await send_chunk(
+                context,
+                ch_out,
+                merged_chunk,
+                0,
+                reservation_context=ir_context.channel_reservation_context(),
+                tracer=tracer,
+            )
         elif need_global_repartition:
             # AllGather with no inputs still produces a typed empty table.
             chunk = empty_table_chunk(ir, context, ir_context.get_cuda_stream())
-            await send_chunk(context, ch_out, chunk, 0, tracer=tracer)
+            await send_chunk(
+                context,
+                ch_out,
+                chunk,
+                0,
+                reservation_context=ir_context.channel_reservation_context(),
+                tracer=tracer,
+            )
 
         await ch_out.drain(context)
 

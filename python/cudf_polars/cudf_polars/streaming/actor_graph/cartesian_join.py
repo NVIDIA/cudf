@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from rapidsmpf.streaming.core.actor import define_actor
 
 from cudf_polars.dsl.ir import IR, ConditionalJoin
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
     ir_context_for_node,
@@ -91,6 +92,10 @@ async def cartesian_join_actor(
                         for ch, metadata in zip(chs_in, metadatas, strict=True)
                     ),
                     collective_ids[0],
+                    reservation_context=ir_context.maybe_reservation_context(
+                        ReservationSite.SAMPLE_STATISTICS
+                    ),
+                    channel_reservation_context=ir_context.channel_reservation_context(),
                 )
                 buffers = [sample.local_sample.chunks for sample in samples]
                 # Fewer build rows reduce the Cartesian expansion of each probe.
@@ -104,7 +109,14 @@ async def cartesian_join_actor(
                 context.create_channel() for _ in chs_in
             )
             replay_tasks = [
-                replay_buffered_channel(context, replay, source, buffer, metadata)
+                replay_buffered_channel(
+                    context,
+                    replay,
+                    source,
+                    buffer,
+                    metadata,
+                    reservation_context=ir_context.channel_reservation_context(),
+                )
                 for replay, source, buffer, metadata in zip(
                     replay_channels, chs_in, buffers, metadatas, strict=True
                 )

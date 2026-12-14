@@ -495,9 +495,12 @@ def assert_index_equal(
                 obj=mul_obj,
             )
         return
-    # Preserve the existing materialization errors for out-of-range inputs.
+    # Lazy ranges can be compared without forming device columns. Keep
+    # materialization checks for out-of-range scalars and cached dtypes.
     if not (
         type(left) is type(right) is cudf.RangeIndex
+        and "_column" not in vars(left)
+        and "_column" not in vars(right)
         and len(left) < (1 << 31)
         and all(
             -(1 << 63) <= value < (1 << 63)

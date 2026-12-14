@@ -45,6 +45,16 @@ def test_assert_equal_range_indexes_stay_lazy(check_order):
     assert "_column" not in vars(right)
 
 
+def test_assert_equal_range_indexes_check_cached_dtype():
+    with cudf.option_context("default_integer_bitwidth", 32):
+        left = cudf.RangeIndex(3)
+        _ = left._column
+
+    with cudf.option_context("default_integer_bitwidth", 64):
+        with pytest.raises(AssertionError, match="Dtypes are different"):
+            assert_index_equal(left, cudf.RangeIndex(3), exact=True)
+
+
 @pytest.mark.parametrize("rdata", [3, 4], ids=["same", "different"])
 def test_multiindex_equal(rdata):
     pidx1 = pd.MultiIndex.from_arrays(

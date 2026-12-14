@@ -62,8 +62,7 @@ run_logged_build "${log_dir}/pylibcudf.log" \
   build_conda_package pylibcudf "${python_dir}/pylibcudf" &
 pylibcudf_pid=$!
 
-# Both bindings need pylibcudf and their matching native library. Keep each
-# binding's extra channel local to its subshell so siblings cannot inherit it.
+# The streaming bindings require both pylibcudf and libcudf-streaming.
 publish_cpp_package libcudf-streaming
 wait_for_builds "${pylibcudf_pid}" "${log_dir}/pylibcudf.log"
 RATTLER_CHANNELS=(--channel "${python_dir}/pylibcudf" "${RATTLER_CHANNELS[@]}")
@@ -74,25 +73,16 @@ RATTLER_CHANNELS=(--channel "${python_dir}/pylibcudf" "${RATTLER_CHANNELS[@]}")
 ) &
 streaming_pid=$!
 
-publish_cpp_package libcudf_kafka
-(
-  RATTLER_CHANNELS=(--channel "${channel_dir}/libcudf_kafka" "${RATTLER_CHANNELS[@]}")
-  run_logged_build "${log_dir}/cudf_kafka.log" \
-    build_conda_package cudf_kafka "${python_dir}/cudf_kafka"
-) &
-kafka_pid=$!
-
 # Join every producer before publishing artifacts, including the remaining C++
 # outputs that were not prerequisites for any Python build.
 wait_for_builds \
   "${cpp_pid}" "${log_dir}/cpp.log" \
-  "${streaming_pid}" "${log_dir}/cudf_streaming.log" \
-  "${kafka_pid}" "${log_dir}/cudf_kafka.log"
+  "${streaming_pid}" "${log_dir}/cudf_streaming.log"
 
 # The C++ invocation already has a complete channel; merge the independently
 # produced Python channels to preserve the two downstream artifact contracts.
 collect_conda_packages "${python_channel_dir}" \
-  "${python_dir}/pylibcudf" "${python_dir}/cudf_streaming" "${python_dir}/cudf_kafka"
+  "${python_dir}/pylibcudf" "${python_dir}/cudf_streaming"
 rm -rf "${channel_dir}"
 
 record_package_artifact libcudf "${cpp_dir}" \

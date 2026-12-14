@@ -75,8 +75,8 @@ std::unique_ptr<column> rolling_window(column_view const& input,
 
 /**
  * @copydoc cudf::rolling_window(column_view const& input,
- *                               column_view const& preceding_window,
- *                               column_view const& following_window,
+ *                               column_view const& window_start,
+ *                               column_view const& window_end,
  *                               size_type min_periods,
  *                               rolling_aggregation const& agg,
  *                               cudf::memory_resources mr);
@@ -84,8 +84,8 @@ std::unique_ptr<column> rolling_window(column_view const& input,
  * @param stream CUDA stream to use for device memory operations
  */
 std::unique_ptr<column> rolling_window(column_view const& input,
-                                       column_view const& preceding_window,
-                                       column_view const& following_window,
+                                       column_view const& window_start,
+                                       column_view const& window_end,
                                        size_type min_periods,
                                        rolling_aggregation const& agg,
                                        cuda::stream_ref stream,

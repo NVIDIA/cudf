@@ -719,25 +719,25 @@ std::unique_ptr<table> grouped_range_rolling_window(
  * The window extents are specified in absolute rows that index the @p input column. The
  * number of output rows is therefore given by the number of rows in the window
  * specification, and not the input column. That is, each output row `i` is an aggregation
- * over a window of @p input defined by the half-open interval `[preceding_window[i],
- * following_window[i])`. Thus, it is required that, for all `i`, `0 <=
- * preceding_window[i] <= input.size()` and `0 <= following_window[i] <= input.size()`. If
- * `preceding_window[i] >= following_window[i]` the window is empty (matching SQL semantics for
+ * over a window of @p input defined by the half-open interval `[window_start[i],
+ * window_end[i])`. Thus, it is required that, for all `i`, `0 <=
+ * window_start[i] <= input.size()` and `0 <= window_end[i] <= input.size()`. If
+ * `window_start[i] >= window_end[i]` the window is empty (matching SQL semantics for
  * frames whose start lies after their end).
  *
  * Aggregations that refer to the current row (LEAD, LAG, and ROW_NUMBER) are only defined when
- * there is exactly one window per input row, i.e. `preceding_window.size() == input.size()`.
+ * there is exactly one window per input row, i.e. `window_start.size() == input.size()`.
  *
  * @throws cudf::logic_error if window column type is not INT32
- * @throws cudf::logic_error if `preceding_window` and `following_window` have different sizes
+ * @throws cudf::logic_error if `window_start` and `window_end` have different sizes
  * @throws cudf::logic_error if `agg` is LEAD, LAG, or ROW_NUMBER and
- * `preceding_window.size() != input.size()`
+ * `window_start.size() != input.size()`
  *
  * @param[in] input The input column
- * @param[in] preceding_window A non-nullable column of INT32 absolute row indices.
- *                             `preceding_window[i]` is the (inclusive) start of window `i`.
- * @param[in] following_window A non-nullable column of INT32 absolute row indices.
- *                             `following_window[i]` is the (exclusive) end of window `i`.
+ * @param[in] window_start A non-nullable column of INT32 absolute row indices.
+ *                         `window_start[i]` is the (inclusive) start of window `i`.
+ * @param[in] window_end A non-nullable column of INT32 absolute row indices.
+ *                       `window_end[i]` is the (exclusive) end of window `i`.
  * @param[in] min_periods Minimum number of valid (non-null) observations in window required to
  *                        produce a valid result. If the number of valid observations is less than
  *                        `min_periods`, the result for element `i` is null, except when
@@ -749,13 +749,13 @@ std::unique_ptr<table> grouped_range_rolling_window(
  * @param[in] stream CUDA stream used for device memory operations and kernel launches
  * @param[in] mr Device memory resource used to allocate the returned column's device memory
  *
- * @returns   A nullable output column with `preceding_window.size()` rows containing the rolling
+ * @returns   A nullable output column with `window_start.size()` rows containing the rolling
  *            window results
  */
 std::unique_ptr<column> rolling_window(
   column_view const& input,
-  column_view const& preceding_window,
-  column_view const& following_window,
+  column_view const& window_start,
+  column_view const& window_end,
   size_type min_periods,
   rolling_aggregation const& agg,
   cuda::stream_ref stream   = cudf::get_default_stream(),

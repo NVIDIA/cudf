@@ -11,15 +11,17 @@ from typing import TYPE_CHECKING, Any
 from rapidsmpf.streaming.core.leaf_actor import pull_from_channel
 
 from cudf_polars.dsl.ir import IR
-from cudf_polars.dsl.traversal import CachingVisitor, collect_refcount, post_traversal
-from cudf_polars.streaming.actor_graph.dispatch import (
-    FanoutInfo,
-    generate_ir_sub_network,
+from cudf_polars.dsl.traversal import (
+    CachingVisitor,
+    collect_refcount,
+    reverse_post_traversal,
 )
+from cudf_polars.streaming.actor_graph.dispatch import FanoutInfo
 from cudf_polars.streaming.actor_graph.nodes import (
     generate_ir_sub_network_wrapper,
     metadata_drain_node,
 )
+from cudf_polars.streaming.io import StreamingSink
 from cudf_polars.streaming.partitioning_requests import collect_partitioning_requests
 from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.utils.config import SPMDContext
@@ -45,6 +47,11 @@ if TYPE_CHECKING:
     from cudf_polars.streaming.base import PartitionInfo, StatsCollector
     from cudf_polars.streaming.parallel import ConfigOptions
     from cudf_polars.utils.config import StreamingExecutor
+
+
+# After the metadata exchange, these operations consume all their input
+# without requiring their output data to be consumed. Subclasses must opt in.
+RELIABLE_DRAIN_TYPES = frozenset({Repartition, StreamingSink})
 
 
 def evaluate_logical_plan(
@@ -143,21 +150,17 @@ def determine_fanout_nodes(ir: IR) -> dict[IR, FanoutInfo]:
     """
     Use bounded fanout only when every branch can drain independently.
 
-    Generic unary actors process one chunk at a time. Every downstream path
-    must reach Repartition before an unknown or multi-input actor.
+    Every downstream path must reach a reliable drainer before a multi-input
+    actor or the root output. Unary actors propagate downstream requirements
+    without introducing a new requirement of their own.
     """
     unbounded = {ir}
-    default_handler = generate_ir_sub_network.dispatch(IR)
     # Visit every consumer before its producer, including shared subgraphs.
-    for node in reversed(list(post_traversal([ir]))):
-        if type(node) is Repartition:
+    for node in reverse_post_traversal([ir]):
+        if type(node) in RELIABLE_DRAIN_TYPES:
             # This actor drains input even while its output remains unread.
             continue
-        if (
-            node in unbounded
-            or len(node.children) != 1
-            or generate_ir_sub_network.dispatch(type(node)) is not default_handler
-        ):
+        if node in unbounded or len(node.children) != 1:
             unbounded.update(node.children)
     return {
         node: FanoutInfo(count, node in unbounded)

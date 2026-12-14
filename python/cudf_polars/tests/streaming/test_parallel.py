@@ -12,11 +12,12 @@ from polars import GPUEngine
 from polars.testing import assert_frame_equal
 
 from cudf_polars import Translator
-from cudf_polars.dsl.ir import Cache, Empty, HConcat, Join, Projection
+from cudf_polars.dsl.ir import Cache, Empty, GroupBy, HConcat, Join, Projection, Sink
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.streaming.actor_graph.core import determine_fanout_nodes
 from cudf_polars.streaming.base import StatsCollector
+from cudf_polars.streaming.io import StreamingSink
 from cudf_polars.streaming.parallel import lower_ir_graph, optimize_with_stats
 from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.shuffle import Shuffle
@@ -76,7 +77,17 @@ def test_fallback_on_concat_zlice(spmd_engine_factory) -> None:
 
 
 @pytest.mark.parametrize(
-    "kind", ["drained", "undrained", "custom", "rejoin", "nested", "duplicate"]
+    "kind",
+    [
+        "drained",
+        "undrained",
+        "custom",
+        "groupby",
+        "groupby_undrained",
+        "rejoin",
+        "nested",
+        "duplicate",
+    ],
 )
 def test_fanout_requires_independent_drains(kind):
     source = Empty({})
@@ -86,9 +97,12 @@ def test_fanout_requires_independent_drains(kind):
     flags = False, True, True
     if kind == "custom":
         peer = Shuffle({}, (), peer)
+    if kind in {"groupby", "groupby_undrained"}:
+        maintain_order = False
+        peer = GroupBy({}, (), (), maintain_order, None, peer)
     if kind == "nested":
         peer = HConcat({}, *flags, Repartition({}, peer), Shuffle({}, (), peer))
-    if kind != "undrained":
+    if kind not in {"undrained", "groupby_undrained"}:
         peer = Repartition({}, peer)
     root = HConcat({}, *flags, left, peer)
     if kind == "rejoin":
@@ -97,9 +111,33 @@ def test_fanout_requires_independent_drains(kind):
         root = HConcat({}, *flags, shared, shared)
 
     fanout = determine_fanout_nodes(root)
-    assert fanout[shared].unbounded == (kind != "drained")
+    assert fanout[shared].unbounded == (kind not in {"drained", "custom", "groupby"})
     assert fanout[shared].num_consumers == 2
     assert source not in fanout
+
+
+@pytest.mark.parametrize("sink_on_left", [False, True])
+def test_fanout_streaming_sink_drains_independently(tmp_path, sink_on_left):
+    shared = Projection({}, Empty({}))
+    sink = Sink(
+        {},
+        "Parquet",
+        str(tmp_path / "result.parquet"),
+        ConfigOptions({}).parquet_options,
+        {"compression": "Uncompressed"},
+        None,
+        shared,
+    )
+    sink_to_directory = False
+    drained = StreamingSink({}, sink, sink_to_directory, shared)
+    peer = Repartition({}, shared)
+    children = (drained, peer) if sink_on_left else (peer, drained)
+    flags = False, True, True
+    root = HConcat({}, *flags, *children)
+
+    fanout = determine_fanout_nodes(root)
+    assert not fanout[shared].unbounded
+    assert fanout[shared].num_consumers == 2
 
 
 # ---------------------------------------------------------------------------

@@ -837,7 +837,7 @@ class MultiIndex(Index):
         if (
             pandas_compatible
             and type(row_tuple) is tuple
-            and 0 < len(row_tuple) <= index.nlevels
+            and len(row_tuple) <= index.nlevels
         ):
             columns = index._columns[: len(row_tuple)]
             if all(

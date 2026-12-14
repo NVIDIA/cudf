@@ -289,16 +289,6 @@ def test_multiindex_loc_primitive_labels(missing_code):
             gdf.loc[(300,), :]
 
 
-def test_multiindex_loc_primitive_slice_bounds():
-    index = pd.MultiIndex.from_tuples([(1, "a"), (2, "b"), (2, "b")])
-    pdf = pd.DataFrame({"value": range(len(index))}, index=index)
-    gdf = cudf.from_pandas(pdf)
-    bounds = slice((1, "a"), (2, "b"))
-
-    with cudf.option_context("mode.pandas_compatible", True):
-        assert_eq(pdf.loc[bounds], gdf.loc[bounds])
-
-
 @pytest.mark.parametrize("second_val", [[0, 1], [1, 0]])
 def test_multiindex_compatible_ordering(second_val):
     indexer = (([1, 1], second_val), slice(None))
@@ -321,9 +311,11 @@ def test_multiindex_compatible_ordering(second_val):
         slice(None),
     ],
 )
-def test_multiindex_loc_slice(multiindex_loc_frames, arg):
+@pytest.mark.parametrize("pandas_compatible", [False, True])
+def test_multiindex_loc_slice(multiindex_loc_frames, arg, pandas_compatible):
     pdf, gdf = multiindex_loc_frames
-    assert_eq(pdf.loc[arg], gdf.loc[arg])
+    with cudf.option_context("mode.pandas_compatible", pandas_compatible):
+        assert_eq(pdf.loc[arg], gdf.loc[arg])
 
 
 def test_multiindex_loc_errors(multiindex_loc_frames):

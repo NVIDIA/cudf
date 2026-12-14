@@ -2998,6 +2998,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         **kwargs: Any,
     ) -> ScalarLike:
         """Private method for reduction operations. Called by mixin-generated methods."""
+
         if not isinstance(skipna, bool):
             raise ValueError(
                 f"For argument 'skipna' expected type bool, got {type(skipna).__name__}."

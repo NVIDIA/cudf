@@ -71,7 +71,7 @@ def test_assert_frame_equal_mixed_data_with_approximate_floats(
     left = cudf.DataFrame(
         {"a": [0.1 + 0.2, 0.4], "b": [1, 2], "c": ["same", None]}
     )
-    right = cudf.DataFrame({"a": [0.3, 0.4], "b": [1, 2], "c": ["same", None]})
+    right = left.assign(a=[0.3, 0.4])
 
     assert_frame_equal(left, right, check_exact=False)
     right["c"] = mismatched_strings
@@ -90,7 +90,7 @@ def test_assert_frame_equal_distinguishes_valid_nan_from_null():
         {"a": cudf.Series([None, 1.0], dtype="float64"), "b": [1.0, 2.0]}
     )
 
-    assert_frame_equal(left, left, check_exact=False)
+    assert_frame_equal(left, left.copy(), check_exact=False)
     with pytest.raises(AssertionError, match='Column name="a"'):
         assert_frame_equal(left, right, check_exact=False)
 

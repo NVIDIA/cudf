@@ -309,12 +309,10 @@ def assert_column_equal(
     ):
         if type(left) is type(right) and left.dtype == right.dtype:
             dtype = left.dtype
-            if (
-                isinstance(dtype, np.dtype)
-                and dtype.kind in "biuf"
-                and left.size == right.size
+            if left.size == right.size and (
+                type(left) is StringColumn
+                or (isinstance(dtype, np.dtype) and dtype.kind in "biuf")
             ):
-                # Exact equality also satisfies the approximate comparison.
                 if dtype.kind == "f" and not check_exact:
                     with access_columns(
                         left, right, mode="read", scope="internal"
@@ -327,8 +325,6 @@ def assert_column_equal(
                     equal = left.equals(right)
                 if equal:
                     return
-            elif type(left) is StringColumn and left.equals(right):
-                return
 
         try:
             # nulls must be in the same places for all dtypes
@@ -807,18 +803,14 @@ def assert_frame_equal(
         obj=f"{obj}.columns",
     )
 
-    left_columns = left._columns
-    compared = set()
-    if len(left_columns) > 1 and not check_datetimelike_compat:
+    compared = ()
+    if len(left._column_names) > 1:
         # Approximate axis equality can accept reordered numeric labels.
-        eligible = [
-            (i, lcol, rcol)
-            for i, (name, lcol) in enumerate(
-                zip(left._column_names, left_columns, strict=True)
-            )
+        eligible = {
+            name: (lcol, rcol)
+            for name, lcol in left._column_labels_and_values
             if (
                 type(lcol) is StringColumn
-                # Approximate floats already have a per-column equality shortcut.
                 or (
                     isinstance(lcol.dtype, np.dtype)
                     and lcol.dtype.kind in "biu"
@@ -826,10 +818,10 @@ def assert_frame_equal(
             )
             and type(rcol := right._data.get(name)) is type(lcol)
             and lcol.dtype == rcol.dtype
-        ]
+        }
         if len(eligible) > 1:
-            positions, lcols, rcols = zip(*eligible, strict=True)
-            boundary = len(positions)
+            lcols, rcols = zip(*eligible.values(), strict=True)
+            boundary = len(lcols)
             with access_columns(
                 *lcols, *rcols, mode="read", scope="internal"
             ) as columns:
@@ -837,13 +829,10 @@ def assert_frame_equal(
                     plc.Table([col.plc_column for col in columns[:boundary]]),
                     plc.Table([col.plc_column for col in columns[boundary:]]),
                 ):
-                    # Keep the regular assertion order if comparison fails.
-                    if boundary == len(left_columns):
-                        return
-                    compared.update(positions)
+                    compared = eligible.keys()
 
-    for i, col in enumerate(left._column_names):
-        if i in compared:
+    for col in left._column_names:
+        if col in compared:
             continue
         assert_column_equal(
             left._data[col],

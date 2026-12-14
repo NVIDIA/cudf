@@ -304,7 +304,6 @@ def _ExcelWriter__init__(self, *args, **kwargs):
 
 def _groupby_fast_rejection(*args, **kwargs):
     # cuDF rejects literal observed=False before inspecting the data.
-    # Other values keep the normal dispatch and argument handling.
     if kwargs.get("observed") is False:
         return "observed parameter is not yet implemented"
     return None

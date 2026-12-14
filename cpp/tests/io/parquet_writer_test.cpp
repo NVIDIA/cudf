@@ -24,6 +24,7 @@
 #include <cudf/io/parquet_metadata.hpp>
 #include <cudf/io/parquet_schema.hpp>
 #include <cudf/io/types.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -46,6 +47,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 using cudf::test::iterators::no_nulls;
 
@@ -1555,16 +1557,14 @@ TEST_F(ParquetWriterTest, VariableBitWidthDictEncoding)
   }
 }
 
-// The dictionary index page size bound must cover the padding of the last bit-packed run
 TEST_F(ParquetWriterTest, DictionaryPageSizeBound)
 {
+  // The dictionary index page size bound must cover the padding of the last bit-packed run
+
   constexpr int page_size = 20'000;
 
-  struct test_case {
-    int bit_width;
-    std::vector<int> tail;  // Rows in the last page. Values are indices past the base values
-    bool nullable;
-  };
+  // Bit width, rows in the last page as indices past the base values, and nullability
+  using test_case = std::tuple<int, std::vector<int>, bool>;
   // The tail holds fresh values so that the last page is the only one at the full bit width. The
   // second case ends in repeat runs of 2 values (13 is the smallest width where they are used)
   // before the final bit-packed run.
@@ -1614,14 +1614,15 @@ TEST_F(ParquetWriterTest, DictionaryPageSizeBound)
     if (!nullable) { EXPECT_EQ(read_dict_bits(datasource, oi.page_locations.back()), bit_width); }
 
     auto const result = cudf::io::read_parquet(
-      cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath}));
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info{datasource.get()}));
     CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
   }
 }
 
-// The def level page size bound must cover the padding of the last bit-packed run
 TEST_F(ParquetWriterTest, DefinitionLevelPageSizeBound)
 {
+  // The def level page size bound must cover the padding of the last bit-packed run
+
   constexpr int num_rows = 9;
   constexpr int depth    = 31;  // Max def level 32, so levels take 6 bits
 
@@ -1633,8 +1634,10 @@ TEST_F(ParquetWriterTest, DefinitionLevelPageSizeBound)
   for (int i = 0; i < depth; ++i) {
     std::vector<std::unique_ptr<cudf::column>> children;
     children.push_back(std::move(col));
-    col = cudf::test::structs_column_wrapper(std::move(children), std::vector<bool>(num_rows, true))
-            .release();
+    col = cudf::make_structs_column(num_rows,
+                                    std::move(children),
+                                    0,
+                                    cudf::create_null_mask(num_rows, cudf::mask_state::ALL_VALID));
   }
   auto const expected = table_view{{col->view()}};
 

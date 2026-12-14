@@ -44,6 +44,11 @@ def test_unspecified_repr() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_fields_are_keyword_only() -> None:
+    with pytest.raises(TypeError, match="positional argument"):
+        StreamingOptions(4)  # type: ignore[call-arg]
+
+
 def test_all_fields_unspecified_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     # Clear all env vars that StreamingOptions reads so every field stays UNSPECIFIED.
     for key in list(os.environ):
@@ -177,6 +182,7 @@ def test_rapidsmpf_options_serialized() -> None:
         log="DEBUG",
         pinned_max_pool_size="4GiB",
         experimental_unbounded_file_read_cache="host",
+        max_reservation_events=123,
     )
     strings = opts.to_rapidsmpf_options().get_strings()
     assert strings["statistics"] == "True"
@@ -186,6 +192,7 @@ def test_rapidsmpf_options_serialized() -> None:
     assert strings["log"] == "DEBUG"
     assert strings["pinned_max_pool_size"] == "4GiB"
     assert strings["experimental_unbounded_file_read_cache"] == "host"
+    assert strings["max_reservation_events"] == "123"
 
 
 def test_rapidsmpf_options_unspecified_fields_absent() -> None:
@@ -214,6 +221,27 @@ def test_rapidsmpf_options_explicit_overrides_env_var(
 def test_rapidsmpf_options_env_var_absent(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("RAPIDSMPF_LOG", raising=False)
     assert "log" not in StreamingOptions().to_rapidsmpf_options().get_strings()
+
+
+def test_max_reservation_events_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RAPIDSMPF_MAX_RESERVATION_EVENTS", "456")
+    options = StreamingOptions()
+
+    assert options.max_reservation_events == 456
+    assert (
+        options.to_rapidsmpf_options().get_strings()["max_reservation_events"] == "456"
+    )
+
+
+def test_max_reservation_events_cli() -> None:
+    parser = argparse.ArgumentParser()
+    StreamingOptions._add_cli_args(parser)
+
+    options = StreamingOptions._from_argparse(
+        parser.parse_args(["--max-reservation-events", "789"])
+    )
+
+    assert options.max_reservation_events == 789
 
 
 def test_ucxx_progress_mode_picks_up_env_var(
@@ -552,6 +580,48 @@ def test_rapidsmpf_options_spill_host_limit_cli() -> None:
         parser.parse_args(["--spill-host-limit", "64GiB"])
     )
     assert opts.spill_host_limit == "64GiB"
+
+
+def test_rapidsmpf_options_memory_reserve_spill_on_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT", raising=False)
+    opts = StreamingOptions(memory_reserve_spill_on_timeout=True)
+    strings = opts.to_rapidsmpf_options().get_strings()
+    assert strings["memory_reserve_spill_on_timeout"] == "True"
+    assert (
+        "memory_reserve_spill_on_timeout"
+        not in StreamingOptions().to_rapidsmpf_options().get_strings()
+    )
+
+
+@pytest.mark.parametrize(
+    "value,expected", [("true", True), ("1", True), ("false", False)]
+)
+def test_rapidsmpf_options_memory_reserve_spill_on_timeout_env(
+    monkeypatch: pytest.MonkeyPatch, value: str, *, expected: bool
+) -> None:
+    monkeypatch.setenv("RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT", value)
+    opts = StreamingOptions()
+    assert opts.memory_reserve_spill_on_timeout is expected
+    strings = opts.to_rapidsmpf_options().get_strings()
+    assert strings["memory_reserve_spill_on_timeout"] == str(expected)
+
+
+@pytest.mark.parametrize(
+    "flag,expected",
+    [
+        ("--memory-reserve-spill-on-timeout", True),
+        ("--no-memory-reserve-spill-on-timeout", False),
+    ],
+)
+def test_rapidsmpf_options_memory_reserve_spill_on_timeout_cli(
+    flag: str, *, expected: bool
+) -> None:
+    parser = argparse.ArgumentParser()
+    StreamingOptions._add_cli_args(parser)
+    opts = StreamingOptions._from_argparse(parser.parse_args([flag]))
+    assert opts.memory_reserve_spill_on_timeout is expected
 
 
 @pytest.mark.parametrize("value", ["0", "false", "1", "true", "unused"])

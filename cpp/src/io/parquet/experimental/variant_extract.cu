@@ -14,6 +14,7 @@
 #include <cudf/detail/offsets_iterator_factory.cuh>
 #include <cudf/detail/sizes_to_offsets_iterator.cuh>
 #include <cudf/detail/utilities/batched_memcpy.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
@@ -33,8 +34,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cub/block/block_reduce.cuh>
 #include <cuda/atomic>
@@ -546,31 +545,23 @@ template <typename T>
 concept variant_timestamp =
   cuda::std::same_as<T, cudf::timestamp_us> || cuda::std::same_as<T, cudf::timestamp_ns>;
 
-// The fixed-width primitive types (signed integers, floats, timestamps) a VARIANT value can be
-// decoded into.
+// The fixed-width primitive types (floats, timestamps) a VARIANT value decodes into only from their
+// own encoding.
 template <typename T>
-concept variant_fixed_width =
-  variant_int<T> || cuda::std::floating_point<T> || variant_timestamp<T>;
+concept variant_fixed_width = cuda::std::floating_point<T> || variant_timestamp<T>;
 
-// The output types a VARIANT value can be cast to: the fixed-width signed integers, floats,
-// timestamps, decimals, bool, and strings.
+// The output types a VARIANT value can be cast to: the signed integers, floats, timestamps,
+// decimals, bool, and strings.
 template <typename T>
-concept variant_castable = variant_fixed_width<T> || cudf::concepts::fixed_point<T> ||
-                           cudf::concepts::boolean<T> || cudf::concepts::string_view<T>;
+concept variant_castable =
+  variant_int<T> || variant_fixed_width<T> || cudf::concepts::fixed_point<T> ||
+  cudf::concepts::boolean<T> || cudf::concepts::string_view<T>;
 
 // Whether a VARIANT primitive type header encodes `T`.
 template <variant_fixed_width T>
 __device__ constexpr bool matches_primitive_type(primitive_type ptype)
 {
-  if constexpr (cuda::std::is_same_v<T, int8_t>) {
-    return ptype == primitive_type::INT8;
-  } else if constexpr (cuda::std::is_same_v<T, int16_t>) {
-    return ptype == primitive_type::INT16;
-  } else if constexpr (cuda::std::is_same_v<T, int32_t>) {
-    return ptype == primitive_type::INT32;
-  } else if constexpr (cuda::std::is_same_v<T, int64_t>) {
-    return ptype == primitive_type::INT64;
-  } else if constexpr (cuda::std::is_same_v<T, float>) {
+  if constexpr (cuda::std::is_same_v<T, float>) {
     return ptype == primitive_type::FLOAT32;
   } else if constexpr (cuda::std::is_same_v<T, double>) {
     return ptype == primitive_type::FLOAT64;
@@ -912,6 +903,75 @@ __device__ cuda::std::pair<Rep, op_status> decode_decimal(device_span<uint8_t co
   return {static_cast<Rep>(rescaled), op_status::SUCCESS};
 }
 
+__device__ int constexpr variant_integer_width(primitive_type ptype)
+{
+  switch (ptype) {
+    case primitive_type::INT8: return 1;
+    case primitive_type::INT16: return 2;
+    case primitive_type::INT32: return 4;
+    case primitive_type::INT64: return 8;
+    default: return 0;
+  }
+}
+
+/**
+ * @brief Decode a single VARIANT integer value blob of any encoded width into `T`.
+ *
+ * The value is sign-extended; a value outside the range of `T` fails with `OVERFLOW`.
+ *
+ * @return The decoded value, valid only when the returned status is `SUCCESS`
+ */
+template <variant_int T>
+__device__ cuda::std::pair<T, op_status> decode_integer(device_span<uint8_t const> enc)
+{
+  auto const fail = [](op_status status) { return cuda::std::pair<T, op_status>{T{}, status}; };
+
+  if (enc.empty()) { return fail(op_status::MALFORMED_VARIANT); }
+  if (is_variant_null(enc)) { return fail(op_status::VARIANT_NULL); }
+  if (decode_basic_type(enc[0]) != basic_type::PRIMITIVE) { return fail(op_status::TYPE_MISMATCH); }
+
+  auto const ptype = static_cast<primitive_type>(variant_value_header(enc[0]));
+  auto const width = variant_integer_width(ptype);
+  if (width == 0) {
+    return fail(is_recognized_primitive_type(ptype) ? op_status::TYPE_MISMATCH
+                                                    : op_status::MALFORMED_VARIANT);
+  }
+  if (cuda::std::cmp_less(enc.size(), variant_header_bytes + width)) {
+    return fail(op_status::MALFORMED_VARIANT);
+  }
+
+  auto const* data = enc.data() + variant_header_bytes;
+  auto const value = [&]() -> int64_t {
+    switch (width) {
+      case 1: return cudf::io::unaligned_load<int8_t>(data);
+      case 2: return cudf::io::unaligned_load<int16_t>(data);
+      case 4: return cudf::io::unaligned_load<int32_t>(data);
+      case 8: return cudf::io::unaligned_load<int64_t>(data);
+      default: return 0;  // should be unreachable
+    }
+  }();
+  if (!cuda::std::in_range<T>(value)) { return fail(op_status::OVERFLOW); }
+  return {static_cast<T>(value), op_status::SUCCESS};
+}
+
+template <typename Rep>
+struct decimal_decoder {
+  int desired_scale;
+
+  __device__ cuda::std::pair<Rep, op_status> operator()(device_span<uint8_t const> enc) const
+  {
+    return decode_decimal<Rep>(enc, desired_scale);
+  }
+};
+
+template <variant_int T>
+struct integer_decoder {
+  __device__ cuda::std::pair<T, op_status> operator()(device_span<uint8_t const> enc) const
+  {
+    return decode_integer<T>(enc);
+  }
+};
+
 /**
  * @brief Decides whether a row should be decoded, shared by every cast path.
  *
@@ -1175,10 +1235,9 @@ void count_valid_rows(device_span<bitmask_type* const> d_null_masks,
  * @brief Per-row kernel: decode each VARIANT value blob into a fixed-width primitive of type `T`.
  *
  * Writes the decoded value to `d_output[row]` for non-null rows whose blob is a variant primitive
- * whose physical type id matches `T` exactly (e.g. an int16 value does not decode into an int32
- * output, and a float32 value does not decode into a float64 output; there is no widening). Rows
- * that are null, or whose value is not an exact-width match for `T`, are marked null in
- * `d_null_mask` with an output of 0.
+ * whose physical type id matches `T` exactly (e.g. a float32 value does not decode into a float64
+ * output; there is no widening). Rows that are null, or whose value is not an exact-width match for
+ * `T`, are marked null in `d_null_mask` with an output of 0.
  */
 // `d_status`, when present, is an in-out buffer: it is read as incoming status from a prior
 // `get_variant_field` call (rows already marked non-success are propagated without decoding), then
@@ -1215,15 +1274,14 @@ CUDF_KERNEL __launch_bounds__(block_size) void cast_variant_primitive_kernel(
 }
 
 /**
- * @brief Per-row kernel: decode each VARIANT decimal value blob into a fixed-point representation
- * of type `Rep`, rescaled to `desired_scale`. Same null and status protocol as
- * `cast_variant_primitive_kernel`.
+ * @brief Per-row kernel: decode each VARIANT value blob into `T` with `decode`, which returns the
+ * value and its status. Same null and status protocol as `cast_variant_primitive_kernel`.
  */
-template <typename Rep>
-CUDF_KERNEL __launch_bounds__(block_size) void cast_variant_decimal_kernel(
+template <typename T, typename Decoder>
+CUDF_KERNEL __launch_bounds__(block_size) void cast_variant_decode_kernel(
   cudf::lists_column_device_view values,
-  device_span<Rep> d_output,
-  int desired_scale,
+  device_span<T> d_output,
+  Decoder decode,
   bitmask_type* d_null_mask,
   op_status* d_status)  // nullptr when no status was requested
 {
@@ -1233,15 +1291,15 @@ CUDF_KERNEL __launch_bounds__(block_size) void cast_variant_decimal_kernel(
 
   for (auto row = tid; row < num_rows; row += stride) {
     if (!should_decode_row(row, d_null_mask, d_status)) {
-      d_output[row] = Rep{};
+      d_output[row] = T{};
       continue;
     }
 
-    auto const [value, status] = decode_decimal<Rep>(list_row_span(values, row), desired_scale);
+    auto const [value, status] = decode(list_row_span(values, row));
     if (status == op_status::SUCCESS) {
       d_output[row] = value;
     } else {
-      d_output[row] = Rep{};
+      d_output[row] = T{};
       cudf::clear_bit(d_null_mask, row);
     }
     if (d_status != nullptr) { d_status[row] = status; }
@@ -1472,15 +1530,28 @@ struct cast_variant_fn {
                                     null_count);
   }
 
+  template <variant_int T>
+  std::unique_ptr<column> operator()()
+  {
+    return decode<T>(integer_decoder<T>{});
+  }
+
   template <cudf::concepts::fixed_point T>
   std::unique_ptr<column> operator()()
   {
     using Rep = typename T::rep;
+    return decode<Rep>(decimal_decoder<Rep>{desired_type.scale()});
+  }
+
+  // Decodes every row into a `Rep` column of `desired_type` with `decoder`
+  template <typename Rep, typename Decoder>
+  std::unique_ptr<column> decode(Decoder decoder)
+  {
     cuda::device_buffer<Rep> data(stream, mr.get_output_mr(), num_rows, cuda::no_init);
     auto const grid              = cudf::detail::grid_1d{num_rows, block_size};
     device_span<Rep> const d_out = data;
-    cast_variant_decimal_kernel<Rep><<<grid.num_blocks, block_size, 0, stream.get()>>>(
-      values, d_out, desired_type.scale(), d_null_mask, d_status);
+    cast_variant_decode_kernel<Rep><<<grid.num_blocks, block_size, 0, stream.get()>>>(
+      values, d_out, decoder, d_null_mask, d_status);
     CUDF_CUDA_TRY(cudaGetLastError());
 
     auto const null_count =
@@ -1502,7 +1573,7 @@ struct cast_variant_fn {
     auto* dp_s = d_status;
 
     thrust::for_each(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      cudf::detail::exec_policy_nosync(stream, mr),
       cuda::counting_iterator<size_type>(0),
       cuda::counting_iterator<size_type>(num_rows),
       [vals = this->values, d_out = data.data(), dnm = this->d_null_mask, dp_s] __device__(
@@ -1857,7 +1928,7 @@ std::unique_ptr<table> get_variant_fields(column_view const& variant_column,
       cudf::detail::make_sizes_to_offsets_iterator(offsets_ptrs[path_idx],
                                                    offsets_ptrs[path_idx] + num_rows + 1,
                                                    d_byte_totals.data() + path_idx);
-    thrust::exclusive_scan(rmm::exec_policy_nosync(stream, temp_mr),
+    thrust::exclusive_scan(cudf::detail::exec_policy_nosync(stream, resources),
                            path_sizes,
                            path_sizes + num_rows + 1,
                            offsets_out,
@@ -2010,7 +2081,7 @@ std::unique_ptr<table> extract_variant_fields(column_view const& variant_column,
                                   desired_types[path_idx],
                                   want_status ? std::optional{statuses[path_idx]} : std::nullopt,
                                   stream,
-                                  resources.get_output_mr()));
+                                  resources));
   }
   return std::make_unique<table>(std::move(output));
 }
@@ -2035,7 +2106,7 @@ std::unique_ptr<column> get_variant_type_id(column_view const& values,
     stream, mr.get_output_mr(), static_cast<std::size_t>(num_rows), cuda::no_init};
 
   thrust::transform(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    cudf::detail::exec_policy_nosync(stream, mr),
     cuda::counting_iterator<size_type>(0),
     cuda::counting_iterator<size_type>(num_rows),
     data.data(),
@@ -2095,7 +2166,7 @@ std::unique_ptr<column> extract_variant_field(column_view const& variant_column,
                                               cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  auto const temp_mr = cudf::get_current_device_resource_ref();
+  auto const temp_mr = mr.as_temporary();
 
   if (status.has_value()) {
     // `status` is filled by `get_variant_field`, then read back by `cast_variant` as incoming

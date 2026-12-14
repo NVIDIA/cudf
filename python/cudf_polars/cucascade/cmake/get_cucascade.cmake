@@ -21,13 +21,10 @@ function(find_and_configure_cucascade)
     cuCascade
     VERSION
     0.1.0
-    # While NVIDIA/cuCascade#231 is open its commits are on a fork, which a plain clone can fetch (a
-    # clone of NVIDIA/cuCascade does not include pull request refs). Once it is merged, use
-    # https://github.com/NVIDIA/cuCascade.git and the merge commit.
     GIT_REPOSITORY
-    https://github.com/Matt711/cuCascade.git
+    https://github.com/NVIDIA/cuCascade.git
     GIT_TAG
-    7d508889e84256dd217656a7519445af5e6ff924
+    255353311199e899b82bcf5e306488b52bfd44fa
     GIT_SHALLOW
     FALSE
     OPTIONS

@@ -498,9 +498,6 @@ class ScanTask(IR):
         return (
             type(self),
             tuple(self.schema.items()),
-            # The base scan node itself, not its hashable: Node digests are cached,
-            # so the base scan's payload (every path of the query) is hashed once
-            # instead of once per scan task.
             self.base_scan,
             tuple(self.paths),
             self.split_index,
@@ -593,9 +590,6 @@ class ParquetScanTask(ScanTask):
         return (
             type(self),
             tuple(self.schema.items()),
-            # The base scan node itself, not its hashable: Node digests are cached,
-            # so the base scan's payload (every path of the query) is hashed once
-            # instead of once per scan task.
             self.base_scan,
             tuple(self.paths),
             self.split_index,
@@ -996,7 +990,7 @@ class StreamingScan(IR):
     def get_hashable(self) -> Hashable:
         """Hashable representation of the node."""
         # We don't need to include base_scan / schema, since it's in all the scan tasks.
-        return (type(self), *tuple(task.get_hashable() for task in self.tasks))
+        return (type(self), *self.tasks)
 
     @classmethod
     def do_evaluate(

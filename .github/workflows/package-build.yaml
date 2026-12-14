@@ -67,6 +67,7 @@ jobs:
       matrix: ${{ fromJSON(needs.compute-matrix.outputs.matrix) }}
     runs-on: linux-${{ matrix.ARCH }}-${{ inputs.node_type }}
     env:
+      GH_TOKEN: ${{ github.token }}
       RAPIDS_ARTIFACTS_DIR: ${{ github.workspace }}/artifacts
     container:
       image: rapidsai/ci-${{ inputs.package-format }}:27.02-cuda${{ matrix.CUDA_VER }}-${{ matrix.LINUX_VER }}-py${{ matrix.PY_VER }}
@@ -85,6 +86,9 @@ jobs:
           ref: ${{ inputs.sha }}
           fetch-depth: 0
           persist-credentials: false
+      # Build-time dependency clones need authentication outside the checkout.
+      - name: Configure GitHub Git authentication
+        run: gh auth setup-git --hostname github.com
       - name: Standardize repository information
         uses: rapidsai/shared-actions/rapids-github-info@main
         with:
@@ -122,7 +126,6 @@ jobs:
           ulimit -n "$(ulimit -Hn)"
           source "${INPUTS_SCRIPT}"
         env:
-          GH_TOKEN: ${{ github.token }}
           INPUTS_SCRIPT: ${{ inputs.script || format('ci/build_{0}{1}.sh', inputs.package-format, inputs.pure-package && '_noarch' || '') }}
           # Match the shared Conda jobs until sharded repodata is reliable in CI.
           CONDA_PLUGINS_USE_SHARDED_REPODATA: false

@@ -48,8 +48,8 @@ endif()
 #
 # **Guidelines:**
 #
-# * Tests using <=1 GB: Use default (no GPUS/PERCENT parameters, defaults to 7%)
-# * Tests using >1 GB: Mark as "GPUS 1 PERCENT 100" to reserve the entire GPU
+# * Tests using <=1 GB: Use default (7%)
+# * Tests using >1 GB: Add the test to `_cudf_full_gpu_tests` to reserve the entire GPU
 #
 # Marking large tests with PERCENT 100 prevents memory oversubscription and ensures only one large
 # test runs at a time, while smaller tests can still run in parallel.

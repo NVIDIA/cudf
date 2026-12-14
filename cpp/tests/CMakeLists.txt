@@ -113,7 +113,7 @@ function(ConfigureTest CMAKE_TEST_NAME)
     INSTALL_COMPONENT_SET testing
   )
 
-  if(CUDF_BUILD_STREAMS_TEST_UTIL)
+  if(CUDF_BUILD_STREAMS_TEST_UTIL AND NOT "${_CUDF_TEST_STREAM_MODE}" STREQUAL "none")
     set_tests_properties(
       ${CMAKE_TEST_NAME}
       PROPERTIES
@@ -490,6 +490,7 @@ ConfigureTest(
   utilities_tests/column_utilities_tests.cpp
   utilities_tests/column_wrapper_tests.cpp
   utilities_tests/context_tests.cpp
+  utilities_tests/cuda_memcpy_tests.cpp
   utilities_tests/default_stream_tests.cpp
   utilities_tests/io_utilities_tests.cpp
   utilities_tests/lists_column_wrapper_tests.cpp
@@ -499,6 +500,13 @@ ConfigureTest(
   utilities_tests/stream_pool_tests.cpp
   utilities_tests/type_check_tests.cpp
   utilities_tests/type_list_tests.cpp
+)
+
+# Intentionally passes cudaStreamLegacy to exercise the memcpy_batch_async fallback loop, which
+# stream_checking_resource_adaptor and cudf_identify_stream_usage reject.
+ConfigureTest(
+  CUDA_MEMCPY_LEGACY_STREAM_TEST utilities_tests/cuda_memcpy_legacy_stream_tests.cpp STREAM_MODE
+  none
 )
 
 # ##################################################################################################

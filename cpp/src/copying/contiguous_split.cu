@@ -54,7 +54,6 @@
 #include <thrust/transform.h>
 
 #include <algorithm>
-#include <concepts>
 #include <cstddef>
 #include <cstring>
 #include <functional>
@@ -2669,19 +2668,6 @@ using io::detail::codec_status;
   return attributes.type;
 }
 
-/// Runs `work`, synchronizing `stream` before an exception frees host data its copies still read.
-template <std::invocable Work>
-decltype(auto) sync_on_throw(cuda::stream_ref stream, Work&& work)
-{
-  try {
-    return work();
-  } catch (...) {
-    // The pending exception takes precedence over a synchronization error.
-    std::ignore = cudaStreamSynchronize(stream.get());
-    throw;
-  }
-}
-
 /**
  * @brief A contiguous range of blocks processed by a single batched codec call.
  *
@@ -3331,19 +3317,21 @@ std::unique_ptr<table> materialize_uncompressed(packed_data_view input,
       destinations.push_back(destination.data());
     }};
   auto columns = materialize_columns(metadata, selection, source, stream, mr);
-  sync_on_throw(stream, [&] {
+  // Build table before queueing copies so construction cannot throw over in-flight payload reads.
+  auto result = std::make_unique<table>(std::move(columns), metadata.num_rows());
+  auto copies = cudf::detail::make_pinned_vector_async<buffer_copy>(payload_ranges.size(), stream);
+  // On throw, drains pending reads of `copies` and host-backed `input.payload` before cleanup.
+  cudf::detail::sync_on_throw(stream, [&] {
     loader.load(stream, mr);
-    auto copies =
-      cudf::detail::make_pinned_vector_async<buffer_copy>(payload_ranges.size(), stream);
     for (std::size_t i = 0; i < payload_ranges.size(); ++i) {
       copies[i] = {
         loader.device_pointer(payload_ranges[i].data()), destinations[i], payload_ranges[i].size()};
     }
     copy_buffers(copies, stream, mr);
+    // Host sources are read when the stream reaches each copy, so they must outlive this call.
+    if (loader.has_pending_host_reads()) { stream.sync(); }
   });
-  // Host sources are read when the stream reaches each copy, so they must outlive this call.
-  if (loader.has_pending_host_reads()) { stream.sync(); }
-  return std::make_unique<table>(std::move(columns), metadata.num_rows());
+  return result;
 }
 
 [[nodiscard]] pack_compression select_automatic_compression(compression_region_layout const& layout)
@@ -3568,20 +3556,25 @@ class pack_plan::impl {
                                               bool to_host,
                                               cudf::memory_resources mr) const
   {
+    // Build result before queueing work so copying metadata cannot throw over in-flight copies.
+    pack_result result{input.metadata, storage_sizes.uncompressed_payload_bytes};
     auto& state = *input.state;
     if (to_host) {
       auto const stream = state.get_stream();
       cuda::device_buffer<uint8_t> staging(
         stream, mr.get_temporary_mr(), max_window_bytes, cuda::no_init);
-      for (auto const& window : windows) {
-        state.copy_window_into(window, staging.data());
-        CUDF_CUDA_TRY(cudf::detail::memcpy_async(
-          destination.data() + window.payload_offset, staging.data(), window.bytes, stream));
-      }
+      // On throw, drains pending D2H copies from `staging` into `destination` before cleanup.
+      cudf::detail::sync_on_throw(stream, [&] {
+        for (auto const& window : windows) {
+          state.copy_window_into(window, staging.data());
+          CUDF_CUDA_TRY(cudf::detail::memcpy_async(
+            destination.data() + window.payload_offset, staging.data(), window.bytes, stream));
+        }
+      });
     } else {
       state.copy_into({destination.data(), destination.size()});
     }
-    return {input.metadata, storage_sizes.uncompressed_payload_bytes};
+    return result;
   }
 
   /// Compresses each window of blocks into staging memory and compacts it into `destination`,
@@ -3646,7 +3639,9 @@ class pack_plan::impl {
     auto targets = cudf::detail::make_pinned_vector_async<uint8_t*>(max_window_blocks, stream);
     auto copy_bytes =
       cudf::detail::make_pinned_vector_async<std::size_t>(max_window_blocks, stream);
-    sync_on_throw(stream, [&] {
+    // On throw, drains pending reads of `sources`, `targets`, `copy_bytes`, and `table` (plus D2H
+    // writes into `destination` when `to_host`) before cleanup.
+    cudf::detail::sync_on_throw(stream, [&] {
       for (std::size_t window_idx = 0; window_idx < windows.size(); ++window_idx) {
         auto const& window = windows[window_idx];
         compress_window(window_idx);
@@ -3686,14 +3681,14 @@ class pack_plan::impl {
             destination.data() + window_begin, compacted, payload_bytes - window_begin, stream));
         }
       }
+      if (to_host) {
+        std::memcpy(destination.data(), table.data(), table_bytes);
+      } else {
+        cudf::detail::cuda_memcpy_async<uint64_t>(
+          device_span{reinterpret_cast<uint64_t*>(destination.data()), num_blocks}, table, stream);
+      }
+      stream.sync();
     });
-    if (to_host) {
-      std::memcpy(destination.data(), table.data(), table_bytes);
-    } else {
-      cudf::detail::cuda_memcpy_async<uint64_t>(
-        device_span{reinterpret_cast<uint64_t*>(destination.data()), num_blocks}, table, stream);
-    }
-    stream.sync();
 
     return {make_compression_metadata(input.metadata,
                                       storage_sizes.uncompressed_payload_bytes,
@@ -4281,7 +4276,9 @@ std::unique_ptr<table> materialize_selection(packed_data_view input,
     std::ranges::copy(tasks[i].inputs, inputs.begin() + task_offsets[i]);
     std::ranges::copy(tasks[i].outputs, outputs.begin() + task_offsets[i]);
   }
-  auto const h_results = sync_on_throw(stream, [&] {
+  // On throw, drains pending reads of `inputs`, `outputs`, and host-backed `input.payload` before
+  // cleanup.
+  auto const h_results = cudf::detail::sync_on_throw(stream, [&] {
     loader.load(stream, mr);
     for (auto& block : inputs) {
       block = {loader.device_pointer(block.data()), block.size()};
@@ -4323,6 +4320,7 @@ std::unique_ptr<table> materialize_selection(packed_data_view input,
     }
     return cudf::detail::make_pinned_vector(device_span<codec_exec_result const>{results}, stream);
   });
+
   for (std::size_t i = 0; i < tasks.size(); ++i) {
     if (tasks[i].codec == pack_compression::none) { continue; }
     CUDF_EXPECTS(std::ranges::all_of(std::views::iota(task_offsets[i], task_offsets[i + 1]),

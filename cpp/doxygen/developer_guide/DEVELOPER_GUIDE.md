@@ -855,40 +855,89 @@ CUDF_CUDA_TRY(cudf::detail::memcpy_batch_async(dsts, srcs, sizes, count, stream)
 ```
 
 `memcpy_async` is a thin wrapper around `memcpy_batch_async` with `count = 1`. Prefer
-`memcpy_batch_async` directly when copying multiple buffers, as it issues all copies in a single
-`cudaMemcpyBatchAsync` call.
+`memcpy_batch_async` directly when copying multiple buffers: on CUDA 13.0+ with non-legacy streams
+it issues all copies in a single `cudaMemcpyBatchAsync` call (CUDA 12 and the legacy default stream
+fall back to per-entry `cudaMemcpyAsync`).
 
-**Important:** Both functions use `cudaMemcpyBatchAsync` with `cudaMemcpySrcAccessOrderStream`,
-which defers reading the source buffers until the stream reaches the copies. The **source buffers
-must remain valid until the stream has executed the copies**. For device memory this is naturally
-satisfied; for host memory the caller must ensure the sources are not freed before the stream is
-synchronized.
+**Important:** On CUDA 13.0+ non-legacy streams, both functions use `cudaMemcpyBatchAsync` with
+`cudaMemcpySrcAccessOrderStream`, which defers reading source buffers until the stream reaches each
+copy. **Both host endpoints** (source and destination buffers) must remain valid and unmodified
+until the stream has executed the copies. Entries within a batch must be independent (no
+overlapping or dependent copies), as `cudaMemcpyBatchAsync` provides no ordering guarantees within
+a batch; do not rely on the fallback loop's sequential submission order.
 
-When a temporary host buffer is used as the source of an async copy, its destructor must not free
-the memory before the stream has consumed it. Buffers allocated with a stream-ordered allocator
-(e.g., the pinned memory pool) are safe — deallocation is deferred until the stream catches up.
-Buffers from non-stream-ordered allocators (e.g., `new_delete_resource`) require an explicit
-`stream.synchronize()` before the buffer is destroyed. Prefer `make_pinned_vector_async` for
-temporary host staging buffers to avoid the sync:
+When a temporary host buffer is used with an async copy, its destructor must not free the memory
+before the stream has finished accessing it. Buffers backed by a stream-ordered host memory
+resource (for example, the default pinned memory pool) defer deallocation until the stream catches
+up; buffers backed by non-stream-ordered allocators (for example, `std::vector` or
+`new_delete_resource`, or a non-stream-ordered pinned resource) require an explicit `stream.sync()`
+before the buffer is destroyed. Prefer `make_pinned_vector_async` when the configured pinned host
+memory resource is stream-ordered:
 
 ```c++
-// UNSAFE — std::vector uses pageable memory; must synchronize before it goes out of scope
+// Safe on the normal path only because stream.sync() completes before staging is destroyed;
+// unsafe if stream.sync() is omitted or bypassed on exception
 {
   auto staging = std::vector<char>(size);
   fill(staging);
   cudf::detail::cuda_memcpy_async<char>(d_buf, staging, stream);
-  stream.synchronize();  // required: pageable allocator is not stream-ordered
+  stream.sync();  // required: pageable allocator is not stream-ordered
 }
 
-// SAFE — stream-ordered pinned buffer, no sync needed
+// Safe without sync when the configured pinned host memory resource is stream-ordered
 {
   auto staging = cudf::detail::make_pinned_vector_async<char>(size, stream);
   fill(staging);
   cudf::detail::cuda_memcpy_async<char>(d_buf, staging, stream);
-} // deallocation is stream-ordered → no race
+} // deallocation is stream-ordered under a stream-ordered pinned resource → no race
 ```
 
 The same stream-safety requirements apply to `memcpy_async` and `memcpy_batch_async`.
+
+**Exception safety (`cudf::detail::sync_on_throw`):** Even when a function calls `stream.sync()`
+before returning on the normal path, any throwing operation between copy submission and that sync
+(such as device allocations or kernel launches) unwinds the stack and destroys host buffers (for
+example, `std::vector`, `datasource::buffer`, caller-owned host buffers, or host buffers freed or
+reused on unwind) while async copies are still pending on `stream`.
+
+To close this single-stream window, wrap the copy submission and subsequent throwing work up to the
+normal-path sync in `cudf::detail::sync_on_throw(stream, [&] { ... })` from
+`<cudf/detail/utilities/cuda_memcpy.hpp>`. Omit when `CUDF_CUDA_TRY(memcpy_batch_async(...))` is
+immediately followed by `stream.sync()` with no throwing work in between, provided the sync itself
+is not expected to unwind with pending host buffers. On normal return, `sync_on_throw` adds no
+synchronization and forwards the callable's return value (if any); if the callable throws,
+`drain_stream_on_unwind` calls `cudaStreamSynchronize` on `stream` before rethrowing the original
+exception. If draining fails, the secondary CUDA error is cleared via `cudaGetLastError()` and
+logged via `CUDF_LOG_ERROR` (swallowing logging failures) so the original exception propagates. A
+failed drain is best-effort—not proof that pending copies completed—and `sync_on_throw` is invalid
+on a stream undergoing CUDA graph capture, where synchronizing can invalidate capture.
+
+**Scope and declaration-order invariants:** `sync_on_throw` drains **only** `stream` itself; it
+does not drain unjoined forked child streams (callers must still join or drain child streams on
+unwind) or buffers owned inside inner helper calls that unwind before reaching the catch handler.
+Declare every protected local host **owning** buffer (both source and destination endpoints, not
+just pointer or span views) **before** calling `sync_on_throw` so it remains valid and unmodified
+through stream completion. Keeping the owners outside the callable lets a single `sync_on_throw`
+call protect multiple local staging buffers and caller-owned host buffers on the same stream. Add a
+brief comment naming the protected buffers:
+
+```c++
+{
+  auto staging_a = std::vector<char>(size_a);
+  auto staging_b = std::vector<char>(size_b);
+  // On throw, drains pending copies of `staging_a`, `staging_b`, and caller-owned `host_dst`
+  // before cleanup.
+  cudf::detail::sync_on_throw(stream, [&] {
+    fill(staging_a);
+    fill(staging_b);
+    cudf::detail::cuda_memcpy_async<char>(d_buf_a, staging_a, stream);
+    cudf::detail::cuda_memcpy_async<char>(d_buf_b, staging_b, stream);
+    cudf::detail::cuda_memcpy_async<char>(host_dst, d_out, stream);
+    do_throwing_work(d_buf_a, d_buf_b, stream);
+    stream.sync();  // normal-path sync; sync_on_throw adds no sync on normal return
+  });
+}
+```
 
 If CUDA memory copy APIs must be called directly, always use `cudaMemcpyDefault` instead of an
 explicit host/device copy policy. Copy correctness depends on whether the source and destination

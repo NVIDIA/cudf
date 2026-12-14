@@ -6,7 +6,6 @@
 #include "multi_host_buffer_source.hpp"
 
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
-#include <cudf/logger.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/buffer>
@@ -96,14 +95,19 @@ std::unique_ptr<cudf::io::datasource::buffer> multi_host_buffer_source::device_r
 {
   cuda::device_buffer<uint8_t> buf(
     stream, cudf::get_current_device_resource_ref(), size, cuda::no_init);
-  auto dst        = buf.data();
-  auto bytes_read = device_read(offset, size, dst, stream);
-  if (bytes_read != size) {
-    std::stringstream ss;
-    ss << "Expected device read of " << size << " found " << bytes_read;
-    throw std::logic_error(ss.str());
-  }
-  return std::make_unique<owning_buffer<cuda::device_buffer<uint8_t>>>(std::move(buf));
+  auto* const dst = buf.data();
+  auto result     = std::make_unique<owning_buffer<cuda::device_buffer<uint8_t>>>(std::move(buf));
+  // On throw, drains any pending H2D copies from caller-owned host buffers in `addrs_` before
+  // unwinding.
+  cudf::detail::sync_on_throw(stream, [&] {
+    auto const bytes_read = device_read(offset, size, dst, stream);
+    if (bytes_read != size) {
+      std::stringstream ss;
+      ss << "Expected device read of " << size << " found " << bytes_read;
+      throw std::logic_error(ss.str());
+    }
+  });
+  return result;
 }
 
 size_t multi_host_buffer_source::device_read(size_t offset,
@@ -141,18 +145,8 @@ size_t multi_host_buffer_source::device_read(size_t offset,
     ++buffer_index;
   }
   if (!dsts.empty()) {
-    auto const copy_status =
-      cudf::detail::memcpy_batch_async(dsts.data(), srcs.data(), sizes.data(), dsts.size(), stream);
-    if (copy_status != cudaSuccess) {
-      // Drain earlier copies on the stream before unwinding to the caller.
-      auto const sync_status = cudaStreamSynchronize(stream.get());
-      if (sync_status != cudaSuccess) {
-        cudaGetLastError();
-        CUDF_LOG_ERROR("Failed to wait for copies after a copy error: %s",
-                       cudaGetErrorString(sync_status));
-      }
-      CUDF_CUDA_TRY(copy_status);
-    }
+    CUDF_CUDA_TRY(cudf::detail::memcpy_batch_async(
+      dsts.data(), srcs.data(), sizes.data(), dsts.size(), stream));
   }
   return size;
 }

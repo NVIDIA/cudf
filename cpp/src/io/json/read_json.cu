@@ -762,6 +762,8 @@ device_span<char> ingest_raw_input(device_span<char> buffer,
   // delimiter.
   auto constexpr num_delimiter_chars = 1;
   std::vector<std::future<std::size_t>> thread_tasks;
+  // Reserve before submission so emplace_back cannot throw and drop a live worker future.
+  thread_tasks.reserve(sources.size());
   cudf::detail::futures_wait_guard thread_tasks_guard{thread_tasks};
 
   auto delimiter_map = cudf::detail::make_empty_host_vector<std::size_t>(sources.size(), stream);
@@ -780,56 +782,76 @@ device_span<char> ingest_raw_input(device_span<char> buffer,
   auto const total_bytes_to_read = std::min(range_size, prefsum_source_sizes.back() - range_offset);
   range_offset -= start_source ? prefsum_source_sizes[start_source - 1] : 0;
 
-  std::size_t const num_streams =
-    std::min<std::size_t>(sources.size() - start_source + 1, pools::tpool().get_thread_count());
-  auto stream_pool = cudf::detail::fork_streams(stream, num_streams);
-  std::vector<void*> batch_dsts;
-  std::vector<void const*> batch_srcs;
-  std::vector<std::size_t> batch_sizes;
-  for (std::size_t i = start_source, cur_stream = 0;
-       i < sources.size() && bytes_read < total_bytes_to_read;
-       i++) {
-    if (sources[i]->is_empty()) continue;
-    auto data_size = std::min(sources[i]->size() - range_offset, total_bytes_to_read - bytes_read);
-    auto destination = reinterpret_cast<uint8_t*>(buffer.data()) + bytes_read +
-                       (num_delimiter_chars * delimiter_map.size());
-    if (sources[i]->supports_device_read()) {
-      thread_tasks.emplace_back(sources[i]->device_read_async(
-        range_offset, data_size, destination, stream_pool[cur_stream++ % stream_pool.size()]));
-      bytes_read += data_size;
-    } else {
-      h_buffers.emplace_back(sources[i]->host_read(range_offset, data_size));
-      auto const& h_buffer = h_buffers.back();
-      batch_dsts.push_back(destination);
-      batch_srcs.push_back(h_buffer->data());
-      batch_sizes.push_back(h_buffer->size());
-      bytes_read += h_buffer->size();
-    }
-    range_offset = 0;
-    delimiter_map.push_back(bytes_read + (num_delimiter_chars * delimiter_map.size()));
-  }
-  cudf::detail::join_streams(stream_pool, stream);
-  if (!batch_dsts.empty()) {
-    CUDF_CUDA_TRY(cudf::detail::memcpy_batch_async(
-      batch_dsts.data(), batch_srcs.data(), batch_sizes.data(), batch_dsts.size(), stream));
-  }
-  // Removing delimiter inserted after last non-empty source is read
-  if (!delimiter_map.empty()) { delimiter_map.pop_back(); }
+  // On throw, waits for submitted device-read tasks and drains forked child streams and `stream`
+  // before `h_buffers`, `delimiter_map`, or caller-owned `buffer` can unwind.
+  cudf::detail::sync_on_throw(stream, [&] {
+    std::size_t const num_streams =
+      std::min<std::size_t>(sources.size() - start_source + 1, pools::tpool().get_thread_count());
+    auto stream_pool = cudf::detail::fork_streams(stream, num_streams);
+    std::vector<void*> batch_dsts;
+    std::vector<void const*> batch_srcs;
+    std::vector<std::size_t> batch_sizes;
+    try {
+      for (std::size_t i = start_source, cur_stream = 0;
+           i < sources.size() && bytes_read < total_bytes_to_read;
+           i++) {
+        if (sources[i]->is_empty()) continue;
+        auto data_size =
+          std::min(sources[i]->size() - range_offset, total_bytes_to_read - bytes_read);
+        auto destination = reinterpret_cast<uint8_t*>(buffer.data()) + bytes_read +
+                           (num_delimiter_chars * delimiter_map.size());
+        if (sources[i]->supports_device_read()) {
+          thread_tasks.emplace_back(sources[i]->device_read_async(
+            range_offset, data_size, destination, stream_pool[cur_stream++ % stream_pool.size()]));
+          bytes_read += data_size;
+        } else {
+          h_buffers.emplace_back(sources[i]->host_read(range_offset, data_size));
+          auto const& h_buffer = h_buffers.back();
+          batch_dsts.push_back(destination);
+          batch_srcs.push_back(h_buffer->data());
+          batch_sizes.push_back(h_buffer->size());
+          bytes_read += h_buffer->size();
+        }
+        range_offset = 0;
+        delimiter_map.push_back(bytes_read + (num_delimiter_chars * delimiter_map.size()));
+      }
+      cudf::detail::join_streams(stream_pool, stream);
+      CUDF_CUDA_TRY(cudf::detail::memcpy_batch_async(
+        batch_dsts.data(), batch_srcs.data(), batch_sizes.data(), batch_dsts.size(), stream));
+      // Removing delimiter inserted after last non-empty source is read
+      if (!delimiter_map.empty()) { delimiter_map.pop_back(); }
 
-  // If this is a multi-file source, we scatter the JSON line delimiters between files
-  if (sources.size() > 1 && !delimiter_map.empty()) {
-    static_assert(num_delimiter_chars == 1,
-                  "Currently only single-character delimiters are supported");
-    auto const delimiter_source = cuda::make_constant_iterator(delimiter);
-    auto const d_delimiter_map  = cudf::detail::make_device_buffer_async(
-      delimiter_map, stream, cudf::get_current_device_resource_ref());
-    thrust::scatter(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                    delimiter_source,
-                    delimiter_source + d_delimiter_map.size(),
-                    d_delimiter_map.data(),
-                    buffer.data());
-  }
-  stream.sync();
+      // If this is a multi-file source, we scatter the JSON line delimiters between files
+      if (sources.size() > 1 && !delimiter_map.empty()) {
+        static_assert(num_delimiter_chars == 1,
+                      "Currently only single-character delimiters are supported");
+        auto const delimiter_source = cuda::make_constant_iterator(delimiter);
+        auto const d_delimiter_map  = cudf::detail::make_device_buffer_async(
+          delimiter_map, stream, cudf::get_current_device_resource_ref());
+        thrust::scatter(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+                        delimiter_source,
+                        delimiter_source + d_delimiter_map.size(),
+                        d_delimiter_map.data(),
+                        buffer.data());
+      }
+      stream.sync();
+    } catch (...) {
+      // Wait for already-submitted workers first so they stop enqueuing onto `stream_pool`, then
+      // drain every forked child stream before the outer `sync_on_throw` drains `stream`.
+      for (auto& task : thread_tasks) {
+        if (task.valid()) {
+          try {
+            task.wait();
+          } catch (...) {
+          }
+        }
+      }
+      for (auto const child_stream : stream_pool) {
+        cudf::detail::drain_stream_on_unwind(child_stream);
+      }
+      throw;
+    }
+  });
 
   if (thread_tasks.size()) {
     auto const bytes_read = std::accumulate(

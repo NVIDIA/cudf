@@ -515,7 +515,8 @@ class UnaryFunction(Expr):
         if isinstance(k_expr, Literal):
             return UnaryFunction._validate_top_k(k_expr.value)
         k_col = k_expr.evaluate(df, context=context)
-        if k_col.size != 1:  # pragma: no cover; Polars 2.2 validates scalar k
+        # Polars 2.2 validates that k is a scalar
+        if POLARS_VERSION_LT_22 and k_col.size != 1:  # pragma: no cover
             raise ComputeError(
                 f"got {k_col.size} values for 'k' in top_k, expected exactly one"
             )

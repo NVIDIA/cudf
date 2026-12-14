@@ -388,11 +388,13 @@ class Translator:
         to determine if the query is supported.
         """
         node = self.visitor.view_expression(n)
-        if isinstance(node, plrs._expr_nodes.Function) and node.function_data[0] in (
-            "row_encode_ordered",
-            "row_encode_unordered",
+        if (
+            not POLARS_VERSION_LT_22
+            and isinstance(node, plrs._expr_nodes.Function)
+            and node.function_data[0] in ("row_encode_ordered", "row_encode_unordered")
         ):
-            # The Polars visitor panics converting the BinaryOffset dtype to Python.
+            # The Polars 2.2 visitor panics converting the BinaryOffset dtype to
+            # Python. Polars 2.1 already raises NotImplementedError("row_encode").
             raise NotImplementedError("row_encode")
         polars_dtype = self.visitor.get_dtype(n)
         if isinstance(polars_dtype, pl.UInt128) and _is_len_sum_uint128_node(

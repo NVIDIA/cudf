@@ -1571,6 +1571,7 @@ def _fast_slow_function_call(
             ) or _env_get_bool("LOG_FAST_FALLBACK", False):
                 _fast_rejection_reason = None
             else:
+                skipped_fast = True
                 raise NotImplementedError(_fast_rejection_reason)
         if (
             func is call_operator

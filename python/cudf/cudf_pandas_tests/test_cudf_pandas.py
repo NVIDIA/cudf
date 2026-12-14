@@ -1902,6 +1902,34 @@ def test_early_fallback_result_blocks_repeated_mixed_type_transfers():
         _ = result._fsproxy_fast
 
 
+def test_early_unstack_result_blocks_repeated_mixed_type_transfers():
+    index = pd.MultiIndex.from_product([[0, 1], ["x"], ["p", "q"]])
+    pdf = pd.DataFrame({"value": [1, 2, "a", "b"]}, index=index)
+    df = as_proxy_object(pdf)
+
+    result = df.unstack([1, 2])
+
+    assert df._fsproxy_wrapped is pdf
+    tm.assert_frame_equal(result._fsproxy_slow, pdf.unstack([1, 2]))
+    with pytest.raises(MixedTypeError):
+        _ = result._fsproxy_fast
+    with pytest.raises(MixedTypeError, match="transfer is blocked"):
+        _ = result._fsproxy_fast
+
+
+def test_categorical_assignment_preserves_pandas_residency():
+    pdf = pd.DataFrame({"a": [1, 2]})
+    df = as_proxy_object(pdf.copy())
+    original = df._fsproxy_wrapped
+    values = ["x", "y"]
+
+    df["b"] = xpd.Categorical(values)
+    pdf["b"] = pd.Categorical(values)
+
+    assert df._fsproxy_wrapped is original
+    tm.assert_frame_equal(df._fsproxy_slow, pdf)
+
+
 def mock_mean_memory_error(self, *args, **kwargs):
     raise MemoryError()
 

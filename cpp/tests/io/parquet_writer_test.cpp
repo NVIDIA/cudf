@@ -6,7 +6,6 @@
 #include "compression_common.hpp"
 #include "io_test_utils.hpp"
 #include "parquet_common.hpp"
-#include "parquet_writer_test_utils.hpp"
 
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_wrapper.hpp>
@@ -3350,7 +3349,7 @@ TEST_P(ParquetWriterSizeLimitsPageModeTest, DISABLED_WideRowsSplitFragmentsAndRo
   constexpr cudf::size_type num_rows         = 4;
   constexpr cudf::size_type elements_per_row = 250'000'000;
 
-  auto const col = parquet_writer_test::make_wide_list_column<int32_t>(num_rows, elements_per_row);
+  auto const col      = make_wide_list_column<int32_t>(num_rows, elements_per_row);
   auto const expected = cudf::table_view{{col->view()}};
 
   auto const filepath = temp_env->get_temp_filepath("WideRowsSplitFragments.parquet");

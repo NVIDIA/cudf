@@ -4,7 +4,6 @@
  */
 
 #include "parquet_common.hpp"
-#include "parquet_writer_test_utils.hpp"
 
 #include <cudf_test/column_wrapper.hpp>
 
@@ -177,7 +176,7 @@ TEST_F(ParquetReaderTest, TableTooLargeOverflows)
 TEST_F(ParquetWriterTest, OversizedRowThrows)
 {
   // A single 2.4GB row cannot be split any further, so report a catchable host error.
-  auto const col      = parquet_writer_test::make_wide_list_column<int32_t>(1, 600'000'000);
+  auto const col      = make_wide_list_column<int32_t>(1, 600'000'000);
   auto const expected = cudf::table_view{{col->view()}};
 
   std::vector<char> buffer;

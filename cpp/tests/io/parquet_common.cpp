@@ -7,12 +7,17 @@
 
 #include <cudf_test/iterator_utilities.hpp>
 
+#include <cudf/column/column_factories.hpp>
 #include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/detail/iterator.cuh>
+#include <cudf/filling.hpp>
 #include <cudf/io/experimental/parquet_footer.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/io/parquet_io_utils.hpp>
 #include <cudf/io/parquet_metadata.hpp>
+#include <cudf/null_mask.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/error.hpp>
 
@@ -24,6 +29,8 @@
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <limits>
+#include <memory>
 #include <numeric>
 #include <string>
 
@@ -210,6 +217,34 @@ template std::unique_ptr<cudf::column> make_parquet_list_list_col<int>(
   int skip_rows, int num_rows, int lists_per_row, int list_size, bool include_validity);
 template std::unique_ptr<cudf::column> make_parquet_list_list_col<bool>(
   int skip_rows, int num_rows, int lists_per_row, int list_size, bool include_validity);
+
+template <cudf::concepts::integral_not_bool T>
+std::unique_ptr<cudf::column> make_wide_list_column(cudf::size_type num_rows,
+                                                    cudf::size_type rows_per_row)
+{
+  // Compute in int64_t and validate before narrowing to cudf::size_type to avoid overflow
+  auto const total_values = static_cast<int64_t>(num_rows) * static_cast<int64_t>(rows_per_row);
+  CUDF_EXPECTS(total_values <= std::numeric_limits<cudf::size_type>::max(),
+               "Total list values exceeds cudf::size_type");
+  auto const offsets =
+    cudf::detail::make_counting_transform_iterator(cudf::size_type{0}, [rows_per_row](auto row) {
+      return static_cast<cudf::size_type>(static_cast<int64_t>(rows_per_row) * row);
+    });
+  auto child = cudf::sequence(static_cast<cudf::size_type>(total_values),
+                              cudf::numeric_scalar<T>(0),
+                              cudf::numeric_scalar<T>(1));
+
+  return cudf::make_lists_column(
+    num_rows,
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>(offsets, offsets + num_rows + 1)
+      .release(),
+    std::move(child),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+}
+
+template std::unique_ptr<cudf::column> make_wide_list_column<int32_t>(cudf::size_type num_rows,
+                                                                      cudf::size_type rows_per_row);
 
 template <typename T>
 std::vector<T> random_values(size_t size)

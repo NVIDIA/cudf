@@ -375,7 +375,6 @@ ConfigureTest(
   GPUS 1
   PERCENT 100
 )
-# The Parquet suites stay under 1 GB, but reserve more of the GPU to limit contention between them.
 ConfigureTest(
   PARQUET_READER_TEST
   io/experimental/parquet_footer_facade_test.cpp
@@ -396,7 +395,6 @@ ConfigureTest(
   PARQUET_CHUNKED_TEST io/parquet_chunked_reader_test.cu io/parquet_chunked_writer_test.cpp
   io/parquet_common.cpp io/parquet_test.cpp PERCENT 15
 )
-# These cases need multi-GiB device allocations.
 ConfigureTest(
   PARQUET_LARGE_INPUT_TEST io/parquet_large_input_test.cu io/parquet_common.cpp io/parquet_test.cpp
   GPUS 1

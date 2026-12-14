@@ -168,10 +168,17 @@ def test_hybrid_scan_reader_from_metadata(
         metadata, simple_parquet_options
     )
 
-    # Verify both readers work the same
+    # Readers sharing the same metadata can use different options
+    shared = plc.io.experimental.HybridScanMetadata.from_parquet_metadata(
+        metadata
+    )
+    reader3 = HybridScanReader.from_metadata(shared, simple_parquet_options)
+
+    # Verify all readers work the same
     assert (
         simple_hybrid_scan_reader.parquet_metadata().num_rows
         == reader2.parquet_metadata().num_rows
+        == reader3.parquet_metadata().num_rows
     )
 
 
@@ -512,19 +519,12 @@ def test_hybrid_scan_materialize_columns(
     filter_ranges = simple_hybrid_scan_reader.filter_column_chunks_byte_ranges(
         filtered_row_groups, simple_parquet_options
     )
-    # Keep the host slices alive until synchronize_stream() runs
-    filter_bytes = [
-        simple_parquet_bytes[r.offset : r.offset + r.size]
-        for r in filter_ranges
-    ]
-    filter_data = [
-        plc.gpumemoryview(
-            rmm.DeviceBuffer.to_device(src, plc.utils._get_stream(stream))
-        )
-        for src in filter_bytes
-    ]
-
-    synchronize_stream(stream)
+    filter_data = plc.io.parquet_io_utils.fetch_byte_ranges_to_device(
+        plc.io.SourceInfo([simple_parquet_bytes]),
+        filter_ranges,
+        plc.io.parquet_io_utils.IOSubmissionPolicy.INTERLEAVE,
+        stream,
+    )
 
     # Materialize filter columns (mr is optional, defaults to None)
     filter_result = simple_hybrid_scan_reader.materialize_filter_columns(

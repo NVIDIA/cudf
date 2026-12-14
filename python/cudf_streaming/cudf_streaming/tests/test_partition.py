@@ -13,7 +13,7 @@ from cudf_streaming.partition import (
     unpack_and_concat,
 )
 from cudf_streaming.table_chunk import TableChunk
-from cudf_streaming.testing import assert_eq
+from cudf_streaming.testing import assert_eq, record_reservation_events
 from rapidsmpf.memory.reservation_events import ReservationContextCreator
 from rapidsmpf.streaming.core.actor import run_actor_network
 from rapidsmpf.streaming.core.leaf_actor import (
@@ -138,9 +138,8 @@ def test_partition_and_pack_unpack_reservation_context(
     )
 
     actor4, output = pull_from_channel(context, ch_in=ch3)
-    context.br().start_reservation_event_recording()
-    run_actor_network(context, actors=(actor1, actor2, actor3, actor4))
-    events = context.br().stop_reservation_event_recording().events
+    with record_reservation_events(context.br()) as events:
+        run_actor_network(context, actors=(actor1, actor2, actor3, actor4))
 
     (result,) = output.release()
     tbl = TableChunk.from_message(result, br=context.br())

@@ -37,10 +37,8 @@ class SpillEventIngestor:
 
     Notes
     -----
-    Spills of unattributed data, or triggered without a requester, keep the
-    corresponding Actor unset. No query is inferred for them. Data can be
-    spilled after the Actor that held it exited, so attribution comes from
-    the query-scoped resolver supplied at ingestion.
+    Spills of unattributed data, or spills triggered without a requester (e.g. a
+    periodic spill) recorded, but the owning or triggering Actor is not set.
     """
 
     def __init__(

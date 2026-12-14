@@ -166,6 +166,27 @@ def test_divide_decimal_column_scalar(type_id):
     assert _values(got) == _expect(["0.62", "2.28", None])
 
 
+@pytest.mark.parametrize(
+    "round_method, expected",
+    [
+        (plc.round.RoundingMethod.HALF_UP, ["0.3", "-0.3"]),
+        (plc.round.RoundingMethod.HALF_EVEN, ["0.2", "-0.2"]),
+    ],
+)
+def test_divide_decimal_column_scalar_rounding(
+    type_id, round_method, expected
+):
+    # 0.25, -0.25
+    lhs = _column(["0.5", "-0.5"], type_id, 1)
+    rhs = _scalar("2", type_id, 0)
+
+    got = plc.fixed_point.math_ops.divide_decimal_column_scalar(
+        lhs, rhs, lhs.type(), NULLIFY, round_method
+    )
+
+    assert _values(got) == _expect(expected)
+
+
 def test_divide_decimal_column_scalar_zero(type_id):
     lhs = _column(["1.23", "4.56"], type_id, 2)
     rhs = _scalar("0", type_id, 0)
@@ -192,6 +213,27 @@ def test_divide_decimal_scalar_column(type_id):
 
     assert got.type() == plc.DataType(type_id, -1)
     assert _values(got) == _expect(["0.5", "0.4", None, None])
+
+
+@pytest.mark.parametrize(
+    "round_method, expected",
+    [
+        (plc.round.RoundingMethod.HALF_UP, ["0.3", "-0.3"]),
+        (plc.round.RoundingMethod.HALF_EVEN, ["0.2", "-0.2"]),
+    ],
+)
+def test_divide_decimal_scalar_column_rounding(
+    type_id, round_method, expected
+):
+    # 0.25, -0.25
+    lhs = _scalar("0.5", type_id, 1)
+    rhs = _column(["2", "-2"], type_id, 0)
+
+    got = plc.fixed_point.math_ops.divide_decimal_scalar_column(
+        lhs, rhs, lhs.type(), NULLIFY, round_method
+    )
+
+    assert _values(got) == _expect(expected)
 
 
 def test_divide_decimal_invalid_scalar(type_id):

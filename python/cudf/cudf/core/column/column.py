@@ -3046,6 +3046,16 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             col_dtype = col._adjust_reduce_result_dtype(
                 op, col_dtype, plc_scalar
             )
+            if (
+                isinstance(self.dtype, np.dtype)
+                and isinstance(col_dtype, np.dtype)
+                and col_dtype.kind in "biuf"
+                and plc_scalar.type() == dtype_to_pylibcudf_type(col_dtype)
+            ):
+                value = plc_scalar.to_py()
+                if value is not None:
+                    # Match numerical element indexing without repacking the scalar.
+                    return col_dtype.type(value)
             result_col = ColumnBase.create(
                 plc.Column.from_scalar(plc_scalar, 1), col_dtype
             )

@@ -133,8 +133,11 @@ std::unique_ptr<cudf::column> compute_row_index_column(
   thrust::fill(
     cudf::detail::exec_policy_nosync(stream, mr), row_group_keys.begin(), row_group_keys.end(), 0);
 
+  // non_empty_offsets is local; copy synchronously so an exception cannot leave a pending read
   auto d_row_group_offsets =
-    cudf::detail::make_device_buffer_async(active_offsets, stream, mr.as_temporary());
+    has_empty_row_groups
+      ? cudf::detail::make_device_buffer(active_offsets, stream, mr.as_temporary())
+      : cudf::detail::make_device_buffer_async(active_offsets, stream, mr.as_temporary());
   auto d_row_group_span_offsets =
     cudf::detail::make_device_buffer_async(row_group_span_offsets, stream, mr.as_temporary());
   auto in_iter =

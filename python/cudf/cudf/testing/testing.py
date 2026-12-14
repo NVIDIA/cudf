@@ -175,7 +175,6 @@ def assert_arrow_table_equal(left: pa.Table, right: pa.Table) -> None:
 
 
 def _equal_float_columns_for_approximate_assertion(left, right):
-    # Table equality pairs valid NaNs without losing true nulls.
     with access_columns(left, right, mode="read", scope="internal") as (
         lcol,
         rcol,

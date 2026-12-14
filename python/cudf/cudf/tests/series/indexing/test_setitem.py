@@ -113,6 +113,25 @@ def test_series_setitem_upcasting_raises(dtype, indices):
         cr[indices] = new_value
 
 
+@pytest.mark.parametrize("dtype", ["int8", "uint32"])
+@pytest.mark.parametrize("value", [1.5, np.float32(1.5), np.float64(1.5)])
+def test_series_iloc_rejects_fractional_write_before_column_conversion(
+    dtype, value, monkeypatch
+):
+    series = cudf.Series([0], dtype=dtype)
+
+    def unexpected_conversion(*args, **kwargs):
+        pytest.fail(
+            "Fractional scalar rejection should not convert to a column"
+        )
+
+    monkeypatch.setattr(cudf.core.series, "as_column", unexpected_conversion)
+    with pytest.raises(
+        TypeError, match=rf"^Invalid value '1\.5' for dtype '{dtype}'$"
+    ):
+        series.iloc[0] = value
+
+
 @pytest.mark.parametrize(
     "klass",
     [

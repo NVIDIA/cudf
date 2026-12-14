@@ -581,10 +581,6 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
   bool const is_bounds_pg =
     is_bounds_page(s->setup.page, s->setup.col.start_row, min_row, num_rows, has_repetition);
 
-  // Fixed-width FLBA pages must hold one record per non-null value in the whole page, so
-  // their whole-page non-null count is recorded for the decode kernel to validate against.
-  bool const is_flba_value_page = is_flba_fixed_width_page(*pp, s->setup.col);
-
   // Zero out everything and return early if the page is pruned
   if (not page_mask.empty() and not page_mask[page_idx]) {
     if (t == 0) {
@@ -596,16 +592,11 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
     return;
   }
 
-  // if we have size info, then we only need to do this for bounds pages. fixed-width FLBA
-  // pages with repetition still go through page_bounds so that num_valids_all counts the
-  // actual non-null leaf values rather than trusting the page index.
-  if (pp->has_value_info && !is_bounds_pg && !(is_flba_value_page and has_repetition)) {
-    if (t == 0) {
-      if (is_flba_value_page) { pp->num_valids_all = pp->num_valids; }
-      // pages read in full decode every value, so restore the end value cleared above
-      if (is_page_contained(s->setup.page, s->setup.col.start_row, min_row, num_rows)) {
-        pp->end_val = pp->num_valids;
-      }
+  // An indexed BYTE_ARRAY page carries its byte size. FLBA output is sized from the
+  // non-null leaf count, so always count the actual values before allocating the output.
+  if (pp->has_value_info && !is_bounds_pg && s->setup.col.physical_type == Type::BYTE_ARRAY) {
+    if (t == 0 && is_page_contained(s->setup.page, s->setup.col.start_row, min_row, num_rows)) {
+      pp->end_val = pp->num_valids;
     }
     return;
   }
@@ -622,7 +613,7 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
     pp->end_val    = end_value;
   }
 
-  if (is_flba_value_page) {
+  if (is_flba_fixed_width_page(*pp, s->setup.col)) {
     bool const process_nulls = should_process_nulls(s);
     if (!is_bounds_pg) {
       // page_bounds counted every value in the page
@@ -639,7 +630,7 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
       int const leaf_max_def    = s->nesting.nesting_info[max_depth - 1].max_def_level;
       int const actual_num_vals = num_values_with_decoded_levels(*pp, s->setup.col);
       int local_valids          = 0;
-      for (int idx_t = t; idx_t < actual_num_vals; idx_t += preprocess_block_size) {
+      for (int64_t idx_t = t; idx_t < actual_num_vals; idx_t += preprocess_block_size) {
         if (def_decode[idx_t] >= leaf_max_def) { local_valids++; }
       }
       int const total_valids = whole_valids_reduce(whole_valids_storage).Sum(local_valids);
@@ -938,19 +929,40 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
   bool const is_bounds_pg =
     is_bounds_page(s->setup.page, s->setup.col.start_row, min_row, num_rows, has_repetition);
 
-  // if we have size info, then we only need to do this for bounds pages
-  if (pp->has_value_info && !is_bounds_pg) {
-    // check if we need to store values from the index
-    if (t == 0 && is_page_contained(s->setup.page, s->setup.col.start_row, min_row, num_rows)) {
+  auto const& col = s->setup.col;
+  // Only BYTE_ARRAY has byte counts in the offset index.
+  if (pp->has_value_info && !is_bounds_pg && col.physical_type == Type::BYTE_ARRAY) {
+    if (t == 0 && is_page_contained(s->setup.page, col.start_row, min_row, num_rows)) {
       pp->str_bytes = pp->str_bytes_from_index;
     }
     return;
   }
 
-  auto const& col  = s->setup.col;
   size_t str_bytes = 0;
-  // short circuit for FIXED_LEN_BYTE_ARRAY
   if (col.physical_type == Type::FIXED_LEN_BYTE_ARRAY) {
+    // An adjacent list page can have no selected rows of its own. It can only contribute
+    // values by continuing a selected row from the previous page. Indexed pages start on
+    // row boundaries, and a continuation at or before min_row belongs to a skipped row.
+    auto const page_start_row = col.start_row + pp->chunk_row;
+    if (s->setup.num_rows == 0 && (pp->has_value_info || page_start_row <= min_row)) { return; }
+
+    // Validate the entire fixed-width payload before allocating the output. Even a clipped
+    // read needs the correct stream stride for BYTE_STREAM_SPLIT.
+    if (is_flba_fixed_width_page(*pp, col)) {
+      auto const expected_bytes =
+        static_cast<size_t>(pp->num_valids_all) * s->output_cvt.dtype_len_in;
+      auto const available = static_cast<size_t>(s->stream.dict_size);
+      bool const split     = pp->encoding == Encoding::BYTE_STREAM_SPLIT;
+      if (s->stream.dict_size < 0 ||
+          (split ? expected_bytes != available : expected_bytes > available)) {
+        if (t == 0) {
+          auto const error = split ? decode_error::INVALID_BYTE_STREAM_SPLIT_SIZE
+                                   : decode_error::STRING_DATA_OVERRUN;
+          set_error(static_cast<kernel_error::value_type>(error), error_code);
+        }
+        return;
+      }
+    }
     str_bytes = static_cast<size_t>(pp->num_valids) * s->output_cvt.dtype_len_in;
   } else {
     // now process string info in the range [start_value, end_value)

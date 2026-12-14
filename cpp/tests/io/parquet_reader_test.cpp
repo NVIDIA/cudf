@@ -7068,16 +7068,6 @@ TYPED_TEST(ParquetPredicatePushdownTestAST, FilterTyped)
   }
 }
 
-// One type per family for the slower JIT tests, since each type and expression compiles a kernel
-using SupportedTestTypesJIT = cudf::test::Types<int32_t,
-                                                double,
-                                                cudf::string_view,
-                                                cudf::timestamp_ms,
-                                                cudf::duration_ms,
-                                                numeric::decimal32,
-                                                numeric::decimal64,
-                                                numeric::decimal128>;
-
 template <typename T>
 struct ParquetPredicatePushdownTestJIT : public ParquetReaderTest {};
 TYPED_TEST_SUITE(ParquetPredicatePushdownTestJIT, SupportedTestTypesAST);
@@ -7085,6 +7075,15 @@ TYPED_TEST_SUITE(ParquetPredicatePushdownTestJIT, SupportedTestTypesAST);
 TYPED_TEST(ParquetPredicatePushdownTestJIT, FilterTyped)
 {
   filter_typed_test<TypeParam, true>();
+  // One type per family for the slower JIT tests, since each type and expression compiles a kernel
+  using SupportedTestTypesJIT = cudf::test::Types<int32_t,
+                                                  double,
+                                                  cudf::string_view,
+                                                  cudf::timestamp_ms,
+                                                  cudf::duration_ms,
+                                                  numeric::decimal32,
+                                                  numeric::decimal64,
+                                                  numeric::decimal128>;
   if constexpr (cudf::test::Exists<TypeParam, SupportedTestTypesJIT>) {
     filter_unary_operation_typed_test<TypeParam, true>();
     if constexpr (cudf::is_fixed_point<TypeParam>()) {

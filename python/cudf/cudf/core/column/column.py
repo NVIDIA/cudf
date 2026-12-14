@@ -3047,8 +3047,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                 op, col_dtype, plc_scalar
             )
             if (
-                isinstance(self.dtype, np.dtype)
-                and isinstance(col_dtype, np.dtype)
+                isinstance(col_dtype, np.dtype)
                 and col_dtype.kind in "biuf"
                 and plc_scalar.type() == dtype_to_pylibcudf_type(col_dtype)
             ):

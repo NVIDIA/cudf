@@ -42,19 +42,20 @@ def test_dataframe_duplicated(data, subset, keep):
     not PANDAS_GE_31, reason="pandas 3.1 empty-frame duplicated semantics"
 )
 @pytest.mark.parametrize(
-    "index",
+    "frame",
     [
-        pd.Index([0, 1], name="rows"),
-        pd.Index(["a", "a"], name="rows"),
-        pd.Index([], dtype="int64", name="rows"),
+        pd.DataFrame(index=pd.Index([0, 1], name="rows")),
+        pd.DataFrame(index=pd.Index(["a", "a"], name="rows")),
+        pd.DataFrame(index=pd.Index([], dtype="int64", name="rows")),
+        pd.DataFrame(index=pd.Index([1, None], dtype="Int64", name="rows")),
+        pd.DataFrame({"a": pd.Series(dtype="Int64")}),
     ],
 )
 @pytest.mark.parametrize("keep", ["first", "last", False])
-def test_duplicated_empty_columns_preserves_index(index, keep):
-    expected = pd.DataFrame(index=index)
-    actual = cudf.from_pandas(expected)
-    assert_eq(expected.duplicated(keep=keep), actual.duplicated(keep=keep))
-    assert_eq(
-        expected[expected.duplicated(keep=keep)],
-        actual[actual.duplicated(keep=keep)],
-    )
+def test_duplicated_empty_frame(frame, keep):
+    gdf = cudf.from_pandas(frame)
+    expected = frame.duplicated(keep=keep)
+    actual = gdf.duplicated(keep=keep)
+    assert actual.dtype == expected.dtype
+    assert_eq(expected, actual)
+    assert_eq(frame[expected], gdf[actual])

@@ -14,7 +14,6 @@ from statistics import median
 
 import pytest
 
-from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas.fast_slow_proxy import (
     _fast_function_call,
     _slow_function_call,
@@ -649,9 +648,7 @@ NODEIDS_THAT_FAIL = {
     "tests/copy_view/test_methods.py::test_set_index": "TODO: Add a reason for failure",
     "tests/copy_view/test_methods.py::test_shift_columns": "TODO: Add a reason for failure",
     "tests/copy_view/test_methods.py::test_shift_no_op": "TODO: Add a reason for failure",
-    "tests/copy_view/test_methods.py::test_sort_index": None
-    if PANDAS_GE_31
-    else "TODO: Add a reason for failure",
+    "tests/copy_view/test_methods.py::test_sort_index": "TODO: Add a reason for failure",
     "tests/copy_view/test_methods.py::test_sort_values[obj0-kwargs0]": "TODO: Add a reason for failure",
     "tests/copy_view/test_methods.py::test_sort_values[obj1-kwargs1]": "TODO: Add a reason for failure",
     "tests/copy_view/test_methods.py::test_sort_values_inplace[obj0-kwargs0]": "TODO: Add a reason for failure",

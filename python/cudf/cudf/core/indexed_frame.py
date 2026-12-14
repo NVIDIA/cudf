@@ -3456,12 +3456,6 @@ class IndexedFrame(Frame):
         4     True
         dtype: bool
         """
-        if PANDAS_GE_31 and isinstance(self, cudf.DataFrame) and self.empty:
-            return cudf.Series._from_column(
-                as_column(False, dtype=np.dtype("bool"), length=len(self)),
-                index=self.index,
-                attrs=self.attrs,
-            )
         subset = self._preprocess_subset(subset)
 
         name = None

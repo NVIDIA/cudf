@@ -297,7 +297,17 @@ def test_quent_records_spills(
         for transfer in transfers
         for role in ("trigger", "owner")
     )
-    assert any(transfer["owner"] is not None for transfer in transfers)
+    assert any(
+        transfer_channels[transfer["channel"]["target"]] == "spill"
+        and transfer["owner"] is not None
+        and transfer["owner_site"]
+        for transfer in transfers
+    )
+    # A reservation can trigger spilling before the periodic check runs.
+    for transfer in transfers:
+        if transfer["reason"] == "periodic":
+            assert transfer["trigger"] is None
+            assert transfer["trigger_site"] is None
 
 
 def test_quent_records_unspills(
@@ -331,17 +341,28 @@ def test_quent_records_unspills(
             assert len(restored) == 1
 
     events = _stored_events(quent_context.run_root)
-    channel_id = str(worker.worker_resources.spill_channel_ids["host", "device"])
+    memory_types = {
+        event["id"]: event["data"]["ReservableMemory"]["Declared"]["memory_type"]
+        for event in _of_type(events, "ReservableMemory")
+        if "Declared" in event["data"]["ReservableMemory"]
+    }
+    unspill_channels = {
+        event["id"]: channel
+        for event in _of_type(events, "DataChannel")
+        if (channel := event["data"]["DataChannel"]["Declared"])["channel_type"]
+        == "unspill"
+    }
     [transfer] = [
         event
         for event in _of_type(events, "Spill")
-        if event["data"]["Spill"]
-        .get("Transferring", {})
-        .get("channel", {})
-        .get("target")
-        == channel_id
+        if (values := event["data"]["Spill"].get("Transferring")) is not None
+        and values["channel"]["target"] in unspill_channels
     ]
-    assert transfer["data"]["Spill"]["Transferring"]["channel"]["data"]["bytes"] > 0
+    channel_ref = transfer["data"]["Spill"]["Transferring"]["channel"]
+    channel = unspill_channels[channel_ref["target"]]
+    assert memory_types[channel["source"]["target"]] == "host"
+    assert memory_types[channel["target"]["target"]] == "device"
+    assert channel_ref["data"]["bytes"] > 0
     [completed] = [
         event
         for event in _of_type(events, "Spill")

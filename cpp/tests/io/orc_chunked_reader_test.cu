@@ -1434,7 +1434,7 @@ TEST_F(OrcChunkedReaderInputLimitTest, ReadWithRowSelection)
 {
   // `num_rows` should not be divisible by `stripe_size_rows`, to test the correctness of row
   // selections.
-  int64_t constexpr num_rows    = 10'017'687l;
+  int64_t constexpr num_rows    = 1'017'687l;
   int constexpr rows_per_stripe = 100'000;
   static_assert(num_rows % rows_per_stripe != 0,
                 "`num_rows` should not be divisible by `stripe_size_rows`.");

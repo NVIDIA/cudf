@@ -169,7 +169,7 @@ jobs:
       matrix_filter: map(select(.GPU != "gb300" and .GPU != "gh200"))
       matrix_type: nightly
   conda-python-other-tests:
-    # Tests for dask_cudf, custreamz, cudf_kafka are separated for CI parallelism
+    # Run dask_cudf and cudf_streaming separately from cuDF for CI parallelism.
     permissions:
       actions: read
       contents: read

@@ -7075,6 +7075,7 @@ TYPED_TEST_SUITE(ParquetPredicatePushdownTestJIT, SupportedTestTypesAST);
 TYPED_TEST(ParquetPredicatePushdownTestJIT, FilterTyped)
 {
   filter_typed_test<TypeParam, true>();
+
   // One type per family for the slower JIT tests, since each type and expression compiles a kernel
   using SupportedTestTypesJIT = cudf::test::Types<int32_t,
                                                   double,

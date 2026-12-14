@@ -8,14 +8,13 @@ from libcpp.pair cimport pair
 from libcpp.span cimport span as std_span
 from libcpp.vector cimport vector
 
-from rmm.librmm.memory_resource cimport device_async_resource_ref
-
 from pylibcudf.exception_handler cimport libcudf_exception_handler
 from pylibcudf.libcudf.io.datasource cimport datasource
 from pylibcudf.libcudf.io.text cimport byte_range_info
 from pylibcudf.libcudf.utilities.device_buffer cimport (
     device_buffer as cuda_device_buffer,
 )
+from pylibcudf.libcudf.utilities.memory_resource cimport device_resource_ref
 from pylibcudf.libcudf.utilities.span cimport device_span
 
 ctypedef const uint8_t const_uint8_t
@@ -42,7 +41,7 @@ cdef extern from * nogil:
         std::span<cudf::io::text::byte_range_info const> byte_ranges,
         cudf::io::parquet::io_submission_policy policy,
         cudaStream_t stream,
-        rmm::device_async_resource_ref mr)
+        cuda::mr::device_resource_ref mr)
     {
         auto [buffers, spans] = cudf::io::parquet::fetch_bloom_filters_to_device(
             datasource, byte_ranges, policy, cuda::stream_ref{stream}, mr);
@@ -60,7 +59,7 @@ cdef extern from * nogil:
         std::span<cudf::io::text::byte_range_info const> byte_ranges,
         cudf::io::parquet::io_submission_policy policy,
         cudaStream_t stream,
-        rmm::device_async_resource_ref mr)
+        cuda::mr::device_resource_ref mr)
     {
         auto [buffers, spans, fut] =
             cudf::io::parquet::fetch_byte_ranges_to_device_async(
@@ -84,7 +83,7 @@ cdef extern from * nogil:
             std_span[const_byte_range_info] byte_ranges,
             io_submission_policy policy,
             cudaStream_t stream,
-            device_async_resource_ref mr,
+            device_resource_ref mr,
         ) except +libcudf_exception_handler
 
     pair[unique_ptr[cuda_device_buffer[uint8_t]], vector[device_span[const_uint8_t]]] \
@@ -93,7 +92,7 @@ cdef extern from * nogil:
             std_span[const_byte_range_info] byte_ranges,
             io_submission_policy policy,
             cudaStream_t stream,
-            device_async_resource_ref mr,
+            device_resource_ref mr,
         ) except +libcudf_exception_handler
 
 cdef extern from "cudf/io/parquet_io_utils.hpp" \

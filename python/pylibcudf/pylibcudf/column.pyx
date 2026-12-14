@@ -40,6 +40,7 @@ from pylibcudf.libcudf.utilities.traits cimport is_fixed_width
 
 from rmm.pylibrmm.device_buffer cimport DeviceBuffer
 from rmm.pylibrmm.stream cimport Stream
+from pylibcudf.libcudf.utilities.memory_resource cimport to_device_resource_ref
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 
 from ._interop_helpers cimport (
@@ -510,7 +511,7 @@ cdef class Column:
                     move(dereference(c_schema)),
                     move(dereference(c_device_array)),
                     _cs,
-                    result.mr.get_mr(),
+                    to_device_resource_ref(result.mr.get_mr()),
                 )
             result.col.swap(c_result)
 
@@ -531,7 +532,7 @@ cdef class Column:
                     move(dereference(c_schema)),
                     move(dereference(c_array)),
                     _cs,
-                    result.mr.get_mr(),
+                    to_device_resource_ref(result.mr.get_mr()),
                 )
             result.col.swap(c_result)
 
@@ -555,7 +556,7 @@ cdef class Column:
                 c_result = make_unique[arrow_column](
                     move(dereference(c_arrow_stream)),
                     _cs,
-                    result.mr.get_mr(),
+                    to_device_resource_ref(result.mr.get_mr()),
                 )
             result.col.swap(c_result)
 
@@ -881,7 +882,7 @@ cdef class Column:
                 dereference(c_scalar),
                 size,
                 _cs,
-                mr.get_mr()
+                to_device_resource_ref(mr.get_mr())
             )
         return Column.from_libcudf(move(c_result), _stream, mr)
 
@@ -913,7 +914,7 @@ cdef class Column:
         mr = _get_memory_resource(mr)
 
         with nogil:
-            result = get_element(cv, 0, _cs, mr.get_mr())
+            result = get_element(cv, 0, _cs, to_device_resource_ref(mr.get_mr()))
 
         return Scalar.from_libcudf(move(result))
 
@@ -950,7 +951,7 @@ cdef class Column:
                 dereference(slr.get()),
                 size,
                 _cs,
-                mr.get_mr()
+                to_device_resource_ref(mr.get_mr())
             )
         return Column.from_libcudf(move(c_result), _stream, mr)
 
@@ -1341,7 +1342,7 @@ cdef class Column:
         c_self = self.view()
         mr = _get_memory_resource(mr)
         with nogil:
-            raw_host_array_ptr = to_arrow_host_raw(c_self, _cs, mr.get_mr())
+            raw_host_array_ptr = to_arrow_host_raw(c_self, _cs, to_device_resource_ref(mr.get_mr()))
         try:
             return _arrow_to_pylist_impl(dtype, raw_host_array_ptr, large_offsets)
         finally:
@@ -1472,7 +1473,7 @@ cdef class Column:
         mr = _get_memory_resource(mr)
         cdef column_view c_self = self.view()
         with nogil:
-            c_result = make_unique[cpp_column](c_self, _cs, mr.get_mr())
+            c_result = make_unique[cpp_column](c_self, _cs, to_device_resource_ref(mr.get_mr()))
         return Column.from_libcudf(move(c_result), _stream, mr)
 
     cpdef uint64_t device_buffer_size(self):

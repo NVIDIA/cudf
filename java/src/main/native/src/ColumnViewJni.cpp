@@ -2464,8 +2464,11 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_getNativeDataAddress(JNIE
         result = reinterpret_cast<jlong>(view.chars_begin(cudf::get_default_stream()));
       }
     } else if (column->type().id() != cudf::type_id::LIST &&
-               column->type().id() != cudf::type_id::STRUCT) {
-      result = reinterpret_cast<jlong>(column->data<char>());
+               column->type().id() != cudf::type_id::STRUCT &&
+               column->type().id() != cudf::type_id::EMPTY) {
+      auto const offset_bytes =
+        static_cast<std::size_t>(column->offset()) * cudf::size_of(column->type());
+      result = reinterpret_cast<jlong>(column->head<char>() + offset_bytes);
     }
     return result;
   }

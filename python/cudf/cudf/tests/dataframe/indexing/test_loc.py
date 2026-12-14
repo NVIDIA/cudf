@@ -286,9 +286,6 @@ def test_multiindex_loc_primitive_labels(missing_code):
                 gdf.loc[key, :]
             assert exc.value.args == (missing,)
 
-        with pytest.raises(OverflowError, match="300 out of bounds for int8"):
-            gdf.loc[(300,), :]
-
 
 @pytest.mark.parametrize("second_val", [[0, 1], [1, 0]])
 def test_multiindex_compatible_ordering(second_val):

@@ -291,7 +291,7 @@ class CudfEngine(ArrowDatasetEngine):
             set_object_dtypes_from_pa_schema(df, schema)
 
             if index and (index[0] in df.columns):
-                df = df.set_index(index[0])
+                df._set_index(index[0], infer_range=False, inplace=True)
             elif index is False and df.index.names != [None]:
                 # If index=False, we shouldn't have a named index
                 df.reset_index(inplace=True)
@@ -322,7 +322,7 @@ class CudfEngine(ArrowDatasetEngine):
     ):
         preserve_index = False
         if len(index_cols) and set(index_cols).issubset(set(df.columns)):
-            df.set_index(index_cols, drop=True, inplace=True)
+            df._set_index(index_cols, infer_range=False, inplace=True)
             preserve_index = True
         if partition_on:
             md = write_to_dataset(

@@ -1261,6 +1261,15 @@ def test_csv_reader_oversized_byte_range():
     assert pd_df.shape == cu_df.shape
 
 
+@pytest.mark.parametrize("index_col", [0, "i"])
+def test_csv_reader_preserves_integer_index(index_col):
+    data = "i,x\n10,1\n12,2\n14,3\n"
+    kwargs = {"index_col": index_col, "dtype": {"i": "int32"}}
+    expected = pd.read_csv(StringIO(data), **kwargs)
+    actual = read_csv(StringIO(data), **kwargs)
+    assert_eq(expected, actual, check_index_type=True)
+
+
 def test_csv_reader_index_col():
     buffer = "0,1,2\n3,4,5\n6,7,8"
     names = ["int1", "int2", "int3"]

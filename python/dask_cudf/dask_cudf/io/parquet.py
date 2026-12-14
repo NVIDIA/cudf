@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -292,7 +292,7 @@ class CudfReadParquetPyarrowFS(ReadParquetPyarrowFS):
         else:
             df = cudf.DataFrame.from_arrow(table)
             if index_name is not None:
-                return df.set_index(index_name)
+                df._set_index(index_name, infer_range=False, inplace=True)
         return df
 
     @staticmethod

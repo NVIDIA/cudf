@@ -2929,6 +2929,8 @@ def test_concat_with_axis():
     "objs",
     [
         [pd.RangeIndex(0, 10), pd.RangeIndex(10, 20)],
+        [pd.RangeIndex(3, name="x"), pd.Index([3], name="x")],
+        [pd.Index([3], name="x"), pd.RangeIndex(3, name="x")],
         [pd.RangeIndex(10, 20), pd.RangeIndex(22, 40), pd.RangeIndex(50, 60)],
         [pd.RangeIndex(10, 20, 2), pd.RangeIndex(20, 40, 2)],
     ],

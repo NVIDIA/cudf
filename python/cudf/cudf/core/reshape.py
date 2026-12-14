@@ -550,7 +550,7 @@ def _concat_impl(
 
     # If we get here, we are always concatenating along axis 0 (the rows).
     typ = type(objs[0])
-    if len({type(o) for o in objs}) > 1:
+    if not issubclass(typ, cudf.Index) and len({type(o) for o in objs}) > 1:
         _normalize_series_and_dataframe(objs, axis=axis)
         typ = cudf.DataFrame
 

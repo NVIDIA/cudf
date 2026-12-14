@@ -324,7 +324,11 @@ def read_orc(
                         range_idx = range_idx[:num_rows]
                     df.index = range_idx
                 else:
-                    df = df.set_index(list(index_col_names.values()))
+                    df._set_index(
+                        list(index_col_names.values()),
+                        infer_range=False,
+                        inplace=True,
+                    )
 
             if reset_index_name:
                 df.index.names = [None] * df.index.nlevels

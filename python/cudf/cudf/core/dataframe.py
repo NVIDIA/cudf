@@ -3656,6 +3656,26 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         """
 
         inplace = self._check_inplace_deprecation(inplace, "set_index")
+        return self._set_index(
+            keys,
+            drop=drop,
+            append=append,
+            inplace=inplace,
+            verify_integrity=verify_integrity,
+            infer_range=True,
+        )
+
+    def _set_index(
+        self,
+        keys,
+        *,
+        infer_range: bool,
+        drop: bool = True,
+        append: bool = False,
+        inplace: bool = False,
+        verify_integrity: bool = False,
+    ) -> Self | None:
+        """Keep stored index columns materialized when infer_range is False."""
         if not isinstance(keys, list):
             keys = [keys]
         if len(keys) == 0:
@@ -3736,7 +3756,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 )
             else:
                 idx = Index._from_column(data_to_add[0], name=names[0])
-                if isinstance(idx.dtype, np.dtype) and idx.dtype.kind == "i":
+                if (
+                    infer_range
+                    and isinstance(idx.dtype, np.dtype)
+                    and idx.dtype.kind == "i"
+                ):
                     if not len(idx):
                         idx = RangeIndex(0, name=idx.name)
                     elif len(idx) > 1:
@@ -6448,7 +6472,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         # https://github.com/apache/arrow/issues/15178
                         out = out.set_index(idx)
                 else:
-                    out = out.set_index(index_col)
+                    out._set_index(index_col, infer_range=False, inplace=True)
             if (
                 len(out.index.names) == 1
                 and out.index.names[0] == "__index_level_0__"
@@ -6706,7 +6730,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             index=new_index,
         )
         if is_scalar(index) and index is not None:
-            df = df.set_index(index)
+            df._set_index(index, infer_range=False, inplace=True)
         return df
 
     @_performance_tracking

@@ -819,6 +819,7 @@ def assert_frame_equal(
             and type(rcol := right._data.get(name)) is type(lcol)
             and lcol.dtype == rcol.dtype
         }
+        # One batch avoids a device synchronization per matching column.
         if len(eligible) > 1:
             lcols, rcols = zip(*eligible.values(), strict=True)
             boundary = len(lcols)

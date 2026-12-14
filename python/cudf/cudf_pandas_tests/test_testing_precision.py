@@ -8,6 +8,7 @@ import pytest
 
 from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED
+from cudf.pandas.fast_slow_proxy import _State, as_proxy_object
 
 if not LOADED:
     raise ImportError("These tests must be run with cudf.pandas loaded")
@@ -52,3 +53,18 @@ def test_float_tolerance_keeps_gpu_execution(
     with monkeypatch.context() as context:
         context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
         compare(left, right, check_exact=False, rtol=1e-6, atol=0)
+
+
+def test_resident_assertions_preserve_comparison_results():
+    pdf = pd.Series([100_000_000, 1])
+    left = as_proxy_object(pdf)
+    equal = as_proxy_object(pdf.copy())
+    close = as_proxy_object(pd.Series([100_000_001, 1]))
+    different = as_proxy_object(pd.Series([100_010_000, 1]))
+
+    xpd.testing.assert_series_equal(left, equal)
+    assert left._fsproxy_state is equal._fsproxy_state is _State.SLOW
+
+    xpd.testing.assert_series_equal(left, close)
+    with pytest.raises(AssertionError):
+        xpd.testing.assert_series_equal(left, different)

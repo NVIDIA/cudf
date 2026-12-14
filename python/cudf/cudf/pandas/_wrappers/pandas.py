@@ -41,6 +41,7 @@ import cudf
 from cudf.core._compat import PANDAS_GE_31
 
 from ... import testing as cudf_testing
+from ...options import _env_get_bool
 from ..annotation import nvtx
 from ..fast_slow_proxy import (
     _CUDF_PANDAS_NVTX_COLORS,
@@ -1795,19 +1796,24 @@ class _AssertionProxy(_FunctionProxy):
             and issubclass(type(right), _FinalProxy)
             and left._fsproxy_state is _State.SLOW
             and right._fsproxy_state is _State.SLOW
+            and not _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False)
+            and not _env_get_bool("LOG_FAST_FALLBACK", False)
+            and not _env_get_bool("CUDF_PANDAS_DEBUGGING", False)
             and _resident_assertion_axes_match(
                 left._fsproxy_wrapped, right._fsproxy_wrapped
             )
         ):
-            # A read-only assertion can compare resident pandas objects
-            # without uploading either operand.
-            return _fast_slow_function_call(
-                call_operator,
-                self,
-                args,
-                kwargs,
-                _fast_rejection_reason="Both assertion operands are pandas-resident",
-            )[0]
+            try:
+                return _fast_slow_function_call(
+                    call_operator,
+                    self,
+                    args,
+                    kwargs,
+                    _fast_rejection_reason="Both assertion operands are pandas-resident",
+                )[0]
+            except Exception:
+                # The original comparison also succeeds if only cuDF accepts it.
+                pass
         return super().__call__(*args, **kwargs)
 
 

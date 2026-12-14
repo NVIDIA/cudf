@@ -3,7 +3,9 @@
 
 """Bounded GitHub evidence for issue routing suggestions."""
 
+import json
 import re
+from collections import Counter
 from datetime import timedelta
 from subprocess import TimeoutExpired
 from urllib.parse import urlencode
@@ -55,20 +57,114 @@ def component_for_path(path):
     return None
 
 
+def failure_category(error):
+    # GitHub CLI error text can include a query or response. Only emit fixed categories.
+    if isinstance(error, TimeoutExpired):
+        return "timeout"
+    if isinstance(error, json.JSONDecodeError):
+        return "invalid_json"
+    message = str(error).casefold()
+    if "secondary rate limit" in message or "abuse detection" in message:
+        return "secondary_rate_limit"
+    if "api rate limit exceeded" in message:
+        return "primary_rate_limit"
+    if "rate limit" in message or "http 429" in message:
+        return "rate_limited"
+    for status in (401, 403, 404, 422):
+        if f"http {status}" in message:
+            return f"http_{status}"
+    if re.search(r"\bhttp 5[0-9]{2}\b", message):
+        return "http_5xx"
+    return "api_error"
+
+
+def log_quota(github, *, search_github=None):
+    if search_github is None or search_github is github:
+        sources = [("default", github, ("core", "search"))]
+    else:
+        sources = [
+            ("project", github, ("core",)),
+            ("workflow", search_github, ("search",)),
+        ]
+
+    quota = {}
+    for credential, client, buckets in sources:
+        try:
+            resources = client.get("rate_limit", timeout=10)["resources"]
+            for bucket in buckets:
+                quota[bucket] = {
+                    field: int(resources[bucket][field])
+                    for field in ("limit", "remaining", "used", "reset")
+                }
+        except (
+            KeyError,
+            TypeError,
+            ValueError,
+            RuntimeError,
+            TimeoutExpired,
+        ) as error:
+            print(
+                json.dumps(
+                    {
+                        "triage_quota_error": failure_category(error),
+                        "credential": credential,
+                    }
+                )
+            )
+    if quota:
+        print(json.dumps({"triage_quota": quota}))
+    return "core" in quota
+
+
 class RoutingEvidence:
-    def __init__(self, github, repository):
+    def __init__(self, github, repository, *, search_github=None):
         self.github = github
+        # The Project credential can read rosters but GitHub rejects its repo-scoped searches.
+        self.search_github = (
+            search_github if search_github is not None else github
+        )
         self.repository = repository
         self.root = f"repos/{repository}"
         self.cache = {}
+        self.attempts = Counter()
+        self.failures = Counter()
 
-    def get(self, endpoint):
+    def get(self, endpoint, stage):
         if endpoint not in self.cache:
+            self.attempts[stage] += 1
+            github = self.search_github if stage == "search" else self.github
             try:
-                self.cache[endpoint] = self.github.get(endpoint, timeout=6)
-            except (RuntimeError, TimeoutExpired):
+                self.cache[endpoint] = github.get(endpoint, timeout=6)
+            except (
+                RuntimeError,
+                TimeoutExpired,
+                json.JSONDecodeError,
+            ) as error:
+                self.failures[stage, failure_category(error)] += 1
                 self.cache[endpoint] = None
+            else:
+                if stage == "search" and self.cache[endpoint].get(
+                    "incomplete_results"
+                ):
+                    self.failures[stage, "incomplete_results"] += 1
         return self.cache[endpoint]
+
+    def log_diagnostics(self):
+        print(
+            json.dumps(
+                {"triage_lookup_attempts": dict(self.attempts)}, sort_keys=True
+            )
+        )
+        for (stage, category), count in sorted(self.failures.items()):
+            print(
+                json.dumps(
+                    {
+                        "triage_lookup": stage,
+                        "category": category,
+                        "count": count,
+                    }
+                )
+            )
 
     def recent_work(self, issue, terms):
         if not terms:
@@ -85,7 +181,7 @@ class RoutingEvidence:
                     "per_page": 8,
                 }
             )
-            response = self.get(f"search/issues?{query}")
+            response = self.get(f"search/issues?{query}", "search")
             if response is None or response.get("incomplete_results"):
                 unavailable = True
                 continue
@@ -112,7 +208,7 @@ class RoutingEvidence:
         work = []
         for pr, title, body in candidates[:4]:
             endpoint = f"{self.root}/pulls/{pr['number']}"
-            details = self.get(endpoint)
+            details = self.get(endpoint, "pr_details")
             if details is None:
                 unavailable = True
                 continue
@@ -122,7 +218,7 @@ class RoutingEvidence:
             merged = parse_time(merged_at)
             if not since <= merged <= opened:
                 continue
-            paths = self.get(f"{endpoint}/files?per_page=30")
+            paths = self.get(f"{endpoint}/files?per_page=30", "changed_files")
             unavailable |= paths is None
             path = matches(" ".join(file["filename"] for file in paths or []))
             terms_matched = title | body | path
@@ -175,7 +271,7 @@ class RoutingEvidence:
         best = None
         for number, details, merged, _, terms_matched, strength in work:
             reviews = self.get(
-                f"{self.root}/pulls/{number}/reviews?per_page=100"
+                f"{self.root}/pulls/{number}/reviews?per_page=100", "reviews"
             )
             unavailable |= reviews is None
             author = (details.get("user") or {}).get("login", "").casefold()
@@ -214,7 +310,7 @@ class RoutingEvidence:
         number = int(numbers.pop())
         if number == issue["number"]:
             return None
-        related = self.get(f"{self.root}/issues/{number}")
+        related = self.get(f"{self.root}/issues/{number}", "parent_issue")
         return related if related and "pull_request" not in related else None
 
     def coordinator(self, issue, eligible):
@@ -229,7 +325,7 @@ class RoutingEvidence:
         )
         by_owner = {}
         for number in [n for n in numbers if n != issue["number"]][:5]:
-            related = self.get(f"{self.root}/issues/{number}")
+            related = self.get(f"{self.root}/issues/{number}", "related_issue")
             if not related or "pull_request" in related:
                 continue
             for assignee in related.get("assignees", []):

@@ -112,6 +112,7 @@ bool expect_columns_equal(cudf::column_view const& lhs,
  *
  * Compares floating point types by ULP (units in the last place) distance:
  * the number of representable floating-point values between the two operands.
+ * Signed zeros compare equal, as do NaNs; infinity is one ULP beyond the largest finite value.
  * Treats null elements as equivalent.
  *
  * @note This function should not be used directly. Use `CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT`

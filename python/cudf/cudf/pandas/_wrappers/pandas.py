@@ -319,7 +319,13 @@ def _DataFrame_join(
 ):
     # Resolve deprecated arguments once, even when pandas must retry the join.
     suffixes = _resolve_join_suffixes(lsuffix, rsuffix, suffixes)
-    return _FastSlowAttribute("join").__get__(self, type(self))(
+    # As a callable passed to pipe, join receives the backend frame directly.
+    join = (
+        _FastSlowAttribute("join").__get__(self, type(self))
+        if is_proxy_object(self)
+        else self.join
+    )
+    return join(
         other, on=on, how=how, sort=sort, validate=validate, suffixes=suffixes
     )
 

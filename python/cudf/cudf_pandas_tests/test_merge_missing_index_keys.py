@@ -109,3 +109,43 @@ def test_failing_join_warns_once_before_fallback():
                 frame.join(frame, lsuffix="")
         assert len(seen) == 1
         assert seen[0].category is pd.errors.Pandas4Warning
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 missing MultiIndex merge keys"
+)
+@pytest.mark.parametrize("index_side", ["left", "right"])
+@pytest.mark.parametrize(
+    "level, first, how",
+    [
+        (pd.CategoricalIndex([1]), 1.5, "inner"),
+        (pd.array([1, None, 2**24 + 1], dtype="Int64"), 1, "outer"),
+        (pd.array([1, None, 1e100], dtype="Float64"), 1, "outer"),
+    ],
+)
+def test_merge_multiindex_numeric_keys(
+    index_side, level, first, how, monkeypatch
+):
+    keys = ["key", "group"]
+    index = pd.MultiIndex.from_arrays([level, [0] * len(level)], names=keys)
+    indexed = pd.DataFrame({"value": range(len(level))}, index=index)
+    data = pd.DataFrame(
+        {"key": np.array([first, np.nan], dtype="float32"), "group": [0, 0]}
+    )
+
+    def merge(data, indexed):
+        if index_side == "right":
+            return data.merge(indexed, left_on=keys, right_index=True, how=how)
+        return indexed.merge(data, left_index=True, right_on=keys, how=how)
+
+    expected = merge(data, indexed)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    result = merge(xpd.DataFrame(data), xpd.DataFrame(indexed))
+    # The empty categorical join has an object key in pandas and a
+    # numeric key in cuDF. Check the widened nullable results exactly.
+    pd.testing.assert_frame_equal(
+        result._fsproxy_slow,
+        expected,
+        check_exact=True,
+        check_dtype=how == "outer",
+    )

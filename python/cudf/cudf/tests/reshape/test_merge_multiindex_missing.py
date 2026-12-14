@@ -95,3 +95,36 @@ def test_mixed_merge_with_empty_column_keys(index_side, how, size):
         cudf.from_pandas(right), how=how, **kwargs
     )
     assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 matches missing MultiIndex merge keys"
+)
+@pytest.mark.parametrize("index_side", ["left", "right"])
+@pytest.mark.parametrize("named", [False, True])
+def test_outer_merge_sorts_missing_keys_together(index_side, named):
+    keys = ["key", "group"]
+    data = pd.DataFrame({"key": [np.nan], "group": [2]})
+    index = pd.MultiIndex.from_tuples([(np.nan, 1), (0.0, 3)], names=keys)
+    indexed = pd.DataFrame({"value": [1, 2]}, index=index)
+
+    def merge(data, indexed):
+        if index_side == "right":
+            left, right = data, indexed
+            kwargs = {"left_on": keys, "right_index": True}
+        else:
+            left, right = indexed, data
+            kwargs = {"right_on": keys, "left_index": True}
+        if named:
+            kwargs = {"on": keys}
+        return left.merge(right, how="outer", sort=True, **kwargs)
+
+    expected = merge(data, indexed)
+    actual = merge(
+        cudf.DataFrame(data, nan_as_null=False), cudf.from_pandas(indexed)
+    )
+    assert_eq(expected, actual)
+    # The index-only missing key stays null and the column NaN stays valid.
+    values = actual["key"].to_arrow().to_pylist()
+    assert values[1] is None
+    assert np.isnan(values[2])

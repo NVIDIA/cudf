@@ -3,6 +3,7 @@
 
 import warnings
 
+import numpy as np
 import pandas as xpd
 import pytest
 
@@ -27,6 +28,15 @@ def test_join_omitted_suffixes_is_quiet(monkeypatch):
             result = left.join(right)
     assert not caught
     assert result.to_dict() == {"a": {0: 1.0}, "b": {0: 2.0}}
+
+
+def test_pipe_unbound_join(monkeypatch):
+    left = pd.DataFrame({"a": [1]})
+    right = pd.DataFrame({"b": [2]})
+    expected = left.pipe(pd.DataFrame.join, right)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    result = xpd.DataFrame(left).pipe(xpd.DataFrame.join, xpd.DataFrame(right))
+    assert_eq(result._fsproxy_fast, expected)
 
 
 def _join_with_warnings(module, kwargs):
@@ -66,7 +76,15 @@ def test_join_legacy_warning_count_including_cpu_fallback(kwargs):
     assert len(actual_warnings) == int(PANDAS_GE_31)
 
 
-@pytest.mark.parametrize("suffixes", [("_left", "_right"), (None, "_right")])
+@pytest.mark.parametrize(
+    "suffixes",
+    [
+        ("_left", "_right"),
+        (None, "_right"),
+        np.array(["_left", "_right"]),
+        pd.Index(["_left", "_right"]),
+    ],
+)
 def test_join_preferred_suffixes(suffixes, monkeypatch):
     kwargs = {"suffixes": suffixes}
     if not PANDAS_GE_31:

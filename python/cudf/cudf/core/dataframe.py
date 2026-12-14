@@ -5114,6 +5114,21 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         lhs, rhs = self, right
         merge_cls = Merge
         is_right_join = how == "right"
+        if isinstance(suffixes, (Index, Series)):
+            suffixes = suffixes.to_arrow().to_pylist()
+        if is_list_like(suffixes) or isinstance(
+            suffixes, (pd.Index, pd.Series)
+        ):
+            suffixes = tuple(suffixes)
+            # pandas only unpacks the pair when columns overlap.
+            if (
+                len(suffixes) != 2
+                and isinstance(right, (DataFrame, Series))
+                and set(self._data).isdisjoint(right._data)
+            ):
+                suffixes = ("", "")
+            elif is_right_join:
+                suffixes = suffixes[::-1]
         if is_right_join:
             # Merge doesn't support right, so just swap.
             # Capture original key params before swap so we can restore
@@ -5127,7 +5142,6 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             lhs, rhs = right, self
             left_on, right_on = right_on, left_on
             left_index, right_index = right_index, left_index
-            suffixes = (suffixes[1], suffixes[0])
             if (
                 orig_on is None
                 and orig_left_on is None

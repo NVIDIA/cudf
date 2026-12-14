@@ -57,3 +57,13 @@ def test_rangeindex_join_preserves_input_identity(
     else:
         assert result is not index and result is not other
     assert_eq(expected_result, result._fsproxy_slow)
+
+
+@pytest.mark.parametrize("columns", [None, pd.Index([], dtype="str")])
+def test_cross_join_empty_columns(columns, monkeypatch):
+    left = pd.DataFrame(index=range(2), columns=columns)
+    right = pd.DataFrame(index=range(3), columns=pd.Index([], dtype="str"))
+    expected = left.join(right, how="cross")
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    actual = xpd.DataFrame(left).join(xpd.DataFrame(right), how="cross")
+    assert_eq(expected, actual._fsproxy_slow, check_column_type=True)

@@ -4,6 +4,7 @@
 import warnings
 from contextlib import nullcontext
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -46,7 +47,10 @@ def test_join_legacy_suffix_warning(kwargs):
 
 @pytest.mark.parametrize("how", ["left", "right", "inner", "outer", "cross"])
 @pytest.mark.parametrize("preferred", [False, True])
-@pytest.mark.parametrize("suffixes", [("_left", "_right"), (None, "_right")])
+@pytest.mark.parametrize(
+    "suffixes",
+    [("_left", "_right"), (None, "_right"), np.array(["_left", "_right"])],
+)
 def test_join_suffix_values(how, preferred, suffixes):
     left = pd.DataFrame({"a": [1.0, 2.0]})
     right = pd.DataFrame({"a": [3.0, 4.0]})
@@ -88,7 +92,8 @@ def test_join_suffix_conflict_has_no_warning(legacy):
 @pytest.mark.parametrize(
     "suffixes", [None, "_right", {}, (), ("_left",), ("a", "b", "c")]
 )
-def test_join_invalid_preferred_suffixes(suffixes):
+@pytest.mark.parametrize("how", ["left", "right"])
+def test_join_invalid_preferred_suffixes(suffixes, how):
     left = pd.DataFrame({"a": [1.0]})
     error = (
         TypeError
@@ -96,13 +101,26 @@ def test_join_invalid_preferred_suffixes(suffixes):
         else ValueError
     )
     with pytest.raises(error):
-        left.join(left, suffixes=suffixes)
+        left.join(left, how=how, suffixes=suffixes)
     frame = cudf.from_pandas(left)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         with pytest.raises(error):
-            frame.join(frame, suffixes=suffixes)
+            frame.join(frame, how=how, suffixes=suffixes)
     assert not caught
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 join suffixes")
+@pytest.mark.parametrize("how", ["left", "right"])
+def test_join_disjoint_columns_unused_suffixes(how):
+    left = pd.DataFrame({"x": [1]})
+    right = pd.DataFrame({"y": [2]})
+    suffixes = ("a", "b", "c")
+    expected = left.join(right, how=how, suffixes=suffixes)
+    actual = cudf.from_pandas(left).join(
+        cudf.from_pandas(right), how=how, suffixes=suffixes
+    )
+    assert_eq(expected, actual)
 
 
 def test_join_legacy_warning_error_preserves_inputs():

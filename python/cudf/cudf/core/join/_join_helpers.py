@@ -87,20 +87,22 @@ def _match_join_keys(
         return _match_categorical_dtypes_both(lcol, rcol, how)  # type: ignore[arg-type]
     elif left_is_categorical or right_is_categorical:
         if left_is_categorical:
-            if how in {"leftsemi", "leftanti"}:
-                # Decategorize both sides and find a common type
-                # instead of casting right to left's categorical
-                # type, which would introduce spurious nulls for
-                # right values not in the left categories.
-                common_type = find_common_type(
-                    (ltype.categories.dtype, rtype)  # type: ignore[union-attr]
-                )
-                return lcol.astype(common_type), rcol.astype(common_type)
-            # pandas decategorizes the key when only one side is categorical,
-            # regardless of the join type.
-            common_type = get_dtype_of_same_kind(rtype, ltype.categories.dtype)  # type: ignore[union-attr]
+            categories, other = ltype.categories.dtype, rcol  # type: ignore[union-attr]
         else:
-            common_type = get_dtype_of_same_kind(ltype, rtype.categories.dtype)  # type: ignore[union-attr]
+            categories, other = rtype.categories.dtype, lcol  # type: ignore[union-attr]
+        # Compare both numeric domains without truncating fractional keys to
+        # integer categories. Semi/anti joins must also avoid spurious nulls.
+        if (left_is_categorical and how in {"leftsemi", "leftanti"}) or (
+            categories.kind in "iu"
+            and other.dtype.kind == "f"
+            and (
+                not isinstance(other.dtype, np.dtype)
+                or not other.can_cast_safely(categories)
+            )
+        ):
+            common_type = find_common_type((categories, other.dtype))
+        else:
+            common_type = get_dtype_of_same_kind(other.dtype, categories)
         return lcol.astype(common_type), rcol.astype(common_type)
 
     if is_dtype_equal(ltype, rtype):

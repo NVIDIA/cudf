@@ -1607,6 +1607,16 @@ def test_cross_merge_zero_column_operand(left_cols, right_cols):
     assert_eq(result, expected)
 
 
+@pytest.mark.parametrize("dtype", ["str", "int32"])
+def test_cross_merge_explicit_empty_columns(dtype):
+    columns = pd.Index([], dtype=dtype)
+    left = pd.DataFrame(index=range(2), columns=columns)
+    right = pd.DataFrame(index=range(3), columns=columns)
+    expected = left.merge(right, how="cross")
+    result = cudf.from_pandas(left).merge(cudf.from_pandas(right), how="cross")
+    assert_eq(expected, result, check_column_type=True)
+
+
 @pytest.mark.parametrize(
     "right_values", [["a", "b"], [1.5, 2.5]], ids=["str", "float"]
 )

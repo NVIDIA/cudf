@@ -859,9 +859,7 @@ class MultiIndex(Index):
                 # ordering metadata. A mask preserves source order.
                 mask = None
                 for key, col in zip(row_tuple, columns, strict=True):
-                    matches = as_column(
-                        key, dtype=col.dtype, length=1
-                    ).contains(col)
+                    matches = col == key
                     mask = matches if mask is None else mask & matches
                 position_type = plc.DataType(plc.TypeId.INT32)
                 positions = ColumnBase.create(

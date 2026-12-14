@@ -252,7 +252,6 @@ def test_resample_empty_preserves_input_unit_and_freq(input_unit, freq, agg):
     assert_eq(actual, expected, check_dtype=False, check_index_type=False)
 
 
-@pytest.mark.usefixtures("pandas_compatible")
 @pytest.mark.parametrize("operation", ["first", "last", "min", "max"])
 @pytest.mark.parametrize("has_gap", [False, True])
 def test_resample_integer_dtype_after_fill(operation, has_gap):
@@ -282,7 +281,6 @@ def test_resample_integer_dtype_after_fill(operation, has_gap):
     assert selected.dtype == expected["integer"].dtype
 
 
-@pytest.mark.usefixtures("pandas_compatible")
 @pytest.mark.parametrize("operation", ["cummin", "cummax"])
 def test_resample_scan_keeps_uint64_precision(operation):
     frame = pd.DataFrame(

@@ -35,6 +35,7 @@ from cudf_polars.streaming.actor_graph.collectives import (
 from cudf_polars.streaming.actor_graph.collectives.shuffle import ShuffleManager
 from cudf_polars.streaming.actor_graph.core import evaluate_logical_plan
 from cudf_polars.testing.asserts import assert_gpu_result_equal
+from cudf_polars.testing.engine_utils import warns_on_spmd
 from cudf_polars.utils.config import Cluster, ConfigOptions
 
 
@@ -654,6 +655,20 @@ def test_groupby_fallback(df, fallback_mode, spmd_engine_factory):
     else:
         ctx = pytest.warns(UserWarning, match=match)
     with ctx:
+        assert_gpu_result_equal(q, engine=streaming_engine, check_row_order=False)
+
+
+def test_groupby_non_pointwise_fill_strategy_key(streaming_engine_factory):
+    streaming_engine = streaming_engine_factory(
+        StreamingOptions(max_rows_per_partition=2, fallback_mode="warn"),
+    )
+    df = pl.LazyFrame({"a": [1, None, None, 4, None, 2], "b": [10, 20, 30, 40, 50, 60]})
+    q = df.group_by(pl.col("a").forward_fill().alias("k")).agg(pl.col("b").sum())
+    with warns_on_spmd(
+        streaming_engine,
+        UserWarning,
+        match="group_by does not support multiple partitions for non-pointwise keys.",
+    ):
         assert_gpu_result_equal(q, engine=streaming_engine, check_row_order=False)
 
 

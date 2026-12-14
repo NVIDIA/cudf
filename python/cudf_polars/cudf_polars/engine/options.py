@@ -326,7 +326,8 @@ class StreamingOptions:
         Default: ``1_000_000``.
         Category: executor.
     broadcast_limit
-        Maximum byte size for broadcast joins.
+        Byte threshold that may guide broadcast strategy selection using
+        estimated sizes. Not a memory cap.
         Env: ``CUDF_POLARS__EXECUTOR__BROADCAST_LIMIT``.
         Default: ``"auto"``.
         Category: executor.
@@ -951,7 +952,8 @@ class StreamingOptions:
             default=None,
             type=int,
             help=textwrap.dedent("""\
-                Maximum byte size for broadcast joins. 0 = auto.
+                Byte threshold that may guide broadcast strategy selection using
+                estimated sizes. Not a memory cap. 0 = auto.
                 Env: CUDF_POLARS__EXECUTOR__BROADCAST_LIMIT."""),
         )
         g.add_argument(

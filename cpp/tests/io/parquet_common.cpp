@@ -220,15 +220,15 @@ template std::unique_ptr<cudf::column> make_parquet_list_list_col<bool>(
 
 template <cudf::concepts::integral_not_bool T>
 std::unique_ptr<cudf::column> make_wide_list_column(cudf::size_type num_rows,
-                                                    cudf::size_type rows_per_row)
+                                                    cudf::size_type list_length)
 {
   // Compute in int64_t and validate before narrowing to cudf::size_type to avoid overflow
-  auto const total_values = static_cast<int64_t>(num_rows) * static_cast<int64_t>(rows_per_row);
+  auto const total_values = static_cast<int64_t>(num_rows) * static_cast<int64_t>(list_length);
   CUDF_EXPECTS(total_values <= std::numeric_limits<cudf::size_type>::max(),
                "Total list values exceeds cudf::size_type");
   auto const offsets =
-    cudf::detail::make_counting_transform_iterator(cudf::size_type{0}, [rows_per_row](auto row) {
-      return static_cast<cudf::size_type>(static_cast<int64_t>(rows_per_row) * row);
+    cudf::detail::make_counting_transform_iterator(cudf::size_type{0}, [list_length](auto row) {
+      return static_cast<cudf::size_type>(static_cast<int64_t>(list_length) * row);
     });
   auto child = cudf::sequence(static_cast<cudf::size_type>(total_values),
                               cudf::numeric_scalar<T>(0),
@@ -244,7 +244,7 @@ std::unique_ptr<cudf::column> make_wide_list_column(cudf::size_type num_rows,
 }
 
 template std::unique_ptr<cudf::column> make_wide_list_column<int32_t>(cudf::size_type num_rows,
-                                                                      cudf::size_type rows_per_row);
+                                                                      cudf::size_type list_length);
 
 template <typename T>
 std::vector<T> random_values(size_t size)

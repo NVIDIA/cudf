@@ -15,6 +15,7 @@
 #include <cctype>
 #include <clocale>
 #include <cwctype>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <ranges>
@@ -864,9 +865,20 @@ class regex_parser {
     std::stack<int> lbra_stack;
     auto repeat_start_index = -1;
 
+    // Nested counted quantifiers multiply the number of expanded items so these limits
+    // are checked before expanding to avoid large host memory allocations.
+    // Every item other than a group bracket compiles to at least one instruction
+    // in the final program so their count is a lower bound for the instruction count.
+    constexpr int64_t max_insts = std::numeric_limits<int16_t>::max();
+    // group brackets compile to no instructions in the final program but still need memory
+    constexpr int64_t max_items = 32 * max_insts;
+    int64_t insts_count         = 0;  // number of items in out that are not group brackets
+    auto is_bracket = [](int32_t type) { return type == LBRA || type == LBRA_NC || type == RBRA; };
+
     for (auto const item : in) {
       if (item.type != COUNTED && item.type != COUNTED_LAZY) {
         out.push_back(item);
+        if (!is_bracket(item.type)) { ++insts_count; }
         if (item.type == LBRA || item.type == LBRA_NC) {
           lbra_stack.push(out.size() - 1);
           repeat_start_index = -1;
@@ -890,6 +902,25 @@ class regex_parser {
         auto const n = item.d.count.n;  // minimum count
         auto const m = item.d.count.m;  // maximum count
         assert(n >= 0 && "invalid repeat count value n");
+
+        // compute the size of the expansion before building it
+        int64_t const range_items = std::distance(begin, end);
+        int64_t const range_insts = std::count_if(
+          begin, end, [is_bracket](auto const& itm) { return !is_bracket(itm.type); });
+        // number of optional repeats: each adds a copy along with LBRA_NC, RBRA, and QUEST items
+        int64_t const optional = m >= 0 ? std::max(m - n, 0) : 0;
+        // number of copies of the range replacing the current one
+        int64_t const copies = n + optional + (m < 0 && n == 0);
+        // the QUEST items or the single PLUS/STAR item
+        int64_t const extra_items = m >= 0 ? 3 * optional : 1;
+        int64_t const extra_insts = m >= 0 ? optional : 1;
+        insts_count += (copies - 1) * range_insts + extra_insts;
+        CUDF_EXPECTS(
+          insts_count <= max_insts && (static_cast<int64_t>(out.size()) +
+                                       (copies - 1) * range_items + extra_items) <= max_items,
+          "regex pattern compiles to too many instructions; maximum supported is " +
+            std::to_string(max_insts));
+
         std::vector<regex_parser::Item> repeat_copy(begin, end);
         // zero-repeat edge-case: need to erase the previous items
         if (n == 0) { out.erase(begin, end); }

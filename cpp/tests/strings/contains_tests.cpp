@@ -1338,6 +1338,17 @@ TEST_F(StringsContainsTests, InstructionCountBoundaries)
     EXPECT_THROW(cudf::strings::regex_program::create(make_pattern(instructions)),
                  cudf::logic_error);
   }
+  // nested counted quantifiers are rejected before expanding them
+  for (auto const pattern : {"(?:(?:a{999}){999}){999}",
+                             "(?:(?:a{0,999}){0,999}){999}",
+                             "(?:(?:a{200}){200}){200}",
+                             "((((a){99}){99}){99}){99}"}) {
+    SCOPED_TRACE(pattern);
+    EXPECT_THROW(cudf::strings::regex_program::create(pattern), cudf::logic_error);
+  }
+  // nested counted quantifiers within the limit are supported
+  EXPECT_EQ(cudf::strings::regex_program::create("(?:(?:a{180}){180})")->instructions_count(),
+            32401);
 }
 
 TEST_F(StringsContainsTests, CrlfLineAnchorExtNewline)

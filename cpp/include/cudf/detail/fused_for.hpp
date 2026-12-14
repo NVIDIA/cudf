@@ -42,7 +42,7 @@ enum class fused_for_layout : std::uint8_t {
  *
  * Every other segment has a zero `lane_count`. All offsets are byte offsets.
  */
-struct alignas(8) fused_for_segment {
+struct fused_for_segment {
   std::uint64_t wire_offset;     ///< Byte offset of the segment in the device buffer
   std::uint64_t logical_offset;  ///< Byte offset of the segment in the reconstructed buffer
   std::uint64_t reference;       ///< Frame-of-reference base, stored as unsigned bits

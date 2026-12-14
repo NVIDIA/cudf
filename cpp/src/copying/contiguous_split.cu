@@ -698,7 +698,7 @@ __device__ bool encode_linear_tile(std::uint8_t* wire_buffer,
 {
   using unsigned_type = cuda::std::make_unsigned_t<T>;
   auto const count    = destination.num_elements;
-  if (count < 2) { return false; }
+  if (count < 2) { return false; }  // A step needs two values.
 
   auto const [minimum, maximum] =
     tile_bounds<unsigned_type, block_size>(1, count, [values](std::size_t i) {
@@ -717,14 +717,13 @@ __device__ bool encode_linear_tile(std::uint8_t* wire_buffer,
   auto const wire_offset =
     place_segment(placement, destination.dst_buf_index, segment_index == 0, sizeof(std::uint64_t));
   if (threadIdx.x == 0) {
-    segments[segment_index] =
-      detail::fused_for_segment{wire_offset,
-                                destination.dst_offset,
-                                static_cast<std::uint64_t>(static_cast<unsigned_type>(values[0])),
-                                static_cast<std::uint32_t>(count),
-                                static_cast<std::uint8_t>(sizeof(T)),
-                                0,
-                                detail::fused_for_layout::linear};
+    segments[segment_index] = detail::fused_for_segment{wire_offset,
+                                                        destination.dst_offset,
+                                                        static_cast<unsigned_type>(values[0]),
+                                                        static_cast<std::uint32_t>(count),
+                                                        sizeof(T),
+                                                        0,
+                                                        detail::fused_for_layout::linear};
     *reinterpret_cast<std::uint64_t*>(wire_buffer + wire_offset) = static_cast<std::uint64_t>(step);
   }
   zero_segment_padding(wire_buffer + wire_offset, sizeof(std::uint64_t));
@@ -786,7 +785,7 @@ __device__ void encode_tile(std::uint8_t* wire_buffer,
       destination.dst_offset,
       reference,
       static_cast<std::uint32_t>(count),
-      static_cast<std::uint8_t>(sizeof(T)),
+      sizeof(T),
       bitpacked ? bits : std::uint8_t{0},
       bitpacked ? detail::fused_for_layout::bitpacked : detail::fused_for_layout::raw};
   }
@@ -1011,8 +1010,9 @@ __device__ void reduce_lane_ranges(std::uint64_t const* words,
     minimum          = cuda::std::min(minimum, value);
     maximum          = cuda::std::max(maximum, value);
   }
-  // Threads a multiple of `lanes` apart hold the same lane. Reduce within the warp first, so the
-  // block takes one shared atomic per warp and lane.
+  // `lanes` is a power of two of at most `max_lanes`, so every distance is a multiple of it: each
+  // step combines threads of the same lane. Reduce within the warp first, so the block takes one
+  // shared atomic per warp and lane.
   for (int distance = cudf::detail::warp_size / 2; distance >= lanes; distance /= 2) {
     minimum = cuda::std::min(minimum, __shfl_down_sync(0xffff'ffffu, minimum, distance));
     maximum = cuda::std::max(maximum, __shfl_down_sync(0xffff'ffffu, maximum, distance));
@@ -1118,7 +1118,7 @@ __device__ bool encode_lanes_tile(std::uint8_t* wire_buffer,
                                                         tile.dst_offset,
                                                         0,
                                                         static_cast<std::uint32_t>(rows),
-                                                        static_cast<std::uint8_t>(lane_bytes),
+                                                        lane_bytes,
                                                         0,
                                                         detail::fused_for_layout::lanes,
                                                         static_cast<std::uint8_t>(lanes)};

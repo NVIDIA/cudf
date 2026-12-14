@@ -12,12 +12,15 @@
 
 #include <cudf/contiguous_split.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/fused_for.hpp>
 #include <cudf/null_mask.hpp>
 
 #include <cuda/iterator>
 
 #include <limits>
 #include <span>
+#include <utility>
+#include <vector>
 
 class CopyingTest : public cudf::test::BaseFixture {};
 
@@ -351,6 +354,19 @@ TEST_F(CopyingTest, ContiguousSplit)
   cudf::table_view tbl({col, col2});
   auto result = cudf::contiguous_split(
     tbl, std::span<cudf::size_type const>{splits}, cudf::test::get_default_stream());
+}
+
+TEST_F(CopyingTest, FusedFor)
+{
+  auto const iter = cuda::counting_iterator<int64_t>{0};
+  cudf::test::fixed_width_column_wrapper<int64_t> col(iter, iter + 10'000);
+  cudf::table_view const tbl({col});
+  std::vector<cudf::size_type> const splits{3'000};
+  auto parts = cudf::experimental::contiguous_split_fused_for(
+    tbl, splits, {}, cudf::test::get_default_stream());
+  auto packed = cudf::experimental::pack_fused_for(tbl, {}, cudf::test::get_default_stream());
+  auto result =
+    cudf::experimental::decode_fused_for(std::move(packed), cudf::test::get_default_stream());
 }
 
 CUDF_TEST_PROGRAM_MAIN()

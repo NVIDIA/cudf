@@ -12,10 +12,12 @@
 #include <cudf/contiguous_split.hpp>
 #include <cudf/detail/contiguous_split.hpp>
 #include <cudf/detail/copy.hpp>
+#include <cudf/detail/fused_for.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/offsets_iterator_factory.cuh>
+#include <cudf/detail/utilities/assert.cuh>
 #include <cudf/detail/utilities/batched_memcpy.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
@@ -24,6 +26,7 @@
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/dictionary/dictionary_column_view.hpp>
+#include <cudf/fused_for.hpp>
 #include <cudf/io/detail/codec.hpp>
 #include <cudf/lists/lists_column_view.hpp>
 #include <cudf/null_mask.hpp>
@@ -35,14 +38,20 @@
 
 #include <rmm/exec_policy.hpp>
 
+#include <cub/agent/single_pass_scan_operators.cuh>
+#include <cub/block/block_reduce.cuh>
 #include <cuda/bit>
 #include <cuda/buffer>
 #include <cuda/cmath>
+#include <cuda/devices>
 #include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/std/algorithm.max.h>
+#include <cuda/std/bit>
 #include <cuda/std/execution>
 #include <cuda/std/functional>
+#include <cuda/std/limits>
+#include <cuda/std/type_traits>
 #include <cuda/std/utility>
 #include <cuda/stream>
 #include <thrust/binary_search.h>
@@ -338,6 +347,22 @@ __device__ void copy_buffer(uint8_t* __restrict__ dst,
 }
 
 /**
+ * @brief Copies one destination buffer with `copy_buffer`, dispatching on the width of its offsets.
+ */
+template <int block_size>
+__device__ void copy_one_buffer(uint8_t* dst, uint8_t const* src, dst_buf_info& info)
+{
+  if (!info.is_offsets) {
+    copy_buffer<block_size, false>(dst, src, threadIdx.x, info, blockDim.x);
+  } else if (info.element_size == 4) {
+    copy_buffer<block_size, true, int32_t>(dst, src, threadIdx.x, info, blockDim.x);
+  } else {
+    // wide offsets (for long strings)
+    copy_buffer<block_size, true, int64_t>(dst, src, threadIdx.x, info, blockDim.x);
+  }
+}
+
+/**
  * @brief Kernel which copies data from multiple source buffers to multiple
  * destination buffers.
  *
@@ -365,21 +390,932 @@ CUDF_KERNEL void copy_partitions(IndexToDstBuf index_to_buffer,
   // copy, shifting offsets and validity bits as needed
   auto& dst            = buf_info[buf_index];
   auto* const dst_data = index_to_buffer(buf_index) + (dst.dst_offset - dst_offset_base);
-  if (dst.is_offsets) {
-    if (dst.element_size == 4) {
-      copy_buffer<block_size, true, int32_t>(
-        dst_data, src_bufs[src_buf_index], threadIdx.x, dst, blockDim.x);
+  copy_one_buffer<block_size>(dst_data, src_bufs[src_buf_index], dst);
+}
+
+template <typename T>
+  requires std::is_trivially_copyable_v<T>
+void append_bytes(std::vector<uint8_t>& output, std::span<T const> values)
+{
+  auto const begin = reinterpret_cast<uint8_t const*>(values.data());
+  output.insert(output.end(), begin, begin + values.size_bytes());
+}
+
+template <typename T>
+  requires std::is_trivially_copyable_v<T>
+[[nodiscard]] T read_bytes(std::span<uint8_t const> input, std::size_t offset)
+{
+  CUDF_EXPECTS(offset <= input.size() && sizeof(T) <= input.size() - offset,
+               "Packed metadata is truncated");
+  T value;
+  std::memcpy(&value, input.data() + offset, sizeof(T));
+  return value;
+}
+
+namespace fused_for_impl {
+
+/// CUDA threads used by each fused encode or decode block.
+constexpr size_type threads_per_block = 256;
+
+/// Number of value bits represented by one byte.
+constexpr std::size_t bits_per_byte = cudf::detail::size_in_bits<std::uint8_t>();
+
+/// Number of bits written by each bitpacking store.
+constexpr std::size_t packing_word_bits = cudf::detail::size_in_bits<std::uint32_t>();
+
+/// Alignment of the descriptor area and every encoded segment in the wire buffer.
+constexpr std::size_t wire_alignment = 16;
+
+/// Serialized size of one fused-FOR segment descriptor.
+constexpr std::size_t segment_descriptor_bytes = 32;
+
+/// Smallest supported fused frame-of-reference tile.
+constexpr std::size_t minimum_tile_bytes = 1024;
+
+/// Largest supported fused frame-of-reference tile.
+constexpr std::size_t maximum_tile_bytes = 32 * 1024;
+
+/// A constant tile needs no offset bits; its reference reconstructs every value.
+constexpr std::uint8_t constant_bit_width = 0;
+
+/// Maximum padding introduced when aligning one wire segment.
+constexpr std::size_t max_segment_padding = wire_alignment - 1;
+
+/// Bytes of one lane of a fixed-width strings row.
+constexpr std::int64_t lane_bytes = sizeof(std::uint64_t);
+
+/// Most lanes per row that a lanes segment encodes. Lane counts are powers of two, so rows of 8,
+/// 16, 32, or 64 bytes are eligible.
+constexpr int max_lanes = 8;
+
+/// Bit width of a lane whose values are stored raw.
+constexpr std::uint8_t raw_lane_bits = cudf::detail::size_in_bits<std::uint64_t>();
+
+/// Alignment of the lane header and of each lane's stream within a lanes segment.
+constexpr std::size_t lane_alignment = sizeof(std::uint64_t);
+
+static_assert(wire_alignment % lane_alignment == 0);
+// Every thread of a block then handles the same lane of every row it touches.
+static_assert(threads_per_block % max_lanes == 0 && cudf::detail::warp_size % max_lanes == 0);
+
+static_assert(sizeof(detail::fused_for_segment) == segment_descriptor_bytes);
+
+/// Leads fused FOR metadata, before the packed metadata of the decoded table.
+struct metadata_header {
+  std::int32_t version;
+  std::uint32_t segment_count;
+  std::uint64_t decoded_size;
+};
+
+// Written with memcpy, so padding would copy uninitialized bytes into the metadata.
+static_assert(std::has_unique_object_representations_v<metadata_header>);
+
+// Shares the version sequence of packed metadata, so that readers of packed metadata reject it.
+constexpr std::int32_t metadata_version = 4;
+static_assert(metadata_version != cudf::detail::packed_metadata_version);
+
+/**
+ * @brief Integral type as which a source buffer is encoded, or `raw` if it is not.
+ */
+enum class storage_type : std::uint8_t {
+  raw,
+  int16,
+  uint16,
+  int32,
+  uint32,
+  int64,
+  uint64,
+  string_chars,  ///< Characters of a top-level strings column, encoded as lanes where rows allow
+  null_values    ///< Integral values of a column whose rows are all null, which are not read
+};
+
+/// Single-pass scan state that orders segments by tile, one entry per tile.
+using segment_placement_state = cub::ScanTileState<std::uint64_t>;
+
+/// Marks the value of a partition's first tile in the segment placement scan.
+constexpr std::uint64_t partition_start_flag = std::uint64_t{1} << 63;
+
+/**
+ * @brief Sum of aligned segment bytes that restarts at each partition's first tile.
+ */
+struct partition_sum {
+  __device__ std::uint64_t operator()(std::uint64_t lhs, std::uint64_t rhs) const
+  {
+    return (rhs & partition_start_flag) != 0 ? rhs : lhs + rhs;
+  }
+};
+
+/// Device state with which the tiles place their segments in the wire buffers.
+struct segment_placement {
+  segment_placement_state state;       ///< Scan state, indexed by tile (block) index
+  std::uint64_t const* segment_bases;  ///< Wire offset of each partition's first segment
+  std::uint64_t* wire_sizes;           ///< Wire size of each partition, accumulated by its tiles
+};
+
+/**
+ * @brief Returns the wire offset of this block's segment of `bytes` bytes, placed after the
+ * segments of the earlier tiles of its partition.
+ *
+ * Segments follow tile order, not the order in which blocks run, so packing the same input twice
+ * writes the same wire bytes. Every thread of the block must call this.
+ */
+__device__ std::size_t place_segment(segment_placement const& placement,
+                                     int partition,
+                                     bool starts_partition,
+                                     std::size_t bytes)
+{
+  using prefix_op =
+    cub::TilePrefixCallbackOp<std::uint64_t, partition_sum, segment_placement_state>;
+  __shared__ typename prefix_op::TempStorage prefix_storage;
+  __shared__ std::size_t wire_offset;
+
+  auto const aligned_bytes = cudf::detail::round_up_safe(bytes, wire_alignment);
+  if (threadIdx.x < cudf::detail::warp_size) {
+    auto state                    = placement.state;  // The scan writes through a mutable handle.
+    std::uint64_t preceding_bytes = 0;
+    if (starts_partition) {
+      // A partition's first tile ends every look-back, so it publishes without waiting.
+      if (threadIdx.x == 0) {
+        state.SetInclusive(blockIdx.x, partition_start_flag | aligned_bytes);
+      }
+    } else {
+      preceding_bytes =
+        prefix_op(state, prefix_storage, partition_sum{}, blockIdx.x)(aligned_bytes) &
+        ~partition_start_flag;
     }
-    // wide offsets (for long strings)
-    else {
-      copy_buffer<block_size, true, int64_t>(
-        dst_data, src_bufs[src_buf_index], threadIdx.x, dst, blockDim.x);
+    if (threadIdx.x == 0) {
+      wire_offset = placement.segment_bases[partition] + preceding_bytes;
+      atomicAdd(reinterpret_cast<unsigned long long*>(placement.wire_sizes + partition),
+                static_cast<unsigned long long>(aligned_bytes));
     }
-  } else {
-    copy_buffer<block_size, false>(dst_data, src_bufs[src_buf_index], threadIdx.x, dst, blockDim.x);
+  }
+  __syncthreads();
+  return wire_offset;
+}
+
+/**
+ * @brief Initializes the segment placement scan state before a pack kernel.
+ */
+CUDF_KERNEL void initialize_segment_placement(segment_placement_state state, int num_tiles)
+{
+  state.InitializeStatus(num_tiles);
+}
+
+/**
+ * @brief Returns the exact number of bits needed for unsigned FOR offsets.
+ */
+template <typename T>
+__device__ std::uint8_t bit_width(T minimum, T maximum)
+{
+  using unsigned_type = cuda::std::make_unsigned_t<T>;
+  return static_cast<std::uint8_t>(cuda::std::bit_width(static_cast<unsigned_type>(
+    static_cast<unsigned_type>(maximum) - static_cast<unsigned_type>(minimum))));
+}
+
+/**
+ * @brief Computes the minimum and maximum of `value_at(i)` for `i` in `[first, count)` across the
+ * block. Only thread 0 receives them.
+ */
+template <typename T, int block_size, typename ValueAt>
+__device__ cuda::std::pair<T, T> tile_bounds(std::size_t first, std::size_t count, ValueAt value_at)
+{
+  T thread_min = cuda::std::numeric_limits<T>::max();
+  T thread_max = cuda::std::numeric_limits<T>::lowest();
+  for (std::size_t i = first + threadIdx.x; i < count; i += blockDim.x) {
+    thread_min = cuda::std::min(thread_min, value_at(i));
+    thread_max = cuda::std::max(thread_max, value_at(i));
+  }
+
+  using block_reduce = cub::BlockReduce<T, block_size>;
+  __shared__ typename block_reduce::TempStorage min_storage;
+  __shared__ typename block_reduce::TempStorage max_storage;
+  auto const minimum = block_reduce(min_storage).Reduce(thread_min, cuda::minimum{});
+  __syncthreads();
+  auto const maximum = block_reduce(max_storage).Reduce(thread_max, cuda::maximum{});
+  return {minimum, maximum};
+}
+
+/**
+ * @brief Zeroes the bytes from `written_bytes` to the end of the segment's aligned reservation.
+ *
+ * The wire buffer is not initialized, and the padding must not carry what the memory held before.
+ */
+__device__ void zero_segment_padding(std::uint8_t* segment, std::size_t written_bytes)
+{
+  auto const end = cudf::detail::round_up_safe(written_bytes, wire_alignment);
+  for (auto i = written_bytes + threadIdx.x; i < end; i += blockDim.x) {
+    segment[i] = 0;
   }
 }
 
+/**
+ * @brief Returns a mask whose least-significant `width` bits are set.
+ */
+__device__ std::uint64_t low_bits_mask(std::size_t width)
+{
+  return width == packing_word_bits
+           ? static_cast<std::uint64_t>(cuda::std::numeric_limits<std::uint32_t>::max())
+           : (std::uint64_t{1} << width) - 1;
+}
+
+/**
+ * @brief Reads one offset, which spans up to three 32-bit packing words when it has up to 63 bits.
+ */
+__device__ __forceinline__ std::uint64_t read_bitpacked_offset(std::uint32_t const* words,
+                                                               std::size_t bit_position,
+                                                               std::size_t width)
+{
+  auto const first_word_index  = bit_position / packing_word_bits;
+  auto const bit_in_first_word = bit_position % packing_word_bits;
+  auto offset         = static_cast<std::uint64_t>(words[first_word_index]) >> bit_in_first_word;
+  auto assembled_bits = packing_word_bits - bit_in_first_word;
+
+  if (width > assembled_bits) {
+    auto const second_word_index = first_word_index + 1;
+    offset |= static_cast<std::uint64_t>(words[second_word_index]) << assembled_bits;
+    assembled_bits += packing_word_bits;
+    if (width > assembled_bits) {
+      auto const third_word_index = second_word_index + 1;
+      offset |= static_cast<std::uint64_t>(words[third_word_index]) << assembled_bits;
+    }
+  }
+  return offset & low_bits_mask(width);
+}
+
+/**
+ * @brief Writes `count` offsets of `width` bits, at most 63, each from `offset_at(i)`.
+ *
+ * Stores are whole packing words. The aligned segment padding provides room for the last one.
+ */
+template <typename OffsetAt>
+__device__ void write_bitpacked_offsets(std::uint8_t* destination,
+                                        std::size_t count,
+                                        std::uint8_t width,
+                                        OffsetAt offset_at)
+{
+  if (width == constant_bit_width) {
+    // Every value equals the reference, so there are no offsets to materialize.
+    return;
+  }
+
+  auto* const output    = reinterpret_cast<std::uint32_t*>(destination);
+  auto const total_bits = count * static_cast<std::size_t>(width);
+  auto const word_count = cudf::detail::div_rounding_up_safe(total_bits, packing_word_bits);
+
+  for (std::size_t word = threadIdx.x; word < word_count; word += blockDim.x) {
+    auto const first_bit   = word * packing_word_bits;
+    auto element           = first_bit / width;
+    auto source_bit        = first_bit % width;
+    std::uint32_t packed   = 0;
+    std::size_t target_bit = 0;
+    while (target_bit < packing_word_bits && element < count) {
+      auto const offset    = static_cast<std::uint64_t>(offset_at(element));
+      auto const available = static_cast<std::size_t>(width) - source_bit;
+      auto const take      = cuda::std::min(packing_word_bits - target_bit, available);
+      packed |= static_cast<std::uint32_t>((offset >> source_bit) & low_bits_mask(take))
+                << target_bit;
+      target_bit += take;
+      ++element;
+      source_bit = 0;
+    }
+    output[word] = packed;
+  }
+}
+
+/**
+ * @brief Stores a tile of values that grow by one constant step, such as the offsets of rows of one
+ * width, as its first value and the step, and returns whether it did.
+ *
+ * Every thread of the block must call this.
+ */
+template <typename T, int block_size>
+__device__ bool encode_linear_tile(std::uint8_t* wire_buffer,
+                                   segment_placement const& placement,
+                                   detail::fused_for_segment* segments,
+                                   int segment_index,
+                                   T const* values,
+                                   dst_buf_info const& destination)
+{
+  using unsigned_type = cuda::std::make_unsigned_t<T>;
+  auto const count    = destination.num_elements;
+  if (count < 2) { return false; }  // A step needs two values.
+
+  auto const [minimum, maximum] =
+    tile_bounds<unsigned_type, block_size>(1, count, [values](std::size_t i) {
+      return static_cast<unsigned_type>(static_cast<unsigned_type>(values[i]) -
+                                        static_cast<unsigned_type>(values[i - 1]));
+    });
+  __shared__ bool is_linear;
+  __shared__ unsigned_type step;
+  if (threadIdx.x == 0) {
+    is_linear = minimum == maximum;
+    step      = minimum;
+  }
+  __syncthreads();
+  if (!is_linear) { return false; }
+
+  auto const wire_offset =
+    place_segment(placement, destination.dst_buf_index, segment_index == 0, sizeof(std::uint64_t));
+  if (threadIdx.x == 0) {
+    segments[segment_index] = detail::fused_for_segment{wire_offset,
+                                                        destination.dst_offset,
+                                                        static_cast<unsigned_type>(values[0]),
+                                                        static_cast<std::uint32_t>(count),
+                                                        sizeof(T),
+                                                        0,
+                                                        detail::fused_for_layout::linear};
+    *reinterpret_cast<std::uint64_t*>(wire_buffer + wire_offset) = static_cast<std::uint64_t>(step);
+  }
+  zero_segment_padding(wire_buffer + wire_offset, sizeof(std::uint64_t));
+  return true;
+}
+
+/**
+ * @brief Copies, analyzes, describes, and encodes one numeric tile.
+ *
+ * The tile's offsets from its minimum are bitpacked, unless they need every bit of `T`, in which
+ * case the values are stored raw.
+ */
+template <typename T, int block_size>
+__device__ void encode_tile(std::uint8_t* wire_buffer,
+                            segment_placement const& placement,
+                            detail::fused_for_segment* segments,
+                            int segment_index,
+                            T const* source,
+                            dst_buf_info const& destination)
+{
+  extern __shared__ std::uint64_t shared_words[];
+  auto* const values = reinterpret_cast<T*>(shared_words);
+  auto const count   = destination.num_elements;
+  // A partition's offsets start at zero, as in an ordinary packed strings column.
+  auto const shift = destination.is_offsets ? static_cast<T>(destination.value_shift) : T{0};
+
+  for (std::size_t i = threadIdx.x; i < count; i += blockDim.x) {
+    values[i] = static_cast<T>(source[destination.src_element_index + i] - shift);
+  }
+  __syncthreads();
+
+  if (destination.is_offsets &&
+      encode_linear_tile<T, block_size>(
+        wire_buffer, placement, segments, segment_index, values, destination)) {
+    return;
+  }
+
+  using unsigned_type = cuda::std::make_unsigned_t<T>;
+  auto const [minimum, maximum] =
+    tile_bounds<T, block_size>(0, count, [values](std::size_t i) { return values[i]; });
+  __shared__ unsigned_type tile_reference;
+  __shared__ std::uint8_t tile_bits;
+  if (threadIdx.x == 0) {
+    tile_reference = static_cast<unsigned_type>(minimum);
+    tile_bits      = bit_width(minimum, maximum);
+  }
+  __syncthreads();
+  auto const reference = tile_reference;
+  auto const bits      = tile_bits;
+
+  auto const bitpacked = bits < sizeof(T) * bits_per_byte;
+  auto const bytes =
+    bitpacked ? cudf::detail::div_rounding_up_safe(count * bits, bits_per_byte) : count * sizeof(T);
+  auto const wire_offset =
+    place_segment(placement, destination.dst_buf_index, segment_index == 0, bytes);
+  if (threadIdx.x == 0) {
+    segments[segment_index] = detail::fused_for_segment{
+      wire_offset,
+      destination.dst_offset,
+      reference,
+      static_cast<std::uint32_t>(count),
+      sizeof(T),
+      bitpacked ? bits : std::uint8_t{0},
+      bitpacked ? detail::fused_for_layout::bitpacked : detail::fused_for_layout::raw};
+  }
+
+  auto* const output = wire_buffer + wire_offset;
+  if (!bitpacked) {
+    zero_segment_padding(output, bytes);
+    for (std::size_t i = threadIdx.x; i < count; i += blockDim.x) {
+      reinterpret_cast<T*>(output)[i] = values[i];
+    }
+    return;
+  }
+  // Bitpacked offsets are stored in whole packing words, which leave no unwritten byte.
+  zero_segment_padding(output, cudf::detail::round_up_safe(bytes, sizeof(std::uint32_t)));
+  write_bitpacked_offsets(output, count, bits, [values, reference](std::size_t i) {
+    return static_cast<unsigned_type>(static_cast<unsigned_type>(values[i]) - reference);
+  });
+}
+
+/**
+ * @brief Describes a tile of a column whose rows are all null: it takes no wire bytes, and its
+ * values decode as zeros.
+ */
+__device__ void encode_null_tile(segment_placement const& placement,
+                                 detail::fused_for_segment* segments,
+                                 int segment_index,
+                                 dst_buf_info const& destination)
+{
+  auto const wire_offset =
+    place_segment(placement, destination.dst_buf_index, segment_index == 0, 0);
+  if (threadIdx.x == 0) {
+    segments[segment_index] =
+      detail::fused_for_segment{wire_offset,
+                                destination.dst_offset,
+                                0,
+                                static_cast<std::uint32_t>(destination.num_elements),
+                                static_cast<std::uint8_t>(destination.element_size),
+                                0,
+                                detail::fused_for_layout::bitpacked};
+  }
+}
+
+/**
+ * @brief Encodes one numeric tile as the integral type of its source buffer's storage.
+ */
+template <int block_size>
+__device__ void encode_numeric_tile(storage_type storage,
+                                    std::uint8_t* wire_buffer,
+                                    segment_placement const& placement,
+                                    detail::fused_for_segment* segments,
+                                    int segment_index,
+                                    std::uint8_t const* source,
+                                    dst_buf_info const& destination)
+{
+  auto const encode = [&]<typename T>(T) {
+    encode_tile<T, block_size>(wire_buffer,
+                               placement,
+                               segments,
+                               segment_index,
+                               reinterpret_cast<T const*>(source),
+                               destination);
+  };
+  switch (storage) {
+    case storage_type::int16: return encode(std::int16_t{});
+    case storage_type::uint16: return encode(std::uint16_t{});
+    case storage_type::int32: return encode(std::int32_t{});
+    case storage_type::uint32: return encode(std::uint32_t{});
+    case storage_type::int64: return encode(std::int64_t{});
+    case storage_type::uint64: return encode(std::uint64_t{});
+    case storage_type::null_values:
+      return encode_null_tile(placement, segments, segment_index, destination);
+    default: CUDF_UNREACHABLE("Raw source passed to fused FOR encoder");
+  }
+}
+
+/**
+ * @brief Copies one unsupported or non-narrowing source tile unchanged.
+ */
+template <int block_size>
+__device__ void copy_raw_tile(std::uint8_t* wire_buffer,
+                              segment_placement const& placement,
+                              detail::fused_for_segment* segments,
+                              int segment_index,
+                              std::uint8_t const* source,
+                              dst_buf_info* destination)
+{
+  auto const bytes =
+    destination->num_elements * static_cast<std::size_t>(destination->element_size);
+  auto const wire_offset =
+    place_segment(placement, destination->dst_buf_index, segment_index == 0, bytes);
+  if (threadIdx.x == 0) {
+    segments[segment_index] = detail::fused_for_segment{wire_offset,
+                                                        destination->dst_offset,
+                                                        0,
+                                                        static_cast<std::uint32_t>(bytes),
+                                                        sizeof(std::uint8_t),
+                                                        0,
+                                                        detail::fused_for_layout::raw};
+  }
+  zero_segment_padding(wire_buffer + wire_offset, bytes);
+  // As `copy_partitions` does, the copy records the valid count of a validity buffer in place.
+  copy_one_buffer<block_size>(wire_buffer + wire_offset, source, *destination);
+}
+
+/**
+ * @brief Returns the bytes of a lanes segment's header: one reference and one bit width per lane.
+ */
+CUDF_HOST_DEVICE constexpr std::size_t lane_header_bytes(std::size_t lanes)
+{
+  return lanes * sizeof(std::uint64_t) + cudf::detail::round_up_safe(lanes, lane_alignment);
+}
+
+/**
+ * @brief Returns the bytes of one lane's stream of `rows` offsets of `bits` bits each.
+ */
+CUDF_HOST_DEVICE constexpr std::size_t lane_stream_bytes(std::size_t rows, std::uint8_t bits)
+{
+  return cudf::detail::round_up_safe(cudf::detail::div_rounding_up_safe(rows * bits, bits_per_byte),
+                                     lane_alignment);
+}
+
+/**
+ * @brief Returns the lanes per row of a tile of strings characters, or zero if the tile is not
+ * encoded as lanes.
+ *
+ * Every row of the tile must have the width of the partition's first row, a power of two of at
+ * most `max_lanes` 64-bit lanes: the offsets of the tile's rows must start at its first byte and
+ * grow by that width. Every thread of the block must call this.
+ *
+ * @param offsets_buffer The partition's buffer of the same column's offsets
+ * @param offsets The column's source offsets
+ */
+__device__ int lanes_of_tile(dst_buf_info const& tile,
+                             dst_buf_info const& offsets_buffer,
+                             std::uint8_t const* offsets)
+{
+  __shared__ int lanes;
+  __shared__ std::int64_t first_row;
+  __shared__ std::int64_t tile_rows;
+  __shared__ std::int64_t row_width;
+  auto const offsets_iterator = cudf::detail::input_offsetalator(
+    offsets,
+    data_type{offsets_buffer.element_size == sizeof(std::int32_t) ? type_id::INT32
+                                                                  : type_id::INT64});
+  // The offset where row `row` of the partition starts, counted from the partition's first byte.
+  auto const row_start = [&](std::int64_t row) {
+    return offsets_iterator[offsets_buffer.src_element_index + row] - offsets_buffer.value_shift;
+  };
+
+  if (threadIdx.x == 0) {
+    lanes                 = 0;
+    auto const rows       = static_cast<std::int64_t>(offsets_buffer.num_rows);
+    auto const tile_bytes = static_cast<std::int64_t>(tile.num_elements);
+    if (rows > 0 && tile_bytes > 0) {
+      row_width           = row_start(1);
+      auto const position = tile.src_element_index - offsets_buffer.value_shift;
+      if (row_width >= lane_bytes && row_width <= max_lanes * lane_bytes &&
+          cuda::std::has_single_bit(static_cast<std::uint64_t>(row_width)) &&
+          position % row_width == 0 && tile_bytes % row_width == 0) {
+        first_row = position / row_width;
+        tile_rows = tile_bytes / row_width;
+        if (first_row + tile_rows <= rows) { lanes = static_cast<int>(row_width / lane_bytes); }
+      }
+    }
+  }
+  __syncthreads();
+  if (lanes == 0) { return 0; }
+
+  bool rows_match = true;
+  for (std::int64_t row = threadIdx.x; row <= tile_rows; row += blockDim.x) {
+    rows_match = rows_match && row_start(first_row + row) == (first_row + row) * row_width;
+  }
+  return __syncthreads_and(rows_match) ? lanes : 0;
+}
+
+/**
+ * @brief Copies `word_count` 64-bit words starting at `bytes`, at any byte alignment, into `words`.
+ */
+__device__ void stage_tile_words(std::uint64_t* words,
+                                 std::uint8_t const* bytes,
+                                 std::size_t word_count)
+{
+  if (reinterpret_cast<std::uintptr_t>(bytes) % alignof(std::uint64_t) == 0) {
+    auto const* const aligned = reinterpret_cast<std::uint64_t const*>(bytes);
+    for (std::size_t i = threadIdx.x; i < word_count; i += blockDim.x) {
+      words[i] = aligned[i];
+    }
+  } else {
+    // A sliced column's characters may start at any byte.
+    for (std::size_t i = threadIdx.x; i < word_count; i += blockDim.x) {
+      std::uint64_t word = 0;
+      for (std::size_t b = 0; b < sizeof(std::uint64_t); ++b) {
+        word |= std::uint64_t{bytes[i * sizeof(std::uint64_t) + b]} << (b * bits_per_byte);
+      }
+      words[i] = word;
+    }
+  }
+}
+
+/**
+ * @brief Finds each lane's smallest and largest value as signed integers. Every thread of the
+ * block must call this.
+ */
+__device__ void reduce_lane_ranges(std::uint64_t const* words,
+                                   std::size_t word_count,
+                                   int lanes,
+                                   long long* lane_min,
+                                   long long* lane_max)
+{
+  if (threadIdx.x < static_cast<unsigned int>(max_lanes)) {
+    lane_min[threadIdx.x] = cuda::std::numeric_limits<long long>::max();
+    lane_max[threadIdx.x] = cuda::std::numeric_limits<long long>::lowest();
+  }
+  __syncthreads();
+
+  // The block size is a multiple of the lane count, so word `i` of every row a thread reads is lane
+  // `threadIdx.x % lanes`, and the reads are contiguous across the warp.
+  auto minimum = cuda::std::numeric_limits<long long>::max();
+  auto maximum = cuda::std::numeric_limits<long long>::lowest();
+  for (std::size_t i = threadIdx.x; i < word_count; i += blockDim.x) {
+    auto const value = static_cast<long long>(words[i]);
+    minimum          = cuda::std::min(minimum, value);
+    maximum          = cuda::std::max(maximum, value);
+  }
+  // `lanes` is a power of two of at most `max_lanes`, so every distance is a multiple of it: each
+  // step combines threads of the same lane. Reduce within the warp first, so the block takes one
+  // shared atomic per warp and lane.
+  for (int distance = cudf::detail::warp_size / 2; distance >= lanes; distance /= 2) {
+    minimum = cuda::std::min(minimum, __shfl_down_sync(0xffff'ffffu, minimum, distance));
+    maximum = cuda::std::max(maximum, __shfl_down_sync(0xffff'ffffu, maximum, distance));
+  }
+  if (threadIdx.x % cudf::detail::warp_size < static_cast<unsigned int>(lanes)) {
+    atomicMin(&lane_min[threadIdx.x % lanes], minimum);
+    atomicMax(&lane_max[threadIdx.x % lanes], maximum);
+  }
+  __syncthreads();
+}
+
+/**
+ * @brief Writes each lane's reference and bit width, then its offsets. Every thread of the block
+ * must call this.
+ */
+__device__ void write_lanes_segment(std::uint8_t* output,
+                                    std::size_t segment_bytes,
+                                    std::uint64_t const* words,
+                                    std::size_t rows,
+                                    int lanes,
+                                    long long const* lane_min,
+                                    std::uint8_t const* lane_bits,
+                                    std::size_t const* stream_offsets)
+{
+  // Zero the whole reservation first: the streams are written in whole words, and the bytes
+  // between the header, the streams, and the next segment must not keep stale memory.
+  auto* const output_words = reinterpret_cast<std::uint64_t*>(output);
+  auto const reserved_words =
+    cudf::detail::round_up_safe(segment_bytes, wire_alignment) / sizeof(std::uint64_t);
+  for (std::size_t i = threadIdx.x; i < reserved_words; i += blockDim.x) {
+    output_words[i] = 0;
+  }
+  __syncthreads();
+
+  if (threadIdx.x < static_cast<unsigned int>(lanes)) {
+    output_words[threadIdx.x] = static_cast<std::uint64_t>(lane_min[threadIdx.x]);
+    output[lanes * sizeof(std::uint64_t) + threadIdx.x] = lane_bits[threadIdx.x];
+  }
+  for (int lane = 0; lane < lanes; ++lane) {
+    auto* const stream   = output + stream_offsets[lane];
+    auto const reference = static_cast<std::uint64_t>(lane_min[lane]);
+    if (lane_bits[lane] == raw_lane_bits) {
+      // Offsets from the reference, like every other lane, in whole 64-bit words.
+      auto* const raw = reinterpret_cast<std::uint64_t*>(stream);
+      for (std::size_t row = threadIdx.x; row < rows; row += blockDim.x) {
+        raw[row] = words[row * lanes + lane] - reference;
+      }
+    } else {
+      write_bitpacked_offsets(
+        stream, rows, lane_bits[lane], [words, lanes, lane, reference](std::size_t row) {
+          return words[row * lanes + lane] - reference;
+        });
+    }
+  }
+}
+
+/**
+ * @brief Encodes a tile of rows of `lanes` 64-bit lanes as a lanes segment if that makes it
+ * smaller, and returns whether it did.
+ *
+ * Each lane's reference is the smallest of its values read as signed integers. A lane whose offsets
+ * need 64 bits is stored raw. Every thread of the block must call this.
+ */
+__device__ bool encode_lanes_tile(std::uint8_t* wire_buffer,
+                                  segment_placement const& placement,
+                                  detail::fused_for_segment* segments,
+                                  int segment_index,
+                                  std::uint8_t const* source,
+                                  dst_buf_info const& tile,
+                                  int lanes)
+{
+  extern __shared__ std::uint64_t shared_words[];
+  std::uint64_t* const words = shared_words;
+  auto const word_count      = tile.num_elements / sizeof(std::uint64_t);
+  auto const rows            = word_count / static_cast<std::size_t>(lanes);
+  stage_tile_words(words, source + tile.src_element_index, word_count);
+
+  __shared__ long long lane_min[max_lanes];
+  __shared__ long long lane_max[max_lanes];
+  reduce_lane_ranges(words, word_count, lanes, lane_min, lane_max);
+
+  __shared__ std::uint8_t lane_bits[max_lanes];
+  __shared__ std::size_t stream_offsets[max_lanes];
+  __shared__ std::size_t segment_bytes;
+  if (threadIdx.x == 0) {
+    auto offset = lane_header_bytes(lanes);
+    for (int lane = 0; lane < lanes; ++lane) {
+      auto const bits      = bit_width(static_cast<std::int64_t>(lane_min[lane]),
+                                  static_cast<std::int64_t>(lane_max[lane]));
+      lane_bits[lane]      = bits;
+      stream_offsets[lane] = offset;
+      offset += lane_stream_bytes(rows, bits);
+    }
+    segment_bytes = offset;
+  }
+  __syncthreads();
+  if (segment_bytes >= tile.num_elements) { return false; }
+
+  auto const wire_offset =
+    place_segment(placement, tile.dst_buf_index, segment_index == 0, segment_bytes);
+  if (threadIdx.x == 0) {
+    segments[segment_index] = detail::fused_for_segment{wire_offset,
+                                                        tile.dst_offset,
+                                                        0,
+                                                        static_cast<std::uint32_t>(rows),
+                                                        lane_bytes,
+                                                        0,
+                                                        detail::fused_for_layout::lanes,
+                                                        static_cast<std::uint8_t>(lanes)};
+  }
+  write_lanes_segment(wire_buffer + wire_offset,
+                      segment_bytes,
+                      words,
+                      rows,
+                      lanes,
+                      lane_min,
+                      lane_bits,
+                      stream_offsets);
+  return true;
+}
+
+/**
+ * @brief Fused contiguous-split kernel that either encodes or copies each tile.
+ */
+template <int block_size, typename IndexToDstBuf>
+CUDF_KERNEL void copy_partitions_fused_for(IndexToDstBuf index_to_buffer,
+                                           std::uint8_t const** src_bufs,
+                                           storage_type const* storages,
+                                           dst_buf_info const* buffers,
+                                           dst_buf_info* destinations,
+                                           size_type const* batch_offsets,
+                                           size_type num_src_bufs,
+                                           segment_placement placement)
+{
+  auto const buffer_index = blockIdx.x;
+  auto* destination       = destinations + buffer_index;
+  auto const source_index = destination->src_buf_index;
+  auto const storage      = storages[source_index];
+  auto* const wire_buffer = index_to_buffer(buffer_index);
+  auto* const segments    = reinterpret_cast<detail::fused_for_segment*>(wire_buffer);
+  auto const segment_index =
+    buffer_index - batch_offsets[destination->dst_buf_index * num_src_bufs];
+
+  if (storage == storage_type::string_chars) {
+    // The offsets child directly follows the characters, as `setup_source_buf_info` lists them.
+    auto const offsets_source = source_index + 1;
+    auto const& offsets_buffer =
+      buffers[destination->dst_buf_index * num_src_bufs + offsets_source];
+    auto const lanes = lanes_of_tile(*destination, offsets_buffer, src_bufs[offsets_source]);
+    if (lanes > 0 && encode_lanes_tile(wire_buffer,
+                                       placement,
+                                       segments,
+                                       segment_index,
+                                       src_bufs[source_index],
+                                       *destination,
+                                       lanes)) {
+      return;
+    }
+  } else if (storage != storage_type::raw && destination->num_elements > 0) {
+    encode_numeric_tile<block_size>(storage,
+                                    wire_buffer,
+                                    placement,
+                                    segments,
+                                    segment_index,
+                                    src_bufs[source_index],
+                                    *destination);
+    return;
+  }
+
+  copy_raw_tile<block_size>(
+    wire_buffer, placement, segments, segment_index, src_bufs[source_index], destination);
+}
+
+/**
+ * @brief Reconstructs the rows of a lanes segment, each row written whole.
+ *
+ * Every thread of the block must call this.
+ */
+__device__ void decode_lanes_segment(std::uint8_t const* wire,
+                                     std::uint8_t* logical,
+                                     detail::fused_for_segment const& segment)
+{
+  __shared__ std::uint64_t references[max_lanes];
+  __shared__ std::uint8_t lane_bits[max_lanes];
+  __shared__ std::size_t stream_offsets[max_lanes];
+  auto const lanes  = static_cast<int>(segment.lane_count);
+  auto const rows   = static_cast<std::size_t>(segment.element_count);
+  auto const* input = wire + segment.wire_offset;
+  if (threadIdx.x == 0) {
+    auto offset = lane_header_bytes(lanes);
+    for (int lane = 0; lane < lanes; ++lane) {
+      references[lane]     = reinterpret_cast<std::uint64_t const*>(input)[lane];
+      lane_bits[lane]      = input[lanes * sizeof(std::uint64_t) + lane];
+      stream_offsets[lane] = offset;
+      offset += lane_stream_bytes(rows, lane_bits[lane]);
+    }
+  }
+  __syncthreads();
+
+  // As in the encoder, each thread handles one lane, and the writes are contiguous across the warp.
+  auto* const values       = reinterpret_cast<std::uint64_t*>(logical + segment.logical_offset);
+  auto const lane          = threadIdx.x % static_cast<unsigned int>(lanes);
+  auto const* const stream = input + stream_offsets[lane];
+  auto const bits          = static_cast<std::size_t>(lane_bits[lane]);
+  auto const reference     = references[lane];
+  // Lane counts are powers of two, so a shift finds the row.
+  auto const lane_shift = cuda::std::countr_zero(static_cast<unsigned int>(lanes));
+  for (std::size_t i = threadIdx.x; i < rows * lanes; i += blockDim.x) {
+    auto const row       = i >> lane_shift;
+    std::uint64_t offset = 0;
+    if (bits == raw_lane_bits) {
+      offset = reinterpret_cast<std::uint64_t const*>(stream)[row];
+    } else if (bits != constant_bit_width) {
+      offset =
+        read_bitpacked_offset(reinterpret_cast<std::uint32_t const*>(stream), row * bits, bits);
+    }
+    values[i] = reference + offset;
+  }
+}
+
+/**
+ * @brief Reconstructs the values of a bitpacked or linear segment.
+ *
+ * Value `i` is `reference + offset_i` for a bitpacked segment and `reference + i * step` for a
+ * linear one, modulo the logical width.
+ */
+template <typename Logical>
+__device__ void decode_values(std::uint8_t const* wire,
+                              std::uint8_t* logical,
+                              detail::fused_for_segment const& segment)
+{
+  auto const* const input = wire + segment.wire_offset;
+  auto* const values      = reinterpret_cast<Logical*>(logical + segment.logical_offset);
+  if (segment.layout == detail::fused_for_layout::linear) {
+    auto const step = *reinterpret_cast<std::uint64_t const*>(input);
+    for (std::size_t i = threadIdx.x; i < segment.element_count; i += blockDim.x) {
+      values[i] = static_cast<Logical>(segment.reference + i * step);
+    }
+    return;
+  }
+  auto const bits = static_cast<std::size_t>(segment.bit_width);
+  for (std::size_t i = threadIdx.x; i < segment.element_count; i += blockDim.x) {
+    auto const offset =
+      bits == constant_bit_width
+        ? std::uint64_t{0}
+        : read_bitpacked_offset(reinterpret_cast<std::uint32_t const*>(input), i * bits, bits);
+    values[i] = static_cast<Logical>(segment.reference + offset);
+  }
+}
+
+/**
+ * @brief Reconstructs one segment.
+ */
+__device__ void decode_segment(std::uint8_t const* wire,
+                               std::uint8_t* logical,
+                               detail::fused_for_segment const& segment)
+{
+  if (segment.layout == detail::fused_for_layout::lanes) {
+    decode_lanes_segment(wire, logical, segment);
+  } else if (segment.layout == detail::fused_for_layout::raw) {
+    auto const bytes = static_cast<std::size_t>(segment.element_count) * segment.logical_width;
+    for (std::size_t i = threadIdx.x; i < bytes; i += blockDim.x) {
+      logical[segment.logical_offset + i] = wire[segment.wire_offset + i];
+    }
+  } else if (segment.logical_width == sizeof(std::uint16_t)) {
+    decode_values<std::uint16_t>(wire, logical, segment);
+  } else if (segment.logical_width == sizeof(std::uint32_t)) {
+    decode_values<std::uint32_t>(wire, logical, segment);
+  } else {
+    decode_values<std::uint64_t>(wire, logical, segment);
+  }
+}
+
+/**
+ * @brief Decode blocks that one SM of the architecture being compiled holds at once.
+ *
+ * Raw segments copy bytes and need full occupancy to hide memory latency, so the decode kernel's
+ * launch bounds ask for every thread an SM holds. That limit differs by architecture (Turing holds
+ * 1024 threads, and several later architectures 1536), and asking for more fails to compile.
+ */
+constexpr int decode_blocks_per_sm()
+{
+#if defined(__CUDA_ARCH__)
+  return cuda::device::current_arch_traits().max_threads_per_multiprocessor / threads_per_block;
+#else
+  return 1;  // Launch bounds apply only to device code.
+#endif
+}
+
+/**
+ * @brief Reconstructs each fused-FOR segment independently.
+ *
+ * Trusts the segment descriptors, as `decode_fused_for` documents.
+ */
+CUDF_KERNEL void __launch_bounds__(threads_per_block, decode_blocks_per_sm())
+  decode_segments(std::uint8_t const* wire,
+                  std::uint8_t* logical,
+                  detail::fused_for_segment const* segments)
+{
+  decode_segment(wire, logical, segments[blockIdx.x]);
+}
+
+}  // namespace fused_for_impl
 // The block of functions below are all related:
 //
 // compute_offset_stack_size()
@@ -1142,23 +2078,151 @@ struct set_valid_count_fn {
  */
 struct size_of_helper {
   template <typename T>
-  constexpr int __device__ operator()() const
+  constexpr int CUDF_HOST_DEVICE operator()() const
   {
     return 0;
   }
 
   template <cudf::concepts::string_view T>
-  constexpr int __device__ operator()() const
+  constexpr int CUDF_HOST_DEVICE operator()() const
   {
     return sizeof(cudf::device_storage_type_t<int8_t>);
   }
 
   template <cudf::concepts::fixed_width T>
-  constexpr int __device__ operator()() const noexcept
+  constexpr int CUDF_HOST_DEVICE operator()() const noexcept
   {
     return sizeof(cudf::device_storage_type_t<T>);
   }
 };
+
+/**
+ * @brief Returns the rows of its root column that a source buffer copies for the partition of
+ * table rows `[begin, end)`, before the offsets of any parent columns are applied.
+ *
+ * @param src_info The source buffer
+ * @param root_column_offset Offset of the outermost column whose rows the partition selects
+ * @param begin First table row of the partition
+ * @param end One past the last table row of the partition
+ * @return The first row and one past the last row
+ */
+CUDF_HOST_DEVICE cuda::std::pair<int64_t, int64_t> root_rows(src_buf_info const& src_info,
+                                                             int64_t root_column_offset,
+                                                             int64_t begin,
+                                                             int64_t end)
+{
+  // buffers under a dictionary's keys child are copied in full for every partition.
+  auto const full_copy = src_info.full_copy_row_count >= 0;
+  return {(full_copy ? 0 : begin) + root_column_offset,
+          (full_copy ? src_info.full_copy_row_count : end) + root_column_offset};
+}
+
+/**
+ * @brief Describes the destination buffer that copies rows `[row_start, row_end)` of a source
+ * buffer, whose parent offsets, if any, are already applied to the rows.
+ *
+ * The destination offset is left at 0.
+ *
+ * @param src_info The source buffer
+ * @param row_start First row to copy
+ * @param row_end One past the last row to copy
+ * @param value_shift Amount to subtract from each copied offset, 0 unless `src_info` holds offsets
+ * @param src_buf_index Index of the source buffer
+ * @param split_index Index of the partition
+ * @return The destination buffer information
+ */
+CUDF_HOST_DEVICE dst_buf_info make_dst_buf_info(src_buf_info const& src_info,
+                                                int64_t row_start,
+                                                int64_t row_end,
+                                                int64_t value_shift,
+                                                int src_buf_index,
+                                                int split_index)
+{
+  // final element indices and row count
+  auto const src_element_index = src_info.is_validity ? row_start / 32 : row_start;
+  std::size_t const num_rows   = row_end - row_start;
+  // if I am a validity column, we may need to shift bits
+  int const bit_shift = src_info.is_validity ? row_start % 32 : 0;
+  // # of rows isn't necessarily the same as # of elements to be copied.
+  auto const num_elements = [&]() {
+    if (src_info.is_offsets && num_rows > 0) {
+      return num_rows + 1;
+    } else if (src_info.is_validity) {
+      return (num_rows + 31) / 32;
+    }
+    return num_rows;
+  }();
+  int const element_size  = cudf::type_dispatcher(data_type{src_info.type}, size_of_helper{});
+  std::size_t const bytes = num_elements * static_cast<std::size_t>(element_size);
+
+  return dst_buf_info{cuda::round_up(bytes, split_align),
+                      num_elements,
+                      element_size,
+                      num_rows,
+                      src_element_index,
+                      0,
+                      value_shift,
+                      bit_shift,
+                      src_info.is_validity ? 1 : 0,
+                      src_info.is_offsets,
+                      src_buf_index,
+                      split_index};
+}
+
+/**
+ * @brief Returns the number of batches of `batch_size` bytes the copy of destination buffer `buf`
+ * is split into, and the batch size.
+ *
+ * A buffer without bytes, such as the parent of a strings or struct column, still takes one empty
+ * batch.
+ */
+CUDF_HOST_DEVICE cuda::std::pair<std::size_t, std::size_t> batches_of(dst_buf_info const& buf,
+                                                                      std::size_t batch_size)
+{
+  std::size_t const bytes = buf.num_elements * static_cast<std::size_t>(buf.element_size);
+  if (bytes == 0) { return {1, 0}; }
+  return {cudf::detail::div_rounding_up_safe(bytes, batch_size), batch_size};
+}
+
+/**
+ * @brief Describes batch `batch_index` of the copy of destination buffer `in`, when the copy is
+ * split into batches of `batch_size` bytes.
+ *
+ * @param in The destination buffer
+ * @param batch_index Index of the batch within the buffer
+ * @param batch_size Bytes copied by each batch
+ * @return The destination buffer information of the batch
+ */
+CUDF_HOST_DEVICE dst_buf_info make_batch_dst_buf_info(dst_buf_info const& in,
+                                                      size_type batch_index,
+                                                      std::size_t batch_size)
+{
+  // adjust info
+  dst_buf_info out = in;
+
+  std::size_t const elements_per_batch = out.element_size == 0 ? 0 : batch_size / out.element_size;
+  out.num_elements                     = ((batch_index + 1) * elements_per_batch) > in.num_elements
+                                           ? in.num_elements - (batch_index * elements_per_batch)
+                                           : elements_per_batch;
+
+  std::size_t const rows_per_batch =
+    // if this is a validity buffer, each element is a bitmask_type, which
+    // corresponds to 32 rows.
+    out.valid_count > 0 ? elements_per_batch * cudf::detail::size_in_bits<bitmask_type>()
+                        : elements_per_batch;
+  out.num_rows = ((batch_index + 1) * rows_per_batch) > in.num_rows
+                   ? in.num_rows - (batch_index * rows_per_batch)
+                   : rows_per_batch;
+
+  out.src_element_index = in.src_element_index + (batch_index * elements_per_batch);
+  out.dst_offset        = in.dst_offset + (batch_index * batch_size);
+
+  // out.bytes and out.buf_size are unneeded here because they are only used to
+  // calculate real output buffer sizes. the data we are generating here is
+  // purely intermediate for the purposes of doing more uniform copying of data
+  // underneath the final structure of the output
+  return out;
+}
 
 /**
  * @brief Functor for returning the number of batches an input buffer is being
@@ -1202,6 +2266,38 @@ struct out_to_in_index_function {
            1;
   }
 };
+
+/**
+ * @brief Sums the valid counts that the copy computed for each batch into the batch's destination
+ * buffer.
+ *
+ * @param batches The copy batches, in destination buffer order
+ * @param num_batches Number of copy batches
+ * @param batch_offsets Index of the first batch of each destination buffer, and the batch count
+ * @param num_bufs Number of destination buffers
+ * @param buffers The destination buffers
+ */
+void reduce_valid_counts(dst_buf_info const* batches,
+                         size_type num_batches,
+                         size_type const* batch_offsets,
+                         int num_bufs,
+                         dst_buf_info* buffers,
+                         cuda::stream_ref stream,
+                         rmm::device_async_resource_ref temp_mr)
+{
+  auto const keys = cudf::detail::make_counting_transform_iterator(
+    0, out_to_in_index_function{batch_offsets, num_bufs});
+  auto const values = cuda::transform_iterator(
+    batches, cuda::proclaim_return_type<size_type>([] __device__(dst_buf_info const& info) {
+      return info.valid_count;
+    }));
+  thrust::reduce_by_key(rmm::exec_policy_nosync(stream, temp_mr),
+                        keys,
+                        keys + num_batches,
+                        values,
+                        cuda::make_discard_iterator(),
+                        cuda::make_tabulate_output_iterator(set_valid_count_fn{buffers}));
+}
 
 // packed block of memory 1: split indices and src_buf_info structs
 struct packed_split_indices_and_src_buf_info {
@@ -1474,11 +2570,8 @@ std::unique_ptr<packed_partition_buf_size_and_dst_buf_info> compute_splits(
         parent_offsets_index       = d_src_buf_info[parent_offsets_index].parent_offsets_index;
       }
       // make sure to include the -column- offset on the root column in our calculation.
-      // buffers under a dictionary's keys child are copied in full for every partition.
-      auto const full_copy = src_info.full_copy_row_count >= 0;
-      int64_t row_start    = (full_copy ? 0 : d_indices[split_index]) + root_column_offset;
-      int64_t row_end = (full_copy ? src_info.full_copy_row_count : d_indices[split_index + 1]) +
-                        root_column_offset;
+      auto [row_start, row_end] =
+        root_rows(src_info, root_column_offset, d_indices[split_index], d_indices[split_index + 1]);
       while (stack_size > 0) {
         stack_size--;
         auto& d_info = d_src_buf_info[offset_stack[stack_size]];
@@ -1490,37 +2583,10 @@ std::unique_ptr<packed_partition_buf_size_and_dst_buf_info> compute_splits(
         }
       }
 
-      // final element indices and row count
-      auto const src_element_index = src_info.is_validity ? row_start / 32 : row_start;
-      std::size_t const num_rows   = row_end - row_start;
       // if I am an offsets column, all my values need to be shifted
       auto const value_shift = !src_info.is_offsets ? 0 : src_info.offsets[row_start];
-      // if I am a validity column, we may need to shift bits
-      int const bit_shift = src_info.is_validity ? row_start % 32 : 0;
-      // # of rows isn't necessarily the same as # of elements to be copied.
-      auto const num_elements = [&]() {
-        if (src_info.is_offsets && num_rows > 0) {
-          return num_rows + 1;
-        } else if (src_info.is_validity) {
-          return (num_rows + 31) / 32;
-        }
-        return num_rows;
-      }();
-      int const element_size  = cudf::type_dispatcher(data_type{src_info.type}, size_of_helper{});
-      std::size_t const bytes = num_elements * static_cast<std::size_t>(element_size);
-
-      return dst_buf_info{cuda::round_up(bytes, split_align),
-                          num_elements,
-                          element_size,
-                          num_rows,
-                          src_element_index,
-                          0,
-                          value_shift,
-                          bit_shift,
-                          src_info.is_validity ? 1 : 0,
-                          src_info.is_offsets,
-                          src_buf_index,
-                          split_index};
+      return make_dst_buf_info(
+        src_info, row_start, row_end, value_shift, src_buf_index, split_index);
     }));
 
   // compute total size of each partition
@@ -1725,47 +2791,20 @@ std::unique_ptr<chunk_iteration_state> chunk_iteration_state::create(
   cuda::device_buffer<dst_buf_info> d_batched_dst_buf_info(
     stream, temp_mr, num_batches, cuda::no_init);
 
-  thrust::for_each(
-    rmm::exec_policy_nosync(stream, temp_mr),
-    iter,
-    iter + num_batches,
-    [d_orig_dst_buf_info,
-     d_batched_dst_buf_info = d_batched_dst_buf_info.data(),
-     batches                = batches.data(),
-     d_batch_offsets        = d_batch_offsets.begin(),
-     out_to_in_index] __device__(size_type i) {
-      size_type const in_buf_index = out_to_in_index(i);
-      size_type const batch_index  = i - d_batch_offsets[in_buf_index];
-      auto const batch_size        = cuda::std::get<1>(batches[in_buf_index]);
-      dst_buf_info const& in       = d_orig_dst_buf_info[in_buf_index];
-
-      // adjust info
-      dst_buf_info& out = d_batched_dst_buf_info[i];
-      out               = in;
-
-      std::size_t const elements_per_batch =
-        out.element_size == 0 ? 0 : batch_size / out.element_size;
-      out.num_elements = ((batch_index + 1) * elements_per_batch) > in.num_elements
-                           ? in.num_elements - (batch_index * elements_per_batch)
-                           : elements_per_batch;
-
-      std::size_t const rows_per_batch =
-        // if this is a validity buffer, each element is a bitmask_type, which
-        // corresponds to 32 rows.
-        out.valid_count > 0 ? elements_per_batch * cudf::detail::size_in_bits<bitmask_type>()
-                            : elements_per_batch;
-      out.num_rows = ((batch_index + 1) * rows_per_batch) > in.num_rows
-                       ? in.num_rows - (batch_index * rows_per_batch)
-                       : rows_per_batch;
-
-      out.src_element_index = in.src_element_index + (batch_index * elements_per_batch);
-      out.dst_offset        = in.dst_offset + (batch_index * batch_size);
-
-      // out.bytes and out.buf_size are unneeded here because they are only used to
-      // calculate real output buffer sizes. the data we are generating here is
-      // purely intermediate for the purposes of doing more uniform copying of data
-      // underneath the final structure of the output
-    });
+  thrust::for_each(rmm::exec_policy_nosync(stream, temp_mr),
+                   iter,
+                   iter + num_batches,
+                   [d_orig_dst_buf_info,
+                    d_batched_dst_buf_info = d_batched_dst_buf_info.data(),
+                    batches                = batches.data(),
+                    d_batch_offsets        = d_batch_offsets.begin(),
+                    out_to_in_index] __device__(size_type i) {
+                     size_type const in_buf_index = out_to_in_index(i);
+                     d_batched_dst_buf_info[i] =
+                       make_batch_dst_buf_info(d_orig_dst_buf_info[in_buf_index],
+                                               i - d_batch_offsets[in_buf_index],
+                                               cuda::std::get<1>(batches[in_buf_index]));
+                   });
 
   /**
    * In the chunked case, this is the code that fixes up the offsets of each batch
@@ -1913,30 +2952,14 @@ std::unique_ptr<chunk_iteration_state> compute_batches(int num_bufs,
   // occupancy.
   cuda::device_buffer<cuda::std::pair<std::size_t, std::size_t>> batches(
     stream, temp_mr, num_bufs, cuda::no_init);
-  thrust::transform(
-    rmm::exec_policy_nosync(stream, temp_mr),
-    d_dst_buf_info,
-    d_dst_buf_info + num_bufs,
-    batches.begin(),
-    cuda::proclaim_return_type<cuda::std::pair<std::size_t, std::size_t>>(
-      [desired_batch_size = desired_batch_size] __device__(
-        dst_buf_info const& buf) -> cuda::std::pair<std::size_t, std::size_t> {
-        // Total bytes for this incoming partition
-        std::size_t const bytes = buf.num_elements * static_cast<std::size_t>(buf.element_size);
-
-        // This clause handles nested data types (e.g. list or string) that store no data in the row
-        // columns, only in their children.
-        if (bytes == 0) { return {1, 0}; }
-
-        // The number of batches we want to subdivide this buffer into
-        std::size_t const num_batches = cuda::std::max(
-          std::size_t{1}, cuda::round_up(bytes, desired_batch_size) / desired_batch_size);
-
-        // NOTE: leaving batch size as a separate parameter for future tuning
-        // possibilities, even though in the current implementation it will be a
-        // constant.
-        return {num_batches, desired_batch_size};
-      }));
+  thrust::transform(rmm::exec_policy_nosync(stream, temp_mr),
+                    d_dst_buf_info,
+                    d_dst_buf_info + num_bufs,
+                    batches.begin(),
+                    cuda::proclaim_return_type<cuda::std::pair<std::size_t, std::size_t>>(
+                      [batch_size = desired_batch_size] __device__(dst_buf_info const& buf) {
+                        return batches_of(buf, batch_size);
+                      }));
 
   return chunk_iteration_state::create(batches,
                                        num_bufs,
@@ -2128,21 +3151,13 @@ struct contiguous_split_state {
 
     // postprocess valid_counts: apply the valid counts computed by copy_data for each
     // batch back to the original dst_buf_infos
-    auto const keys = cudf::detail::make_counting_transform_iterator(
-      0, out_to_in_index_function{chunk_iter_state->d_batch_offsets.begin(), (int)num_bufs});
-
-    auto values = cuda::transform_iterator(
-      chunk_iter_state->d_batched_dst_buf_info.begin(),
-      cuda::proclaim_return_type<size_type>(
-        [] __device__(dst_buf_info const& info) { return info.valid_count; }));
-
-    thrust::reduce_by_key(
-      rmm::exec_policy_nosync(stream, temp_mr),
-      keys,
-      keys + num_batches_total,
-      values,
-      cuda::make_discard_iterator(),
-      cuda::make_tabulate_output_iterator(set_valid_count_fn{d_orig_dst_buf_info.data()}));
+    reduce_valid_counts(chunk_iter_state->d_batched_dst_buf_info.data(),
+                        static_cast<size_type>(num_batches_total),
+                        chunk_iter_state->d_batch_offsets.data(),
+                        static_cast<int>(num_bufs),
+                        d_orig_dst_buf_info.data(),
+                        stream,
+                        temp_mr);
 
     detail::cuda_memcpy<dst_buf_info>(h_orig_dst_buf_info, d_orig_dst_buf_info, stream);
 
@@ -2478,6 +3493,543 @@ struct contiguous_split_state {
   std::vector<rmm::device_buffer>
     out_buffers;  ///< Buffers allocated for a regular `contiguous_split`
 };
+
+namespace fused_for {
+
+using ::cudf::fused_for_impl::storage_type;
+
+/**
+ * @brief Returns the integral type as which a buffer of type `id` is encoded, or `raw`.
+ */
+storage_type storage_for(type_id id)
+{
+  switch (id) {
+    case type_id::INT16: return storage_type::int16;
+    case type_id::UINT16: return storage_type::uint16;
+    case type_id::INT32:
+    case type_id::TIMESTAMP_DAYS:
+    case type_id::DURATION_DAYS:
+    case type_id::DECIMAL32: return storage_type::int32;
+    case type_id::UINT32: return storage_type::uint32;
+    case type_id::INT64:
+    case type_id::TIMESTAMP_SECONDS:
+    case type_id::TIMESTAMP_MILLISECONDS:
+    case type_id::TIMESTAMP_MICROSECONDS:
+    case type_id::TIMESTAMP_NANOSECONDS:
+    case type_id::DURATION_SECONDS:
+    case type_id::DURATION_MILLISECONDS:
+    case type_id::DURATION_MICROSECONDS:
+    case type_id::DURATION_NANOSECONDS:
+    case type_id::DECIMAL64: return storage_type::int64;
+    case type_id::UINT64: return storage_type::uint64;
+    default: return storage_type::raw;
+  }
+}
+
+/**
+ * @brief Returns the storage of each source buffer, in contiguous-split source buffer order.
+ *
+ * Only the data buffers of eligible top-level columns are encoded, and of a top-level strings
+ * column, its characters and offsets. Validity buffers, other nested children, and unsupported
+ * columns remain raw. The values of an all-null column are not read.
+ *
+ * @throw cudf::logic_error if `sources` does not list the buffers of `input` in that order
+ */
+std::vector<storage_type> make_storages(table_view const& input,
+                                        std::span<src_buf_info const> sources)
+{
+  std::vector<storage_type> storages(sources.size(), storage_type::raw);
+  std::size_t next_source = 0;
+  // Returns the index of the next source buffer, which must hold `type`.
+  auto const take = [&](type_id type, bool is_validity = false) {
+    CUDF_EXPECTS(next_source < sources.size() && sources[next_source].type == type &&
+                   sources[next_source].is_validity == is_validity,
+                 "Fused FOR storages do not match the source buffers");
+    return next_source++;
+  };
+  std::for_each(input.begin(), input.end(), [&](column_view const& column) {
+    if (column.nullable()) { take(type_id::INT32, true); }
+    auto const data_source = take(column.type().id());
+    if (column.num_children() == 0) {
+      auto const storage = storage_for(column.type().id());
+      // Null rows hold unspecified values, so those of an all-null column are not read.
+      storages[data_source] = storage != storage_type::raw && column.null_count() == column.size()
+                                ? storage_type::null_values
+                                : storage;
+    } else if (column.type().id() == type_id::STRING) {
+      // The offsets child directly follows the characters, as `setup_source_buf_info` lists them.
+      auto const offsets      = strings_column_view{column}.offsets().type().id();
+      storages[data_source]   = storage_type::string_chars;
+      storages[take(offsets)] = storage_for(offsets);
+    } else {
+      next_source += count_src_bufs(column.child_begin(), column.child_end());
+    }
+  });
+  CUDF_EXPECTS(next_source == sources.size(), "Fused FOR storages do not match the source buffers");
+  return storages;
+}
+
+/**
+ * @brief Returns fused FOR metadata: the header, then the packed metadata of the decoded table.
+ */
+std::unique_ptr<std::vector<std::uint8_t>> make_metadata(std::size_t segment_count,
+                                                         std::size_t decoded_size,
+                                                         std::span<std::uint8_t const> packed)
+{
+  // The tile count, which bounds the segment count, is checked against `size_type`.
+  fused_for_impl::metadata_header const header{
+    fused_for_impl::metadata_version, static_cast<std::uint32_t>(segment_count), decoded_size};
+  auto metadata = std::make_unique<std::vector<std::uint8_t>>();
+  metadata->reserve(sizeof(header) + packed.size());
+  append_bytes(*metadata, std::span{&header, 1});
+  append_bytes(*metadata, packed);
+  return metadata;
+}
+
+/**
+ * @brief Converts packed tables without data to fused payloads without segments.
+ */
+std::vector<packed_columns> make_unencoded_results(std::vector<packed_table>&& packed_tables)
+{
+  std::vector<packed_columns> result;
+  result.reserve(packed_tables.size());
+  for (auto& table : packed_tables) {
+    result.emplace_back(make_metadata(0, table.data.gpu_data->size(), *table.data.metadata),
+                        std::move(table.data.gpu_data));
+  }
+  return result;
+}
+
+/**
+ * @brief Returns the destination buffers of `input` split at `splits`, in partition and source
+ * buffer order, and the size of each partition's packed allocation.
+ *
+ * In a single partition, a buffer that neither holds nor follows offsets copies its own column's
+ * rows, which the host knows. Splits, and strings and lists, need offsets from the device, so they
+ * are planned by `compute_num_bufs_and_splits`.
+ */
+std::pair<std::vector<dst_buf_info>, std::vector<std::size_t>> plan_buffers(
+  table_view const& input,
+  std::span<size_type const> splits,
+  std::span<src_buf_info const> sources,
+  cuda::stream_ref stream,
+  rmm::device_async_resource_ref temp_mr)
+{
+  auto const needs_device_offsets = std::ranges::any_of(sources, [](src_buf_info const& source) {
+    return source.is_offsets || source.parent_offsets_index >= 0;
+  });
+  if (!splits.empty() || needs_device_offsets) {
+    auto const plan = std::get<2>(compute_num_bufs_and_splits(input, splits, stream, temp_mr));
+    return {{plan->h_dst_buf_info.begin(), plan->h_dst_buf_info.end()},
+            {plan->h_buf_sizes, plan->h_buf_sizes + splits.size() + 1}};
+  }
+
+  std::vector<dst_buf_info> buffers;
+  std::size_t offset = 0;
+  for (std::size_t index = 0; index < sources.size(); ++index) {
+    auto const& source       = sources[index];
+    auto const [first, last] = root_rows(source, source.column_offset, 0, input.num_rows());
+    buffers.push_back(make_dst_buf_info(source, first, last, 0, static_cast<int>(index), 0));
+    buffers.back().dst_offset = offset;
+    offset += buffers.back().buf_size;
+  }
+  return {std::move(buffers), {offset}};
+}
+
+/**
+ * @brief Cuts destination buffers into tiles on the device, as `chunk_iteration_state::create` cuts
+ * them into copy batches. `batch_offsets` holds the index of each buffer's first tile.
+ */
+void cut_tiles(dst_buf_info const* buffers,
+               int num_buffers,
+               size_type const* batch_offsets,
+               size_type num_tiles,
+               std::size_t tile_bytes,
+               dst_buf_info* tiles,
+               cuda::stream_ref stream,
+               rmm::device_async_resource_ref temp_mr)
+{
+  thrust::for_each(
+    rmm::exec_policy_nosync(stream, temp_mr),
+    cuda::counting_iterator<size_type>{0},
+    cuda::counting_iterator<size_type>{num_tiles},
+    [buffers,
+     batch_offsets,
+     tiles,
+     tile_bytes,
+     out_to_in_index =
+       out_to_in_index_function{batch_offsets, num_buffers}] __device__(size_type tile) {
+      auto const buffer_index = out_to_in_index(tile);
+      auto const& buffer      = buffers[buffer_index];
+      tiles[tile]             = make_batch_dst_buf_info(
+        buffer, tile - batch_offsets[buffer_index], batches_of(buffer, tile_bytes).second);
+    });
+}
+
+/**
+ * @brief Returns the bytes of device memory the segment placement state of `num_tiles` tiles needs.
+ */
+std::size_t segment_placement_state_bytes(size_type num_tiles)
+{
+  std::size_t bytes = 0;
+  CUDF_CUDA_TRY(fused_for_impl::segment_placement_state::AllocationSize(num_tiles, bytes));
+  return bytes;
+}
+
+/**
+ * @brief The device memory of a fused FOR pack, built in pinned host memory and uploaded with one
+ * copy, each section at a multiple of `split_align`.
+ *
+ * Only per-buffer information is uploaded, so the upload does not grow with the tile count.
+ */
+class fused_for_plan {
+ public:
+  /**
+   * @brief Uploads the kernel arguments, cuts the tiles, and initializes the segment placement.
+   *
+   * @param buffers Destination buffers, in partition and source buffer order
+   * @param batch_offsets Index of the first tile of each destination buffer, and the tile count
+   * @param segment_bases Bytes reserved for descriptors at the start of each partition's wire
+   * buffer
+   */
+  fused_for_plan(std::span<dst_buf_info const> buffers,
+                 std::span<size_type const> batch_offsets,
+                 std::size_t tile_bytes,
+                 std::span<storage_type const> storages,
+                 std::span<std::uint8_t const* const> src_bufs,
+                 std::span<std::uint8_t* const> wire_buffers,
+                 std::span<std::uint64_t const> segment_bases,
+                 cuda::stream_ref stream,
+                 rmm::device_async_resource_ref temp_mr)
+    : buffers_offset{reserve<dst_buf_info>(buffers.size())},
+      wire_sizes_offset{reserve<std::uint64_t>(segment_bases.size())},
+      src_bufs_offset{reserve<std::uint8_t const*>(src_bufs.size())},
+      dst_bufs_offset{reserve<std::uint8_t*>(wire_buffers.size())},
+      segment_bases_offset{reserve<std::uint64_t>(segment_bases.size())},
+      batch_offsets_offset{reserve<size_type>(batch_offsets.size())},
+      storages_offset{reserve<storage_type>(storages.size())},
+      upload_size{size},
+      num_buffers{static_cast<int>(buffers.size())},
+      num_source_buffers{static_cast<size_type>(storages.size())},
+      num_partitions{segment_bases.size()},
+      num_tiles{batch_offsets.back()},
+      tiles_offset{reserve<dst_buf_info>(static_cast<std::size_t>(num_tiles))},
+      scan_state_offset{reserve<std::byte>(segment_placement_state_bytes(num_tiles))},
+      host{detail::make_pinned_vector_async<std::uint8_t>(upload_size, stream)},
+      device{stream, temp_mr, size, cuda::no_init}
+  {
+    write_section(buffers_offset, buffers);
+    write_section(src_bufs_offset, src_bufs);
+    write_section(dst_bufs_offset, wire_buffers);
+    // Each partition's wire size starts at its first segment and grows as the tiles place theirs.
+    write_section(wire_sizes_offset, segment_bases);
+    write_section(segment_bases_offset, segment_bases);
+    write_section(batch_offsets_offset, batch_offsets);
+    write_section(storages_offset, storages);
+    detail::cuda_memcpy_async<std::uint8_t>(
+      device_span<std::uint8_t>{device_data(), upload_size}, host, stream);
+
+    // The tiles and the scan state follow the uploaded sections and are built on the device.
+    cut_tiles(device_section<dst_buf_info>(buffers_offset),
+              num_buffers,
+              device_section<size_type>(batch_offsets_offset),
+              num_tiles,
+              tile_bytes,
+              device_section<dst_buf_info>(tiles_offset),
+              stream,
+              temp_mr);
+    CUDF_CUDA_TRY(
+      scan_state.Init(num_tiles, device_data() + scan_state_offset, size - scan_state_offset));
+    using fused_for_impl::threads_per_block;
+    fused_for_impl::initialize_segment_placement<<<cuda::ceil_div(num_tiles, threads_per_block),
+                                                   threads_per_block,
+                                                   0,
+                                                   stream.get()>>>(scan_state, num_tiles);
+    CUDF_CUDA_TRY(cudaGetLastError());
+  }
+
+  /**
+   * @brief Launches the fused copy kernel, one block per tile.
+   */
+  void launch(std::size_t tile_bytes, cuda::stream_ref stream)
+  {
+    auto index_to_buffer =
+      [destinations = device_section<std::uint8_t*>(dst_bufs_offset),
+       tiles        = device_section<dst_buf_info>(tiles_offset)] __device__(unsigned int index) {
+        return destinations[tiles[index].dst_buf_index];
+      };
+    fused_for_impl::copy_partitions_fused_for<fused_for_impl::threads_per_block>
+      <<<num_tiles, fused_for_impl::threads_per_block, tile_bytes, stream.get()>>>(
+        index_to_buffer,
+        device_section<std::uint8_t const*>(src_bufs_offset),
+        device_section<storage_type>(storages_offset),
+        device_section<dst_buf_info>(buffers_offset),
+        device_section<dst_buf_info>(tiles_offset),
+        device_section<size_type>(batch_offsets_offset),
+        num_source_buffers,
+        fused_for_impl::segment_placement{scan_state,
+                                          device_section<std::uint64_t>(segment_bases_offset),
+                                          device_section<std::uint64_t>(wire_sizes_offset)});
+    CUDF_CUDA_TRY(cudaGetLastError());
+  }
+
+  /**
+   * @brief Sums the valid counts that the kernel computed for each tile into the destination
+   * buffers on the device.
+   */
+  void reduce_valid_counts(cuda::stream_ref stream, rmm::device_async_resource_ref temp_mr)
+  {
+    ::cudf::reduce_valid_counts(device_section<dst_buf_info>(tiles_offset),
+                                num_tiles,
+                                device_section<size_type>(batch_offsets_offset),
+                                num_buffers,
+                                device_section<dst_buf_info>(buffers_offset),
+                                stream,
+                                temp_mr);
+  }
+
+  /**
+   * @brief Waits for the work on `stream` and returns the bytes the kernel wrote to each wire
+   * buffer, and, when `buffers` is not empty, copies the destination buffers back into it.
+   */
+  [[nodiscard]] std::vector<std::uint64_t> read_back(std::span<dst_buf_info> buffers,
+                                                     cuda::stream_ref stream)
+  {
+    // The wire sizes directly follow the destination buffers, so one copy reads both.
+    auto const first = buffers.empty() ? wire_sizes_offset : buffers_offset;
+    auto const end   = src_bufs_offset;
+    detail::cuda_memcpy<std::uint8_t>(
+      host_span<std::uint8_t>{
+        host.data() + first, end - first, host.get_allocator().is_device_accessible()},
+      device_span<std::uint8_t const>{device_data() + first, end - first},
+      stream);
+    if (!buffers.empty()) {
+      std::memcpy(buffers.data(), host.data() + buffers_offset, buffers.size_bytes());
+    }
+    auto const* const wire_sizes =
+      reinterpret_cast<std::uint64_t const*>(host.data() + wire_sizes_offset);
+    return {wire_sizes, wire_sizes + num_partitions};
+  }
+
+ private:
+  /// Reserves an aligned section for `count` values of `T` and returns its byte offset
+  template <typename T>
+  std::size_t reserve(std::size_t count)
+  {
+    auto const offset = size;
+    size += cudf::detail::round_up_safe(count * sizeof(T), split_align);
+    return offset;
+  }
+
+  template <typename T>
+  void write_section(std::size_t offset, std::span<T> values)
+  {
+    std::memcpy(host.data() + offset, values.data(), values.size_bytes());
+  }
+
+  [[nodiscard]] std::uint8_t* device_data()
+  {
+    return reinterpret_cast<std::uint8_t*>(device.data());
+  }
+
+  template <typename T>
+  [[nodiscard]] T* device_section(std::size_t offset)
+  {
+    return reinterpret_cast<T*>(device_data() + offset);
+  }
+
+  // Initialized in this order: each section is reserved after the ones above it, and `device`
+  // takes the final `size`.
+  std::size_t size{0};
+  std::size_t const buffers_offset;
+  std::size_t const wire_sizes_offset;
+  std::size_t const src_bufs_offset;
+  std::size_t const dst_bufs_offset;
+  std::size_t const segment_bases_offset;
+  std::size_t const batch_offsets_offset;
+  std::size_t const storages_offset;
+  std::size_t const upload_size;  // Bytes of the sections built on the host
+  int const num_buffers;
+  size_type const num_source_buffers;
+  std::size_t const num_partitions;
+  size_type const num_tiles;
+  std::size_t const tiles_offset;
+  std::size_t const scan_state_offset;
+  fused_for_impl::segment_placement_state scan_state;
+  detail::host_vector<std::uint8_t> host;
+  cuda::device_buffer<std::byte> device;
+};
+
+}  // namespace fused_for
+}  // namespace detail
+
+namespace experimental {
+
+std::vector<packed_columns> contiguous_split_fused_for(table_view const& input,
+                                                       std::span<size_type const> splits,
+                                                       fused_for_options const& options,
+                                                       cuda::stream_ref stream,
+                                                       cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+
+  CUDF_EXPECTS(options.tile_bytes >= fused_for_impl::minimum_tile_bytes &&
+                 options.tile_bytes <= fused_for_impl::maximum_tile_bytes &&
+                 std::has_single_bit(options.tile_bytes),
+               "Fused FOR tile size must be a supported power of two");
+
+  if (check_inputs(input, splits)) {
+    return detail::fused_for::make_unencoded_results(
+      cudf::detail::contiguous_split(input, splits, stream, mr));
+  }
+
+  auto const temp_mr        = mr.get_temporary_mr();
+  auto const num_partitions = splits.size() + 1;
+  auto const num_src_bufs   = count_src_bufs(input.begin(), input.end());
+  std::vector<src_buf_info> sources(num_src_bufs);
+  setup_source_buf_info(input.begin(), input.end(), sources.data(), sources.data(), stream);
+  auto [buffers, logical_sizes] =
+    detail::fused_for::plan_buffers(input, splits, sources, stream, temp_mr);
+
+  // Tiles are cut from the buffers before their valid counts are resolved: a buffer's valid count
+  // flags it as validity for the copy.
+  std::vector<size_type> batch_offsets{0};
+  std::size_t num_tiles = 0;
+  for (auto const& buffer : buffers) {
+    num_tiles += batches_of(buffer, options.tile_bytes).first;
+    CUDF_EXPECTS(num_tiles <= static_cast<std::size_t>(std::numeric_limits<size_type>::max()),
+                 "fused FOR tile count overflow");
+    batch_offsets.push_back(static_cast<size_type>(num_tiles));
+  }
+
+  // An encoded tile never exceeds its logical bytes, so a partition's wire buffer holds its
+  // descriptors, its logical bytes, and the alignment padding of each segment.
+  std::vector<rmm::device_buffer> wire_buffers;
+  std::vector<std::uint8_t*> wire_data;
+  std::vector<std::uint64_t> segment_bases;
+  std::vector<std::size_t> segment_counts;
+  wire_buffers.reserve(num_partitions);
+  for (std::size_t partition = 0; partition < num_partitions; ++partition) {
+    auto const count = static_cast<std::size_t>(batch_offsets[(partition + 1) * num_src_bufs] -
+                                                batch_offsets[partition * num_src_bufs]);
+    auto const descriptor_bytes = cudf::detail::round_up_safe(
+      count * sizeof(detail::fused_for_segment), fused_for_impl::wire_alignment);
+    wire_buffers.emplace_back(
+      descriptor_bytes + logical_sizes[partition] + count * fused_for_impl::max_segment_padding,
+      stream,
+      mr.get_output_mr());
+    wire_data.push_back(static_cast<std::uint8_t*>(wire_buffers.back().data()));
+    segment_bases.push_back(descriptor_bytes);
+    segment_counts.push_back(count);
+  }
+
+  std::vector<std::uint8_t const*> src_bufs(num_src_bufs);
+  setup_src_buf_data(input.begin(), input.end(), src_bufs.data());
+  auto plan = detail::fused_for::fused_for_plan(buffers,
+                                                batch_offsets,
+                                                options.tile_bytes,
+                                                detail::fused_for::make_storages(input, sources),
+                                                src_bufs,
+                                                wire_data,
+                                                segment_bases,
+                                                stream,
+                                                temp_mr);
+  plan.launch(options.tile_bytes, stream);
+
+  if (splits.empty()) {
+    // Null counts are resolved while the kernel runs. Only children of sliced parents are recounted
+    // on the device.
+    resolve_valid_counts(input, buffers, stream, temp_mr);
+  } else {
+    plan.reduce_valid_counts(stream, temp_mr);
+  }
+  auto const wire_sizes =
+    plan.read_back(splits.empty() ? std::span<dst_buf_info>{} : std::span{buffers}, stream);
+
+  std::vector<packed_columns> result;
+  for (std::size_t partition = 0; partition < num_partitions; ++partition) {
+    detail::metadata_builder builder{input.num_columns(), std::nullopt};
+    populate_metadata(
+      input.begin(), input.end(), buffers.data() + partition * num_src_bufs, builder);
+    auto& wire_buffer = wire_buffers[partition];
+    CUDF_EXPECTS(wire_sizes[partition] <= wire_buffer.size(),
+                 "fused FOR wire output exceeded its allocation");
+    wire_buffer.resize(wire_sizes[partition], stream);
+    result.emplace_back(detail::fused_for::make_metadata(
+                          segment_counts[partition], logical_sizes[partition], builder.build()),
+                        std::make_unique<rmm::device_buffer>(std::move(wire_buffer)));
+  }
+  return result;
+}
+
+packed_columns pack_fused_for(table_view const& input,
+                              fused_for_options const& options,
+                              cuda::stream_ref stream,
+                              cudf::memory_resources mr)
+{
+  auto result = contiguous_split_fused_for(input, {}, options, stream, mr);
+  if (result.empty()) {
+    return packed_columns{detail::fused_for::make_metadata(0, 0, {}),
+                          std::make_unique<rmm::device_buffer>(0, stream, mr.get_output_mr())};
+  }
+  return std::move(result.front());
+}
+
+bool is_fused_for(std::span<std::uint8_t const> metadata)
+{
+  return metadata.size() >= sizeof(fused_for_impl::metadata_header) &&
+         read_bytes<std::int32_t>(metadata, 0) == fused_for_impl::metadata_version;
+}
+
+fused_for_info get_fused_for_info(std::span<std::uint8_t const> metadata)
+{
+  auto const header = read_bytes<fused_for_impl::metadata_header>(metadata, 0);
+  CUDF_EXPECTS(header.version == fused_for_impl::metadata_version,
+               "Packed metadata is not fused FOR metadata");
+  return {header.segment_count, header.decoded_size};
+}
+
+packed_columns decode_fused_for(packed_columns&& input,
+                                cuda::stream_ref stream,
+                                cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  CUDF_EXPECTS(input.metadata != nullptr, "fused FOR metadata is null");
+  CUDF_EXPECTS(input.gpu_data != nullptr, "fused FOR device buffer is null");
+
+  auto const info            = get_fused_for_info(*input.metadata);
+  auto const wire_size       = input.gpu_data->size();
+  auto const descriptor_size = cudf::detail::round_up_safe(
+    info.segment_count * sizeof(detail::fused_for_segment), fused_for_impl::wire_alignment);
+  CUDF_EXPECTS(descriptor_size <= wire_size, "fused FOR descriptors exceed the device buffer");
+  CUDF_EXPECTS(info.segment_count != 0 || (info.decoded_size == 0 && wire_size == 0),
+               "non-empty fused FOR payload has no segments");
+
+  auto output = std::make_unique<rmm::device_buffer>(info.decoded_size, stream, mr.get_output_mr());
+
+  // Release the encoded buffer on `stream` after the decode, not whenever the caller drops `input`.
+  auto const wire_data = std::move(input.gpu_data);
+  wire_data->set_stream(stream);
+
+  if (info.segment_count != 0) {
+    auto const* wire = static_cast<std::uint8_t const*>(wire_data->data());
+    fused_for_impl::
+      decode_segments<<<info.segment_count, fused_for_impl::threads_per_block, 0, stream.get()>>>(
+        wire,
+        static_cast<std::uint8_t*>(output->data()),
+        reinterpret_cast<detail::fused_for_segment const*>(wire));
+    CUDF_CUDA_TRY(cudaGetLastError());
+  }
+
+  // The packed metadata of the decoded table follows the header.
+  input.metadata->erase(input.metadata->begin(),
+                        input.metadata->begin() + sizeof(fused_for_impl::metadata_header));
+  return packed_columns{std::move(input.metadata), std::move(output)};
+}
+
+}  // namespace experimental
+
+namespace detail {
 
 std::vector<packed_table> contiguous_split(cudf::table_view const& input,
                                            std::span<size_type const> splits,
@@ -2871,6 +4423,7 @@ static_assert(std::has_unique_object_representations_v<compression_metadata_entr
 // Shares the version sequence of legacy packed metadata and must not collide with it.
 constexpr int32_t compression_metadata_version = 3;
 static_assert(compression_metadata_version > cudf::detail::packed_metadata_version);
+static_assert(compression_metadata_version != fused_for_impl::metadata_version);
 
 struct prepared_compression_region {
   compression_region_layout layout;
@@ -2920,25 +4473,6 @@ struct block_descriptor {
   copy.dst_offset        = dst_offset;
   copy.valid_count       = 0;  // Keeps the copy kernel from counting bits that nothing reads
   return copy;
-}
-
-template <typename T>
-  requires std::is_trivially_copyable_v<T>
-void append_bytes(std::vector<uint8_t>& output, std::span<T const> values)
-{
-  auto const begin = reinterpret_cast<uint8_t const*>(values.data());
-  output.insert(output.end(), begin, begin + values.size_bytes());
-}
-
-template <typename T>
-  requires std::is_trivially_copyable_v<T>
-[[nodiscard]] T read_bytes(std::span<uint8_t const> input, std::size_t offset)
-{
-  CUDF_EXPECTS(offset <= input.size() && sizeof(T) <= input.size() - offset,
-               "Compressed region metadata is truncated");
-  T value;
-  std::memcpy(&value, input.data() + offset, sizeof(T));
-  return value;
 }
 
 template <typename T>

@@ -214,11 +214,10 @@ std::unique_ptr<column> make_dictionary_from_scalar(scalar const& s,
       0);
   }
   CUDF_EXPECTS(size >= 0, "Column size cannot be negative.");
-  auto const temp_mr = mr.get_temporary_mr();
   // indices are all zero; for a null scalar they are never dereferenced
   // but are kept in-bounds of the parent size so all views remain valid
-  auto indices =
-    make_column_from_scalar(numeric_scalar<int32_t>(0, true, stream, temp_mr), size, stream, mr);
+  auto indices = make_column_from_scalar(
+    numeric_scalar<int32_t>(0, true, stream, mr.as_temporary()), size, stream, mr);
   if (!s.is_valid(stream)) {
     // all-null dictionary: empty keys and every row null
     return make_dictionary_column(

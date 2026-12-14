@@ -1385,6 +1385,17 @@ def test_datetime_offset_by_then_truncate(engine: pl.GPUEngine):
     assert_gpu_result_equal(q, engine=engine)
 
 
+@pytest.mark.parametrize("by", ["-999ns", "1d", "-1w2d", "-1h"])
+def test_date_offset_by(engine: pl.GPUEngine, by: str):
+    # A Date can exceed the range of the intermediate microsecond timestamp.
+    limit = (2**63 - 1) // 86_400_000_000
+    days = pl.Series(
+        [-limit - 1, -limit, -1, 0, 1, limit, limit + 1, None], dtype=pl.Int32
+    )
+    q = pl.LazyFrame({"d": days.cast(pl.Date)}).select(pl.col("d").dt.offset_by(by))
+    assert_gpu_result_equal(q, engine=engine)
+
+
 @pytest.mark.parametrize("time_unit", ["ms", "us", "ns"])
 @pytest.mark.parametrize(
     "by", ["1h", "-1h", "1d", "-1d", "1w", "9223372036s854775807ns"]
@@ -1414,9 +1425,8 @@ def test_datetime_offset_by_extreme_values(
         (pl.Datetime("us", time_zone="UTC"), "1d"),
         (pl.Datetime("us", time_zone="America/New_York"), "1d"),
         (pl.Datetime("us", time_zone="America/New_York"), "1w"),
-        # polars floors sub-day offsets on a Date and nulls overflow.
-        (pl.Date(), "1d"),
-        (pl.Date(), "1h"),
+        (pl.Date(), "1mo"),
+        (pl.Int64(), "1d"),
         # A duration of 2**63 nanoseconds or more wraps in polars' INT64
         # nanoseconds before it is converted to the time unit, so on
         # microsecond and millisecond columns even -2**63 ns flips its sign.

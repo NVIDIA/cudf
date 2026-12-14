@@ -42,15 +42,23 @@ def configured_state():
                 ],
             }
         )
+    fields.extend(
+        {"id": name, "name": name}
+        for name in ("Reviewers", "Labels", "Milestone", "Updated")
+    )
     by_name = {field["name"]: field for field in fields}
-    visible = [by_name[name]["id"] for name in SCHEMA["visible_fields"]]
     views = [
         {
             **spec,
             "id": spec["name"],
             "configuration": {
                 "visibleFields": {
-                    "nodes": [{"id": value} for value in visible],
+                    "nodes": [
+                        {"id": by_name[name]["id"]}
+                        for name in spec.get(
+                            "visible_fields", SCHEMA["visible_fields"]
+                        )
+                    ],
                     "pageInfo": {"hasNextPage": False},
                 }
             },
@@ -138,6 +146,16 @@ class ProjectTests(unittest.TestCase):
         apply_setup(github, {"id": "project"}, state, SCHEMA, "readme")
         github.graphql.assert_not_called()
 
+    def test_missing_builtin_view_field_blocks_all_migration_writes(self):
+        state = configured_state()
+        state["fields"] = [
+            field for field in state["fields"] if field["name"] != "Updated"
+        ]
+        github = Mock()
+        with self.assertRaisesRegex(ValueError, r"\+ menu.*Updated"):
+            apply_setup(github, {"id": "project"}, state, SCHEMA, "new readme")
+        github.graphql.assert_not_called()
+
     def test_incompatible_field_type_is_rejected_during_planning(self):
         state = configured_state()
         state["fields"][2]["dataType"] = "TEXT"
@@ -153,7 +171,9 @@ class ProjectTests(unittest.TestCase):
         self.assertIn({"kind": "view", "name": "Action board"}, changes)
 
     def test_adopt_only_an_unfiltered_default_view(self):
-        spec = SCHEMA["views"][0]
+        spec = next(
+            spec for spec in SCHEMA["views"] if spec.get("adopt_default")
+        )
         default = {"name": "View 1", "filter": ""}
         self.assertIs(view_for(spec, [default]), default)
         default["filter"] = "assignee:someone"

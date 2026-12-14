@@ -174,6 +174,9 @@ int dispatch_to_arrow_type::operator()<cudf::list_view>(arrow_schema_column cons
   CUDF_EXPECTS(input.children.size() == 2,
                "A list column must have its offsets and its child",
                std::invalid_argument);
+  CUDF_EXPECTS(
+    metadata.children_meta.empty() || metadata.children_meta.size() == input.children.size(),
+    "Number of child metadata entries and number of children doesn't match");
   auto const& child = input.children[cudf::lists_column_view::child_column_index];
   ArrowSchemaInit(out->children[0]);
   auto child_meta = metadata.children_meta.empty()

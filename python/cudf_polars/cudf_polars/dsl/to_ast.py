@@ -344,19 +344,18 @@ def _(node: expr.BooleanFunction, self: Transformer) -> plc_expr.Expression:
                     partial(plc_expr.Operation, plc_expr.ASTOperator.LOGICAL_OR),
                     (plc_expr.Operation(equal, needle_ref, value) for value in values),
                 )
-    if self.state["for_parquet"] and isinstance(node.children[0], expr.Col):
-        if node.name not in (
+    if (
+        self.state["for_parquet"]
+        and isinstance(node.children[0], expr.Col)
+        and node.name
+        not in (
             expr.BooleanFunction.Name.IsNull,
             expr.BooleanFunction.Name.IsNotNull,
-        ):
-            raise NotImplementedError(
-                f"Parquet filters don't support {node.name} on columns"
-            )
-        if node.children[0].dtype.id() in (plc.TypeId.STRUCT, plc.TypeId.LIST):
-            # TODO: Remove once https://github.com/NVIDIA/cudf/issues/23397 is resolved.
-            raise NotImplementedError(
-                f"Parquet filters don't support {node.name} on nested types"
-            )
+        )
+    ):
+        raise NotImplementedError(
+            f"Parquet filters don't support {node.name} on columns"
+        )
     if node.name is expr.BooleanFunction.Name.IsNull:
         return plc_expr.Operation(plc_expr.ASTOperator.IS_NULL, self(node.children[0]))
     elif node.name is expr.BooleanFunction.Name.IsNotNull:
@@ -565,6 +564,8 @@ class JoinPredicate(NamedTuple):
     """Columns appended to the left table, evaluated on the left input."""
     right_exprs: tuple[expr.NamedExpr, ...]
     """Columns appended to the right table, evaluated on the right input."""
+    mask: expr.Expr
+    """The condition before the split, over the output columns of the join."""
 
 
 def _sides(node: expr.Expr, state: JoinPredicateState) -> set[plc_expr.TableReference]:
@@ -804,4 +805,5 @@ def split_join_predicate(
         predicate,
         tuple(expr.NamedExpr(name, e) for e, name in extras[left].items()),
         tuple(expr.NamedExpr(name, e) for e, name in extras[right].items()),
+        node,
     )

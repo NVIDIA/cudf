@@ -4,11 +4,15 @@ This Project tracks **the next action and its owner**, separately from the
 underlying issue or pull request. Each action is a Project-only draft item;
 it is never converted into a repository issue by this automation.
 
-The scope covers Python and C++ work. Vyas Ramasubramani (`vyasr`) is the automation's
-primary routing contact and escalation contact.
+The full trial covers open cuDF pull requests across components.
+Vyas Ramasubramani (`vyasr`) is the primary routing and escalation contact.
 
 ## Find your work
 
+- **Late reviews:** active named reviewer actions waiting more than seven
+  calendar days.
+- **All PRs:** open cuDF pull requests, including drafts and PRs with no
+  current action. These are native PR links, separate from action cards.
 - **My actions:** outstanding cards assigned to the signed-in GitHub user.
 - **Outstanding actions:** the shared queue across owners.
 - **Overdue actions:** cards beyond their action-specific threshold.
@@ -71,7 +75,8 @@ and follow-up deadline. New author activity postpones the lead follow-up.
 Until activity is observed after the handoff, the initial author handoff (or
 first confirmed conflict observation) supplies the clock's baseline.
 
-Initial thresholds are 3 business days for triage/review, immediate routing
+Initial thresholds are 3 business days for triage, more than 7 calendar days
+for first review and re-review, immediate routing
 for a ready PR without reviewers, 14 calendar days of author inactivity, and
 2 business days to inspect a PR with approvals. Business days currently
 exclude weekends in UTC and do not account for holidays.

@@ -4,16 +4,15 @@
  */
 
 #include <cudf/column/column_device_view_base.cuh>
+#include <cudf/detail/evaluation_status.hpp>
 #include <cudf/detail/row_ir/opcode.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/errc.hpp>
 #include <cudf/types.hpp>
 
-#include <cuda/atomic>
 #include <cuda/std/algorithm>  // UDFs may use any algorithm without including it
 #include <cuda/std/cstddef>
 #include <cuda/std/limits>
-#include <cuda/std/tuple>
 #include <cuda/std/type_traits>
 
 #include <jit/column_accessor.cuh>
@@ -45,9 +44,8 @@ namespace cudf::join::jit {
 constexpr cudf::size_type JoinNoMatch = cuda::std::numeric_limits<cudf::size_type>::min();
 
 template <bool has_user_data, typename... T>
-__device__ errc execute_predicate_op(void* user_data,
-                                     size_type row_index,
-                                     cuda::std::tuple<T...> args)
+__device__ errc
+execute_predicate_op(void* user_data, size_type left_row, size_type right_row, T... args)
 {
   auto func = [&](auto... a) {
     if constexpr (!cuda::std::is_void_v<decltype(GENERIC_JOIN_FILTER_OP(a...))>) {
@@ -59,84 +57,87 @@ __device__ errc execute_predicate_op(void* user_data,
   };
 
   if constexpr (has_user_data) {
-    return cuda::std::apply(func,
-                            cuda::std::tuple_cat(cuda::std::tuple{user_data, row_index}, args));
+    return func(user_data, left_row, right_row, args...);
   } else {
-    return cuda::std::apply(func, args);
+    return func(args...);
   }
 }
 
-template <bool has_user_data, bool is_null_aware, typename Accessors>
-__device__ void filter_join_kernel(cudf::size_type num_rows,
+template <bool has_user_data, bool is_null_aware, typename OutputType, typename Accessors>
+__device__ void filter_join_kernel(cudf::thread_index_type num_pairs,
                                    cudf::size_type const* __restrict__ left_indices,
                                    cudf::size_type const* __restrict__ right_indices,
                                    cudf::column_device_view_core const* __restrict__ columns,
                                    bool* __restrict__ predicate_results,
                                    void* __restrict__ user_data,
-                                   int32_t* __restrict__ max_error)
+                                   detail::packed_evaluation_status* __restrict__ status)
 {
   auto const start  = cudf::detail::grid_1d::global_thread_id();
   auto const stride = cudf::detail::grid_1d::grid_stride();
 
-  auto thread_error = errc::SUCCESS;
+  auto thread_status = detail::evaluation_status::success;
 
-  for (auto i = start; i < num_rows; i += stride) {
+  for (auto i = start; i < num_pairs; i += stride) {
+    auto const left_row  = left_indices[i];
+    auto const right_row = right_indices[i];
     // Skip if either index is JoinNoMatch
-    if (left_indices[i] == JoinNoMatch || right_indices[i] == JoinNoMatch) {
+    if (left_row == JoinNoMatch || right_row == JoinNoMatch) {
       predicate_results[i] = false;
       continue;
     }
 
-    cudf::size_type const* indices[] = {left_indices, right_indices};
+    // Row of each accessor's table: left (0), right (1), or the pair index for extra inputs (2).
+    size_type const indices[]{left_row, right_row, static_cast<size_type>(i)};
 
-    // Each accessor receives both tables and both indices, and internally selects
-    // the appropriate table based on whether it's a left or right accessor.
     if constexpr (is_null_aware) {
       // Null-aware path: pass optional<T> inputs, get optional<bool> result
-      cuda::std::optional<bool> result{false};
-      auto inputs    = Accessors::map([&]<typename... A>() {
-        return cuda::std::tuple{A::nullable_element(columns, indices[A::table_index][i])...};
+      cuda::std::optional<OutputType> result{false};
+      auto row_status = Accessors::map([&]<typename... A>() {
+        return execute_predicate_op<has_user_data>(
+          user_data,
+          left_row,
+          right_row,
+          &result,
+          A::nullable_element(columns, indices[A::table_index])...);
       });
-      auto row_error = execute_predicate_op<has_user_data>(
-        user_data, i, cuda::std::tuple_cat(cuda::std::tuple{&result}, inputs));
-      thread_error         = cuda::std::max(thread_error, row_error);
+      thread_status =
+        cuda::std::min(thread_status, detail::evaluation_status::make(row_status, left_row));
       predicate_results[i] = result.has_value() && result.value();
     } else {
       // Non-null-aware path: if any input is null, predicate is false
       auto any_null = Accessors::map(
-        [&]<typename... A>() { return (A::is_null(columns, indices[A::table_index][i]) || ...); });
+        [&]<typename... A>() { return (A::is_null(columns, indices[A::table_index]) || ...); });
       if (any_null) {
         predicate_results[i] = false;
         continue;
       }
-      bool result    = false;
-      auto inputs    = Accessors::map([&]<typename... A>() {
-        return cuda::std::tuple{A::element(columns, indices[A::table_index][i])...};
+      OutputType result = false;
+      auto row_status   = Accessors::map([&]<typename... A>() {
+        return execute_predicate_op<has_user_data>(
+          user_data, left_row, right_row, &result, A::element(columns, indices[A::table_index])...);
       });
-      auto row_error = execute_predicate_op<has_user_data>(
-        user_data, i, cuda::std::tuple_cat(cuda::std::tuple{&result}, inputs));
-      thread_error         = cuda::std::max(thread_error, row_error);
+      thread_status =
+        cuda::std::min(thread_status, detail::evaluation_status::make(row_status, left_row));
       predicate_results[i] = result;
     }
   }
 
-  if (thread_error == errc::SUCCESS) { return; }
+  if (thread_status == detail::evaluation_status::success) { return; }
 
-  cuda::atomic_ref ref(*max_error);
-  ref.fetch_max(static_cast<int32_t>(thread_error), cuda::std::memory_order_relaxed);
+  atomicMin(reinterpret_cast<unsigned long long*>(status), thread_status);
 }
 
 }  // namespace cudf::join::jit
 
 extern "C" __global__ void cudf_kernel_entry(
-  cudf::size_type num_rows,
+  cudf::thread_index_type num_pairs,
   cudf::size_type const* __restrict__ left_indices,
   cudf::size_type const* __restrict__ right_indices,
   cudf::column_device_view_core const* __restrict__ columns,
   bool* __restrict__ predicate_results,
   void* __restrict__ user_data,
-  int32_t* __restrict__ max_error)
+  cudf::detail::packed_evaluation_status* __restrict__ status)
 {
   CUDF_KERNEL_INSTANCE(
-    num_rows, left_indices, right_indices, columns, predicate_results, user_data, max_error);
+    num_pairs, left_indices, right_indices, columns, predicate_results, user_data, status);
 }

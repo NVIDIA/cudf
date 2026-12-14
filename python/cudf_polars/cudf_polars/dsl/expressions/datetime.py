@@ -809,19 +809,22 @@ def _plan_offset_by(dtype: DataType, by: str) -> int:
 
     Returns
     -------
-    The ticks of the column's time unit to add, which is negative for a
-    negative duration. A duration finer than the time unit is rounded toward
-    zero, as polars does.
+    The signed tick count in the column's time unit, or in microseconds for
+    Dates. Durations finer than the time unit are rounded toward zero, as in
+    Polars.
 
     Raises
     ------
     NotImplementedError
-        If the offset is not a fixed length on this dtype: calendar units,
-        ``Date`` columns, and days or weeks on a time zone aware column, where
-        polars adds calendar days.
+        If the dtype or offset is unsupported, including calendar months,
+        quarters, and years, or days and weeks on a time zone aware column.
     """
     polars_type = dtype.polars_type
-    if not isinstance(polars_type, pl.Datetime):
+    if isinstance(polars_type, pl.Date):
+        time_unit, time_zone = "us", None
+    elif isinstance(polars_type, pl.Datetime):
+        time_unit, time_zone = polars_type.time_unit, polars_type.time_zone
+    else:
         raise NotImplementedError(f"dt.offset_by on {polars_type}")
     negative = by.startswith("-")
     parsed = _parse_duration_string(by.removeprefix("-"))
@@ -830,7 +833,7 @@ def _plan_offset_by(dtype: DataType, by: str) -> int:
     months, weeks, days, nanoseconds = parsed
     if months > 0:
         raise NotImplementedError(f"dt.offset_by with calendar units: {by!r}")
-    if polars_type.time_zone is not None and (weeks > 0 or days > 0):
+    if time_zone is not None and (weeks > 0 or days > 0):
         raise NotImplementedError(
             f"dt.offset_by with days or weeks on a time zone aware column: {by!r}"
         )
@@ -839,7 +842,7 @@ def _plan_offset_by(dtype: DataType, by: str) -> int:
     # before it is converted to the column's time unit.
     if total_nanoseconds >= 2**63:
         raise NotImplementedError(f"Offset too large to evaluate: {by!r}")
-    ticks = total_nanoseconds // _NANOSECONDS_PER_UNIT[polars_type.time_unit]
+    ticks = total_nanoseconds // _NANOSECONDS_PER_UNIT[time_unit]
     return -ticks if negative else ticks
 
 
@@ -861,20 +864,19 @@ def _wrapping(
 ) -> plc.Column:
     """Apply ``op`` to INT64 values modulo 2**64, as polars' arithmetic does."""
     right = (
-        plc.unary.bit_cast(rhs, _UINT64, stream=stream)
+        plc.unary.bit_cast(rhs, _UINT64)
         if isinstance(rhs, plc.Column)
         else plc.Scalar.from_py(rhs % 2**64, _UINT64, stream=stream)
     )
     return plc.unary.bit_cast(
         plc.binaryop.binary_operation(
-            plc.unary.bit_cast(lhs, _UINT64, stream=stream),
+            plc.unary.bit_cast(lhs, _UINT64),
             right,
             op,
             _UINT64,
             stream=stream,
         ),
         _INT64,
-        stream=stream,
     )
 
 
@@ -939,7 +941,7 @@ def _month_start_days(
             plc.Scalar.from_py(0, _INT64, stream=stream), ticks.size(), stream=stream
         )
         within_cycle = ticks
-    timestamps = plc.unary.bit_cast(within_cycle, timestamp_type, stream=stream)
+    timestamps = plc.unary.bit_cast(within_cycle, timestamp_type)
     year, month = (
         to_int64(
             plc.datetime.extract_datetime_component(
@@ -986,13 +988,11 @@ def _month_start_days(
             stream=stream,
         ),
         plc.DataType(plc.TypeId.TIMESTAMP_DAYS),
-        stream=stream,
     )
     days_in_cycle = to_int64(
         plc.unary.bit_cast(
             plc.datetime.add_calendrical_months(epoch, month_in_cycle, stream=stream),
             plc.DataType(plc.TypeId.INT32),
-            stream=stream,
         )
     )
     return evaluate(
@@ -1029,11 +1029,11 @@ def _truncate(column: plc.Column, plan: _TruncatePlan, stream: Stream) -> plc.Co
     if on_date:
         timestamp_type = plc.DataType(plc.TypeId.TIMESTAMP_MILLISECONDS)
         ticks = plc.unary.bit_cast(
-            plc.unary.cast(column, timestamp_type, stream=stream), _INT64, stream=stream
+            plc.unary.cast(column, timestamp_type, stream=stream), _INT64
         )
     else:
         timestamp_type = column.type()
-        ticks = plc.unary.bit_cast(column, _INT64, stream=stream)
+        ticks = plc.unary.bit_cast(column, _INT64)
     if method is _TruncateMethod.FIXED:
         result = _floor(ticks, every, stream)
     elif method is _TruncateMethod.WEEKLY:
@@ -1057,7 +1057,7 @@ def _truncate(column: plc.Column, plan: _TruncatePlan, stream: Stream) -> plc.Co
             stream,
         )
     if not on_date:
-        return plc.unary.bit_cast(result, column.type(), stream=stream)
+        return plc.unary.bit_cast(result, column.type())
     # polars divides by a day with integer division, which rounds toward zero,
     # and converts the result to 32 bits with wrapping.
     days = _evaluate_int64(
@@ -1072,7 +1072,6 @@ def _truncate(column: plc.Column, plan: _TruncatePlan, stream: Stream) -> plc.Co
     return plc.unary.bit_cast(
         plc.unary.cast(days, plc.DataType(plc.TypeId.INT32), stream=stream),
         column.type(),
-        stream=stream,
     )
 
 
@@ -1424,9 +1423,7 @@ class TemporalFunction(Expr):
             date = date_column.obj
             if date.type().id() == plc.TypeId.TIMESTAMP_DAYS:
                 days = plc.unary.cast(
-                    plc.unary.bit_cast(
-                        date, plc.DataType(plc.TypeId.INT32), stream=stream
-                    ),
+                    plc.unary.bit_cast(date, plc.DataType(plc.TypeId.INT32)),
                     _INT64,
                     stream=stream,
                 )
@@ -1437,7 +1434,7 @@ class TemporalFunction(Expr):
                 )
                 ref = plc.expressions.ColumnReference(0)
                 days = _evaluate_int64(
-                    [plc.unary.bit_cast(date, _INT64, stream=stream)],
+                    [plc.unary.bit_cast(date, _INT64)],
                     plc.expressions.Operation(
                         _AST.FLOOR_DIV, ref, _int64_literal(ticks_per_day, stream)
                     ),
@@ -1474,10 +1471,10 @@ class TemporalFunction(Expr):
             time = time_column.obj
             if plc.traits.is_timestamp(time.type()):
                 time = plc.unary.bit_cast(
-                    time, plc.DataType(plc.TypeId.DURATION_NANOSECONDS), stream=stream
+                    time, plc.DataType(plc.TypeId.DURATION_NANOSECONDS)
                 )
             time_tick = _unit_to_nanoseconds_conversion[time.type().id()]
-            time_ticks = plc.unary.bit_cast(time, _INT64, stream=stream)
+            time_ticks = plc.unary.bit_cast(time, _INT64)
             if time_tick > tick:
                 time_ticks = _scale_ticks(time_ticks, time_tick // tick, stream)
             elif time_tick < tick:
@@ -1495,7 +1492,6 @@ class TemporalFunction(Expr):
                     plc.binaryop.BinaryOperator.ADD, midnight, time_ticks, stream
                 ),
                 unit,
-                stream=stream,
             )
             if (zone_desc := self.tz_descs[0]) is not None:
                 zone, tzif_dir = zone_desc
@@ -1589,17 +1585,23 @@ class TemporalFunction(Expr):
             )
         elif self.name is TemporalFunction.Name.OffsetBy:
             (column, _) = columns
+            stream = df.stream
+            values = column.astype(_INT64_DTYPE, stream=stream).obj
+            on_date = self.dtype.id() == plc.TypeId.TIMESTAMP_DAYS
+            if on_date:
+                # Polars widens Date to Datetime("us") and nulls on overflow.
+                values = _scale_ticks(
+                    values, _NANOSECONDS_PER_DAY // _NANOSECONDS_PER_UNIT["us"], stream
+                )
             # polars adds the ticks with INT64 arithmetic, wrapping on overflow.
             (ticks,) = self.options
-            shifted = _wrapping(
-                plc.binaryop.BinaryOperator.ADD,
-                column.astype(_INT64_DTYPE, stream=df.stream).obj,
-                ticks,
-                df.stream,
-            )
-            return Column(shifted, dtype=_INT64_DTYPE).astype(
-                self.dtype, stream=df.stream
-            )
+            shifted = _wrapping(plc.binaryop.BinaryOperator.ADD, values, ticks, stream)
+            shifted_column = Column(shifted, dtype=_INT64_DTYPE)
+            if on_date:
+                shifted_column = shifted_column.astype(
+                    DataType(pl.Datetime("us")), stream=stream
+                )
+            return shifted_column.astype(self.dtype, stream=stream)
         elif self.name is TemporalFunction.Name.Truncate:
             (column, _) = columns
             return Column(

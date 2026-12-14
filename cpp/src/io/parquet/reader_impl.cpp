@@ -6,7 +6,7 @@
 #include "reader_impl.hpp"
 
 #include "column_path_helpers.hpp"
-#include "error.hpp"
+#include "io/utilities/kernel_error.hpp"
 #include "runtime/context.hpp"
 #include "synthetic_column_helpers.hpp"
 
@@ -25,6 +25,7 @@
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/strings/detail/utilities.hpp>
+#include <cudf/unary.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/buffer>
@@ -246,12 +247,13 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
 
   // Each consumer gets a stream forked from the producer's, so it runs after the producer while the
   // consumers overlap with each other and with the level-decoding kernels.
-  constexpr std::size_t num_consumers = 2;
+  constexpr std::size_t num_consumers = 3;
   auto const consumer_streams         = has_flat_nz_map
                                           ? cudf::detail::fork_streams(nz_map_stream, num_consumers)
                                           : std::vector<cuda::stream_ref>(num_consumers, _stream);
   auto const dlba_consumer_stream     = consumer_streams[0];
   auto const delta_consumer_stream    = consumer_streams[1];
+  auto const dba_consumer_stream      = consumer_streams[2];
 
   int s_idx = 0;
 
@@ -321,15 +323,22 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
 
   // launch delta byte array decoder
   if (BitAnd(kernel_mask, decode_kernel_mask::DELTA_BYTE_ARRAY) != 0) {
+    auto const dba_stream = streams[s_idx++];
+    auto const needs_levels =
+      BitAnd(unmapped_kernel_mask, decode_kernel_mask::DELTA_BYTE_ARRAY) != 0;
+    auto const has_map = BitAnd(mapped_kernel_mask, decode_kernel_mask::DELTA_BYTE_ARRAY) != 0;
     decode_delta_byte_array(subpass.pages,
                             pass.chunks,
                             num_rows,
                             skip_rows,
                             level_type_size,
                             subpass_page_mask_span(),
+                            has_map,
+                            needs_levels,
                             initial_str_offsets,
                             error_code.data(),
-                            streams[s_idx++]);
+                            dba_stream,
+                            dba_consumer_stream);
   }
 
   // launch delta length byte array decoder
@@ -532,7 +541,7 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
     cudf::host_span<cudf::size_type const>{final_offsets}, _stream);
   auto pinned_out_buffers =
     cudf::detail::make_pinned_vector(cudf::host_span<cudf::size_type* const>{out_buffers}, _stream);
-  write_final_offsets(pinned_final_offsets, pinned_out_buffers, _stream);
+  write_final_offsets(pinned_final_offsets, pinned_out_buffers, _stream, _mr);
 
   // update null counts in the final column buffers
   for (size_t idx = 0; idx < subpass.pages.size(); idx++) {
@@ -730,6 +739,7 @@ void reader_impl::preprocess_chunk_strings(read_mode mode, row_range const& read
 
   if (need_string_size_recompute) {
     constexpr bool compute_all_string_sizes = false;
+    kernel_error error_code(_stream, _mr.as_temporary());
     compute_page_string_sizes_pass1(subpass.pages,
                                     pass.chunks,
                                     subpass_page_mask_span(),
@@ -739,9 +749,14 @@ void reader_impl::preprocess_chunk_strings(read_mode mode, row_range const& read
                                     subpass.kernel_mask,
                                     compute_all_string_sizes,
                                     _pass_itm_data->level_type_size,
+                                    error_code.data(),
                                     _stream);
+    if (auto const error = error_code.value_sync(_stream); error != 0) {
+      CUDF_FAIL("Parquet string size computation failed with code(s) " +
+                kernel_error::to_string(error));
+    }
   }
-  compute_page_string_sizes_pass2(subpass.pages, pass.chunks, subpass.delta_temp_buf, _stream);
+  compute_page_string_sizes_pass2(subpass.pages, pass.chunks, subpass.delta_temp_buf, _stream, _mr);
 }
 
 table_with_metadata reader_impl::read_chunk_internal(read_mode mode)
@@ -831,7 +846,7 @@ table_with_metadata reader_impl::read_chunk_internal(read_mode mode)
   // `prepare_dict_transcode`, the entries in `out_columns` are currently INT32 indices columns.
   // Assemble them into DICTIONARY32 columns here by attaching per-chunk keys; concatenate
   // remaps indices to the unified keys child.
-  assemble_dict_transcoded_columns(out_columns);
+  assemble_dict_transcoded_columns(out_columns, mr);
 
   out_columns = cudf::structs::detail::enforce_null_consistency(
     std::move(out_columns), _stream, mr.get_output_mr());
@@ -969,8 +984,8 @@ std::optional<reader_column_schema> reader_impl::output_column_schema(size_t ind
   auto const& schema      = _metadata->get_schema(_output_column_schemas[index]);
   auto const logical_type = schema.logical_type.value_or(LogicalType{});
   // Non-decimal FIXED_LEN_BYTE_ARRAY columns are always read as binary
-  // TODO: if we ever decide that the default reader behavior is to treat unannotated BINARY as
-  // binary and not strings, this test needs to change.
+  // NOTE: if the reader ever defaults to reading unannotated BINARY as binary instead of strings,
+  // this check needs to change.
   if (schema.type == Type::FIXED_LEN_BYTE_ARRAY and logical_type.type != LogicalType::DECIMAL) {
     auto metadata = std::make_optional<reader_column_schema>();
     metadata->set_convert_binary_to_strings(false);
@@ -1005,6 +1020,45 @@ column_selection_options reader_impl::make_column_selection_options(
     .timestamp_type_id      = options.get_timestamp_type().id(),
     .decimal_type_id        = options.get_decimal_width(),
     .case_sensitive_names   = options.is_enabled_case_sensitive_names()};
+}
+
+std::unique_ptr<column> reader_impl::compute_row_filter(table_view input) const
+{
+  auto const& expr = _expr_conv.get_converted_expr();
+  CUDF_EXPECTS(expr.has_value(), "Missing filter expression", std::logic_error);
+
+  auto const num_prepended_cols = static_cast<size_type>(_options.prepend_source_index_column) +
+                                  static_cast<size_type>(_options.prepend_row_index_column);
+
+  auto col_types = std::vector<data_type>{};
+  col_types.reserve(input.num_columns());
+  std::ranges::transform(
+    input, std::back_inserter(col_types), [](auto const& col) { return col.type(); });
+
+  // `tree` owns the nodes of `filter_expr` and must outlive its evaluation
+  [[maybe_unused]] auto const [tree, filter_expr, null_check_col_indices] =
+    row_filter_expression_converter{expr->get(), num_prepended_cols, col_types}
+      .get_converted_expr();
+
+  auto const evaluate = [this](table_view const& filter_input, ast::expression const& filter) {
+    auto const mr      = _mr.as_temporary();
+    auto const use_jit = cudf::get_context().use_jit() or _options.use_jit_filter;
+    return use_jit ? cudf::compute_column_jit(filter_input, filter, {}, _stream, mr)
+                   : cudf::detail::compute_column(filter_input, filter, _stream, mr);
+  };
+
+  if (null_check_col_indices.empty()) { return evaluate(input, filter_expr.get()); }
+
+  // Append a null check column for each nested column under IS_NULL, in slot order
+  auto null_check_cols = std::vector<std::unique_ptr<column>>{};
+  null_check_cols.reserve(null_check_col_indices.size());
+  auto filter_cols = std::vector<column_view>(input.begin(), input.end());
+  filter_cols.reserve(filter_cols.size() + null_check_col_indices.size());
+  for (auto const col_idx : null_check_col_indices) {
+    null_check_cols.push_back(cudf::is_null(input.column(col_idx), _stream, _mr.as_temporary()));
+    filter_cols.push_back(null_check_cols.back()->view());
+  }
+  return evaluate(table_view{filter_cols}, filter_expr.get());
 }
 
 table_with_metadata reader_impl::finalize_output(read_mode mode,
@@ -1075,12 +1129,7 @@ table_with_metadata reader_impl::finalize_output(read_mode mode,
     }
   }
 
-  // Offset column references in `_expr_conv` by the number of prepended columns
-  auto const final_filter      = compute_offset_filter();
-  auto const final_filter_expr = final_filter.get_converted_expr();
-
-  // check if the output filter AST expression (= _expr_conv.get_converted_expr()) exists
-  if (final_filter_expr.has_value()) {
+  if (_expr_conv.get_converted_expr().has_value()) {
     auto const output_count = out_columns.size() - _num_filter_only_columns;
     auto read_table         = std::make_unique<table>(std::move(out_columns));
     auto counting_it        = cuda::counting_iterator<std::size_t>{0};
@@ -1092,15 +1141,7 @@ table_with_metadata reader_impl::finalize_output(read_mode mode,
     // Clear the number of rows per source as it is not valid after filtering
     out_metadata.num_rows_per_source.clear();
 
-    auto const use_jit = cudf::get_context().use_jit() or _options.use_jit_filter;
-    auto predicate =
-      use_jit ? cudf::compute_column_jit(read_table->view(),
-                                         final_filter_expr.value().get(),
-                                         {},
-                                         _stream,
-                                         _mr.get_temporary_mr())
-              : cudf::detail::compute_column(
-                  *read_table, final_filter_expr.value().get(), _stream, _mr.get_temporary_mr());
+    auto predicate = compute_row_filter(read_table->view());
 
     CUDF_EXPECTS(predicate->view().type().id() == type_id::BOOL8,
                  "Predicate filter should return a boolean");
@@ -1126,10 +1167,11 @@ table_with_metadata reader_impl::finalize_output(read_mode mode,
                       ->release();
     } else {
       // Gather map of the surviving rows, computed once for both subsets
-      auto const row_indices = cudf::detail::sequence(read_table->num_rows(),
-                                                      numeric_scalar<size_type>(0, true, _stream),
-                                                      _stream,
-                                                      _mr.get_temporary_mr());
+      auto const row_indices =
+        cudf::detail::sequence(read_table->num_rows(),
+                               numeric_scalar<size_type>(0, true, _stream, _mr.as_temporary()),
+                               _stream,
+                               _mr.get_temporary_mr());
       auto const gather_map =
         cudf::detail::apply_mask(table_view{std::vector<column_view>{row_indices->view()}},
                                  *predicate,

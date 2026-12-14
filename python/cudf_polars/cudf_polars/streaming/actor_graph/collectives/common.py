@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Literal
 from rapidsmpf.shuffler import Shuffler
 
 from cudf_polars.dsl.ir import (
+    AsofJoin,
     CallbackSink,
     Distinct,
     GroupBy,
@@ -22,7 +23,7 @@ from cudf_polars.dsl.ir import (
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.streaming.filter_hint import PushdownFilterHint
 from cudf_polars.streaming.hint_sorted import HintSorted
-from cudf_polars.streaming.io import StreamingScan, StreamingSink
+from cudf_polars.streaming.io import StreamingScan
 from cudf_polars.streaming.join import Join
 from cudf_polars.streaming.over import Over
 from cudf_polars.streaming.repartition import Repartition
@@ -34,7 +35,6 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     from cudf_polars.dsl.ir import IR
-    from cudf_polars.utils.config import ConfigOptions, StreamingExecutor
 
 
 class _CollectiveIDPool:
@@ -114,8 +114,6 @@ class ReserveOpIDs:
     ----------
     ir : IR
         The root IR node of the pipeline.
-    config_options : ConfigOptions, optional
-        Configuration options (needed for dynamic planning).
 
     Notes
     -----
@@ -130,50 +128,25 @@ class ReserveOpIDs:
     (e.g., for metadata gathering, shuffling multiple sides of a join).
     """
 
-    def __init__(
-        self, ir: IR, config_options: ConfigOptions[StreamingExecutor] | None = None
-    ):
-        self.config_options = config_options
-
-        # Check if dynamic planning is enabled
-        self.dynamic_planning_enabled = (
-            config_options is not None
-            and config_options.executor.dynamic_planning is not None
-        )
-
+    def __init__(self, ir: IR):
         # Find all collective IR nodes.
-        collective_types: tuple[type, ...] = (
+        collective_types = (
+            AsofJoin,
             CallbackSink,
-            Shuffle,
-            Join,
-            HintSorted,
-            Repartition,
-            StreamingSink,
-            StreamingScan,
-            Sort,
-            Rolling,
+            Distinct,
             FixedSizeRolling,
+            GroupBy,
+            HintSorted,
+            Join,
+            Over,
+            PushdownFilterHint,
+            Repartition,
+            Rolling,
+            Shuffle,
+            Sort,
+            StreamingScan,
             Union,
         )
-        if self.dynamic_planning_enabled:
-            collective_types = (
-                CallbackSink,
-                Shuffle,
-                Join,
-                HintSorted,
-                Repartition,
-                StreamingSink,
-                StreamingScan,
-                Sort,
-                Rolling,
-                FixedSizeRolling,
-                Union,
-                GroupBy,
-                Distinct,
-                Over,
-                PushdownFilterHint,
-            )
-
         self.collective_nodes: list[IR] = [
             node for node in traversal([ir]) if isinstance(node, collective_types)
         ]
@@ -195,16 +168,13 @@ class ReserveOpIDs:
         self._pool = pool = _current_pool()
         with pool.lock:
             for node in self.collective_nodes:
-                if (
-                    isinstance(node, (GroupBy, Distinct))
-                    and self.dynamic_planning_enabled
-                ):
+                if isinstance(node, (GroupBy, Distinct)):
                     # GroupBy/Distinct need 2 IDs: one for size allgather, one for shuffle
                     self.collective_id_map[node] = [
                         pool.acquire_unsafe(),
                         pool.acquire_unsafe(),
                     ]
-                elif isinstance(node, Join) and self.dynamic_planning_enabled:
+                elif isinstance(node, Join):
                     # Join needs 3 IDs: allgather, left shuffle, right shuffle.
                     self.collective_id_map[node] = [
                         pool.acquire_unsafe(),
@@ -212,19 +182,12 @@ class ReserveOpIDs:
                         pool.acquire_unsafe(),
                     ]
                 elif isinstance(node, Sort):
-                    if self.dynamic_planning_enabled:
-                        # 3 IDs: size-estimate allgather, boundary allgather, shuffle
-                        self.collective_id_map[node] = [
-                            pool.acquire_unsafe(),
-                            pool.acquire_unsafe(),
-                            pool.acquire_unsafe(),
-                        ]
-                    else:
-                        # 2 IDs: boundary allgather, shuffle
-                        self.collective_id_map[node] = [
-                            pool.acquire_unsafe(),
-                            pool.acquire_unsafe(),
-                        ]
+                    # 3 IDs: size-estimate allgather, boundary allgather, shuffle
+                    self.collective_id_map[node] = [
+                        pool.acquire_unsafe(),
+                        pool.acquire_unsafe(),
+                        pool.acquire_unsafe(),
+                    ]
                 elif isinstance(node, Union):
                     # Union needs one ID per child. Only an order-preserving
                     # multi-rank union uses them: ID 0 for the chunk-count

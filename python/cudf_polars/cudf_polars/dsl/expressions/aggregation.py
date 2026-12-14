@@ -170,6 +170,13 @@ class Agg(Expr):
         elif name == "implode":
             req = plc.aggregation.collect_list(plc.types.NullPolicy.INCLUDE)
         elif name == "mean":
+            (child,) = self.children
+            if plc.traits.is_timestamp(child.dtype.plc_type):
+                raise NotImplementedError("Mean with temporal data types")
+            if context == ExecutionContext.FRAME and plc.traits.is_duration(
+                child.dtype.plc_type
+            ):
+                raise NotImplementedError("Mean reduction of duration data type")
             req = plc.aggregation.mean()
         elif name == "sum":
             if context == ExecutionContext.FRAME and plc.traits.is_duration(
@@ -195,6 +202,8 @@ class Agg(Expr):
             req = plc.aggregation.correlation(
                 plc.aggregation.CorrelationType.PEARSON, 1
             )
+        elif name == "cov":
+            req = plc.aggregation.covariance(options + 1, options)
         elif name == "m2":  # pragma: no cover; doesn't have a direct polars equivalent
             req = plc.aggregation.m2()
         elif (
@@ -262,6 +271,7 @@ class Agg(Expr):
             "product",
             "count",
             "corr",
+            "cov",
             "std",
             "var",
             "quantile",

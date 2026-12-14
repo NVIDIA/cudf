@@ -61,6 +61,7 @@ from cudf_polars.dsl.utils.windows import (
     offsets_to_windows,
     range_window_bounds,
 )
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.utils import dtypes, sorting
 from cudf_polars.utils.config import RankLocalCPUComputeMode
 from cudf_polars.utils.cuda_stream import (
@@ -82,6 +83,8 @@ if TYPE_CHECKING:
 
     from polars import _plr as polars
 
+    from rapidsmpf.memory.reservation_events import ReservationContext
+    from rapidsmpf.statistics import Statistics
     from rmm.pylibrmm.stream import Stream
 
     from cudf_polars.containers.dataframe import NamedColumn
@@ -153,6 +156,9 @@ class IRExecutionContext:
         The actor tracer. Used to propagate statistics.
     rank_local_cpu_compute
         When the streaming executor evaluates IR nodes on the CPU with Polars.
+    statistics
+        The RapidsMPF statistics of the rank, which record the IR nodes
+        evaluated on the CPU.
     """
 
     py_executor: concurrent.futures.ThreadPoolExecutor | None = field(default=None)
@@ -162,6 +168,7 @@ class IRExecutionContext:
     unbound_quent_ir_execution_state: UnboundQuentIRExecutionState | None = None
     tracer: ActorTracer | None = None
     rank_local_cpu_compute: RankLocalCPUComputeMode = RankLocalCPUComputeMode.NEVER
+    statistics: Statistics | None = None
 
     async def to_thread[**P, T](
         self, func: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
@@ -229,6 +236,20 @@ class IRExecutionContext:
             self.get_cuda_stream, upstreams=[df.stream for df in dfs]
         ) as result_stream:
             yield result_stream
+
+    def maybe_reservation_context(
+        self, site: ReservationSite
+    ) -> ReservationContext | None:
+        """Return the stable reservation context for the actor and site, if traced."""
+        if (actor_state := self.actor_bound_quent_ir_execution_state) is not None:
+            return actor_state.query_worker_state.create_reservation_context(
+                actor_state.actor_id, site
+            )
+        return None
+
+    def channel_reservation_context(self) -> ReservationContext | None:
+        """Return the channel-buffer token for the current actor, if traced."""
+        return self.maybe_reservation_context(ReservationSite.CHANNEL_BUFFER)
 
 
 @dataclass(frozen=True)
@@ -3430,15 +3451,50 @@ class AsofJoin(IR):
         if not has_payload:
             return left.slice(zlice)
 
-        right_by_cols = [right.column_map[name].obj for name in right_by]
-        # TODO: Carry RowOrdering through to recognize composite (by..., on)
-        # ordering and avoid sorting the right side again.
-        if sorted_nulls_first:
+        joiner, right_payload = cls._prepare_right(
+            right,
+            right_on_col,
+            right_by,
+            discarded,
+            already_sorted=sorted_nulls_first,
+        )
+        return cls._probe_prepared(
+            left,
+            right_payload,
+            joiner,
+            left_on_col,
+            left_by,
+            suffix,
+            zlice=zlice,
+            context=context,
+        )
+
+    @staticmethod
+    def _prepare_right(
+        right: DataFrame,
+        right_on_col: Column,
+        right_by: tuple[str, ...],
+        discarded: set[str],
+        *,
+        already_sorted: bool,
+    ) -> tuple[plc.join.AsofJoin, DataFrame]:
+        """
+        Prepare a right window for repeated as-of probes.
+
+        ``right_on_col`` must be valid on ``right.stream``. Releasing the
+        returned native joiner synchronizes its construction stream.
+        """
+        if already_sorted:
             joiner = plc.join.AsofJoin(
-                plc.Table([]), right_on_col.obj, stream=right.stream
+                plc.Table([right.column_map[name].obj for name in right_by]),
+                right_on_col.obj,
+                stream=right.stream,
             )
         else:
-            keys = plc.Table([*right_by_cols, right_on_col.obj])
+            # TODO: Recognize composite (by..., on) RowOrdering to skip this sort.
+            keys = plc.Table(
+                [right.column_map[name].obj for name in right_by] + [right_on_col.obj]
+            )
             columns = plc.sorting.stable_sort_by_key(
                 plc.Table([*right.table.columns(), *keys.columns()]),
                 keys,
@@ -3457,10 +3513,27 @@ class AsofJoin(IR):
                 columns[-1],
                 stream=right.stream,
             )
+        return joiner, right.discard_columns(discarded)
 
-        right_payload = right.discard_columns(discarded)
+    @staticmethod
+    def _probe_prepared(
+        left: DataFrame,
+        right_payload: DataFrame,
+        joiner: plc.join.AsofJoin,
+        left_on_col: Column,
+        left_by: tuple[str, ...],
+        suffix: str,
+        *,
+        zlice: Zlice | None = None,
+        context: IRExecutionContext,
+    ) -> DataFrame:
+        """
+        Probe a prepared right side and assemble the left-owned output.
 
-        with context.stream_ordered_after(left, right) as stream:
+        ``left_on_col`` must be valid on ``left.stream``. This helper orders
+        its input streams but does not explicitly synchronize with the host.
+        """
+        with context.stream_ordered_after(left, right_payload) as stream:
             gather_map = joiner.join(
                 plc.Table([left.column_map[name].obj for name in left_by]),
                 left_on_col.obj,

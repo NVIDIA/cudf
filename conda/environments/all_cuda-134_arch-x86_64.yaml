@@ -11,7 +11,7 @@ dependencies:
 - c-compiler
 - clang-tools==20.1.8
 - clang==20.1.8
-- cmake>=4.0,<4.5
+- cmake>=4.3,<4.5
 - cramjam
 - croaring==4.4.2
 - cuda-bindings>=13.0.2,<13.5
@@ -44,7 +44,7 @@ dependencies:
 - kvikio==27.2.*,>=0.0.0a0
 - libcufile-dev
 - libkvikio==27.2.*,>=0.0.0a0
-- libnvcomp-dev==6.0.0.12
+- libnvcomp-dev==6.1.0.15
 - libnvjitlink-dev
 - librapidsmpf==27.2.*,>=0.0.0a0
 - librdkafka<2.15.0a0
@@ -62,7 +62,7 @@ dependencies:
 - ninja
 - notebook
 - numba
-- numba-cuda-mlir>=0.3.0
+- numba-cuda-mlir>=0.6.1
 - numpy>=2.0,<3.0
 - numpydoc
 - nvidia-ml-py>=12
@@ -100,6 +100,7 @@ dependencies:
 - sphinx-copybutton
 - sphinx-remove-toctrees
 - sphinx>=8.1.0
+- sphinxcontrib-mermaid
 - sqlalchemy>=2.0.18
 - streamz
 - sysroot_linux-64==2.28

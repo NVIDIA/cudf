@@ -7,7 +7,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from cudf_streaming.partition_utils import unpack_and_concat, unpack_and_concat_cost
-from cudf_streaming.table_chunk import make_table_chunks_available_or_wait
+from cudf_streaming.table_chunk import TableChunk, make_table_chunks_available_or_wait
 from rapidsmpf.streaming.coll.allgather import AllGather
 from rapidsmpf.streaming.core.memory_reserve_or_wait import reserve_memory
 
@@ -15,8 +15,8 @@ if TYPE_CHECKING:
     from types import TracebackType
 
     import pylibcudf as plc
-    from cudf_streaming.table_chunk import TableChunk
     from rapidsmpf.communicator.communicator import Communicator
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.context import Context
     from rmm.pylibrmm.stream import Stream
 
@@ -75,6 +75,7 @@ class AllGatherManager:
                 chunk,
                 reserve_extra=chunk.into_packed_data_cost(),
                 net_memory_delta=0,
+                reservation_context=self._manager.reservation_context,
             )
             self._manager.allgather.insert(
                 sequence_number, chunk.into_packed_data(extra)
@@ -88,9 +89,19 @@ class AllGatherManager:
             """Exit the context manager, calling ``insert_finished()``."""
             self._manager.allgather.insert_finished()
 
-    def __init__(self, context: Context, comm: Communicator, op_id: int):
+    def __init__(
+        self,
+        context: Context,
+        comm: Communicator,
+        op_id: int,
+        *,
+        reservation_context: ReservationContext | None,
+    ):
         self.context = context
-        self.allgather = AllGather(self.context, comm, op_id)
+        self.reservation_context = reservation_context
+        self.allgather = AllGather(
+            self.context, comm, op_id, reservation_context=self.reservation_context
+        )
 
     async def __aenter__(self) -> AllGatherManager:
         """Enter the context manager."""
@@ -112,6 +123,14 @@ class AllGatherManager:
     def inserting(self) -> AllGatherManager.Inserter:
         """Return a context manager for the insert phase."""
         return AllGatherManager.Inserter(self)
+
+    async def extract_chunks(self, *, ordered: bool = True) -> list[TableChunk]:
+        """Extract packed chunks, which callers can register for spilling."""
+        partitions = await self.allgather.extract_all(self.context, ordered=ordered)
+        return [
+            TableChunk.from_packed_data(partition, self.context.br())
+            for partition in partitions
+        ]
 
     async def extract_concatenated(
         self, stream: Stream, *, ordered: bool = True, ir_context: IRExecutionContext
@@ -141,6 +160,7 @@ class AllGatherManager:
             self.context,
             unpack_and_concat_cost(partitions),
             net_memory_delta=0,
+            reservation_context=self.reservation_context,
         )
         return await ir_context.to_thread(
             unpack_and_concat,

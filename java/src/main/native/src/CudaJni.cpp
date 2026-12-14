@@ -5,8 +5,13 @@
 
 #include "jni_utils.hpp"
 
+#include <cudf/detail/utilities/cuda_memcpy.hpp>
+#include <cudf/logger.hpp>
+
 #include <rmm/detail/runtime_capabilities.hpp>
-#include <rmm/device_buffer.hpp>
+
+#include <cuda/buffer>
+#include <cuda/stream>
 
 #ifdef CUDF_JNI_ENABLE_PROFILING
 #include <cuda_profiler_api.h>
@@ -14,8 +19,10 @@
 
 #include <unistd.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace {
 
@@ -93,6 +100,16 @@ JNIEXPORT void JNICALL Java_ai_rapids_cudf_Cuda_freePinned(JNIEnv* env, jclass, 
   {
     cudf::jni::auto_set_device(env);
     CUDF_CUDA_TRY(cudaFreeHost(reinterpret_cast<void*>(ptr)));
+  }
+  JNI_CATCH(env, );
+}
+
+JNIEXPORT void JNICALL Java_ai_rapids_cudf_Cuda_freeDeviceBuffer(JNIEnv* env, jclass, jlong ptr)
+{
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    cudf::jni::safe_delete<cuda::device_buffer<std::byte>>(ptr);
   }
   JNI_CATCH(env, );
 }
@@ -396,38 +413,101 @@ JNIEXPORT void JNICALL Java_ai_rapids_cudf_Cuda_eventSynchronize(JNIEnv* env, jc
 }
 
 JNIEXPORT void JNICALL Java_ai_rapids_cudf_Cuda_memcpyOnStream(
-  JNIEnv* env, jclass, jlong jdst, jlong jsrc, jlong count, jint jkind, jlong jstream)
+  JNIEnv* env, jclass, jlong jdst, jlong jsrc, jlong count, jlong jstream)
 {
   if (count == 0) { return; }
+  JNI_ARG_CHECK(env, count > 0, "count cannot be negative", );
   JNI_ARG_CHECK(env, jdst != 0, "dst memory pointer is null", );
   JNI_ARG_CHECK(env, jsrc != 0, "src memory pointer is null", );
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    auto dst    = reinterpret_cast<void*>(jdst);
-    auto src    = reinterpret_cast<void*>(jsrc);
-    auto kind   = static_cast<cudaMemcpyKind>(jkind);
-    auto stream = reinterpret_cast<cudaStream_t>(jstream);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(dst, src, count, kind, stream));
+    auto const dst    = reinterpret_cast<void*>(jdst);
+    auto const src    = reinterpret_cast<void const*>(jsrc);
+    auto const stream = reinterpret_cast<cudaStream_t>(jstream);
+    CUDF_CUDA_TRY(cudf::detail::memcpy_async(
+      dst, src, static_cast<std::size_t>(count), cuda::stream_ref{stream}));
     CUDF_CUDA_TRY(cudaStreamSynchronize(stream));
   }
   JNI_CATCH(env, );
 }
 
 JNIEXPORT void JNICALL Java_ai_rapids_cudf_Cuda_asyncMemcpyOnStream(
-  JNIEnv* env, jclass, jlong jdst, jlong jsrc, jlong count, jint jkind, jlong jstream)
+  JNIEnv* env, jclass, jlong jdst, jlong jsrc, jlong count, jlong jstream)
 {
   if (count == 0) { return; }
+  JNI_ARG_CHECK(env, count > 0, "count cannot be negative", );
   JNI_ARG_CHECK(env, jdst != 0, "dst memory pointer is null", );
   JNI_ARG_CHECK(env, jsrc != 0, "src memory pointer is null", );
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    auto dst    = reinterpret_cast<void*>(jdst);
-    auto src    = reinterpret_cast<void*>(jsrc);
-    auto kind   = static_cast<cudaMemcpyKind>(jkind);
-    auto stream = reinterpret_cast<cudaStream_t>(jstream);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(dst, src, count, kind, stream));
+    auto const dst    = reinterpret_cast<void*>(jdst);
+    auto const src    = reinterpret_cast<void const*>(jsrc);
+    auto const stream = reinterpret_cast<cudaStream_t>(jstream);
+    CUDF_CUDA_TRY(cudf::detail::memcpy_async(
+      dst, src, static_cast<std::size_t>(count), cuda::stream_ref{stream}));
+  }
+  JNI_CATCH(env, );
+}
+
+JNIEXPORT void JNICALL Java_ai_rapids_cudf_Cuda_multiBufferAsyncCopyOnStream(
+  JNIEnv* env, jclass, jlongArray jdsts, jlongArray jsrcs, jlongArray jsizes, jlong jstream)
+{
+  JNI_NULL_CHECK(env, jdsts, "destAddrs is null", );
+  JNI_NULL_CHECK(env, jsrcs, "srcAddrs is null", );
+  JNI_NULL_CHECK(env, jsizes, "copySizes is null", );
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    cudf::jni::native_jlongArray dst_addrs(env, jdsts);
+    cudf::jni::native_jlongArray src_addrs(env, jsrcs);
+    cudf::jni::native_jlongArray copy_sizes(env, jsizes);
+    auto const count = dst_addrs.size();
+    JNI_ARG_CHECK(env,
+                  src_addrs.size() == count && copy_sizes.size() == count,
+                  "destAddrs, srcAddrs, and copySizes must have equal lengths", );
+    if (count == 0) { return; }
+
+    auto const* dst_data  = dst_addrs.data();
+    auto const* src_data  = src_addrs.data();
+    auto const* size_data = copy_sizes.data();
+
+    std::vector<void*> dsts;
+    std::vector<void const*> srcs;
+    std::vector<std::size_t> sizes;
+    dsts.reserve(count);
+    srcs.reserve(count);
+    sizes.reserve(count);
+    for (int i = 0; i < count; ++i) {
+      auto const size = size_data[i];
+      JNI_ARG_CHECK(env, size >= 0, "copy size cannot be negative", );
+      if (size == 0) { continue; }
+      JNI_ARG_CHECK(env, dst_data[i] != 0, "dst memory pointer is null", );
+      JNI_ARG_CHECK(env, src_data[i] != 0, "src memory pointer is null", );
+      dsts.push_back(reinterpret_cast<void*>(dst_data[i]));
+      srcs.push_back(reinterpret_cast<void const*>(src_data[i]));
+      sizes.push_back(static_cast<std::size_t>(size));
+    }
+    dst_addrs.cancel();
+    src_addrs.cancel();
+    copy_sizes.cancel();
+    if (dsts.empty()) { return; }
+
+    auto const stream = reinterpret_cast<cudaStream_t>(jstream);
+    // Batch entries must be independent and non-overlapping.
+    auto const copy_status = cudf::detail::memcpy_batch_async(
+      dsts.data(), srcs.data(), sizes.data(), dsts.size(), cuda::stream_ref{stream});
+    if (copy_status != cudaSuccess) {
+      // Drain earlier copies on the stream before unwinding to the caller.
+      auto const sync_status = cudaStreamSynchronize(stream);
+      if (sync_status != cudaSuccess) {
+        cudaGetLastError();
+        CUDF_LOG_ERROR("Failed to wait for copies after a copy error: %s",
+                       cudaGetErrorString(sync_status));
+      }
+      CUDF_CUDA_TRY(copy_status);
+    }
   }
   JNI_CATCH(env, );
 }

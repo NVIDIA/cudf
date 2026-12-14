@@ -87,3 +87,12 @@ def test_assert_frame_equal_distinguishes_valid_nan_from_null():
     assert_frame_equal(left, left, check_exact=False)
     with pytest.raises(AssertionError, match='Column name="a"'):
         assert_frame_equal(left, right, check_exact=False)
+
+
+def test_assert_frame_equal_checks_values_by_approximate_column_label():
+    first, second = 100_000_000, 100_000_001
+    left = cudf.DataFrame({first: [1], second: [2]})
+    right = cudf.DataFrame({second: [1], first: [2]})
+
+    with pytest.raises(AssertionError, match=f'Column name="{first}"'):
+        assert_frame_equal(left, right, check_exact=False)

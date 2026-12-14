@@ -820,17 +820,18 @@ def assert_frame_equal(
     )
 
     left_columns = left._columns
-    right_columns = right._columns
     compared = set()
     if len(left_columns) > 1 and not check_datetimelike_compat:
+        # Approximate axis equality can accept reordered numeric labels.
         eligible = [
             (i, lcol, rcol)
-            for i, (lcol, rcol) in enumerate(
-                zip(left_columns, right_columns, strict=True)
+            for i, (name, lcol) in enumerate(
+                zip(left._column_names, left_columns, strict=True)
             )
-            if type(lcol) is type(rcol)
-            and isinstance(lcol.dtype, np.dtype)
-            and lcol.dtype.kind in ("biu" if check_exact else "biuf")
+            if isinstance(lcol.dtype, np.dtype)
+            # Approximate floats already have a per-column equality shortcut.
+            and lcol.dtype.kind in "biu"
+            and type(rcol := right._data.get(name)) is type(lcol)
             and lcol.dtype == rcol.dtype
         ]
         if len(eligible) > 1:

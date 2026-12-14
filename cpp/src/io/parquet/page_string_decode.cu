@@ -11,6 +11,7 @@
 
 #include <cudf/detail/algorithms/reduce.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/stream_pool.hpp>
 #include <cudf/strings/detail/gather.cuh>
@@ -446,8 +447,10 @@ __device__ cuda::std::pair<size_t, size_t> totalDeltaByteArraySize(uint8_t const
   // every `db->` access, so the suffix warp reads prefix state (and vice versa) while the other
   // warp writes it, which compute-sanitizer racecheck reports as a cross-warp hazard.
   auto const traverse = [&](delta_binary_decoder& db) {
-    // initialize with first value (which is stored in last_value)
-    if (lane_id == 0 && start_value == 0) { total_bytes = db.last_value; }
+    // initialize with first value (stored in last_value), only if the page has values in range
+    if (lane_id == 0 && start_value == 0 && start_value < end_value) {
+      total_bytes = db.last_value;
+    }
 
     uleb128_t lane_sum = 0;
     // The decode kernel copies every string before start_value into the temp buffer. The stream
@@ -1067,9 +1070,9 @@ void compute_page_string_sizes_pass1(cudf::detail::hostdevice_span<PageInfo> pag
 void compute_page_string_sizes_pass2(cudf::detail::hostdevice_span<PageInfo> pages,
                                      cudf::detail::hostdevice_span<ColumnChunkDesc const> chunks,
                                      cuda::device_buffer<uint8_t>& temp_string_buf,
-                                     cuda::stream_ref stream)
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
 {
-  cudf::memory_resources mr = cudf::get_current_device_resource_ref();
   // check for needed temp space for DELTA_BYTE_ARRAY
   auto const need_sizes =
     cudf::detail::any_of(pages.device_begin(),
@@ -1095,7 +1098,7 @@ void compute_page_string_sizes_pass2(cudf::detail::hostdevice_span<PageInfo> pag
     // page's chunk of the temp buffer
     cuda::device_buffer<int64_t> page_string_offsets(
       stream, mr.get_temporary_mr(), pages.size(), cuda::no_init);
-    thrust::transform_exclusive_scan(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    thrust::transform_exclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                                      pages.device_begin(),
                                      pages.device_end(),
                                      page_string_offsets.begin(),
@@ -1104,11 +1107,11 @@ void compute_page_string_sizes_pass2(cudf::detail::hostdevice_span<PageInfo> pag
                                      cuda::std::plus<int64_t>{});
 
     // allocate the temp space
-    temp_string_buf = cuda::device_buffer<uint8_t>(
-      stream, temp_string_buf.memory_resource(), total_size, cuda::no_init);
+    temp_string_buf =
+      cuda::device_buffer<uint8_t>(stream, mr.get_temporary_mr(), total_size, cuda::no_init);
 
     // now use the offsets array to set each page's temp_string_buf pointers
-    thrust::transform(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       pages.device_begin(),
                       pages.device_end(),
                       page_string_offsets.begin(),

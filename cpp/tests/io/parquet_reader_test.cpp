@@ -7056,10 +7056,10 @@ void decimal_stats_filter_test()
 }
 
 template <typename T>
-struct ParquetPredicatePushdownTestAST : public ParquetReaderTest {};
-TYPED_TEST_SUITE(ParquetPredicatePushdownTestAST, SupportedTestTypesAST);
+struct ParquetPredicatePushdownTest : public ParquetReaderTest {};
+TYPED_TEST_SUITE(ParquetPredicatePushdownTest, SupportedTestTypesAST);
 
-TYPED_TEST(ParquetPredicatePushdownTestAST, FilterTyped)
+TYPED_TEST(ParquetPredicatePushdownTest, FilterTypedAST)
 {
   filter_typed_test<TypeParam, false>();
   filter_unary_operation_typed_test<TypeParam, false>();
@@ -7068,11 +7068,7 @@ TYPED_TEST(ParquetPredicatePushdownTestAST, FilterTyped)
   }
 }
 
-template <typename T>
-struct ParquetPredicatePushdownTestJIT : public ParquetReaderTest {};
-TYPED_TEST_SUITE(ParquetPredicatePushdownTestJIT, SupportedTestTypesAST);
-
-TYPED_TEST(ParquetPredicatePushdownTestJIT, FilterTyped)
+TYPED_TEST(ParquetPredicatePushdownTest, FilterTypedJIT)
 {
   filter_typed_test<TypeParam, true>();
 

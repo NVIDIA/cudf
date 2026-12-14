@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import numpy as np
@@ -60,3 +60,30 @@ def test_basic_assert_frame_equal(
         check_names=check_names,
         check_like=check_like,
     )
+
+
+def test_assert_frame_equal_mixed_data_with_approximate_floats():
+    left = cudf.DataFrame({"a": [0.1 + 0.2], "b": [1.0], "c": ["same"]})
+    right = cudf.DataFrame({"a": [0.3], "b": [1.0], "c": ["same"]})
+
+    assert_frame_equal(left, right, check_exact=False)
+    right["a"] = left["a"]
+    right["c"] = ["different"]
+    with pytest.raises(AssertionError, match='Column name="c"'):
+        assert_frame_equal(left, right, check_exact=False)
+
+
+def test_assert_frame_equal_distinguishes_valid_nan_from_null():
+    left = cudf.DataFrame(
+        {
+            "a": cudf.Series([float("nan"), 1.0], nan_as_null=False),
+            "b": [1.0, 2.0],
+        }
+    )
+    right = cudf.DataFrame(
+        {"a": cudf.Series([None, 1.0], dtype="float64"), "b": [1.0, 2.0]}
+    )
+
+    assert_frame_equal(left, left, check_exact=False)
+    with pytest.raises(AssertionError, match='Column name="a"'):
+        assert_frame_equal(left, right, check_exact=False)

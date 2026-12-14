@@ -174,13 +174,6 @@ foreach(_cudf_gpu_test IN LISTS _cudf_full_gpu_tests)
     PERCENT 100
   )
 endforeach()
-foreach(_cudf_gpu_test IN ITEMS PARQUET_CHUNKED_TEST PARQUET_READER_TEST PARQUET_WRITER_TEST)
-  rapids_test_gpu_requirements(
-    ${_cudf_gpu_test}
-    GPUS 1
-    PERCENT 15
-  )
-endforeach()
 
 # Compile definitions
 add_library(roaring_definitions INTERFACE)

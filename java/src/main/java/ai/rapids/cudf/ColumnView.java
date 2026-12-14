@@ -2148,8 +2148,8 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   }
 
   /**
-   * This function aggregates values in a window around each element i of the input
-   * column. Please refer to WindowsOptions for various options that can be passed.
+   * This function aggregates values in contiguous windows of the input column.
+   * Please refer to WindowsOptions for various options that can be passed.
    * Note: Only rows-based windows are supported.
    *
    * Example:

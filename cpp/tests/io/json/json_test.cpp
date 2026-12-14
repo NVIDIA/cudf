@@ -3655,6 +3655,33 @@ TEST_F(JsonBatchedReaderTest, EmptyLastBatch)
                                  cudf::test::strings_column_wrapper{{"b", "b", "b", "b"}});
 }
 
+TEST_F(JsonBatchedReaderTest, UTF8StringValues)
+{
+  // A 30-byte batch boundary splits a UTF-8 code point in the second record.
+  std::string const data = R"({"v": "résumé"})"
+                           "\n"
+                           R"({"v": "日本語"})"
+                           "\n"
+                           R"({"v": "emoji: 😀"})"
+                           "\n"
+                           R"({"v": "café ☕"})"
+                           "\n";
+
+  cudf::test::strings_column_wrapper const expected{"résumé", "日本語", "emoji: 😀", "café ☕"};
+
+  for (auto batch_size : {25, 30, 40, 50, 60}) {
+    this->set_batch_size(batch_size);
+    auto opts = cudf::io::json_reader_options::builder(
+                  cudf::io::source_info{cudf::host_span<std::byte const>{
+                    reinterpret_cast<std::byte const*>(data.data()), data.size()}})
+                  .lines(true)
+                  .build();
+    auto const result = cudf::io::read_json(opts);
+
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(cudf::table_view{{expected}}, result.tbl->view());
+  }
+}
+
 TEST_F(JsonReaderTest, DeviceReadAsyncThrows)
 {
   // Create simple JSON data

@@ -1400,7 +1400,7 @@ dependencies:
     common:
       - output_types: [conda]
         packages:
-          - &numba_cuda_mlir numba-cuda-mlir>=0.3.0
+          - &numba_cuda_mlir numba-cuda-mlir>=0.6.1
     specific:
       - output_types: [requirements, constraints, pyproject]
         matrices:
@@ -1414,13 +1414,13 @@ dependencies:
               cuda_suffixed: "true"
               use_cuda_wheels: "true"
             packages:
-              - numba-cuda-mlir[cu12]>=0.3.0
+              - numba-cuda-mlir[cu12]>=0.6.1
           - matrix:
               cuda: "13.*"
               cuda_suffixed: "true"
               use_cuda_wheels: "true"
             packages:
-              - numba-cuda-mlir[cu13]>=0.3.0
+              - numba-cuda-mlir[cu13]>=0.6.1
               # The CUDA 13.5 nvcc launcher can shadow the system compiler in downstream builds.
               # Cap the metapackage rather than nvidia-cuda-nvcc to avoid pip resolver backtracking.
               - cuda-toolkit<13.5

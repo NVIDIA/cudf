@@ -36,41 +36,33 @@ if TYPE_CHECKING:
     from cudf_polars.engine.spmd import SPMDEngine
     from cudf_polars.quent import QuentConfig
 
+    QuentEngineFactory = Callable[
+        [StreamingOptions], contextlib.AbstractContextManager[StreamingEngine]
+    ]
+
 
 @pytest.fixture
 def engine_with_quent_context(
-    _unconfigured_engine: tuple[StreamingEngine, StreamingOptions],
     quent_context: QuentConfig,
     streaming_engine_factory: Callable[[StreamingOptions], StreamingEngine],
-) -> Iterator[tuple[StreamingEngine, StreamingOptions]]:
-    """
-    Yield a streaming engine configured with Quent tracing.
-    """
-    # Uses ``_unconfigured_engine`` directly (rather than a public engine
-    # fixture) so that quent setup and teardown can be expressed as a single
-    # ``_reset`` call each way.
-    engine, base_options = _unconfigured_engine
-    engine._reset(
-        rapidsmpf_options=base_options.to_rapidsmpf_options(),
-        executor_options={
-            **base_options.to_executor_options(),
-            "quent_context": quent_context,
-            "fallback_mode": "silent",
-        },
-        engine_options=base_options.to_engine_options(),
-    )
-    try:
-        yield engine, base_options
-    finally:
-        engine._reset(
-            rapidsmpf_options=base_options.to_rapidsmpf_options(),
-            executor_options={
-                **base_options.to_executor_options(),
-                "quent_context": None,
-                "fallback_mode": "silent",
-            },
-            engine_options=base_options.to_engine_options(),
+) -> QuentEngineFactory:
+    """Configure Quent with test-specific options and flush events on exit."""
+
+    @contextlib.contextmanager
+    def configure(options: StreamingOptions) -> Iterator[StreamingEngine]:
+        engine = streaming_engine_factory(
+            dataclasses.replace(
+                options,
+                quent_context=quent_context,
+                fallback_mode="silent",
+            )
         )
+        try:
+            yield engine
+        finally:
+            streaming_engine_factory(StreamingOptions(quent_context=None))
+
+    return configure
 
 
 def _stored_events(root: Path) -> list[dict[str, Any]]:
@@ -224,23 +216,13 @@ def test_reservation_recording_and_balances_are_query_scoped(
 
 
 def test_quent_records_spills(
-    engine_with_quent_context: tuple[StreamingEngine, StreamingOptions],
+    engine_with_quent_context: QuentEngineFactory,
+    quent_context: QuentConfig,
 ) -> None:
-    engine, base_options = engine_with_quent_context
-    spill_options = dataclasses.replace(
-        base_options,
+    spill_options = StreamingOptions(
         spill_device_limit="1",
         periodic_spill_check="1ms",
         max_rows_per_partition=2_000,
-    )
-    engine._reset(
-        rapidsmpf_options=spill_options.to_rapidsmpf_options(),
-        executor_options={
-            **spill_options.to_executor_options(),
-            "quent_context": engine.config["executor_options"]["quent_context"],
-            "fallback_mode": "silent",
-        },
-        engine_options=spill_options.to_engine_options(),
     )
     n = 20_000
     query = (
@@ -249,22 +231,11 @@ def test_quent_records_spills(
         .agg(pl.col("value").sum())
         .sort("key")
     )
-    result = query.collect(engine=engine)
-    assert result.height == 97
+    with engine_with_quent_context(spill_options) as engine:
+        result = query.collect(engine=engine)
+        assert result.height == 97
 
-    quent_output_root = engine._quent_output_root
-    assert quent_output_root is not None
-    engine._reset(
-        rapidsmpf_options=base_options.to_rapidsmpf_options(),
-        executor_options={
-            **base_options.to_executor_options(),
-            "quent_context": None,
-            "fallback_mode": "silent",
-        },
-        engine_options=base_options.to_engine_options(),
-    )
-
-    events = _stored_events(quent_output_root)
+    events = _stored_events(quent_context.run_root)
     transfer_channels = {
         event["id"]: event["data"]["DataChannel"]["Declared"]["channel_type"]
         for event in _of_type(events, "DataChannel")
@@ -372,72 +343,58 @@ def test_quent_records_unspills(
 
 
 def test_quent_lifecycle(
-    engine_with_quent_context: tuple[StreamingEngine, StreamingOptions],
+    engine_with_quent_context: QuentEngineFactory,
     quent_context: QuentConfig,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     query = pl.LazyFrame({"x": [1, 2, 3]}).filter(pl.col("x") > 1)
-    engine, base_options = engine_with_quent_context
-    assert engine.config["executor_options"]["quent_context"] == quent_context
-    current_context = dataclasses.replace(
-        quent_context,
-        query=dataclasses.replace(
-            quent_context.query,
-            query_group_id=uuid.uuid4(),
-            query_group_name="Updated Query Group",
-            query_name="Iteration 1",
-        ),
-    )
-    engine.config["executor_options"]["quent_context"] = current_context
-    query.collect(engine=engine)
-    current_context = dataclasses.replace(
-        current_context,
-        query=dataclasses.replace(
-            current_context.query,
-            query_name="Iteration 2",
-        ),
-    )
-    engine.config["executor_options"]["quent_context"] = current_context
-    query.collect(engine=engine)
-    current_context = dataclasses.replace(
-        current_context,
-        query=dataclasses.replace(
-            current_context.query,
-            query_name="Failed iteration",
-        ),
-    )
-    engine.config["executor_options"]["quent_context"] = current_context
-    failed_query = (
-        pl.LazyFrame({"orderby": [1, 2, 4, 2], "value": [1, 2, 3, 4]})
-        .rolling("orderby", period="2i")
-        .agg(pl.sum("value"))
-    )
-    with (
-        suppress_worker_exceptions(engine, monkeypatch),
-        pytest.raises(Exception),  # noqa: B017 - backend-specific wrapper
-    ):
-        failed_query.collect(engine=engine)
-    # StreamingExecutor
-    config_options = ConfigOptions.from_polars_engine(engine)
-    hash_a = hash(config_options)
-    hash_b = hash(config_options)
-    assert hash_a == hash_b
+    with engine_with_quent_context(StreamingOptions()) as engine:
+        assert engine.config["executor_options"]["quent_context"] == quent_context
+        current_context = dataclasses.replace(
+            quent_context,
+            query=dataclasses.replace(
+                quent_context.query,
+                query_group_id=uuid.uuid4(),
+                query_group_name="Updated Query Group",
+                query_name="Iteration 1",
+            ),
+        )
+        engine.config["executor_options"]["quent_context"] = current_context
+        query.collect(engine=engine)
+        current_context = dataclasses.replace(
+            current_context,
+            query=dataclasses.replace(
+                current_context.query,
+                query_name="Iteration 2",
+            ),
+        )
+        engine.config["executor_options"]["quent_context"] = current_context
+        query.collect(engine=engine)
+        current_context = dataclasses.replace(
+            current_context,
+            query=dataclasses.replace(
+                current_context.query,
+                query_name="Failed iteration",
+            ),
+        )
+        engine.config["executor_options"]["quent_context"] = current_context
+        failed_query = (
+            pl.LazyFrame({"orderby": [1, 2, 4, 2], "value": [1, 2, 3, 4]})
+            .rolling("orderby", period="2i")
+            .agg(pl.sum("value"))
+        )
+        with (
+            suppress_worker_exceptions(engine, monkeypatch),
+            pytest.raises(Exception),  # noqa: B017 - backend-specific wrapper
+        ):
+            failed_query.collect(engine=engine)
+        # StreamingExecutor
+        config_options = ConfigOptions.from_polars_engine(engine)
+        hash_a = hash(config_options)
+        hash_b = hash(config_options)
+        assert hash_a == hash_b
 
-    # Capture the output root, then close Quent to flush events to disk.
-    # The fixture teardown calls _reset(..., quent_context=None) again, which is a no-op.
-    quent_output_root = engine._quent_output_root
-    assert quent_output_root is not None
-    engine._reset(
-        rapidsmpf_options=base_options.to_rapidsmpf_options(),
-        executor_options={
-            **base_options.to_executor_options(),
-            "quent_context": None,
-            "fallback_mode": "silent",
-        },
-        engine_options=base_options.to_engine_options(),
-    )
-
-    events = _stored_events(quent_output_root)
+    events = _stored_events(quent_context.run_root)
     engine_events = _of_type(events, "Engine")
     assert len(engine_events) == 2
     assert engine_events[0]["id"] == str(quent_context.engine_id)

@@ -390,14 +390,14 @@ class QuentWorkerRuntime:
         error: BaseException | None = None
         try:
             yield bound
-        except BaseException as caught:
+        except BaseException as caught:  # pragma: no cover
             error = caught
             raise
         finally:
             state.ingest_memory_events(buffer_resource.drain_memory_events)
             if error is None:
                 running.completed(values=values)
-            else:
+            else:  # pragma: no cover
                 running.failed(error=str(error), values=values)
 
     def emit_physical_plan(

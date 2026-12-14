@@ -12,8 +12,7 @@
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
-
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <memory>
@@ -121,7 +120,7 @@ class mark_join {
    * @param mr Device memory resource used to allocate the returned device memory
    * @return Device vector of left row indices
    */
-  [[nodiscard]] std::unique_ptr<rmm::device_uvector<size_type>> semi_join(
+  [[nodiscard]] std::unique_ptr<cuda::device_buffer<size_type>> semi_join(
     cudf::table_view const& right,
     cuda::stream_ref stream   = cudf::get_default_stream(),
     cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
@@ -134,7 +133,7 @@ class mark_join {
    * @param mr Device memory resource used to allocate the returned device memory
    * @return Device vector of left row indices
    */
-  [[nodiscard]] std::unique_ptr<rmm::device_uvector<size_type>> anti_join(
+  [[nodiscard]] std::unique_ptr<cuda::device_buffer<size_type>> anti_join(
     cudf::table_view const& right,
     cuda::stream_ref stream   = cudf::get_default_stream(),
     cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;

@@ -174,16 +174,6 @@ def assert_arrow_table_equal(left: pa.Table, right: pa.Table) -> None:
         )
 
 
-def _equal_float_columns_for_approximate_assertion(left, right):
-    with access_columns(left, right, mode="read", scope="internal") as (
-        lcol,
-        rcol,
-    ):
-        return plc.table_equality.tables_equal(
-            plc.Table([lcol.plc_column]), plc.Table([rcol.plc_column])
-        )
-
-
 def assert_column_equal(
     left,
     right,
@@ -325,15 +315,19 @@ def assert_column_equal(
                 and left.size == right.size
             ):
                 # Exact equality also satisfies the approximate comparison.
-                equal = (
-                    _equal_float_columns_for_approximate_assertion(left, right)
-                    if dtype.kind == "f" and not check_exact
-                    else left.equals(right)
-                )
+                if dtype.kind == "f" and not check_exact:
+                    with access_columns(
+                        left, right, mode="read", scope="internal"
+                    ) as (lcol, rcol):
+                        equal = plc.table_equality.tables_equal(
+                            plc.Table([lcol.plc_column]),
+                            plc.Table([rcol.plc_column]),
+                        )
+                else:
+                    equal = left.equals(right)
                 if equal:
                     return
             elif type(left) is StringColumn and left.equals(right):
-                # String equality also checks the placement of missing values.
                 return
 
         try:

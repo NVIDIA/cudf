@@ -62,13 +62,19 @@ def test_basic_assert_frame_equal(
     )
 
 
-def test_assert_frame_equal_mixed_data_with_approximate_floats():
-    left = cudf.DataFrame({"a": [0.1 + 0.2], "b": [1.0], "c": ["same"]})
-    right = cudf.DataFrame({"a": [0.3], "b": [1.0], "c": ["same"]})
+@pytest.mark.parametrize(
+    "mismatched_strings", [["different", None], [None, "same"]]
+)
+def test_assert_frame_equal_mixed_data_with_approximate_floats(
+    mismatched_strings,
+):
+    left = cudf.DataFrame(
+        {"a": [0.1 + 0.2, 0.4], "b": [1, 2], "c": ["same", None]}
+    )
+    right = cudf.DataFrame({"a": [0.3, 0.4], "b": [1, 2], "c": ["same", None]})
 
     assert_frame_equal(left, right, check_exact=False)
-    right["a"] = left["a"]
-    right["c"] = ["different"]
+    right["c"] = mismatched_strings
     with pytest.raises(AssertionError, match='Column name="c"'):
         assert_frame_equal(left, right, check_exact=False)
 

@@ -816,9 +816,14 @@ def assert_frame_equal(
             for i, (name, lcol) in enumerate(
                 zip(left._column_names, left_columns, strict=True)
             )
-            if isinstance(lcol.dtype, np.dtype)
-            # Approximate floats already have a per-column equality shortcut.
-            and lcol.dtype.kind in "biu"
+            if (
+                type(lcol) is StringColumn
+                # Approximate floats already have a per-column equality shortcut.
+                or (
+                    isinstance(lcol.dtype, np.dtype)
+                    and lcol.dtype.kind in "biu"
+                )
+            )
             and type(rcol := right._data.get(name)) is type(lcol)
             and lcol.dtype == rcol.dtype
         ]

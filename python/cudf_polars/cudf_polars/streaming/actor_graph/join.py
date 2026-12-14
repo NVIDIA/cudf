@@ -1046,7 +1046,12 @@ async def _adjust_ordered_join_side(
             context,
             ch_out,
             ch_in,
-            ChunkStore(context, reservation_context=None),
+            ChunkStore(
+                context,
+                reservation_context=ir_context.maybe_reservation_context(
+                    ReservationSite.CHUNK_STORE_INSERT
+                ),
+            ),
             output_metadata,
             reservation_context=ir_context.channel_reservation_context(),
         )

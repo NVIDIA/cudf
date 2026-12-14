@@ -55,7 +55,7 @@ class SpillEventIngestor:
     def ingest(
         self, batch: MemoryEventBatch, resolve: ReservationContextResolver
     ) -> None:
-        """Ingest a batch's spill events; malformed telemetry is non-fatal."""
+        """Ingest a batch's spill events."""
         self._dropped_event_count += batch.dropped_spill_event_count
         for index, event in enumerate(batch.spill_events):
             try:

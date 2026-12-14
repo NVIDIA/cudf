@@ -9,12 +9,14 @@
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/table_utilities.hpp>
 
 #include <cudf/copying.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/strings/contains.hpp>
+#include <cudf/strings/extract.hpp>
 #include <cudf/strings/regex/regex_program.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -1361,6 +1363,18 @@ TEST_F(StringsContainsTests, InstructionCountBoundaries)
   EXPECT_EQ(
     cudf::strings::regex_program::create("(?:" + group + "{999}){32}")->instructions_count(),
     31969);
+  // groups emptied by an inner zero repeat are not expanded
+  EXPECT_EQ(cudf::strings::regex_program::create("(?:(?:(?:(?:a){0}){999}){999}){999}b")
+              ->instructions_count(),
+            2);
+  auto const prog = cudf::strings::regex_program::create("((((?:a){0}){999}){999}){999}b");
+  EXPECT_EQ(prog->instructions_count(), 8);
+  cudf::test::strings_column_wrapper input({"xb", "x", "ab"});
+  auto const results = cudf::strings::extract(cudf::strings_column_view(input), *prog);
+  cudf::test::strings_column_wrapper expected({"", "", ""}, {1, 0, 1});
+  auto const expected_view = cudf::column_view(expected);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(results->view(),
+                                cudf::table_view({expected_view, expected_view, expected_view}));
 }
 
 TEST_F(StringsContainsTests, CrlfLineAnchorExtNewline)

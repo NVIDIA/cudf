@@ -868,27 +868,34 @@ class regex_parser {
     // limit is checked before expanding to avoid large host memory allocations.
     // Every item other than a group bracket compiles to at least one instruction
     // in the final program so their count is a lower bound for the instruction count.
-    // The group brackets are bounded as well since a repeated group must contain
-    // at least one character-matching item.
+    // The group brackets are bounded as well since a range with no other items
+    // is not repeated more than once.
     constexpr int64_t max_insts = std::numeric_limits<int16_t>::max();
     int64_t insts_count         = 0;  // number of items in out that are not group brackets
     auto is_bracket = [](int32_t type) { return type == LBRA || type == LBRA_NC || type == RBRA; };
     auto is_counted = [](int32_t type) { return type == COUNTED || type == COUNTED_LAZY; };
+
+    // index of the matching RBRA for each group opening bracket in the input
+    std::vector<std::size_t> rbra_index(in.size(), in.size());
+    {
+      std::stack<std::size_t> open_groups;
+      for (std::size_t idx = 0; idx < in.size(); ++idx) {
+        auto const type = in[idx].type;
+        if (type == LBRA || type == LBRA_NC) {
+          open_groups.push(idx);
+        } else if (type == RBRA && !open_groups.empty()) {
+          rbra_index[open_groups.top()] = idx;
+          open_groups.pop();
+        }
+      }
+    }
 
     for (std::size_t idx = 0; idx < in.size(); ++idx) {
       auto const item = in[idx];
       // A group repeated zero times (e.g. `(...){0}`) is removed from the output,
       // so it is skipped here instead of expanding any counted quantifiers inside it.
       if (item.type == LBRA || item.type == LBRA_NC) {
-        auto end_idx = idx;
-        for (int depth = 0; end_idx < in.size(); ++end_idx) {
-          auto const type = in[end_idx].type;
-          if (type == LBRA || type == LBRA_NC) {
-            ++depth;
-          } else if (type == RBRA && --depth == 0) {
-            break;
-          }
-        }
+        auto const end_idx = rbra_index[idx];
         if (end_idx + 1 < in.size() && is_counted(in[end_idx + 1].type) &&
             in[end_idx + 1].d.count.n == 0 && in[end_idx + 1].d.count.m == 0) {
           // same state as expanding and then erasing the group
@@ -920,13 +927,21 @@ class regex_parser {
         auto const end   = out.end();
 
         // count range values
-        auto const n = item.d.count.n;  // minimum count
-        auto const m = item.d.count.m;  // maximum count
+        int n = item.d.count.n;  // minimum count
+        int m = item.d.count.m;  // maximum count
         assert(n >= 0 && "invalid repeat count value n");
 
         // compute the size of the expansion before building it
         int64_t const range_insts = std::count_if(
           begin, end, [is_bracket](auto const& itm) { return !is_bracket(itm.type); });
+        // A range of only group brackets can be left after an inner `{0}` removes its
+        // contents (e.g. `(?:a{0}){999}`). It only matches an empty string so repeating it
+        // more than once has no effect: `{n,m}` is the same as `{1}` for n>0, or `{0,1}`.
+        // This also keeps the brackets from growing without increasing insts_count.
+        if (range_insts == 0 && !(n == 0 && m == 0)) {
+          n = std::min(n, 1);
+          m = 1;
+        }
         // number of optional repeats: each adds a copy along with a QUEST item
         int64_t const optional = m >= 0 ? std::max(m - n, 0) : 0;
         // number of copies of the range replacing the current one

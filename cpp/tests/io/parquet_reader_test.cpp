@@ -7075,7 +7075,7 @@ TYPED_TEST_SUITE(ParquetPredicatePushdownTestJIT, SupportedTestTypesAST);
 TYPED_TEST(ParquetPredicatePushdownTestJIT, FilterTyped)
 {
   filter_typed_test<TypeParam, true>();
-  if constexpr (cudf::test::Exists<TypeParam, SupportedTestTypesJIT>::value) {
+  if constexpr (cudf::test::Exists<TypeParam, SupportedTestTypesJIT>) {
     filter_unary_operation_typed_test<TypeParam, true>();
     if constexpr (cudf::is_fixed_point<TypeParam>()) {
       decimal_stats_filter_test<TypeParam, true>();

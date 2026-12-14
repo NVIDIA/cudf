@@ -1549,6 +1549,7 @@ def _fast_slow_function_call(
     /,
     *args,
     _fast_rejection_reason: str | None = None,
+    _slow_first: bool = False,
     **kwargs,
 ) -> Any:
     """
@@ -1556,10 +1557,30 @@ def _fast_slow_function_call(
     respective fast type. If that fails, call `func` with all
     `args` and `kwargs` converted to their slow type.
 
+    With ``_slow_first``, try the slow implementation before the fast one
+    and preserve the slow exception if both implementations fail.
+
     Wrap the result in a fast-slow proxy if it is a type we know how
     to wrap.
     """
     from .module_accelerator import disable_module_accelerator
+
+    slow_error = None
+    if _slow_first:
+        with nvtx.annotate(
+            "EXECUTE_SLOW",
+            color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],
+            domain="cudf_pandas",
+        ):
+            try:
+                slow_args, slow_kwargs = _slow_arg(args), _slow_arg(kwargs)
+                with disable_module_accelerator():
+                    result = func(*slow_args, **slow_kwargs)
+            except Exception as err:
+                slow_error = err
+            else:
+                _slow_function_call()
+                return _maybe_wrap_result(result, func, *args, **kwargs), False
 
     fast = False
     block_transfer_to_fast = False
@@ -1640,6 +1661,8 @@ def _fast_slow_function_call(
 
                 log_fallback(slow_args, slow_kwargs, err)
             _slow_function_call()
+            if slow_error is not None:
+                raise slow_error from None
             with disable_module_accelerator():
                 result = func(*slow_args, **slow_kwargs)
     result = _maybe_wrap_result(result, func, *args, **kwargs)

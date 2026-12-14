@@ -68,3 +68,53 @@ def test_resident_assertions_preserve_comparison_results():
     xpd.testing.assert_series_equal(left, close)
     with pytest.raises(AssertionError):
         xpd.testing.assert_series_equal(left, different)
+
+
+def test_resident_assertions_do_not_build_index_engines():
+    index = pd.Index([3, 1, 2])
+    left = as_proxy_object(pd.Series([1, 2, 3], index=index))
+    right = as_proxy_object(pd.Series([1, 2, 3], index=pd.Index([3, 1, 2])))
+    left.force_state(_State.SLOW)
+    right.force_state(_State.SLOW)
+
+    xpd.testing.assert_series_equal(left, right)
+
+    assert "is_unique" not in index._cache
+    assert "is_unique" not in right._fsproxy_wrapped.index._cache
+
+
+def test_resident_assertions_do_not_hash_object_index():
+    class Key:
+        def __eq__(self, other):
+            return isinstance(other, Key)
+
+        def __hash__(self):
+            raise RuntimeError("Cannot hash label")
+
+    left = as_proxy_object(pd.Index([Key(), Key()], dtype=object))
+    right = as_proxy_object(pd.Index([Key(), Key()], dtype=object))
+
+    xpd.testing.assert_index_equal(left, right)
+
+
+@pytest.mark.parametrize("force_slow", [False, True])
+def test_resident_assertions_do_not_repeat_pandas_comparison(force_slow):
+    class Value:
+        comparisons = 0
+
+        def __eq__(self, other):
+            Value.comparisons += 1
+            if Value.comparisons == 1:
+                raise RuntimeError("Cannot compare value")
+            return True
+
+    left = as_proxy_object(pd.Series([Value()], dtype=object))
+    right = as_proxy_object(pd.Series([Value()], dtype=object))
+    if force_slow:
+        left.force_state(_State.SLOW)
+        right.force_state(_State.SLOW)
+
+    with pytest.raises(RuntimeError, match="Cannot compare value"):
+        xpd.testing.assert_series_equal(left, right, check_exact=True)
+
+    assert Value.comparisons == 1

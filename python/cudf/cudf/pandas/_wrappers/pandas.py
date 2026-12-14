@@ -46,6 +46,7 @@ from ..annotation import nvtx
 from ..fast_slow_proxy import (
     _CUDF_PANDAS_NVTX_COLORS,
     _DELETE,
+    _BlockState,
     _fast_slow_function_call,
     _FastSlowAttribute,
     _FinalProxy,
@@ -1771,20 +1772,20 @@ def _resident_assertion_axes_match(left, right):
         left_axes, right_axes = left.axes, right.axes
     else:
         left_axes, right_axes = (left,), (right,)
-    # Differing dtypes, hierarchical axes, and duplicate labels can be
-    # normalized or rejected when the regular comparison tries cuDF.
-    try:
-        return all(
-            type(laxis) is type(raxis)
-            and type(laxis) in (pd.Index, pd.RangeIndex)
-            and laxis.dtype == raxis.dtype
-            and laxis.is_unique
-            and raxis.is_unique
-            for laxis, raxis in zip(left_axes, right_axes, strict=True)
+    # Cold uniqueness checks can build hash tables and invoke user hashing.
+    return all(
+        type(laxis) is type(raxis)
+        and type(laxis) in (pd.Index, pd.RangeIndex)
+        and laxis.dtype == raxis.dtype
+        and (
+            type(laxis) is pd.RangeIndex
+            or (
+                laxis._cache.get("is_unique", False)
+                and raxis._cache.get("is_unique", False)
+            )
         )
-    except TypeError:
-        # Checking uniqueness requires hashable labels.
-        return False
+        for laxis, raxis in zip(left_axes, right_axes, strict=True)
+    )
 
 
 class _AssertionProxy(_FunctionProxy):
@@ -1796,6 +1797,16 @@ class _AssertionProxy(_FunctionProxy):
             and issubclass(type(right), _FinalProxy)
             and left._fsproxy_state is _State.SLOW
             and right._fsproxy_state is _State.SLOW
+            and left._fsproxy_transfer_block
+            not in (
+                _BlockState.TO_FAST,
+                _BlockState.TO_FAST_DUE_TO_MIXED_TYPE_ERROR,
+            )
+            and right._fsproxy_transfer_block
+            not in (
+                _BlockState.TO_FAST,
+                _BlockState.TO_FAST_DUE_TO_MIXED_TYPE_ERROR,
+            )
             and not _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False)
             and not _env_get_bool("LOG_FAST_FALLBACK", False)
             and not _env_get_bool("CUDF_PANDAS_DEBUGGING", False)
@@ -1803,17 +1814,9 @@ class _AssertionProxy(_FunctionProxy):
                 left._fsproxy_wrapped, right._fsproxy_wrapped
             )
         ):
-            try:
-                return _fast_slow_function_call(
-                    call_operator,
-                    self,
-                    args,
-                    kwargs,
-                    _fast_rejection_reason="Both assertion operands are pandas-resident",
-                )[0]
-            except Exception:
-                # The original comparison also succeeds if only cuDF accepts it.
-                pass
+            return _fast_slow_function_call(
+                call_operator, self, args, kwargs, _slow_first=True
+            )[0]
         return super().__call__(*args, **kwargs)
 
 

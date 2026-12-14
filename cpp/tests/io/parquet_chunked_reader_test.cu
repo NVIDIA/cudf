@@ -5,7 +5,6 @@
 
 #include "compression_common.hpp"
 #include "io_test_utils.hpp"
-#include "parquet_chunked_test_utils.cuh"
 #include "parquet_common.hpp"
 
 #include <cudf_test/base_fixture.hpp>
@@ -1722,7 +1721,10 @@ TEST_F(ParquetChunkedReaderInputLimitTest, ListSpanningPagesAtPassEnd)
 }
 
 namespace {
-using parquet_chunked_test::offset_gen;
+struct offset_gen {
+  int const group_size;
+  __device__ int operator()(int i) { return i * group_size; }
+};
 
 template <typename T>
 struct value_gen {

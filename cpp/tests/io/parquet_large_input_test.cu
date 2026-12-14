@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "parquet_chunked_test_utils.cuh"
 #include "parquet_common.hpp"
 #include "parquet_writer_test_utils.hpp"
 
@@ -33,7 +32,10 @@
 
 namespace {
 
-using parquet_chunked_test::offset_gen;
+struct offset_gen {
+  int const group_size;
+  __device__ int operator()(int i) { return i * group_size; }
+};
 
 struct bool_gen {
   __device__ bool operator()(int i) { return i % 2 == 0; }

@@ -43,6 +43,8 @@ build:
       # script.env values are included in the build hash. Use runtime passthrough
       # so the random socket path does not invalidate the staging cache.
       - SCCACHE_SERVER_UDS
+      # Share sources across recipes without hashing the cache directory.
+      - CPM_SOURCE_CACHE
     env:
       CMAKE_C_COMPILER_LAUNCHER: ${{ env.get("CMAKE_C_COMPILER_LAUNCHER") }}
       CMAKE_CUDA_COMPILER_LAUNCHER: ${{ env.get("CMAKE_CUDA_COMPILER_LAUNCHER") }}

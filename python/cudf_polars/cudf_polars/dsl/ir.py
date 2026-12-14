@@ -61,6 +61,7 @@ from cudf_polars.dsl.utils.windows import (
     offsets_to_windows,
     range_window_bounds,
 )
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.utils import dtypes, sorting
 from cudf_polars.utils.config import RankLocalCPUComputeMode
 from cudf_polars.utils.cuda_stream import (
@@ -82,6 +83,7 @@ if TYPE_CHECKING:
 
     from polars import _plr as polars
 
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.statistics import Statistics
     from rmm.pylibrmm.stream import Stream
 
@@ -234,6 +236,20 @@ class IRExecutionContext:
             self.get_cuda_stream, upstreams=[df.stream for df in dfs]
         ) as result_stream:
             yield result_stream
+
+    def maybe_reservation_context(
+        self, site: ReservationSite
+    ) -> ReservationContext | None:
+        """Return the stable reservation context for the actor and site, if traced."""
+        if (actor_state := self.actor_bound_quent_ir_execution_state) is not None:
+            return actor_state.query_worker_state.create_reservation_context(
+                actor_state.actor_id, site
+            )
+        return None
+
+    def channel_reservation_context(self) -> ReservationContext | None:
+        """Return the channel-buffer token for the current actor, if traced."""
+        return self.maybe_reservation_context(ReservationSite.CHANNEL_BUFFER)
 
 
 @dataclass(frozen=True)

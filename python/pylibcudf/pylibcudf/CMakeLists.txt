@@ -1,6 +1,6 @@
 # =============================================================================
 # cmake-format: off
-# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # cmake-format: on
 # =============================================================================
@@ -70,3 +70,4 @@ add_subdirectory(strings)
 add_subdirectory(io)
 add_subdirectory(nvtext)
 add_subdirectory(experimental)
+add_subdirectory(fixed_point)

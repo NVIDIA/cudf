@@ -48,3 +48,11 @@ def test_rangeindex_take_singleton_preserves_step(bounds):
         expected.stop,
         expected.step,
     )
+
+
+@pytest.mark.parametrize("indices", [[1], [0, 1], [1, 0]])
+def test_rangeindex_take_preserves_large_labels(indices):
+    expected = pd.RangeIndex(0, 2**33, 2**32, name="key")
+    result = cudf.from_pandas(expected).take(indices)
+    with cudf.option_context("default_integer_bitwidth", 32):
+        assert_eq(expected.take(indices).to_frame(), result.to_frame())

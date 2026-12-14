@@ -213,7 +213,7 @@ _RANGE_VALUES = [
     ["int32", "int64", "uint8", "float32", "Int64", pd.ArrowDtype(pa.int32())],
 )
 @pytest.mark.parametrize("explicit_index", [False, True])
-def test_set_index_range_in_compatible_mode(values, dtype, explicit_index):
+def test_set_index_range(values, dtype, explicit_index):
     expected = pd.DataFrame(
         {"key": pd.Series(values, dtype=dtype), "value": range(len(values))}
     )
@@ -222,8 +222,7 @@ def test_set_index_range_in_compatible_mode(values, dtype, explicit_index):
         pd.Index(expected["key"], name="key") if explicit_index else "key"
     )
     actual_key = cudf.from_pandas(expected_key) if explicit_index else "key"
-    with cudf.option_context("mode.pandas_compatible", True):
-        result = actual.set_index(actual_key)
+    result = actual.set_index(actual_key)
     expected = expected.set_index(expected_key)
     assert_eq(expected, result)
     pd.testing.assert_index_equal(
@@ -231,13 +230,15 @@ def test_set_index_range_in_compatible_mode(values, dtype, explicit_index):
     )
 
 
-def test_set_index_keeps_native_integer_dtype():
-    values = [0, 1, 2]
-    frame = cudf.DataFrame({"key": cudf.Series(values, dtype="int32")})
-    with cudf.option_context("mode.pandas_compatible", False):
-        result = frame.set_index("key")
-    assert result.index.dtype == np.dtype("int32")
-    assert result.index.to_pandas().tolist() == values
+@pytest.mark.parametrize(
+    "key", ["key", pd.RangeIndex(0, 2**33, 2**32, name="idx")]
+)
+def test_set_index_preserves_large_labels(key):
+    frame = pd.DataFrame({"key": [0, 2**32]})
+    gdf = cudf.from_pandas(frame)
+    with cudf.option_context("default_integer_bitwidth", 32):
+        result = gdf.set_index(key, verify_integrity=True)
+        assert_eq(frame.set_index(key).reset_index(), result.reset_index())
 
 
 def test_set_index_append_keeps_multiindex():
@@ -245,8 +246,7 @@ def test_set_index_append_keeps_multiindex():
         {"key": np.arange(3, dtype="int32"), "value": [4, 5, 6]}
     )
     actual = cudf.from_pandas(expected)
-    with cudf.option_context("mode.pandas_compatible", True):
-        result = actual.set_index("key", append=True)
+    result = actual.set_index("key", append=True)
     assert isinstance(result.index, cudf.MultiIndex)
     assert_eq(expected.set_index("key", append=True), result)
 
@@ -255,8 +255,7 @@ def test_set_index_append_keeps_multiindex():
 def test_set_index_preserves_explicit_range(values):
     expected = pd.DataFrame({"value": values})
     index = pd.RangeIndex(5, 5 + 2 * len(values), 2, name="key")
-    with cudf.option_context("mode.pandas_compatible", True):
-        result = cudf.from_pandas(expected).set_index(cudf.from_pandas(index))
+    result = cudf.from_pandas(expected).set_index(cudf.from_pandas(index))
     pd.testing.assert_index_equal(
         expected.set_index(index).index, result.index.to_pandas(), exact=True
     )
@@ -270,11 +269,11 @@ def test_set_index_preserves_explicit_range(values):
         [-(2**63), 2**63 - 1],
         [2**63 - 1, -(2**63)],
         [0, 2**63 - 1, -2, 2**63 - 3, -4],
+        np.array([0, 127, -2], dtype="int8"),
     ],
 )
 def test_set_index_range_extreme_values(values):
-    frame = cudf.DataFrame({"key": cudf.Series(values, dtype="int64")})
-    with cudf.option_context("mode.pandas_compatible", True):
-        result = frame.set_index("key")
-    assert result.index.dtype == np.dtype("int64")
-    assert result.index.to_pandas().tolist() == values
+    frame = cudf.DataFrame({"key": values})
+    result = frame.set_index("key")
+    assert result.index.dtype == frame["key"].dtype
+    np.testing.assert_array_equal(result.index.to_numpy(), values)

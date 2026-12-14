@@ -2785,10 +2785,18 @@ class RangeIndex(Index):
         `dtype` of the range of values in RangeIndex.
 
         By default the dtype is 64 bit signed integer. This is configurable
-        via `default_integer_bitwidth` as 32 bit in `cudf.options`
+        via `default_integer_bitwidth` as 32 bit in `cudf.options` when all
+        labels fit in 32 bits.
         """
-        dtype: np.dtype = np.dtype(np.int64)
-        return _maybe_convert_to_default_type(dtype)
+        dtype = _maybe_convert_to_default_type(np.dtype(np.int64))
+        if dtype == np.dtype(np.int32) and self._range:
+            limits = np.iinfo(np.int32)
+            if not all(
+                limits.min <= value <= limits.max
+                for value in (self.start, self._range[-1])
+            ):
+                return np.dtype(np.int64)
+        return dtype
 
     @property
     def _dtypes(self) -> Generator[tuple[Hashable, np.dtype], None, None]:
@@ -3150,41 +3158,43 @@ class RangeIndex(Index):
             super().difference(other, sort=sort)
         )
 
-    def _try_reconstruct_range_index(self, index: Index) -> Self | Index:
-        if isinstance(index, RangeIndex) or index.dtype.kind not in "iu":
+    @classmethod
+    def _try_reconstruct_range_index(cls, index: Index) -> Self | Index:
+        if (
+            isinstance(index, RangeIndex)
+            or index.dtype.kind not in "iu"
+            or index._column.has_nulls()
+        ):
             return index
-        # Evenly spaced values can return a
-        # RangeIndex instead of a materialized Index.
-        if not index._column.has_nulls():
-            if len(index) > 1:
-                start = int(index[0])
-                step = int(index[1]) - start
-                last = int(index[-1])
-                limits = np.iinfo(np.int64)
-                if not step or not all(
-                    limits.min <= value <= limits.max
-                    for value in (start, step, last)
-                ):
-                    return index
-                uniques = cupy.unique(cupy.diff(index.values))
-                if len(uniques) == 1 and int(uniques[0].get()) == step:
-                    new_range = range(start, last + step, step)
-                    try:
-                        if len(new_range) == len(index):
-                            return type(self)(new_range, name=index.name)
-                    except (OverflowError, ValueError):
-                        pass
-            elif index.dtype == np.dtype(np.int64):
-                # 0- and 1-element results are always representable as a
-                # range, but only when int64: a narrower dtype means the
-                # result was deliberately materialized (e.g. under
-                # default_integer_bitwidth) and must be preserved.
+        if len(index) < 2:
+            # Preserve deliberately materialized narrower dtypes.
+            if index.dtype == np.dtype(np.int64):
                 if len(index) == 0:
-                    return type(self)(range(0), name=index.name)
+                    return cls(range(0), name=index.name)
                 start = int(index[0])
                 if start < np.iinfo(np.int64).max:
-                    return type(self)(range(start, start + 1), name=index.name)
-        return index
+                    return cls(range(start, start + 1), name=index.name)
+            return index
+
+        values = index.values
+        # Use Python integers so the step and endpoints cannot wrap.
+        start, second = values[:2].get().tolist()
+        step = second - start
+        stop = start + len(index) * step
+        limits = np.iinfo(np.int64)
+        if not step or not all(
+            limits.min <= value <= limits.max for value in (start, step, stop)
+        ):
+            return index
+        # Equal differences in a narrow dtype can hide a wrapped sequence.
+        bounds = np.iinfo(values.dtype)
+        if not bounds.min <= stop - step <= bounds.max:
+            return index
+        if len(index) > 2:
+            diffs = cupy.diff(values)
+            if not (diffs[1:] == diffs[0]).all():
+                return index
+        return cls(range(start, stop, step), name=index.name)
 
     def sort_values(
         self,

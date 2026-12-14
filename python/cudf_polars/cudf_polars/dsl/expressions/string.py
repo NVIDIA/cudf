@@ -448,7 +448,7 @@ class StringFunction(Expr):
             non_unit_sizes = [c.size for c in columns if c.size != 1]
             if check_output_size and len(set(non_unit_sizes)) > 1:
                 raise ShapeError("format operands have mismatched lengths")
-            if len(columns) == 1 and not check_output_size:
+            if len(columns) == 1:
                 return columns[0]
             broadcasted = broadcast(
                 *columns,
@@ -462,7 +462,13 @@ class StringFunction(Expr):
                 stream=df.stream,
             )
 
-            if check_output_size and broadcasted and broadcasted[0].size:
+            if (
+                check_output_size
+                and broadcasted
+                and broadcasted[0].size
+                and sum(col.obj.device_buffer_size() for col in broadcasted)
+                > _MAX_STRING_BYTES
+            ):
                 int64 = plc.DataType(plc.TypeId.INT64)
                 total = None
                 for column in broadcasted:
@@ -492,9 +498,6 @@ class StringFunction(Expr):
                     raise OverflowError(
                         "formatted string exceeds the supported byte length"
                     )
-
-            if len(columns) == 1:
-                return columns[0]
 
             delimiter, ignore_nulls = self.options[:2]
 

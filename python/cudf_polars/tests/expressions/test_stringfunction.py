@@ -1334,6 +1334,27 @@ def test_format_checks_output_byte_length(in_memory_engine: pl.GPUEngine, monkey
         q.collect(engine=in_memory_engine)
 
 
+def test_format_skips_byte_length_scan_when_buffer_bound_fits(
+    in_memory_engine: pl.GPUEngine, monkeypatch
+):
+    monkeypatch.setattr(string_module, "_MAX_STRING_BYTES", 1024)
+
+    def unexpected_byte_count(*args, **kwargs):
+        raise AssertionError("format should not scan row byte lengths")
+
+    monkeypatch.setattr(
+        string_module.plc.strings.attributes, "count_bytes", unexpected_byte_count
+    )
+    lf = pl.LazyFrame({"a": ["x", "y"], "b": ["one", "two"]})
+    assert_gpu_result_equal(
+        lf.select(pl.format("{}", pl.col("a"))), engine=in_memory_engine
+    )
+    assert_gpu_result_equal(
+        lf.select(pl.format("{}:{}", pl.col("a"), pl.col("b"))),
+        engine=in_memory_engine,
+    )
+
+
 def test_format_empty_string_lowering():
     # Polars constant-folds pl.format("") before translation, so supply the
     # equivalent Format node directly to exercise the empty-segment fallback.

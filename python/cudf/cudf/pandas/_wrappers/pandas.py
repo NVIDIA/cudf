@@ -1792,21 +1792,17 @@ class _AssertionProxy(_FunctionProxy):
     def __call__(self, *args, **kwargs):
         left = args[0] if args else kwargs.get("left")
         right = args[1] if len(args) > 1 else kwargs.get("right")
+        blocked = (
+            _BlockState.TO_FAST,
+            _BlockState.TO_FAST_DUE_TO_MIXED_TYPE_ERROR,
+        )
         if (
             issubclass(type(left), _FinalProxy)
             and issubclass(type(right), _FinalProxy)
             and left._fsproxy_state is _State.SLOW
             and right._fsproxy_state is _State.SLOW
-            and left._fsproxy_transfer_block
-            not in (
-                _BlockState.TO_FAST,
-                _BlockState.TO_FAST_DUE_TO_MIXED_TYPE_ERROR,
-            )
-            and right._fsproxy_transfer_block
-            not in (
-                _BlockState.TO_FAST,
-                _BlockState.TO_FAST_DUE_TO_MIXED_TYPE_ERROR,
-            )
+            and left._fsproxy_transfer_block not in blocked
+            and right._fsproxy_transfer_block not in blocked
             and not _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False)
             and not _env_get_bool("LOG_FAST_FALLBACK", False)
             and not _env_get_bool("CUDF_PANDAS_DEBUGGING", False)

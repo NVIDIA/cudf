@@ -495,14 +495,28 @@ def assert_index_equal(
                 obj=mul_obj,
             )
         return
-    assert_column_equal(
-        left._columns[0],
-        right._columns[0],
-        check_dtype=exact,
-        check_exact=check_exact,
-        check_categorical=check_categorical,
-        obj=obj,
-    )
+    # Lazy ranges can be compared without forming device columns. Keep
+    # materialization checks for out-of-range scalars and cached dtypes.
+    if not (
+        type(left) is type(right) is cudf.RangeIndex
+        and "_column" not in vars(left)
+        and "_column" not in vars(right)
+        and len(left) < (1 << 31)
+        and all(
+            -(1 << 63) <= value < (1 << 63)
+            for rng in (left._range, right._range)
+            for value in (rng.start, rng.stop, rng.step)
+        )
+        and left.equals(right)
+    ):
+        assert_column_equal(
+            left._columns[0],
+            right._columns[0],
+            check_dtype=exact,
+            check_exact=check_exact,
+            check_categorical=check_categorical,
+            obj=obj,
+        )
 
     # metadata comparison
     if check_names and (left.name != right.name):

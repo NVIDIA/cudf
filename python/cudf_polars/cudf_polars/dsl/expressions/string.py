@@ -13,7 +13,7 @@ from enum import IntEnum, auto
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from polars import Struct as pl_Struct  # noqa: TC002 (used in runtime cast())
-from polars.exceptions import InvalidOperationError
+from polars.exceptions import InvalidOperationError, ShapeError
 
 import pylibcudf as plc
 
@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 __all__ = ["StringFunction"]
 
 JsonDecodeType = list[tuple[str, plc.DataType, "JsonDecodeType"]]
+_MAX_STRING_BYTES = 2**31 - 1
 
 
 def _dtypes_for_json_decode(dtype: DataType) -> JsonDecodeType:
@@ -365,17 +366,59 @@ class StringFunction(Expr):
                 ).astype(self.dtype, stream=df.stream)
                 for child in self.children
             ]
-            if len(columns) == 1:
-                return columns[0]
-
+            check_output_size = len(self.options) == 3 and self.options[2]
             non_unit_sizes = [c.size for c in columns if c.size != 1]
+            if check_output_size and len(set(non_unit_sizes)) > 1:
+                raise ShapeError("format operands have mismatched lengths")
+            if len(columns) == 1 and not check_output_size:
+                return columns[0]
             broadcasted = broadcast(
                 *columns,
-                target_length=max(non_unit_sizes) if non_unit_sizes else None,
+                target_length=(
+                    non_unit_sizes[0]
+                    if check_output_size and non_unit_sizes
+                    else max(non_unit_sizes)
+                    if non_unit_sizes
+                    else None
+                ),
                 stream=df.stream,
             )
 
-            delimiter, ignore_nulls = self.options
+            if check_output_size and broadcasted and broadcasted[0].size:
+                int64 = plc.DataType(plc.TypeId.INT64)
+                total = None
+                for column in broadcasted:
+                    length = plc.strings.attributes.count_bytes(
+                        column.obj, stream=df.stream
+                    )
+                    length = plc.unary.cast(length, int64, stream=df.stream)
+                    total = (
+                        length
+                        if total is None
+                        else plc.binaryop.binary_operation(
+                            total,
+                            length,
+                            plc.binaryop.BinaryOperator.ADD,
+                            int64,
+                            stream=df.stream,
+                        )
+                    )
+                assert total is not None
+                max_length = plc.reduce.reduce(
+                    total,
+                    plc.aggregation.max(),
+                    int64,
+                    stream=df.stream,
+                ).to_py(stream=df.stream)
+                if isinstance(max_length, int) and max_length > _MAX_STRING_BYTES:
+                    raise OverflowError(
+                        "formatted string exceeds the supported byte length"
+                    )
+
+            if len(columns) == 1:
+                return columns[0]
+
+            delimiter, ignore_nulls = self.options[:2]
 
             return Column(
                 plc.strings.combine.concatenate(

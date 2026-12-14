@@ -1453,9 +1453,14 @@ def _translate_function(
     if isinstance(name, plrs._expr_nodes.StringFunction):
         if name is plrs._expr_nodes.StringFunction.Format:
             format_string, offsets = options
+            num_unwrapped_implodes = translator._num_unwrapped_implodes
             input_exprs = [
                 translator.translate_expr(n=n, schema=schema) for n in node.input
             ]
+            if translator._num_unwrapped_implodes != num_unwrapped_implodes:
+                raise NotImplementedError(
+                    "Formatting an implode in group_by or rolling is not supported"
+                )
             string_dtype = DataType(pl.String())
             segments: list[expr.Expr] = []
             text = format_string.encode("utf-8")
@@ -1464,7 +1469,10 @@ def _translate_function(
                 literal = text[previous_offset:offset].decode("utf-8")
                 if literal:
                     segments.append(expr.Literal(string_dtype, literal))
-                if plc.traits.is_floating_point(child.dtype.plc_type):
+                if any(
+                    plc.traits.is_floating_point(operand.dtype.plc_type)
+                    for operand in traversal([child])
+                ):
                     raise NotImplementedError(
                         "Formatting floating-point values is not supported"
                     )
@@ -1480,12 +1488,22 @@ def _translate_function(
                 segments.append(expr.Literal(string_dtype, literal))
             if not segments:
                 segments.append(expr.Literal(string_dtype, ""))
-            return expr.StringFunction(
+            formatted_expr = expr.StringFunction(
                 dtype,
                 expr.StringFunction.Name.ConcatHorizontal,
-                ("", False),
+                ("", False, True),
                 *segments,
             )
+            if any(
+                isinstance(operand, expr.LiteralColumn)
+                for operand in traversal(segments)
+            ) and isinstance(
+                translator.config_options.executor, config.StreamingExecutor
+            ):
+                raise NotImplementedError(
+                    "Formatting Series literals is not supported by the streaming executor"
+                )
+            return formatted_expr
         if name in {
             plrs._expr_nodes.StringFunction.StripChars,
             plrs._expr_nodes.StringFunction.StripCharsStart,

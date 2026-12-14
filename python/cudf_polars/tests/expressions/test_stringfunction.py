@@ -12,6 +12,7 @@ import pytest
 import polars as pl
 from polars import _plr as plrs
 
+import cudf_polars.dsl.expressions.string as string_module
 from cudf_polars import execute_with_cudf
 from cudf_polars.containers import DataType
 from cudf_polars.dsl.expressions.literal import Literal
@@ -1115,7 +1116,7 @@ def test_concat_str_with_boolean(engine: pl.GPUEngine):
     [
         ("{}:{}", (pl.col("a"), pl.col("b"))),
         ("{1}-{0}-{1}", (pl.col("a"), pl.col("b"))),
-        ("{{{}}}é{}{}", (pl.col("a"), pl.col("b"), pl.col("a"))),
+        ("{{{}}}é{}{}!", (pl.col("a"), pl.col("b"), pl.col("a"))),
     ],
 )
 def test_format_placeholders(engine: pl.GPUEngine, format_string, args):
@@ -1155,6 +1156,75 @@ def test_format_null_and_empty_inputs(engine: pl.GPUEngine):
     )
 
 
+def test_format_series_literal_in_memory(in_memory_engine: pl.GPUEngine):
+    lf = pl.LazyFrame({"a": ["a", "b", "c", "d"]})
+    series = pl.Series(["1", "2", "3", "4"])
+    q = lf.select(pl.format("{}:{}", pl.col("a"), pl.lit(series)))
+    assert_gpu_result_equal(q, engine=in_memory_engine)
+
+
+@pytest.mark.parametrize("partition_size", [1, 2])
+def test_format_series_literal_streaming_falls_back(partition_size):
+    lf = pl.LazyFrame({"a": ["a", "b", "c", "d"]})
+    series = pl.Series(["1", "2", "3", "4"])
+    q = lf.select(pl.format("{}:{}", pl.col("a"), pl.lit(series)))
+    engine = pl.GPUEngine(
+        executor="streaming",
+        executor_options={"target_partition_size": partition_size},
+        raise_on_fail=False,
+    )
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_format_float_cast_is_unsupported(in_memory_engine: pl.GPUEngine):
+    value = pl.col("a").cast(pl.String)
+    q = pl.LazyFrame({"a": pl.Series([1.1], dtype=pl.Float32)}).select(
+        pl.format("p={}", value)
+    )
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
+@pytest.mark.parametrize("executor", ["in-memory", "streaming"])
+def test_format_float_cast_output_and_filter(executor):
+    lf = pl.LazyFrame({"a": pl.Series([1.1, 2.2], dtype=pl.Float32)})
+    formatted = pl.format("p={}", pl.col("a").cast(pl.String))
+    q = lf.select(formatted).filter(formatted == "p=1.1")
+    engine = pl.GPUEngine(executor=executor, raise_on_fail=False)
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_format_unwrapped_implode_is_unsupported(in_memory_engine: pl.GPUEngine):
+    q = (
+        pl.LazyFrame({"group": [1, 1, 2], "value": [10, 20, 30]})
+        .group_by("group")
+        .agg(
+            pl.col("value").implode().count().alias("count"),
+            pl.format("{}", pl.col("value").implode()).alias("formatted"),
+        )
+    )
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+    with pytest.raises(pl.exceptions.InvalidOperationError):
+        q.collect(engine=pl.GPUEngine(executor="in-memory", raise_on_fail=False))
+
+
+def test_format_mismatched_lengths_raise_shape_error():
+    q = pl.LazyFrame({"a": ["a", "b", "c"]}).select(
+        pl.format("{}{}", pl.col("a"), pl.col("a").head(2))
+    )
+    in_memory_engine = pl.GPUEngine(executor="in-memory", raise_on_fail=False)
+    with pytest.raises(pl.exceptions.ShapeError):
+        q.collect(engine=in_memory_engine)
+
+
+def test_format_checks_output_byte_length(in_memory_engine: pl.GPUEngine, monkeypatch):
+    monkeypatch.setattr(string_module, "_MAX_STRING_BYTES", 4)
+    q = pl.LazyFrame({"a": ["ab", None]}).select(
+        pl.format("{}{}!", pl.col("a"), pl.col("a"))
+    )
+    with pytest.raises(OverflowError, match="supported byte length"):
+        q.collect(engine=in_memory_engine)
+
+
 def test_format_empty_string_lowering():
     # Polars constant-folds pl.format("") before translation, so supply the
     # equivalent Format node directly to exercise the empty-segment fallback.
@@ -1165,7 +1235,7 @@ def test_format_empty_string_lowering():
 
     assert isinstance(result, StringFunction)
     assert result.name is StringFunction.Name.ConcatHorizontal
-    assert result.options == ("", False)
+    assert result.options == ("", False, True)
     assert len(result.children) == 1
     assert isinstance(result.children[0], Literal)
     assert result.children[0].value == ""

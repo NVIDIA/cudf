@@ -420,6 +420,9 @@ TEST_F(StringsContainsTests, EscapedCharacters)
   check("[\\x41-\\x43]", {"A", "B", "D", "x"}, {1, 1, 0, 0});
   check("[\\101-\\x43]", {"A", "C", "D", "1"}, {1, 1, 0, 0});
   check("[\\x01-\\x1f]", {"\t", "\x1f", " ", "x"}, {1, 1, 0, 0});
+  // a range may end with the null character
+  check("[\\x00-\\x00-b]", {"A", "-", "b", "a"}, {0, 1, 1, 0});
+  EXPECT_THROW(cudf::strings::regex_program::create("[a-\\x00]"), cudf::logic_error);
 
   // case-insensitive escaped characters
   check("(?i)\\x41", {"a", "A", "b"}, {1, 1, 0});

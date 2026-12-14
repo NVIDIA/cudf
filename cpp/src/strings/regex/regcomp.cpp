@@ -8,8 +8,6 @@
 #include <cudf/strings/detail/utf8.hpp>
 #include <cudf/utilities/error.hpp>
 
-#include <cuda/iterator>
-
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -368,10 +366,12 @@ class regex_parser {
 
   int32_t build_cclass()
   {
-    int32_t type = CCLASS;
-    std::vector<char32_t> literals;
+    int32_t type     = CCLASS;
     int32_t builtins = 0;
     std::vector<reclass_range> ranges;
+    std::vector<reclass_range> literal_ranges;
+    // true if the last literal is a single character and not the end of a range
+    bool can_start_range = false;
 
     auto [is_quoted, chr] = next_char();
     // check for negation
@@ -423,46 +423,36 @@ class regex_parser {
       // The logic here also gracefully handles a dangling '-' appearing unquoted
       // at the beginning '[-x]' or at the end '[x-]' or by itself '[-]'
       // and treats the '-' as a literal value in this cclass in this case.
-      if (!is_quoted && chr == '-' && !literals.empty()) {
+      if (!is_quoted && chr == '-' && !literal_ranges.empty()) {
         auto [q, n_chr] = next_char();
         CUDF_EXPECTS(n_chr != 0, "invalid regex pattern: unterminated character class");
         if (!q && n_chr == ']') {  // handles: '[x-]'
-          literals.push_back(chr);
-          literals.push_back(0);
+          literal_ranges.push_back({chr, chr});
           break;
         }
         // an escaped range end such as in `[\x00-\x1f]` is a single character
         if (q) { n_chr = cclass_escape(n_chr); }
-        if (0 == literals.back()) {
-          literals.back() = n_chr;  // normal case: '[a-z]' update end-range character
+        if (can_start_range) {
+          // normal case: '[a-z]' update end-range character
+          CUDF_EXPECTS(literal_ranges.back().first <= n_chr,
+                       "invalid character range in class at " +
+                         std::to_string(std::distance(_pattern_begin, _expr_ptr)));
+          literal_ranges.back().last = n_chr;
+          can_start_range            = false;
         } else {
-          literals.push_back(chr);  // adds '-'
-          literals.push_back(chr);
-          literals.push_back(n_chr);  // adds new character
-          literals.push_back(0);
+          literal_ranges.push_back({chr, chr});  // adds '-'
+          literal_ranges.push_back({n_chr, n_chr});
+          can_start_range = true;
         }
       } else {
-        literals.push_back(chr);
-        literals.push_back(0);
+        literal_ranges.push_back({chr, chr});
+        can_start_range = true;
       }
       std::tie(is_quoted, chr) = next_char();
     }
 
-    // transform pairs of literals to ranges
     auto const literal_ranges_begin = ranges.size();
-    auto const counter              = cuda::counting_iterator<std::size_t>{0};
-    std::transform(counter,
-                   counter + (literals.size() / 2),
-                   std::back_inserter(ranges),
-                   [&literals, this](auto idx) {
-                     auto const lhs  = literals[idx * 2];
-                     auto const next = literals[idx * 2 + 1];
-                     auto const rhs  = next == 0 ? lhs : next;
-                     CUDF_EXPECTS(lhs <= rhs,
-                                  "invalid character range in class at " +
-                                    std::to_string(std::distance(_pattern_begin, _expr_ptr)));
-                     return reclass_range{lhs, rhs};
-                   });
+    ranges.insert(ranges.end(), literal_ranges.begin(), literal_ranges.end());
     if (is_ignorecase(_flags)) {
       // add the swapped case ranges for each of the literal ranges
       auto const literal_ranges_end = ranges.size();

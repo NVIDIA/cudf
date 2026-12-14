@@ -29,10 +29,11 @@ void cuda_memcpy_async_impl(
 /**
  * @brief Wrapper around `cudaMemcpyBatchAsync`
  *
- * Uses `cudaMemcpyBatchAsync` on CUDA 13.0+ with `cudaMemcpySrcAccessOrderStream`, which defers
- * reading source buffers until the stream reaches each copy. Source buffers must therefore remain
- * valid until the stream executes the copies; for host memory, the caller must keep them alive
- * until @p stream is synchronized.
+ * Uses `cudaMemcpyBatchAsync` on CUDA 13.0+ non-legacy streams with
+ * `cudaMemcpySrcAccessOrderStream`, which defers reading source buffers until the stream reaches
+ * each copy. Both host endpoints (source and destination buffers) must remain valid and unmodified
+ * until @p stream executes the copies. Copies within a batch must be independent (no overlapping or
+ * dependent copies), as `cudaMemcpyBatchAsync` does not guarantee execution order within a batch.
  *
  * A batch uses `cudaMemcpyFlagPreferOverlapWithCompute` when every copy is 128 KiB or less. If
  * any copy is larger, the batch uses `cudaMemcpyFlagDefault`.
@@ -166,8 +167,11 @@ void cuda_memcpy(host_span<T> dst, device_span<T const> src, cuda::stream_ref st
  * @brief Synchronizes @p stream during exception unwind, logging any failure without throwing.
  *
  * Kept out of line so callers including `cuda_memcpy.hpp` do not pull in `<cudf/logger.hpp>`.
- * On a failed `cudaStreamSynchronize`, clears the secondary CUDA error via `cudaGetLastError()`
- * and logs it via `CUDF_LOG_ERROR` without masking the in-flight exception.
+ * Draining is best-effort: on a failed `cudaStreamSynchronize`, clears the secondary CUDA error via
+ * `cudaGetLastError()` and attempts to log via `CUDF_LOG_ERROR` (swallowing logging failures) so
+ * the in-flight exception is never masked. A failed drain is not proof that pending work completed,
+ * and calling this helper on a stream undergoing CUDA graph capture is invalid (synchronizing can
+ * invalidate capture).
  *
  * @param stream CUDA stream to synchronize during exception unwind
  */
@@ -177,19 +181,25 @@ void drain_stream_on_unwind(cuda::stream_ref stream) noexcept;
  * @brief Run @p work and synchronize @p stream if @p work exits via an exception
  *
  * Wraps async H2D or D2H copies (`cuda_memcpy_async`, `memcpy_async`, or `memcpy_batch_async`) on
- * @p stream together with any subsequent throwing work (allocations, stream forks/joins, kernel
- * launches) up to the normal-path stream synchronization. Omit when `stream.sync()` runs
- * immediately after the copy with no throwing work in between, since `memcpy_batch_async` already
- * drains @p stream before returning an error.
+ * @p stream together with subsequent throwing work up to the normal-path stream synchronization.
+ * Omit when `CUDF_CUDA_TRY(memcpy_batch_async(...))` is immediately followed by `stream.sync()`
+ * with no throwing work in between, provided the sync itself is not expected to unwind with pending
+ * host buffers (since `memcpy_batch_async` already drains @p stream before returning an error).
  *
- * All protected host buffers (pinned or pageable) must be declared *before* calling
- * `sync_on_throw`, because objects declared inside @p work unwind before the catch handler drains
+ * Both host endpoints (source and destination owning buffers, not merely pointer or span views)
+ * must be declared *before* calling `sync_on_throw` and stay valid and unmodified through stream
+ * completion, because objects declared inside @p work unwind before the catch handler drains
  * @p stream.
+ *
+ * `sync_on_throw` only drains @p stream itself: it does not drain unjoined forked child streams or
+ * buffers owned inside inner helpers that unwind before reaching this catch handler.
  *
  * On normal return, this helper adds no synchronization and forwards @p work's return value (if
  * any). If @p work throws, `drain_stream_on_unwind` calls `cudaStreamSynchronize` before rethrowing
- * the original exception; if draining fails, the secondary CUDA error is cleared via
- * `cudaGetLastError()` and logged via `CUDF_LOG_ERROR` so the original exception still propagates.
+ * the original exception. A failed drain preserves the primary exception (clearing the secondary
+ * CUDA error via `cudaGetLastError()`, attempting to log via `CUDF_LOG_ERROR`, and swallowing
+ * logging failures), but is best-effort—not proof of completion—and is invalid on a stream
+ * undergoing CUDA graph capture, where synchronizing can invalidate capture.
  *
  * @tparam Work Invocable callable type
  * @param stream CUDA stream to synchronize if @p work throws

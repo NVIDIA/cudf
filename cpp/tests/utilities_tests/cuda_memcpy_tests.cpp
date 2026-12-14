@@ -26,6 +26,7 @@
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -43,12 +44,18 @@ struct callback_gate {
   std::atomic<bool> done{false};
 };
 
+struct stream_drain_cleanup {
+  cuda::stream_ref stream;
+
+  ~stream_drain_cleanup() noexcept { static_cast<void>(cudaStreamSynchronize(stream.get())); }
+};
+
 struct watchdog_cleanup {
   callback_gate& gate;
-  rmm::cuda_stream& stream;
+  cuda::stream_ref stream;
   std::thread watchdog;
 
-  ~watchdog_cleanup()
+  ~watchdog_cleanup() noexcept
   {
     {
       std::lock_guard<std::mutex> lock{gate.mu};
@@ -57,27 +64,23 @@ struct watchdog_cleanup {
     }
     gate.cv.notify_all();
     if (watchdog.joinable()) { watchdog.join(); }
-    try {
-      stream.synchronize();
-    } catch (...) {
-    }
+    static_cast<void>(cudaStreamSynchronize(stream.get()));
   }
 };
 
-void launch_gated_host_callback(cuda::stream_ref stream_ref, callback_gate& gate)
+cudaError_t launch_gated_host_callback(cuda::stream_ref stream_ref, callback_gate& gate)
 {
-  ASSERT_EQ(cudaLaunchHostFunc(
-              stream_ref.get(),
-              [](void* arg) {
-                auto* gate_ptr = static_cast<callback_gate*>(arg);
-                {
-                  std::unique_lock<std::mutex> lock{gate_ptr->mu};
-                  gate_ptr->cv.wait(lock, [gate_ptr] { return gate_ptr->release; });
-                }
-                gate_ptr->done.store(true, std::memory_order_release);
-              },
-              &gate),
-            cudaSuccess);
+  return cudaLaunchHostFunc(
+    stream_ref.get(),
+    [](void* arg) {
+      auto* gate_ptr = static_cast<callback_gate*>(arg);
+      {
+        std::unique_lock<std::mutex> lock{gate_ptr->mu};
+        gate_ptr->cv.wait(lock, [gate_ptr] { return gate_ptr->release; });
+      }
+      gate_ptr->done.store(true, std::memory_order_release);
+    },
+    &gate);
 }
 
 std::thread start_gate_watchdog(callback_gate& gate)
@@ -174,12 +177,12 @@ TEST_F(CudaMemcpyTest, BatchD2DCopiesMultipleBuffers)
   }
 }
 
-TEST_F(CudaMemcpyTest, BatchUnderThresholdUsesPreferOverlap)
+TEST_F(CudaMemcpyTest, SmallCopyBatchSizeBoundary)
 {
   rmm::cuda_stream stream;
   auto const stream_ref = cuda::stream_ref{stream.value()};
 
-  // Every size is at or below the 128 KiB prefer-overlap threshold (boundary included).
+  // Exercises batch copies at and below the 128 KiB size boundary.
   std::vector<std::size_t> const sizes = {kBlock, 128 * 1'024 - kBlock, 128 * 1'024};
   auto const total = std::accumulate(sizes.begin(), sizes.end(), std::size_t{0});
 
@@ -210,12 +213,12 @@ TEST_F(CudaMemcpyTest, BatchUnderThresholdUsesPreferOverlap)
   EXPECT_EQ(dst_host, src_host);
 }
 
-TEST_F(CudaMemcpyTest, BatchAboveThresholdUsesDefaultFlag)
+TEST_F(CudaMemcpyTest, MixedCopyBatchSizeBoundary)
 {
   rmm::cuda_stream stream;
   auto const stream_ref = cuda::stream_ref{stream.value()};
 
-  // One size above the 128 KiB prefer-overlap threshold flips the batch to cudaMemcpyFlagDefault.
+  // Exercises a mixed-size batch spanning the 128 KiB size boundary.
   std::vector<std::size_t> const sizes = {kBlock, 128 * 1'024 + 1};
   auto const total = std::accumulate(sizes.begin(), sizes.end(), std::size_t{0});
 
@@ -323,11 +326,13 @@ TEST_F(CudaMemcpyTest, BatchErrorOnNonLegacyStreamDrainsPriorWork)
   auto const aligned_addr     = (base_addr + (kRegion - 1)) & ~(kRegion - 1);
   auto* const host_span_start = reinterpret_cast<char*>(aligned_addr);
 
-  if (auto const reg_status = cudaHostRegister(host_span_start, kRegion, cudaHostRegisterDefault);
-      reg_status != cudaSuccess) {
+  auto const reg_status = cudaHostRegister(host_span_start, kRegion, cudaHostRegisterDefault);
+  if (reg_status == cudaErrorNotSupported || reg_status == cudaErrorHostMemoryAlreadyRegistered) {
     static_cast<void>(cudaGetLastError());
     GTEST_SKIP() << "cudaHostRegister unavailable: " << cudaGetErrorString(reg_status);
   }
+  if (reg_status != cudaSuccess) { static_cast<void>(cudaGetLastError()); }
+  ASSERT_CUDA_SUCCEEDED(reg_status);
   struct host_unregister_guard {
     void* ptr;
     ~host_unregister_guard() { static_cast<void>(cudaHostUnregister(ptr)); }
@@ -338,14 +343,14 @@ TEST_F(CudaMemcpyTest, BatchErrorOnNonLegacyStreamDrainsPriorWork)
   rmm::device_buffer dst(2 * kRegion, stream);
 
   std::atomic<bool> prior_done{false};
-  ASSERT_EQ(cudaLaunchHostFunc(
-              stream_ref.get(),
-              [](void* arg) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(30));
-                static_cast<std::atomic<bool>*>(arg)->store(true, std::memory_order_release);
-              },
-              &prior_done),
-            cudaSuccess);
+  stream_drain_cleanup const drain_cleanup{stream_ref};
+  ASSERT_CUDA_SUCCEEDED(cudaLaunchHostFunc(
+    stream_ref.get(),
+    [](void* arg) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      static_cast<std::atomic<bool>*>(arg)->store(true, std::memory_order_release);
+    },
+    &prior_done));
 
   // Non-null pointers with non-zero size pass entry filtering and reach cudaMemcpyBatchAsync on
   // CUDA 13+, where the mixed registered/unregistered host range returns cudaErrorInvalidValue.
@@ -356,8 +361,6 @@ TEST_F(CudaMemcpyTest, BatchErrorOnNonLegacyStreamDrainsPriorWork)
   EXPECT_EQ(status, cudaErrorInvalidValue);
   EXPECT_TRUE(prior_done.load(std::memory_order_acquire));
   EXPECT_EQ(cudaStreamQuery(stream_ref.get()), cudaSuccess);
-  // Ensure prior_done outlives the host callback even if a regression leaves work pending.
-  stream.synchronize();
   static_cast<void>(cudaGetLastError());
 }
 
@@ -417,14 +420,14 @@ TEST_F(CudaMemcpyTest, SyncOnThrowDrainsOnThrow)
   rmm::cuda_stream stream;
   auto const stream_ref = cuda::stream_ref{stream.value()};
   std::atomic<bool> done{false};
-  ASSERT_EQ(cudaLaunchHostFunc(
-              stream_ref.get(),
-              [](void* arg) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(30));
-                static_cast<std::atomic<bool>*>(arg)->store(true, std::memory_order_release);
-              },
-              &done),
-            cudaSuccess);
+  stream_drain_cleanup const drain_cleanup{stream_ref};
+  ASSERT_CUDA_SUCCEEDED(cudaLaunchHostFunc(
+    stream_ref.get(),
+    [](void* arg) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      static_cast<std::atomic<bool>*>(arg)->store(true, std::memory_order_release);
+    },
+    &done));
 
   bool drained_before_buffer_dtor = false;
   bool caught                     = false;
@@ -450,11 +453,10 @@ TEST_F(CudaMemcpyTest, SyncOnThrowIsNoOpOnNormalExit)
   rmm::cuda_stream stream;
   auto const stream_ref = cuda::stream_ref{stream.value()};
   callback_gate gate;
-  launch_gated_host_callback(stream_ref, gate);
-
-  // Break a deadlock if sync_on_throw erroneously synchronizes on normal exit, without letting a
-  // scheduling pause before the assertion expire the callback.
-  watchdog_cleanup cleanup{gate, stream, start_gate_watchdog(gate)};
+  // Arm release/drain cleanup before enqueuing so thread-creation failure leaves nothing queued
+  // and any exit after enqueue drains before `gate` is destroyed.
+  watchdog_cleanup cleanup{gate, stream_ref, start_gate_watchdog(gate)};
+  ASSERT_CUDA_SUCCEEDED(launch_gated_host_callback(stream_ref, gate));
 
   cudf::detail::sync_on_throw(stream_ref, [] {});
   {
@@ -481,8 +483,8 @@ TEST_F(CudaMemcpyTest, SyncOnThrowReturnsValueWithoutSync)
   rmm::cuda_stream stream;
   auto const stream_ref = cuda::stream_ref{stream.value()};
   callback_gate gate;
-  launch_gated_host_callback(stream_ref, gate);
-  watchdog_cleanup cleanup{gate, stream, start_gate_watchdog(gate)};
+  watchdog_cleanup cleanup{gate, stream_ref, start_gate_watchdog(gate)};
+  ASSERT_CUDA_SUCCEEDED(launch_gated_host_callback(stream_ref, gate));
 
   auto const ptr =
     cudf::detail::sync_on_throw(stream_ref, [] { return std::make_unique<int>(42); });
@@ -516,8 +518,8 @@ TEST_F(CudaMemcpyTest, SyncOnThrowIsNoOpDuringOuterUnwind)
   rmm::cuda_stream stream;
   auto const stream_ref = cuda::stream_ref{stream.value()};
   callback_gate gate;
-  launch_gated_host_callback(stream_ref, gate);
-  watchdog_cleanup cleanup{gate, stream, start_gate_watchdog(gate)};
+  watchdog_cleanup cleanup{gate, stream_ref, start_gate_watchdog(gate)};
+  ASSERT_CUDA_SUCCEEDED(launch_gated_host_callback(stream_ref, gate));
 
   bool inner_ran    = false;
   bool outer_caught = false;
@@ -561,13 +563,14 @@ TEST_F(CudaMemcpyTest, SyncOnThrowIsNoOpDuringOuterUnwind)
   EXPECT_TRUE(gate.done.load(std::memory_order_acquire));
 }
 
-// Kept separate from SyncOnThrowIsNoOpDuringOuterUnwind because CUDA serializes
-// cudaLaunchHostFunc callbacks across streams on one host thread.
+// Kept separate from SyncOnThrowIsNoOpDuringOuterUnwind because CUDA may serialize
+// cudaLaunchHostFunc callbacks across independent streams.
 TEST_F(CudaMemcpyTest, SyncOnThrowDrainsOnNestedThrow)
 {
   rmm::cuda_stream stream;
   auto const stream_ref = cuda::stream_ref{stream.value()};
   std::atomic<bool> done{false};
+  stream_drain_cleanup const drain_cleanup{stream_ref};
 
   bool inner_caught = false;
   bool outer_caught = false;
@@ -579,14 +582,13 @@ TEST_F(CudaMemcpyTest, SyncOnThrowDrainsOnNestedThrow)
 
     ~unwind_probe()
     {
-      EXPECT_EQ(cudaLaunchHostFunc(
-                  stream_ref.get(),
-                  [](void* arg) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(30));
-                    static_cast<std::atomic<bool>*>(arg)->store(true, std::memory_order_release);
-                  },
-                  &done_ref),
-                cudaSuccess);
+      EXPECT_CUDA_SUCCEEDED(cudaLaunchHostFunc(
+        stream_ref.get(),
+        [](void* arg) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(30));
+          static_cast<std::atomic<bool>*>(arg)->store(true, std::memory_order_release);
+        },
+        &done_ref));
       try {
         cudf::detail::sync_on_throw(stream_ref, [] { throw std::runtime_error("nested unwind"); });
       } catch (std::runtime_error const&) {
@@ -606,4 +608,53 @@ TEST_F(CudaMemcpyTest, SyncOnThrowDrainsOnNestedThrow)
   EXPECT_TRUE(outer_caught);
   EXPECT_TRUE(inner_caught);
   EXPECT_EQ(cudaStreamQuery(stream_ref.get()), cudaSuccess);
+}
+
+TEST_F(CudaMemcpyTest, SyncOnThrowPreservesPrimaryExceptionWhenDrainFails)
+{
+  rmm::cuda_stream stream;
+  auto const stream_ref = cuda::stream_ref{stream.value()};
+
+  struct capture_cleanup {
+    cuda::stream_ref stream;
+    bool active{false};
+
+    ~capture_cleanup() noexcept
+    {
+      if (active) {
+        cudaGraph_t graph = nullptr;
+        static_cast<void>(cudaStreamEndCapture(stream.get(), &graph));
+        if (graph != nullptr) { static_cast<void>(cudaGraphDestroy(graph)); }
+        static_cast<void>(cudaGetLastError());
+      }
+    }
+  } cleanup{stream_ref, false};
+
+  ASSERT_CUDA_SUCCEEDED(cudaStreamBeginCapture(stream_ref.get(), cudaStreamCaptureModeThreadLocal));
+  cleanup.active = true;
+
+  // Synchronizing a capturing stream fails and invalidates capture without poisoning the CUDA
+  // context. sync_on_throw must swallow the drain error and propagate the primary exception.
+  bool caught_primary = false;
+  try {
+    cudf::detail::sync_on_throw(stream_ref,
+                                [] { throw std::runtime_error("primary unwind error"); });
+  } catch (std::runtime_error const& e) {
+    caught_primary = std::string_view{e.what()} == "primary unwind error";
+  }
+  EXPECT_TRUE(caught_primary);
+
+  cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+  ASSERT_CUDA_SUCCEEDED(cudaStreamIsCapturing(stream_ref.get(), &capture_status));
+  EXPECT_EQ(capture_status, cudaStreamCaptureStatusInvalidated);
+
+  cudaGraph_t graph     = nullptr;
+  auto const end_status = cudaStreamEndCapture(stream_ref.get(), &graph);
+  cleanup.active        = false;
+  EXPECT_NE(end_status, cudaSuccess);
+  EXPECT_EQ(graph, nullptr);
+  if (graph != nullptr) { static_cast<void>(cudaGraphDestroy(graph)); }
+  static_cast<void>(cudaGetLastError());
+
+  ASSERT_CUDA_SUCCEEDED(cudaStreamSynchronize(stream_ref.get()));
 }

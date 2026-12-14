@@ -350,7 +350,6 @@ class UnaryFunction(Expr):
             "as_struct",
             "clip",
             "fill_null",
-            "fill_null_with_strategy",
             "hash",
             "mask_nans",
             "reinterpret",
@@ -371,7 +370,10 @@ class UnaryFunction(Expr):
         self.name = name
         self.options = options
         self.children = children
-        self.is_pointwise = self.name in UnaryFunction._pointwise_fns
+        self.is_pointwise = self.name in UnaryFunction._pointwise_fns or (
+            self.name == "fill_null_with_strategy"
+            and (self.options[0] in {"zero", "one"} or self.options[1] == 0)
+        )
 
         if self.name not in UnaryFunction._supported_fns:
             raise NotImplementedError(f"Unary function {name=}")  # pragma: no cover
@@ -815,7 +817,7 @@ class UnaryFunction(Expr):
             column = self.children[0].evaluate(df, context=context)
             obj = column.obj
             if column.dtype != self.dtype:
-                obj = plc.unary.bit_cast(obj, self.dtype.plc_type, stream=df.stream)
+                obj = plc.unary.bit_cast(obj, self.dtype.plc_type)
             return Column(
                 obj,
                 dtype=self.dtype,
@@ -1607,15 +1609,26 @@ class UnaryFunction(Expr):
             )
         elif self.name == "fill_null":
             column = self.children[0].evaluate(df, context=context)
-            if column.null_count == 0:
-                return column
             fill_value = self.children[1]
+            if column.null_count == 0 and (
+                column.size != 1 or isinstance(fill_value, Literal)
+            ):
+                return column
             if isinstance(fill_value, Literal):
                 arg = plc.Scalar.from_py(
                     fill_value.value, fill_value.dtype.plc_type, stream=df.stream
                 )
             else:
                 evaluated = fill_value.evaluate(df, context=context)
+                if column.size == 1:
+                    if column.null_count == 0:
+                        (column,) = broadcast(
+                            column, target_length=evaluated.size, stream=df.stream
+                        )
+                        return column
+                    return Column(evaluated.obj, dtype=self.dtype).sorted_like(
+                        evaluated
+                    )
                 arg = (
                     evaluated.obj_scalar(stream=df.stream)
                     if evaluated.is_scalar
@@ -1713,6 +1726,7 @@ class UnaryFunction(Expr):
                 target_length=max(non_unit_sizes) if non_unit_sizes else None,
                 stream=df.stream,
             )
+            # libcudf ignores a struct child's own offset, so copy sliced children.
             return Column(
                 plc.Column(
                     data_type=self.dtype.plc_type,
@@ -1721,7 +1735,10 @@ class UnaryFunction(Expr):
                     mask=None,
                     null_count=0,
                     offset=0,
-                    children=[c.obj for c in broadcasted],
+                    children=[
+                        c.obj.copy(stream=df.stream) if c.obj.offset() != 0 else c.obj
+                        for c in broadcasted
+                    ],
                 ),
                 dtype=self.dtype,
             )

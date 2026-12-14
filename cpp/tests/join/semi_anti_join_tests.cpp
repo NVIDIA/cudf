@@ -358,6 +358,62 @@ TEST_P(SemiAntiJoinTest, AntiJoinWithStructsAndNullsOnOneSide)
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*expected, *result);
 }
 
+TEST_P(SemiAntiJoinTest, SlicedAndNestedKeysNullsNotEqual)
+{
+  using cudf::test::iterators::null_at;
+  using cudf::test::iterators::nulls_at;
+  auto const implementation = GetParam();
+  auto constexpr null{0};
+
+  // Joins on column 0 and compares column 1, the ids of the left rows that are kept
+  auto const check = [&](cudf::table_view const& left,
+                         cudf::table_view const& right,
+                         column_wrapper<int32_t> const& semi_ids,
+                         column_wrapper<int32_t> const& anti_ids) {
+    auto const semi =
+      left_semi_join(left, right, {0}, {0}, cudf::null_equality::UNEQUAL, implementation);
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(cudf::table_view{{semi_ids}},
+                                       *cudf::sort(semi->select({1})));
+    auto const anti =
+      left_anti_join(left, right, {0}, {0}, cudf::null_equality::UNEQUAL, implementation);
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(cudf::table_view{{anti_ids}},
+                                       *cudf::sort(anti->select({1})));
+  };
+
+  // Rows [1, 5) are joined: left keys {0, 1, null, 3} and right keys {null, 0, 3, null}
+  auto const left_keys  = [] { return column_wrapper<int32_t>{{9, 0, 1, null, 3}, null_at(3)}; };
+  auto const right_keys = [] {
+    return column_wrapper<int32_t>{{9, null, 0, 3, null}, nulls_at({1, 4})};
+  };
+  auto const sliced = [](cudf::table_view const& input) {
+    return cudf::slice(input, {1, 5}).front();
+  };
+  column_wrapper<int32_t> ids{0, 1, 2, 3, 4};
+
+  {
+    auto left  = left_keys();
+    auto right = right_keys();
+    check(sliced(cudf::table_view{{left, ids}}), sliced(cudf::table_view{{right}}), {1, 4}, {2, 3});
+  }
+
+  // The only nulls are in the struct field
+  {
+    auto left_field  = left_keys();
+    auto right_field = right_keys();
+    cudf::test::structs_column_wrapper left{{left_field}};
+    cudf::test::structs_column_wrapper right{{right_field}};
+    check(sliced(cudf::table_view{{left, ids}}), sliced(cudf::table_view{{right}}), {1, 4}, {2, 3});
+  }
+
+  // The only nulls are in the list elements
+  {
+    cudf::test::lists_column_wrapper<int32_t> left{{{1, null}, null_at(1)}, {}, {3}};
+    cudf::test::lists_column_wrapper<int32_t> right{{{1, null}, null_at(1)}, {}, {3}};
+    column_wrapper<int32_t> list_ids{0, 1, 2};
+    check(cudf::table_view{{left, list_ids}}, cudf::table_view{{right}}, {1, 2}, {0});
+  }
+}
+
 TEST_P(SemiAntiJoinTest, AntiJoinEmptyTables)
 {
   auto const implementation = GetParam();

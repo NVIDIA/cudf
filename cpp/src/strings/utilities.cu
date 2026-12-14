@@ -18,8 +18,7 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
-
+#include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/stream>
 #include <thrust/transform.h>
@@ -213,14 +212,11 @@ std::pair<int64_t, int64_t> get_first_and_last_offset(cudf::strings_column_view 
 
 }  // namespace detail
 
-rmm::device_uvector<string_view> create_string_vector_from_column(
+cuda::device_buffer<string_view> create_string_vector_from_column(
   cudf::strings_column_view const strings, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  auto strings_vector =
-    rmm::device_uvector<string_view>(strings.size(), stream, mr.get_output_mr());
-  detail::populate_string_views(strings, strings_vector, stream, mr);
-  return strings_vector;
+  return detail::create_string_vector_from_column(strings, stream, mr);
 }
 
 int64_t get_offset64_threshold() { return detail::get_offset64_threshold(); }

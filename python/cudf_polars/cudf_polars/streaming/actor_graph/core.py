@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any
 
 from rapidsmpf.streaming.core.leaf_actor import pull_from_channel
 
-from cudf_polars.dsl.ir import IR
 from cudf_polars.dsl.traversal import (
     CachingVisitor,
     collect_refcount,
@@ -39,7 +38,7 @@ if TYPE_CHECKING:
     from rapidsmpf.streaming.core.leaf_actor import DeferredMessages
 
     import cudf_polars.quent._context
-    from cudf_polars.dsl.ir import IRExecutionContext
+    from cudf_polars.dsl.ir import IR, IRExecutionContext
     from cudf_polars.streaming.actor_graph.dispatch import (
         GenState,
         SubNetGenerator,

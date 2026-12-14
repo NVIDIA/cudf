@@ -67,9 +67,9 @@ std::unique_ptr<cudf::column> compute_row_index_column(
   cuda::stream_ref stream,
   cudf::memory_resources mr)
 {
-  auto const num_row_groups = static_cast<size_type>(row_group_num_rows.size());
-
   if (row_group_offsets.empty()) {
+    if (num_rows == 0) { return cudf::make_empty_column(cudf::type_id::UINT64); }
+
     auto row_indices =
       cuda::device_buffer<size_t>(stream, mr.get_output_mr(), num_rows, cuda::no_init);
     auto row_indices_iter = row_indices.begin();
@@ -85,15 +85,42 @@ std::unique_ptr<cudf::column> compute_row_index_column(
       0);
   }
 
-  auto row_group_span_offsets =
-    cudf::detail::make_host_vector<size_type>(num_row_groups + 1, stream);
-  row_group_span_offsets[0] = 0;
-  std::inclusive_scan(
-    row_group_num_rows.begin(), row_group_num_rows.end(), row_group_span_offsets.begin() + 1);
+  size_t total_rows               = 0;
+  size_t num_non_empty_row_groups = 0;
+  for (auto const count : row_group_num_rows) {
+    CUDF_EXPECTS(count >= 0, "Encountered a negative row group row count");
+    total_rows += count;
+    if (count > 0) { ++num_non_empty_row_groups; }
+  }
 
-  CUDF_EXPECTS(row_group_span_offsets.back() == num_rows,
+  CUDF_EXPECTS(std::cmp_equal(total_rows, num_rows),
                "Encountered a mismatch in the number of rows in the row index column and the "
                "number of rows in the row group(s)");
+  if (num_rows == 0) { return cudf::make_empty_column(cudf::type_id::UINT64); }
+
+  auto row_group_span_offsets =
+    cudf::detail::make_host_vector<size_type>(num_non_empty_row_groups, stream);
+  std::vector<size_t> non_empty_offsets;
+  auto const has_empty_row_groups = num_non_empty_row_groups != row_group_offsets.size();
+  if (not has_empty_row_groups) {
+    std::exclusive_scan(row_group_num_rows.begin(),
+                        row_group_num_rows.end(),
+                        row_group_span_offsets.begin(),
+                        size_type{0});
+  } else {
+    non_empty_offsets.reserve(num_non_empty_row_groups);
+    size_type span_offset = 0;
+    for (size_t idx = 0; idx < row_group_num_rows.size(); ++idx) {
+      auto const count = row_group_num_rows[idx];
+      if (count > 0) {
+        row_group_span_offsets[non_empty_offsets.size()] = span_offset;
+        non_empty_offsets.push_back(row_group_offsets[idx]);
+        span_offset += count;
+      }
+    }
+  }
+  auto const active_offsets =
+    has_empty_row_groups ? cudf::host_span<size_t const>{non_empty_offsets} : row_group_offsets;
 
   auto row_indices =
     cuda::device_buffer<size_t>(stream, mr.get_output_mr(), num_rows, cuda::no_init);
@@ -107,7 +134,7 @@ std::unique_ptr<cudf::column> compute_row_index_column(
     cudf::detail::exec_policy_nosync(stream, mr), row_group_keys.begin(), row_group_keys.end(), 0);
 
   auto d_row_group_offsets =
-    cudf::detail::make_device_buffer_async(row_group_offsets, stream, mr.as_temporary());
+    cudf::detail::make_device_buffer_async(active_offsets, stream, mr.as_temporary());
   auto d_row_group_span_offsets =
     cudf::detail::make_device_buffer_async(row_group_span_offsets, stream, mr.as_temporary());
   auto in_iter =
@@ -115,7 +142,7 @@ std::unique_ptr<cudf::column> compute_row_index_column(
   auto out_iter = cuda::make_zip_iterator(row_indices_iter, row_group_keys.begin());
   thrust::scatter(cudf::detail::exec_policy_nosync(stream, mr),
                   in_iter,
-                  in_iter + num_row_groups,
+                  in_iter + num_non_empty_row_groups,
                   d_row_group_span_offsets.begin(),
                   out_iter);
 
@@ -161,9 +188,12 @@ std::unique_ptr<cudf::column> compute_partial_row_index_column(
       not(row_group_offsets.empty() or row_group_num_rows.empty()),
       "Unable to compute the row index column from the specified row group offsets and counts");
 
+    CUDF_EXPECTS(row_group_num_rows.front() >= 0, "Encountered a negative row group row count");
     auto const row_count = std::min<size_type>(num_rows - rows_filled, row_group_num_rows.front());
-    row_counts.emplace_back(row_count);
-    row_offsets.emplace_back(row_group_offsets.front());
+    if (row_count > 0) {
+      row_counts.emplace_back(row_count);
+      row_offsets.emplace_back(row_group_offsets.front());
+    }
 
     if (std::cmp_less(row_count, row_group_num_rows.front())) {
       row_group_offsets.front()  = row_group_offsets.front() + row_count;

@@ -3,9 +3,6 @@ name: Build packages
 on:
   workflow_call:
     inputs:
-      cpm-pilot:
-        type: string
-        default: ""
       package-format:
         required: true
         type: string
@@ -70,8 +67,6 @@ jobs:
       matrix: ${{ fromJSON(needs.compute-matrix.outputs.matrix) }}
     runs-on: linux-${{ matrix.ARCH }}-${{ inputs.node_type }}
     env:
-      # Enable each format independently after measuring restore cost in CI.
-      CPM_CACHE_ENABLED: ${{ inputs.cpm-pilot == 'cold' || inputs.cpm-pilot == 'warm' || (inputs.cpm-pilot == '' && !inputs.pure-package && (inputs.package-format == 'conda' && vars.CUDF_CPM_CACHE_CONDA == 'true' || inputs.package-format == 'wheel' && vars.CUDF_CPM_CACHE_WHEEL == 'true')) }}
       CPM_CACHE_DIR: /tmp/cudf-cpm-source-cache
       GH_TOKEN: ${{ github.token }}
       RAPIDS_ARTIFACTS_DIR: ${{ github.workspace }}/artifacts
@@ -119,13 +114,12 @@ jobs:
           log-file: ${{ env.RAPIDS_ARTIFACTS_DIR }}/sccache.log
       - name: Restore CPM source cache
         id: cpm-cache-restore
-        if: env.CPM_CACHE_ENABLED == 'true' && (inputs.cpm-pilot != 'cold' || matrix.ARCH == 'amd64')
+        if: inputs.pure-package == false
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ env.CPM_CACHE_DIR }}
-          fail-on-cache-miss: ${{ inputs.cpm-pilot == 'warm' }}
           # A changed dependency declaration gets a fresh entry with no stale fallback.
-          key: ${{ inputs.cpm-pilot != '' && format('cpm-pilot-v1-{0}-{1}-{2}', github.run_id, github.run_attempt, inputs.package-format) || format('cpm-source-v1-linux-{0}-{1}', inputs.package-format, hashFiles('VERSION', 'RAPIDS_BRANCH', 'dependencies.yaml', '**/CMakeLists.txt', '**/*.cmake', '**/*.patch', 'cpp/cmake/thirdparty/patches/**', '**/pyproject.toml', 'conda/recipes/**/*.yaml', 'build.sh', 'ci/build_*.sh', '.github/workflows/package-build.yaml')) }}
+          key: cpm-source-v1-linux-${{ inputs.package-format }}-${{ hashFiles('VERSION', 'RAPIDS_BRANCH', 'dependencies.yaml', '**/CMakeLists.txt', '**/*.cmake', '**/*.patch', 'cpp/cmake/thirdparty/patches/**', '**/pyproject.toml', 'conda/recipes/**/*.yaml', 'build.sh', 'ci/build_*.sh', '.github/workflows/package-build.yaml') }}
       - name: Restore Cython cache
         id: cython-cache-restore
         if: inputs.package-format == 'wheel' && inputs.pure-package == false
@@ -139,11 +133,12 @@ jobs:
         id: build-packages
         run: |
           ulimit -n "$(ulimit -Hn)"
-          if [[ "${CPM_CACHE_ENABLED}" == true ]]; then
+          if [[ "${INPUTS_PURE_PACKAGE}" == false ]]; then
             export CPM_SOURCE_CACHE="${CPM_CACHE_DIR}"
           fi
           source "${INPUTS_SCRIPT}"
         env:
+          INPUTS_PURE_PACKAGE: ${{ inputs.pure-package }}
           INPUTS_SCRIPT: ${{ inputs.script || format('ci/build_{0}{1}.sh', inputs.package-format, inputs.pure-package && '_noarch' || '') }}
           # Match the shared Conda jobs until sharded repodata is reliable in CI.
           CONDA_PLUGINS_USE_SHARDED_REPODATA: false
@@ -161,7 +156,7 @@ jobs:
       # wheels use one artifact per distribution, with libcudf/cudf sharing slots.
       - name: Upload C++ Conda channel or libcudf wheel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.cpm-pilot == '' && inputs.pure-package == false
+        if: inputs.pure-package == false
         with:
           if-no-files-found: error
           compression-level: 0
@@ -169,7 +164,7 @@ jobs:
           path: ${{ steps.build-packages.outputs.libcudf_output_dir }}
       - name: Upload libcudf-streaming wheel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.cpm-pilot == '' && inputs.package-format == 'wheel' && inputs.pure-package == false
+        if: inputs.package-format == 'wheel' && inputs.pure-package == false
         with:
           if-no-files-found: error
           compression-level: 0
@@ -177,7 +172,7 @@ jobs:
           path: ${{ steps.build-packages.outputs.libcudf_streaming_output_dir }}
       - name: Upload pylibcudf wheel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.cpm-pilot == '' && inputs.package-format == 'wheel' && inputs.pure-package == false
+        if: inputs.package-format == 'wheel' && inputs.pure-package == false
         with:
           if-no-files-found: error
           compression-level: 0
@@ -185,7 +180,7 @@ jobs:
           path: ${{ steps.build-packages.outputs.pylibcudf_output_dir }}
       - name: Upload Python Conda channel or cudf wheel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.cpm-pilot == '' && (inputs.package-format == 'conda' || inputs.pure-package)
+        if: inputs.package-format == 'conda' || inputs.pure-package
         with:
           if-no-files-found: error
           compression-level: 0
@@ -193,7 +188,7 @@ jobs:
           path: ${{ steps.build-packages.outputs.cudf_output_dir }}
       - name: Upload cudf-streaming wheel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.cpm-pilot == '' && inputs.package-format == 'wheel' && inputs.pure-package == false
+        if: inputs.package-format == 'wheel' && inputs.pure-package == false
         with:
           if-no-files-found: error
           compression-level: 0
@@ -201,7 +196,7 @@ jobs:
           path: ${{ steps.build-packages.outputs.cudf_streaming_output_dir }}
       - name: Upload dask-cudf wheel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.cpm-pilot == '' && inputs.package-format == 'wheel' && inputs.pure-package
+        if: inputs.package-format == 'wheel' && inputs.pure-package
         with:
           if-no-files-found: error
           compression-level: 0
@@ -209,25 +204,19 @@ jobs:
           path: ${{ steps.build-packages.outputs.dask_cudf_output_dir }}
       - name: Upload cudf-polars wheel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.cpm-pilot == '' && inputs.package-format == 'wheel' && inputs.pure-package
+        if: inputs.package-format == 'wheel' && inputs.pure-package
         with:
           if-no-files-found: error
           compression-level: 0
           name: ${{ steps.build-packages.outputs.cudf_polars_artifact_name }}
           path: ${{ steps.build-packages.outputs.cudf_polars_output_dir }}
-      - name: Inventory CPM source cache
-        if: inputs.cpm-pilot == 'cold' || inputs.cpm-pilot == 'warm'
-        run: |
-          test -d "${CPM_CACHE_DIR}"
-          du -sb "${CPM_CACHE_DIR}"
-          find "${CPM_CACHE_DIR}" -mindepth 2 -maxdepth 2 -type d -printf '%P\n' | sort
       - name: Save CPM source cache
         # One full build per format seeds main's cache. PRs, including runtime-only
         # Conda builds, may restore it but never publish partial entries.
         if: >-
-          env.CPM_CACHE_ENABLED == 'true' &&
-          (inputs.cpm-pilot == 'cold' && startsWith(github.ref, 'refs/heads/pull-request/') && matrix.ARCH == 'amd64' ||
-           inputs.cpm-pilot == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' && strategy.job-index == 0) &&
+          inputs.pure-package == false &&
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          strategy.job-index == 0 &&
           steps.cpm-cache-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -236,6 +225,5 @@ jobs:
       - name: Upload build logs and diagnostics
         env:
           INPUTS_PACKAGE_FORMAT: ${{ inputs.package-format }}
-          CPM_PILOT: ${{ inputs.cpm-pilot }}
         if: ${{ !cancelled() }}
-        run: rapids-upload-artifacts-dir "${CPM_PILOT:+cpm-${CPM_PILOT}_}${INPUTS_PACKAGE_FORMAT}_cuda${RAPIDS_CUDA_VERSION%%.*}_$(arch)_py${RAPIDS_PY_VERSION//.}"
+        run: rapids-upload-artifacts-dir "${INPUTS_PACKAGE_FORMAT}_cuda${RAPIDS_CUDA_VERSION%%.*}_$(arch)_py${RAPIDS_PY_VERSION//.}"

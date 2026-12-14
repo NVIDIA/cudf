@@ -7,22 +7,8 @@ set -euo pipefail
 # Support invoking this script outside the repository root.
 cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")"/../
 
-source rapids-datetime-string
-
-# shellcheck source=ci/build_python_common.sh
-source ./ci/build_python_common.sh
-
-rapids-print-env
-
-rapids-generate-version > ./VERSION
-
-rapids-logger "Begin py build"
-
-RAPIDS_PACKAGE_VERSION=$(head -1 ./VERSION)
-export RAPIDS_PACKAGE_VERSION
-
-# populates `RATTLER_CHANNELS` array and `RATTLER_ARGS` array
-source rapids-rattler-channel-string
+# shellcheck source=ci/build_conda_common.sh
+source ./ci/build_conda_common.sh
 
 # The package is abi3 and has no CUDA dependency, so it is built once per architecture
 # (see the matrix_filter in the calling workflows).

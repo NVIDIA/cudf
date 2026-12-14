@@ -389,8 +389,15 @@ template <typename Base = aggregation>
 std::unique_ptr<Base> make_nth_element_aggregation(
   size_type n, null_policy null_handling = null_policy::INCLUDE);
 
-/// Factory to create a ROW_NUMBER aggregation
-/// @return A ROW_NUMBER aggregation object
+/**
+ * @brief Factory to create a ROW_NUMBER aggregation
+ *
+ * `ROW_NUMBER` returns the 1-based position of the current row within its
+ * rolling window, or null if the window has fewer than `min_periods` rows or
+ * does not contain the current row.
+ *
+ * @return A ROW_NUMBER aggregation object
+ */
 template <typename Base = aggregation>
 std::unique_ptr<Base> make_row_number_aggregation();
 

@@ -1904,6 +1904,14 @@ TEST_F(RollingCurrentRowWindowBoundsTest, RowNumberRequiresCurrentRowInWindow)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
     *cudf::rolling_window(input, -1, -1, 0, *row_number),
     cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 0, 0, 0}, all_nulls()));
+
+  // Non-empty scalar frames excluding the current row: [max(0, i - 2), i).
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *cudf::rolling_window(input, 3, -1, 1, *row_number),
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 0, 0, 0}, all_nulls()));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *cudf::grouped_rolling_window(cudf::table_view{}, input, 3, -1, 1, *row_number),
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 0, 0, 0}, all_nulls()));
 }
 
 CUDF_TEST_PROGRAM_MAIN()

@@ -7,6 +7,8 @@ package ai.rapids.cudf;
 
 import java.io.File;
 
+import static ai.rapids.cudf.References.reachabilityFence;
+
 /** A chunked Parquet writer that can return its footer metadata when closed. */
 public final class ParquetTableWriter extends TableWriter {
   static {
@@ -29,6 +31,7 @@ public final class ParquetTableWriter extends TableWriter {
         options.getMaxDictionarySize(),
         options.getDictionaryPolicy().nativeId,
         options.getStatisticsFrequency().nativeId,
+        options.getStatisticsTruncateLength(),
         options.getFlatIsTimeTypeInt96(),
         options.getFlatPrecision(),
         options.getFlatIsMap(),
@@ -54,6 +57,7 @@ public final class ParquetTableWriter extends TableWriter {
         options.getMaxDictionarySize(),
         options.getDictionaryPolicy().nativeId,
         options.getStatisticsFrequency().nativeId,
+        options.getStatisticsTruncateLength(),
         options.getFlatIsTimeTypeInt96(),
         options.getFlatPrecision(),
         options.getFlatIsMap(),
@@ -68,7 +72,11 @@ public final class ParquetTableWriter extends TableWriter {
   @Override
   public void write(Table table) {
     TableWriter.rejectDictionaryColumns(table, "Parquet");
-    write(table.getNativeView(), table.getDeviceMemorySize());
+    try {
+      write(table.getNativeView(), table.getDeviceMemorySize());
+    } finally {
+      reachabilityFence(table);
+    }
   }
 
   // Used by Table.writeColumnViewsToParquet, which only has a native table-view handle.
@@ -154,6 +162,7 @@ public final class ParquetTableWriter extends TableWriter {
                                                     long maxDictionarySize,
                                                     int dictionaryPolicy,
                                                     int statsFreq,
+                                                    int statisticsTruncateLength,
                                                     boolean[] isInt96,
                                                     int[] precisions,
                                                     boolean[] isMapValues,
@@ -174,6 +183,7 @@ public final class ParquetTableWriter extends TableWriter {
                                                       long maxDictionarySize,
                                                       int dictionaryPolicy,
                                                       int statsFreq,
+                                                      int statisticsTruncateLength,
                                                       boolean[] isInt96,
                                                       int[] precisions,
                                                       boolean[] isMapValues,

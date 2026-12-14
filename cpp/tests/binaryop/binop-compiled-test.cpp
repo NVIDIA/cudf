@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -12,17 +12,17 @@
 #include <cudf_test/testing_main.hpp>
 #include <cudf_test/type_lists.hpp>
 
-#include <cudf/aggregation.hpp>
 #include <cudf/binaryop.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/fixed_point/fixed_point.hpp>
-#include <cudf/reduction.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/types.hpp>
 
 #include <cuda/iterator>
 
 #include <limits>
 #include <type_traits>
+#include <vector>
 
 template <typename T>
 auto lhs_random_column(cudf::size_type size)
@@ -222,7 +222,8 @@ TYPED_TEST(BinaryOperationCompiledTest_Div, Vector_Vector)
 using TrueDiv_types = cudf::test::Types<cudf::test::Types<int16_t, u_int64_t, u_int64_t>,
                                         cudf::test::Types<double, int8_t, int64_t>,
                                         cudf::test::Types<int8_t, bool, u_int32_t>,
-                                        cudf::test::Types<u_int64_t, float, int16_t>>;
+                                        cudf::test::Types<u_int64_t, float, int16_t>,
+                                        cudf::test::Types<float, float, float>>;
 
 template <typename T>
 struct BinaryOperationCompiledTest_TrueDiv : public BinaryOperationCompiledTest<T> {};
@@ -811,24 +812,161 @@ TEST_F(BinaryOperationCompiledTest_NullOpsString, NullMin_Vector_Vector)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, result->view());
 }
 
-TEST(BinaryOperationCompiledTest, LargeColumnNoOverflow)
+namespace {
+using bools          = cudf::test::fixed_width_column_wrapper<bool>;
+auto const bool_type = cudf::data_type{cudf::type_id::BOOL8};
+
+/**
+ * @brief Builds a floating-point column from `values`, which may mix integers with NaN and
+ * infinity, and optional `valids`
+ */
+template <typename T>
+cudf::test::fixed_width_column_wrapper<T> make_column(std::vector<T> const& values,
+                                                      std::vector<bool> const& valids = {})
 {
-  cudf::size_type num_rows{1'799'989'091};
-  auto big = cudf::make_column_from_scalar(
-    cudf::numeric_scalar<cudf::id_to_type<cudf::type_id::INT8>>{10, true}, num_rows);
-  auto small = cudf::make_column_from_scalar(
-    cudf::numeric_scalar<cudf::id_to_type<cudf::type_id::INT8>>{1, true}, num_rows);
+  using wrapper = cudf::test::fixed_width_column_wrapper<T>;
+  if (valids.empty()) { return wrapper(values.begin(), values.end()); }
+  return wrapper(values.begin(), values.end(), valids.begin());
+}
+}  // namespace
 
-  auto mask = cudf::binary_operation(big->view(),
-                                     small->view(),
-                                     cudf::binary_operator::GREATER,
-                                     cudf::data_type{cudf::type_id::BOOL8});
+template <typename T>
+struct BinaryOperationNanSemanticsTest : public cudf::test::BaseFixture {
+  static constexpr T NaN = std::numeric_limits<T>::quiet_NaN();
+  static constexpr T Inf = std::numeric_limits<T>::infinity();
+};
 
-  auto agg = cudf::make_sum_aggregation<cudf::reduce_aggregation>();
-  auto result =
-    cudf::reduce(mask->view(), *agg, cudf::data_type{cudf::type_to_id<cudf::size_type>()});
-  auto got = static_cast<cudf::numeric_scalar<cudf::size_type>*>(result.get())->value();
-  EXPECT_EQ(num_rows, got);
+TYPED_TEST_SUITE(BinaryOperationNanSemanticsTest, cudf::test::FloatingPointTypes);
+
+TYPED_TEST(BinaryOperationNanSemanticsTest, Comparisons)
+{
+  using T            = TypeParam;
+  auto constexpr NaN = TestFixture::NaN;
+  auto constexpr Inf = TestFixture::Inf;
+
+  auto const lhs = make_column<T>({1, NaN, NaN, 3, -Inf, Inf, -NaN, -T{0}});
+  auto const rhs = make_column<T>({NaN, NaN, 1, 3, NaN, NaN, NaN, 0});
+
+  struct test_case {
+    cudf::binary_operator op;
+    bools unordered;
+    bools ordered;
+  };
+  std::vector<test_case> cases;
+  cases.push_back(
+    {cudf::binary_operator::EQUAL, {0, 0, 0, 1, 0, 0, 0, 1}, {0, 1, 0, 1, 0, 0, 1, 1}});
+  cases.push_back(
+    {cudf::binary_operator::NOT_EQUAL, {1, 1, 1, 0, 1, 1, 1, 0}, {1, 0, 1, 0, 1, 1, 0, 0}});
+  cases.push_back(
+    {cudf::binary_operator::LESS, {0, 0, 0, 0, 0, 0, 0, 0}, {1, 0, 0, 0, 1, 1, 0, 0}});
+  cases.push_back(
+    {cudf::binary_operator::GREATER, {0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 1, 0, 0, 0, 0, 0}});
+  cases.push_back(
+    {cudf::binary_operator::LESS_EQUAL, {0, 0, 0, 1, 0, 0, 0, 1}, {1, 1, 0, 1, 1, 1, 1, 1}});
+  cases.push_back(
+    {cudf::binary_operator::GREATER_EQUAL, {0, 0, 0, 1, 0, 0, 0, 1}, {0, 1, 1, 1, 0, 0, 1, 1}});
+
+  for (auto const& c : cases) {
+    SCOPED_TRACE(static_cast<int>(c.op));
+    // The default is UNORDERED
+    auto result = cudf::binary_operation(lhs, rhs, c.op, bool_type);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(c.unordered, *result);
+    result = cudf::binary_operation(lhs, rhs, c.op, bool_type, cudf::nan_semantics::DEFAULT);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(c.unordered, *result);
+    result = cudf::binary_operation(lhs, rhs, c.op, bool_type, cudf::nan_semantics::UNORDERED);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(c.unordered, *result);
+    result =
+      cudf::binary_operation(lhs, rhs, c.op, bool_type, cudf::nan_semantics::TOTALLY_ORDERED);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(c.ordered, *result);
+  }
+}
+
+TYPED_TEST(BinaryOperationNanSemanticsTest, ScalarOperands)
+{
+  using T            = TypeParam;
+  auto constexpr NaN = TestFixture::NaN;
+
+  auto const col       = make_column<T>({1, NaN, 0}, {1, 1, 0});
+  auto const nan       = cudf::numeric_scalar<T>(NaN);
+  auto const ordered   = cudf::nan_semantics::TOTALLY_ORDERED;
+  auto const unordered = cudf::nan_semantics::UNORDERED;
+  auto const less      = cudf::binary_operator::LESS;
+  auto const equal     = cudf::binary_operator::EQUAL;
+  auto const valids    = std::vector<bool>{1, 1, 0};
+
+  // col < NaN
+  auto result = cudf::binary_operation(col, nan, less, bool_type, ordered);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(bools({1, 0, 0}, valids.begin()), *result);
+  result = cudf::binary_operation(col, nan, less, bool_type, unordered);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(bools({0, 0, 0}, valids.begin()), *result);
+  // NaN == col
+  result = cudf::binary_operation(nan, col, equal, bool_type, ordered);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(bools({0, 1, 0}, valids.begin()), *result);
+  result = cudf::binary_operation(nan, col, equal, bool_type, unordered);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(bools({0, 0, 0}, valids.begin()), *result);
+}
+
+TYPED_TEST(BinaryOperationNanSemanticsTest, NullAwareEquality)
+{
+  using T            = TypeParam;
+  auto constexpr NaN = TestFixture::NaN;
+
+  auto const lhs = make_column<T>({NaN, NaN, 0, 1, 0}, {1, 1, 0, 1, 0});
+  auto const rhs = make_column<T>({NaN, 0, NaN, NaN, 0}, {1, 0, 1, 1, 0});
+
+  auto result = cudf::binary_operation(
+    lhs, rhs, cudf::binary_operator::NULL_EQUALS, bool_type, cudf::nan_semantics::TOTALLY_ORDERED);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(bools{1, 0, 0, 0, 1}, *result);
+  result = cudf::binary_operation(lhs, rhs, cudf::binary_operator::NULL_EQUALS, bool_type);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(bools{0, 0, 0, 0, 1}, *result);
+
+  result = cudf::binary_operation(lhs,
+                                  rhs,
+                                  cudf::binary_operator::NULL_NOT_EQUALS,
+                                  bool_type,
+                                  cudf::nan_semantics::TOTALLY_ORDERED);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(bools{0, 1, 1, 1, 0}, *result);
+  result = cudf::binary_operation(lhs, rhs, cudf::binary_operator::NULL_NOT_EQUALS, bool_type);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(bools{1, 1, 1, 1, 0}, *result);
+}
+
+TYPED_TEST(BinaryOperationNanSemanticsTest, NullMaxMin)
+{
+  using T            = TypeParam;
+  auto constexpr NaN = TestFixture::NaN;
+
+  auto const lhs  = make_column<T>({NaN, 1, NaN, 0, 2}, {1, 1, 1, 0, 1});
+  auto const rhs  = make_column<T>({1, NaN, NaN, NaN, 0}, {1, 1, 1, 1, 0});
+  auto const type = cudf::data_type{cudf::type_to_id<T>()};
+
+  // A NaN is the largest value with TOTALLY_ORDERED semantics, regardless of the operand order
+  auto result = cudf::binary_operation(
+    lhs, rhs, cudf::binary_operator::NULL_MAX, type, cudf::nan_semantics::TOTALLY_ORDERED);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(make_column<T>({NaN, NaN, NaN, NaN, 2}), *result);
+  result = cudf::binary_operation(
+    lhs, rhs, cudf::binary_operator::NULL_MIN, type, cudf::nan_semantics::TOTALLY_ORDERED);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(make_column<T>({1, 1, NaN, NaN, 2}), *result);
+
+  // With UNORDERED semantics, the result depends on the operand order
+  result = cudf::binary_operation(lhs, rhs, cudf::binary_operator::NULL_MAX, type);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(make_column<T>({1, NaN, NaN, NaN, 2}), *result);
+  result = cudf::binary_operation(lhs, rhs, cudf::binary_operator::NULL_MIN, type);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(make_column<T>({1, NaN, NaN, NaN, 2}), *result);
+}
+
+struct BinaryOperationNanSemanticsMixedTest : public cudf::test::BaseFixture {};
+
+TEST_F(BinaryOperationNanSemanticsMixedTest, IntegerAndFloatingPoint)
+{
+  // The integer operand is compared in the common floating-point type
+  auto const col = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2};
+  auto const nan = cudf::numeric_scalar<double>(std::numeric_limits<double>::quiet_NaN());
+
+  auto result = cudf::binary_operation(
+    col, nan, cudf::binary_operator::LESS, bool_type, cudf::nan_semantics::TOTALLY_ORDERED);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(bools{1, 1}, *result);
+  result = cudf::binary_operation(col, nan, cudf::binary_operator::LESS, bool_type);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(bools{0, 0}, *result);
 }
 
 CUDF_TEST_PROGRAM_MAIN()

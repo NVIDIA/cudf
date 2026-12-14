@@ -9,20 +9,22 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/concatenate.hpp>
 #include <cudf/detail/copy.hpp>
+#include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/row_operator/equality.cuh>
 #include <cudf/detail/row_operator/lexicographic.cuh>
 #include <cudf/detail/row_operator/preprocessed_table.cuh>
 #include <cudf/detail/sorting.hpp>
 #include <cudf/detail/structs/utilities.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/cuda.hpp>
 #include <cudf/detail/utilities/linked_column.hpp>
-#include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/lists/lists_column_view.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_checks.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
+#include <cuda/buffer>
 #include <cuda/iterator>
 
 #include <functional>
@@ -313,7 +315,7 @@ auto list_lex_preprocess(table_view const& table,
     }
   }
   auto d_dremel_device_views =
-    detail::make_device_uvector(dremel_device_views, stream, mr.get_output_mr());
+    detail::make_device_buffer(dremel_device_views, stream, mr.get_output_mr());
   return std::make_tuple(std::move(dremel_data), std::move(d_dremel_device_views));
 }
 
@@ -417,23 +419,42 @@ auto replace_child(column_view const& input,
                    cuda::stream_ref stream,
                    cudf::memory_resources mr)
 {
-  auto const make_output = [&input](auto const& offsets_cv, auto const& child_cv) {
+  // A view without rows can still carry the null count of the column it was sliced from.
+  auto const null_count = input.is_empty() ? 0 : input.null_count();
+
+  auto const make_output = [&input, null_count](auto const& offsets_cv,
+                                                auto const& child_cv,
+                                                bitmask_type const* null_mask) {
     return column_view{data_type{type_id::LIST},
                        input.size(),
                        nullptr,
-                       input.null_mask(),
-                       input.null_count(),
+                       null_mask,
+                       null_count,
                        0,
                        {offsets_cv, child_cv}};
   };
 
   if (input.offset() == 0) {
-    return make_output(input.child(lists_column_view::offsets_column_index), new_child);
+    return make_output(
+      input.child(lists_column_view::offsets_column_index), new_child, input.null_mask());
+  }
+
+  // The output has offset 0 so the input's null mask must also be shifted to start at bit 0.
+  // The copied mask is held by a childless STRUCT column to keep it alive in out_cols.
+  auto null_mask = static_cast<bitmask_type const*>(nullptr);
+  if (input.nullable()) {
+    out_cols.emplace_back(
+      std::make_unique<column>(data_type{type_id::STRUCT},
+                               input.size(),
+                               cuda::device_buffer<std::byte>{stream, mr.get_output_mr()},
+                               cudf::detail::copy_bitmask(input, stream, mr.get_output_mr()),
+                               null_count));
+    null_mask = out_cols.back()->view().null_mask();
   }
 
   out_cols.emplace_back(cudf::lists::detail::get_normalized_offsets(
     lists_column_view{input}, stream, mr.get_output_mr()));
-  return make_output(out_cols.back()->view(), new_child);
+  return make_output(out_cols.back()->view(), new_child, null_mask);
 }
 
 /**
@@ -473,7 +494,7 @@ auto compute_ranks(column_view const& input,
                             column_null_order,
                             false /*percentage*/,
                             stream,
-                            mr.get_output_mr());
+                            mr);
 }
 
 /**
@@ -644,11 +665,11 @@ std::shared_ptr<preprocessed_table> preprocessed_table::create(
   check_lex_compatibility(preprocessed_input);
 
   auto d_table        = table_device_view::create(preprocessed_input, stream, mr.get_output_mr());
-  auto d_column_order = detail::make_device_uvector_async(column_order, stream, mr.get_output_mr());
+  auto d_column_order = detail::make_device_buffer_async(column_order, stream, mr.get_output_mr());
   auto d_null_precedence =
-    detail::make_device_uvector_async(null_precedence, stream, mr.get_output_mr());
+    detail::make_device_buffer_async(null_precedence, stream, mr.get_output_mr());
   auto d_depths =
-    detail::make_device_uvector_async(verticalized_col_depths, stream, mr.get_output_mr());
+    detail::make_device_buffer_async(verticalized_col_depths, stream, mr.get_output_mr());
   cudf::detail::sync_stream(stream);
 
   if (detail::has_nested_columns(preprocessed_input)) {
@@ -800,11 +821,11 @@ preprocessed_table::create(table_view const& lhs,
 
 preprocessed_table::preprocessed_table(
   table_device_view_owner&& table,
-  rmm::device_uvector<order>&& column_order,
-  rmm::device_uvector<null_order>&& null_precedence,
-  rmm::device_uvector<size_type>&& depths,
+  cuda::device_buffer<order>&& column_order,
+  cuda::device_buffer<null_order>&& null_precedence,
+  cuda::device_buffer<size_type>&& depths,
   std::vector<detail::dremel_data>&& dremel_data,
-  rmm::device_uvector<detail::dremel_device_view>&& dremel_device_views,
+  cuda::device_buffer<detail::dremel_device_view>&& dremel_device_views,
   std::vector<std::unique_ptr<column>>&& transformed_columns,
   bool has_ranked_children)
   : _t(std::move(table)),
@@ -819,9 +840,9 @@ preprocessed_table::preprocessed_table(
 }
 
 preprocessed_table::preprocessed_table(table_device_view_owner&& table,
-                                       rmm::device_uvector<order>&& column_order,
-                                       rmm::device_uvector<null_order>&& null_precedence,
-                                       rmm::device_uvector<size_type>&& depths,
+                                       cuda::device_buffer<order>&& column_order,
+                                       cuda::device_buffer<null_order>&& null_precedence,
+                                       cuda::device_buffer<size_type>&& depths,
                                        std::vector<std::unique_ptr<column>>&& transformed_columns,
                                        bool has_ranked_children)
   : _t(std::move(table)),
@@ -850,17 +871,18 @@ two_table_comparator::two_table_comparator(table_view const& left,
 
 namespace equality {
 
-std::shared_ptr<preprocessed_table> preprocessed_table::create(
-  table_view const& t, cuda::stream_ref stream, rmm::device_async_resource_ref temp_mr)
+std::shared_ptr<preprocessed_table> preprocessed_table::create(table_view const& t,
+                                                               cuda::stream_ref stream,
+                                                               cudf::memory_resources mr)
 {
   check_eq_compatibility(t);
 
-  auto [null_pushed_table, nullable_data] = structs::detail::push_down_nulls(t, stream, temp_mr);
+  auto [null_pushed_table, nullable_data] = structs::detail::push_down_nulls(t, stream, mr);
   auto struct_offset_removed_table        = remove_struct_child_offsets(null_pushed_table);
   auto verticalized_t =
     std::get<0>(decompose_structs(struct_offset_removed_table, decompose_lists_column::YES));
 
-  auto d_t = table_device_view_owner(table_device_view::create(verticalized_t, stream, temp_mr));
+  auto d_t = table_device_view_owner(table_device_view::create(verticalized_t, stream, mr));
   return std::shared_ptr<preprocessed_table>(new preprocessed_table(
     std::move(d_t), std::move(nullable_data.new_null_masks), std::move(nullable_data.new_columns)));
 }
@@ -869,8 +891,10 @@ two_table_comparator::two_table_comparator(table_view const& left,
                                            table_view const& right,
                                            cuda::stream_ref stream,
                                            rmm::device_async_resource_ref temp_mr)
-  : d_left_table{preprocessed_table::create(left, stream, temp_mr)},
-    d_right_table{preprocessed_table::create(right, stream, temp_mr)}
+  : d_left_table{preprocessed_table::create(
+      left, stream, cudf::memory_resources{temp_mr, temp_mr})},
+    d_right_table{
+      preprocessed_table::create(right, stream, cudf::memory_resources{temp_mr, temp_mr})}
 {
   check_shape_compatibility(left, right);
 }

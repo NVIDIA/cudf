@@ -11,6 +11,7 @@
 #include <cudf_test/table_utilities.hpp>
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/regex/regex_program.hpp>
 #include <cudf/strings/split/partition.hpp>
@@ -778,6 +779,44 @@ TEST_F(StringsSplitTest, SplitRegexAllEmpty)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(result->view().column(0), input);
 }
 
+TEST_F(StringsSplitTest, SplitRegexEmptyPattern)
+{
+  auto input = cudf::test::strings_column_wrapper({"bab", "", "日a", ""}, {1, 1, 1, 0});
+  auto sv    = cudf::strings_column_view(input);
+
+  using LCW = cudf::test::lists_column_wrapper<cudf::string_view>;
+  // an empty pattern matches before and after each character
+  for (auto const pattern : {"", "(?:)"}) {
+    auto prog = cudf::strings::regex_program::create(pattern);
+
+    LCW expected({{"", "b", "a", "b", ""}, {"", ""}, {"", "日", "a", ""}, {}},
+                 cudf::test::iterators::null_at(3));
+    auto results = cudf::strings::split_record_re(sv, *prog);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+    results = cudf::strings::rsplit_record_re(sv, *prog);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+
+    auto col0           = cudf::test::strings_column_wrapper({"", "", "", ""}, {1, 1, 1, 0});
+    auto col1           = cudf::test::strings_column_wrapper({"b", "", "日", ""}, {1, 1, 1, 0});
+    auto col2           = cudf::test::strings_column_wrapper({"a", "", "a", ""}, {1, 0, 1, 0});
+    auto col3           = cudf::test::strings_column_wrapper({"b", "", "", ""}, {1, 0, 1, 0});
+    auto col4           = cudf::test::strings_column_wrapper({"", "", "", ""}, {1, 0, 0, 0});
+    auto expected_table = cudf::table_view({col0, col1, col2, col3, col4});
+    auto table_results  = cudf::strings::split_re(sv, *prog);
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(table_results->view(), expected_table);
+    table_results = cudf::strings::rsplit_re(sv, *prog);
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(table_results->view(), expected_table);
+
+    // maxsplit limits the number of empty matches used
+    expected = LCW({{"", "bab"}, {"", ""}, {"", "日a"}, {}}, cudf::test::iterators::null_at(3));
+    results  = cudf::strings::split_record_re(sv, *prog, 1);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+    expected = LCW({{"bab", ""}, {"", ""}, {"日a", ""}, {}}, cudf::test::iterators::null_at(3));
+    results  = cudf::strings::rsplit_record_re(sv, *prog, 1);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+  }
+}
+
 TEST_F(StringsSplitTest, RSplitRecord)
 {
   std::vector<char const*> h_strings{
@@ -1250,7 +1289,6 @@ TEST_F(StringsSplitTest, InvalidParameter)
 {
   cudf::test::strings_column_wrapper input({"string left intentionally blank"});
   auto strings_view = cudf::strings_column_view(input);
-  auto prog         = cudf::strings::regex_program::create("");
   EXPECT_THROW(cudf::strings::split(strings_view, cudf::string_scalar("", false)),
                cudf::logic_error);
   EXPECT_THROW(cudf::strings::rsplit(strings_view, cudf::string_scalar("", false)),
@@ -1259,10 +1297,6 @@ TEST_F(StringsSplitTest, InvalidParameter)
                cudf::logic_error);
   EXPECT_THROW(cudf::strings::rsplit_record(strings_view, cudf::string_scalar("", false)),
                cudf::logic_error);
-  EXPECT_THROW(cudf::strings::split_re(strings_view, *prog), cudf::logic_error);
-  EXPECT_THROW(cudf::strings::split_record_re(strings_view, *prog), cudf::logic_error);
-  EXPECT_THROW(cudf::strings::rsplit_re(strings_view, *prog), cudf::logic_error);
-  EXPECT_THROW(cudf::strings::rsplit_record_re(strings_view, *prog), cudf::logic_error);
   EXPECT_THROW(cudf::strings::partition(strings_view, cudf::string_scalar("", false)),
                cudf::logic_error);
   EXPECT_THROW(cudf::strings::rpartition(strings_view, cudf::string_scalar("", false)),
@@ -1271,4 +1305,44 @@ TEST_F(StringsSplitTest, InvalidParameter)
                std::invalid_argument);
   EXPECT_THROW(cudf::strings::split_part(strings_view, cudf::string_scalar(" "), -1),
                std::invalid_argument);
+}
+
+TEST_F(StringsSplitTest, SplitRegexSlicedWithNulls)
+{
+  // rows 0 and 7 are outside the slice and would split if the offset were ignored
+  auto const input = cudf::test::strings_column_wrapper(
+    {"q r outside", "", "a b c", "", "", "d", "e f", "s t outside"},
+    cudf::test::iterators::nulls_at({1, 4}));
+  auto const sliced = cudf::slice(input, {1, 7}).front();
+  auto const sv     = cudf::strings_column_view(sliced);
+  auto const nulls  = cudf::test::iterators::nulls_at({0, 3});
+
+  auto const prog = cudf::strings::regex_program::create("\\s+");
+
+  {
+    auto results = cudf::strings::split_re(sv, *prog, 1);
+    auto col0    = cudf::test::strings_column_wrapper({"", "a", "", "", "d", "e"}, nulls);
+    auto col1    = cudf::test::strings_column_wrapper({"", "b c", "", "", "", "f"},
+                                                   cudf::test::iterators::nulls_at({0, 2, 3, 4}));
+    CUDF_TEST_EXPECT_TABLES_EQUAL(*results, cudf::table_view({col0, col1}));
+  }
+  {
+    auto results = cudf::strings::rsplit_re(sv, *prog, 1);
+    auto col0    = cudf::test::strings_column_wrapper({"", "a b", "", "", "d", "e"}, nulls);
+    auto col1    = cudf::test::strings_column_wrapper({"", "c", "", "", "", "f"},
+                                                   cudf::test::iterators::nulls_at({0, 2, 3, 4}));
+    CUDF_TEST_EXPECT_TABLES_EQUAL(*results, cudf::table_view({col0, col1}));
+  }
+
+  using LCW = cudf::test::lists_column_wrapper<cudf::string_view>;
+  {
+    auto results = cudf::strings::split_record_re(sv, *prog);
+    LCW expected({{}, {"a", "b", "c"}, {""}, {}, {"d"}, {"e", "f"}}, nulls);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+  }
+  {
+    auto results = cudf::strings::rsplit_record_re(sv, *prog, 1);
+    LCW expected({{}, {"a b", "c"}, {""}, {}, {"d"}, {"e", "f"}}, nulls);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+  }
 }

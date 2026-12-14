@@ -6,6 +6,7 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 #include <cudf_test/type_lists.hpp>
 
@@ -111,6 +112,26 @@ TEST_F(StringGetValueTest, GetNull)
   auto s = cudf::get_element(col, 2);
 
   EXPECT_FALSE(s->is_valid());
+}
+
+TEST_F(StringGetValueTest, ExplicitMemoryResources)
+{
+  auto harness = cudf::test::memory_resource_test_harness{};
+  auto stream  = cudf::get_default_stream();
+  cudf::test::strings_column_wrapper strings{"this", "is", "a", "test"};
+  cudf::test::dictionary_column_wrapper<std::string> dictionary{"this", "is", "a", "test"};
+
+  for (cudf::column_view input : {cudf::column_view{strings}, cudf::column_view{dictionary}}) {
+    auto s = [&] {
+      auto current_scope = harness.fail_on_current_device_resource_use();
+      auto result        = cudf::get_element(input, 3, stream, harness.resources());
+      harness.synchronize(stream);
+      return result;
+    }();
+
+    EXPECT_TRUE(s->is_valid(stream));
+    EXPECT_EQ("test", static_cast<cudf::string_scalar const*>(s.get())->to_string(stream));
+  }
 }
 
 template <typename T>

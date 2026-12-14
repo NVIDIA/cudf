@@ -18,10 +18,10 @@ from cudf_streaming.table_chunk import (
     TableChunk,
     make_table_chunks_available_or_wait,
 )
-from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.memory_reservation import opaque_memory_usage
 from rapidsmpf.memory.packed_data import PackedData
 from rapidsmpf.streaming.coll.allgather import AllGather
+from rapidsmpf.streaming.core.memory_reserve_or_wait import reserve_memory
 from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars.dsl.utils.naming import names_to_indices
@@ -35,10 +35,13 @@ from cudf_polars.utils.cuda_stream import join_cuda_streams
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
+    from contextlib import AbstractContextManager
 
+    from cudf_streaming.table_chunk import AvailableTableChunk
     from pylibcudf.utils import CudaStreamLike
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.memory.buffer_resource import BufferResource
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
     from rmm.pylibrmm.memory_resource import DeviceMemoryResource
@@ -77,7 +80,7 @@ class RangeValidation(IntEnum):
 class BufferedChunk:
     """An available chunk with its span in the prepared input stream."""
 
-    chunk: TableChunk
+    chunk: AvailableTableChunk
     row_start: int
     num_rows: int
 
@@ -145,8 +148,11 @@ class RangeBufferedChunk(BufferedChunk):
     overlap: RangeOverlap
 
 
+@dataclass(kw_only=True)
 class _OverlapPolicy[BufferedChunkT: BufferedChunk]:
     """Base policy for finding the rows needed to evaluate a cursor."""
+
+    reservation_context: ReservationContext | None
 
     def observe(self, chunk: BufferedChunkT) -> None:
         """Record resources that must remain valid while using a chunk."""
@@ -233,7 +239,13 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
     previous_last_owned: int | None = field(default=None, init=False, repr=False)
 
     @classmethod
-    def from_ir(cls, ir: Rolling, stream: Stream) -> RangeOverlapPolicy:
+    def from_ir(
+        cls,
+        ir: Rolling,
+        stream: Stream,
+        *,
+        reservation_context: ReservationContext | None,
+    ) -> RangeOverlapPolicy:
         """Create actor-local range-bound state for a rolling node."""
         (index_position,) = names_to_indices([ir.index.name], ir.children[0].schema)
         side = ir.closed_window
@@ -257,6 +269,7 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
             end_closed,
             stream,
             ir.index.name,
+            reservation_context=reservation_context,
         )
 
     def observe(self, chunk: RangeBufferedChunk) -> None:
@@ -306,15 +319,12 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
         value: plc.Column,
         *,
         stream: Stream,
-        br: BufferResource,
     ) -> int:
         """Copy a single-row ordering value to host."""
         if plc.traits.is_chrono(value.type()):
             value = plc.unary.bit_cast(
                 value,
                 cls._chrono_storage_dtype(value.type()),
-                stream=stream,
-                mr=br.device_mr,
             )
         result = value.to_scalar(stream=stream).to_py(stream=stream)
         assert isinstance(result, int)
@@ -327,11 +337,10 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
         row: int,
         *,
         stream: Stream,
-        br: BufferResource,
     ) -> int:
         """Copy one ordering value from a device column to host."""
         (value,) = plc.copying.slice(column, [row, row + 1], stream=stream)
-        return cls._host_ordering_value(value, stream=stream, br=br)
+        return cls._host_ordering_value(value, stream=stream)
 
     @staticmethod
     async def _insertion_point(
@@ -341,15 +350,20 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
         find: _BoundSearch,
         dtype: plc.DataType,
         stream: Stream,
+        reservation_context: ReservationContext | None,
     ) -> int:
         """Find a needle's insertion point in one available index column."""
         needs_cast = index_column.type() != dtype
-        memory_scope = nullcontext()
+        memory_scope: AbstractContextManager[object] = nullcontext()
         if needs_cast:
-            reservation = await context.memory(MemoryType.DEVICE).reserve_or_wait(
-                index_column.size() * 8, net_memory_delta=0
+            memory_scope = opaque_memory_usage(
+                await reserve_memory(
+                    context,
+                    size=index_column.size() * 8,
+                    net_memory_delta=0,
+                    reservation_context=reservation_context,
+                )
             )
-            memory_scope = opaque_memory_usage(reservation)
         with memory_scope:
             if needs_cast:
                 index_column = plc.unary.cast(index_column, dtype, stream=stream)
@@ -389,8 +403,6 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
             needle = plc.unary.bit_cast(
                 needle,
                 self.index_dtype,
-                stream=stream,
-                mr=context.br().device_mr,
             )
         return await self._insertion_point(
             context,
@@ -399,6 +411,7 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
             find,
             self.index_dtype,
             stream,
+            self.reservation_context,
         )
 
     @staticmethod
@@ -412,6 +425,7 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
         dtype: plc.DataType,
         context: Context,
         needle_stream: Stream,
+        reservation_context: ReservationContext | None,
     ) -> int:
         """Return a needle's insertion row in prepared-stream coordinates."""
         assert len(chunks) > 0
@@ -434,6 +448,7 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
                 find,
                 dtype,
                 stream,
+                reservation_context,
             )
             if insertion_point < chunk.num_rows:
                 return chunk.row_start + insertion_point
@@ -498,6 +513,7 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
             chunk,
             reserve_extra=32,
             net_memory_delta=0,
+            reservation_context=self.reservation_context,
         )
         with opaque_memory_usage(extra):
             index_column = chunk.table_view().columns()[self.index_position]
@@ -528,23 +544,20 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
                 ):
                     host_values = RangeValues(
                         self._host_ordering_value_at(
-                            index_column, 0, stream=chunk.stream, br=context.br()
+                            index_column, 0, stream=chunk.stream
                         ),
                         self._host_ordering_value_at(
                             index_column,
                             nrows - 1,
                             stream=chunk.stream,
-                            br=context.br(),
                         ),
                         self._host_ordering_value(
                             first_needed_boundary,
                             stream=chunk.stream,
-                            br=context.br(),
                         ),
                         self._host_ordering_value(
                             last_needed_boundary,
                             stream=chunk.stream,
-                            br=context.br(),
                         ),
                     )
                 overlap = RangeOverlap(
@@ -605,6 +618,7 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
             dtype=self.index_dtype,
             context=context,
             needle_stream=cursor.chunk.stream,
+            reservation_context=self.reservation_context,
         )
         overlap_stop = await self._insertion_row(
             chunks,
@@ -615,6 +629,7 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
             dtype=self.index_dtype,
             context=context,
             needle_stream=cursor.chunk.stream,
+            reservation_context=self.reservation_context,
         )
         # We must extract at least the whole of the current cursor chunk.
         overlap_start = min(cursor.row_start, overlap_start)
@@ -641,7 +656,11 @@ class RowCountOverlapPolicy(_OverlapPolicy[BufferedChunk]):
         del host_values
         nrows, _ = chunk.shape
         chunk, _ = await make_table_chunks_available_or_wait(
-            context, chunk, reserve_extra=0, net_memory_delta=0
+            context,
+            chunk,
+            reserve_extra=0,
+            net_memory_delta=0,
+            reservation_context=self.reservation_context,
         )
         return BufferedChunk(chunk, row_offset, nrows)
 
@@ -680,10 +699,14 @@ class RowCountOverlapPolicy(_OverlapPolicy[BufferedChunk]):
             [start - cursor.row_start, cursor.num_rows],
             stream=stream,
         )
-        reservation = await context.memory(MemoryType.DEVICE).reserve_or_wait(
-            cursor.chunk.data_alloc_size(), net_memory_delta=0
-        )
-        with opaque_memory_usage(reservation):
+        with opaque_memory_usage(
+            await reserve_memory(
+                context,
+                size=cursor.chunk.data_alloc_size(),
+                net_memory_delta=0,
+                reservation_context=self.reservation_context,
+            )
+        ):
             table = table.copy(stream=stream, mr=context.br().device_mr)
         return BufferedChunk(
             TableChunk.from_pylibcudf_table(
@@ -978,20 +1001,23 @@ class OverlapInput[BufferedChunkT: BufferedChunk]:
     ) -> tuple[tuple[int, ...], ...]:
         """All-gather fixed-width signed integer metadata in rank order."""
         fmt = f"<{len(payload)}q"
-        gather = AllGather(self.context, self.comm, self.collective_id)
-        try:
-            gather.insert(
-                0,
-                PackedData.from_host_bytes(
-                    struct.pack(fmt, *payload), self.context.br()
-                ),
+        async with aclosing(
+            AllGather(
+                self.context,
+                self.comm,
+                self.collective_id,
+                reservation_context=self.policy.reservation_context,
             )
-        finally:
-            gather.insert_finished()
-        return tuple(
-            struct.unpack(fmt, item.to_host_bytes())
-            for item in await gather.extract_all(self.context, ordered=True)
-        )
+        ) as gather:
+            with gather:
+                gather.insert(
+                    0,
+                    PackedData.from_host_bytes(
+                        struct.pack(fmt, *payload), self.context.br()
+                    ),
+                )
+            gathered = await gather.extract_all(ordered=True)
+        return tuple(struct.unpack(fmt, item.to_host_bytes()) for item in gathered)
 
     async def _gather_counts(self, summary: _CountSummary) -> tuple[_CountSummary, ...]:
         """Gather the row count owned by every rank."""
@@ -1176,6 +1202,7 @@ class OverlapInput[BufferedChunkT: BufferedChunk]:
             self.collective_id,
             sources=sources,
             destinations=destinations,
+            reservation_context=policy.reservation_context,
         )
         prepared = _PreparedInput(output, exchange, sources, host_values)
         start = 0
@@ -1221,6 +1248,7 @@ class OverlapInput[BufferedChunkT: BufferedChunk]:
                     chunk,
                     reserve_extra=0,
                     net_memory_delta=0,
+                    reservation_context=self.policy.reservation_context,
                 )
                 with opaque_memory_usage(extra):
                     if (
@@ -1250,7 +1278,7 @@ class OverlapInput[BufferedChunkT: BufferedChunk]:
     async def _range_pieces(
         self,
         policy: RangeOverlapPolicy,
-        chunk: TableChunk,
+        chunk: AvailableTableChunk,
         size: int,
         chunk_values: RangeValues,
         requests: Sequence[RangeRequest],

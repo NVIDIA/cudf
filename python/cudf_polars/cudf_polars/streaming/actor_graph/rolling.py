@@ -12,11 +12,12 @@ from typing import TYPE_CHECKING, Any
 import pylibcudf as plc
 from cudf_streaming.channel_metadata import ChannelMetadata
 from cudf_streaming.table_chunk import TableChunk
-from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.memory_reservation import opaque_memory_usage
 from rapidsmpf.streaming.core.actor import define_actor
+from rapidsmpf.streaming.core.memory_reserve_or_wait import reserve_memory
 
 from cudf_polars.dsl.ir import IR, Rolling
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.collectives.overlap import (
     BufferedChunk,
     OverlapInput,
@@ -31,6 +32,8 @@ from cudf_polars.streaming.actor_graph.partitioning import maybe_remap_partition
 from cudf_polars.streaming.actor_graph.tracing import send_chunk
 from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
+    ChunkInputMode,
+    evaluate_batch,
     evaluate_chunk,
     process_children,
     recv_metadata,
@@ -38,11 +41,11 @@ from cudf_polars.streaming.actor_graph.utils import (
     shutdown_on_error,
 )
 from cudf_polars.streaming.rolling import FixedSizeRolling
-from cudf_polars.utils.cuda_stream import stream_ordered_after
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
 
+    from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
@@ -116,7 +119,7 @@ class RollingManager[BufferedChunkT: BufferedChunk]:
         self,
         cursor: BufferedChunkT,
         chunks: Sequence[BufferedChunkT],
-    ) -> TableChunk:
+    ) -> AvailableTableChunk:
         """
         Evaluate one owned cursor with its required overlap.
 
@@ -131,7 +134,7 @@ class RollingManager[BufferedChunkT: BufferedChunk]:
                 cursor.chunk,
                 self.ir,
                 ir_context=self.ir_context,
-                already_available=True,
+                input_mode=ChunkInputMode.BORROW_AVAILABLE,
             )
         pieces = []
         for item in chunks:
@@ -150,47 +153,28 @@ class RollingManager[BufferedChunkT: BufferedChunk]:
                     )
                 )
         assert pieces
-        if len(pieces) == 1:
-            evaluation_chunk = pieces[0]
-        else:
-            reservation = await self.context.memory(MemoryType.DEVICE).reserve_or_wait(
-                sum(piece.data_alloc_size() for piece in pieces),
-                net_memory_delta=0,
-            )
-            with (
-                opaque_memory_usage(reservation),
-                stream_ordered_after(
-                    self.ir_context.get_cuda_stream,
-                    [piece.stream for piece in pieces],
-                ) as stream,
-            ):
-                table = plc.concatenate.concatenate(
-                    [piece.table_view() for piece in pieces],
-                    stream=stream,
-                    mr=self.context.br().device_mr,
-                )
-                evaluation_chunk = TableChunk.from_pylibcudf_table(
-                    table,
-                    stream,
-                    exclusive_view=True,
-                    br=self.context.br(),
-                )
-        result = await evaluate_chunk(
+        result = await evaluate_batch(
+            pieces,
             self.context,
-            evaluation_chunk,
             self.ir,
             ir_context=self.ir_context,
-            already_available=True,
+            concat_site=ReservationSite.CONCATENATE_INPUTS,
         )
         (table,) = plc.copying.slice(
             result.table_view(),
             [cursor.row_start - start, cursor.row_stop - start],
             stream=result.stream,
         )
-        reservation = await self.context.memory(MemoryType.DEVICE).reserve_or_wait(
-            result.data_alloc_size(), net_memory_delta=0
-        )
-        with opaque_memory_usage(reservation):
+        with opaque_memory_usage(
+            await reserve_memory(
+                self.context,
+                size=result.data_alloc_size(),
+                net_memory_delta=0,
+                reservation_context=self.ir_context.maybe_reservation_context(
+                    ReservationSite.EVALUATE_TRIM_COPY
+                ),
+            )
+        ):
             table = table.copy(result.stream, self.context.br().device_mr)
         return TableChunk.from_pylibcudf_table(
             table,
@@ -217,19 +201,22 @@ class RollingManager[BufferedChunkT: BufferedChunk]:
                 self.policy.validate_chunk(chunk)
                 if not staged.owned:
                     history.append(chunk)
+                    del staged, chunk
                 elif chunk.num_rows == 0:
                     result = await evaluate_chunk(
                         self.context,
                         chunk.chunk,
                         self.ir,
                         ir_context=self.ir_context,
-                        already_available=True,
+                        input_mode=ChunkInputMode.BORROW_AVAILABLE,
                     )
+                    del staged, chunk
                     await send_chunk(
                         self.context,
                         ch_out,
                         result,
                         output_sequence_number,
+                        reservation_context=self.ir_context.channel_reservation_context(),
                         tracer=tracer,
                     )
                     output_sequence_number += 1
@@ -252,11 +239,13 @@ class RollingManager[BufferedChunkT: BufferedChunk]:
                     )
                     if retained is not None:
                         history.append(retained)
+                    del cursor, retained, staged, chunk
                     await send_chunk(
                         self.context,
                         ch_out,
                         result,
                         output_sequence_number,
+                        reservation_context=self.ir_context.channel_reservation_context(),
                         tracer=tracer,
                     )
                     output_sequence_number += 1
@@ -280,7 +269,7 @@ async def rolling_actor(
 ) -> None:
     """Streaming actor for rolling operations."""
     async with shutdown_on_error(
-        context, chs_in=(ch_in,), chs_out=(ch_out,), trace_ir=ir, ir_context=ir_context
+        context, chs_in=(ch_in,), chs_out=(ch_out,), ir_context=ir_context
     ) as actor_scope:
         tracer = actor_scope.tracer
         ir_context = actor_scope.require_ir_context()
@@ -316,13 +305,24 @@ async def rolling_actor(
                 ) as rolling_input:
                     await manager.execute(ch_out, tracer, rolling_input)
 
+        reservation_context = ir_context.maybe_reservation_context(
+            ReservationSite.OVERLAP_RESERVE
+        )
         if isinstance(ir, Rolling):
             await _execute_policy(
-                RangeOverlapPolicy.from_ir(ir, ir_context.get_cuda_stream())
+                RangeOverlapPolicy.from_ir(
+                    ir,
+                    ir_context.get_cuda_stream(),
+                    reservation_context=reservation_context,
+                )
             )
         else:
             await _execute_policy(
-                RowCountOverlapPolicy(ir.preceding_overlap, ir.following_overlap)
+                RowCountOverlapPolicy(
+                    ir.preceding_overlap,
+                    ir.following_overlap,
+                    reservation_context=reservation_context,
+                )
             )
 
 

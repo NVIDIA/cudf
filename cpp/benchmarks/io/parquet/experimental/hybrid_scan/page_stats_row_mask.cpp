@@ -283,7 +283,7 @@ void BM_page_stats_row_mask(nvbench::state& state)
   auto const datasource =
     std::move(cudf::io::make_datasources(source_sink.make_source_info()).front());
   auto const footer_buffer = cudf::io::parquet::fetch_footer_to_host(*datasource);
-  auto const footer_spans  = std::vector<cudf::host_span<uint8_t const>>{*footer_buffer};
+  auto const footer_spans  = std::vector<std::span<uint8_t const>>{*footer_buffer};
 
   auto const filter  = make_filter_expression(expr_depth, dtypes);
   auto const options = cudf::io::parquet_reader_options::builder().filter(filter.root()).build();
@@ -296,13 +296,13 @@ void BM_page_stats_row_mask(nvbench::state& state)
                  "Page index is required for page-statistics filtering");
     auto const page_index_buffer =
       cudf::io::parquet::fetch_page_index_to_host(*datasource, page_index_ranges.front());
-    auto const page_index_spans = std::vector<cudf::host_span<uint8_t const>>{*page_index_buffer};
+    auto const page_index_spans = std::vector<std::span<uint8_t const>>{*page_index_buffer};
     reader.setup_page_indexes(page_index_spans);
   }
 
   auto const parquet_metadatas = reader.parquet_metadatas();
   auto const [segment_offsets, total_page_row_offsets] =
-    compute_segment_offsets(parquet_metadatas.front(), num_rows, num_filter_columns);
+    compute_segment_offsets(*parquet_metadatas.front(), num_rows, num_filter_columns);
 
   add_count_summary(state,
                     "page_row_offsets",

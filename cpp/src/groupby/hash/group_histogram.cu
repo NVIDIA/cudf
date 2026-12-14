@@ -10,6 +10,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/gather.hpp>
 #include <cudf/detail/labeling/label_segments.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/reduction/detail/histogram.hpp>
 #include <cudf/structs/structs_column_view.hpp>
@@ -36,7 +37,7 @@ std::unique_ptr<column> build_histogram(column_view const& values,
                                         std::optional<column_view> const& partial_counts,
                                         size_type num_groups,
                                         cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cudf::memory_resources mr)
 {
   CUDF_EXPECTS(static_cast<size_t>(values.size()) == group_labels.size(),
                "Size of values column should be the same as that of group labels.",
@@ -90,7 +91,7 @@ std::unique_ptr<column> group_histogram(column_view const& values,
                                         cudf::device_span<size_type const> group_labels,
                                         size_type num_groups,
                                         cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cudf::memory_resources mr)
 {
   // Empty group should be handled before reaching here.
   CUDF_EXPECTS(num_groups > 0, "Group should not be empty.", std::invalid_argument);
@@ -119,7 +120,7 @@ std::unique_ptr<column> make_singleton_histograms(std::unique_ptr<column> values
       offsets[index] = static_cast<int32_t>(value);
       if (index < num_groups) { counts[index] = 1; }
     }};
-  thrust::sequence(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+  thrust::sequence(cudf::detail::exec_policy_nosync(stream, mr),
                    initialize,
                    initialize + offsets->size(),
                    size_type{0});
@@ -145,7 +146,7 @@ std::unique_ptr<column> group_merge_histogram(column_view const& values,
                                               cudf::device_span<size_type const> group_offsets,
                                               size_type num_groups,
                                               cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr)
+                                              cudf::memory_resources mr)
 {
   // Empty group should be handled before reaching here.
   CUDF_EXPECTS(num_groups > 0, "Group should not be empty.", std::invalid_argument);
@@ -166,10 +167,12 @@ std::unique_ptr<column> group_merge_histogram(column_view const& values,
   CUDF_EXPECTS(histogram_cv.type().id() == type_id::STRUCT && histogram_cv.num_children() == 2,
                "The input column has invalid histograms structure.",
                std::invalid_argument);
-  CUDF_EXPECTS(
-    cudf::is_integral(histogram_cv.child(1).type()) && !histogram_cv.child(1).has_nulls(),
-    "The input column has invalid histograms structure.",
-    std::invalid_argument);
+  auto const structs_cv   = structs_column_view{histogram_cv};
+  auto const input_values = structs_cv.get_sliced_child(0, stream);
+  auto const input_counts = structs_cv.get_sliced_child(1, stream);
+  CUDF_EXPECTS(cudf::is_integral(input_counts.type()) && !input_counts.has_nulls(),
+               "The input column has invalid histograms structure.",
+               std::invalid_argument);
 
   cudf::memory_resources mrs(mr);
   auto temp_mr = mrs.get_temporary_mr();
@@ -191,10 +194,6 @@ std::unique_ptr<column> group_merge_histogram(column_view const& values,
                                key_labels.end(),
                                stream,
                                mrs.as_temporary());
-
-  auto const structs_cv   = structs_column_view{histogram_cv};
-  auto const input_values = structs_cv.get_sliced_child(0, stream);
-  auto const input_counts = structs_cv.get_sliced_child(1, stream);
 
   return build_histogram(input_values, key_labels, input_counts, num_groups, stream, mr);
 }

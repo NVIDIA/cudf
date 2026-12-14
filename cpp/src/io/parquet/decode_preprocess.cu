@@ -14,6 +14,7 @@
 
 #include <cooperative_groups.h>
 #include <cuda/barrier>
+#include <cuda/std/algorithm.min.h>
 #include <cuda/std/bit>
 #include <cuda/std/iterator>
 #include <cuda/std/limits>
@@ -27,6 +28,25 @@ namespace {
 // # of threads we're decoding with
 constexpr int preprocess_block_size   = 512;
 constexpr int level_decode_block_size = 128;
+
+/**
+ * @brief The page and chunk fields that `InitLevelSection`, `is_nullable` and `maybe_has_nulls`
+ * read, referenced in global memory.
+ *
+ * Using this struct provides a way to access these data directly from global memory in kernels that
+ * only use a small subset where the full load to shared memory in `setup_local_page_info` does not
+ * pay for itself.
+ */
+struct flat_nz_map_page_view {
+  // References rather than `page_decode_setup_state`, which holds copies of the page and chunk.
+  struct {
+    PageInfo const& page;
+    ColumnChunkDesc const& col;
+  } setup;
+  page_decode_stream_state stream;
+  // A malformed level section is reported by the decode kernel, which parses the same header.
+  __device__ void set_error_code(decode_error) {}
+};
 
 /**
  * @brief Computes the nz map for each page, one block per page.
@@ -52,7 +72,15 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
                                 size_t num_rows)
 {
   constexpr int num_warps = level_decode_block_size / cudf::detail::warp_size;
-  __shared__ __align__(16) full_page_decode_state state_g;
+  // What thread 0 works out from the page for the whole block.
+  struct page_setup {
+    int first_row;
+    int value_limit;
+    bitmask_type* valid_map;
+    int valid_map_offset;
+    bool walk;  // whether the levels need walking; otherwise thread 0 has set `nz_count`
+  };
+  __shared__ page_setup setup_g;
   __shared__ int warp_valid_counts[num_warps];
   auto const block   = cg::this_thread_block();
   int const page_idx = blockIdx.x;
@@ -61,53 +89,80 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
   if (!pp->has_nz_map(nz_map_kind::DELTA_FLAT)) { return; }
   if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
 
-  auto* const s = &state_g;
-  if (!setup_local_page_info(
-        s, pp, chunks, min_row, num_rows, all_types_filter{}, page_processing_stage::DECODE)) {
-    return;
+  if (t == 0) {
+    setup_g.walk     = false;
+    auto const& page = *pp;
+    auto const& col  = chunks[page.chunk_idx];
+    // Pages outside the read keep `nz_count` unset, as the decode kernel skips them too.
+    if ((page.flags & PAGEINFO_FLAGS_DICTIONARY) == 0 and
+        page_has_rows_to_process(page, col.start_row, min_row, num_rows, false)) {
+      // The same row range `setup_local_page_info` computes for a flat column.
+      size_t const page_start_row = col.start_row + page.chunk_row;
+      size_t const end_row        = min_row + num_rows;
+      int const first_row         = page_start_row >= min_row ? 0 : min_row - page_start_row;
+      int const page_rows         = cuda::std::min(static_cast<size_t>(page.num_rows - first_row),
+                                           end_row - (page_start_row + first_row));
+      // The per-page level buffers are slices of a shared allocation, and bounds preprocessing
+      // sizes each buffer to only the values inside the requested row range, so for a sliced read
+      // it holds fewer than the page contains; scanning past `num_decoded_level_values` reads the
+      // next page's levels. A required page has no level streams at all, so zero is its normal
+      // state and the whole page is in range.
+      int const decoded_value_limit =
+        page.num_decoded_level_values > 0
+          ? cuda::std::min(page.num_input_values, page.num_decoded_level_values)
+          : page.num_input_values;
+      // `first_row` needs no clamp against `decoded_value_limit`: the level buffer is sized over
+      // the pass's row range and a read's range is a subrange of it, so the rows asked for are
+      // always within the levels decoded. The decode kernel places its output with the same value.
+      int const value_limit = cuda::std::min(decoded_value_limit, first_row + page_rows);
+
+      // Parse the start of the level sections to see whether the page can have nulls.
+      flat_nz_map_page_view view{{page, col}};
+      bool has_nulls = false;
+      if (is_nullable(&view) and page.num_input_values > 0) {
+        uint8_t const* cur       = page.page_data;
+        uint8_t const* const end = cur + page.uncompressed_page_size;
+        cur += InitLevelSection(&view, cur, end, level_type::REPETITION);
+        InitLevelSection(&view, cur, end, level_type::DEFINITION);
+        has_nulls = maybe_has_nulls(&view);
+      }
+
+      auto const* def = page.lvl_decode_buf[level_type::DEFINITION];
+      if (not has_nulls) {
+        // A page with no nulls has the identity rank map, which the decode kernels synthesize
+        // from a null `nz_idx`.
+        pp->nz_map->nz_count = value_limit;
+      } else if (def == nullptr) {
+        // An optional page that contributes no rows to this read gets no level buffer.
+        pp->nz_map->nz_count = 0;
+      } else {
+        // The leaf's validity, offset to the page's first output row as `setup_local_page_info`
+        // does for a flat column.
+        size_t const output_offset = page_start_row >= min_row ? page_start_row - min_row : 0;
+        bitmask_type* valid_map    = nullptr;
+        if (col.column_data_base != nullptr) {
+          valid_map = col.valid_map_base[col.max_nesting_depth - 1];
+          if (valid_map != nullptr) { valid_map += output_offset >> 5; }
+        }
+        setup_g = {first_row, value_limit, valid_map, static_cast<int>(output_offset & 0x1f), true};
+      }
+    }
   }
+  block.sync();
+  if (not setup_g.walk) { return; }
 
-  auto& ni = s->nesting.nesting_info[s->setup.col.max_nesting_depth - 1];
-  // The per-page level buffers are slices of a shared allocation, and bounds preprocessing sizes
-  // each buffer to only the values inside the requested row range, so for a sliced read it holds
-  // fewer than the page contains; scanning past `num_decoded_level_values` reads the next page's
-  // levels. A required page has no level streams at all, so zero is its normal state and the whole
-  // page is in range.
-  int const decoded_value_limit =
-    pp->num_decoded_level_values > 0
-      ? min(s->setup.page.num_input_values, pp->num_decoded_level_values)
-      : s->setup.page.num_input_values;
-  // `first_row` needs no clamp against `decoded_value_limit`: the level buffer is sized over the
-  // pass's row range and a read's range is a subrange of it, so the rows asked for are always
-  // within the levels decoded. The consumer uses the same unclamped value to place its output.
-  int const first_row   = s->setup.first_row;
-  int const value_limit = min(decoded_value_limit, first_row + s->setup.num_rows);
-
-  // A required page's rank map is the identity, so there is nothing to materialize. The consumer
-  // treats a null `nz_idx` as the identity map.
-  if (!should_process_nulls(s)) {
-    if (t == 0) { pp->nz_map->nz_count = value_limit; }
-    return;
-  }
-
-  // An optional page that contributes no rows to this read gets no level buffer; there is nothing
-  // to map.
   auto const* def = reinterpret_cast<level_t const*>(pp->lvl_decode_buf[level_type::DEFINITION]);
-  if (def == nullptr) {
-    if (t == 0) { pp->nz_map->nz_count = 0; }
-    return;
-  }
+  // `store_validity` writes through a global `bitmask_type*` that the compiler cannot prove does
+  // not alias `setup_g`, so these would reload from shared memory every iteration unless set here.
+  int const first_row         = setup_g.first_row;
+  int const value_limit       = setup_g.value_limit;
+  auto* const valid_map       = setup_g.valid_map;
+  auto const valid_map_offset = setup_g.valid_map_offset;
 
   auto* const nz_idx = pp->nz_map->nz_idx;
   int const lane     = t % cudf::detail::warp_size;
   int const warp_id  = t / cudf::detail::warp_size;
   int valid_count    = 0;
-
-  // `store_validity` writes through a global `bitmask_type*` that the compiler cannot prove does
-  // not alias the shared decode state, so these reload from shared memory every iteration unless
-  // hoisted. Same for `nz_idx` above.
-  auto* const valid_map       = ni.valid_map;
-  auto const valid_map_offset = ni.valid_map_offset;
 
   for (int value_base = 0; value_base < value_limit; value_base += level_decode_block_size) {
     int const value_pos   = value_base + t;

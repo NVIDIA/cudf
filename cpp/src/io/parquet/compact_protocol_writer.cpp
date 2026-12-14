@@ -24,6 +24,12 @@ size_t CompactProtocolWriter::write(FileMetaData const& f)
   if (not f.key_value_metadata.empty()) { c.field_struct_list(5, f.key_value_metadata); }
   if (not f.created_by.empty()) { c.field_string(6, f.created_by); }
   if (f.column_orders.has_value()) { c.field_struct_list(7, f.column_orders.value()); }
+  if (f.encryption_algorithm.has_value()) {
+    c.field_struct_blob(8, f.encryption_algorithm.value());
+  }
+  if (f.footer_signing_key_metadata.has_value()) {
+    c.field_binary(9, f.footer_signing_key_metadata.value());
+  }
   return c.value();
 }
 
@@ -225,6 +231,10 @@ size_t CompactProtocolWriter::write(ColumnChunk const& s)
     c.field_int(6, s.column_index_offset);
     c.field_int(7, s.column_index_length);
   }
+  if (s.crypto_metadata.has_value()) { c.field_struct_blob(8, s.crypto_metadata.value()); }
+  if (s.encrypted_column_metadata.has_value()) {
+    c.field_binary(9, s.encrypted_column_metadata.value());
+  }
   return c.value();
 }
 
@@ -243,6 +253,8 @@ size_t CompactProtocolWriter::write(ColumnChunkMetaData const& s)
   if (s.dictionary_page_offset != 0) { c.field_int(11, s.dictionary_page_offset); }
   c.field_struct(12, s.statistics);
   if (s.encoding_stats.has_value()) { c.field_struct_list(13, s.encoding_stats.value()); }
+  if (s.bloom_filter_offset.has_value()) { c.field_int(14, s.bloom_filter_offset.value()); }
+  if (s.bloom_filter_length.has_value()) { c.field_int(15, s.bloom_filter_length.value()); }
   if (s.size_statistics.has_value()) { c.field_struct(16, s.size_statistics.value()); }
   return c.value();
 }
@@ -380,10 +392,14 @@ size_t CompactProtocolWriter::write(PageHeader const& page_hdr)
 
 void CompactProtocolFieldWriter::put_byte(uint8_t v) { writer.m_buf.push_back(v); }
 
-void CompactProtocolFieldWriter::put_byte(uint8_t const* raw, uint32_t len)
+void CompactProtocolFieldWriter::put_bytes(uint8_t const* raw, uint32_t len)
 {
-  for (uint32_t i = 0; i < len; i++)
-    writer.m_buf.push_back(raw[i]);
+  writer.m_buf.insert(writer.m_buf.end(), raw, raw + len);
+}
+
+void CompactProtocolFieldWriter::put_bytes(std::string_view str)
+{
+  writer.m_buf.insert(writer.m_buf.end(), str.begin(), str.end());
 }
 
 uint32_t CompactProtocolFieldWriter::put_uint(uint64_t v)
@@ -515,7 +531,7 @@ inline void CompactProtocolFieldWriter::field_struct_blob(int field,
                                                           std::vector<uint8_t> const& val)
 {
   put_field_header(field, current_field_value, FieldType::STRUCT);
-  put_byte(val.data(), static_cast<uint32_t>(val.size()));
+  put_bytes(val.data(), static_cast<uint32_t>(val.size()));
   put_byte(0);
   current_field_value = field;
 }
@@ -524,7 +540,7 @@ inline void CompactProtocolFieldWriter::field_binary(int field, std::vector<uint
 {
   put_field_header(field, current_field_value, FieldType::BINARY);
   put_uint(val.size());
-  put_byte(val.data(), static_cast<uint32_t>(val.size()));
+  put_bytes(val.data(), static_cast<uint32_t>(val.size()));
   current_field_value = field;
 }
 
@@ -532,8 +548,7 @@ inline void CompactProtocolFieldWriter::field_string(int field, std::string cons
 {
   put_field_header(field, current_field_value, FieldType::BINARY);
   put_uint(val.size());
-  // FIXME : replace reinterpret_cast
-  put_byte(reinterpret_cast<uint8_t const*>(val.data()), static_cast<uint32_t>(val.size()));
+  put_bytes(val);
   current_field_value = field;
 }
 
@@ -545,8 +560,7 @@ inline void CompactProtocolFieldWriter::field_string_list(int field,
   if (val.size() >= 0xf) put_uint(val.size());
   for (auto& v : val) {
     put_uint(v.size());
-    // FIXME : replace reinterpret_cast
-    put_byte(reinterpret_cast<uint8_t const*>(v.data()), static_cast<uint32_t>(v.size()));
+    put_bytes(v);
   }
   current_field_value = field;
 }

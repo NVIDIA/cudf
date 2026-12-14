@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import math
+import platform
 from datetime import date
 from decimal import Decimal
 
@@ -425,6 +427,34 @@ def test_arg_max_min(engine: pl.GPUEngine, agg: str) -> None:
     assert_gpu_result_equal(q, engine=engine)
 
 
+@pytest.mark.parametrize("agg", ["arg_max", "arg_min"])
+@pytest.mark.parametrize(
+    "data",
+    [
+        [1.0, float("nan"), 3.0, None],
+        [None, float("nan"), float("nan")],
+        [float("nan"), float("inf")],
+        [float("nan"), float("-inf")],
+    ],
+)
+def test_arg_max_min_nan(engine: pl.GPUEngine, agg: str, data: list) -> None:
+    # https://github.com/jvdd/argminmax/pull/102
+    if (
+        POLARS_VERSION_LT_21
+        and platform.machine() in {"aarch64", "arm64"}
+        and len(data) == 2
+        and data[0] is not None
+        and math.isnan(data[0])
+        and (agg, data[1]) in {("arg_min", float("inf")), ("arg_max", float("-inf"))}
+    ):
+        pytest.skip("Polars 2.0 on ARM64 incorrectly returns the NaN index")
+
+    # NaN is ignored unless every non-null value is NaN
+    df = pl.LazyFrame({"a": pl.Series(data, dtype=pl.Float64)})
+    q = df.select(getattr(pl.col("a"), agg)())
+    assert_gpu_result_equal(q, engine=engine)
+
+
 @pytest.mark.parametrize(
     "data",
     [
@@ -563,6 +593,12 @@ def test_sum_duration_unsupported(engine: pl.GPUEngine):
     df = pl.LazyFrame({"a": pl.Series([1, 2, 3, 4], dtype=pl.Duration("ms"))})
     q = df.select(pl.col("a").sum())
     assert_ir_translation_raises(q, engine, NotImplementedError)
+
+
+def test_mean_duration_unsupported(in_memory_engine: pl.GPUEngine, time_unit):
+    df = pl.LazyFrame({"a": pl.Series([1, 2, 3, 4], dtype=pl.Duration(time_unit))})
+    q = df.select(pl.col("a").mean())
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
 @pytest.mark.parametrize(
@@ -747,6 +783,53 @@ def test_temporal_quantile_median_not_supported(engine: pl.GPUEngine, expr):
     df = pl.LazyFrame({"a": [date(2025, 1, 1), date(2025, 1, 2), date(2025, 1, 3)]})
     q = df.select(expr)
     assert_ir_translation_raises(q, engine, NotImplementedError)
+
+
+@pytest.mark.parametrize(
+    "dtype", [pl.Date(), pl.Datetime("ms"), pl.Datetime("us"), pl.Datetime("ns")]
+)
+def test_temporal_mean_not_supported(in_memory_engine: pl.GPUEngine, dtype):
+    df = pl.LazyFrame(
+        {"a": pl.Series([date(2025, 1, 1), date(2025, 1, 4), None]).cast(dtype)}
+    )
+    q = df.select(pl.col("a").mean())
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
+@pytest.mark.parametrize("set_sorted", [False, True])
+@pytest.mark.parametrize("drop_nulls", [False, True])
+@pytest.mark.parametrize("nulls_last", [False, True])
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize(
+    "data,dtype",
+    [
+        ([3, 1, 2, 1, None, 3, None, 2, 2], pl.Int64),
+        ([1.0, float("nan"), 2.0, float("nan"), None, 1.0, -0.0, 0.0], pl.Float64),
+        (["b", "a", None, "b", "c"], pl.String),
+        ([None, None], pl.Int64),
+        ([7], pl.Int64),
+        ([], pl.Int64),
+    ],
+)
+def test_n_unique_sorted(
+    engine: pl.GPUEngine,
+    data,
+    dtype,
+    descending: bool,  # noqa: FBT001
+    nulls_last: bool,  # noqa: FBT001
+    drop_nulls: bool,  # noqa: FBT001
+    set_sorted: bool,  # noqa: FBT001
+) -> None:
+    values = pl.Series(data, dtype=dtype).sort(
+        descending=descending, nulls_last=nulls_last
+    )
+    col = pl.col("a")
+    if set_sorted:
+        col = col.set_sorted(descending=descending)
+    if drop_nulls:
+        col = col.drop_nulls()
+    q = pl.LazyFrame({"a": values}).select(col.n_unique())
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_n_unique_null_dtype_unsupported(engine: pl.GPUEngine) -> None:

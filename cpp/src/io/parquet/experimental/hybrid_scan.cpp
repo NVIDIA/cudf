@@ -4,7 +4,9 @@
  */
 
 #include "../compact_protocol_reader.hpp"
+#include "io/parquet/hybrid_scan/hybrid_scan_helpers.hpp"
 #include "io/parquet/hybrid_scan/hybrid_scan_impl.hpp"
+#include "io/parquet/reader_impl_helpers.hpp"
 
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/io/experimental/hybrid_scan.hpp>
@@ -13,10 +15,16 @@
 #include <thrust/host_vector.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <exception>
 #include <iterator>
+#include <memory>
 #include <optional>
+#include <ranges>
+#include <span>
+#include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace cudf::io::parquet::experimental {
 
@@ -48,40 +56,84 @@ std::optional<int64_t> dictionary_page_length(std::span<uint8_t const> page_byte
   return page_length;
 }
 
-hybrid_scan_metadata::hybrid_scan_metadata(std::span<uint8_t const> footer_bytes,
-                                           parquet_reader_options const& options)
-  : _metadata{std::make_shared<hybrid_scan::detail::aggregate_reader_metadata>(
-      std::vector<std::span<uint8_t const>>{footer_bytes},
-      options.is_enabled_use_arrow_schema(),
-      options.is_enabled_allow_mismatched_pq_schemas())}
+hybrid_scan_metadata::hybrid_scan_metadata(
+  std::vector<std::shared_ptr<parquet::detail::metadata>>&& sources)
+  : _sources{std::move(sources)}
 {
 }
 
-hybrid_scan_metadata::hybrid_scan_metadata(FileMetaData const& parquet_metadata,
-                                           parquet_reader_options const& options)
-  : _metadata{std::make_shared<hybrid_scan::detail::aggregate_reader_metadata>(
-      std::vector<FileMetaData>{parquet_metadata},
-      options.is_enabled_use_arrow_schema(),
-      options.is_enabled_allow_mismatched_pq_schemas())}
+hybrid_scan_metadata::hybrid_scan_metadata(std::span<uint8_t const> footer_bytes)
+  : hybrid_scan_metadata{std::span<std::span<uint8_t const> const>{&footer_bytes, 1}}
 {
 }
 
-hybrid_scan_metadata::hybrid_scan_metadata(FileMetaData&& parquet_metadata,
-                                           parquet_reader_options const& options)
-  : _metadata{std::make_shared<hybrid_scan::detail::aggregate_reader_metadata>(
-      // Move iterators avoid the copy an initializer list would make
-      std::vector<FileMetaData>(std::make_move_iterator(&parquet_metadata),
-                                std::make_move_iterator(&parquet_metadata + 1)),
-      options.is_enabled_use_arrow_schema(),
-      options.is_enabled_allow_mismatched_pq_schemas())}
+hybrid_scan_metadata::hybrid_scan_metadata(std::span<std::span<uint8_t const> const> footer_bytes)
+  : hybrid_scan_metadata{
+      parquet::detail::parallel_construct_metadatas(footer_bytes, [](auto const& bytes) {
+        return std::make_shared<parquet::detail::metadata>(
+          FileMetaData{hybrid_scan::detail::metadata{bytes}});
+      })}
 {
 }
 
-hybrid_scan_metadata::~hybrid_scan_metadata() = default;
-
-FileMetaData const& hybrid_scan_metadata::parquet_metadata() const
+hybrid_scan_metadata::hybrid_scan_metadata(FileMetaData&& parquet_metadata)
+  : hybrid_scan_metadata{std::vector<std::shared_ptr<parquet::detail::metadata>>{
+      std::make_shared<parquet::detail::metadata>(std::move(parquet_metadata))}}
 {
-  return _metadata->parquet_metadata(0);
+}
+
+hybrid_scan_metadata::hybrid_scan_metadata(std::vector<FileMetaData>&& parquet_metadatas)
+  : hybrid_scan_metadata{[&] {
+      std::vector<std::shared_ptr<parquet::detail::metadata>> sources;
+      sources.reserve(parquet_metadatas.size());
+      std::ranges::transform(parquet_metadatas, std::back_inserter(sources), [](auto& metadata) {
+        return std::make_shared<parquet::detail::metadata>(std::move(metadata));
+      });
+      return sources;
+    }()}
+{
+}
+
+hybrid_scan_metadata::hybrid_scan_metadata(std::span<hybrid_scan_metadata const> metadatas)
+  : hybrid_scan_metadata{[&] {
+      auto all_sources =
+        metadatas | std::views::transform(&hybrid_scan_metadata::_sources) | std::views::join;
+      return std::vector<std::shared_ptr<parquet::detail::metadata>>(all_sources.begin(),
+                                                                     all_sources.end());
+    }()}
+{
+}
+
+std::size_t hybrid_scan_metadata::num_sources() const { return _sources.size(); }
+
+std::shared_ptr<FileMetaData const> hybrid_scan_metadata::parquet_metadata(
+  std::size_t source_index) const
+{
+  CUDF_EXPECTS(source_index < _sources.size(), "Invalid source index", std::out_of_range);
+  return _sources[source_index];
+}
+
+std::vector<std::shared_ptr<FileMetaData const>> hybrid_scan_metadata::parquet_metadatas() const
+{
+  return {_sources.begin(), _sources.end()};
+}
+
+hybrid_scan_metadata hybrid_scan_metadata::slice(std::size_t begin, std::size_t end) const
+{
+  CUDF_EXPECTS(begin <= end and end <= _sources.size(), "Invalid source range", std::out_of_range);
+  return hybrid_scan_metadata{std::vector<std::shared_ptr<parquet::detail::metadata>>(
+    _sources.begin() + begin, _sources.begin() + end)};
+}
+
+hybrid_scan_metadata hybrid_scan_metadata::select(std::span<std::size_t const> source_indices) const
+{
+  std::vector<std::shared_ptr<parquet::detail::metadata>> sources;
+  sources.reserve(source_indices.size());
+  std::ranges::transform(source_indices, std::back_inserter(sources), [&](auto source_index) {
+    CUDF_EXPECTS(source_index < _sources.size(), "Invalid source index", std::out_of_range);
+    return _sources[source_index];
+  });
+  return hybrid_scan_metadata{std::move(sources)};
 }
 
 hybrid_scan_reader::hybrid_scan_reader(std::span<uint8_t const> footer_bytes,
@@ -108,9 +160,18 @@ hybrid_scan_reader::hybrid_scan_reader(FileMetaData&& parquet_metadata,
 {
 }
 
-hybrid_scan_reader::hybrid_scan_reader(hybrid_scan_metadata metadata)
-  : _impl{
-      std::make_unique<hybrid_scan::detail::hybrid_scan_reader_impl>(std::move(metadata._metadata))}
+hybrid_scan_reader::hybrid_scan_reader(hybrid_scan_metadata metadata,
+                                       parquet_reader_options const& options)
+  : _impl{[&] {
+      CUDF_EXPECTS(metadata.num_sources() == 1,
+                   "Hybrid scan reader requires metadata of exactly one source",
+                   std::invalid_argument);
+      return std::make_unique<hybrid_scan::detail::hybrid_scan_reader_impl>(
+        std::make_shared<hybrid_scan::detail::aggregate_reader_metadata>(
+          std::move(metadata._sources),
+          options.is_enabled_use_arrow_schema(),
+          options.is_enabled_allow_mismatched_pq_schemas()));
+    }()}
 {
 }
 
@@ -121,7 +182,7 @@ hybrid_scan_reader::~hybrid_scan_reader() = default;
   return _impl->page_index_byte_ranges().front();
 }
 
-[[nodiscard]] FileMetaData hybrid_scan_reader::parquet_metadata() const
+[[nodiscard]] std::shared_ptr<FileMetaData const> hybrid_scan_reader::parquet_metadata() const
 {
   return _impl->parquet_metadatas().front();
 }
@@ -171,7 +232,8 @@ std::vector<size_type> hybrid_scan_reader::filter_row_groups_with_byte_range(
 std::vector<cudf::size_type> hybrid_scan_reader::filter_row_groups_with_stats(
   std::span<size_type const> row_group_indices,
   parquet_reader_options const& options,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
@@ -179,7 +241,7 @@ std::vector<cudf::size_type> hybrid_scan_reader::filter_row_groups_with_stats(
   auto const input_row_group_indices =
     std::vector<std::vector<size_type>>{{row_group_indices.begin(), row_group_indices.end()}};
 
-  return _impl->filter_row_groups_with_stats(input_row_group_indices, options, stream).front();
+  return _impl->filter_row_groups_with_stats(input_row_group_indices, options, stream, mr).front();
 }
 
 std::vector<text::byte_range_info> hybrid_scan_reader::bloom_filters_byte_ranges(
@@ -228,7 +290,8 @@ std::vector<cudf::size_type> hybrid_scan_reader::filter_row_groups_with_dictiona
   std::span<cudf::device_span<uint8_t const> const> dictionary_page_data,
   std::span<size_type const> row_group_indices,
   parquet_reader_options const& options,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
@@ -238,7 +301,7 @@ std::vector<cudf::size_type> hybrid_scan_reader::filter_row_groups_with_dictiona
 
   return _impl
     ->filter_row_groups_with_dictionary_pages(
-      dictionary_page_data, input_row_group_indices, options, stream)
+      dictionary_page_data, input_row_group_indices, options, stream, mr)
     .front();
 }
 
@@ -246,7 +309,8 @@ std::vector<cudf::size_type> hybrid_scan_reader::filter_row_groups_with_bloom_fi
   std::span<cudf::device_span<uint8_t const> const> bloom_filter_data,
   std::span<size_type const> row_group_indices,
   parquet_reader_options const& options,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
@@ -256,7 +320,7 @@ std::vector<cudf::size_type> hybrid_scan_reader::filter_row_groups_with_bloom_fi
 
   return _impl
     ->filter_row_groups_with_bloom_filters(
-      bloom_filter_data, input_row_group_indices, options, stream)
+      bloom_filter_data, input_row_group_indices, options, stream, mr)
     .front();
 }
 
@@ -317,8 +381,10 @@ table_with_metadata hybrid_scan_reader::materialize_filter_columns(
   auto const input_row_group_indices =
     std::vector<std::vector<size_type>>{{row_group_indices.begin(), row_group_indices.end()}};
 
-  return _impl->materialize_table<read_columns_mode::FILTER_COLUMNS>(
+  auto output = _impl->materialize_table<read_columns_mode::FILTER_COLUMNS>(
     input_row_group_indices, column_chunk_data, row_mask, mask_data_pages, options, stream, mr);
+  _impl->update_row_mask_null_count(row_mask);
+  return output;
 }
 
 [[nodiscard]] std::vector<text::byte_range_info>
@@ -340,7 +406,8 @@ std::vector<byte_range_info> hybrid_scan_reader::payload_pages_byte_ranges(
   std::span<size_type const> row_group_indices,
   cudf::column_view const& row_mask,
   parquet_reader_options const& options,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
@@ -348,7 +415,8 @@ std::vector<byte_range_info> hybrid_scan_reader::payload_pages_byte_ranges(
   auto const input_row_group_indices =
     std::vector<std::vector<size_type>>{{row_group_indices.begin(), row_group_indices.end()}};
 
-  return _impl->sparse_payload_pages_byte_ranges(input_row_group_indices, row_mask, options, stream)
+  return _impl
+    ->sparse_payload_pages_byte_ranges(input_row_group_indices, row_mask, options, stream, mr)
     .first;
 }
 
@@ -440,7 +508,9 @@ table_with_metadata hybrid_scan_reader::materialize_filter_columns_chunk(
 {
   CUDF_FUNC_RANGE();
 
-  return _impl->materialize_table_chunk<read_columns_mode::FILTER_COLUMNS>(row_mask);
+  auto output = _impl->materialize_table_chunk<read_columns_mode::FILTER_COLUMNS>(row_mask);
+  _impl->update_row_mask_null_count(row_mask);
+  return output;
 }
 
 void hybrid_scan_reader::setup_chunking_for_payload_columns(

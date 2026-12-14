@@ -349,6 +349,34 @@ def test_to_datetime(
 
 
 @pytest.mark.parametrize(
+    "format",
+    [
+        "%Y-%m-%dT%H:%M:%S%#z",
+        "%#z",
+        # A literal "%%" does not cancel a following "%#" flag.
+        "%Y-%m-%d %%%#z",
+    ],
+)
+def test_to_datetime_unsupported_format_raises(engine: pl.GPUEngine, format):
+    df = pl.LazyFrame({"a": ["2020-01-01T00:00:00Z", "invalid"]})
+    q = df.select(
+        pl.col("a").str.strptime(pl.Datetime, format, strict=False, cache=False)
+    )
+    assert_ir_translation_raises(q, engine, NotImplementedError)
+
+
+def test_to_datetime_escaped_percent_hash(engine: pl.GPUEngine):
+    # "%%" is a literal "%", so "%%#" is not the "#" flag. The literal suffix
+    # is "#x" rather than "#z": Polars matches the "%#z" substring of "%%#z"
+    # as a timezone directive and rejects every conversion.
+    df = pl.LazyFrame({"a": ["2020-01-01 %#x", "2021-06-15 %#x"]})
+    q = df.select(
+        pl.col("a").str.strptime(pl.Datetime("ms"), "%Y-%m-%d %%#x", cache=False)
+    )
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
     "target, repl",
     [("a", "a"), ("Wı", "☺"), ("FG", ""), ("doesnotexist", "blahblah")],  # noqa: RUF001
 )
@@ -498,7 +526,7 @@ def test_invalid_regex_raises():
         q.collect(engine=pl.GPUEngine(executor="in-memory", raise_on_fail=True))
 
 
-@pytest.mark.parametrize("pattern", ["a{1000}", "a(?-i:B)", ""])
+@pytest.mark.parametrize("pattern", ["a{1000}", "(?x)a b", ""])
 def test_unsupported_regex_raises(engine: pl.GPUEngine, pattern):
     df = pl.LazyFrame({"a": ["abc"]})
 
@@ -524,6 +552,11 @@ def test_unsupported_regex_raises(engine: pl.GPUEngine, pattern):
         "x(?i)Y",
         "(?s)",
         "(?i)(?m)",
+        "a(?-i:B)",
+        "(?i)a(?-i)B",
+        "(?i:a(?-i:b))",
+        "(?m-i)^ab$",
+        "(?s)a(?-s).b",
     ],
 )
 def test_regex_inline_flags(engine: pl.GPUEngine, pattern):
@@ -896,9 +929,6 @@ def test_contains_any(engine: pl.GPUEngine, ldf, ascii_case_insensitive):
 
 
 def test_contains_any_empty(engine: pl.GPUEngine):
-    # libcudf's ``contains_multiple`` asserts ``num_blocks > 0`` and crashes
-    # on a zero-row input, so the expression short-circuits to an empty
-    # bool column.
     ldf = pl.LazyFrame({"a": pl.Series([], dtype=pl.String)})
     q = ldf.select(pl.col("a").str.contains_any(["a", "b"]))
     assert_gpu_result_equal(q, engine=engine)
@@ -1045,6 +1075,115 @@ def test_extract_groups(engine: pl.GPUEngine, ldf_extract):
     assert_gpu_result_equal(q, engine=engine)
 
 
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        r"\d+",
+        r"\d+?",
+        r"[a-z]+=\d+",
+        r"(?:foo|bar)",
+        r"(?i)ab",
+        r"(?i:a)b",
+        r"(?m)^[A-Z]+",
+        r"\$\d+",
+        r"[$]\d+",
+    ],
+)
+def test_extract_all(engine: pl.GPUEngine, pattern):
+    df = pl.LazyFrame(
+        {
+            "a": [
+                "é 123-éé a=1 b=2 $123",
+                "AB Ab foo\nBAR bar",
+                "",
+                "no-match",
+                None,
+            ]
+        }
+    )
+    q = df.select(pl.col("a").str.extract_all(pattern))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "values,pattern",
+    [
+        (["123 abc", None, ""], pl.lit(None, dtype=pl.String)),
+        ([], pl.lit(None, dtype=pl.String)),
+        ([], r"\d+"),
+        ([None, None], r"\d+"),
+    ],
+    ids=[
+        "null-pattern",
+        "empty-null-pattern",
+        "empty",
+        "all-null",
+    ],
+)
+def test_extract_all_edge_cases(engine: pl.GPUEngine, values, pattern):
+    df = pl.LazyFrame({"a": pl.Series(values, dtype=pl.String)})
+    q = df.select(pl.col("a").str.extract_all(pattern))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "",
+        "a\x00b",
+        "\\",
+        r"\b",
+        r"\b\w+\b",
+        r"c\Z",
+        r"\101",
+        r"[\v]",
+        r"[\u0041]",
+        r"\xe9",
+        r"[\t-\r]",
+        "[",
+        "a(?i)b",
+        r"(?<key>[a-z]+)",
+        "[a-z&&[^c]]",
+        r"[^[a-z]]",
+        r"[a[0-9]]",
+        r"[a[:digit:]]",
+        r"(\d+)",
+        r"(\d+)-\w+",
+        r"([a-z]+)=(\d+)",
+        r"(?P<key>[a-z]+)",
+        r"a*",
+        r"a?",
+        r"a{0,3}",
+        r"a|",
+        r"a$",
+        r"^$",
+        r"\B",
+        r"a{1000}",
+        r"(?x)a b",
+        r"(?=a)",
+    ],
+)
+def test_extract_all_unsupported(in_memory_engine: pl.GPUEngine, pattern):
+    df = pl.LazyFrame({"a": ["a-1 b-2"]})
+    q = df.select(pl.col("a").str.extract_all(pattern))
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
+def test_extract_all_column_pattern_unsupported(in_memory_engine: pl.GPUEngine):
+    df = pl.LazyFrame({"a": ["a1", "b2"], "p": [r"\d+", r"[a-z]+"]})
+    q = df.select(pl.col("a").str.extract_all(pl.col("p")))
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
+@pytest.mark.parametrize("pattern", [pl.lit(None), pl.lit(123)])
+def test_extract_all_non_string_pattern_unsupported(
+    in_memory_engine: pl.GPUEngine, pattern
+):
+    df = pl.LazyFrame({"a": ["a1", "b2"]})
+    q = df.select(pl.col("a").str.extract_all(pattern))
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
 def test_len_bytes(engine: pl.GPUEngine, ldf):
     q = ldf.select(pl.col("a").str.len_bytes())
     assert_gpu_result_equal(q, engine=engine)
@@ -1093,4 +1232,27 @@ def test_split_regex_not_supported(engine: pl.GPUEngine):
 def test_escape_regex(engine: pl.GPUEngine, data):
     lf = pl.LazyFrame({"a": pl.Series(data, dtype=pl.String)})
     q = lf.select(pl.col("a").str.escape_regex())
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pl.col("s").str.contains(""),
+        pl.col("s").str.extract_all(r"\d"),
+        pl.col("s").str.find(""),
+        pl.col("s").str.head(0),
+        pl.col("s").str.tail(0),
+        pl.col("s").cast(pl.Int64, strict=False),
+    ],
+)
+def test_sliced_input_with_nulls(engine: pl.GPUEngine, expr):
+    # sort().slice() hands the expression a column with a nonzero offset.
+    ldf = pl.LazyFrame(
+        {
+            "s": ["0", None, "2", "3", "x", "5", None, "7", "x", "9"],
+            "k": range(10),
+        }
+    )
+    q = ldf.sort("k").slice(3, 6).select(expr)
     assert_gpu_result_equal(q, engine=engine)

@@ -7,7 +7,7 @@ set -euo pipefail
 # shellcheck source=ci/build_wheel_common.sh
 source ./ci/build_wheel_common.sh
 
-# Complete the shared prerequisites before building independent Python wheels.
+trap 'cleanup_builds' EXIT
 
 RAPIDS_CUDA_MAJOR="${RAPIDS_CUDA_VERSION%%.*}"
 RAPIDS_PY_CUDA_SUFFIX="$(rapids-wheel-ctk-name-gen "${RAPIDS_CUDA_VERSION}")"
@@ -48,8 +48,7 @@ add_wheel_constraint() {
   echo "${package_name}-${RAPIDS_PY_CUDA_SUFFIX} @ file://${wheel_paths[0]}" >> "${PIP_CONSTRAINT}"
 }
 
-(
-  setup_build_log libcudf-serial-build.log
+build_libcudf_wheel() {
   SKBUILD_CMAKE_ARGS="-DUSE_NVCOMP_RUNTIME_WHEEL=ON" \
     build_package_wheel libcudf libcudf python/libcudf
 
@@ -61,9 +60,9 @@ add_wheel_constraint() {
   ./ci/check_symbols.sh "${LIBCUDF_LIBRARY}"
 
   if [[ "${RAPIDS_CUDA_MAJOR}" == "12" ]]; then
-    libcudf_max_wheel_size=650M
+    libcudf_max_wheel_size=575M
   else
-    libcudf_max_wheel_size=300M
+    libcudf_max_wheel_size=275M
   fi
   finalize_package_wheel \
     libcudf \
@@ -71,13 +70,12 @@ add_wheel_constraint() {
     "${libcudf_max_wheel_size}" \
     "$(rapids-artifact-name wheel_cpp libcudf cudf --cuda "${RAPIDS_CUDA_VERSION}")"
 
-  # Dependent builds consume the constraint file, not this subshell's wheel-directory variable.
+  # Child shell variables do not reach sibling builds; publish the repaired
+  # wheel through their shared constraint file instead.
   add_wheel_constraint libcudf "${RAPIDS_WHEEL_BLD_OUTPUT_DIR}/libcudf_*.whl"
-) &
-wait_for_builds "$!" libcudf-serial-build.log
+}
 
-(
-  setup_build_log libcudf-streaming-serial-build.log
+build_libcudf_streaming_wheel() {
   build_package_wheel libcudf_streaming libcudf_streaming python/libcudf_streaming
 
   repair_wheel python/libcudf_streaming/dist/*
@@ -89,14 +87,9 @@ wait_for_builds "$!" libcudf-serial-build.log
     "$(rapids-artifact-name wheel_cpp libcudf-streaming cudf --cuda "${RAPIDS_CUDA_VERSION}")"
 
   add_wheel_constraint libcudf-streaming "${RAPIDS_WHEEL_BLD_OUTPUT_DIR}/libcudf_streaming_*.whl"
-) &
-wait_for_builds "$!" libcudf-streaming-serial-build.log
+}
 
-# All wheels in this stage use the stable Python ABI.
-export RAPIDS_PY_API="cp${RAPIDS_PY_VERSION//./}"
-
-(
-  setup_build_log pylibcudf-serial-build.log
+build_pylibcudf_wheel() {
   build_package_wheel \
     pylibcudf \
     pylibcudf \
@@ -114,26 +107,9 @@ export RAPIDS_PY_API="cp${RAPIDS_PY_VERSION//./}"
     "$(rapids-artifact-name wheel_python pylibcudf cudf --stable --cuda "${RAPIDS_CUDA_VERSION}")"
 
   add_wheel_constraint pylibcudf "${RAPIDS_WHEEL_BLD_OUTPUT_DIR}/pylibcudf_*.whl"
-) &
-wait_for_builds "$!" pylibcudf-serial-build.log
-(
-  setup_build_log cudf-parallel-build.log
-  export SCCACHE_SERVER_PORT=4227
-  build_package_wheel cudf cudf python/cudf --stable
+}
 
-  repair_wheel python/cudf/dist/*
-
-  finalize_package_wheel \
-    cudf \
-    python/cudf \
-    5M \
-    "$(rapids-artifact-name wheel_python cudf cudf --stable --cuda "${RAPIDS_CUDA_VERSION}")"
-) &
-cudf_pid=$!
-
-(
-  setup_build_log cudf-streaming-parallel-build.log
-  export SCCACHE_SERVER_PORT=4228
+build_cudf_streaming_wheel() {
   build_package_wheel \
     cudf_streaming \
     cudf-streaming \
@@ -149,6 +125,30 @@ cudf_pid=$!
     python/cudf_streaming \
     2M \
     "$(rapids-artifact-name wheel_python cudf-streaming cudf --stable --cuda "${RAPIDS_CUDA_VERSION}")"
-) &
-streaming_pid=$!
-wait_for_builds "${cudf_pid}" cudf-parallel-build.log "${streaming_pid}" cudf-streaming-parallel-build.log
+}
+
+# Repair and validate libcudf before dependent builds resolve its local wheel.
+run_logged_build libcudf-serial-build.log build_libcudf_wheel &
+wait_for_builds "$!" libcudf-serial-build.log
+
+# libcudf-streaming and pylibcudf both depend only on libcudf, so build them in
+# parallel. RAPIDS_PY_API only affects --stable builds (pylibcudf), so exporting
+# it here is a no-op for the libcudf-streaming C++ wheel.
+export RAPIDS_PY_API="cp${RAPIDS_PY_VERSION//./}"
+run_logged_build libcudf-streaming-parallel-build.log \
+  build_libcudf_streaming_wheel &
+libcudf_streaming_pid=$!
+
+run_logged_build pylibcudf-parallel-build.log \
+  build_pylibcudf_wheel &
+pylibcudf_pid=$!
+
+# cudf-streaming requires both wheels. Join their builds before its resolver
+# reads the constraint file they each appended to.
+wait_for_builds \
+  "${libcudf_streaming_pid}" libcudf-streaming-parallel-build.log \
+  "${pylibcudf_pid}" pylibcudf-parallel-build.log
+
+run_logged_build cudf-streaming-parallel-build.log \
+  build_cudf_streaming_wheel &
+wait_for_builds "$!" cudf-streaming-parallel-build.log

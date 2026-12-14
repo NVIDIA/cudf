@@ -16,12 +16,14 @@ from cudf_polars.containers import Column, DataFrame, DataType
 from cudf_polars.dsl.expr import Col
 from cudf_polars.dsl.ir import Empty
 from cudf_polars.dsl.utils.naming import names_to_indices, unique_names
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
 from cudf_polars.streaming.actor_graph.utils import (
     chunk_to_frame,
     concat_batch,
     empty_table_chunk,
 )
+from cudf_polars.utils.dtypes import make_empty_column
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -174,16 +176,12 @@ def select_local_split_candidates(
             [
                 *df.columns,
                 Column(
-                    plc.column_factories.make_empty_column(
-                        part_id_dtype.plc_type, stream=df.stream
-                    ),
+                    make_empty_column(part_id_dtype, df.stream),
                     dtype=part_id_dtype,
                     name=next(name_gen),
                 ),
                 Column(
-                    plc.column_factories.make_empty_column(
-                        part_id_dtype.plc_type, stream=df.stream
-                    ),
+                    make_empty_column(part_id_dtype, df.stream),
                     dtype=part_id_dtype,
                     name=next(name_gen),
                 ),
@@ -356,12 +354,19 @@ async def compute_sort_boundaries(
             exclusive_view=True,
             br=context.br(),
         )
-        allgather = AllGatherManager(context, comm, allgather_id)
-        with allgather.inserting() as inserter:
-            await inserter.insert(comm.rank, chunk)
-        concat_table = await allgather.extract_concatenated(
-            stream, ordered=True, ir_context=ir_context
-        )
+        async with AllGatherManager(
+            context,
+            comm,
+            allgather_id,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.BOUNDARIES_ALLGATHER
+            ),
+        ) as allgather:
+            with allgather.inserting() as inserter:
+                await inserter.insert(comm.rank, chunk)
+            concat_table = await allgather.extract_concatenated(
+                stream, ordered=True, ir_context=ir_context
+            )
         return get_final_sort_boundaries(
             DataFrame.from_table(
                 concat_table,

@@ -306,7 +306,7 @@ public class DeletionVector {
                                             rowGroupNumRows,
                                             areRetentionVectors,
                                             opts.isOutputDictColumns());
-    return new Table(columnHandles);
+    return Table.fromRowCountAndColumns(columnHandles);
   }
 
   /**
@@ -497,7 +497,7 @@ public class DeletionVector {
       }
 
       long[] columnPtrs = parquetChunkedReaderReadChunk(readerHandle);
-      return columnPtrs != null ? new Table(columnPtrs) : null;
+      return columnPtrs != null ? Table.fromRowCountAndColumns(columnPtrs) : null;
     }
 
     @Override

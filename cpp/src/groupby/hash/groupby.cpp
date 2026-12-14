@@ -22,6 +22,8 @@
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/groupby.hpp>
 #include <cudf/lists/detail/stream_compaction.hpp>
+#include <cudf/null_mask.hpp>
+#include <cudf/structs/structs_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -31,7 +33,6 @@
 
 #include <algorithm>
 #include <memory>
-#include <unordered_map>
 #include <utility>
 
 namespace cudf {
@@ -84,43 +85,64 @@ bool needs_stable_groups(aggregation::Kind kind)
  * @param column_0 The first column
  * @param column_1 The second column
  * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Memory resources; the new null mask is allocated from the temporary resource
  * @return tuple with new null mask (if null masks of input differ) and new column views
  */
 auto column_view_with_common_nulls(column_view const& column_0,
                                    column_view const& column_1,
-                                   cuda::stream_ref stream)
+                                   cuda::stream_ref stream,
+                                   cudf::memory_resources mr)
 {
-  auto [new_nullmask, null_count] = cudf::bitmask_and(
-    table_view{{column_0, column_1}}, stream, cudf::get_current_device_resource_ref());
+  auto [new_nullmask, null_count] =
+    cudf::bitmask_and(table_view{{column_0, column_1}}, stream, mr.as_temporary());
   if (null_count == 0) { return std::make_tuple(std::move(new_nullmask), column_0, column_1); }
-  auto column_view_with_new_nullmask = [](auto const& col, void* nullmask, auto null_count) {
-    return column_view(col.type(),
-                       col.size(),
-                       col.head(),
-                       static_cast<cudf::bitmask_type const*>(nullmask),
-                       null_count,
-                       col.offset(),
-                       std::vector(col.child_begin(), col.child_end()));
-  };
-  auto new_column_0 = null_count == column_0.null_count()
-                        ? column_0
-                        : column_view_with_new_nullmask(column_0, new_nullmask.data(), null_count);
-  auto new_column_1 = null_count == column_1.null_count()
-                        ? column_1
-                        : column_view_with_new_nullmask(column_1, new_nullmask.data(), null_count);
+  // The new null mask starts at bit 0, so a sliced column is viewed from its first row with no
+  // offset. The view must keep pointing into the input's memory because the result cache keys on
+  // it.
+  auto column_view_with_new_nullmask =
+    [](column_view const& col, bitmask_type const* nullmask, size_type null_count) {
+      if (null_count == col.null_count()) { return col; }
+      auto const data_from_first_row = [](column_view const& c) {
+        return static_cast<char const*>(c.head()) + c.offset() * cudf::size_of(c.type());
+      };
+      if (col.offset() == 0) {
+        return column_view(col.type(),
+                           col.size(),
+                           col.head(),
+                           nullmask,
+                           null_count,
+                           0,
+                           std::vector(col.child_begin(), col.child_end()));
+      }
+      if (col.type().id() == type_id::DICTIONARY32) {
+        auto const dictionary = dictionary_column_view{col};
+        auto const indices    = dictionary.get_indices_annotated();
+        return column_view(
+          col.type(),
+          col.size(),
+          nullptr,
+          nullmask,
+          null_count,
+          0,
+          {column_view(indices.type(), col.size(), data_from_first_row(indices), nullptr, 0),
+           dictionary.keys()});
+      }
+      return column_view(
+        col.type(), col.size(), data_from_first_row(col), nullmask, null_count, 0, {});
+    };
+  auto const nullmask = static_cast<bitmask_type const*>(new_nullmask.data());
+  auto new_column_0   = column_view_with_new_nullmask(column_0, nullmask, null_count);
+  auto new_column_1   = column_view_with_new_nullmask(column_1, nullmask, null_count);
   return std::make_tuple(std::move(new_nullmask), new_column_0, new_column_1);
 }
 
 }  // namespace
 
 /**
- * @brief Functor to dispatch aggregation with
+ * @brief Functor to compute groupby aggregations with `aggregation_dispatcher`
  *
- * This functor is to be used with `aggregation_dispatcher` to compute the
- * appropriate aggregation. If the values on which to run the aggregation are
- * unchanged, then this functor should be re-used. This is because it stores
- * memoised sorted and/or grouped values and re-using will save on computation
- * of these values.
+ * Reuse one instance for every aggregation on the same values so that they share the memoized
+ * grouped and sorted values.
  */
 struct aggregate_result_functor final : store_result_functor {
   aggregate_result_functor(column_view const& values,
@@ -173,13 +195,11 @@ void aggregate_result_functor::operator()<aggregation::HISTOGRAM>(aggregation co
       values, agg, detail::make_singleton_histograms(release_grouped_values(), stream, mr));
     return;
   }
-  cache.add_result(values,
-                   agg,
-                   detail::group_histogram(get_unordered_grouped_values(),
-                                           helper.group_labels(stream, mr),
-                                           num_groups,
-                                           stream,
-                                           mr.get_output_mr()));
+  cache.add_result(
+    values,
+    agg,
+    detail::group_histogram(
+      get_unordered_grouped_values(), helper.group_labels(stream, mr), num_groups, stream, mr));
 }
 
 template <>
@@ -199,7 +219,7 @@ void aggregate_result_functor::operator()<aggregation::QUANTILE>(aggregation con
                                         quantile_agg._quantiles,
                                         quantile_agg._interpolation,
                                         stream,
-                                        mr.get_output_mr());
+                                        mr);
   cache.add_result(values, agg, std::move(result));
 }
 
@@ -219,7 +239,7 @@ void aggregate_result_functor::operator()<aggregation::MEDIAN>(aggregation const
                                         {0.5},
                                         interpolation::LINEAR,
                                         stream,
-                                        mr.get_output_mr());
+                                        mr);
   cache.add_result(values, agg, std::move(result));
 }
 
@@ -236,7 +256,7 @@ void aggregate_result_functor::operator()<aggregation::NUNIQUE>(aggregation cons
                                       helper.group_offsets(stream, mr),
                                       nunique_agg._null_handling,
                                       stream,
-                                      mr.get_output_mr());
+                                      mr);
   cache.add_result(values, agg, std::move(result));
 }
 
@@ -325,7 +345,7 @@ void aggregate_result_functor::operator()<aggregation::COLLECT_SET>(aggregation 
                                            nans_equal,
                                            duplicate_keep_option::KEEP_ANY,
                                            stream,
-                                           mr.get_output_mr()));
+                                           mr));
 }
 
 /**
@@ -354,7 +374,7 @@ void aggregate_result_functor::operator()<aggregation::MERGE_LISTS>(aggregation 
                                              helper.group_offsets(stream, mr),
                                              helper.num_groups(stream, mr),
                                              stream,
-                                             mr.get_output_mr()));
+                                             mr));
 }
 
 /**
@@ -399,7 +419,7 @@ void aggregate_result_functor::operator()<aggregation::MERGE_SETS>(aggregation c
                                            merge_sets_agg._nans_equal,
                                            duplicate_keep_option::KEEP_ANY,
                                            stream,
-                                           mr.get_output_mr()));
+                                           mr));
 }
 
 /**
@@ -430,7 +450,7 @@ void aggregate_result_functor::operator()<aggregation::MERGE_M2>(aggregation con
                                           helper.group_offsets(stream, mr),
                                           helper.num_groups(stream, mr),
                                           stream,
-                                          mr.get_output_mr()));
+                                          mr));
 }
 
 /**
@@ -450,7 +470,7 @@ void aggregate_result_functor::operator()<aggregation::MERGE_HISTOGRAM>(aggregat
                                                  helper.group_offsets(stream, mr),
                                                  helper.num_groups(stream, mr),
                                                  stream,
-                                                 mr.get_output_mr()));
+                                                 mr));
 }
 
 /**
@@ -469,8 +489,12 @@ void aggregate_result_functor::operator()<aggregation::COVARIANCE>(aggregation c
   auto const& cov_agg = dynamic_cast<cudf::detail::covariance_aggregation const&>(agg);
   // Covariance only for valid values in both columns.
   // in non-identical null mask cases, this prevents caching of the results - STD, MEAN, COUNT.
+  auto const structs_values = structs_column_view{values};
   auto [_, values_child0, values_child1] =
-    column_view_with_common_nulls(values.child(0), values.child(1), stream);
+    column_view_with_common_nulls(structs_values.get_sliced_child(0, stream),
+                                  structs_values.get_sliced_child(1, stream),
+                                  stream,
+                                  mr);
 
   auto mean_agg = make_mean_aggregation();
   aggregate_result_functor(values_child0, helper, cache, expose_intermediates, stream, mr)
@@ -520,8 +544,12 @@ void aggregate_result_functor::operator()<aggregation::CORRELATION>(aggregation 
 
   // Correlation only for valid values in both columns.
   // in non-identical null mask cases, this prevents caching of the results - STD, MEAN, COUNT
+  auto const structs_values = structs_column_view{values};
   auto [_, values_child0, values_child1] =
-    column_view_with_common_nulls(values.child(0), values.child(1), stream);
+    column_view_with_common_nulls(structs_values.get_sliced_child(0, stream),
+                                  structs_values.get_sliced_child(1, stream),
+                                  stream,
+                                  mr);
 
   auto std_agg = make_std_aggregation();
   aggregate_result_functor(values_child0, helper, cache, expose_intermediates, stream, mr)
@@ -562,9 +590,7 @@ void aggregate_result_functor::operator()<aggregation::CORRELATION>(aggregation 
   auto const stddev1    = cache.get_result(values_child1, *std_agg);
   auto const covariance = cache.get_result(values, *cov_agg);
   cache.add_result(
-    values,
-    agg,
-    detail::group_correlation(covariance, stddev0, stddev1, stream, mr.get_output_mr()));
+    values, agg, detail::group_correlation(covariance, stddev0, stddev1, stream, mr));
 }
 
 /**
@@ -613,7 +639,7 @@ void aggregate_result_functor::operator()<aggregation::TDIGEST>(aggregation cons
                      helper.num_groups(stream, mr),
                      max_centroids,
                      stream,
-                     mr.get_output_mr()));
+                     mr));
 }
 
 /**
@@ -647,15 +673,23 @@ void aggregate_result_functor::operator()<aggregation::MERGE_TDIGEST>(aggregatio
 
   auto const max_centroids =
     dynamic_cast<cudf::detail::merge_tdigest_aggregation const&>(agg).max_centroids;
+  // tdigest_column_view reads its children without the offset and size of a sliced column, so
+  // merge a copy of sliced presorted values. A prefix slice has no offset, but its children still
+  // hold the rows after its end.
+  auto const grouped = get_grouped_values();
+  auto const sliced  = grouped.offset() != 0 ||
+                      (grouped.num_children() > 0 && grouped.child(0).size() != grouped.size());
+  auto const copy =
+    sliced ? std::make_unique<column>(grouped, stream, mr.get_temporary_mr()) : nullptr;
   cache.add_result(values,
                    agg,
-                   cudf::tdigest::detail::group_merge_tdigest(get_grouped_values(),
+                   cudf::tdigest::detail::group_merge_tdigest(copy ? copy->view() : grouped,
                                                               helper.group_offsets(stream, mr),
                                                               helper.group_labels(stream, mr),
                                                               helper.num_groups(stream, mr),
                                                               max_centroids,
                                                               stream,
-                                                              mr.get_output_mr()));
+                                                              mr));
 }
 
 template <>
@@ -669,7 +703,7 @@ void aggregate_result_functor::operator()<aggregation::BITWISE_AGG>(aggregation 
                                       helper.group_labels(stream, mr),
                                       helper.num_groups(stream, mr),
                                       stream,
-                                      mr.get_output_mr());
+                                      mr);
   cache.add_result(values, agg, std::move(result));
 }
 
@@ -681,12 +715,8 @@ void aggregate_result_functor::operator()<aggregation::TOP_K>(aggregation const&
   auto const k          = dynamic_cast<cudf::detail::top_k_aggregation const&>(agg).k;
   auto const topk_order = dynamic_cast<cudf::detail::top_k_aggregation const&>(agg).topk_order;
 
-  auto result = detail::group_top_k(k,
-                                    topk_order,
-                                    get_unordered_grouped_values(),
-                                    helper.group_offsets(stream, mr),
-                                    stream,
-                                    mr.get_output_mr());
+  auto result = detail::group_top_k(
+    k, topk_order, get_unordered_grouped_values(), helper.group_offsets(stream, mr), stream, mr);
   cache.add_result(values, agg, std::move(result));
 }
 
@@ -732,7 +762,7 @@ void aggregate_result_functor::operator()<aggregation::HOST_UDF>(aggregation con
     };
   }
 
-  cache.add_result(values, agg, (*udf_ptr)(stream, mr.get_output_mr()));
+  cache.add_result(values, agg, (*udf_ptr)(stream, mr));
 }
 
 }  // namespace detail
@@ -800,7 +830,7 @@ std::pair<std::unique_ptr<table>, std::vector<aggregation_result>> detail::hash:
     }
   }
 
-  auto results = detail::extract_results(requests, cache, stream, mr.get_output_mr());
+  auto results = detail::extract_results(requests, cache, stream, mr);
 
   return std::pair(helper.distinct_keys(stream, mr), std::move(results));
 }

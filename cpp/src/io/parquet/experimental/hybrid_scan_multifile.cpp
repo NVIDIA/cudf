@@ -3,23 +3,27 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "io/parquet/hybrid_scan/hybrid_scan_helpers.hpp"
 #include "io/parquet/hybrid_scan/hybrid_scan_impl.hpp"
 
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/io/experimental/hybrid_scan_multifile.hpp>
-#include <cudf/utilities/error.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <iterator>
+#include <memory>
 #include <numeric>
+#include <ranges>
+#include <span>
+#include <utility>
+#include <vector>
 
 namespace cudf::io::parquet::experimental {
 
-hybrid_scan_multifile::hybrid_scan_multifile(
-  cudf::host_span<cudf::host_span<uint8_t const> const> footer_bytes,
-  parquet_reader_options const& options)
-  : _impl{std::make_unique<hybrid_scan::detail::hybrid_scan_reader_impl>(
-      std::vector<std::span<uint8_t const>>(footer_bytes.begin(), footer_bytes.end()), options)}
+hybrid_scan_multifile::hybrid_scan_multifile(std::span<std::span<uint8_t const> const> footer_bytes,
+                                             parquet_reader_options const& options)
+  : _impl{std::make_unique<hybrid_scan::detail::hybrid_scan_reader_impl>(footer_bytes, options)}
 {
 }
 
@@ -36,9 +40,19 @@ hybrid_scan_multifile::hybrid_scan_multifile(std::vector<FileMetaData>&& parquet
 {
 }
 
+hybrid_scan_multifile::hybrid_scan_multifile(hybrid_scan_metadata metadata,
+                                             parquet_reader_options const& options)
+  : _impl{std::make_unique<hybrid_scan::detail::hybrid_scan_reader_impl>(
+      std::make_shared<hybrid_scan::detail::aggregate_reader_metadata>(
+        std::move(metadata._sources),
+        options.is_enabled_use_arrow_schema(),
+        options.is_enabled_allow_mismatched_pq_schemas()))}
+{
+}
+
 hybrid_scan_multifile::~hybrid_scan_multifile() = default;
 
-std::vector<FileMetaData> hybrid_scan_multifile::parquet_metadatas() const
+std::vector<std::shared_ptr<FileMetaData const>> hybrid_scan_multifile::parquet_metadatas() const
 {
   return _impl->parquet_metadatas();
 }
@@ -49,11 +63,10 @@ std::vector<text::byte_range_info> hybrid_scan_multifile::page_index_byte_ranges
 }
 
 void hybrid_scan_multifile::setup_page_indexes(
-  cudf::host_span<cudf::host_span<uint8_t const> const> page_index_bytes) const
+  std::span<std::span<uint8_t const> const> page_index_bytes) const
 {
   CUDF_FUNC_RANGE();
-  _impl->setup_page_indexes(
-    std::vector<std::span<uint8_t const>>(page_index_bytes.begin(), page_index_bytes.end()));
+  _impl->setup_page_indexes(page_index_bytes);
 }
 
 std::vector<std::vector<size_type>> hybrid_scan_multifile::all_row_groups(
@@ -82,10 +95,11 @@ std::vector<std::vector<size_type>> hybrid_scan_multifile::filter_row_groups_wit
 std::vector<std::vector<size_type>> hybrid_scan_multifile::filter_row_groups_with_stats(
   cudf::host_span<std::vector<size_type> const> row_group_indices,
   parquet_reader_options const& options,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  return _impl->filter_row_groups_with_stats(row_group_indices, options, stream);
+  return _impl->filter_row_groups_with_stats(row_group_indices, options, stream, mr);
 }
 
 std::pair<std::vector<text::byte_range_info>, std::vector<size_type>>
@@ -100,11 +114,12 @@ std::vector<std::vector<size_type>> hybrid_scan_multifile::filter_row_groups_wit
   std::span<cudf::device_span<uint8_t const> const> bloom_filter_data,
   std::span<std::vector<size_type> const> row_group_indices,
   parquet_reader_options const& options,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return _impl->filter_row_groups_with_bloom_filters(
-    bloom_filter_data, row_group_indices, options, stream);
+    bloom_filter_data, row_group_indices, options, stream, mr);
 }
 
 std::unique_ptr<cudf::column> hybrid_scan_multifile::build_all_true_row_mask(
@@ -146,8 +161,10 @@ table_with_metadata hybrid_scan_multifile::materialize_filter_columns(
   cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  return _impl->materialize_table<read_columns_mode::FILTER_COLUMNS>(
+  auto output = _impl->materialize_table<read_columns_mode::FILTER_COLUMNS>(
     row_group_indices, column_chunk_data, row_mask, mask_data_pages, options, stream, mr);
+  _impl->update_row_mask_null_count(row_mask);
+  return output;
 }
 
 std::pair<std::vector<text::byte_range_info>, std::vector<size_type>>
@@ -165,10 +182,11 @@ hybrid_scan_multifile::payload_pages_byte_ranges(
   cudf::host_span<std::vector<size_type> const> row_group_indices,
   cudf::column_view const& row_mask,
   parquet_reader_options const& options,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  return _impl->sparse_payload_pages_byte_ranges(row_group_indices, row_mask, options, stream);
+  return _impl->sparse_payload_pages_byte_ranges(row_group_indices, row_mask, options, stream, mr);
 }
 
 table_with_metadata hybrid_scan_multifile::materialize_payload_columns(
@@ -239,7 +257,9 @@ table_with_metadata hybrid_scan_multifile::materialize_filter_columns_chunk(
   cudf::mutable_column_view& row_mask)
 {
   CUDF_FUNC_RANGE();
-  return _impl->materialize_table_chunk<read_columns_mode::FILTER_COLUMNS>(row_mask);
+  auto output = _impl->materialize_table_chunk<read_columns_mode::FILTER_COLUMNS>(row_mask);
+  _impl->update_row_mask_null_count(row_mask);
+  return output;
 }
 
 void hybrid_scan_multifile::setup_chunking_for_payload_columns(
@@ -376,11 +396,12 @@ std::vector<std::vector<size_type>> hybrid_scan_multifile::filter_row_groups_wit
   cudf::host_span<cudf::device_span<uint8_t const> const> dictionary_page_data,
   cudf::host_span<std::vector<size_type> const> row_group_indices,
   parquet_reader_options const& options,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return _impl->filter_row_groups_with_dictionary_pages(
-    dictionary_page_data, row_group_indices, options, stream);
+    dictionary_page_data, row_group_indices, options, stream, mr);
 }
 
 }  // namespace cudf::io::parquet::experimental

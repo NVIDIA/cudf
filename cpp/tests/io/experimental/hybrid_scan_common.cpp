@@ -9,6 +9,7 @@
 #include "tests/io/parquet_common.hpp"
 
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/cudf_gtest.hpp>
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/concatenate.hpp>
@@ -19,19 +20,43 @@
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
-
-#include <rmm/device_buffer.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda/iterator>
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <format>
 #include <iterator>
+#include <map>
 #include <string>
 #include <tuple>
 #include <type_traits>
 
 namespace {
+
+using stats_fixture     = std::pair<std::unique_ptr<cudf::table const>, std::vector<char>>;
+using stats_fixture_key = std::tuple<cudf::type_id,
+                                     std::size_t,
+                                     bool,
+                                     bool,
+                                     cudf::size_type,
+                                     cudf::io::compression_type,
+                                     std::vector<std::string>,
+                                     std::vector<cudf::size_type>,
+                                     std::uintptr_t>;
+
+/** @brief Amortize identical input construction across hybrid-scan suites. */
+struct HybridScanStatsFixtures : ::testing::Environment {
+  std::map<stats_fixture_key, stats_fixture> inputs;
+
+  // Device allocations must be released before the test runner resets its memory resource.
+  void TearDown() override { inputs.clear(); }
+};
+
+auto* const stats_fixtures = static_cast<HybridScanStatsFixtures*>(
+  ::testing::AddGlobalTestEnvironment(new HybridScanStatsFixtures));
 
 /**
  * @brief Creates a strings column with a constant stringified value between 0 and 9999
@@ -166,11 +191,21 @@ cudf::io::source_info build_source_info(std::vector<std::vector<char>> const& fi
   return cudf::io::source_info(cudf::host_span<cudf::host_span<char const>>{spans});
 }
 
+std::vector<cudf::io::parquet::FileMetaData> copy_parquet_metadatas(
+  std::span<std::shared_ptr<cudf::io::parquet::FileMetaData const> const> metadatas)
+{
+  std::vector<cudf::io::parquet::FileMetaData> copies;
+  copies.reserve(metadatas.size());
+  std::ranges::transform(
+    metadatas, std::back_inserter(copies), [](auto const& metadata) { return *metadata; });
+  return copies;
+}
+
 void setup_page_indexes(cudf::io::parquet::experimental::hybrid_scan_multifile const& reader,
                         multifile_inputs const& inputs)
 {
   auto const page_index_byte_ranges = reader.page_index_byte_ranges();
-  std::vector<cudf::host_span<uint8_t const>> page_index_byte_spans;
+  std::vector<std::span<uint8_t const>> page_index_byte_spans;
   page_index_byte_spans.reserve(page_index_byte_ranges.size());
 
   auto const page_index_buffers =
@@ -178,10 +213,9 @@ void setup_page_indexes(cudf::io::parquet::experimental::hybrid_scan_multifile c
   std::transform(page_index_buffers.begin(),
                  page_index_buffers.end(),
                  std::back_inserter(page_index_byte_spans),
-                 [](auto const& buffer) { return cudf::host_span<uint8_t const>{*buffer}; });
+                 [](auto const& buffer) { return std::span<uint8_t const>{*buffer}; });
 
-  reader.setup_page_indexes(
-    cudf::host_span<cudf::host_span<uint8_t const> const>{page_index_byte_spans});
+  reader.setup_page_indexes(page_index_byte_spans);
 }
 
 std::vector<std::vector<cudf::io::text::byte_range_info>> group_byte_ranges_by_source(
@@ -211,7 +245,7 @@ multisource_device_data fetch_multisource_device_data(
   std::pair<std::vector<cudf::io::text::byte_range_info>, std::vector<cudf::size_type>> const&
     byte_ranges_and_source_map,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   auto const byte_ranges_per_source =
     group_byte_ranges_by_source(byte_ranges_and_source_map, inputs.datasources.size());
@@ -233,7 +267,7 @@ multisource_device_data fetch_multisource_device_data(
 
 std::unique_ptr<cudf::table> concatenate_tables(std::vector<std::unique_ptr<cudf::table>>&& tables,
                                                 cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr)
+                                                cudf::memory_resources mr)
 {
   if (tables.size() == 1) { return std::move(tables[0]); }
 
@@ -255,7 +289,7 @@ auto filter_row_groups_with_dictionaries_impl(InputType& inputs,
                                               ReaderType& reader,
                                               cudf::io::parquet_reader_options const& options,
                                               cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr)
+                                              cudf::memory_resources mr)
 {
   reader.reset_column_selection();
   auto const row_group_indices = reader.all_row_groups(options);
@@ -318,7 +352,7 @@ std::vector<cudf::size_type> filter_row_groups_with_dictionaries(
   cudf::io::parquet::experimental::hybrid_scan_reader& reader,
   cudf::io::parquet_reader_options const& options,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   return filter_row_groups_with_dictionaries_impl(datasource, reader, options, stream, mr);
 }
@@ -328,13 +362,13 @@ std::vector<std::vector<cudf::size_type>> filter_row_groups_with_dictionaries(
   cudf::io::parquet::experimental::hybrid_scan_multifile& reader,
   cudf::io::parquet_reader_options const& options,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   return filter_row_groups_with_dictionaries_impl(inputs, reader, options, stream, mr);
 }
 
 template <typename T, size_t NumTableConcats, bool IsConstantStrings, bool IsNullable>
-std::pair<std::unique_ptr<cudf::table>, std::vector<char>> create_parquet_with_stats(
+std::pair<std::unique_ptr<cudf::table const>, std::vector<char>> const& create_parquet_with_stats(
   cudf::size_type str_col_value,
   cudf::io::compression_type compression,
   std::vector<std::string> column_names,
@@ -346,6 +380,19 @@ std::pair<std::unique_ptr<cudf::table>, std::vector<char>> create_parquet_with_s
   CUDF_EXPECTS(column_names.size() == column_order.size(),
                "Column names and column order must have the same size");
   CUDF_EXPECTS(column_order.size() == 3, "Column order must include all three test columns");
+
+  auto key = stats_fixture_key{cudf::type_to_id<T>(),
+                               NumTableConcats,
+                               IsConstantStrings,
+                               IsNullable,
+                               str_col_value,
+                               compression,
+                               column_names,
+                               column_order,
+                               reinterpret_cast<std::uintptr_t>(stream.get())};
+  if (auto const it = stats_fixtures->inputs.find(key); it != stats_fixtures->inputs.end()) {
+    return it->second;
+  }
 
   auto col0 = testdata::ascending<T>();
   auto col1 = []() {
@@ -440,11 +487,13 @@ std::pair<std::unique_ptr<cudf::table>, std::vector<char>> create_parquet_with_s
 
   cudf::io::write_parquet(out_opts, stream);
 
-  return std::pair{std::move(table), std::move(buffer)};
+  return stats_fixtures->inputs
+    .emplace(std::move(key), std::pair{std::move(table), std::move(buffer)})
+    .first->second;
 }
 
 #define INSTANTIATE_CREATE_PARQUET_WITH_STATS(T, NUM_CONCATS, CONSTANT_STRINGS, NULLABLE) \
-  template std::pair<std::unique_ptr<cudf::table>, std::vector<char>>                     \
+  template std::pair<std::unique_ptr<cudf::table const>, std::vector<char>> const&        \
   create_parquet_with_stats<T, NUM_CONCATS, CONSTANT_STRINGS, NULLABLE>(                  \
     cudf::size_type,                                                                      \
     cudf::io::compression_type,                                                           \

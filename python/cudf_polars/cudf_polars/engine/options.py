@@ -22,7 +22,6 @@ from cudf_polars.engine.hardware_binding import (
 )
 from cudf_polars.utils.config import (
     UNSPECIFIED,
-    DynamicPlanningOptions,
     MaxConcurrentIOTasks,
     MemoryResourceConfig,
     Unspecified,
@@ -33,6 +32,7 @@ if TYPE_CHECKING:
 
     from cudf_polars.quent import QuentConfig
     from cudf_polars.utils.config import (
+        DynamicPlanningOptions,
         JoinFilterPushdownOptions,
         ParquetOptions,
     )
@@ -121,7 +121,7 @@ def _parse_hardware_binding(value: str) -> HardwareBindingPolicy:
     return HardwareBindingPolicy(**json.loads(value))
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(kw_only=True)
 class StreamingOptions:
     """
     High-level configuration for the cudf-polars streaming executor and RapidsMPF.
@@ -131,10 +131,12 @@ class StreamingOptions:
       - **Executor**: query execution and partitioning behavior.
       - **Engine**: Polars integration, IO configuration, hardware binding.
 
-    All fields default to :data:`UNSPECIFIED` and follow this precedence:
-      1. Explicit value.
-      2. Environment variable.
-      3. Built-in default.
+    All fields are keyword-only. They default to :data:`UNSPECIFIED` and follow
+    this precedence:
+
+    1. Explicit value.
+    2. Environment variable.
+    3. Built-in default.
 
     Parameters
     ----------
@@ -164,10 +166,22 @@ class StreamingOptions:
         Env: ``RAPIDSMPF_MEMORY_RESERVE_TIMEOUT``.
         Default: ``"100ms"``.
         Category: rapidsmpf.
+    memory_reserve_spill_on_timeout
+        When a memory reservation reaches ``memory_reserve_timeout``, ask the
+        spill thread for room for it before forcing progress.
+        Env: ``RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT``.
+        Default: ``False``.
+        Category: rapidsmpf.
     allow_overbooking_by_default
         Allow overallocation in reservation APIs.
         Env: ``RAPIDSMPF_ALLOW_OVERBOOKING_BY_DEFAULT``.
         Default: ``True``.
+        Category: rapidsmpf.
+    max_reservation_events
+        Maximum reservation-event records retained between drains while
+        recording. Additional events are dropped and counted.
+        Env: ``RAPIDSMPF_MAX_RESERVATION_EVENTS``.
+        Default: ``1000000``.
         Category: rapidsmpf.
     pinned_memory
         Enable pinned host memory.
@@ -234,6 +248,17 @@ class StreamingOptions:
         Env: ``CUDF_POLARS__EXECUTOR__NUM_PY_EXECUTORS``.
         Default: ``8``.
         Category: executor.
+    kvikio_nthreads
+        Number of threads in kvikio's thread pool. The pool serves local file
+        I/O under both backends, and remote I/O under ``EASY_THREADPOOL``.
+        With ``EASY_THREADPOOL`` and local files, consider setting this too:
+        the default of 256 is sized for cloud object stores, where each thread
+        waits on one network request. Local reads need far fewer threads;
+        the ``MULTI_POLL`` default of 16 is a good starting point.
+        Env: ``CUDF_POLARS__EXECUTOR__KVIKIO_NTHREADS``, then ``KVIKIO_NTHREADS``.
+        Default: ``16`` for the ``MULTI_POLL`` backend, ``256`` for
+        ``EASY_THREADPOOL``.
+        Category: executor.
     kvikio_statistics
         Collect KvikIO I/O statistics, reachable through
         :meth:`~cudf_polars.engine.core.StreamingEngine.gather_io_summary`.
@@ -283,13 +308,20 @@ class StreamingOptions:
         Env: ``CUDF_POLARS__EXECUTOR__FALLBACK_MODE``.
         Default: ``"warn"``.
         Category: executor.
+    rank_local_cpu_compute
+        When to evaluate operations on the CPU with Polars (``"never"``,
+        ``"on_oom"``, ``"always"``).
+        Env: ``CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE``.
+        Default: ``"never"``.
+        Category: executor.
     max_rows_per_partition
         Maximum rows per partition.
         Env: ``CUDF_POLARS__EXECUTOR__MAX_ROWS_PER_PARTITION``.
         Default: ``1_000_000``.
         Category: executor.
     broadcast_limit
-        Maximum byte size for broadcast joins.
+        Byte threshold that may guide broadcast strategy selection using
+        estimated sizes. Not a memory cap.
         Env: ``CUDF_POLARS__EXECUTOR__BROADCAST_LIMIT``.
         Default: ``"auto"``.
         Category: executor.
@@ -299,10 +331,12 @@ class StreamingOptions:
         Default: auto.
         Category: executor.
     dynamic_planning
-        Dynamic planning config, dict or
-        :class:`~cudf_polars.utils.config.DynamicPlanningOptions`. ``None`` disables.
-        Env: ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING``.
-        Default: enabled.
+        Runtime planning config, dict or
+        :class:`~cudf_polars.utils.config.DynamicPlanningOptions`.
+        ``from_dict`` treats ``None`` as unspecified, as for other fields.
+        Env: ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__SAMPLE_BYTE_COUNT``
+        and ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__INFER_ORDERING``.
+        Default: auto.
         Category: executor.
     join_filter_pushdown
         Config for join filter pushdown optimizations, dict or
@@ -376,8 +410,14 @@ class StreamingOptions:
     memory_reserve_timeout: str | Unspecified = _opt(
         "rapidsmpf", "RAPIDSMPF_MEMORY_RESERVE_TIMEOUT"
     )
+    memory_reserve_spill_on_timeout: bool | Unspecified = _opt(
+        "rapidsmpf", "RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT", parse_boolean
+    )
     allow_overbooking_by_default: bool | Unspecified = _opt(
         "rapidsmpf", "RAPIDSMPF_ALLOW_OVERBOOKING_BY_DEFAULT", parse_boolean
+    )
+    max_reservation_events: int | Unspecified = _opt(
+        "rapidsmpf", "RAPIDSMPF_MAX_RESERVATION_EVENTS", int
     )
     pinned_memory: bool | Unspecified = _opt(
         "rapidsmpf", "RAPIDSMPF_PINNED_MEMORY", parse_boolean
@@ -439,6 +479,9 @@ class StreamingOptions:
     fallback_mode: str | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__FALLBACK_MODE"
     )
+    rank_local_cpu_compute: str | Unspecified = _opt(
+        "executor", "CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE"
+    )
     max_rows_per_partition: int | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__MAX_ROWS_PER_PARTITION", int
     )
@@ -448,11 +491,11 @@ class StreamingOptions:
     target_partition_size: int | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__TARGET_PARTITION_SIZE", int
     )
-    dynamic_planning: dict[str, Any] | DynamicPlanningOptions | None | Unspecified = (
+    dynamic_planning: dict[str, Any] | DynamicPlanningOptions | Unspecified | None = (
         _opt("executor")
     )
     join_filter_pushdown: (
-        dict[str, Any] | JoinFilterPushdownOptions | None | Unspecified
+        dict[str, Any] | JoinFilterPushdownOptions | Unspecified | None
     ) = _opt("executor")
     sink_to_directory: bool | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__SINK_TO_DIRECTORY", parse_boolean
@@ -460,7 +503,7 @@ class StreamingOptions:
     parallel_sink_batches: bool | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__PARALLEL_SINK_BATCHES", parse_boolean
     )
-    quent_context: QuentConfig | None | Unspecified = _opt(
+    quent_context: QuentConfig | Unspecified | None = _opt(
         "executor",
     )
 
@@ -604,20 +647,6 @@ class StreamingOptions:
             v = getattr(args, attr, None)
             return UNSPECIFIED if v is None else v
 
-        # dynamic_planning is a BooleanOptionalAction with default=None, so
-        # dyn is True only when --dynamic-planning was passed explicitly,
-        # False only for --no-dynamic-planning, and None when absent.
-        # An explicit True must be preserved (not UNSPECIFIED), otherwise an
-        # env var disabling dynamic planning would silently override it.
-        dyn = getattr(args, "dynamic_planning", None)
-        dynamic_planning: Any = (
-            UNSPECIFIED
-            if dyn is None
-            else None
-            if dyn is False
-            else DynamicPlanningOptions()
-        )
-
         # target_partition_size: canonical dest from _add_cli_args; fall back to
         # "blocksize" for legacy benchmark scripts that predate this module.
         target_partition_size = (
@@ -635,7 +664,6 @@ class StreamingOptions:
         }
         special_cased = {
             "target_partition_size": target_partition_size,
-            "dynamic_planning": dynamic_planning,
         }
         kwargs: dict[str, Any] = {
             f.name: special_cased.get(
@@ -716,6 +744,15 @@ class StreamingOptions:
                 Env: RAPIDSMPF_MEMORY_RESERVE_TIMEOUT. Built-in default: 100ms."""),
         )
         g.add_argument(
+            "--memory-reserve-spill-on-timeout",
+            dest="memory_reserve_spill_on_timeout",
+            default=None,
+            action=argparse.BooleanOptionalAction,
+            help=textwrap.dedent("""\
+                Ask the spill thread for room when a memory reservation times out.
+                Env: RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT. Built-in default: false."""),
+        )
+        g.add_argument(
             "--allow-overbooking",
             dest="allow_overbooking_by_default",
             default=None,
@@ -723,6 +760,15 @@ class StreamingOptions:
             help=textwrap.dedent("""\
                 Allow memory overallocation by default in high-level reservation APIs.
                 Env: RAPIDSMPF_ALLOW_OVERBOOKING_BY_DEFAULT. Built-in default: true."""),
+        )
+        g.add_argument(
+            "--max-reservation-events",
+            dest="max_reservation_events",
+            default=None,
+            type=int,
+            help=textwrap.dedent("""\
+                Maximum reservation-event records retained between drains.
+                Env: RAPIDSMPF_MAX_RESERVATION_EVENTS. Built-in default: 1000000."""),
         )
         g.add_argument(
             "--pinned-memory",
@@ -863,6 +909,16 @@ class StreamingOptions:
                 Env: CUDF_POLARS__EXECUTOR__FALLBACK_MODE. Built-in default: warn."""),
         )
         g.add_argument(
+            "--rank-local-cpu-compute",
+            dest="rank_local_cpu_compute",
+            default=None,
+            type=str,
+            choices=["never", "on_oom", "always"],
+            help=textwrap.dedent("""\
+                When to evaluate operations on the CPU with Polars.
+                Env: CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE. Built-in default: never."""),
+        )
+        g.add_argument(
             "--max-rows-per-partition",
             dest="max_rows_per_partition",
             default=None,
@@ -878,7 +934,8 @@ class StreamingOptions:
             default=None,
             type=int,
             help=textwrap.dedent("""\
-                Maximum byte size for broadcast joins. 0 = auto.
+                Byte threshold that may guide broadcast strategy selection using
+                estimated sizes. Not a memory cap. 0 = auto.
                 Env: CUDF_POLARS__EXECUTOR__BROADCAST_LIMIT."""),
         )
         g.add_argument(
@@ -889,15 +946,6 @@ class StreamingOptions:
             help=textwrap.dedent("""\
                 Target IO partition size in bytes. 0 = auto.
                 Env: CUDF_POLARS__EXECUTOR__TARGET_PARTITION_SIZE. Built-in default: auto."""),
-        )
-        g.add_argument(
-            "--dynamic-planning",
-            dest="dynamic_planning",
-            default=None,
-            action=argparse.BooleanOptionalAction,
-            help=textwrap.dedent("""\
-                Enable dynamic planning. Use --no-dynamic-planning to disable.
-                Env: CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING. Built-in default: enabled."""),
         )
         g.add_argument(
             "--parquet-options",

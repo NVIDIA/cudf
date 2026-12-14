@@ -28,7 +28,6 @@ from cudf_polars.streaming.over import _fuse_over_nodes
 from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.utils import (
     _contains_unsupported_fill_strategy,
-    _dynamic_planning_on,
     _lower_ir_fallback,
 )
 
@@ -277,7 +276,6 @@ def _fuse_simple_reductions(
             isinstance((select_b := select_c.children[0]), Select)
             and pi[select_b].count == 1
             and isinstance(repartition := select_b.children[0], Repartition)
-            and pi[repartition].count == 1
             and isinstance(select_a := repartition.children[0], Select)
         ):
             # We have a simple reduction that may be
@@ -430,19 +428,6 @@ def _(
     pi = partition_info[child]
 
     config_options = rec.state["config_options"]
-    single_partition = pi.count == 1 and not _dynamic_planning_on(config_options)
-
-    if not single_partition and _contains_unsupported_fill_strategy(
-        [e.value for e in ir.exprs]
-    ):
-        return _lower_ir_fallback(
-            ir,
-            rec,
-            msg=(
-                "fill_null with strategy other than 'zero' or 'one' is not supported "
-                "for multiple partitions; falling back to in-memory evaluation."
-            ),
-        )
 
     # Fast count optimization - reads parquet metadata only, works regardless of partitioning
     scan_child: Scan | None = None
@@ -518,7 +503,7 @@ def _(
     )
 
     # Decompose non-pointwise expressions
-    if has_non_pointwise and not single_partition:
+    if has_non_pointwise:
         # Special Case: Non-pointwise expressions requiring global aggregation.
         try:
             # Try decomposing the underlying expressions.
@@ -530,6 +515,15 @@ def _(
                 config_options,
             )
         except NotImplementedError:
+            if _contains_unsupported_fill_strategy([e.value for e in ir.exprs]):
+                return _lower_ir_fallback(
+                    ir,
+                    rec,
+                    msg=(
+                        "fill_null with strategy other than 'zero' or 'one' is not supported "
+                        "for multiple partitions; falling back to in-memory evaluation."
+                    ),
+                )
             return _lower_ir_fallback(
                 ir, rec, msg="This selection is not supported for multiple partitions."
             )

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <climits>
@@ -36,7 +37,6 @@
 #include <cudf_streaming/detail/device_bloom_filter.hpp>
 
 #include <rmm/aligned.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cub/device/device_transform.cuh>
 #include <cuda/buffer>
@@ -102,7 +102,7 @@ device_bloom_filter const device_bloom_filter::view(std::size_t filter_size,
 
 std::unique_ptr<rmm::device_buffer> device_bloom_filter::storage(std::size_t filter_size,
                                                                  cuda::stream_ref stream,
-                                                                 rmm::device_async_resource_ref mr)
+                                                                 cuda::mr::device_resource_ref mr)
 {
   return std::make_unique<rmm::device_buffer>(
     num_blocks(filter_size) * sizeof(storage_type), std::alignment_of_v<storage_type>, stream, mr);

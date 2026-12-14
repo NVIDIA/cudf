@@ -169,7 +169,12 @@ def test_chunk_sampler_exceeds_chunk_estimate(spmd_engine):
             await ch_in.send(context, Message(i, chunk))
         await ch_in.drain(context)
 
-    _, sample = asyncio.run(gather_in_task_group(produce(), sampler.sample()))
+    _, sample = asyncio.run(
+        gather_in_task_group(
+            produce(),
+            sampler.sample(reservation_context=None, channel_reservation_context=None),
+        )
+    )
     assert len(sample.local_sample.chunks) == sample.total_chunks == 4
     assert sample.total_size == sample.local_sample.size
     assert sample.total_rows == sample.local_sample.rows == 103

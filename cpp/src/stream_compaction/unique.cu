@@ -16,6 +16,7 @@
 #include <cudf/detail/row_operator/equality.cuh>
 #include <cudf/detail/sorting.hpp>
 #include <cudf/detail/stream_compaction.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
@@ -52,10 +53,14 @@ std::unique_ptr<table> unique(table_view const& input,
 
   cudf::memory_resources mrs(mr);
   auto temp_mr        = mrs.get_temporary_mr();
-  auto unique_indices = make_numeric_column(
-    data_type{type_to_id<size_type>()}, num_rows, mask_state::UNALLOCATED, stream, temp_mr);
-  auto mutable_view = mutable_column_device_view::create(*unique_indices, stream, temp_mr);
-  auto keys_view    = input.select(keys);
+  auto unique_indices = make_numeric_column(data_type{type_to_id<size_type>()},
+                                            num_rows,
+                                            mask_state::UNALLOCATED,
+                                            stream,
+                                            mrs.as_temporary());
+  auto mutable_view =
+    mutable_column_device_view::create(*unique_indices, stream, mrs.as_temporary());
+  auto keys_view = input.select(keys);
 
   auto comp = cudf::detail::row::equality::self_comparator(keys_view, stream, temp_mr);
 
@@ -69,7 +74,7 @@ std::unique_ptr<table> unique(table_view const& input,
       auto d_results = cuda::device_buffer<bool>(stream, temp_mr, num_rows, cuda::no_init);
       auto itr       = cuda::counting_iterator<size_type>{0};
       thrust::transform(
-        rmm::exec_policy_nosync(stream, temp_mr),
+        cudf::detail::exec_policy_nosync(stream, mrs),
         itr,
         itr + num_rows,
         d_results.begin(),

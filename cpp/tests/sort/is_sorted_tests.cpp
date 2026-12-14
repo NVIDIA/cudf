@@ -511,7 +511,7 @@ TEST_F(IsSortedNestedTest, ListOfStructsExplicitMemoryResources)
 
 TEST_F(IsSortedNestedTest, EqualAdjacentRows)
 {
-  // https://github.com/rapidsai/cudf/issues/25964
+  // https://github.com/NVIDIA/cudf/issues/25964
   using int32s  = cudf::test::fixed_width_column_wrapper<int32_t>;
   using lcw     = cudf::test::lists_column_wrapper<int32_t>;
   auto const AS = std::vector<cudf::order>{cudf::order::ASCENDING};
@@ -563,7 +563,7 @@ TEST_F(IsSortedNestedTest, EqualAdjacentRows)
 
 TEST_F(IsSortedNestedTest, SlicedListsOfStructsWithNulls)
 {
-  // https://github.com/rapidsai/cudf/issues/25965
+  // https://github.com/NVIDIA/cudf/issues/25965
   using int32s              = cudf::test::fixed_width_column_wrapper<int32_t>;
   auto const AS             = std::vector<cudf::order>{cudf::order::ASCENDING};
   auto const NB             = std::vector<cudf::null_order>{cudf::null_order::BEFORE};
@@ -609,7 +609,7 @@ TEST_F(IsSortedNestedTest, SlicedListsOfStructsWithNulls)
 
 TEST_F(IsSortedNestedTest, EmptySliceOfListsOfStructs)
 {
-  // https://github.com/rapidsai/cudf/issues/25966
+  // https://github.com/NVIDIA/cudf/issues/25966
   using int32s  = cudf::test::fixed_width_column_wrapper<int32_t>;
   auto const AS = std::vector<cudf::order>{cudf::order::ASCENDING};
   auto const NB = std::vector<cudf::null_order>{cudf::null_order::BEFORE};

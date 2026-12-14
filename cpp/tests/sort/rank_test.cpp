@@ -946,7 +946,7 @@ struct RankEmptyTest : public cudf::test::BaseFixture {};
 
 TEST_F(RankEmptyTest, EmptySliceOfNullableStructs)
 {
-  // https://github.com/rapidsai/cudf/issues/25966
+  // https://github.com/NVIDIA/cudf/issues/25966
   auto child         = cudf::test::fixed_width_column_wrapper<int32_t>{{0, 1}, {false, true}};
   auto structs       = cudf::test::structs_column_wrapper{{child}, {false, true}};
   auto const empty   = cudf::slice(structs, {0, 0}).front();

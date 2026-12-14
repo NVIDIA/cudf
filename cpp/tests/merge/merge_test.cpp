@@ -961,7 +961,7 @@ TEST_F(MergeTest, NestedListsofStructs)
 
 TEST_F(MergeTest, SlicedListsofStructsWithNulls)
 {
-  // https://github.com/rapidsai/cudf/issues/25965
+  // https://github.com/NVIDIA/cudf/issues/25965
   // [ null, null, [{1}], null, [{5}], [{7}] ] sliced into two sorted runs
   auto const make_lists_of_structs = [](std::vector<int32_t> const& values,
                                         std::vector<int32_t> const& offsets,

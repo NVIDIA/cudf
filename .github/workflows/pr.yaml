@@ -54,6 +54,66 @@ jobs:
       needs: ${{ toJSON(needs) }}
   build-details:
     uses: rapidsai/shared-workflows/.github/workflows/compute-build-details.yaml@main
+  cpm-pilot-off:
+    needs: [build-details, checks]
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [conda, wheel]
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      packages: read
+      pull-requests: read
+    uses: $/.github/workflows/package-build.yaml
+    with:
+      cpm-pilot: 'off'
+      package-format: ${{ matrix.format }}
+      build_type: pull-request
+      build-datetime: ${{ needs.build-details.outputs.build-datetime }}
+      matrix_filter: 'map(select(.CUDA_VER == "12.9.2")) | group_by(.ARCH) | map(min_by(.PY_VER | split(".") | map(tonumber)))'
+      matrix_type: pull-request
+  cpm-pilot-cold:
+    needs: [build-details, checks]
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [conda, wheel]
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      packages: read
+      pull-requests: read
+    uses: $/.github/workflows/package-build.yaml
+    with:
+      cpm-pilot: 'cold'
+      package-format: ${{ matrix.format }}
+      build_type: pull-request
+      build-datetime: ${{ needs.build-details.outputs.build-datetime }}
+      matrix_filter: 'map(select(.CUDA_VER == "12.9.2")) | group_by(.ARCH) | map(min_by(.PY_VER | split(".") | map(tonumber)))'
+      matrix_type: pull-request
+  cpm-pilot-warm:
+    needs: [build-details, checks, cpm-pilot-cold]
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [conda, wheel]
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      packages: read
+      pull-requests: read
+    uses: $/.github/workflows/package-build.yaml
+    with:
+      cpm-pilot: 'warm'
+      package-format: ${{ matrix.format }}
+      build_type: pull-request
+      build-datetime: ${{ needs.build-details.outputs.build-datetime }}
+      matrix_filter: 'map(select(.CUDA_VER == "12.9.2")) | group_by(.ARCH) | map(min_by(.PY_VER | split(".") | map(tonumber)))'
+      matrix_type: pull-request
   check-nightly-ci:
     runs-on: ubuntu-latest
     permissions:

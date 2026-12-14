@@ -317,14 +317,12 @@ def _categorical_setitem_fast_rejection(*args, **kwargs):
 
 
 def _unstack_fast_rejection(*args, **kwargs):
-    if len(args) == 0:
-        return None
+    receiver = args[0] if args else None
     level = kwargs.get("level", args[1] if len(args) > 1 else -1)
-    if type(level) not in (tuple, list) or len(level) < 2:
-        return None
-    receiver = args[0]
     if (
-        type(receiver) is DataFrame
+        type(level) in (tuple, list)
+        and len(level) > 1
+        and type(receiver) is DataFrame
         and receiver._fsproxy_state is _State.SLOW
         and receiver._fsproxy_wrapped.index.nlevels > 1
         and cudf.get_option("mode.pandas_compatible")

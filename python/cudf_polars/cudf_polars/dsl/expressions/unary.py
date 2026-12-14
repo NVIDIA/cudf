@@ -385,6 +385,31 @@ class UnaryFunction(Expr):
             for child in children:
                 if child.dtype == inner_dtype:
                     continue
+                source_polars_dtype = child.dtype.polars_type
+                target_polars_dtype = inner_dtype.polars_type
+                source_scale = (
+                    source_polars_dtype.scale
+                    if isinstance(source_polars_dtype, pl.Decimal)
+                    else 0
+                )
+                target_scale = (
+                    target_polars_dtype.scale
+                    if isinstance(target_polars_dtype, pl.Decimal)
+                    else 0
+                )
+                if (
+                    isinstance(source_polars_dtype, pl.Decimal)
+                    or isinstance(target_polars_dtype, pl.Decimal)
+                ) and target_scale > source_scale:
+                    raise NotImplementedError(
+                        "as_list does not support decimal scale increases"
+                    )
+                if isinstance(source_polars_dtype, pl.Duration) and isinstance(
+                    target_polars_dtype, pl.Duration
+                ):
+                    raise NotImplementedError(
+                        "as_list does not support duration coercion"
+                    )
                 if plc.traits.is_nested(child.dtype.plc_type) or plc.traits.is_nested(
                     inner_dtype.plc_type
                 ):
@@ -1717,10 +1742,15 @@ class UnaryFunction(Expr):
                 else child
                 for child in children
             ]
-            non_unit_sizes = [c.size for c in children if c.size != 1]
+            row_count = children[0].size
+            if any(c.size != 1 and c.size != row_count for c in children[1:]):
+                raise pl.exceptions.ShapeError(
+                    "as_list inputs have incompatible lengths "
+                    f"{[c.size for c in children]}"
+                )
             broadcasted = broadcast(
                 *children,
-                target_length=max(non_unit_sizes) if non_unit_sizes else None,
+                target_length=row_count,
                 stream=df.stream,
             )
             row_count = broadcasted[0].size

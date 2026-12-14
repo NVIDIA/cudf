@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import itertools
+import logging
 import math
 import operator
 import struct
@@ -42,6 +43,7 @@ from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.cpu_evaluate import evaluate_ir
 from cudf_polars.dsl.expressions.base import Col
 from cudf_polars.dsl.ir import Select
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
 from cudf_polars.streaming.actor_graph.partitioning import NormalizedPartitioning
 from cudf_polars.streaming.actor_graph.tracing import (
@@ -70,6 +72,7 @@ if TYPE_CHECKING:
     from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.memory.buffer_resource import BufferResource, SpillRecorder
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
     from rapidsmpf.streaming.core.spillable_messages import SpillableMessages
@@ -86,6 +89,7 @@ type OrderingMetadata = dict[int, OrderKey]
 CUDF_ROW_LIMIT = 2**31 - 1
 # Stay well below the cuDF row limit when forming a single table/partition.
 MAX_ROWS_PER_PARTITION = CUDF_ROW_LIMIT // 4
+_logger = logging.getLogger(__name__)
 
 
 class ChunkStore:
@@ -261,15 +265,15 @@ async def shutdown_on_error(
             unbound_quent_ir_execution_state=None,
         )
         runtime = quent_execution.query_worker_state.runtime
-        started = (
+        runtime.session._actors[actor_id] = (
             runtime.session.binding_context.actor_observer()
             .handle(actor_id)
             .started(
                 operator=quent_execution.operator_id,
                 worker=runtime.worker_resources.worker_id,
             )
+            .running()
         )
-        runtime.session._actors[actor_id] = started.running()
 
     actor_error: BaseException | None = None
     try:
@@ -290,6 +294,8 @@ async def shutdown_on_error(
             )
             is not None
         ):
+            query_state = quent_ir_execution_state.query_worker_state
+            runtime = query_state.runtime
             record_channel_metrics(tracer, chs_in=chs_in, chs_out=chs_out)
             values: _quent.OperatorStatisticsDict = {
                 "output_rows": tracer.row_count,
@@ -319,7 +325,6 @@ async def shutdown_on_error(
                 }
                 for value in tracer.prefilters
             ]
-            runtime = quent_ir_execution_state.query_worker_state.runtime
             operator = runtime.session.binding_context.operator_observer().handle(
                 quent_ir_execution_state.operator_id
             )
@@ -328,18 +333,30 @@ async def shutdown_on_error(
                     actor=quent_ir_execution_state.actor_id,
                     values=prefilter,
                 )
-            if actor_error is None:
-                runtime.session._actors.pop(
-                    quent_ir_execution_state.actor_id
-                ).completed(
-                    values=values,
+            try:
+                await ir_context.to_thread(
+                    query_state.ingest_memory_events, context.br().drain_memory_events
                 )
-            else:
-                runtime.session._actors.pop(quent_ir_execution_state.actor_id).failed(
-                    error=str(actor_error),
-                    values=values,
+            except asyncio.CancelledError as caught:
+                if actor_error is None:
+                    actor_error = caught
+                raise
+            except Exception:  # pragma: no cover
+                _logger.warning(
+                    "Quent actor memory event drain failed",
+                    exc_info=True,
                 )
-            operator.statistics(values=values)
+            finally:
+                actor = runtime.session._actors.pop(quent_ir_execution_state.actor_id)
+                try:
+                    if actor_error is None:
+                        actor.completed(values=values)
+                    else:
+                        actor.failed(error=str(actor_error), values=values)
+                    operator.statistics(values=values)
+                finally:
+                    # A retained cancellation traceback must not keep streams open.
+                    del actor, operator
 
 
 async def send_metadata(
@@ -448,6 +465,7 @@ def _make_hash_shuffle_metadata(
 async def run_with_reservation[**P, T](
     context: Context,
     ir_context: IRExecutionContext,
+    site: ReservationSite,
     size: int,
     func: Callable[P, T],
     /,
@@ -455,7 +473,12 @@ async def run_with_reservation[**P, T](
     **kwargs: P.kwargs,
 ) -> T:
     """Run one function in a thread under a device-memory reservation."""
-    reservation = await reserve_memory(context, size=size, net_memory_delta=0)
+    reservation = await reserve_memory(
+        context,
+        size=size,
+        net_memory_delta=0,
+        reservation_context=ir_context.maybe_reservation_context(site),
+    )
     with opaque_memory_usage(reservation):
         return await ir_context.to_thread(func, *args, **kwargs)
 
@@ -793,12 +816,23 @@ async def evaluate_chunk(
             size += chunk.make_available_cost()
         reservation, overbooked = await context.memory(
             MemoryType.DEVICE
-        ).reserve_or_wait_or_overbook(size, net_memory_delta=0)
+        ).reserve_or_wait_or_overbook(
+            size,
+            net_memory_delta=0,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.EVALUATE_CHUNK
+            ),
+        )
         if available is None:
             available = chunk.make_available(reservation)
     elif available is not None:
         reservation = await reserve_memory(
-            context, size=reserve_extra, net_memory_delta=0
+            context,
+            size=reserve_extra,
+            net_memory_delta=0,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.EVALUATE_CHUNK
+            ),
         )
     else:
         available, reservation = await make_table_chunks_available_or_wait(
@@ -806,6 +840,9 @@ async def evaluate_chunk(
             chunk,
             reserve_extra=reserve_extra,
             net_memory_delta=0,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.EVALUATE_CHUNK
+            ),
         )
     if overbooked > 0:
         # Run the IR nodes in `irs` on the CPU, if they are CPU capable. They still
@@ -835,6 +872,7 @@ async def allgather_and_reduce(
     ir_context: IRExecutionContext,
     *,
     sequence_number: int = 0,
+    site: ReservationSite = ReservationSite.ALLGATHER_REDUCE,
 ) -> AvailableTableChunk:
     """
     AllGather ``local_chunk`` across ranks and apply ``reduce_ir`` to the result.
@@ -855,13 +893,20 @@ async def allgather_and_reduce(
         The IR execution context.
     sequence_number
         Sequence number of the local contribution.
+    site
+        Reservation attribution site for the AllGather.
 
     Returns
     -------
     The chunk produced by evaluating ``reduce_ir`` on the gathered result.
     """
     stream = ir_context.get_cuda_stream()
-    async with AllGatherManager(context, comm, collective_id) as allgather:
+    async with AllGatherManager(
+        context,
+        comm,
+        collective_id,
+        reservation_context=ir_context.maybe_reservation_context(site),
+    ) as allgather:
         with allgather.inserting() as inserter:
             await inserter.insert(sequence_number, local_chunk)
         concat_table = await allgather.extract_concatenated(
@@ -881,6 +926,8 @@ async def concat_batch(
     context: Context,
     schema: Schema,
     ir_context: IRExecutionContext,
+    *,
+    site: ReservationSite = ReservationSite.CONCATENATE_BATCH,
 ) -> AvailableTableChunk:
     """
     Concatenate a list of table chunks.
@@ -895,15 +942,22 @@ async def concat_batch(
         The schema of the table chunks.
     ir_context
         The IR execution context.
+    site
+        Reservation attribution site for materializing and concatenating the batch.
 
     Returns
     -------
     The table chunk after concatenation.
     """
+    reservation_context = ir_context.maybe_reservation_context(site)
     if len(batch) == 1:
         (chunk,) = batch
         available, _ = await make_table_chunks_available_or_wait(
-            context, chunk, reserve_extra=0, net_memory_delta=0
+            context,
+            chunk,
+            reserve_extra=0,
+            net_memory_delta=0,
+            reservation_context=reservation_context,
         )
         return available
     available_batch, extra = await make_table_chunks_available_or_wait(
@@ -911,6 +965,7 @@ async def concat_batch(
         batch,
         reserve_extra=sum(c.data_alloc_size() for c in batch),
         net_memory_delta=0,
+        reservation_context=reservation_context,
     )
     with opaque_memory_usage(extra):
         df = await ir_context.to_thread(
@@ -936,6 +991,7 @@ async def evaluate_batch(
     context: Context,
     *irs: IR,
     ir_context: IRExecutionContext,
+    concat_site: ReservationSite = ReservationSite.CONCATENATE_BATCH,
 ) -> AvailableTableChunk:
     """
     Concatenate a list of table chunks and evaluate the result.
@@ -951,6 +1007,8 @@ async def evaluate_batch(
         in order within a single memory reservation.
     ir_context
         The IR execution context.
+    concat_site
+        Reservation attribution site for the batch concatenation.
 
     Returns
     -------
@@ -959,7 +1017,9 @@ async def evaluate_batch(
     assert len(irs) > 0, "Expected at least one IR node"
     first_ir = irs[0]
     input_schema = first_ir.children[0].schema
-    chunk = await concat_batch(batch, context, input_schema, ir_context)
+    chunk = await concat_batch(
+        batch, context, input_schema, ir_context, site=concat_site
+    )
     return await evaluate_chunk(context, chunk, *irs, ir_context=ir_context)
 
 
@@ -1036,7 +1096,14 @@ async def chunkwise_evaluate(
             ordering_metadata=input_ordering_metadata,
             input_mode=ChunkInputMode.CONSUME,
         )
-        await send_chunk(context, ch_out, result, seq_num, tracer=tracer)
+        await send_chunk(
+            context,
+            ch_out,
+            result,
+            seq_num,
+            reservation_context=ir_context.channel_reservation_context(),
+            tracer=tracer,
+        )
 
     if handle_empty_input and not received_any:
         chunk = empty_table_chunk(ir.children[0], context, ir_context.get_cuda_stream())
@@ -1047,7 +1114,14 @@ async def chunkwise_evaluate(
             ir_context=ir_context,
             ordering_metadata=input_ordering_metadata,
         )
-        await send_chunk(context, ch_out, result, 0, tracer=tracer)
+        await send_chunk(
+            context,
+            ch_out,
+            result,
+            0,
+            reservation_context=ir_context.channel_reservation_context(),
+            tracer=tracer,
+        )
 
     await ch_out.drain(context)
 
@@ -1104,6 +1178,8 @@ async def aggregate_table_size_stats(
     comm: Communicator,
     samples: tuple[TableSizeStats, ...],
     collective_id: int,
+    *,
+    reservation_context: ReservationContext | None,
 ) -> tuple[TableSizeStats, ...]:
     """Aggregate table-size and row estimates across ranks."""
     totals = await allgather_reduce(
@@ -1120,6 +1196,7 @@ async def aggregate_table_size_stats(
                 int(sample.is_complete),
             )
         ),
+        reservation_context=reservation_context,
     )
     totals_iter = iter(totals)
     return tuple(
@@ -1149,6 +1226,8 @@ class ChunkSampler:
     async def sample_channel(
         self,
         ch_out: Channel[TableChunk],
+        *,
+        reservation_context: ReservationContext | None,
     ) -> tuple[bool, int, int]:
         """
         Sample a prefix from the input channel.
@@ -1157,6 +1236,8 @@ class ChunkSampler:
         ----------
         ch_out
             Channel to forward samples into.
+        reservation_context
+            Attribution for spills of samples in the output channel.
 
         Returns
         -------
@@ -1179,7 +1260,11 @@ class ChunkSampler:
             chunk = TableChunk.from_message(msg, br=self.context.br())
             sampled_bytes += chunk.data_alloc_size()
             sampled_rows += chunk.shape[0]
-            await ch_out.send(self.context, Message(msg.sequence_number, chunk))
+            await ch_out.send(
+                self.context,
+                Message(msg.sequence_number, chunk),
+                reservation_context=reservation_context,
+            )
         await ch_out.drain(self.context)
         return exhausted, sampled_bytes, sampled_rows
 
@@ -1205,13 +1290,23 @@ class ChunkSampler:
             chunks.insert(Message(msg.sequence_number, chunk))
         return chunks
 
-    async def sample(self) -> TableSizeStats:
+    async def sample(
+        self,
+        *,
+        reservation_context: ReservationContext | None,
+        channel_reservation_context: ReservationContext | None,
+    ) -> TableSizeStats:
         """Sample the configured channel and return extrapolated statistics."""
         ch_sampled: Channel[TableChunk] = self.context.create_channel()
         temporary_channels: list[Channel[Any]] = [ch_sampled]
         tasks: list[Coroutine[Any, Any, Any]]
         if self.cardinality_estimator is None:
-            tasks = [self.sample_channel(ch_sampled), self.store_sample(ch_sampled)]
+            tasks = [
+                self.sample_channel(
+                    ch_sampled, reservation_context=channel_reservation_context
+                ),
+                self.store_sample(ch_sampled),
+            ]
         else:
             ch_cardinality_input: Channel[TableChunk] = self.context.create_channel()
             ch_cardinality: Channel[CardinalityEstimate] = self.context.create_channel()
@@ -1220,13 +1315,17 @@ class ChunkSampler:
             # backpressure there can prevent the cardinality result from being
             # produced.
             tasks = [
-                self.sample_channel(ch_cardinality_input),
+                self.sample_channel(
+                    ch_cardinality_input,
+                    reservation_context=channel_reservation_context,
+                ),
                 self.cardinality_estimator.estimate(
                     self.context,
                     ch_cardinality_input,
                     ch_cardinality,
                     ch_sampled,
                     self.cardinality_columns,
+                    reservation_context=reservation_context,
                 ),
                 self.store_sample(ch_sampled),
                 ch_cardinality.recv(self.context),
@@ -1273,18 +1372,28 @@ async def sample_inputs(
     comm: Communicator,
     samplers: Sequence[ChunkSampler],
     collective_id: int,
+    *,
+    reservation_context: ReservationContext | None,
+    channel_reservation_context: ReservationContext | None,
 ) -> tuple[TableSizeStats, ...]:
     """Sample input channels concurrently and aggregate their statistics."""
     if not samplers:
         return ()
     local_samples = await gather_in_task_group(
-        *(sampler.sample() for sampler in samplers)
+        *(
+            sampler.sample(
+                reservation_context=reservation_context,
+                channel_reservation_context=channel_reservation_context,
+            )
+            for sampler in samplers
+        )
     )
     return await aggregate_table_size_stats(
         context,
         comm,
         tuple(local_samples),
         collective_id,
+        reservation_context=reservation_context,
     )
 
 
@@ -1296,6 +1405,8 @@ async def _sample_chunks(
     *,
     cardinality_estimator: CardinalityEstimator | None = None,
     cardinality_columns: Sequence[int] = (),
+    reservation_context: ReservationContext | None,
+    channel_reservation_context: ReservationContext | None,
 ) -> TableSizeStats:
     """
     Sample chunks from a channel and extrapolate to a per-rank size estimate.
@@ -1316,6 +1427,10 @@ async def _sample_chunks(
     cardinality_columns
         Column indices whose row tuples are counted. An empty sequence selects
         all columns.
+    reservation_context
+        Optional reservation telemetry context for cardinality estimation.
+    channel_reservation_context
+        Attribution for spills of samples in the output channel.
 
     Returns
     -------
@@ -1328,7 +1443,10 @@ async def _sample_chunks(
         ch_in_chunk_count=local_count,
         cardinality_estimator=cardinality_estimator,
         cardinality_columns=tuple(cardinality_columns),
-    ).sample()
+    ).sample(
+        reservation_context=reservation_context,
+        channel_reservation_context=channel_reservation_context,
+    )
 
 
 async def replay_buffered_channel(
@@ -1337,6 +1455,8 @@ async def replay_buffered_channel(
     ch_in: Channel[TableChunk],
     buffered_chunks: ChunkStore,
     metadata: ChannelMetadata,
+    *,
+    reservation_context: ReservationContext | None,
 ) -> None:
     """
     Replay a buffered input channel into an output channel.
@@ -1354,6 +1474,8 @@ async def replay_buffered_channel(
         coroutine exits, including on cancellation or error.
     metadata
         The metadata to send to the output channel.
+    reservation_context
+        Attribution for spills of replayed messages in the output channel.
     """
     with buffered_chunks:
         async with shutdown_on_error(
@@ -1363,9 +1485,11 @@ async def replay_buffered_channel(
         ):
             await send_metadata(ch_out, context, metadata)
             for buffered in buffered_chunks:
-                await ch_out.send(context, buffered)
+                await ch_out.send(
+                    context, buffered, reservation_context=reservation_context
+                )
             while (msg := await ch_in.recv(context)) is not None:
-                await ch_out.send(context, msg)
+                await ch_out.send(context, msg, reservation_context=reservation_context)
             await ch_out.drain(context)
 
 
@@ -1648,6 +1772,7 @@ async def allgather_reduce(
     comm: Communicator,
     op_id: int,
     *local_values: int,
+    reservation_context: ReservationContext | None,
 ) -> tuple[int, ...]:
     """
     Allgather local scalar values and sum each across all ranks.
@@ -1662,6 +1787,8 @@ async def allgather_reduce(
         The collective operation ID for this allgather.
     *local_values
         One or more local scalar values to contribute.
+    reservation_context
+        Attributes propagated to the rapidsmpf collective.
 
     Returns
     -------
@@ -1676,7 +1803,14 @@ async def allgather_reduce(
     data = struct.pack(fmt, *local_values)
     packed = PackedData.from_host_bytes(data, context.br())
 
-    async with aclosing(AllGather(context, comm, op_id)) as allgather:
+    async with aclosing(
+        AllGather(
+            context,
+            comm,
+            op_id,
+            reservation_context=reservation_context,
+        )
+    ) as allgather:
         with allgather:
             allgather.insert(0, packed)
         results = await allgather.extract_all(ordered=False)

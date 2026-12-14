@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "join_common_utils.cuh"
+#include "join_common_utils.hpp"
 
 #include <cudf/detail/algorithms/copy_if.cuh>
+#include <cudf/detail/algorithms/reduce.cuh>
 #include <cudf/detail/cuco_helpers.hpp>
 #include <cudf/detail/join/distinct_hash_join.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
@@ -20,7 +22,6 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 #include <rmm/mr/polymorphic_allocator.hpp>
 #include <rmm/resource_ref.hpp>
@@ -212,8 +213,8 @@ distinct_hash_join::distinct_hash_join(cudf::table_view const& right,
   }
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 distinct_hash_join::inner_join(cudf::table_view const& left,
                                cuda::stream_ref stream,
                                cudf::memory_resources mr) const
@@ -224,15 +225,9 @@ distinct_hash_join::inner_join(cudf::table_view const& left,
 
   // If output size is zero, return immediately
   if (left_table_num_rows == 0) {
-    return std::pair(
-      std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()),
-      std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()));
+    return std::pair(std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()),
+                     std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()));
   }
-
-  auto right_indices = std::make_unique<rmm::device_uvector<size_type>>(
-    left_table_num_rows, stream, mr.get_output_mr());
-  auto left_indices = std::make_unique<rmm::device_uvector<size_type>>(
-    left_table_num_rows, stream, mr.get_output_mr());
 
   auto found_indices = cuda::device_buffer<size_type>(
     stream, mr.get_temporary_mr(), left_table_num_rows, cuda::no_init);
@@ -293,32 +288,36 @@ distinct_hash_join::inner_join(cudf::table_view const& left,
     }
   }
 
-  auto const tuple_iter = cudf::detail::make_counting_transform_iterator(
-    0,
-    cuda::proclaim_return_type<cuda::std::tuple<size_type, size_type>>(
-      [found_iter = found_indices.begin()] __device__(size_type idx) {
-        return cuda::std::tuple{*(found_iter + idx), idx};
-      }));
-  auto const output_begin = cuda::make_zip_iterator(right_indices->begin(), left_indices->begin());
-  cudf::memory_resources mrs{mr};
-  auto const output_end =
-    cudf::detail::copy_if(tuple_iter,
-                          tuple_iter + left_table_num_rows,
-                          found_indices.begin(),
-                          output_begin,
-                          cuda::proclaim_return_type<bool>(
-                            [] __device__(size_type idx) { return idx != cudf::JoinNoMatch; }),
-                          stream,
-                          mrs.as_temporary());
-  auto const actual_size = std::distance(output_begin, output_end);
+  auto const keep = cuda::proclaim_return_type<bool>(
+    [] __device__(size_type idx) { return idx != cudf::JoinNoMatch; });
+  auto const temp_mr = mr.as_temporary();
+  auto const size =
+    cudf::detail::count_if(found_indices.begin(), found_indices.end(), keep, stream, temp_mr);
+  auto left_indices = std::make_unique<cuda::device_buffer<size_type>>(
+    stream, mr.get_output_mr(), size, cuda::no_init);
+  auto right_indices = std::make_unique<cuda::device_buffer<size_type>>(
+    stream, mr.get_output_mr(), size, cuda::no_init);
 
-  right_indices->resize(actual_size, stream);
-  left_indices->resize(actual_size, stream);
-
+  if (size != 0) {
+    auto const tuple_iter = cudf::detail::make_counting_transform_iterator(
+      0,
+      cuda::proclaim_return_type<cuda::std::tuple<size_type, size_type>>(
+        [found_iter = found_indices.begin()] __device__(size_type idx) {
+          return cuda::std::tuple{*(found_iter + idx), idx};
+        }));
+    auto const output = cuda::make_zip_iterator(right_indices->begin(), left_indices->begin());
+    cudf::detail::copy_if_async(tuple_iter,
+                                tuple_iter + left_table_num_rows,
+                                found_indices.begin(),
+                                output,
+                                keep,
+                                stream,
+                                temp_mr);
+  }
   return {std::move(left_indices), std::move(right_indices)};
 }
 
-std::unique_ptr<rmm::device_uvector<size_type>> distinct_hash_join::left_join(
+std::unique_ptr<cuda::device_buffer<size_type>> distinct_hash_join::left_join(
   cudf::table_view const& left, cuda::stream_ref stream, cudf::memory_resources mr) const
 {
   cudf::scoped_range range{"distinct_hash_join::left_join"};
@@ -327,11 +326,11 @@ std::unique_ptr<rmm::device_uvector<size_type>> distinct_hash_join::left_join(
 
   // If output size is zero, return empty
   if (left_table_num_rows == 0) {
-    return std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr());
+    return std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr());
   }
 
-  auto right_indices = std::make_unique<rmm::device_uvector<size_type>>(
-    left_table_num_rows, stream, mr.get_output_mr());
+  auto right_indices = std::make_unique<cuda::device_buffer<size_type>>(
+    stream, mr.get_output_mr(), left_table_num_rows, cuda::no_init);
   auto const output_begin =
     cuda::make_transform_output_iterator(right_indices->begin(), output_fn{});
 
@@ -414,8 +413,8 @@ distinct_hash_join::distinct_hash_join(cudf::table_view const& right,
 {
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 distinct_hash_join::inner_join(cudf::table_view const& left,
                                cuda::stream_ref stream,
                                cudf::memory_resources mr) const
@@ -423,7 +422,7 @@ distinct_hash_join::inner_join(cudf::table_view const& left,
   return _impl->inner_join(left, stream, mr);
 }
 
-std::unique_ptr<rmm::device_uvector<size_type>> distinct_hash_join::left_join(
+std::unique_ptr<cuda::device_buffer<size_type>> distinct_hash_join::left_join(
   cudf::table_view const& left, cuda::stream_ref stream, cudf::memory_resources mr) const
 {
   return _impl->left_join(left, stream, mr);

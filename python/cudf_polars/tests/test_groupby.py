@@ -549,6 +549,7 @@ def test_groupby_sort_by_multiple_order_keys_in_memory(
 @pytest.mark.skipif(POLARS_VERSION_LT_22, reason="Polars 2.2 exposes row_encode")
 def test_groupby_sort_by_multiple_order_keys_falls_back(
     in_memory_engine: pl.GPUEngine,
+    fallback_engine: pl.GPUEngine,
 ) -> None:
     df = pl.LazyFrame(
         {
@@ -565,7 +566,7 @@ def test_groupby_sort_by_multiple_order_keys_falls_back(
     ):
         q.collect(engine=in_memory_engine)
     assert_frame_equal(
-        q.collect(engine=pl.GPUEngine(raise_on_fail=False)),
+        q.collect(engine=fallback_engine),
         q.collect(engine="in-memory"),
     )
 
@@ -1083,6 +1084,7 @@ def test_groupby_aggs_keep_unsupported_as_null(
 )
 def test_groupby_unsupported_duration_median_falls_back(
     in_memory_engine: pl.GPUEngine,
+    fallback_engine: pl.GPUEngine,
 ) -> None:
     df = pl.LazyFrame({"key": [1, 1], "d": [timedelta(days=1), timedelta(days=2)]})
     q = df.group_by("key").agg(pl.col("d").median())
@@ -1093,7 +1095,7 @@ def test_groupby_unsupported_duration_median_falls_back(
     ):
         q.collect(engine=in_memory_engine)
     assert_frame_equal(
-        q.collect(engine=pl.GPUEngine(raise_on_fail=False)),
+        q.collect(engine=fallback_engine),
         q.collect(engine="in-memory"),
     )
 

@@ -1349,6 +1349,18 @@ TEST_F(StringsContainsTests, InstructionCountBoundaries)
   // nested counted quantifiers within the limit are supported
   EXPECT_EQ(cudf::strings::regex_program::create("(?:(?:a{180}){180})")->instructions_count(),
             32401);
+  // a group repeated zero times is removed before its contents are expanded
+  EXPECT_EQ(cudf::strings::regex_program::create("(?:(?:a{200}){200}){0}b")->instructions_count(),
+            2);
+  // deeply nested non-capturing groups do not count toward the limit
+  std::string group;
+  for (int i = 0; i < 16; ++i) {
+    group += "(?:";
+  }
+  group += "a" + std::string(16, ')');
+  EXPECT_EQ(
+    cudf::strings::regex_program::create("(?:" + group + "{999}){32}")->instructions_count(),
+    31969);
 }
 
 TEST_F(StringsContainsTests, CrlfLineAnchorExtNewline)

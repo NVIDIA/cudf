@@ -1310,6 +1310,17 @@ TEST_F(OrcChunkedReaderInputLimitTest, ListType)
                           input_limit{5 * 1024 * 1024UL / scale},
                           expected);
   }
+
+  {
+    // The ZSTD size estimate doesn't scale with the data, so the limits above decode one ZSTD
+    // stripe per pass. Use the unscaled limit to decode several list stripes per pass.
+    auto const& zstd_file = test_files[1];
+    auto const [result, num_chunks] =
+      chunked_read(zstd_file, output_limit{0UL}, input_limit{5 * 1024 * 1024UL});
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*result, input);
+    EXPECT_GT(num_chunks, 1);
+    EXPECT_LT(num_chunks, 100);
+  }
 }
 
 TEST_F(OrcChunkedReaderInputLimitTest, MixedColumnsHavingList)

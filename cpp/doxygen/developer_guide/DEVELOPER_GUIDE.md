@@ -890,41 +890,42 @@ temporary host staging buffers to avoid the sync:
 
 The same stream-safety requirements apply to `memcpy_async` and `memcpy_batch_async`.
 
-**Exception safety (`cudf::detail::stream_sync_on_exception`):** Even when a function calls
-`stream.sync()` before returning on the normal path, any throwing operation between copy
-submission and that sync (such as device allocations, stream forks/joins, or kernel launches)
-unwinds the stack and destroys host buffers (for example, `std::vector`, `datasource::buffer`,
-caller-owned host buffers, or pinned buffers freed or reused on unwind) while async copies are still
-pending on `stream`.
+**Exception safety (`cudf::detail::sync_on_throw`):** Even when a function calls `stream.sync()`
+before returning on the normal path, any throwing operation between copy submission and that sync
+(such as device allocations, stream forks/joins, or kernel launches) unwinds the stack and destroys
+host buffers (for example, `std::vector`, `datasource::buffer`, caller-owned host buffers, or
+pinned buffers freed or reused on unwind) while async copies are still pending on `stream`.
 
-To close this window, use `cudf::detail::stream_sync_on_exception` from
-`<cudf/detail/utilities/cuda_memcpy.hpp>`. It records `std::uncaught_exceptions()` at construction
-so normal scope exit is a zero-cost no-op requiring no manual disarm, while stack unwinding calls
-`cudaStreamSynchronize` to drain `stream` before earlier-declared buffers are destroyed. If that
-drain fails, the secondary CUDA error is cleared via `cudaGetLastError()` and logged via
-`CUDF_LOG_ERROR` without throwing so the original exception propagates.
+To close this window, wrap the copy submission and subsequent throwing work up to the normal-path
+sync in `cudf::detail::sync_on_throw(stream, [&] { ... })` from
+`<cudf/detail/utilities/cuda_memcpy.hpp>`. On normal return, it adds no synchronization and
+forwards the callable's return value (if any); if the callable throws, `drain_stream_on_unwind`
+calls `cudaStreamSynchronize` before rethrowing the original exception. If draining fails, the
+secondary CUDA error is cleared via `cudaGetLastError()` and logged via `CUDF_LOG_ERROR` without
+throwing so the original exception propagates.
 
-**Declaration-order invariant:** Declare one `stream_sync_on_exception` **after** the local host
-buffers it protects and **before** the first async copy (or any throwing work after it), so
-reverse-order destruction drains `stream` before those buffers are freed. Keeping it as a separate
-guard lets a single instance protect multiple local staging buffers and caller-owned host buffers
-(such as non-owning spans) on the same stream without wrapping each buffer individually. Add a brief
-comment naming the protected buffers and noting that draining only happens on exception:
+**Declaration-order invariant:** Declare every protected local host buffer **before** calling
+`sync_on_throw`, because objects declared inside the callable unwind before the catch handler
+drains `stream`. Keeping the buffers outside the callable lets a single `sync_on_throw` call
+protect multiple local staging buffers and caller-owned host buffers (such as non-owning spans) on
+the same stream without wrapping each buffer individually. Add a brief comment naming the protected
+buffers:
 
 ```c++
 {
   auto staging_a = std::vector<char>(size_a);
   auto staging_b = std::vector<char>(size_b);
-  // No-op on normal exit; on exception, drains pending copies of `staging_a`, `staging_b`, and
-  // caller-owned `host_dst` before cleanup.
-  cudf::detail::stream_sync_on_exception const sync_guard{stream};
-  fill(staging_a);
-  fill(staging_b);
-  cudf::detail::cuda_memcpy_async<char>(d_buf_a, staging_a, stream);
-  cudf::detail::cuda_memcpy_async<char>(d_buf_b, staging_b, stream);
-  cudf::detail::cuda_memcpy_async<char>(host_dst, d_out, stream);
-  do_throwing_work(d_buf_a, d_buf_b, stream);
-  stream.sync();  // normal-path sync; sync_guard is a no-op on normal exit
+  // On throw, drains pending copies of `staging_a`, `staging_b`, and caller-owned `host_dst`
+  // before cleanup.
+  cudf::detail::sync_on_throw(stream, [&] {
+    fill(staging_a);
+    fill(staging_b);
+    cudf::detail::cuda_memcpy_async<char>(d_buf_a, staging_a, stream);
+    cudf::detail::cuda_memcpy_async<char>(d_buf_b, staging_b, stream);
+    cudf::detail::cuda_memcpy_async<char>(host_dst, d_out, stream);
+    do_throwing_work(d_buf_a, d_buf_b, stream);
+    stream.sync();  // normal-path sync; sync_on_throw adds no sync on normal return
+  });
 }
 ```
 

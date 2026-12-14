@@ -221,18 +221,19 @@ std::unique_ptr<table> gather_non_null_permutation(table_view const& input,
     cuda::device_buffer<gather_string_column> device_columns(
       stream, temp_mr, columns, cuda::no_init);
     cuda::device_buffer<size_type> device_sizes(stream, temp_mr, columns, cuda::no_init);
-    // No-op on normal exit; on exception, drains `stream` so `descriptors` (whose read CUDA 13+
-    // can defer until stream execution) and `size_storage` outlive queued copies.
-    cudf::detail::stream_sync_on_exception const sync_guard{stream};
-    cudf::detail::cuda_memcpy_async<gather_string_column>(
-      device_columns, host_span<gather_string_column const>{descriptors}, stream);
-    gather_string_sizes<<<
-      cudf::detail::grid_1d{columns, gather_strings_plan::threads_per_block}.num_blocks,
-      gather_strings_plan::threads_per_block,
-      0,
-      stream.get()>>>(device_columns.data(), columns, rows, device_sizes.data());
-    CUDF_CUDA_TRY(cudaPeekAtLastError());
-    cudf::detail::cuda_memcpy<size_type>(char_sizes, device_sizes, stream);
+    // On throw, drains `stream` so `descriptors` (whose read CUDA 13+ can defer until stream
+    // execution) and `size_storage` outlive queued copies.
+    cudf::detail::sync_on_throw(stream, [&] {
+      cudf::detail::cuda_memcpy_async<gather_string_column>(
+        device_columns, host_span<gather_string_column const>{descriptors}, stream);
+      gather_string_sizes<<<
+        cudf::detail::grid_1d{columns, gather_strings_plan::threads_per_block}.num_blocks,
+        gather_strings_plan::threads_per_block,
+        0,
+        stream.get()>>>(device_columns.data(), columns, rows, device_sizes.data());
+      CUDF_CUDA_TRY(cudaPeekAtLastError());
+      cudf::detail::cuda_memcpy<size_type>(char_sizes, device_sizes, stream);
+    });
   }
 
   // Let the offsets utility construct the scan iterator to avoid nested index arithmetic.

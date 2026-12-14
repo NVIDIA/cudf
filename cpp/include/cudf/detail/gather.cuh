@@ -571,36 +571,38 @@ void gather_bitmask(table_view const& source,
   std::transform(target.begin(), target.end(), target_masks.begin(), [](auto const& col) {
     return col->mutable_view().null_mask();
   });
-  // No-op on normal exit; on exception, drains pending reads of `target_masks` before cleanup.
-  cudf::detail::stream_sync_on_exception const sync_guard{stream};
-  auto d_target_masks = make_device_buffer_async(target_masks, stream, mr.as_temporary());
+  // On throw, drains pending reads of `target_masks` before cleanup.
+  auto const valid_counts = cudf::detail::sync_on_throw(stream, [&] {
+    auto d_target_masks = make_device_buffer_async(target_masks, stream, mr.as_temporary());
 
-  auto const device_source = table_device_view::create(source, stream, mr.as_temporary());
-  auto d_valid_counts =
-    make_zeroed_device_buffer_async<size_type>(target.size(), stream, mr.as_temporary());
+    auto const device_source = table_device_view::create(source, stream, mr.as_temporary());
+    auto d_valid_counts =
+      make_zeroed_device_buffer_async<size_type>(target.size(), stream, mr.as_temporary());
 
-  // Dispatch operation enum to get implementation
-  auto const impl = [op]() {
-    switch (op) {
-      case gather_bitmask_op::DONT_CHECK:
-        return gather_bitmask<gather_bitmask_op::DONT_CHECK, MapIterator>;
-      case gather_bitmask_op::PASSTHROUGH:
-        return gather_bitmask<gather_bitmask_op::PASSTHROUGH, MapIterator>;
-      case gather_bitmask_op::NULLIFY:
-        return gather_bitmask<gather_bitmask_op::NULLIFY, MapIterator>;
-      default: CUDF_FAIL("Invalid gather_bitmask_op");
-    }
-  }();
-  impl(*device_source,
-       gather_map,
-       d_target_masks.data(),
-       target.size(),
-       target_rows,
-       d_valid_counts.data(),
-       stream);
+    // Dispatch operation enum to get implementation
+    auto const impl = [op]() {
+      switch (op) {
+        case gather_bitmask_op::DONT_CHECK:
+          return gather_bitmask<gather_bitmask_op::DONT_CHECK, MapIterator>;
+        case gather_bitmask_op::PASSTHROUGH:
+          return gather_bitmask<gather_bitmask_op::PASSTHROUGH, MapIterator>;
+        case gather_bitmask_op::NULLIFY:
+          return gather_bitmask<gather_bitmask_op::NULLIFY, MapIterator>;
+        default: CUDF_FAIL("Invalid gather_bitmask_op");
+      }
+    }();
+    impl(*device_source,
+         gather_map,
+         d_target_masks.data(),
+         target.size(),
+         target_rows,
+         d_valid_counts.data(),
+         stream);
+
+    return make_host_vector(d_valid_counts, stream);
+  });
 
   // Copy the valid counts into each column
-  auto const valid_counts = make_host_vector(d_valid_counts, stream);
   for (size_t i = 0; i < target.size(); ++i) {
     if (target[i]->nullable()) {
       auto const null_count = target_rows - valid_counts[i];

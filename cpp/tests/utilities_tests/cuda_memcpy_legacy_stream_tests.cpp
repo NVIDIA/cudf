@@ -17,8 +17,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
+#include <memory>
+#include <mutex>
 #include <numeric>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -26,6 +30,33 @@ namespace {
 
 // Aligned 4 KiB blocks make it easy to confirm each copy landed in the right destination slice.
 constexpr std::size_t kBlock = 4'096;
+
+struct callback_gate {
+  std::mutex mu;
+  std::condition_variable cv;
+  bool release{false};
+  bool guard_exited{false};
+  std::atomic<bool> timed_out{false};
+  std::atomic<bool> done{false};
+};
+
+struct watchdog_cleanup {
+  callback_gate& gate;
+  cuda::stream_ref stream;
+  std::thread watchdog;
+
+  ~watchdog_cleanup()
+  {
+    {
+      std::lock_guard<std::mutex> lock{gate.mu};
+      gate.guard_exited = true;
+      gate.release      = true;
+    }
+    gate.cv.notify_all();
+    if (watchdog.joinable()) { watchdog.join(); }
+    static_cast<void>(cudaStreamSynchronize(stream.get()));
+  }
+};
 
 cudaError_t launch_delayed_callback(cuda::stream_ref stream, std::atomic<bool>& done)
 {
@@ -36,6 +67,37 @@ cudaError_t launch_delayed_callback(cuda::stream_ref stream, std::atomic<bool>& 
       static_cast<std::atomic<bool>*>(arg)->store(true, std::memory_order_release);
     },
     &done);
+}
+
+void launch_gated_host_callback(cuda::stream_ref stream, callback_gate& gate)
+{
+  ASSERT_EQ(cudaLaunchHostFunc(
+              stream.get(),
+              [](void* arg) {
+                auto* gate_ptr = static_cast<callback_gate*>(arg);
+                {
+                  std::unique_lock<std::mutex> lock{gate_ptr->mu};
+                  gate_ptr->cv.wait(lock, [gate_ptr] { return gate_ptr->release; });
+                }
+                gate_ptr->done.store(true, std::memory_order_release);
+              },
+              &gate),
+            cudaSuccess);
+}
+
+std::thread start_gate_watchdog(callback_gate& gate)
+{
+  return std::thread{[&gate] {
+    std::unique_lock<std::mutex> lock{gate.mu};
+    gate.cv.wait_for(
+      lock, std::chrono::seconds(5), [&gate] { return gate.guard_exited || gate.release; });
+    if (!gate.guard_exited) {
+      gate.timed_out.store(true, std::memory_order_release);
+      gate.release = true;
+      lock.unlock();
+      gate.cv.notify_all();
+    }
+  }};
 }
 
 }  // namespace
@@ -165,6 +227,60 @@ TEST_F(CudaMemcpyLegacyStreamTest, SingleBufferErrorDrainsPriorPendingCopyOnStre
   EXPECT_EQ(dst_host[kBlock], '\0');
 
   static_cast<void>(cudaGetLastError());
+}
+
+TEST_F(CudaMemcpyLegacyStreamTest, SyncOnThrowDrainsOnThrowOnLegacyStream)
+{
+  auto const stream = cuda::stream_ref{cudaStreamLegacy};
+  std::atomic<bool> done{false};
+  ASSERT_EQ(launch_delayed_callback(stream, done), cudaSuccess);
+
+  bool drained_before_buffer_dtor = false;
+  bool caught                     = false;
+  try {
+    struct buffer_dtor_probe {
+      std::atomic<bool> const& done_ref;
+      bool& observed_drained;
+      ~buffer_dtor_probe() { observed_drained = done_ref.load(std::memory_order_acquire); }
+    } const probe{done, drained_before_buffer_dtor};
+    cudf::detail::sync_on_throw(stream, [] { throw std::runtime_error("test unwind"); });
+  } catch (std::runtime_error const&) {
+    caught = true;
+    EXPECT_TRUE(done.load(std::memory_order_acquire));
+  }
+  EXPECT_TRUE(caught);
+  EXPECT_TRUE(drained_before_buffer_dtor);
+  EXPECT_EQ(cudaStreamQuery(stream.get()), cudaSuccess);
+}
+
+TEST_F(CudaMemcpyLegacyStreamTest, SyncOnThrowIsNoOpAndReturnsValueOnLegacyStream)
+{
+  auto const stream = cuda::stream_ref{cudaStreamLegacy};
+  callback_gate gate;
+  launch_gated_host_callback(stream, gate);
+  watchdog_cleanup cleanup{gate, stream, start_gate_watchdog(gate)};
+
+  cudf::detail::sync_on_throw(stream, [] {});
+  auto const ptr = cudf::detail::sync_on_throw(stream, [] { return std::make_unique<int>(42); });
+  {
+    std::lock_guard<std::mutex> lock{gate.mu};
+    gate.guard_exited = true;
+  }
+  gate.cv.notify_all();
+
+  ASSERT_NE(ptr, nullptr);
+  EXPECT_EQ(*ptr, 42);
+  EXPECT_FALSE(gate.timed_out.load(std::memory_order_acquire));
+  EXPECT_FALSE(gate.done.load(std::memory_order_acquire));
+
+  {
+    std::lock_guard<std::mutex> lock{gate.mu};
+    gate.release = true;
+  }
+  gate.cv.notify_all();
+  cleanup.watchdog.join();
+  ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
+  EXPECT_TRUE(gate.done.load(std::memory_order_acquire));
 }
 
 CUDF_TEST_PROGRAM_MAIN()

@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
@@ -411,7 +412,7 @@ TEST_F(CudaMemcpyTest, SingleBufferHostDestinationSyncsBeforeFree)
   EXPECT_EQ(cudaStreamQuery(stream_ref.get()), cudaSuccess);
 }
 
-TEST_F(CudaMemcpyTest, StreamSyncOnExceptionDrainsOnThrow)
+TEST_F(CudaMemcpyTest, SyncOnThrowDrainsOnThrow)
 {
   rmm::cuda_stream stream;
   auto const stream_ref = cuda::stream_ref{stream.value()};
@@ -425,32 +426,37 @@ TEST_F(CudaMemcpyTest, StreamSyncOnExceptionDrainsOnThrow)
               &done),
             cudaSuccess);
 
-  bool caught = false;
+  bool drained_before_buffer_dtor = false;
+  bool caught                     = false;
   try {
-    cudf::detail::stream_sync_on_exception const guard{stream_ref};
-    throw std::runtime_error("test unwind");
+    // Declared before sync_on_throw to verify stream drain completes before outer buffer teardown.
+    struct buffer_dtor_probe {
+      std::atomic<bool> const& done_ref;
+      bool& observed_drained;
+      ~buffer_dtor_probe() { observed_drained = done_ref.load(std::memory_order_acquire); }
+    } const probe{done, drained_before_buffer_dtor};
+    cudf::detail::sync_on_throw(stream_ref, [] { throw std::runtime_error("test unwind"); });
   } catch (std::runtime_error const&) {
     caught = true;
     EXPECT_TRUE(done.load(std::memory_order_acquire));
   }
   EXPECT_TRUE(caught);
+  EXPECT_TRUE(drained_before_buffer_dtor);
   EXPECT_EQ(cudaStreamQuery(stream_ref.get()), cudaSuccess);
 }
 
-TEST_F(CudaMemcpyTest, StreamSyncOnExceptionIsNoOpOnNormalExit)
+TEST_F(CudaMemcpyTest, SyncOnThrowIsNoOpOnNormalExit)
 {
   rmm::cuda_stream stream;
   auto const stream_ref = cuda::stream_ref{stream.value()};
   callback_gate gate;
   launch_gated_host_callback(stream_ref, gate);
 
-  // Break a deadlock if ~stream_sync_on_exception erroneously synchronizes on normal exit,
-  // without letting a scheduling pause before the assertion expire the callback.
+  // Break a deadlock if sync_on_throw erroneously synchronizes on normal exit, without letting a
+  // scheduling pause before the assertion expire the callback.
   watchdog_cleanup cleanup{gate, stream, start_gate_watchdog(gate)};
 
-  {
-    cudf::detail::stream_sync_on_exception const guard{stream_ref};
-  }
+  cudf::detail::sync_on_throw(stream_ref, [] {});
   {
     std::lock_guard<std::mutex> lock{gate.mu};
     gate.guard_exited = true;
@@ -470,7 +476,42 @@ TEST_F(CudaMemcpyTest, StreamSyncOnExceptionIsNoOpOnNormalExit)
   EXPECT_TRUE(gate.done.load(std::memory_order_acquire));
 }
 
-TEST_F(CudaMemcpyTest, StreamSyncOnExceptionIsNoOpDuringOuterUnwind)
+TEST_F(CudaMemcpyTest, SyncOnThrowReturnsValueWithoutSync)
+{
+  rmm::cuda_stream stream;
+  auto const stream_ref = cuda::stream_ref{stream.value()};
+  callback_gate gate;
+  launch_gated_host_callback(stream_ref, gate);
+  watchdog_cleanup cleanup{gate, stream, start_gate_watchdog(gate)};
+
+  auto const ptr =
+    cudf::detail::sync_on_throw(stream_ref, [] { return std::make_unique<int>(42); });
+  int value = 7;
+  int& ref  = cudf::detail::sync_on_throw(stream_ref, [&]() -> int& { return value; });
+  ref       = 99;
+  {
+    std::lock_guard<std::mutex> lock{gate.mu};
+    gate.guard_exited = true;
+  }
+  gate.cv.notify_all();
+
+  ASSERT_NE(ptr, nullptr);
+  EXPECT_EQ(*ptr, 42);
+  EXPECT_EQ(value, 99);
+  EXPECT_FALSE(gate.timed_out.load(std::memory_order_acquire));
+  EXPECT_FALSE(gate.done.load(std::memory_order_acquire));
+
+  {
+    std::lock_guard<std::mutex> lock{gate.mu};
+    gate.release = true;
+  }
+  gate.cv.notify_all();
+  cleanup.watchdog.join();
+  stream.synchronize();
+  EXPECT_TRUE(gate.done.load(std::memory_order_acquire));
+}
+
+TEST_F(CudaMemcpyTest, SyncOnThrowIsNoOpDuringOuterUnwind)
 {
   rmm::cuda_stream stream;
   auto const stream_ref = cuda::stream_ref{stream.value()};
@@ -488,9 +529,7 @@ TEST_F(CudaMemcpyTest, StreamSyncOnExceptionIsNoOpDuringOuterUnwind)
 
     ~unwind_probe()
     {
-      {
-        cudf::detail::stream_sync_on_exception const guard{stream_ref};
-      }
+      cudf::detail::sync_on_throw(stream_ref, [] {});
       {
         std::lock_guard<std::mutex> lock{gate_ref.mu};
         gate_ref.guard_exited = true;
@@ -522,9 +561,9 @@ TEST_F(CudaMemcpyTest, StreamSyncOnExceptionIsNoOpDuringOuterUnwind)
   EXPECT_TRUE(gate.done.load(std::memory_order_acquire));
 }
 
-// Kept separate from StreamSyncOnExceptionIsNoOpDuringOuterUnwind because CUDA serializes
+// Kept separate from SyncOnThrowIsNoOpDuringOuterUnwind because CUDA serializes
 // cudaLaunchHostFunc callbacks across streams on one host thread.
-TEST_F(CudaMemcpyTest, StreamSyncOnExceptionDrainsOnNestedThrow)
+TEST_F(CudaMemcpyTest, SyncOnThrowDrainsOnNestedThrow)
 {
   rmm::cuda_stream stream;
   auto const stream_ref = cuda::stream_ref{stream.value()};
@@ -549,8 +588,7 @@ TEST_F(CudaMemcpyTest, StreamSyncOnExceptionDrainsOnNestedThrow)
                   &done_ref),
                 cudaSuccess);
       try {
-        cudf::detail::stream_sync_on_exception const guard{stream_ref};
-        throw std::runtime_error("nested unwind");
+        cudf::detail::sync_on_throw(stream_ref, [] { throw std::runtime_error("nested unwind"); });
       } catch (std::runtime_error const&) {
         inner_caught_ref = true;
         EXPECT_TRUE(done_ref.load(std::memory_order_acquire));

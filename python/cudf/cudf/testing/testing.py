@@ -305,30 +305,6 @@ def assert_column_equal(
     ):
         left = left.astype(left.categories.dtype)
         right = right.astype(right.categories.dtype)
-    if (
-        type(left) is type(right)
-        and isinstance(left.dtype, np.dtype)
-        and left.dtype == right.dtype
-        and left.size == right.size
-        and left.size > 0
-        and left.dtype.kind in "biuf"
-        and (
-            _equal_float_columns_for_approximate_assertion(left, right)
-            if left.dtype.kind == "f" and not check_exact
-            else left.equals(right)
-        )
-    ):
-        # Exact equality also satisfies the approximate comparison.
-        return
-
-    if (
-        type(left) is type(right) is StringColumn
-        and left.dtype == right.dtype
-        and left.equals(right)
-    ):
-        # String equality also checks the placement of missing values.
-        return
-
     columns_equal = False
     if left.size == right.size == 0:
         columns_equal = True
@@ -342,6 +318,25 @@ def assert_column_equal(
             and not dtype_can_compare_equal_to_other(right.dtype)
         )
     ):
+        if type(left) is type(right) and left.dtype == right.dtype:
+            dtype = left.dtype
+            if (
+                isinstance(dtype, np.dtype)
+                and dtype.kind in "biuf"
+                and left.size == right.size
+            ):
+                # Exact equality also satisfies the approximate comparison.
+                equal = (
+                    _equal_float_columns_for_approximate_assertion(left, right)
+                    if dtype.kind == "f" and not check_exact
+                    else left.equals(right)
+                )
+                if equal:
+                    return
+            elif type(left) is StringColumn and left.equals(right):
+                # String equality also checks the placement of missing values.
+                return
+
         try:
             # nulls must be in the same places for all dtypes
             columns_equal = cp.all(

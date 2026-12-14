@@ -130,9 +130,7 @@ def test_allow_double_cast(engine: pl.GPUEngine):
     ],
 )
 @pytest.mark.parametrize("strict", [True, False])
-def test_cast_strict_false_string_to_numeric(
-    engine: pl.GPUEngine, dtype, data, strict
-):
+def test_cast_strict_false_string_to_numeric(engine: pl.GPUEngine, dtype, data, strict):
     df = pl.LazyFrame({"c0": data})
     query = df.with_columns(pl.col("c0").cast(dtype, strict=strict))
     if strict:

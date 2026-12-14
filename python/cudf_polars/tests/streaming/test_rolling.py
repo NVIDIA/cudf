@@ -689,6 +689,10 @@ def test_over_shift_without_order_by_single_rank(spmd_engine_factory) -> None:
         .fill_null(strategy="forward")
         .over("g", order_by="x"),
         pl.col("x").shift(1).fill_null(strategy="forward").over("g"),
+        pl.col("x")
+        .fill_null(strategy="forward")
+        .fill_null(strategy="backward")
+        .over("g"),
     ],
     ids=[
         "rank_fill",
@@ -697,11 +701,12 @@ def test_over_shift_without_order_by_single_rank(spmd_engine_factory) -> None:
         "cum_sum_abs_fill",
         "cum_sum_fill_fill",
         "shift_fill",
+        "fill_fill",
     ],
 )
-def test_over_fill_null_over_window_fails_translation(engine, expr):
+def test_over_fill_null_over_window_fails_translation(in_memory_engine, expr):
     df = pl.LazyFrame({"g": [1, 1, 2, 2, 2, 1], "x": [1.0, None, 3, 4, None, 6]})
-    assert_ir_translation_raises(df.select(expr), engine, NotImplementedError)
+    assert_ir_translation_raises(df.select(expr), in_memory_engine, NotImplementedError)
 
 
 def test_over_with_columns(engine):

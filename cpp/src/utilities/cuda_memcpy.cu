@@ -80,6 +80,7 @@ void drain_stream_on_error(cuda::stream_ref stream) noexcept
       CUDF_LOG_ERROR("Failed to wait for copies after a copy error: %s",
                      cudaGetErrorString(sync_status));
     } catch (...) {
+      // Best-effort logging after a copy error; preserve the original copy status.
     }
   }
 }

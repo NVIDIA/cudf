@@ -46,11 +46,11 @@ void cuda_memcpy_async_impl(
  * `cudaSuccess`. The fallback path does not filter entries; a null source or destination surfaces
  * as the raw error from the corresponding `cudaMemcpyAsync` call.
  *
- * On failure, both paths make a best-effort call to `cudaStreamSynchronize` on @p stream before
- * returning so previously submitted copies on that stream complete before the caller unwinds and
- * frees host buffers, and clear the thread's sticky CUDA error via `cudaGetLastError()` while
- * returning the original copy error. If the drain itself fails (for example, on an invalid or
- * capturing stream), the secondary error is logged via `CUDF_LOG_ERROR`.
+ * On failure, both paths make a best-effort `cudaStreamSynchronize` on @p stream before returning
+ * so previously submitted copies finish before the caller frees host buffers, then clear the
+ * thread's sticky CUDA error via `cudaGetLastError()` while returning the original copy error. If
+ * the drain itself fails (for example, on an invalid or capturing stream), completion is not
+ * guaranteed and the secondary error is logged via `CUDF_LOG_ERROR` (swallowing logging failures).
  *
  * @param dsts Host pointer to a list of destination pointers
  * @param srcs Host pointer to a list of source pointers
@@ -69,10 +69,12 @@ void cuda_memcpy_async_impl(
                                              cuda::stream_ref stream);
 
 /**
- * @brief Asynchronously copies a single buffer, wrapping `memcpy_batch_async`.
+ * @brief Asynchronously copy a single buffer via `memcpy_batch_async`
  *
- * Carries the same source-lifetime requirement as `memcpy_batch_async`: the source buffer must
- * remain valid until the stream has executed the copy.
+ * Carries the same endpoint-lifetime, invalid-entry filtering, and error-path drain semantics as
+ * `memcpy_batch_async`: both host endpoints (source and destination buffers) must remain valid and
+ * unmodified until @p stream has executed the copy. If @p count is zero, returns `cudaSuccess`
+ * without dereferencing @p dst or @p src.
  *
  * Prefer `cudf::detail::cuda_memcpy_async` for host/device copies involving typed spans.
  * Use this function for device-to-device copies or when a raw `void*` interface is required.
@@ -164,7 +166,7 @@ void cuda_memcpy(host_span<T> dst, device_span<T const> src, cuda::stream_ref st
 }
 
 /**
- * @brief Synchronizes @p stream during exception unwind, logging any failure without throwing.
+ * @brief Synchronize @p stream during exception unwind, logging any failure without throwing
  *
  * Kept out of line so callers including `cuda_memcpy.hpp` do not pull in `<cudf/logger.hpp>`.
  * Draining is best-effort: on a failed `cudaStreamSynchronize`, clears the secondary CUDA error via
@@ -198,7 +200,7 @@ void drain_stream_on_unwind(cuda::stream_ref stream) noexcept;
  * any). If @p work throws, `drain_stream_on_unwind` calls `cudaStreamSynchronize` before rethrowing
  * the original exception. A failed drain preserves the primary exception (clearing the secondary
  * CUDA error via `cudaGetLastError()`, attempting to log via `CUDF_LOG_ERROR`, and swallowing
- * logging failures), but is best-effort—not proof of completion—and is invalid on a stream
+ * logging failures), but is best-effort (not proof of completion) and is invalid on a stream
  * undergoing CUDA graph capture, where synchronizing can invalidate capture.
  *
  * @tparam Work Invocable callable type

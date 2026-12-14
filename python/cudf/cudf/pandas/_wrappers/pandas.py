@@ -40,6 +40,7 @@ from pandas.tseries.holiday import (
 import cudf
 from cudf.core._compat import PANDAS_GE_31
 
+from ... import testing as cudf_testing
 from ..annotation import nvtx
 from ..fast_slow_proxy import (
     _CUDF_PANDAS_NVTX_COLORS,
@@ -1639,6 +1640,21 @@ register_proxy_func(pd.read_pickle)(
 )
 
 register_proxy_func(pd.to_pickle)(_FunctionProxy(_Unusable(), pd.to_pickle))
+
+
+def _read_json_fast(*args, **kwargs):
+    if kwargs.get("engine") == "pyarrow":
+        # cuDF's host reader calls pandas without forwarding the engine.
+        raise NotImplementedError(
+            "Use the requested pandas PyArrow JSON engine"
+        )
+    return cudf.read_json(*args, **kwargs)
+
+
+register_proxy_func(pd.read_json)(
+    _FunctionProxy(_read_json_fast, pd.read_json)
+)
+
 register_proxy_func(pd.api.types.is_list_like)(  # noqa: TID251
     _FunctionProxy(_Unusable(), pd.api.types.is_list_like)  # noqa: TID251
 )
@@ -1703,6 +1719,42 @@ def _register_series_accessor(name):
 @register_proxy_func(pd.core.accessor.register_index_accessor)
 def _register_index_accessor(name):
     return pd.core.accessor._register_accessor(name, Index)
+
+
+def _has_integer_dtype(obj):
+    if isinstance(obj, (cudf.Series, cudf.Index)):
+        return obj.dtype.kind in "iu"
+    if isinstance(obj, cudf.DataFrame):
+        return any(dtype.kind in "iu" for dtype in obj.dtypes)
+    return False
+
+
+def _assert_equal_fast(fast_function, left, right, *args, **kwargs):
+    if (
+        PANDAS_GE_31
+        and ("rtol" in kwargs or "atol" in kwargs)
+        and (_has_integer_dtype(left) or _has_integer_dtype(right))
+    ):
+        # pandas 3.1 preserves integer precision when applying an explicit
+        # tolerance, including comparisons with floating-point values.
+        raise NotImplementedError(
+            "Integer assertion tolerances require pandas precision"
+        )
+    return fast_function(left, right, *args, **kwargs)
+
+
+for _assertion_name in (
+    "assert_frame_equal",
+    "assert_index_equal",
+    "assert_series_equal",
+):
+    _slow_assertion = getattr(pd._testing, _assertion_name)
+    _fast_assertion = functools.partial(
+        _assert_equal_fast, getattr(cudf_testing, _assertion_name)
+    )
+    register_proxy_func(_slow_assertion)(
+        _FunctionProxy(_fast_assertion, _slow_assertion)
+    )
 
 
 @contextlib.contextmanager

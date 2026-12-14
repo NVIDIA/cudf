@@ -179,7 +179,7 @@ def test_cudf_json_writer(pdf, lines):
     pdf = pdf.copy()
     for col_name in pdf.columns:
         if "datetime" in col_name:
-            pdf.drop(col_name, axis=1, inplace=True)
+            pdf = pdf.drop(col_name, axis=1)
     gdf = cudf.DataFrame(pdf)
     pdf_string = pdf.to_json(orient="records", lines=lines)
     gdf_string = gdf.to_json(orient="records", lines=lines, engine="cudf")
@@ -229,7 +229,7 @@ def test_cudf_json_writer_read(gdf_writer_types):
 
     # Bug in pandas https://github.com/pandas-dev/pandas/issues/28558
     if pdf2.empty:
-        pdf2.reset_index(drop=True, inplace=True)
+        pdf2 = pdf2.reset_index(drop=True)
 
     # Pandas moved to consistent datetimes parsing format:
     # https://pandas.pydata.org/docs/dev/whatsnew/v2.0.0.html#datetimes-are-now-parsed-with-a-consistent-format

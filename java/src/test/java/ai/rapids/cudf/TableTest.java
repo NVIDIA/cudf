@@ -1945,6 +1945,43 @@ public class TableTest extends CudfTestBase {
   }
 
   @Test
+  void testReadParquetMultiHostBuffersWithEmptyMiddleBuffer() throws Exception {
+    long totalSize = TEST_PARQUET_FILE_CHUNKED_READ.length();
+    long chunkSize = 16 * 1024;
+    int numDataChunks = (int) ((totalSize + chunkSize - 1) / chunkSize);
+    int emptyIdx = numDataChunks / 2;
+    int totalBuffers = numDataChunks + 1;
+    java.nio.file.Path path = TEST_PARQUET_FILE_CHUNKED_READ.toPath();
+
+    try (CloseableArray<HostMemoryBuffer> buffers =
+             CloseableArray.wrap(new HostMemoryBuffer[totalBuffers])) {
+      try (SeekableByteChannel channel = Files.newByteChannel(path, StandardOpenOption.READ)) {
+        long remaining = totalSize;
+        for (int i = 0; i < totalBuffers; i++) {
+          if (i == emptyIdx) {
+            buffers.set(i, HostMemoryBuffer.allocate(0));
+            continue;
+          }
+          long sliceSize = Math.min(chunkSize, remaining);
+          HostMemoryBuffer buf = HostMemoryBuffer.allocate(sliceSize);
+          buffers.set(i, buf);
+          ByteBuffer bb = buf.asByteBuffer();
+          while (bb.hasRemaining()) {
+            if (channel.read(bb) == -1) {
+              throw new EOFException("Unexpected EOF while reading chunk " + i);
+            }
+          }
+          remaining -= sliceSize;
+        }
+      }
+      try (Table expected = Table.readParquet(TEST_PARQUET_FILE_CHUNKED_READ);
+           Table actual = Table.readParquet(ParquetOptions.DEFAULT, buffers.getArray())) {
+        assertTablesAreEqual(expected, actual);
+      }
+    }
+  }
+
+  @Test
   void testChunkedReadParquetFromDataSource() throws IOException {
     try (MultiBufferDataSource source = sourceFrom(TEST_PARQUET_FILE_CHUNKED_READ);
          ParquetChunkedReader reader = new ParquetChunkedReader(240000, ParquetOptions.DEFAULT, source)) {

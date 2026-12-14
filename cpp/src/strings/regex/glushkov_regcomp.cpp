@@ -470,7 +470,8 @@ void build_shift_masks(gkprog& gp)
   for (uint32_t p = 0; p < gp.num_states; ++p) {
     glushkov_state_t follow = gp.follow_table[p];
     while (follow) {
-      auto const q = std::countr_zero(follow);
+      auto const q     = std::countr_zero(follow);
+      auto const q_bit = follow & (~follow + 1);  // lowest set bit; same as 1 << q
       follow &= follow - 1;
 
       int32_t const span = static_cast<int32_t>(q) - static_cast<int32_t>(p);
@@ -479,7 +480,7 @@ void build_shift_masks(gkprog& gp)
       } else {
         // Unconditional exception
         gp.exception_mask |= glushkov_state_t(1) << p;
-        gp.exception_successors[p] |= glushkov_state_t(1) << q;
+        gp.exception_successors[p] |= q_bit;
       }
     }
   }

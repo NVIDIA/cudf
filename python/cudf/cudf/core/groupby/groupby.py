@@ -1263,8 +1263,8 @@ class GroupBy(Serializable, Reducible, Scannable):
             raise NotImplementedError(
                 "Passing args to func is currently not supported."
             )
+        from cudf.core import resample
         from cudf.core.dataframe import DataFrame
-        from cudf.core.resample import _ResampleGrouping
 
         column_names, columns, normalized_aggs = self._normalize_aggs(
             func, **kwargs
@@ -1287,10 +1287,15 @@ class GroupBy(Serializable, Reducible, Scannable):
 
         is_scan = _is_all_scan_aggregate(normalized_aggs)
         multilevel = _is_multi_agg(func)
+        # Only results reindexed to all bins need promotion. The internal
+        # min/max for all/any must stay boolean until empty groups are filled.
         has_empty_bins = (
             not is_scan
-            and isinstance(self.grouping, _ResampleGrouping)
-            and get_option("mode.pandas_compatible")
+            and isinstance(self.grouping, resample._ResampleGrouping)
+            and (
+                isinstance(self, resample._Resampler)
+                or self._selection is not None
+            )
             and len(self.grouping.bin_labels) > len(result_index)
         )
         data = {}

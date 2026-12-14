@@ -252,6 +252,7 @@ def test_resample_empty_preserves_input_unit_and_freq(input_unit, freq, agg):
     assert_eq(actual, expected, check_dtype=False, check_index_type=False)
 
 
+@pytest.mark.usefixtures("pandas_compatible")
 @pytest.mark.parametrize("operation", ["first", "last", "min", "max"])
 @pytest.mark.parametrize("has_gap", [False, True])
 def test_resample_integer_dtype_after_fill(operation, has_gap):
@@ -267,23 +268,21 @@ def test_resample_integer_dtype_after_fill(operation, has_gap):
         },
         index=index.to_numpy(),
     )
+    gdf = cudf.from_pandas(frame)
+    masked = [None, 2]
+    frame["masked"] = masked
+    gdf["masked"] = cudf.Series(masked, index=gdf.index, dtype="uint16")
+
     expected = getattr(frame.resample("D"), operation)().reset_index(drop=True)
-    with cudf.option_context("mode.pandas_compatible", True):
-        gdf = cudf.from_pandas(frame)
-        actual = getattr(gdf.resample("D"), operation)().reset_index(drop=True)
-        pd.testing.assert_frame_equal(actual.to_pandas(), expected)
-        pd.testing.assert_frame_equal(
-            actual.ffill().to_pandas(), expected.ffill()
-        )
-        selected = getattr(gdf["integer"].resample("D"), operation)()
-        assert selected.dtype == expected["integer"].dtype
-    with cudf.option_context("mode.pandas_compatible", False):
-        assert (
-            getattr(gdf.resample("D"), operation)()["integer"].dtype
-            == frame["integer"].dtype
-        )
+    actual = getattr(gdf.resample("D"), operation)().reset_index(drop=True)
+    assert actual["masked"].dtype == actual["integer"].dtype
+    pd.testing.assert_frame_equal(actual.to_pandas(), expected)
+    pd.testing.assert_frame_equal(actual.ffill().to_pandas(), expected.ffill())
+    selected = getattr(gdf["integer"].resample("D"), operation)()
+    assert selected.dtype == expected["integer"].dtype
 
 
+@pytest.mark.usefixtures("pandas_compatible")
 @pytest.mark.parametrize("operation", ["cummin", "cummax"])
 def test_resample_scan_keeps_uint64_precision(operation):
     frame = pd.DataFrame(
@@ -291,8 +290,7 @@ def test_resample_scan_keeps_uint64_precision(operation):
         index=pd.DatetimeIndex(["2024-01-01", "2024-01-03"]),
     )
     expected = frame.resample("D")["x"].agg(operation)
-    with cudf.option_context("mode.pandas_compatible", True):
-        result = cudf.from_pandas(frame).resample("D")["x"].agg(operation)
+    result = cudf.from_pandas(frame).resample("D")["x"].agg(operation)
     assert_eq(expected, result)
     assert result.to_arrow().to_pylist() == [2**53 + 1, 2**53 + 3]
 

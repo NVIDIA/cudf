@@ -94,7 +94,6 @@ if TYPE_CHECKING:
     from cudf_polars.dsl.ir import IR
     from cudf_polars.engine.core import T
     from cudf_polars.engine.persisted_result import PersistedQueryResult
-    from cudf_polars.quent._context import QuentQueryWorkerState
     from cudf_polars.streaming.parallel import ConfigOptions
     from cudf_polars.utils.config import StreamingExecutor
 
@@ -263,18 +262,15 @@ def evaluate_pipeline_spmd_mode(
     spmd_context = config_options.executor.spmd_context
 
     quent_context = config_options.executor.quent_context
-    quent_query_worker_state: QuentQueryWorkerState | None = None
     quent_worker_runtime = spmd_context.quent_worker_runtime
     quent_controller_runtime = spmd_context.quent_controller_runtime
     query_scope: contextlib.AbstractContextManager = contextlib.nullcontext()
     if quent_context is not None:
-        assert quent_worker_runtime is not None
         query_id = synchronize_quent_query_id(
             comm=comm,
             context=context,
             query_id=query_id,
         )
-        quent_query_worker_state = quent_worker_runtime.query_worker_state(query_id)
         if comm.rank == 0:
             assert quent_controller_runtime is not None
             query_scope = quent_controller_runtime.query(
@@ -288,7 +284,7 @@ def evaluate_pipeline_spmd_mode(
             py_executor,
             ir,
             config_options,
-            quent_query_worker_state=quent_query_worker_state,
+            quent_worker_runtime=quent_worker_runtime,
             query_id=query_id,
         )
     return df, metadata if collect_metadata else None
@@ -835,6 +831,7 @@ class SPMDEngine(StreamingEngine):
                 rank=comm.rank,
                 nranks=comm.nranks,
                 instance_name=f"rank-{comm.rank}",
+                buffer_resource=self._ctx.br(),
             )
         except BaseException:  # pragma: no cover - defensive startup cleanup
             steps: list[Callable[[], object]] = [
@@ -847,7 +844,11 @@ class SPMDEngine(StreamingEngine):
 
     def _shutdown_spmd(self) -> None:
         """Run collective cleanup before local resources unwind."""
-        steps: list[Callable[[], object]] = [self._drop_persisted]
+        steps: list[Callable[[], object]] = []
+        if self._py_executor is not None:
+            py_executor = self._py_executor
+            steps.append(lambda: py_executor.shutdown(wait=True, cancel_futures=True))
+        steps.append(self._drop_persisted)
         if self._quent_worker_runtime is not None or self._quent_runtime is not None:
             steps.append(  # pragma: no cover - same cleanup as reset
                 functools.partial(self._set_quent, None)
@@ -1088,8 +1089,6 @@ class SPMDEngine(StreamingEngine):
         rapidsmpf_options = resolve_rapidsmpf_options(rapidsmpf_options)
         self.rapidsmpf_options = rapidsmpf_options
 
-        if quent_changing:
-            new_quent_context = self._set_quent(new_quent_context)
         executor_options["quent_context"] = new_quent_context
 
         # Free persisted partitions before the Context is torn down.
@@ -1116,6 +1115,12 @@ class SPMDEngine(StreamingEngine):
         # callback still restores the pre-engine MR at engine shutdown.
         self._mr = self._ctx.br().device_mr_adaptor()
         rmm.mr.set_current_device_resource(self._mr)
+
+        if quent_changing:
+            new_quent_context = self._set_quent(new_quent_context)
+            executor_options["quent_context"] = new_quent_context
+        elif self._quent_worker_runtime is not None:
+            self._quent_worker_runtime._record_current_memory_limits(self._ctx.br())
 
         effective_quent_context = executor_options["quent_context"]
         engine_id = (
@@ -1390,12 +1395,6 @@ class SpmdPersistedBackend(PersistedBackend):
         query_id: uuid.UUID,
     ) -> list[int]:
         """Evaluate and store this rank's partition (see :class:`PersistedBackend`)."""
-        quent_query_worker_state = None
-        if config_options.executor.quent_context is not None:
-            assert self._quent_worker_runtime is not None
-            quent_query_worker_state = self._quent_worker_runtime.query_worker_state(
-                query_id
-            )
         rank = persisted_result.evaluate_and_persist(
             self._uid,
             self._ctx,
@@ -1404,10 +1403,11 @@ class SpmdPersistedBackend(PersistedBackend):
             ir,
             config_options,
             query_id,
-            # SPMD collects rank-locally: each rank reads its own partition, so a
-            # duplicated output must stay whole on every rank (not deduplicated).
+            # SPMD collects rank-locally: each rank reads its own partition,
+            # so a duplicated output must stay whole on every rank (not
+            # deduplicated).
             deduplicate_replicated=False,
-            quent_query_worker_state=quent_query_worker_state,
+            quent_worker_runtime=self._quent_worker_runtime,
         )
         return [rank]
 

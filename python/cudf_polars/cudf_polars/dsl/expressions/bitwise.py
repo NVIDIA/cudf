@@ -47,7 +47,7 @@ class BitwiseFunction(Expr):
     __slots__ = ("name", "options")
     _non_child = ("dtype", "name", "options")
 
-    _valid_ops: ClassVar[frozenset[Name]] = frozenset({Name.CountOnes})
+    _valid_ops: ClassVar[frozenset[Name]] = frozenset({Name.CountOnes, Name.CountZeros})
 
     def __init__(
         self,
@@ -79,9 +79,23 @@ class BitwiseFunction(Expr):
         """Evaluate this expression given a dataframe for context."""
         (child,) = self.children
         column = child.evaluate(df, context=context)
-        return Column(
-            plc.unary.unary_operation(
-                column.obj, plc.unary.UnaryOperator.BIT_COUNT, stream=df.stream
-            ),
-            dtype=DataType(pl.Int32()),
-        ).astype(self.dtype, df.stream)
+        result = plc.unary.unary_operation(
+            column.obj, plc.unary.UnaryOperator.BIT_COUNT, stream=df.stream
+        )
+        if self.name == self.Name.CountZeros:
+            input_type = child.dtype.polars_type
+            bit_width = (
+                1
+                if isinstance(input_type, pl.Boolean)
+                else 8 * plc.types.size_of(child.dtype.plc_type)
+            )
+            result = plc.binaryop.binary_operation(
+                plc.Scalar.from_py(
+                    bit_width, plc.DataType(plc.TypeId.INT32), stream=df.stream
+                ),
+                result,
+                plc.binaryop.BinaryOperator.SUB,
+                plc.DataType(plc.TypeId.INT32),
+                stream=df.stream,
+            )
+        return Column(result, dtype=DataType(pl.Int32())).astype(self.dtype, df.stream)

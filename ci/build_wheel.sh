@@ -61,9 +61,9 @@ add_wheel_constraint() {
   ./ci/check_symbols.sh "${LIBCUDF_LIBRARY}"
 
   if [[ "${RAPIDS_CUDA_MAJOR}" == "12" ]]; then
-    libcudf_max_wheel_size=650M
+    libcudf_max_wheel_size=575M
   else
-    libcudf_max_wheel_size=300M
+    libcudf_max_wheel_size=275M
   fi
   finalize_package_wheel \
     libcudf \

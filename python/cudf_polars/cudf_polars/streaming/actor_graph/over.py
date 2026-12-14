@@ -53,7 +53,6 @@ from cudf_streaming.table_chunk import (
 from rapidsmpf.memory.memory_reservation import opaque_memory_usage
 from rapidsmpf.shuffler import PartitionAssignment
 from rapidsmpf.streaming.core.actor import define_actor
-from rapidsmpf.streaming.core.memory_reserve_or_wait import reserve_memory
 from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars.containers import Column, DataFrame, DataType
@@ -61,6 +60,7 @@ from cudf_polars.dsl.expr import GroupedWindow
 from cudf_polars.dsl.expressions.base import ExecutionContext
 from cudf_polars.dsl.utils.naming import unique_names
 from cudf_polars.dsl.utils.reshape import broadcast
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.collectives.shuffle import (
     LocalRepartitioner,
     ShuffleManager,
@@ -90,6 +90,7 @@ from cudf_polars.streaming.actor_graph.utils import (
     process_children,
     recv_metadata,
     replay_buffered_channel,
+    run_with_reservation,
     send_metadata,
     shutdown_on_error,
 )
@@ -215,6 +216,9 @@ async def _evaluate_broadcast_chunk(
         chunk,
         reserve_extra=global_agg_per_row_size * chunk.shape[0],
         net_memory_delta=0,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.BROADCAST_EVALUATE
+        ),
     )
     with opaque_memory_usage(extra):
         return await ir_context.to_thread(
@@ -395,12 +399,15 @@ async def _allgather_and_broadcast(
                 chunk,
                 reserve_extra=chunk.data_alloc_size(),
                 net_memory_delta=0,
+                reservation_context=ir_context.maybe_reservation_context(
+                    ReservationSite.ALLGATHER_AGGREGATE
+                ),
             )
             with opaque_memory_usage(extra):
                 partial = await ir_context.to_thread(
                     _evaluate_chunk_sync,
                     chunk,
-                    piecewise_ir,
+                    (piecewise_ir,),
                     ir_context,
                     context.br(),
                 )
@@ -454,7 +461,12 @@ async def _allgather_and_broadcast(
                 global_agg_per_row_size,
             )
             await send_chunk(
-                context, ch_out, result, msg.sequence_number, tracer=tracer
+                context,
+                ch_out,
+                result,
+                msg.sequence_number,
+                reservation_context=ir_context.channel_reservation_context(),
+                tracer=tracer,
             )
 
         await ch_out.drain(context)
@@ -468,6 +480,8 @@ async def _choose_modulus(
     collective_id: int,
     target_partition_size: int,
     sample_byte_count: int,
+    *,
+    ir_context: IRExecutionContext,
 ) -> tuple[TableSizeStats, int]:
     """
     Sample input, AllGather size estimates, and derive the forward-shuffle modulus.
@@ -475,15 +489,25 @@ async def _choose_modulus(
     Returns the sample (whose chunks must be replayed back to the consumer)
     and the chosen number of forward-shuffle partitions.
     """
+    reservation_context = ir_context.maybe_reservation_context(
+        ReservationSite.SAMPLE_STATISTICS
+    )
     sample = await _sample_chunks(
         context,
         ch_in,
         sample_byte_count,
         metadata_in.local_count,
+        reservation_context=reservation_context,
+        channel_reservation_context=ir_context.channel_reservation_context(),
     )
     if comm.nranks > 1 and not metadata_in.duplicated:
         total_bytes, total_count = await allgather_reduce(
-            context, comm, collective_id, sample.total_size, sample.total_chunks
+            context,
+            comm,
+            collective_id,
+            sample.total_size,
+            sample.total_chunks,
+            reservation_context=reservation_context,
         )
     else:
         total_bytes, total_count = sample.total_size, sample.total_chunks
@@ -529,6 +553,9 @@ async def _distribute_by_group(
                 chunk,
                 reserve_extra=stamp_bytes,
                 net_memory_delta=stamp_bytes,
+                reservation_context=ir_context.maybe_reservation_context(
+                    ReservationSite.SHUFFLE_PREPARE
+                ),
             )
             with opaque_memory_usage(extra):
                 stamped = await ir_context.to_thread(
@@ -576,17 +603,18 @@ async def _evaluate_and_route_to_origin(
             window_bytes = partition.data_alloc_size() * (
                 2 if sort_by_input_order else 1
             )
-            with opaque_memory_usage(
-                await reserve_memory(context, size=window_bytes, net_memory_delta=0)
-            ):
-                evaluated = await ir_context.to_thread(
-                    _evaluate_window_with_stamps,
-                    partition,
-                    ir,
-                    ir_context,
-                    stamps,
-                    sort_by_input_order=sort_by_input_order,
-                )
+            evaluated = await run_with_reservation(
+                context,
+                ir_context,
+                ReservationSite.OVER_EVALUATE,
+                window_bytes,
+                _evaluate_window_with_stamps,
+                partition,
+                ir,
+                ir_context,
+                stamps,
+                sort_by_input_order=sort_by_input_order,
+            )
             del partition
             routed = await ir_context.to_thread(
                 _split_off_origin_rank, evaluated, context.br()
@@ -649,22 +677,19 @@ async def _reassemble_input_chunks(
                 # The sorted copy replaces the unsorted input. The sort also
                 # builds a row index column of int32 (cudf::size_type), which
                 # is 4 bytes per row.
-                with opaque_memory_usage(
-                    await reserve_memory(
-                        context,
-                        size=sum(col.device_buffer_size() for col in tbl.columns())
-                        + tbl.num_rows() * 4,
-                        net_memory_delta=0,
-                    )
-                ):
-                    sorted_tbl = await ir_context.to_thread(
-                        plc.sorting.stable_sort_by_key,
-                        tbl,
-                        plc.Table([tbl.columns()[n_exprs]]),
-                        [plc.types.Order.ASCENDING],
-                        [plc.types.NullOrder.AFTER],
-                        stream=stream,
-                    )
+                sorted_tbl = await run_with_reservation(
+                    context,
+                    ir_context,
+                    ReservationSite.OVER_REASSEMBLE_SORT,
+                    sum(col.device_buffer_size() for col in tbl.columns())
+                    + tbl.num_rows() * 4,
+                    plc.sorting.stable_sort_by_key,
+                    tbl,
+                    plc.Table([tbl.columns()[n_exprs]]),
+                    [plc.types.Order.ASCENDING],
+                    [plc.types.NullOrder.AFTER],
+                    stream=stream,
+                )
                 chunk = TableChunk.from_pylibcudf_table(
                     plc.Table(sorted_tbl.columns()[:n_exprs]),
                     stream,
@@ -673,7 +698,14 @@ async def _reassemble_input_chunks(
                 )
                 del sorted_tbl
             del tbl
-            await send_chunk(context, ch_out, chunk, sequence_number, tracer=tracer)
+            await send_chunk(
+                context,
+                ch_out,
+                chunk,
+                sequence_number,
+                reservation_context=ir_context.channel_reservation_context(),
+                tracer=tracer,
+            )
 
 
 async def _shuffle_and_reassemble(
@@ -713,6 +745,7 @@ async def _shuffle_and_reassemble(
         size_collective_id,
         target_partition_size,
         sample_byte_count,
+        ir_context=ir_context,
     )
 
     ch_replay: Channel[TableChunk] = context.create_channel()
@@ -725,12 +758,18 @@ async def _shuffle_and_reassemble(
         comm.nranks,
         return_shuffle_collective_id,
         partition_assignment=PartitionAssignment.CONTIGUOUS,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.SHUFFLE_RETURN
+        ),
     ) as return_shuffle:
         async with ShuffleManager(
             context,
             comm,
             forward_modulus,
             forward_shuffle_collective_id,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.SHUFFLE_FORWARD
+            ),
         ) as forward_shuffle:
             sequence_numbers, _ = await gather_in_task_group(
                 _distribute_by_group(
@@ -748,6 +787,7 @@ async def _shuffle_and_reassemble(
                     ch_in,
                     sample.local_sample.chunks,
                     metadata_in,
+                    reservation_context=ir_context.channel_reservation_context(),
                 ),
             )
 

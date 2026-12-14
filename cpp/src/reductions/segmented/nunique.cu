@@ -7,7 +7,6 @@
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
-#include <cudf/detail/labeling/label_segments.cuh>
 #include <cudf/detail/row_operator/equality.cuh>
 #include <cudf/reduction/detail/segmented_reduction.cuh>
 #include <cudf/reduction/detail/segmented_reduction_functions.hpp>
@@ -18,24 +17,48 @@
 #include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/stream>
+#include <thrust/for_each.h>
 #include <thrust/transform.h>
 
 namespace cudf {
 namespace reduction {
 namespace detail {
 namespace {
-template <typename ComparatorType, typename OffsetIterator, typename LabelIterator>
+/**
+ * @brief Returns 1 if the row differs from the previous row, 0 otherwise
+ *
+ * Row 0 always returns 1 and null rows return 0 under `null_policy::EXCLUDE`.
+ * Segment boundaries are ignored here and are handled by `mark_segment_start_fn`.
+ */
+template <typename ComparatorType>
 struct is_unique_fn {
   column_device_view const d_col;
   ComparatorType row_equal;
   null_policy null_handling;
-  OffsetIterator offsets;
-  LabelIterator labels;
 
   __device__ size_type operator()(size_type idx) const
   {
     if (null_handling == null_policy::EXCLUDE && d_col.is_null(idx)) { return 0; }
-    return static_cast<size_type>(offsets[labels[idx]] == idx || (!row_equal(idx, idx - 1)));
+    return static_cast<size_type>(idx == 0 || !row_equal(idx, idx - 1));
+  }
+};
+
+/**
+ * @brief Marks the first row of each non-empty segment as unique
+ */
+struct mark_segment_start_fn {
+  column_device_view const d_col;
+  null_policy null_handling;
+  size_type const* offsets;
+  size_type* identifiers;
+
+  __device__ void operator()(size_type segment) const
+  {
+    auto const start = offsets[segment];
+    // skipping empty segments ensures each start row has a single writer
+    if (start >= offsets[segment + 1]) { return; }
+    if (null_handling == null_policy::EXCLUDE && d_col.is_null(start)) { return; }
+    identifiers[start] = 1;
   }
 };
 }  // namespace
@@ -60,17 +83,19 @@ std::unique_ptr<cudf::column> segmented_nunique(column_view const& col,
     auto const row_equal =
       comparator.equal_to<false>(cudf::nullate::DYNAMIC{col.has_nulls()}, null_equality::EQUAL);
 
-    auto labels = cuda::device_buffer<size_type>(stream, temp_mr, col.size(), cuda::no_init);
-    cudf::detail::label_segments(
-      offsets.begin(), offsets.end(), labels.begin(), labels.end(), stream, mrs.as_temporary());
-    auto fn = is_unique_fn{*d_col, row_equal, null_handling, offsets.begin(), labels.begin()};
-
     auto identifiers = cuda::device_buffer<size_type>(stream, temp_mr, col.size(), cuda::no_init);
     thrust::transform(rmm::exec_policy_nosync(stream, temp_mr),
                       cuda::counting_iterator<size_type>{0},
                       cuda::counting_iterator<size_type>{col.size()},
                       identifiers.begin(),
-                      fn);
+                      is_unique_fn{*d_col, row_equal, null_handling});
+    // The first row of each segment is always unique within that segment.
+    // Rows outside of the given segments are never included in the reduction below.
+    thrust::for_each(
+      rmm::exec_policy_nosync(stream, temp_mr),
+      cuda::counting_iterator<size_type>{0},
+      cuda::counting_iterator<size_type>{static_cast<size_type>(offsets.size() - 1)},
+      mark_segment_start_fn{*d_col, null_handling, offsets.data(), identifiers.data()});
     return identifiers;
   }();
 
@@ -89,7 +114,7 @@ std::unique_ptr<cudf::column> segmented_nunique(column_view const& col,
                                             add_op.get_binary_op(),
                                             0,
                                             stream,
-                                            cudf::get_current_device_resource_ref());
+                                            mr);
 
   // Compute the output null mask
   // - only empty segments are tagged as null

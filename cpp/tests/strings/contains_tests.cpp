@@ -423,6 +423,9 @@ TEST_F(StringsContainsTests, EscapedCharacters)
   // a range may end with the null character
   check("[\\x00-\\x00-b]", {"A", "-", "b", "a"}, {0, 1, 1, 0});
   EXPECT_THROW(cudf::strings::regex_program::create("[a-\\x00]"), cudf::logic_error);
+  // an escaped range end is decoded and validated like any other class escape
+  EXPECT_THROW(cudf::strings::regex_program::create("[a-\\x]"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("[a-\\x41]"), cudf::logic_error);
 
   // case-insensitive escaped characters
   check("(?i)\\x41", {"a", "A", "b"}, {1, 1, 0});

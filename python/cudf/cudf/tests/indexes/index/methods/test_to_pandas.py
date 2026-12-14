@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import datetime
@@ -10,6 +10,29 @@ import pytest
 
 import cudf
 from cudf.testing import assert_eq
+
+
+@pytest.mark.parametrize(
+    "kwargs,dtype",
+    [
+        ({"nullable": True}, pd.Int64Dtype()),
+        ({"arrow_type": True}, pd.ArrowDtype(pa.int64())),
+    ],
+)
+def test_rangeindex_to_pandas(kwargs, dtype):
+    idx = cudf.RangeIndex(1, 8, 2, name="key")
+    expected = pd.Index([1, 3, 5, 7], dtype=dtype, name="key")
+    pd.testing.assert_index_equal(idx.to_pandas(**kwargs), expected)
+
+
+def test_rangeindex_to_pandas_nullable_bitwidth():
+    idx = cudf.RangeIndex(3)
+    for bits in (32, 64):
+        with cudf.option_context("default_integer_bitwidth", bits):
+            expected = pd.Index([0, 1, 2], dtype=f"Int{bits}")
+            pd.testing.assert_index_equal(
+                idx.to_pandas(nullable=True), expected
+            )
 
 
 @pytest.mark.parametrize(
@@ -31,7 +54,6 @@ def test_index_to_pandas_nullable(data, expected_dtype):
 @pytest.mark.parametrize(
     "data",
     [
-        range(1),
         np.array([1, 2], dtype="datetime64[ns]"),
         np.array([1, 2], dtype="timedelta64[ns]"),
     ],

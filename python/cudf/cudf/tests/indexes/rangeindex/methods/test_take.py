@@ -56,3 +56,4 @@ def test_rangeindex_take_preserves_large_labels(indices):
     result = cudf.from_pandas(expected).take(indices)
     with cudf.option_context("default_integer_bitwidth", 32):
         assert_eq(expected.take(indices).to_frame(), result.to_frame())
+        assert_eq(pd.Series(expected.take(indices)), cudf.Series(result))

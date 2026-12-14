@@ -118,6 +118,16 @@ def manager(request):
         set_global_manager(manager=None)
 
 
+def test_range_index_preserves_spillability(manager: SpillManager):
+    df = cudf.DataFrame({"a": [10, 0, 2, 5, 8]}).iloc[1:]
+    labels = df.set_index("a").index
+    assert labels._column.data.owner.spillable
+    labels._column.data.owner.spill(target="cpu")
+    actual = cudf.RangeIndex(0, 9, 2).get_indexer(labels)
+    assert_eq(np.array([0, 1, -1, 4]), actual)
+    assert labels._column.data.owner.spillable
+
+
 def test_spillable_buffer(manager: SpillManager):
     buf = as_buffer(data=rmm.DeviceBuffer(size=10))
     assert isinstance(buf, SpillableBuffer)

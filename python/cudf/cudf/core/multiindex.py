@@ -589,7 +589,9 @@ class MultiIndex(Index):
                     code = code.take(indices, check_bounds=False)
 
             try:
-                pd_idx = level.to_pandas(nullable=True)
+                pd_idx = level.to_pandas(
+                    nullable=not isinstance(level, cudf.RangeIndex)
+                )
             except NotImplementedError:
                 pd_idx = level.to_pandas(nullable=False)
             pd_levels.append(pd_idx)

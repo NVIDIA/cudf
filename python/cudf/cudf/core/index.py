@@ -9,6 +9,7 @@ import operator
 import warnings
 from collections import Counter
 from collections.abc import Hashable, MutableMapping
+from contextlib import contextmanager
 from functools import cache, cached_property
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
@@ -23,6 +24,7 @@ import pylibcudf as plc
 import cudf
 from cudf.api.extensions import no_default
 from cudf.api.types import (
+    infer_dtype,
     is_float,
     is_hashable,
     is_integer,
@@ -211,6 +213,52 @@ def _index_from_data(data: MutableMapping, name: Any = no_default):
     else:
         index_class_type = cudf.MultiIndex
     return index_class_type._from_data(data, name)
+
+
+@contextmanager
+def _integer_view(column: ColumnBase) -> Generator[cupy.ndarray]:
+    """Read integer data without exporting the buffer or casting nulls to float."""
+    dtype = getattr(column.dtype, "numpy_dtype", column.dtype)
+    with column.access(mode="read", scope="internal"):
+        data = column.data
+        assert data is not None
+        memory = cupy.cuda.UnownedMemory(data.ptr, data.size, data)
+        yield cupy.ndarray(
+            len(column),
+            dtype=dtype,
+            memptr=cupy.cuda.MemoryPointer(
+                memory, column.offset * dtype.itemsize
+            ),
+        )
+
+
+@cupy.fuse()
+def _has_constant_step(left, middle, right):
+    return cupy.all(right - middle == middle - left)
+
+
+@cupy.fuse()
+def _range_positions(target, first, last, step, origin, stride):
+    # Unsigned offsets span the full int64 domain without rounding.
+    offsets = target.astype(cupy.uint64) - first.astype(cupy.uint64)
+    valid = (target >= first) & (target <= last) & (offsets % step == 0)
+    positions = origin + stride * (offsets // step).astype(cupy.int64)
+    return cupy.where(valid, positions, -1)
+
+
+def _normalize_range_index_target(target):
+    # Preserve integer labels before as_column can narrow them to int32
+    # or convert them to float64 when a missing value is present.
+    if (
+        isinstance(target, (list, tuple))
+        and (
+            cudf.get_option("default_integer_bitwidth") == 32
+            or cudf.get_option("mode.pandas_compatible")
+        )
+        and infer_dtype(target) == "integer"
+    ):
+        return pa.array(target, from_pandas=True)
+    return target
 
 
 def validate_range_arg(arg, arg_name: Literal["start", "stop", "step"]) -> int:
@@ -2850,11 +2898,11 @@ class RangeIndex(Index):
     @_performance_tracking
     def to_pandas(
         self, *, nullable: bool = False, arrow_type: bool = False
-    ) -> pd.RangeIndex:
-        if nullable:
-            raise NotImplementedError(f"{nullable=} is not implemented.")
-        elif arrow_type:
-            raise NotImplementedError(f"{arrow_type=} is not implemented.")
+    ) -> pd.Index:
+        if nullable or arrow_type:
+            # The cached column may predate a change in default_integer_bitwidth.
+            index = self._as_int_index().astype(self.dtype, copy=False)
+            return index.to_pandas(nullable=nullable, arrow_type=arrow_type)
         return pd.RangeIndex(
             start=self.start,
             stop=self.stop,
@@ -2938,7 +2986,8 @@ class RangeIndex(Index):
         )
 
     @_performance_tracking
-    def get_indexer(self, target, limit=None, method=None, tolerance=None):
+    def get_indexer(self, target, method=None, limit=None, tolerance=None):
+        target = _normalize_range_index_target(target)
         target_col = as_column(target)
         if method is not None or not is_dtype_obj_numeric(
             target_col.dtype, include_decimal=False
@@ -2949,46 +2998,39 @@ class RangeIndex(Index):
                 target=target, limit=limit, method=method, tolerance=tolerance
             )
 
-        if self.step > 0:
-            start, stop, step = self.start, self.stop, self.step
-        else:
-            # Reversed
-            reverse = self._range[::-1]
-            start, stop, step = reverse.start, reverse.stop, reverse.step
+        if not len(self) or not len(target_col):
+            return cupy.full(len(target_col), -1, dtype=np.int64)
 
-        target_array = target_col.values
-        if target_array.dtype.kind in "iu":
-            locs = cupy.full(len(target_array), -1, dtype=np.int64)
-            if not len(self):
-                return locs
-
-            limits = np.iinfo(target_array.dtype)
-            if start > limits.max or stop <= limits.min:
-                return locs
-            # Intersect the range with the target dtype before subtracting so
-            # even a range spanning more than 2**64 has exact unsigned offsets.
-            skipped = max(0, (limits.min - start + step - 1) // step)
-            start += skipped * step
-            if start >= stop or start > limits.max:
-                return locs
-            if start + step >= stop or start + step > limits.max:
-                position = (
-                    skipped if step == self.step else len(self) - 1 - skipped
+        ascending = self.step > 0
+        bounds = self._range if ascending else self._range[::-1]
+        start, stop, step = bounds.start, bounds.stop, bounds.step
+        if target_col.dtype.kind in "iu":
+            with _integer_view(target_col) as values:
+                # Clip to representable labels before converting Python ints.
+                limits = np.iinfo(values.dtype)
+                skipped = max(0, (limits.min - start + step - 1) // step)
+                first = start + skipped * step
+                last = min(stop - 1, limits.max)
+                if first > last:
+                    return cupy.full(len(values), -1, dtype=np.int64)
+                if first + step > last:
+                    # A singleton's step may not fit in uint64.
+                    last, step = first, 1
+                locs = _range_positions(
+                    values,
+                    values.dtype.type(first),
+                    values.dtype.type(last),
+                    np.uint64(step),
+                    np.int64(
+                        skipped if ascending else len(self) - 1 - skipped
+                    ),
+                    np.int64(1 if ascending else -1),
                 )
-                locs[target_array == start] = position
-                return locs
-            valid = target_array >= start
-            if stop <= limits.max:
-                valid &= target_array < stop
-            offsets = target_array.astype(np.uint64) - np.uint64(start % 2**64)
-            valid &= offsets % np.uint64(step) == 0
-            locs[valid] = skipped + (offsets[valid] // np.uint64(step)).astype(
-                np.int64
-            )
-            if step != self.step:
-                locs[valid] = len(self) - 1 - locs[valid]
+            if target_col.has_nulls():
+                locs[target_col.isnull().values] = -1
             return locs
 
+        target_array = target_col.values
         locs = target_array - start
         valid = (locs % step == 0) & (locs >= 0) & (target_array < stop)
         locs[~valid] = -1
@@ -3176,23 +3218,24 @@ class RangeIndex(Index):
                     return cls(range(start, start + 1), name=index.name)
             return index
 
-        values = index.values
-        # Use Python integers so the step and endpoints cannot wrap.
-        start, second = values[:2].get().tolist()
-        step = second - start
-        stop = start + len(index) * step
-        limits = np.iinfo(np.int64)
-        if not step or not all(
-            limits.min <= value <= limits.max for value in (start, step, stop)
-        ):
-            return index
-        # Equal differences in a narrow dtype can hide a wrapped sequence.
-        bounds = np.iinfo(values.dtype)
-        if not bounds.min <= stop - step <= bounds.max:
-            return index
-        if len(index) > 2:
-            diffs = cupy.diff(values)
-            if not (diffs[1:] == diffs[0]).all():
+        with _integer_view(index._column) as values:
+            # Use Python integers so the step and endpoints cannot wrap.
+            start, second = values[:2].get().tolist()
+            step = second - start
+            stop = start + len(index) * step
+            limits = np.iinfo(np.int64)
+            if not step or not all(
+                limits.min <= value <= limits.max
+                for value in (start, step, stop)
+            ):
+                return index
+            # Equal differences in a narrow dtype can hide a wrapped sequence.
+            bounds = np.iinfo(values.dtype)
+            if not bounds.min <= stop - step <= bounds.max:
+                return index
+            if len(index) > 2 and not _has_constant_step(
+                values[:-2], values[1:-1], values[2:]
+            ):
                 return index
         return cls(range(start, stop, step), name=index.name)
 
@@ -3343,7 +3386,7 @@ class RangeIndex(Index):
     @_performance_tracking
     def searchsorted(
         self,
-        value: int,
+        value,
         side: Literal["left", "right"] = "left",
         ascending: bool = True,
         na_position: Literal["first", "last"] = "last",
@@ -3353,6 +3396,13 @@ class RangeIndex(Index):
         )
         if side not in {"left", "right"}:
             raise ValueError("side must be 'left' or 'right'")
+        if not is_integer(value):
+            return super().searchsorted(
+                _normalize_range_index_target(value),
+                side=side,
+                ascending=ascending,
+                na_position=na_position,
+            )
         ri = self._range
         if flip := (ri.step < 0):
             ri = ri[::-1]
@@ -3360,7 +3410,7 @@ class RangeIndex(Index):
         else:
             shift = int(side == "left")
 
-        offset = (value - ri.start - shift) // ri.step + 1
+        offset = (int(value) - ri.start - shift) // ri.step + 1
         if flip:
             offset = len(ri) - offset
         return max(min(len(ri), offset), 0)
@@ -3398,7 +3448,7 @@ class RangeIndex(Index):
     def notna(self) -> cupy.ndarray:
         return cupy.ones(len(self), dtype=bool)
 
-    notnull = isna
+    notnull = notna
 
     @_performance_tracking
     def _minmax(self, meth: str) -> int | float:

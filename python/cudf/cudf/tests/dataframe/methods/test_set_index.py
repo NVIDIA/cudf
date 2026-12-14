@@ -241,6 +241,33 @@ def test_set_index_preserves_large_labels(key):
         assert_eq(frame.set_index(key).reset_index(), result.reset_index())
 
 
+def test_set_index_range_notnull():
+    df = cudf.DataFrame({"key": [1, 3, 5], "v": [4, 5, 6]}).set_index("key")
+    assert_eq(df[df.index.notnull()], df)
+
+
+def test_set_index_empty_range_insert():
+    pdf = pd.DataFrame({"key": [], "v": []}, dtype="int64")
+    result = cudf.from_pandas(pdf).set_index("key")
+    expected = pdf.set_index("key")
+    result.loc[4] = 42
+    expected.loc[4] = 42
+    assert_eq(result, expected)
+
+
+def test_set_index_range_outer_merge():
+    left = pd.DataFrame({"key": [1, 2], "a": [1.0, 2.0]})
+    right = pd.DataFrame({"key": [2.0, 3.5], "b": [3.0, 4.0]})
+    kwargs = dict(how="outer", left_index=True, right_index=True, sort=True)
+    expected = left.set_index("key").merge(right.set_index("key"), **kwargs)
+    result = (
+        cudf.from_pandas(left)
+        .set_index("key")
+        .merge(cudf.from_pandas(right).set_index("key"), **kwargs)
+    )
+    assert_eq(result, expected)
+
+
 def test_set_index_append_keeps_multiindex():
     expected = pd.DataFrame(
         {"key": np.arange(3, dtype="int32"), "value": [4, 5, 6]}

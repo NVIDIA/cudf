@@ -279,20 +279,18 @@ class _FrameIndexer:
         # Normalize key for tuple/list or int
         key_val = key[0] if isinstance(key, (tuple, list)) else key
 
-        if isinstance(idx, RangeIndex):
-            if isinstance(key_val, int) and (key_val == idx[-1] + idx.step):
-                idx_copy = cudf.RangeIndex(
-                    start=idx.start,
-                    stop=idx.stop + idx.step,
-                    step=idx.step,
-                    name=idx.name,
-                )
-            else:
-                int_idx = idx._as_int_index()
-                new_index_col = _append_new_row(int_idx._column, key_val)
-                idx_copy = cudf.Index._from_column(
-                    new_index_col, name=int_idx.name
-                )
+        if (
+            isinstance(idx, RangeIndex)
+            and isinstance(key_val, int)
+            and len(idx) > 0
+            and key_val == idx[-1] + idx.step
+        ):
+            idx_copy = cudf.RangeIndex(
+                start=idx.start,
+                stop=idx.stop + idx.step,
+                step=idx.step,
+                name=idx.name,
+            )
         else:
             new_index_col = _append_new_row(idx._column, key_val)
             idx_copy = cudf.Index._from_column(new_index_col, name=idx.name)

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import datetime
 import re
@@ -141,14 +141,10 @@ def test_index_null_values():
 )
 def test_index_hasnans(data):
     gs = cudf.Index(data, nan_as_null=False)
-    if isinstance(gs, cudf.RangeIndex):
-        with pytest.raises(NotImplementedError):
-            gs.to_pandas(nullable=True)
-    else:
-        ps = gs.to_pandas(nullable=True)
-        # Check type to avoid mixing Python bool and NumPy bool
-        assert isinstance(gs.hasnans, bool)
-        assert gs.hasnans == ps.hasnans
+    ps = gs.to_pandas(nullable=True)
+    # Check type to avoid mixing Python bool and NumPy bool
+    assert isinstance(gs.hasnans, bool)
+    assert gs.hasnans == ps.hasnans
 
 
 @pytest.mark.parametrize("data", [[0, 1, 2], [1.1, 2.3, 4.5]])

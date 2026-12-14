@@ -3694,6 +3694,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         if append:
             keys = [self.index, *keys]
+        elif len(keys) == 1 and isinstance(
+            keys[0], (RangeIndex, pd.RangeIndex)
+        ):
+            # A range is already unique and needs no materialized key column.
+            df = self if inplace else self.copy(deep=False)
+            df.index = RangeIndex(keys[0])
+            return df if not inplace else None
 
         # Preliminary type check
         labels_not_found = []
@@ -3747,9 +3754,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 if isinstance(keys[0], (cudf.Index, pd.Index))
                 else None
             )
-            if isinstance(keys[0], (RangeIndex, pd.RangeIndex)):
-                idx = RangeIndex(keys[0])
-            elif freq is not None and data_to_add[0].dtype.kind == "M":
+            if freq is not None and data_to_add[0].dtype.kind == "M":
                 # Preserve the freq of a DatetimeIndex passed as the key.
                 idx = cudf.DatetimeIndex._from_column(
                     data_to_add[0], name=names[0], freq=freq

@@ -96,3 +96,36 @@ def test_get_indexer_extreme_and_sparse_ranges(bounds, target, expected):
     index = cudf.RangeIndex(*bounds)
     actual = index.get_indexer(target)
     assert_eq(np.array(expected, dtype="int64"), actual)
+
+
+@pytest.mark.parametrize("method", ["pad", "backfill", "nearest"])
+def test_get_indexer_positional_method(method):
+    expected = pd.RangeIndex(0, 4, 2).get_indexer([1], method)
+    actual = cudf.RangeIndex(0, 4, 2).get_indexer([1], method)
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("dtype", ["int64", "Int64", "uint64", "UInt64"])
+def test_get_indexer_nullable_integer_target(dtype):
+    step = 2**53 + 1
+    index = cudf.RangeIndex(0, 2 * step, step)
+    target = cudf.Series([0, None, step - 1, step, step + 1], dtype=dtype)
+    expected = np.array([0, -1, -1, 1, -1], dtype="int64")
+    assert_eq(expected, index.get_indexer(target))
+
+
+@pytest.mark.parametrize("step", [1, 2**32])
+def test_get_indexer_large_target_with_32_bit_default(step):
+    index = cudf.RangeIndex(0, 2 * step, step)
+    target = [0, 2**32]
+    expected = pd.RangeIndex(0, 2 * step, step).get_indexer(target)
+    with cudf.option_context("default_integer_bitwidth", 32):
+        assert_eq(expected, index.get_indexer(target))
+
+
+def test_get_indexer_nullable_python_integers():
+    start = 2**53
+    index = cudf.RangeIndex(start, start + 2)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = index.get_indexer([start, None, start + 1])
+    assert_eq(np.array([0, -1, 1], dtype="int64"), actual)

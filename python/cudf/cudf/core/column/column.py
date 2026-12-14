@@ -3397,9 +3397,7 @@ def as_column(
             arbitrary = range(arbitrary.start, arbitrary.stop, arbitrary.step)
         column = ColumnBase.from_range(arbitrary)
         if cudf.get_option("default_integer_bitwidth") and dtype is None:
-            dtype = np.dtype(
-                f"i{cudf.get_option('default_integer_bitwidth') // 8}"
-            )
+            dtype = cudf.RangeIndex(arbitrary).dtype
         if dtype is not None:
             return column.astype(dtype)
         return column

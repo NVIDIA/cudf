@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
     import pylibcudf as plc
     from rapidsmpf.communicator.communicator import Communicator
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.context import Context
     from rmm.pylibrmm.stream import Stream
 
@@ -74,6 +75,7 @@ class AllGatherManager:
                 chunk,
                 reserve_extra=chunk.into_packed_data_cost(),
                 net_memory_delta=0,
+                reservation_context=self._manager.reservation_context,
             )
             self._manager.allgather.insert(
                 sequence_number, chunk.into_packed_data(extra)
@@ -87,9 +89,19 @@ class AllGatherManager:
             """Exit the context manager, calling ``insert_finished()``."""
             self._manager.allgather.insert_finished()
 
-    def __init__(self, context: Context, comm: Communicator, op_id: int):
+    def __init__(
+        self,
+        context: Context,
+        comm: Communicator,
+        op_id: int,
+        *,
+        reservation_context: ReservationContext | None,
+    ):
         self.context = context
-        self.allgather = AllGather(self.context, comm, op_id)
+        self.reservation_context = reservation_context
+        self.allgather = AllGather(
+            self.context, comm, op_id, reservation_context=self.reservation_context
+        )
 
     async def __aenter__(self) -> AllGatherManager:
         """Enter the context manager."""
@@ -148,6 +160,7 @@ class AllGatherManager:
             self.context,
             unpack_and_concat_cost(partitions),
             net_memory_delta=0,
+            reservation_context=self.reservation_context,
         )
         return await ir_context.to_thread(
             unpack_and_concat,

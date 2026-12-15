@@ -36,14 +36,12 @@ CodeRabbit also consumes.
 
 | Changed path | Guides |
 |---|---|
-| any file | `REVIEW_GUIDELINES.md` |
+| `**` | `REVIEW_GUIDELINES.md` |
 | `cpp/**` | `cpp/REVIEW_GUIDELINES.md`, `cpp/doxygen/developer_guide/DEVELOPER_GUIDE.md` |
 | `cpp/tests/**` | `cpp/doxygen/developer_guide/TESTING.md` |
 | `cpp/benchmarks/**` | `cpp/doxygen/developer_guide/BENCHMARKING.md` |
-| `python/**` | `python/REVIEW_GUIDELINES.md` |
 | `python/pylibcudf/**` | `python/pylibcudf/REVIEW_GUIDELINES.md` |
 | `python/cudf/**` | `python/cudf/REVIEW_GUIDELINES.md` |
-| `python/cudf/cudf/pandas/**` | `python/cudf/cudf/pandas/REVIEW_GUIDELINES.md` |
 | `python/cudf_polars/**` | `python/cudf_polars/REVIEW_GUIDELINES.md` |
 | `python/dask_cudf/**` | `python/dask_cudf/REVIEW_GUIDELINES.md` |
 

@@ -539,6 +539,8 @@ class reader_impl {
   struct {
     // timestamp_type
     data_type timestamp_type;
+    // Policy for timestamps that overflow the output timestamp type
+    cudf::io::overflow_policy ts_overflow_policy;
     // decimal_width
     type_id decimal_width;
     // Use specified row selection
@@ -625,11 +627,9 @@ class reader_impl {
   // Parquet-dict → DICTIONARY32 transcode.
   std::vector<bool> _dict_transcode_eligible;
 
-  // LIBCUDF_PARQUET_NZ_MAP selector is fixed for the reader lifetime so
-  // every pass and output chunk agrees on which nz map consumer kinds may
-  // be selected. Read here rather than in a constructor body because
-  // `hybrid_scan_reader_impl` reaches this class through the default constructor.
-  bool _nz_map_enabled{cudf::detail::get_bool_env_or("LIBCUDF_PARQUET_NZ_MAP", false)};
+  // LIBCUDF_PARQUET_NZ_MAP=0 turns off the nz map. Read here rather than in a constructor body
+  // because `hybrid_scan_reader_impl` reaches this class through the default constructor.
+  bool _nz_map_enabled{cudf::detail::get_bool_env_or("LIBCUDF_PARQUET_NZ_MAP", true)};
 };
 
 }  // namespace cudf::io::parquet::detail

@@ -100,9 +100,20 @@ struct arithmetic_extremum_less {
 /**
  * @brief Maps a floating-point row to an integer key that orders it for TOTALLY_ORDERED ARGMIN
  *
- * With `nan_semantics::TOTALLY_ORDERED`, NaN is greater than every other value, and nulls are
- * ordered after NaN so that a NaN row is selected only when every valid row is NaN. -0 is less
- * than +0, as in `totally_ordered_minimum`, so the selected row holds the MIN result.
+ * `find_totally_ordered_argmin` returns the first row with the smallest key, so ties select the
+ * lowest index. The keys are signed integers ordered as
+ * `-inf < ... < -0 < +0 < ... < +inf < NaN < null`:
+ *
+ * - A non-NaN value maps to `ordered_bits(value)`: its bit pattern as a signed integer, with the
+ *   magnitude bits of a negative value inverted, so integer order matches floating-point order and
+ *   -0 is less than +0, as in `totally_ordered_minimum`. The largest of these keys is that of
+ *   +inf.
+ * - Every NaN, whatever its sign and payload, maps to `max - 1`, which is greater than the key of
+ *   +inf, so a NaN row is selected only when every valid row is NaN.
+ * - A null row maps to `max`, so it is never selected over a valid row. `reduce` handles a column
+ *   with no valid rows before ARGMIN runs.
+ *
+ * The selected row holds the MIN result.
  */
 template <typename T>
 struct totally_ordered_argmin_key_fn {

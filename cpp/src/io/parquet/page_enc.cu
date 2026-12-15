@@ -1739,22 +1739,15 @@ CUDF_KERNEL void __launch_bounds__(block_size, 8)
         } break;
         case Type::INT96: {
           // only PLAIN encoding is supported
-          int64_t v        = s->col.leaf_column->element<int64_t>(val_idx);
-          int32_t ts_scale = s->col.ts_scale;
-          if (ts_scale != 0) {
-            if (ts_scale < 0) {
-              v /= -ts_scale;
-            } else {
-              v *= ts_scale;
-            }
-          }
+          int64_t v = s->col.leaf_column->element<int64_t>(val_idx);
 
+          // Each timestamp unit is converted from its own value, so no precision is lost
           auto const [last_day_nanos, julian_days] = [&] {
             switch (s->col.leaf_column->type().id()) {
-              case type_id::TIMESTAMP_SECONDS:
+              case type_id::TIMESTAMP_SECONDS: return duration_to_int96(duration_s{v});
               case type_id::TIMESTAMP_MILLISECONDS: return duration_to_int96(duration_ms{v});
-              case type_id::TIMESTAMP_MICROSECONDS:
-              case type_id::TIMESTAMP_NANOSECONDS: return duration_to_int96(duration_us{v});
+              case type_id::TIMESTAMP_MICROSECONDS: return duration_to_int96(duration_us{v});
+              case type_id::TIMESTAMP_NANOSECONDS: return duration_to_int96(duration_ns{v});
               default: return duration_to_int96(duration_ns{0});
             }
           }();

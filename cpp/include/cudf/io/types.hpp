@@ -70,6 +70,15 @@ enum class io_type : int32_t {
 };
 
 /**
+ * @brief Policy for values that overflow the range of their output type during a read
+ */
+enum class overflow_policy : int32_t {
+  WRAP,      ///< Overflowing values wrap around (two's complement)
+  SATURATE,  ///< Overflowing values are clamped to the minimum or maximum output value
+  THROW      ///< Reading an overflowing value throws
+};
+
+/**
  * @brief Behavior when handling quotations in field data
  */
 enum class quote_style : int32_t {

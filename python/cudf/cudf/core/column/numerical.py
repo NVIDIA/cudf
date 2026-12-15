@@ -145,6 +145,40 @@ class NumericalColumn(NumericalBaseColumn):
         else:
             return self.copy()
 
+    def to_pandas(
+        self, *, nullable: bool = False, arrow_type: bool = False
+    ) -> pd.Index:
+        dtype = self.dtype
+        if (
+            nullable is False
+            and arrow_type is False
+            and isinstance(dtype, np.dtype)
+            and dtype.kind in "biuf"
+            and not self.nullable
+        ):
+            # A column with no mask can use NumPy storage directly.
+            numpy_dtype = dtype
+            values = np.empty(len(self), dtype=numpy_dtype)
+            if len(self):
+                data = self.data
+                assert data is not None
+                stream = cp.cuda.Stream.from_external(
+                    plc.utils._get_stream(None)
+                )
+                # Keep the pointer internal so this read does not expose the buffer
+                # to CuPy or alter its copy-on-write and spilling behavior.
+                with data.access(mode="read", scope="internal"):
+                    cp.cuda.runtime.memcpyAsync(
+                        values.ctypes.data,
+                        data.ptr + self.offset * numpy_dtype.itemsize,
+                        values.nbytes,
+                        cp.cuda.runtime.memcpyDeviceToHost,
+                        stream.ptr,
+                    )
+                    stream.synchronize()
+            return pd.Index(values, dtype=dtype, copy=False)
+        return super().to_pandas(nullable=nullable, arrow_type=arrow_type)
+
     @property
     def values(self) -> cp.ndarray:
         """

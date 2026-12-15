@@ -3401,6 +3401,35 @@ def as_column(
     ):
         raise ValueError(f"dtype must be None or a dtype object, got {dtype}")
 
+    # Homogeneous primitives can bypass Arrow type inference and conversion.
+    if (
+        dtype is None
+        and type(arbitrary) in (list, tuple)
+        and 0 < len(arbitrary) <= 64
+        and (nan_as_null is None or type(nan_as_null) is bool)
+    ):
+        kind = type(arbitrary[0])
+        if (
+            kind is int
+            and all(
+                type(value) is int and -(1 << 63) <= value < 1 << 63
+                for value in arbitrary
+            )
+        ) or (
+            kind in (bool, float)
+            # Let Arrow preserve the existing NaN handling in mixed-validity lists.
+            and all(
+                type(value) is kind and value == value for value in arbitrary
+            )
+        ):
+            host = np.asarray(arbitrary, dtype=np.dtype(kind))
+            default_dtype = _maybe_convert_to_default_type(host.dtype)
+            return as_column(
+                host,
+                nan_as_null=False,  # The host checks already rule out NaNs.
+                dtype=default_dtype if default_dtype != host.dtype else None,
+            )
+
     if isinstance(arbitrary, (range, pd.RangeIndex, cudf.RangeIndex)):
         if not isinstance(arbitrary, range):
             arbitrary = range(arbitrary.start, arbitrary.stop, arbitrary.step)
@@ -3438,7 +3467,13 @@ def as_column(
                 )
             arbitrary = pa.nulls(len(arbitrary))
         column = ColumnBase.from_arrow(arbitrary)
-        if nan_as_null is not False:
+        # A small host scan can avoid launching a GPU NaN-to-null conversion.
+        if nan_as_null is not False and (
+            not isinstance(arbitrary, pa.Array)
+            or len(arbitrary) > 64
+            or not pa.types.is_floating(arbitrary.type)
+            or pc.any(pc.is_nan(arbitrary)).as_py()
+        ):
             column = column.nans_to_nulls()
         if dtype is not None:
             column = column.astype(dtype)

@@ -1182,15 +1182,45 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             attrs = deepcopy(data.attrs)
             allows_duplicate_labels = data.flags.allows_duplicate_labels
             if isinstance(data, pd.DataFrame):
-                cols = {
-                    # Pass the Series (not ``col_value.array``) so that
-                    # ``as_column`` sees the column's explicit dtype. For an
-                    # object-dtype string column with nulls this preserves
-                    # ``object`` rather than inferring ``str`` in
-                    # pandas-compatible mode, matching ``cudf.Series(col)``.
-                    i: as_column(col_value, nan_as_null=nan_as_null)
-                    for i, (_, col_value) in enumerate(data.items())
-                }
+                if (
+                    type(data) is pd.DataFrame
+                    and nan_as_null is False
+                    and data.shape[1] >= 4
+                    and 0 < data.size <= 8192
+                    and all(
+                        isinstance(dtype, np.dtype)
+                        and dtype.isnative
+                        and dtype.kind in "biuf"
+                        and dtype != np.dtype("float16")
+                        for dtype in data.dtypes
+                    )
+                ):
+                    # These NumPy-backed columns can share one Arrow import
+                    # without changing label metadata or converting NaNs to nulls.
+                    arrays = [
+                        pa.array(
+                            column.to_numpy(copy=False), from_pandas=False
+                        )
+                        for _, column in data.items()
+                    ]
+                    table = plc.Table.from_arrow(
+                        pa.Table.from_arrays(
+                            arrays, names=[str(i) for i in range(len(arrays))]
+                        )
+                    )
+                    cols = {
+                        i: ColumnBase.create(column, dtype)
+                        for i, (column, dtype) in enumerate(
+                            zip(table.columns(), data.dtypes, strict=True)
+                        )
+                    }
+                else:
+                    cols = {
+                        # Passing the Series preserves its explicit dtype
+                        # for columns such as object strings with nulls.
+                        i: as_column(col_value, nan_as_null=nan_as_null)
+                        for i, (_, col_value) in enumerate(data.items())
+                    }
                 new_idx = from_pandas(data.index, nan_as_null=nan_as_null)
                 df = type(self)._from_data(cols, new_idx)
                 # Checks duplicate columns and sets column metadata
@@ -8624,6 +8654,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             )
 
         corr = cupy.corrcoef(values, rowvar=False)
+        if corr.ndim == 2 and values.shape[0] and values.dtype.kind == "f":
+            # Centering rounded floating-point means can give an exactly
+            # constant column a nonzero variance.
+            constant = cupy.all(values == values[0], axis=0)
+            corr = cupy.where(
+                constant[:, None] | constant[None, :], cupy.nan, corr
+            )
         cols = self._data.to_pandas_index
         df = DataFrame(cupy.asfortranarray(corr), index=cols)
         df._set_columns_like(self._data)

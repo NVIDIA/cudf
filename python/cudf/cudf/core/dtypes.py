@@ -341,10 +341,11 @@ class CategoricalDtype(_BaseDtype):
             }:
                 if strict:
                     return left_cats.equals(right_cats)
-                else:
-                    return left_cats.sort_values().equals(
-                        right_cats.sort_values()
-                    )
+                # Categoricals that already share their category order do not
+                # need the two sort operations for unordered equality.
+                if left_cats.equals(right_cats):
+                    return True
+                return left_cats.sort_values().equals(right_cats.sort_values())
             return self.ordered == other.ordered and left_cats.equals(
                 right_cats
             )

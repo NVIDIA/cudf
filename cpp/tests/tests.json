@@ -233,6 +233,7 @@
       "srcs": [
         "io/experimental/hybrid_scan_common.cpp",
         "io/experimental/hybrid_scan_composer.cpp",
+        "io/experimental/hybrid_scan_dict_encode_test.cpp",
         "io/experimental/hybrid_scan_filters_test.cpp",
         "io/experimental/hybrid_scan_multifile_composer.cpp",
         "io/experimental/hybrid_scan_multifile_filters_test.cpp",
@@ -422,27 +423,36 @@
         "io/orc_test.cpp"
       ]
     },
-    "PARQUET_DELETION_VECTORS_TEST": {
+    "PARQUET_CHUNKED_TEST": {
       "srcs": [
-        "io/parquet_deletion_vectors_test.cpp",
+        "io/parquet_chunked_reader_test.cu",
+        "io/parquet_chunked_writer_test.cpp",
         "io/parquet_common.cpp",
         "io/parquet_test.cpp"
       ]
     },
-    "PARQUET_FOOTER_FACADE_TEST": {
+    "PARQUET_LARGE_INPUT_TEST": {
       "srcs": [
-        "io/experimental/parquet_footer_facade_test.cpp"
+        "io/parquet_large_input_test.cu",
+        "io/parquet_common.cpp",
+        "io/parquet_test.cpp"
       ]
     },
-    "PARQUET_TEST": {
+    "PARQUET_READER_TEST": {
       "srcs": [
+        "io/experimental/parquet_footer_facade_test.cpp",
         "io/parquet_bloom_filter_test.cu",
-        "io/parquet_chunked_reader_test.cu",
-        "io/parquet_chunked_writer_test.cpp",
         "io/parquet_common.cpp",
-        "io/parquet_misc_test.cpp",
+        "io/parquet_deletion_vectors_test.cpp",
         "io/parquet_reader_dict_test.cpp",
         "io/parquet_reader_test.cpp",
+        "io/parquet_test.cpp"
+      ]
+    },
+    "PARQUET_WRITER_TEST": {
+      "srcs": [
+        "io/parquet_common.cpp",
+        "io/parquet_misc_test.cpp",
         "io/parquet_test.cpp",
         "io/parquet_v2_test.cpp",
         "io/parquet_writer_test.cpp"

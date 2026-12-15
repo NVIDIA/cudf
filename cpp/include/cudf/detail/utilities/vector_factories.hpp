@@ -615,7 +615,7 @@ template <typename T>
 host_vector<T> make_pinned_vector(host_span<T const> v, cuda::stream_ref stream)
 {
   auto result = make_pinned_vector<T>(v.size(), stream);
-  std::copy(v.begin(), v.end(), result.begin());
+  std::ranges::copy(v, result.begin());
   return result;
 }
 

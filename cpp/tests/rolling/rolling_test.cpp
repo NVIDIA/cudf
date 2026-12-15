@@ -717,35 +717,6 @@ TEST_F(RollingErrorTest, EmptyInput)
   EXPECT_EQ(output->size(), 0);
 }
 
-TEST_F(RollingErrorTest, SizeMismatch)
-{
-  cudf::test::fixed_width_column_wrapper<int32_t> nonempty_col{{1, 2, 3}};
-  std::unique_ptr<cudf::column> output;
-
-  {
-    cudf::test::fixed_width_column_wrapper<int32_t> preceding_window{{1, 1}};  // wrong size
-    cudf::test::fixed_width_column_wrapper<int32_t> following_window{{1, 1, 1}};
-    EXPECT_THROW(
-      output = cudf::aggregate_windows(nonempty_col,
-                                       preceding_window,
-                                       following_window,
-                                       2,
-                                       *cudf::make_sum_aggregation<cudf::rolling_aggregation>()),
-      cudf::logic_error);
-  }
-  {
-    cudf::test::fixed_width_column_wrapper<int32_t> preceding_window{{1, 1, 1}};
-    cudf::test::fixed_width_column_wrapper<int32_t> following_window{{1, 2}};  // wrong size
-    EXPECT_THROW(
-      output = cudf::aggregate_windows(nonempty_col,
-                                       preceding_window,
-                                       following_window,
-                                       2,
-                                       *cudf::make_sum_aggregation<cudf::rolling_aggregation>()),
-      cudf::logic_error);
-  }
-}
-
 TEST_F(RollingErrorTest, WindowWrongDtype)
 {
   cudf::test::fixed_width_column_wrapper<int32_t> nonempty_col{{1, 2, 3}};

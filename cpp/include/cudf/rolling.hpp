@@ -809,10 +809,6 @@ std::unique_ptr<table> grouped_range_rolling_window(
  * `[window_starts[i], window_ends[i])` of @p input, invalidating the bit mask for output row `i`
  * if there are fewer than @p min_periods valid observations.
  *
- * The returned column for count aggregation always has INT32 type. All other operators return a
- * column of the same type as the input. Therefore it is suggested to convert integer column types
- * (especially low-precision integers) to `FLOAT32` or `FLOAT64` before doing a `MEAN`.
- *
  * Because window extents are specified as absolute row indices into @p input, the number of output
  * rows is `window_starts.size()`, which need not equal `input.size()`. For all `i`, it is required
  * that `0 <= window_starts[i] <= input.size()` and `0 <= window_ends[i] <= input.size()`. If

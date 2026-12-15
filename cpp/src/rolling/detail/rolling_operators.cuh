@@ -211,12 +211,13 @@ struct DeviceRollingArgMinMaxStruct : DeviceRollingArgMinMaxBase<cudf::struct_vi
     // Use the sentinel value (i.e., -1) for the output will help identify null elements while
     // gathering for Min and Max.
     output.element<OutputType>(current_index) =
-      (valid_count >= min_periods) ? thrust::reduce(thrust::seq,
-                                                    cuda::counting_iterator{start_index},
-                                                    cuda::counting_iterator{end_index},
-                                                    size_type{start_index},
-                                                    comp)
-                                   : default_output;
+      (valid_count > 0 && valid_count >= min_periods)
+        ? thrust::reduce(thrust::seq,
+                         cuda::counting_iterator{start_index},
+                         cuda::counting_iterator{end_index},
+                         size_type{start_index},
+                         comp)
+        : default_output;
 
     // The gather mask shouldn't contain null values, so always return true.
     return true;
@@ -513,10 +514,10 @@ struct agg_specific_empty_output {
     }
 
     if constexpr (cudf::is_fixed_width<target_type>()) {
-      return cudf::make_empty_column(type_to_id<target_type>());
+      return cudf::make_empty_column(cudf::detail::target_type(input.type(), op));
     }
 
-    if constexpr (op == aggregation::COLLECT_LIST) {
+    if constexpr (op == aggregation::COLLECT_LIST || op == aggregation::COLLECT_SET) {
       return cudf::make_lists_column(0,
                                      make_empty_column(type_id::INT32),
                                      empty_like(input),

@@ -224,9 +224,13 @@ namespace {
   }
   // ARROW:schema types must match if both sources have one
   if (compare_arrow_types and lhs.arrow_type != rhs.arrow_type) { return false; }
-  // If either element has a logical type, both must have one and they must match
-  if (lhs.logical_type.has_value() or rhs.logical_type.has_value()) {
-    return lhs.logical_type.has_value() and rhs.logical_type.has_value() and
+  // If either element has a logical type, both must have one and they must match. An UNDEFINED
+  // (unrecognized or unsupported) logical type is ignored, same as no logical type
+  auto const has_logical_type = [](SchemaElement const& elem) {
+    return elem.logical_type.has_value() and elem.logical_type->type != LogicalType::UNDEFINED;
+  };
+  if (has_logical_type(lhs) or has_logical_type(rhs)) {
+    return has_logical_type(lhs) and has_logical_type(rhs) and
            compare_logical_types(*lhs.logical_type, *rhs.logical_type);
   }
   // Fall back to the deprecated converted types
@@ -422,7 +426,8 @@ type_id to_type_id(SchemaElement const& schema,
   // check if have set the type through arrow schema?
   if (arrow_type.has_value()) {
     // is it duration type? i.e. phyical_type == INT64 and no logical/converted types
-    if (physical_type == Type::INT64 and not logical_type.has_value()) {
+    if (physical_type == Type::INT64 and
+        (not logical_type.has_value() or logical_type->type == LogicalType::UNDEFINED)) {
       return arrow_type.value();
     }
     // should warn but not fail.
@@ -561,8 +566,10 @@ namespace {
     case LogicalType::BSON:
     case LogicalType::GEOMETRY:
     case LogicalType::GEOGRAPHY: return physical == Type::BYTE_ARRAY;
-    case LogicalType::UUID: return physical == Type::FIXED_LEN_BYTE_ARRAY;
-    case LogicalType::FLOAT16: return physical == Type::FIXED_LEN_BYTE_ARRAY;
+    case LogicalType::UUID:
+      return physical == Type::FIXED_LEN_BYTE_ARRAY and elem.type_length == 16;
+    case LogicalType::FLOAT16:
+      return physical == Type::FIXED_LEN_BYTE_ARRAY and elem.type_length == 2;
     case LogicalType::DATE: return physical == Type::INT32;
     case LogicalType::TIME:
       if (lt->is_time_millis()) { return physical == Type::INT32; }
@@ -673,15 +680,16 @@ void metadata::sanitize_schema()
     }
 
     // Unrecognized logical types and logical/physical combinations: ignore the annotation and the
-    // column statistics, and read the column using its physical type only.
+    // column statistics, and read the column using its physical type only. The annotation becomes
+    // UNDEFINED, which is also how an unrecognized logical type parses, so that the statistics stay
+    // ignored wherever this metadata is passed on to.
     // https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#unsupported-logical-types
     if (auto& elem = schema[schema_idx]; elem.type != Type::UNDEFINED and
                                          elem.logical_type.has_value() and
                                          not is_supported_logical_physical_combination(elem)) {
-      elem.logical_type         = cuda::std::nullopt;
+      elem.logical_type         = LogicalType{LogicalType::UNDEFINED};
       elem.converted_type       = std::nullopt;
       elem.logical_type_payload = {};
-      stats_ignored_schema_idx_.insert(static_cast<int>(schema_idx));
     }
 
     // Recursive `process` may append to `schema`; index into it each iteration

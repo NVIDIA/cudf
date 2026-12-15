@@ -95,6 +95,9 @@ struct page_stats_caster : public stats_caster_base {
         auto const mapped_schema_idx = schema_indices_per_source[src_idx];
         auto const [ts_scale, is_narrowing_column] =
           compute_conversion_info<T>(per_file_metadata[src_idx]->schema[mapped_schema_idx]);
+        // Min/max of a column with an UNDEFINED logical type can't be interpreted, so ignore them
+        auto const ignore_undefined_logical_type = parquet::detail::is_undefined_logical_type(
+          per_file_metadata[src_idx]->schema[mapped_schema_idx]);
 
         // For all column chunks in this source
         auto const& rg_indices = row_group_indices[src_idx];
@@ -164,10 +167,8 @@ struct page_stats_caster : public stats_caster_base {
                 return;
               }
 
-              // Also ignore INT96 min/max that cannot bound the converted values, and min/max of
-              // columns whose unsupported logical type was dropped
-              if (ignore_int96_min_max or
-                  per_file_metadata[src_idx]->stats_ignored(mapped_schema_idx) or
+              // Also ignore INT96 min/max that cannot bound the converted values
+              if (ignore_int96_min_max or ignore_undefined_logical_type or
                   timestamp_minmax_unusable<T>(
                     colchunk.meta_data.type, ts_scale, min_value, max_value)) {
                 host_column<T>::set_min_max(

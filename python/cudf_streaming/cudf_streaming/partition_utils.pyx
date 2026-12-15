@@ -14,7 +14,6 @@ from pylibcudf.contiguous_split cimport PackedColumns
 from pylibcudf.libcudf.table.table cimport table as cpp_table
 from pylibcudf.libcudf.table.table_view cimport table_view
 from pylibcudf.libcudf.types cimport size_type
-from pylibcudf.libcudf.utilities.memory_resource cimport device_resource_ref, to_device_resource_ref
 from pylibcudf.table cimport Table
 from rmm.librmm.device_buffer cimport device_buffer
 from rmm.pylibrmm.stream cimport Stream
@@ -51,13 +50,6 @@ cdef extern from "<cudf_streaming/partition_utils.hpp>" nogil:
             AllowOverbooking allow_overbooking,
         ) except +ex_handler
 
-    cdef size_t cpp_partition_and_pack_cost \
-        "cudf_streaming::partition_and_pack_cost"(
-            const table_view& table,
-            stream_ref stream,
-            device_resource_ref temp_mr,
-        ) except +ex_handler
-
     cdef unordered_map[uint32_t, cpp_PackedData] cpp_partition_and_pack_reserved \
         "cudf_streaming::partition_and_pack"(
             const table_view& table,
@@ -78,13 +70,6 @@ cdef extern from "<cudf_streaming/partition_utils.hpp>" nogil:
             AllowOverbooking allow_overbooking,
         ) except +ex_handler
 
-    cdef size_t cpp_split_and_pack_cost \
-        "cudf_streaming::split_and_pack_cost"(
-            const table_view& table,
-            stream_ref stream,
-            device_resource_ref temp_mr,
-        ) except +ex_handler
-
     cdef unordered_map[uint32_t, cpp_PackedData] cpp_split_and_pack_reserved \
         "cudf_streaming::split_and_pack"(
             const table_view& table,
@@ -92,6 +77,30 @@ cdef extern from "<cudf_streaming/partition_utils.hpp>" nogil:
             stream_ref stream,
             cpp_MemoryReservation& reservation,
         ) except +ex_handler
+
+
+cdef extern from * nogil:
+    """
+    namespace {
+    std::size_t cpp_partition_and_pack_cost(
+        cudf::table_view const& table, cuda::stream_ref stream, rapidsmpf::BufferResource& br
+    ) {
+        return cudf_streaming::partition_and_pack_cost(table, stream, br.device_mr());
+    }
+
+    std::size_t cpp_split_and_pack_cost(
+        cudf::table_view const& table, cuda::stream_ref stream, rapidsmpf::BufferResource& br
+    ) {
+        return cudf_streaming::split_and_pack_cost(table, stream, br.device_mr());
+    }
+    }
+    """
+    size_t cpp_partition_and_pack_cost(
+        const table_view& table, stream_ref stream, cpp_BufferResource& br
+    ) except +ex_handler
+    size_t cpp_split_and_pack_cost(
+        const table_view& table, stream_ref stream, cpp_BufferResource& br
+    ) except +ex_handler
 
 
 cpdef size_t partition_and_pack_cost(
@@ -127,7 +136,7 @@ cpdef size_t partition_and_pack_cost(
     cdef table_view tbl = table.view()
     cdef size_t ret
     with nogil:
-        ret = cpp_partition_and_pack_cost(tbl, _stream, to_device_resource_ref(deref(_br).device_mr()))
+        ret = cpp_partition_and_pack_cost(tbl, _stream, deref(_br))
     return ret
 
 
@@ -256,7 +265,7 @@ cpdef size_t split_and_pack_cost(
     cdef table_view tbl = table.view()
     cdef size_t ret
     with nogil:
-        ret = cpp_split_and_pack_cost(tbl, _stream, to_device_resource_ref(deref(_br).device_mr()))
+        ret = cpp_split_and_pack_cost(tbl, _stream, deref(_br))
     return ret
 
 

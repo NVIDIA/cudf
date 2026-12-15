@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
 from rapidsmpf.memory.buffer import MemoryType
-from rapidsmpf.memory.buffer_resource import MemoryEventBatch, ReservationEvent
+from rapidsmpf.memory.buffer_resource import ReservationEvent, ReservationEventBatch
 from rapidsmpf.memory.reservation_events import ReservationContextCreator
 
 from cudf_polars.quent._reservation_deltas import ReservationDeltaIngestor
@@ -18,8 +18,8 @@ if TYPE_CHECKING:
     from rapidsmpf.memory.reservation_events import ReservationContext
 
 
-def _batch(*deltas: tuple[int, ReservationContext, int]) -> MemoryEventBatch:
-    return MemoryEventBatch(
+def _batch(*deltas: tuple[int, ReservationContext, int]) -> ReservationEventBatch:
+    return ReservationEventBatch(
         reservation_events=[
             ReservationEvent(
                 timestamp_ns=timestamp_ns,
@@ -29,7 +29,6 @@ def _batch(*deltas: tuple[int, ReservationContext, int]) -> MemoryEventBatch:
             )
             for timestamp_ns, reservation_context, byte_delta in deltas
         ],
-        dropped_reservation_event_count=0,
     )
 
 

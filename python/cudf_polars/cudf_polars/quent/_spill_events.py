@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
     import cudf_polars_quent as quent_bindings
 
-    from rapidsmpf.memory.buffer_resource import MemoryEventBatch, SpillEvent
+    from rapidsmpf.memory.buffer_resource import SpillEvent, SpillEventBatch
 
     from cudf_polars.quent._context import ReservationContextResolver
 
@@ -57,7 +57,7 @@ class SpillEventIngestor:
         self._dropped_event_count = 0
 
     def ingest(
-        self, batch: MemoryEventBatch, resolve: ReservationContextResolver
+        self, batch: SpillEventBatch, resolve: ReservationContextResolver
     ) -> None:
         """Ingest a batch's spill events."""
         self._dropped_event_count += batch.dropped_spill_event_count

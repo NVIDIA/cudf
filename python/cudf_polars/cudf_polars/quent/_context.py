@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from rapidsmpf.memory.buffer import MemoryType
+from rapidsmpf.memory.buffer_resource import ReservationEventBatch, SpillEventBatch
 from rapidsmpf.memory.reservation_events import ReservationContextCreator
 
 from cudf_polars import __version__
@@ -314,7 +315,7 @@ class QuentQueryWorkerState:
             return self.reservation_attribution.get(token)
 
     def ingest_memory_events(self, read_events: Callable[[], MemoryEventBatch]) -> None:
-        """Collect and ingest one batch with the query's attribution."""
+        """Collect and ingest both event streams with the query's attribution."""
         if self.reservation_ingestor is None and self.spill_ingestor is None:
             return
         with self._memory_events_lock:
@@ -323,12 +324,30 @@ class QuentQueryWorkerState:
             except Exception:  # pragma: no cover
                 _logger.warning("Failed to collect memory events", exc_info=True)
                 return
-            for ingestor in (self.reservation_ingestor, self.spill_ingestor):
-                if ingestor is not None:
-                    try:
-                        ingestor.ingest(batch, self.resolve_reservation_context)
-                    except Exception:  # pragma: no cover
-                        _logger.warning("Failed to ingest memory events", exc_info=True)
+            if self.reservation_ingestor is not None:
+                try:
+                    self.reservation_ingestor.ingest(
+                        ReservationEventBatch(
+                            reservation_events=batch.reservation_events,
+                            dropped_reservation_event_count=batch.dropped_reservation_event_count,
+                        ),
+                        self.resolve_reservation_context,
+                    )
+                except Exception:  # pragma: no cover
+                    _logger.warning(
+                        "Failed to ingest reservation events", exc_info=True
+                    )
+            if self.spill_ingestor is not None:
+                try:
+                    self.spill_ingestor.ingest(
+                        SpillEventBatch(
+                            spill_events=batch.spill_events,
+                            dropped_spill_event_count=batch.dropped_spill_event_count,
+                        ),
+                        self.resolve_reservation_context,
+                    )
+                except Exception:  # pragma: no cover
+                    _logger.warning("Failed to ingest spill events", exc_info=True)
 
     def get_or_declare_processor(self, thread_ident: int) -> uuid.UUID:
         resources = self.runtime.worker_resources

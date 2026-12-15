@@ -1,7 +1,8 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 
+# Exercise the C++ CI jobs without changing the CPM cache key.
 import gdb
 
 global_locals = locals()

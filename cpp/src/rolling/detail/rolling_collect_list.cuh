@@ -27,17 +27,17 @@ namespace detail {
 /**
  * @brief Creates the offsets child of the result of the `COLLECT_LIST` window aggregation
  *
- * Given the input column, the preceding/following window bounds, and `min_periods`,
+ * Given the input column, the window starts and ends, and `min_periods`,
  * the sizes of each list row may be computed. These values can then be used to
  * calculate the offsets for the result of `COLLECT_LIST`.
  *
  * Note: If `min_periods` exceeds the number of observations for a window, the size
  * is set to `0` (since the result is `null`).
  */
-template <typename PrecedingIter, typename FollowingIter>
-std::unique_ptr<column> create_collect_offsets(PrecedingIter preceding_begin,
-                                               PrecedingIter preceding_end,
-                                               FollowingIter following_begin,
+template <typename WindowStartIterator, typename WindowEndIterator>
+std::unique_ptr<column> create_collect_offsets(WindowStartIterator window_start_begin,
+                                               WindowStartIterator window_start_end,
+                                               WindowEndIterator window_end_begin,
                                                size_type min_periods,
                                                cuda::stream_ref stream,
                                                cudf::memory_resources mr)
@@ -45,16 +45,16 @@ std::unique_ptr<column> create_collect_offsets(PrecedingIter preceding_begin,
   // Materialize offsets column.
   auto static constexpr size_data_type = data_type{type_to_id<size_type>()};
   auto const num_windows =
-    static_cast<size_type>(cuda::std::distance(preceding_begin, preceding_end));
+    static_cast<size_type>(cuda::std::distance(window_start_begin, window_start_end));
   auto sizes = make_fixed_width_column(
     size_data_type, num_windows, mask_state::UNALLOCATED, stream, mr.as_temporary());
   auto mutable_sizes = sizes->mutable_view();
 
   // Consider the following absolute window bounds:
-  //    preceding = [0,0,1,2,3]
-  //    following = [2,3,4,5,5]
+  //    window_starts = [0,0,1,2,3]
+  //    window_ends = [2,3,4,5,5]
   // The difference yields the window sizes:
-  //  foll - prec = [2,3,3,3,2]
+  //   end - start = [2,3,3,3,2]
   //
   // If min_periods=2, all rows have at least `min_periods` observations.
   // But if min_periods=3, rows at indices 0 and 4 have too few observations, and must return
@@ -62,13 +62,13 @@ std::unique_ptr<column> create_collect_offsets(PrecedingIter preceding_begin,
   //        sizes = [0,3,3,3,0]
   thrust::transform(
     cudf::detail::exec_policy_nosync(stream, mr),
-    preceding_begin,
-    preceding_end,
-    following_begin,
+    window_start_begin,
+    window_start_end,
+    window_end_begin,
     mutable_sizes.begin<size_type>(),
     cuda::proclaim_return_type<size_type>(
-      [min_periods] __device__(size_type const preceding, size_type const following) {
-        auto const size = rolling::window_size(preceding, following);
+      [min_periods] __device__(size_type const window_start, size_type const window_end) {
+        auto const size = rolling::window_size(window_start, window_end);
         return size < min_periods ? 0 : size;
       }));
 
@@ -84,8 +84,8 @@ std::unique_ptr<column> create_collect_offsets(PrecedingIter preceding_begin,
  *
  *  If
  *         input col == [A,B,C,D,E]
- *    and  preceding == [0,0,1,2,3],
- *    and  following == [2,3,4,5,5],
+ *    and  window_starts == [0,0,1,2,3],
+ *    and  window_ends == [2,3,4,5,5],
  *  then,
  *        collect result       == [ [A,B], [A,B,C], [B,C,D], [C,D,E], [D,E] ]
  *   i.e. result offset column == [0,2,5,8,11,13],
@@ -100,10 +100,10 @@ std::unique_ptr<column> get_list_child_to_list_row_mapping(cudf::column_view con
  * @brief Create gather map to generate the child column of the result of
  * the `COLLECT_LIST` window aggregation.
  */
-template <typename PrecedingIter>
+template <typename WindowStartIterator>
 std::unique_ptr<column> create_collect_gather_map(column_view const& child_offsets,
                                                   column_view const& per_row_mapping,
-                                                  PrecedingIter preceding_iter,
+                                                  WindowStartIterator window_start_begin,
                                                   cuda::stream_ref stream,
                                                   cudf::memory_resources mr)
 {
@@ -122,12 +122,12 @@ std::unique_ptr<column> create_collect_gather_map(column_view const& child_offse
          child_offsets.template begin<int32_t>(),  // E.g.     [0,   2,     5,     8,     11, 13]
        d_groups =
          per_row_mapping.template begin<size_type>(),  // E.g. [0,0, 1,1,1, 2,2,2, 3,3,3, 4,4]
-       d_prev = preceding_iter] __device__(auto i) {
+       window_start_begin] __device__(auto i) {
         auto group              = d_groups[i];
         auto group_start_offset = d_offsets[group];
         auto relative_index     = i - group_start_offset;
 
-        return d_prev[group] + relative_index;
+        return window_start_begin[group] + relative_index;
       }));
   return gather_map;
 }
@@ -151,12 +151,12 @@ std::pair<std::unique_ptr<column>, std::unique_ptr<column>> purge_null_entries(
   cuda::stream_ref stream,
   cudf::memory_resources mr);
 
-template <typename PrecedingIter, typename FollowingIter>
+template <typename WindowStartIterator, typename WindowEndIterator>
 std::unique_ptr<column> rolling_collect_list(column_view const& input,
                                              column_view const& default_outputs,
-                                             PrecedingIter preceding_begin,
-                                             PrecedingIter preceding_end,
-                                             FollowingIter following_begin,
+                                             WindowStartIterator window_start_begin,
+                                             WindowStartIterator window_start_end,
+                                             WindowEndIterator window_end_begin,
                                              size_type min_periods,
                                              null_policy null_handling,
                                              cuda::stream_ref stream,
@@ -166,11 +166,11 @@ std::unique_ptr<column> rolling_collect_list(column_view const& input,
                "COLLECT_LIST window function does not support default values.");
 
   auto const num_windows =
-    static_cast<size_type>(cuda::std::distance(preceding_begin, preceding_end));
+    static_cast<size_type>(cuda::std::distance(window_start_begin, window_start_end));
 
   // Materialize collect list's offsets.
   auto offsets = create_collect_offsets(
-    preceding_begin, preceding_end, following_begin, min_periods, stream, mr);
+    window_start_begin, window_start_end, window_end_begin, min_periods, stream, mr);
 
   // Map each element of the collect() result's child column
   // to the index where it appears in the input.
@@ -179,7 +179,7 @@ std::unique_ptr<column> rolling_collect_list(column_view const& input,
 
   // Generate gather map to produce the collect() result's child column.
   auto gather_map = create_collect_gather_map(
-    offsets->view(), per_row_mapping->view(), preceding_begin, stream, mr.as_temporary());
+    offsets->view(), per_row_mapping->view(), window_start_begin, stream, mr.as_temporary());
 
   // If gather_map collects null elements, and null_policy == EXCLUDE,
   // those elements must be filtered out, and offsets recomputed.
@@ -202,8 +202,8 @@ std::unique_ptr<column> rolling_collect_list(column_view const& input,
   auto [null_mask, null_count] = valid_if(
     cuda::counting_iterator<size_type>{0},
     cuda::counting_iterator<size_type>{num_windows},
-    [preceding_begin, following_begin, min_periods] __device__(auto i) {
-      return rolling::window_size(preceding_begin[i], following_begin[i]) >= min_periods;
+    [window_start_begin, window_end_begin, min_periods] __device__(auto i) {
+      return rolling::window_size(window_start_begin[i], window_end_begin[i]) >= min_periods;
     },
     stream,
     mr);

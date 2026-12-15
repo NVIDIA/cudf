@@ -13,6 +13,7 @@ from pylibcudf.libcudf.table.table cimport table
 from pylibcudf.libcudf.table.table_view cimport table_view
 from pylibcudf.libcudf.types cimport data_type, null_order, order, size_type
 from cuda.bindings.cyruntime cimport cudaStream_t
+from rmm.librmm.cuda_stream_ref cimport stream_ref
 from rmm.librmm.memory_resource cimport device_async_resource_ref
 
 
@@ -58,12 +59,12 @@ cdef extern from "cudf/rolling.hpp" namespace "cudf" nogil:
         device_async_resource_ref mr) except +libcudf_exception_handler
 
     cdef unique_ptr[column] aggregate_windows(
-        column_view source,
-        column_view window_starts,
-        column_view window_ends,
+        const column_view& input,
+        const column_view& window_starts,
+        const column_view& window_ends,
         size_type min_periods,
-        rolling_aggregation& agg,
-        cudaStream_t stream,
+        const rolling_aggregation& agg,
+        stream_ref stream,
         device_async_resource_ref mr) except +libcudf_exception_handler
 
     cdef unique_ptr[column] rolling_window(
@@ -82,7 +83,7 @@ cdef extern from "cudf/rolling.hpp" namespace "cudf" nogil:
         null_order null_order,
         range_window_type preceding,
         range_window_type following,
-        cudaStream_t stream,
+        stream_ref stream,
         device_async_resource_ref mr
     ) except +libcudf_exception_handler
 

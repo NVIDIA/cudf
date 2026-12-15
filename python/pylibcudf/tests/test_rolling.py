@@ -246,11 +246,11 @@ def test_aggregate_windows(
         following_endpoint,
     )
     got = plc.rolling.aggregate_windows(
-        plc.Column.from_arrow(pa.array(values)),
-        window_starts,
-        window_ends,
-        1,
-        plc.aggregation.collect_list(),
+        input=plc.Column.from_arrow(pa.array(values)),
+        window_starts=window_starts,
+        window_ends=window_ends,
+        min_periods=1,
+        agg=plc.aggregation.collect_list(),
     )
     assert_column_eq(expect, got)
 

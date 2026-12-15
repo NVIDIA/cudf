@@ -14,8 +14,9 @@ from pylibcudf.libcudf.column.column_view cimport column_view
 from pylibcudf.libcudf.table.table cimport table
 from pylibcudf.libcudf.table.table_view cimport table_view
 from pylibcudf.libcudf.types cimport size_type
-from rmm.pylibrmm.stream cimport Stream
+from rmm.librmm.cuda_stream_ref cimport stream_ref
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
+from rmm.pylibrmm.stream cimport Stream
 
 from .aggregation cimport Aggregation
 from .column cimport Column
@@ -292,7 +293,7 @@ cpdef Column rolling_window(
 
 
 cpdef Column aggregate_windows(
-    Column source,
+    Column input,
     Column window_starts,
     Column window_ends,
     size_type min_periods,
@@ -306,7 +307,7 @@ cpdef Column aggregate_windows(
 
     Parameters
     ----------
-    source : Column
+    input : Column
         The column of values to aggregate.
     window_starts : Column
         Non-nullable ``INT32`` column giving the (inclusive) start row index of
@@ -318,7 +319,7 @@ cpdef Column aggregate_windows(
         The minimum number of valid observations required in a window.
     agg : Aggregation
         The aggregation to perform.
-    stream : Stream | None
+    stream : CudaStreamLike | None
         CUDA stream on which to perform the operation.
     mr : DeviceMemoryResource | None
         Device memory resource used to allocate the returned column's device memory.
@@ -327,23 +328,23 @@ cpdef Column aggregate_windows(
     -------
     Column
         A column with ``window_starts.size()`` rows containing the aggregated
-        window results, which need not match the number of rows in ``source``;
+        window results, which need not match the number of rows in ``input``;
         LEAD, LAG and ROW_NUMBER require exactly one window per row of
-        ``source``.
+        ``input``.
     """
     cdef unique_ptr[column] result
     cdef const rolling_aggregation *c_agg = agg.view_underlying_as_rolling()
 
     cdef Stream _stream = _get_stream(stream)
-    cdef cudaStream_t _cs = _stream.view().get()
+    cdef stream_ref _cs = _stream.view()
     mr = _get_memory_resource(mr)
 
-    cdef column_view c_source = source.view()
+    cdef column_view c_input = input.view()
     cdef column_view c_window_starts = window_starts.view()
     cdef column_view c_window_ends = window_ends.view()
     with nogil:
         result = cpp_rolling.aggregate_windows(
-            c_source,
+            c_input,
             c_window_starts,
             c_window_ends,
             min_periods,
@@ -400,10 +401,10 @@ cpdef tuple[Column, Column] make_window_extents(
     null_order
         Null sort order in the sorted ``orderby`` column.
     preceding
-        The type of the preceding window offset.
+        Range bound used to compute each inclusive window start.
     following
-        The type of the following window offset.
-    stream : Stream | None
+        Range bound used to compute each exclusive window end.
+    stream : CudaStreamLike | None
         CUDA stream on which to perform the operation.
     mr : DeviceMemoryResource | None
         Device memory resource used to allocate the returned columns' device memory.
@@ -418,7 +419,7 @@ cpdef tuple[Column, Column] make_window_extents(
     cdef pair[unique_ptr[column], unique_ptr[column]] result
 
     cdef Stream _stream = _get_stream(stream)
-    cdef cudaStream_t _cs = _stream.view().get()
+    cdef stream_ref _cs = _stream.view()
     mr = _get_memory_resource(mr)
 
     cdef table_view c_group_keys = group_keys.view()

@@ -446,8 +446,8 @@ Java_ai_rapids_cudf_ColumnView_rollingWindow(JNIEnv* env,
                                              jlong agg_ptr,
                                              jint preceding,
                                              jint following,
-                                             jlong preceding_col,
-                                             jlong following_col,
+                                             jlong lower_bound_col,
+                                             jlong upper_bound_col,
                                              jboolean window_cols_are_extents)
 {
   JNI_NULL_CHECK(env, input_col, "native handle is null", 0);
@@ -458,29 +458,28 @@ Java_ai_rapids_cudf_ColumnView_rollingWindow(JNIEnv* env,
     cudf::column_view* n_input_col = reinterpret_cast<cudf::column_view*>(input_col);
     cudf::column_view* n_default_output_col =
       reinterpret_cast<cudf::column_view*>(default_output_col);
-    cudf::column_view* n_preceding_col = reinterpret_cast<cudf::column_view*>(preceding_col);
-    cudf::column_view* n_following_col = reinterpret_cast<cudf::column_view*>(following_col);
+    cudf::column_view* n_lower_bound_col = reinterpret_cast<cudf::column_view*>(lower_bound_col);
+    cudf::column_view* n_upper_bound_col = reinterpret_cast<cudf::column_view*>(upper_bound_col);
     cudf::rolling_aggregation* agg =
       dynamic_cast<cudf::rolling_aggregation*>(reinterpret_cast<cudf::aggregation*>(agg_ptr));
     JNI_ARG_CHECK(env, agg != nullptr, "aggregation is not an instance of rolling_aggregation", 0);
 
     std::unique_ptr<cudf::column> ret;
     if (n_default_output_col != nullptr) {
-      CUDF_EXPECTS(n_preceding_col == nullptr || n_following_col == nullptr,
-                   "A default output column is not currently supported with variable length "
-                   "preceding and following");
+      CUDF_EXPECTS(n_lower_bound_col == nullptr || n_upper_bound_col == nullptr,
+                   "A default output column is not currently supported with per-row window bounds");
       ret = cudf::rolling_window(
         *n_input_col, *n_default_output_col, preceding, following, min_periods, *agg);
     } else {
-      if (n_preceding_col != nullptr && n_following_col != nullptr) {
+      if (n_lower_bound_col != nullptr && n_upper_bound_col != nullptr) {
         if (window_cols_are_extents) {
           ret = cudf::aggregate_windows(
-            *n_input_col, *n_preceding_col, *n_following_col, min_periods, *agg);
+            *n_input_col, *n_lower_bound_col, *n_upper_bound_col, min_periods, *agg);
         } else {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
           ret = cudf::rolling_window(
-            *n_input_col, *n_preceding_col, *n_following_col, min_periods, *agg);
+            *n_input_col, *n_lower_bound_col, *n_upper_bound_col, min_periods, *agg);
 #pragma GCC diagnostic pop
         }
       } else {

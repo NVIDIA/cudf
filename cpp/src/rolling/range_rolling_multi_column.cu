@@ -42,10 +42,10 @@ namespace detail {
 namespace {
 
 /**
- * @brief Computes preceding and following offsets from one group lookup
+ * @brief Computes window starts and ends from one group lookup
  */
 template <typename Grouping>
-struct unbounded_distance_fn {
+struct unbounded_window_extents_fn {
   Grouping const groups;
 
   [[nodiscard]] __device__ cuda::std::tuple<size_type, size_type> operator()(
@@ -57,7 +57,7 @@ struct unbounded_distance_fn {
 };
 
 template <typename Grouping>
-struct directional_unbounded_distance_fn {
+struct unbounded_window_bound_fn {
   Grouping const groups;
   rolling::direction const direction;
 
@@ -70,58 +70,58 @@ struct directional_unbounded_distance_fn {
 };
 
 /**
- * @brief Computes preceding and following offsets from different groupings.
+ * @brief Computes window starts and ends from different groupings.
  */
 template <typename Preceding, typename Following>
-struct mixed_unbounded_distance_fn {
-  directional_unbounded_distance_fn<Preceding> const preceding_fn;
-  directional_unbounded_distance_fn<Following> const following_fn;
+struct mixed_unbounded_window_extents_fn {
+  unbounded_window_bound_fn<Preceding> const window_start_fn;
+  unbounded_window_bound_fn<Following> const window_end_fn;
 
   [[nodiscard]] __device__ cuda::std::tuple<size_type, size_type> operator()(
     size_type i) const noexcept
   {
-    return cuda::std::tuple<size_type, size_type>{preceding_fn(i), following_fn(i)};
+    return cuda::std::tuple<size_type, size_type>{window_start_fn(i), window_end_fn(i)};
   }
 };
 
 /**
- * @brief Selects grouping and writes preceding and following offsets.
+ * @brief Selects grouping and writes window starts and ends.
  */
 template <typename GroupHelper>
-void select_and_write_offsets(range_window_type const& preceding,
-                              range_window_type const& following,
-                              std::optional<rolling::grouped> const& peers,
-                              std::optional<GroupHelper>& group_helper,
-                              mutable_column_view preceding_view,
-                              mutable_column_view following_view,
-                              size_type num_rows,
-                              cuda::stream_ref stream,
-                              cudf::memory_resources mr)
+void select_and_write_window_extents(range_window_type const& preceding,
+                                     range_window_type const& following,
+                                     std::optional<rolling::grouped> const& peers,
+                                     std::optional<GroupHelper>& group_helper,
+                                     mutable_column_view window_starts_view,
+                                     mutable_column_view window_ends_view,
+                                     size_type num_rows,
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
 {
-  // Write the offsets to the output columns
-  auto const write_offsets = [&](auto offset_fn) {
+  // Write the window extents to the output columns
+  auto const write_window_extents = [&](auto extent_fn) {
     auto const src_iter = cudf::detail::make_counting_transform_iterator(
-      size_type{0}, cuda::proclaim_return_type<cuda::std::tuple<size_type, size_type>>(offset_fn));
-    thrust::copy_n(
-      cudf::detail::exec_policy_nosync(stream, mr),
-      src_iter,
-      num_rows,
-      cuda::zip_iterator(preceding_view.begin<size_type>(), following_view.begin<size_type>()));
+      size_type{0}, cuda::proclaim_return_type<cuda::std::tuple<size_type, size_type>>(extent_fn));
+    thrust::copy_n(cudf::detail::exec_policy_nosync(stream, mr),
+                   src_iter,
+                   num_rows,
+                   cuda::zip_iterator(window_starts_view.begin<size_type>(),
+                                      window_ends_view.begin<size_type>()));
   };
 
-  // Write offsets for the current row case
+  // Write window extents for the current row case
   if (std::holds_alternative<current_row>(preceding) &&
       std::holds_alternative<current_row>(following)) {
-    write_offsets(unbounded_distance_fn<rolling::grouped>{peers.value()});
-    // Write offsets for the unbounded case
+    write_window_extents(unbounded_window_extents_fn<rolling::grouped>{peers.value()});
+    // Write window extents for the unbounded case
   } else if (std::holds_alternative<unbounded>(preceding) &&
              std::holds_alternative<unbounded>(following)) {
     if (group_helper.has_value()) {
-      write_offsets(
-        unbounded_distance_fn<rolling::grouped>{{group_helper->group_labels(stream, mr).data(),
-                                                 group_helper->group_offsets(stream, mr).data()}});
+      write_window_extents(unbounded_window_extents_fn<rolling::grouped>{
+        {group_helper->group_labels(stream, mr).data(),
+         group_helper->group_offsets(stream, mr).data()}});
     } else {
-      write_offsets(unbounded_distance_fn<rolling::ungrouped>{{num_rows}});
+      write_window_extents(unbounded_window_extents_fn<rolling::ungrouped>{{num_rows}});
     }
   } else {
     // Select groupings for preceding and following windows
@@ -141,10 +141,10 @@ void select_and_write_offsets(range_window_type const& preceding,
     auto following_grouping = select_grouping(following);
     std::visit(
       [&](auto preceding_grouping, auto following_grouping) {
-        write_offsets(
-          mixed_unbounded_distance_fn<decltype(preceding_grouping), decltype(following_grouping)>{
-            {preceding_grouping, rolling::direction::PRECEDING},
-            {following_grouping, rolling::direction::FOLLOWING}});
+        write_window_extents(mixed_unbounded_window_extents_fn<decltype(preceding_grouping),
+                                                               decltype(following_grouping)>{
+          {preceding_grouping, rolling::direction::PRECEDING},
+          {following_grouping, rolling::direction::FOLLOWING}});
       },
       preceding_grouping,
       following_grouping);
@@ -208,23 +208,23 @@ std::pair<std::unique_ptr<column>, std::unique_ptr<column>> make_window_extents(
     group_helper.emplace(group_keys, null_policy::INCLUDE, sorted::YES);
   }
 
-  auto const num_rows   = orderby.num_rows();
-  auto preceding_result = make_numeric_column(
+  auto const num_rows = orderby.num_rows();
+  auto window_starts  = make_numeric_column(
     data_type{type_to_id<size_type>()}, num_rows, mask_state::UNALLOCATED, stream, mr);
-  auto following_result = make_numeric_column(
+  auto window_ends = make_numeric_column(
     data_type{type_to_id<size_type>()}, num_rows, mask_state::UNALLOCATED, stream, mr);
 
-  select_and_write_offsets(preceding,
-                           following,
-                           peers,
-                           group_helper,
-                           preceding_result->mutable_view(),
-                           following_result->mutable_view(),
-                           num_rows,
-                           stream,
-                           mr);
+  select_and_write_window_extents(preceding,
+                                  following,
+                                  peers,
+                                  group_helper,
+                                  window_starts->mutable_view(),
+                                  window_ends->mutable_view(),
+                                  num_rows,
+                                  stream,
+                                  mr);
 
-  return std::pair{std::move(preceding_result), std::move(following_result)};
+  return std::pair{std::move(window_starts), std::move(window_ends)};
 }
 
 }  // namespace detail

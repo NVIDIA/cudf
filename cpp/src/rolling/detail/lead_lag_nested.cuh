@@ -62,25 +62,25 @@ is_null_index_predicate_impl<GatherMapIter> is_null_index_predicate(size_type in
 /**
  * @brief Helper function to calculate LEAD/LAG for nested-type input columns.
  *
- * @tparam PrecedingIterator Iterator-type that returns the preceding bounds
- * @tparam FollowingIterator Iterator-type that returns the following bounds
+ * @tparam WindowStartIterator Iterator type for window starts
+ * @tparam WindowEndIterator Iterator type for window ends
  * @param[in] op Aggregation kind.
  * @param[in] input Nested-type input column for LEAD/LAG calculation
  * @param[in] default_outputs Default values to use as outputs, if LEAD/LAG
  *                            offset crosses column/group boundaries
- * @param[in] preceding Iterator to retrieve preceding window bounds
- * @param[in] following Iterator to retrieve following window bounds
+ * @param[in] window_start_begin Iterator to the first inclusive window start
+ * @param[in] window_end_begin Iterator to the first exclusive window end
  * @param[in] row_offset Lead/Lag offset, indicating which row after/before
  *                       the current row is to be returned
  * @param[in] stream CUDA stream for device memory operations/allocations
- * @param[in] mr Device memory resource used to allocate the returned table's device memory
+ * @param[in] mr Device memory resource used to allocate the returned column's device memory
  */
-template <typename PrecedingIter, typename FollowingIter>
+template <typename WindowStartIterator, typename WindowEndIterator>
 std::unique_ptr<column> compute_lead_lag_for_nested(aggregation::Kind op,
                                                     column_view const& input,
                                                     column_view const& default_outputs,
-                                                    PrecedingIter preceding,
-                                                    FollowingIter following,
+                                                    WindowStartIterator window_start_begin,
+                                                    WindowEndIterator window_end_begin,
                                                     size_type row_offset,
                                                     cuda::stream_ref stream,
                                                     cudf::memory_resources mr)
@@ -124,25 +124,27 @@ std::unique_ptr<column> compute_lead_lag_for_nested(aggregation::Kind op,
   // Positive and one-past-the-end, so the gather below nullifies it.
   auto const null_index = input.size();
   if (op == aggregation::LEAD) {
-    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
-                      cuda::counting_iterator<size_type>{0},
-                      cuda::counting_iterator<size_type>{input.size()},
-                      gather_map.begin<size_type>(),
-                      cuda::proclaim_return_type<size_type>(
-                        [preceding, following, null_index, row_offset] __device__(size_type i) {
-                          return rolling::lead_lag_source_index<aggregation::LEAD>(
-                            i, preceding[i], following[i], row_offset, null_index);
-                        }));
+    thrust::transform(
+      cudf::detail::exec_policy_nosync(stream, mr),
+      cuda::counting_iterator<size_type>{0},
+      cuda::counting_iterator<size_type>{input.size()},
+      gather_map.begin<size_type>(),
+      cuda::proclaim_return_type<size_type>(
+        [window_start_begin, window_end_begin, null_index, row_offset] __device__(size_type i) {
+          return rolling::lead_lag_source_index<aggregation::LEAD>(
+            i, window_start_begin[i], window_end_begin[i], row_offset, null_index);
+        }));
   } else {
-    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
-                      cuda::counting_iterator<size_type>{0},
-                      cuda::counting_iterator<size_type>{input.size()},
-                      gather_map.begin<size_type>(),
-                      cuda::proclaim_return_type<size_type>(
-                        [preceding, following, null_index, row_offset] __device__(size_type i) {
-                          return rolling::lead_lag_source_index<aggregation::LAG>(
-                            i, preceding[i], following[i], row_offset, null_index);
-                        }));
+    thrust::transform(
+      cudf::detail::exec_policy_nosync(stream, mr),
+      cuda::counting_iterator<size_type>{0},
+      cuda::counting_iterator<size_type>{input.size()},
+      gather_map.begin<size_type>(),
+      cuda::proclaim_return_type<size_type>(
+        [window_start_begin, window_end_begin, null_index, row_offset] __device__(size_type i) {
+          return rolling::lead_lag_source_index<aggregation::LAG>(
+            i, window_start_begin[i], window_end_begin[i], row_offset, null_index);
+        }));
   }
 
   auto output_with_nulls = cudf::detail::gather(table_view{std::vector<column_view>{input}},

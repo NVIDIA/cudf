@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cudf/detail/aggregation/aggregation.hpp>
+#include <cudf/detail/rolling.hpp>
 #include <cudf/detail/utilities/device_operators.cuh>
 #include <cudf/rolling.hpp>
 #include <cudf/utilities/concepts.hpp>
@@ -72,40 +73,6 @@ std::unique_ptr<column> rolling_window(column_view const& input,
                                        rolling_aggregation const& agg,
                                        cuda::stream_ref stream,
                                        cudf::memory_resources mr);
-
-/**
- * @copydoc cudf::rolling_window(column_view const& input,
- *                               column_view const& preceding_window,
- *                               column_view const& following_window,
- *                               size_type min_periods,
- *                               rolling_aggregation const& agg,
- *                               cuda::stream_ref stream,
- *                               cudf::memory_resources mr)
- */
-std::unique_ptr<column> rolling_window(column_view const& input,
-                                       column_view const& preceding_window,
-                                       column_view const& following_window,
-                                       size_type min_periods,
-                                       rolling_aggregation const& agg,
-                                       cuda::stream_ref stream,
-                                       cudf::memory_resources mr);
-
-/**
- * @copydoc cudf::aggregate_windows(column_view const& input,
- *                                  column_view const& window_starts,
- *                                  column_view const& window_ends,
- *                                  size_type min_periods,
- *                                  rolling_aggregation const& agg,
- *                                  cuda::stream_ref stream,
- *                                  cudf::memory_resources mr)
- */
-std::unique_ptr<column> aggregate_windows(column_view const& input,
-                                          column_view const& window_starts,
-                                          column_view const& window_ends,
-                                          size_type min_periods,
-                                          rolling_aggregation const& agg,
-                                          cuda::stream_ref stream,
-                                          cudf::memory_resources mr);
 
 bool is_valid_rolling_aggregation(data_type input_type, aggregation::Kind kind);
 

@@ -77,7 +77,7 @@ cpdef Column rolling_window(
 )
 
 cpdef Column aggregate_windows(
-    Column source,
+    Column input,
     Column window_starts,
     Column window_ends,
     size_type min_periods,

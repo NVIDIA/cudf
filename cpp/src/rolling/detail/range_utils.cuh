@@ -475,17 +475,17 @@ struct bounded_distance_functor {
                                             row_value = begin[i]]() {
       return subtract ? saturating_sub{}(row_value, delta) : saturating_add{}(row_value, delta);
     }();
-    OrderbyT const offset_value = cuda::std::get<0>(offset_value_did_overflow);
-    bool const did_overflow     = cuda::std::get<1>(offset_value_did_overflow);
-    auto const distance         = [preceding    = direction == direction::PRECEDING,
-                           origin       = begin,
-                           start        = begin + row_info.non_null_start(),
-                           end          = begin + row_info.non_null_end(),
-                           offset_value = offset_value](auto&& cmp) -> size_type {
+    OrderbyT const offset_value  = cuda::std::get<0>(offset_value_did_overflow);
+    bool const did_overflow      = cuda::std::get<1>(offset_value_did_overflow);
+    auto const find_window_bound = [preceding    = direction == direction::PRECEDING,
+                                    origin       = begin,
+                                    start        = begin + row_info.non_null_start(),
+                                    end          = begin + row_info.non_null_end(),
+                                    offset_value = offset_value](auto&& cmp) -> size_type {
       // PRECEDING: first slot we can place the offset value (inclusive window start).
       // FOLLOWING: last slot we can place the offset value (exclusive window end).
       auto const it = preceding ? thrust::lower_bound(thrust::seq, start, end, offset_value, cmp)
-                                        : thrust::upper_bound(thrust::seq, start, end, offset_value, cmp);
+                                : thrust::upper_bound(thrust::seq, start, end, offset_value, cmp);
       return static_cast<size_type>(cuda::std::distance(origin, it));
     };
     if (did_overflow) {
@@ -509,12 +509,12 @@ struct bounded_distance_functor {
       // Since, when the orderby columns is ASCENDING, delta is
       // treated with a sign flip, the above also applies in that case.
       if (delta > DeltaT{0}) {
-        return distance(comparator_t<OrderbyT, bounded_closed>{order});
+        return find_window_bound(comparator_t<OrderbyT, bounded_closed>{order});
       } else {
-        return distance(comparator_t<OrderbyT, bounded_open>{order});
+        return find_window_bound(comparator_t<OrderbyT, bounded_open>{order});
       }
     } else {
-      return distance(Comp{order});
+      return find_window_bound(Comp{order});
     }
   }
 };

@@ -278,12 +278,11 @@ class Rolling(GetAttrGetItemMixin, _RollingBase, Reducible):
     @property
     def _plc_windows(self) -> WindowTypePair:
         """
-        Return the preceding and following windows to pass into
-        pylibcudf.rolling.rolling_window or pylibcudf.rolling.aggregate_windows
+        Return the window bounds for the pylibcudf rolling operation.
 
-        For ungrouped integer windows these are the (relative) integer window
-        sizes, which select the fixed-size rolling window path. Otherwise they
-        are columns of absolute ``[start, end)`` row indices.
+        Ungrouped integer windows use relative preceding and following sizes
+        with ``rolling_window``. Other windows use columns of absolute
+        ``[start, end)`` row indices with ``aggregate_windows``.
         """
         if isinstance(self.window, int) and self._group_keys is None:
             return self._fixed_window_sizes
@@ -390,7 +389,7 @@ class Rolling(GetAttrGetItemMixin, _RollingBase, Reducible):
                 source_column, start, end, min_periods, agg_name
             )
 
-        pre, fwd = self._plc_windows
+        lower_bound, upper_bound = self._plc_windows
 
         rolling_agg = aggregation.make_aggregation(
             agg_name, agg_kwargs
@@ -406,22 +405,23 @@ class Rolling(GetAttrGetItemMixin, _RollingBase, Reducible):
                 min_periods = 1
 
         with source_column.access(mode="read", scope="internal"):
-            if isinstance(pre, int) and isinstance(fwd, int):
+            if isinstance(lower_bound, int) and isinstance(upper_bound, int):
                 plc_result = plc.rolling.rolling_window(
                     source_column.plc_column,
-                    pre,
-                    fwd,
+                    lower_bound,
+                    upper_bound,
                     min_periods,
                     rolling_agg,
                 )
             else:
-                assert isinstance(pre, plc.Column) and isinstance(
-                    fwd, plc.Column
+                window_starts, window_ends = lower_bound, upper_bound
+                assert isinstance(window_starts, plc.Column) and isinstance(
+                    window_ends, plc.Column
                 )
                 plc_result = plc.rolling.aggregate_windows(
                     source_column.plc_column,
-                    pre,
-                    fwd,
+                    window_starts,
+                    window_ends,
                     min_periods,
                     rolling_agg,
                 )

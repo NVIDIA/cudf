@@ -2195,8 +2195,8 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
               nativePtr,
               p == null || !p.isValid() ? 0 : p.getInt(),
               f == null || !f.isValid() ? 0 : f.getInt(),
-              options.getPrecedingCol() == null ? 0 : options.getPrecedingCol().getNativeView(),
-              options.getFollowingCol() == null ? 0 : options.getFollowingCol().getNativeView(),
+              options.getWindowStarts() == null ? 0 : options.getWindowStarts().getNativeView(),
+              options.getWindowEnds() == null ? 0 : options.getWindowEnds().getNativeView(),
               options.areWindowColsExtents()));
     } finally {
       Aggregation.close(nativePtr);
@@ -5214,8 +5214,8 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
       long aggPtr,
       int preceding,
       int following,
-      long preceding_col,
-      long following_col,
+      long lower_bound_col,
+      long upper_bound_col,
       boolean windowColsAreExtents);
 
   private static native long scan(long viewHandle, long aggregation,

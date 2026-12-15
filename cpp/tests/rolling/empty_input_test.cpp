@@ -48,11 +48,11 @@ auto constexpr following   = 2;
 
 auto preceding_scalar() { return cudf::numeric_scalar<cudf::size_type>(preceding); }
 auto following_scalar() { return cudf::numeric_scalar<cudf::size_type>(following); }
-auto preceding_column()
+auto make_window_starts()
 {
   return cudf::test::fixed_width_column_wrapper<cudf::size_type>{}.release();
 }
-auto following_column()
+auto make_window_ends()
 {
   return cudf::test::fixed_width_column_wrapper<cudf::size_type>{}.release();
 }
@@ -88,8 +88,8 @@ void rolling_output_type_matches(cudf::column_view const& empty_input,
                                  cudf::type_id expected_type,
                                  cudf::type_id expected_child_type = cudf::type_id::EMPTY)
 {
-  auto const preceding_col = preceding_column();
-  auto const following_col = following_column();
+  auto const window_starts = make_window_starts();
+  auto const window_ends   = make_window_ends();
 
   for (auto const& agg : aggs) {
     auto rolling_output_numeric_bounds =
@@ -98,7 +98,7 @@ void rolling_output_type_matches(cudf::column_view const& empty_input,
       rolling_output_numeric_bounds->view(), expected_type, expected_child_type);
 
     auto aggregated_output_columnar_bounds =
-      cudf::aggregate_windows(empty_input, *preceding_col, *following_col, min_periods, *agg);
+      cudf::aggregate_windows(empty_input, *window_starts, *window_ends, min_periods, *agg);
     rolling_output_type_matches(
       aggregated_output_columnar_bounds->view(), expected_type, expected_child_type);
 

@@ -42,16 +42,16 @@ TYPED_TEST(TypedCollectListTest, BasicRollingWindow)
 
   auto const input_column = cudf::test::fixed_width_column_wrapper<T, int32_t>{10, 11, 12, 13, 14};
 
-  auto const [prev_column, foll_column] =
+  auto const [window_starts, window_ends] =
     relative_to_absolute_windows({1, 2, 2, 2, 2}, {1, 1, 1, 1, 0});
 
-  EXPECT_EQ(static_cast<cudf::column_view>(prev_column).size(),
-            static_cast<cudf::column_view>(foll_column).size());
+  EXPECT_EQ(static_cast<cudf::column_view>(window_starts).size(),
+            static_cast<cudf::column_view>(window_ends).size());
 
   auto const result_column_based_window =
     cudf::aggregate_windows(input_column,
-                            prev_column,
-                            foll_column,
+                            window_starts,
+                            window_ends,
                             1,
                             *cudf::make_collect_list_aggregation<cudf::rolling_aggregation>());
 
@@ -88,16 +88,16 @@ TYPED_TEST(TypedCollectListTest, RollingWindowWithEmptyOutputLists)
   auto const input_column =
     cudf::test::fixed_width_column_wrapper<T, int32_t>{10, 11, 12, 13, 14, 15};
 
-  auto const [prev_column, foll_column] =
+  auto const [window_starts, window_ends] =
     relative_to_absolute_windows({1, 2, 2, 0, 2, 2}, {1, 1, 1, 0, 1, 0});
 
-  EXPECT_EQ(static_cast<cudf::column_view>(prev_column).size(),
-            static_cast<cudf::column_view>(foll_column).size());
+  EXPECT_EQ(static_cast<cudf::column_view>(window_starts).size(),
+            static_cast<cudf::column_view>(window_ends).size());
 
   auto const result_column_based_window =
     cudf::aggregate_windows(input_column,
-                            prev_column,
-                            foll_column,
+                            window_starts,
+                            window_ends,
                             0,
                             *cudf::make_collect_list_aggregation<cudf::rolling_aggregation>());
 
@@ -116,8 +116,8 @@ TYPED_TEST(TypedCollectListTest, RollingWindowWithEmptyOutputLists)
 
   auto const result_with_nulls_excluded = cudf::aggregate_windows(
     input_column,
-    prev_column,
-    foll_column,
+    window_starts,
+    window_ends,
     0,
     *cudf::make_collect_list_aggregation<cudf::rolling_aggregation>(cudf::null_policy::EXCLUDE));
 
@@ -130,13 +130,13 @@ TYPED_TEST(TypedCollectListTest, RollingWindowWithEmptyOutputListsAtEnds)
 
   auto const input_column = cudf::test::fixed_width_column_wrapper<T, int32_t>{0, 1, 2, 3, 4, 5};
 
-  auto const [prev_column, foll_column] =
+  auto const [window_starts, window_ends] =
     relative_to_absolute_windows({0, 2, 2, 2, 2, 0}, {0, 1, 1, 1, 1, 0});
 
   auto const result =
     cudf::aggregate_windows(input_column,
-                            prev_column,
-                            foll_column,
+                            window_starts,
+                            window_ends,
                             0,
                             *cudf::make_collect_list_aggregation<cudf::rolling_aggregation>());
 
@@ -148,8 +148,8 @@ TYPED_TEST(TypedCollectListTest, RollingWindowWithEmptyOutputListsAtEnds)
 
   auto const result_with_nulls_excluded = cudf::aggregate_windows(
     input_column,
-    prev_column,
-    foll_column,
+    window_starts,
+    window_ends,
     0,
     *cudf::make_collect_list_aggregation<cudf::rolling_aggregation>(cudf::null_policy::EXCLUDE));
 
@@ -1292,16 +1292,16 @@ namespace {
 
 template <typename WindowType>
 auto rolling_collect_set(cudf::column_view const& input,
-                         WindowType const& preceding_window,
-                         WindowType const& following_window,
+                         WindowType const& lower_bound,
+                         WindowType const& upper_bound,
                          cudf::size_type min_periods,
                          cudf::rolling_aggregation const& agg)
 {
   auto const result = [&] {
     if constexpr (std::is_convertible_v<WindowType, cudf::column_view>) {
-      return cudf::aggregate_windows(input, preceding_window, following_window, min_periods, agg);
+      return cudf::aggregate_windows(input, lower_bound, upper_bound, min_periods, agg);
     } else {
-      return cudf::rolling_window(input, preceding_window, following_window, min_periods, agg);
+      return cudf::rolling_window(input, lower_bound, upper_bound, min_periods, agg);
     }
   }();
   EXPECT_EQ(result->type().id(), cudf::type_id::LIST);
@@ -1369,16 +1369,16 @@ TYPED_TEST(TypedCollectSetTest, BasicRollingWindow)
 
   auto const input_column = cudf::test::fixed_width_column_wrapper<T, int32_t>{10, 10, 11, 12, 11};
 
-  auto const [prev_column, foll_column] =
+  auto const [window_starts, window_ends] =
     relative_to_absolute_windows({1, 2, 2, 2, 2}, {1, 1, 1, 1, 0});
 
-  EXPECT_EQ(static_cast<cudf::column_view>(prev_column).size(),
-            static_cast<cudf::column_view>(foll_column).size());
+  EXPECT_EQ(static_cast<cudf::column_view>(window_starts).size(),
+            static_cast<cudf::column_view>(window_ends).size());
 
   auto const result_column_based_window =
     rolling_collect_set(input_column,
-                        prev_column,
-                        foll_column,
+                        window_starts,
+                        window_ends,
                         1,
                         *cudf::make_collect_set_aggregation<cudf::rolling_aggregation>());
 
@@ -1415,16 +1415,16 @@ TYPED_TEST(TypedCollectSetTest, RollingWindowWithEmptyOutputLists)
   auto const input_column =
     cudf::test::fixed_width_column_wrapper<T, int32_t>{10, 11, 11, 11, 14, 15};
 
-  auto const [prev_column, foll_column] =
+  auto const [window_starts, window_ends] =
     relative_to_absolute_windows({1, 2, 2, 0, 2, 2}, {1, 1, 1, 0, 1, 0});
 
-  EXPECT_EQ(static_cast<cudf::column_view>(prev_column).size(),
-            static_cast<cudf::column_view>(foll_column).size());
+  EXPECT_EQ(static_cast<cudf::column_view>(window_starts).size(),
+            static_cast<cudf::column_view>(window_ends).size());
 
   auto const result_column_based_window =
     rolling_collect_set(input_column,
-                        prev_column,
-                        foll_column,
+                        window_starts,
+                        window_ends,
                         0,
                         *cudf::make_collect_set_aggregation<cudf::rolling_aggregation>());
 
@@ -1443,8 +1443,8 @@ TYPED_TEST(TypedCollectSetTest, RollingWindowWithEmptyOutputLists)
 
   auto const result_with_nulls_excluded = rolling_collect_set(
     input_column,
-    prev_column,
-    foll_column,
+    window_starts,
+    window_ends,
     0,
     *cudf::make_collect_set_aggregation<cudf::rolling_aggregation>(cudf::null_policy::EXCLUDE));
 
@@ -2017,16 +2017,16 @@ TEST_F(CollectSetTest, BoolRollingWindow)
   auto const input_column =
     cudf::test::fixed_width_column_wrapper<bool>{false, false, true, true, true};
 
-  auto const [prev_column, foll_column] =
+  auto const [window_starts, window_ends] =
     relative_to_absolute_windows({1, 2, 2, 2, 2}, {1, 1, 1, 1, 0});
 
-  EXPECT_EQ(static_cast<cudf::column_view>(prev_column).size(),
-            static_cast<cudf::column_view>(foll_column).size());
+  EXPECT_EQ(static_cast<cudf::column_view>(window_starts).size(),
+            static_cast<cudf::column_view>(window_ends).size());
 
   auto const result_column_based_window =
     rolling_collect_set(input_column,
-                        prev_column,
-                        foll_column,
+                        window_starts,
+                        window_ends,
                         1,
                         *cudf::make_collect_set_aggregation<cudf::rolling_aggregation>());
 
@@ -2165,16 +2165,16 @@ TEST_F(CollectSetTest, BasicRollingWindowWithNaNs)
   auto const input_column = cudf::test::fixed_width_column_wrapper<double>{
     1.23, 0.2341, std::nan("1"), std::nan("1"), -5.23e9};
 
-  auto const [prev_column, foll_column] =
+  auto const [window_starts, window_ends] =
     relative_to_absolute_windows({1, 2, 2, 2, 2}, {1, 1, 1, 1, 0});
 
-  EXPECT_EQ(static_cast<cudf::column_view>(prev_column).size(),
-            static_cast<cudf::column_view>(foll_column).size());
+  EXPECT_EQ(static_cast<cudf::column_view>(window_starts).size(),
+            static_cast<cudf::column_view>(window_ends).size());
 
   auto const result_column_based_window = rolling_collect_set(
     input_column,
-    prev_column,
-    foll_column,
+    window_starts,
+    window_ends,
     1,
     *cudf::make_collect_set_aggregation<cudf::rolling_aggregation>(
       cudf::null_policy::INCLUDE, cudf::null_equality::EQUAL, cudf::nan_equality::UNEQUAL));
@@ -2237,7 +2237,7 @@ TEST_F(CollectSetTest, StructTypeRollingWindow)
   auto col1               = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2, 3, 4, 5};
   auto col2               = cudf::test::strings_column_wrapper{"a", "b", "c", "d", "e"};
   auto const input_column = cudf::test::structs_column_wrapper{{col1, col2}};
-  auto const [prev_column, foll_column] =
+  auto const [window_starts, window_ends] =
     relative_to_absolute_windows({1, 2, 2, 2, 2}, {1, 1, 1, 1, 0});
 
   auto const expected = [] {
@@ -2254,8 +2254,8 @@ TEST_F(CollectSetTest, StructTypeRollingWindow)
   }();
   auto const result =
     rolling_collect_set(input_column,
-                        prev_column,
-                        foll_column,
+                        window_starts,
+                        window_ends,
                         1,
                         *cudf::make_collect_set_aggregation<cudf::rolling_aggregation>());
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected->view(), result->view());
@@ -2266,7 +2266,7 @@ TEST_F(CollectSetTest, ListTypeRollingWindow)
   auto const input_column =
     cudf::test::lists_column_wrapper<int32_t>{{1, 2, 3}, {4, 5}, {6}, {7, 8, 9}, {10}};
 
-  auto const [prev_column, foll_column] =
+  auto const [window_starts, window_ends] =
     relative_to_absolute_windows({1, 2, 2, 2, 2}, {1, 1, 1, 1, 0});
 
   auto const expected = [] {
@@ -2292,8 +2292,8 @@ TEST_F(CollectSetTest, ListTypeRollingWindow)
 
   auto const result =
     rolling_collect_set(input_column,
-                        prev_column,
-                        foll_column,
+                        window_starts,
+                        window_ends,
                         1,
                         *cudf::make_collect_set_aggregation<cudf::rolling_aggregation>());
 

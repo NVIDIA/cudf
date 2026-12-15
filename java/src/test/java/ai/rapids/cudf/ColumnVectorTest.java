@@ -3861,10 +3861,10 @@ public class ColumnVectorTest extends CudfTestBase {
   @Test
   void testWindowDynamicBeforeCurrentRow() {
     // Absolute [start, end) row indices: windows end before the current row (except the last).
-    try (ColumnVector windowStart = ColumnVector.fromInts(0, 0, 0, 0, 1);
-         ColumnVector windowEnd = ColumnVector.fromInts(0, 1, 2, 3, 5)) {
+    try (ColumnVector windowStarts = ColumnVector.fromInts(0, 0, 0, 0, 1);
+         ColumnVector windowEnds = ColumnVector.fromInts(0, 1, 2, 3, 5)) {
       try (WindowOptions window = WindowOptions.builder()
-          .minPeriods(2).windowExtents(windowStart, windowEnd).build()) {
+          .minPeriods(2).windowExtents(windowStarts, windowEnds).build()) {
         try (ColumnVector v1 = ColumnVector.fromInts(5, 4, 7, 6, 8);
              ColumnVector expected = ColumnVector.fromBoxedLongs(null, null, 9L, 16L, 25L);
              ColumnVector result = v1.rollingWindow(RollingAggregation.sum(), window)) {
@@ -3892,10 +3892,10 @@ public class ColumnVectorTest extends CudfTestBase {
   @Test
   void testWindowDynamic() {
     // Absolute [start, end) row indices of each row's window.
-    try (ColumnVector windowStart = ColumnVector.fromInts(0, 0, 0, 3, 3);
-         ColumnVector windowEnd = ColumnVector.fromInts(3, 4, 5, 5, 5)) {
+    try (ColumnVector windowStarts = ColumnVector.fromInts(0, 0, 0, 3, 3);
+         ColumnVector windowEnds = ColumnVector.fromInts(3, 4, 5, 5, 5)) {
       try (WindowOptions window = WindowOptions.builder().minPeriods(2)
-          .windowExtents(windowStart, windowEnd).build()) {
+          .windowExtents(windowStarts, windowEnds).build()) {
         try (ColumnVector v1 = ColumnVector.fromInts(5, 4, 7, 6, 8);
              ColumnVector expected = ColumnVector.fromLongs(16, 22, 30, 14, 14);
              ColumnVector result = v1.rollingWindow(RollingAggregation.sum(), window)) {

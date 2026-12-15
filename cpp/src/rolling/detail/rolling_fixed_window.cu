@@ -35,15 +35,15 @@ std::unique_ptr<column> rolling_window(column_view const& input,
 
   namespace utils = cudf::detail::rolling;
   auto groups     = utils::ungrouped{input.size()};
-  auto preceding =
+  auto window_start_begin =
     utils::make_clamped_window_iterator<utils::direction::PRECEDING>(preceding_window, groups);
-  auto following =
+  auto window_end_begin =
     utils::make_clamped_window_iterator<utils::direction::FOLLOWING>(following_window, groups);
   return cudf::detail::rolling_window(input,
                                       default_outputs,
-                                      preceding,
-                                      preceding + input.size(),
-                                      following,
+                                      window_start_begin,
+                                      window_start_begin + input.size(),
+                                      window_end_begin,
                                       min_periods,
                                       agg,
                                       stream,

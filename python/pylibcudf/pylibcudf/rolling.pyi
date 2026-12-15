@@ -49,7 +49,7 @@ def rolling_window[WindowType: (Column, int)](
     mr: DeviceMemoryResource | None = None,
 ) -> Column: ...
 def aggregate_windows(
-    source: Column,
+    input: Column,
     window_starts: Column,
     window_ends: Column,
     min_periods: int,

@@ -27,20 +27,22 @@
  */
 inline std::pair<cudf::test::fixed_width_column_wrapper<cudf::size_type>,
                  cudf::test::fixed_width_column_wrapper<cudf::size_type>>
-relative_to_absolute_windows(std::vector<cudf::size_type> preceding,
-                             std::vector<cudf::size_type> following)
+relative_to_absolute_windows(std::vector<cudf::size_type> window_starts,
+                             std::vector<cudf::size_type> window_ends)
 {
-  CUDF_EXPECTS(preceding.size() == following.size(), "Mismatching window sizes");
-  auto const n = static_cast<cudf::size_type>(preceding.size());
+  CUDF_EXPECTS(window_starts.size() == window_ends.size(), "Mismatching window sizes");
+  auto const n = static_cast<cudf::size_type>(window_starts.size());
+  // Convert the relative bounds to absolute row indices in place.
   for (cudf::size_type i = 0; i < n; ++i) {
-    preceding[i] = i - preceding[i] + 1;
-    following[i] = i + following[i] + 1;
-    CUDF_EXPECTS(0 <= preceding[i] && preceding[i] <= following[i] && following[i] <= n,
+    window_starts[i] = i - window_starts[i] + 1;
+    window_ends[i]   = i + window_ends[i] + 1;
+    CUDF_EXPECTS(0 <= window_starts[i] && window_starts[i] <= window_ends[i] && window_ends[i] <= n,
                  "Relative window does not convert to a valid absolute window");
   }
-  return {
-    cudf::test::fixed_width_column_wrapper<cudf::size_type>(preceding.begin(), preceding.end()),
-    cudf::test::fixed_width_column_wrapper<cudf::size_type>(following.begin(), following.end())};
+  return {cudf::test::fixed_width_column_wrapper<cudf::size_type>(window_starts.begin(),
+                                                                  window_starts.end()),
+          cudf::test::fixed_width_column_wrapper<cudf::size_type>(window_ends.begin(),
+                                                                  window_ends.end())};
 }
 
 // return true if the aggregation is valid for the specified ColumnType

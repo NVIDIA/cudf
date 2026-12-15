@@ -12,7 +12,10 @@ import pandas as pd
 import pyarrow as pa
 from pandas import testing as tm
 
+import pylibcudf as plc
+
 import cudf
+from cudf.core.column import StringColumn, access_columns
 from cudf.core.dtype.validators import (
     is_dtype_obj_numeric,
     is_dtype_obj_string,
@@ -304,6 +307,25 @@ def assert_column_equal(
             and not dtype_can_compare_equal_to_other(right.dtype)
         )
     ):
+        if type(left) is type(right) and left.dtype == right.dtype:
+            dtype = left.dtype
+            if left.size == right.size and (
+                type(left) is StringColumn
+                or (isinstance(dtype, np.dtype) and dtype.kind in "biuf")
+            ):
+                if dtype.kind == "f" and not check_exact:
+                    with access_columns(
+                        left, right, mode="read", scope="internal"
+                    ) as (lcol, rcol):
+                        equal = plc.table_equality.tables_equal(
+                            plc.Table([lcol.plc_column]),
+                            plc.Table([rcol.plc_column]),
+                        )
+                else:
+                    equal = left.equals(right)
+                if equal:
+                    return
+
         try:
             # nulls must be in the same places for all dtypes
             columns_equal = cp.all(
@@ -495,14 +517,28 @@ def assert_index_equal(
                 obj=mul_obj,
             )
         return
-    assert_column_equal(
-        left._columns[0],
-        right._columns[0],
-        check_dtype=exact,
-        check_exact=check_exact,
-        check_categorical=check_categorical,
-        obj=obj,
-    )
+    # Lazy ranges can be compared without forming device columns. Keep
+    # materialization checks for out-of-range scalars and cached dtypes.
+    if not (
+        type(left) is type(right) is cudf.RangeIndex
+        and "_column" not in vars(left)
+        and "_column" not in vars(right)
+        and len(left) < (1 << 31)
+        and all(
+            -(1 << 63) <= value < (1 << 63)
+            for rng in (left._range, right._range)
+            for value in (rng.start, rng.stop, rng.step)
+        )
+        and left.equals(right)
+    ):
+        assert_column_equal(
+            left._columns[0],
+            right._columns[0],
+            check_dtype=exact,
+            check_exact=check_exact,
+            check_categorical=check_categorical,
+            obj=obj,
+        )
 
     # metadata comparison
     if check_names and (left.name != right.name):
@@ -781,7 +817,38 @@ def assert_frame_equal(
         obj=f"{obj}.columns",
     )
 
+    compared = ()
+    if len(left._column_names) > 1:
+        # Approximate axis equality can accept reordered numeric labels.
+        eligible = {
+            name: (lcol, rcol)
+            for name, lcol in left._column_labels_and_values
+            if (
+                type(lcol) is StringColumn
+                or (
+                    isinstance(lcol.dtype, np.dtype)
+                    and lcol.dtype.kind in "biu"
+                )
+            )
+            and type(rcol := right._data.get(name)) is type(lcol)
+            and lcol.dtype == rcol.dtype
+        }
+        # One batch avoids a device synchronization per matching column.
+        if len(eligible) > 1:
+            lcols, rcols = zip(*eligible.values(), strict=True)
+            boundary = len(lcols)
+            with access_columns(
+                *lcols, *rcols, mode="read", scope="internal"
+            ) as columns:
+                if plc.table_equality.tables_equal(
+                    plc.Table([col.plc_column for col in columns[:boundary]]),
+                    plc.Table([col.plc_column for col in columns[boundary:]]),
+                ):
+                    compared = eligible.keys()
+
     for col in left._column_names:
+        if col in compared:
+            continue
         assert_column_equal(
             left._data[col],
             right._data[col],

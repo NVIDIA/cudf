@@ -160,7 +160,7 @@ std::unique_ptr<column> extract_list_element_impl(lists_column_view lists_column
   // Thus, we need to superimpose nulls from the input column into the output to make sure each
   // input null list always results in a null output row.
   return cudf::structs::detail::superimpose_and_sanitize_nulls(
-    lists_column.null_mask(), lists_column.null_count(), std::move(output), stream, mr);
+    lists_column.parent(), std::move(output), stream, mr);
 }
 
 /**

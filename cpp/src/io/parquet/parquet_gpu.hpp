@@ -16,6 +16,7 @@
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/detail/codec.hpp>
 #include <cudf/io/parquet_schema.hpp>
+#include <cudf/io/types.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
@@ -142,6 +143,7 @@ enum class decode_error : kernel_error::value_type {
   INVALID_BYTE_STREAM_SPLIT_SIZE = 0x800,
   STRING_DATA_OVERRUN            = 0x1000,
   PAGE_STRING_SIZE_OVERFLOW      = 0x2000,
+  TIMESTAMP_OVERFLOW             = 0x4000,
 };
 
 /**
@@ -512,7 +514,8 @@ struct ColumnChunkDesc {
                            column_chunk_info const* chunk_info_,
                            float list_bytes_per_row_est_,
                            bool strings_to_categorical_,
-                           int32_t src_file_idx_)
+                           int32_t src_file_idx_,
+                           cudf::io::overflow_policy ts_overflow_policy_)
     : compressed_data(compressed_data_),
       compressed_size(compressed_size_),
       num_values(num_values_),
@@ -527,6 +530,7 @@ struct ColumnChunkDesc {
       codec(codec_),
       logical_type(logical_type_),
       ts_clock_rate(ts_clock_rate_),
+      ts_overflow_policy(ts_overflow_policy_),
       src_col_index(src_col_index_),
       src_col_schema(src_col_schema_),
       h_chunk_info(chunk_info_),
@@ -559,6 +563,7 @@ struct ColumnChunkDesc {
   Compression codec{};                    // compressed codec enum
   cuda::std::optional<LogicalType> logical_type{};  // logical type
   int32_t ts_clock_rate{};  // output timestamp clock frequency (0=default, 1000=ms, 1000000000=ns)
+  cudf::io::overflow_policy ts_overflow_policy{};  // policy for overflowing timestamps
 
   int32_t src_col_index{};   // my input column index
   int32_t src_col_schema{};  // my schema index in the file

@@ -50,6 +50,13 @@ class table_chunk {
    * - `exclusive_view::NO`: The table_chunk is a non-owning view of data
    *   managed elsewhere. The memory may be shared or externally owned,
    *   and the chunk is therefore not spillable.
+   *
+   * When rapidsmpf memory event recording is enabled, spill events will
+   * be recorded by the container (e.g. in ``SpillableMessages``).
+   *
+   * ``table_chunk::make_available()`` and ``table_chunk::move()`` will record
+   * spill events if the table chunk is moved to device memory (i.e. if it's not
+   * already available).
    */
   enum class exclusive_view : bool {
     NO,
@@ -83,8 +90,10 @@ class table_chunk {
    * @param exclusive_view Specifies whether this table_chunk has exclusive ownership
    * semantics over the underlying table data:
    *   - When `exclusive_view::YES`, the following guarantees must hold:
-   *       - The @p table_view is the sole representation of the table.
-   *       - The @p owner exclusively owns the table memory.
+   *       - Every backing allocation is owned through @p owner, directly or
+   *         through a chain of surrendered owners.
+   *       - No independent reference can keep the accounted device memory
+   *         alive after @p owner is destroyed.
    *     These guarantees allow the table_chunk to be spillable and ensure that
    *     destroying @p owner will correctly free the associated device memory.
    *   - When `exclusive_view::NO`, the chunk is considered a non-owning view and
@@ -267,8 +276,7 @@ class table_chunk {
    * @brief Move the table chunk into the memory of a reservation.
    *
    * Like `copy()`, but consumes this chunk, so the memory it held is released unless it
-   * already resides in the reservation's memory type. Leaving device memory is recorded
-   * as a spill.
+   * already resides in the reservation's memory type.
    *
    * @param reservation Memory reservation used to track and limit allocations.
    * @return A new `table_chunk` holding the data in the reservation's memory type.
@@ -324,6 +332,8 @@ class table_chunk {
   [[nodiscard]] std::pair<cudf::size_type, cudf::size_type> shape() const noexcept;
 
  private:
+  friend struct python_table_chunk_access;
+
   ///< @brief Optional owning object if the table_chunk was constructed from a
   ///< table_view.
   rapidsmpf::OwningWrapper owner_{};
@@ -343,6 +353,7 @@ class table_chunk {
 
   cuda::stream_ref stream_{cudaStream_t{cudaStreamDefault}};
   bool is_spillable_;
+  bool has_python_table_owner_ = false;
 };
 
 /**

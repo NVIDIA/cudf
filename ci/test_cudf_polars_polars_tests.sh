@@ -46,20 +46,18 @@ git clone https://github.com/pola-rs/polars.git --branch "${TAG}" --depth 1
 # Install requirements for running polars tests
 rapids-logger "Install polars test requirements"
 
-# We don't need to pick up dependencies from polars-cloud, so we remove it.
-sed -i '/^polars-cloud$/d' polars/py-polars/requirements-dev.txt
+# We don't need to pick up dependencies from polars-nanook, so we remove it.
+sed -i '/^polars-nanook$/d' polars/py-polars/requirements-dev.txt
 
 # torch-tests are currently excluded from the cudf-polars test selection.
 sed -i '/^torch$/d' polars/py-polars/requirements-ci.txt
-
-# Pin pyarrow to avoid FutureWarning https://github.com/pola-rs/polars/pull/28323.
-echo 'pyarrow<25' >> "${PIP_CONSTRAINT}"
 
 rapids-uv-pip install \
     "${CUDF_INSTALL_ARGS[@]}" \
     -r polars/py-polars/requirements-dev.txt \
     -r polars/py-polars/requirements-ci.txt \
-    "polars-iceberg>=0.1.0,<1.0.0"
+    "polars-iceberg>=0.1.0,<1.0.0" \
+    "polars-database>=0.1.2,<1.0.0"
 
 if [[ "${1:-}" == --coverage-comparison ]]; then
     CUDA_VERSION="${RAPIDS_CUDA_VERSION%.*}"

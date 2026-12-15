@@ -1448,6 +1448,29 @@ TYPED_TEST(OrcChunkedWriterNumericTypeTest, UnalignedSize2)
   CUDF_TEST_EXPECT_TABLES_EQUAL(*result.tbl, *expected);
 }
 
+TEST_F(OrcReaderTest, ReadUsesMemoryResources)
+{
+  auto const stream = cudf::test::get_default_stream();
+  cudf::test::strings_column_wrapper strings({"alpha", "beta", "alpha"}, {true, false, true});
+  auto const input = cudf::table_view{{strings}};
+  std::vector<char> buffer;
+  cudf::io::write_orc(
+    cudf::io::orc_writer_options::builder(cudf::io::sink_info{&buffer}, input).build(), stream);
+  auto const options = cudf::io::orc_reader_options::builder(
+                         cudf::io::source_info{cudf::host_span<char const>{buffer}})
+                         .build();
+
+  cudf::test::memory_resource_test_harness harness;
+  cudf::test::expect_api_uses_memory_resources(
+    harness,
+    [&](auto mr) { return cudf::io::read_orc(options, stream, mr); },
+    [](auto const& result) { return result.tbl->alloc_size(); },
+    [&](auto const& result) { CUDF_TEST_EXPECT_TABLES_EQUAL(input, result.tbl->view()); },
+    {cudf::test::output_allocation_expectation::AT_LEAST_LIVE,
+     cudf::test::temporary_allocation_expectation::SOME},
+    stream);
+}
+
 TEST_F(OrcReaderTest, CombinedSkipRowTest)
 {
   SkipRowTest skip_row;
@@ -3482,8 +3505,8 @@ TEST_F(OrcReaderTest, SizeTypeRowsOverflow)
   }
 
   using cudf::test::iterators::no_nulls;
-  constexpr auto num_rows   = 500'000'000l;
-  constexpr auto num_reps   = 5;
+  constexpr auto num_rows   = 50'000'000l;
+  constexpr auto num_reps   = 50;
   constexpr auto total_rows = num_rows * num_reps;
   static_assert(total_rows > std::numeric_limits<cudf::size_type>::max());
 
@@ -3735,10 +3758,11 @@ TEST_F(OrcWriterTest, MultipleBlocksInStripeFooter)
   // blocks. Very slow under racecheck due to thousands of small kernel launches.
   if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Too slow under racecheck"; }
 
-  std::vector<std::string> vals_col(8, "a");
-  str_col col{vals_col.begin(), vals_col.end()};
-  cudf::column_view col_view = col;
-  table_view expected(std::vector<cudf::column_view>{6400, col_view});
+  // Each column adds ~22 bytes to the stripe footer, so 12500 columns exceed the 256KB block size
+  auto sequence = cuda::counting_iterator<int64_t>{0};
+  int64_col col(sequence, sequence + 8);
+  std::vector<cudf::column_view> const columns(12500, col);
+  table_view expected(columns);
 
   std::vector<char> out_buffer;
   cudf::io::orc_writer_options out_opts =
@@ -3750,7 +3774,11 @@ TEST_F(OrcWriterTest, MultipleBlocksInStripeFooter)
     cudf::io::orc_reader_options::builder(cudf::io::source_info{cudf::host_span<std::byte const>{
       reinterpret_cast<std::byte const*>(out_buffer.data()), out_buffer.size()}});
   auto result = cudf::io::read_orc(in_opts);
-  CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
+  // Compare concatenated columns, as column-by-column comparison dominates the runtime
+  auto const result_view = result.tbl->view();
+  std::vector<cudf::column_view> const result_columns(result_view.begin(), result_view.end());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::concatenate(columns), *cudf::concatenate(result_columns));
+  CUDF_TEST_EXPECT_TABLE_PROPERTIES_EQUAL(expected, result_view);
 }
 
 TEST_F(OrcReaderTest, DeviceReadAsyncThrows)

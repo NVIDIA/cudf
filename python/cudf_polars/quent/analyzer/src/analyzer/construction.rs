@@ -14,8 +14,8 @@ use crate::{
     evaluate::{EvaluateBuilder, EvaluateSpan},
     generated::{
         ActorEvent, CudfPolarsEvent, DataChannelEvent, DeviceMemoryEvent, EngineEvent,
-        EvaluateEvent, OperatorEvent, PlanEvent, PortEvent, ProcessorEvent, QueryEvent,
-        QueryGroupEvent, ReservableMemoryEvent, ReservationOccupancyEvent, SpillEvent,
+        EvaluateEvent, MemoryEventDropsEvent, OperatorEvent, PlanEvent, PortEvent, ProcessorEvent,
+        QueryEvent, QueryGroupEvent, ReservableMemoryEvent, ReservationOccupancyEvent, SpillEvent,
         StorageEvent, ThreadPoolEvent, WorkerEvent,
     },
     model::CudfPolarsModelBuilder,
@@ -312,7 +312,11 @@ fn events_for_engine(
                 CudfPolarsEvent::Query(QueryEvent::Initialized { query_group, .. }) => {
                     Some(query_group.target)
                 }
-                CudfPolarsEvent::Plan(PlanEvent::Declared { query, .. }) => Some(query.target),
+                CudfPolarsEvent::Plan(PlanEvent::Declared { query, .. })
+                | CudfPolarsEvent::MemoryEventDrops(MemoryEventDropsEvent::Recorded {
+                    query,
+                    ..
+                }) => Some(query.target),
                 CudfPolarsEvent::Operator(OperatorEvent::Declared { plan, .. }) => {
                     Some(plan.target)
                 }

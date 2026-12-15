@@ -322,6 +322,21 @@ entities:
           source: ref
           target: ref
 
+  MemoryEventDrops:
+    doc: >-
+      Count of reservation and spill events dropped by a worker during query
+      execution because too many events were recorded between collections.
+
+      A nonzero count at query exit means the spill or reservation telemetry
+      is incomplete.
+    events:
+      recorded:
+        attributes:
+          query: { scope-ref: Query }
+          worker: { ref: Worker }
+          dropped_reservation_event_count: u64
+          dropped_spill_event_count: u64
+
 fsms:
   Engine:
     doc: A cudf-polars streaming engine.

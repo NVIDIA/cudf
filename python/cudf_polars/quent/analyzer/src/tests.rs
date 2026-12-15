@@ -22,11 +22,11 @@ use crate::{
     CudfPolarsUiAnalyzer, Viewer,
     generated::{
         ActorEvent, ColumnSchema, CudfPolars, CudfPolarsEvent, DataFrameSchema, EngineEvent,
-        EvaluateEvent, Implementation, JoinFilterPushdownDetails, OperatorEvent, OperatorSchemas,
-        OperatorStatistics, PlanEvent, ProcessorEvent, QueryEvent, QueryGroupEvent,
-        ReservableMemory, ReservableMemoryBounds, ReservableMemoryEvent, ReservableMemoryUsage,
-        ReservationOccupancyEvent, RuntimePrefilterStatistics, SpillEvent, ThreadPoolEvent,
-        WorkerEvent,
+        EvaluateEvent, Implementation, JoinFilterPushdownDetails, MemoryEventDropsEvent,
+        OperatorEvent, OperatorSchemas, OperatorStatistics, PlanEvent, ProcessorEvent, QueryEvent,
+        QueryGroupEvent, ReservableMemory, ReservableMemoryBounds, ReservableMemoryEvent,
+        ReservableMemoryUsage, ReservationOccupancyEvent, RuntimePrefilterStatistics, SpillEvent,
+        ThreadPoolEvent, WorkerEvent,
     },
     reservation::OCCUPANCY_ENTITY_TYPE,
     resource::{EVALUATE_ENTITY_TYPE, PROCESSOR_RESOURCE_TYPE, reservable_memory_resource_type},
@@ -1140,6 +1140,7 @@ impl SpillFixture {
 fn spill_fixture() -> SpillFixture {
     let engine_id = Uuid::now_v7();
     let worker_id = Uuid::now_v7();
+    let other_worker_id = Uuid::now_v7();
     let query_group_id = Uuid::now_v7();
     let query_ids = [Uuid::now_v7(), Uuid::now_v7()];
     let plan_ids = [Uuid::now_v7(), Uuid::now_v7()];
@@ -1172,15 +1173,6 @@ fn spill_fixture() -> SpillFixture {
             }),
         ),
         Event::new(
-            worker_id,
-            2,
-            CudfPolarsEvent::Worker(WorkerEvent::Init {
-                seq: 0,
-                instance_name: "rank-0".to_owned(),
-                engine: EntityRef::new(engine_id, ()),
-            }),
-        ),
-        Event::new(
             query_group_id,
             3,
             CudfPolarsEvent::QueryGroup(QueryGroupEvent::Declared {
@@ -1189,6 +1181,17 @@ fn spill_fixture() -> SpillFixture {
             }),
         ),
     ];
+    for (rank, worker) in [worker_id, other_worker_id].into_iter().enumerate() {
+        events.push(Event::new(
+            worker,
+            2,
+            CudfPolarsEvent::Worker(WorkerEvent::Init {
+                seq: 0,
+                instance_name: format!("rank-{rank}"),
+                engine: EntityRef::new(engine_id, ()),
+            }),
+        ));
+    }
     for (memory_id, memory_type) in [(device_id, "device"), (host_id, "host")] {
         events.push(Event::new(
             memory_id,
@@ -1391,22 +1394,34 @@ fn spill_fixture() -> SpillFixture {
             ),
         ]);
     }
-    events.extend([
-        Event::new(
-            worker_id,
-            31,
-            CudfPolarsEvent::Worker(WorkerEvent::Exit {
-                seq: 1,
-                dropped_reservation_event_count: 0,
-                dropped_spill_event_count: 4,
-            }),
-        ),
-        Event::new(
-            engine_id,
-            32,
-            CudfPolarsEvent::Engine(EngineEvent::Exit { seq: 1 }),
-        ),
-    ]);
+    for (worker, reservation, spill) in [(worker_id, 2, 1), (other_worker_id, 3, 3)] {
+        events.extend([
+            Event::new(
+                Uuid::now_v7(),
+                29,
+                CudfPolarsEvent::MemoryEventDrops(MemoryEventDropsEvent::Recorded {
+                    query: EntityRef::new(query_ids[0], ()),
+                    worker: EntityRef::new(worker, ()),
+                    dropped_reservation_event_count: reservation,
+                    dropped_spill_event_count: spill,
+                }),
+            ),
+            Event::new(
+                worker,
+                31,
+                CudfPolarsEvent::Worker(WorkerEvent::Exit {
+                    seq: 1,
+                    dropped_reservation_event_count: reservation,
+                    dropped_spill_event_count: spill,
+                }),
+            ),
+        ]);
+    }
+    events.push(Event::new(
+        engine_id,
+        32,
+        CudfPolarsEvent::Engine(EngineEvent::Exit { seq: 1 }),
+    ));
     SpillFixture {
         analyzer: CudfPolarsUiAnalyzer::try_new(engine_id, events.into_iter()).unwrap(),
         query_id: query_ids[0],
@@ -1421,7 +1436,7 @@ fn spill_fixture() -> SpillFixture {
 }
 
 #[test]
-fn reports_periodic_spill_bytes_in_query_metadata() {
+fn reports_memory_event_statistics_in_query_metadata() {
     let fixture = spill_fixture();
     let mut queries: Vec<_> = fixture
         .analyzer
@@ -1436,6 +1451,22 @@ fn reports_periodic_spill_bytes_in_query_metadata() {
             "bytes_spilled_by_periodic_checks",
             bytes,
         )));
+    }
+    for (key, total) in [
+        ("dropped_reservation_event_count", 5),
+        ("dropped_spill_event_count", 4),
+    ] {
+        assert!(
+            queries[0]
+                .custom_attributes
+                .contains(&DynamicAttribute::u64(key, total))
+        );
+        assert!(
+            !queries[1]
+                .custom_attributes
+                .iter()
+                .any(|attr| attr.key == key)
+        );
     }
     let bundle = fixture.analyzer.query_bundle(fixture.query_id).unwrap();
     assert_eq!(

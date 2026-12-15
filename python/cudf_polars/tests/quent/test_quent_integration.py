@@ -210,6 +210,16 @@ def test_reservation_recording_and_balances_are_query_scoped(
     ]
     assert exit_event["dropped_reservation_event_count"] == 2
 
+    drops = [
+        e["data"]["MemoryEventDrops"]["Recorded"]
+        for e in _of_type(events, "MemoryEventDrops")
+    ]
+    assert len(drops) == 2
+    assert {event["query"]["target"] for event in drops} == {
+        event["id"] for event in completed
+    }
+    assert all(event["dropped_reservation_event_count"] == 1 for event in drops)
+
 
 def test_quent_records_spills_and_unspills(
     engine_with_quent_context: QuentEngineFactory,

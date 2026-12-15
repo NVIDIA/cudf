@@ -722,8 +722,15 @@ periodic spill thread isn't an Operator, it won't be included in the
 **Operators** view  (though
 *Bytes spilled* will appear, under the operator's owner).
 
-A query-level statistic includes the total bytes induced to spill by the
-periodic spill thread that weren't otherwise attributed to some other cause.
+A query-level statistic includes
+
+- the total bytes induces to spill by the period spill thread that weren't
+  otherwise attributed to another cause
+- the nonzero counts of dropped reservations (summed over workers)
+- the nonzero counts of dropped spill events (summed over workers)
+
+Nonzero reservation / spill event counts indicate that the telemetry is
+incomplete, and you should be careful drawing conclusions from what is present.
 
 ### Implementation Notes
 

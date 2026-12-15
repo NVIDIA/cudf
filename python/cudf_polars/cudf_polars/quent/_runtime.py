@@ -11,6 +11,7 @@ import ipaddress
 import logging
 import socket
 import threading
+import uuid
 from typing import TYPE_CHECKING
 
 from cudf_polars.quent._reservation_deltas import ReservationDeltaIngestor
@@ -18,7 +19,6 @@ from cudf_polars.quent._spill_events import SpillEventIngestor
 from cudf_polars.utils.cleanup import run_cleanup_steps
 
 if TYPE_CHECKING:
-    import uuid
     from collections.abc import Callable, Iterator, Sequence
     from os import PathLike
 
@@ -344,10 +344,26 @@ class QuentWorkerRuntime:
                     "Quent query reservation finalization failed", exc_info=True
                 )
             finally:
-                self._dropped_reservation_event_count += (
-                    reservation_ingestor.dropped_event_count
-                )
-                self._dropped_spill_event_count += spill_ingestor.dropped_event_count
+                reservations = reservation_ingestor.dropped_event_count
+                spills = spill_ingestor.dropped_event_count
+                self._dropped_reservation_event_count += reservations
+                self._dropped_spill_event_count += spills
+                if reservations or spills:
+                    try:
+                        (
+                            self.session.binding_context.memory_event_drops_observer()
+                            .handle(uuid.uuid4())
+                            .recorded(
+                                query=query_id,
+                                worker=self.worker_resources.worker_id,
+                                dropped_reservation_event_count=reservations,
+                                dropped_spill_event_count=spills,
+                            )
+                        )
+                    except Exception:  # pragma: no cover
+                        _logger.warning(
+                            "Failed to record query memory event drops", exc_info=True
+                        )
 
     @contextlib.contextmanager
     def root_actor(

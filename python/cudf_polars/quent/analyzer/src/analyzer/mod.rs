@@ -29,36 +29,20 @@ use crate::{
     actor::ActorSpan,
     evaluate::EvaluateSpan,
     generated::CudfPolarsEvent,
-    model::CudfPolarsModel,
+    model::{CudfPolarsModel, DroppedEventCounts},
     resource::{DeclaredResource, DeclaredResourceGroup},
     spill::SpillSpan,
 };
-
-/// Worker telemetry counters reported as engine attributes when nonzero.
-#[derive(Clone, Copy, Default)]
-struct DroppedEventCounts {
-    reservation: u64,
-    spill: u64,
-}
 
 fn add_dropped_event_counts(
     attributes: &mut Vec<DynamicAttribute>,
     counts: impl Iterator<Item = DroppedEventCounts>,
 ) {
-    let total = counts.fold(DroppedEventCounts::default(), |total, counts| {
-        DroppedEventCounts {
-            reservation: total.reservation.saturating_add(counts.reservation),
-            spill: total.spill.saturating_add(counts.spill),
-        }
+    let total = counts.fold(DroppedEventCounts::default(), |mut total, counts| {
+        total.add(counts);
+        total
     });
-    for (key, count) in [
-        ("dropped_reservation_event_count", total.reservation),
-        ("dropped_spill_event_count", total.spill),
-    ] {
-        if count != 0 {
-            attributes.push(DynamicAttribute::u64(key, count));
-        }
-    }
+    attributes.extend(total.attributes());
 }
 
 /// Query-engine UI adapter for the schema-generated cudf-polars event model.

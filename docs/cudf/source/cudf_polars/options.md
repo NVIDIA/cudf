@@ -59,10 +59,11 @@ value is read from the environment variable if present; otherwise the underlying
 its built-in default. `raise_on_fail` has no environment variable. The environment variables for
 `join_filter_pushdown` and `quent_context` accept a boolean that enables or disables the feature.
 
-`RAPIDSMPF_*` environment variables without a `StreamingOptions` field are passed to rapidsmpf
-unchanged, and fields take precedence over them. As in rapidsmpf, the part of a `RAPIDSMPF_*` name
-after the prefix is case-insensitive. A `RAPIDSMPF_*` variable that the installed
-rapidsmpf does not recognize raises `ValueError`. Set `unknown_rapidsmpf_env_mode`
+Rapidsmpf options without a dedicated `StreamingOptions` field go in the
+`extra_rapidsmpf_options` field, a mapping of option name to value, and are passed to rapidsmpf
+unchanged. Its default holds the `RAPIDSMPF_*` environment variables that no other field reads.
+As in rapidsmpf, the part of a `RAPIDSMPF_*` name after the prefix is case-insensitive. An extra
+option that the installed rapidsmpf does not recognize raises `ValueError`. Set `unknown_rapidsmpf_env_mode`
 (`CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE`) to `"warn"` to forward it with a warning, to
 `"forward"` to forward it without a warning, or to `"drop"` to leave it out.
 

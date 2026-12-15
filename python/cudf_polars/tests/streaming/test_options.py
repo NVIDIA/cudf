@@ -645,23 +645,42 @@ def test_rapidsmpf_env_duplicate_names_raise(
         StreamingOptions()
 
 
-def test_rapidsmpf_env_is_snapshot_at_construction(
+def test_extra_rapidsmpf_options_read_at_construction(
     clean_rapidsmpf_env: pytest.MonkeyPatch,
 ) -> None:
     opts = StreamingOptions()
     clean_rapidsmpf_env.setenv(KNOWN_VAR, "42")
+    assert isinstance(opts.extra_rapidsmpf_options, Unspecified)
     assert opts.to_rapidsmpf_options().get_strings() == {}
 
 
-def test_rapidsmpf_env_snapshot_not_in_dict_or_eq(
+def test_extra_rapidsmpf_options_in_dict_and_eq(
     clean_rapidsmpf_env: pytest.MonkeyPatch,
 ) -> None:
     without_env = StreamingOptions(fallback_mode="silent")
     clean_rapidsmpf_env.setenv(KNOWN_VAR, "42")
     with_env = StreamingOptions(fallback_mode="silent")
-    assert with_env == without_env
-    assert with_env.to_dict() == {"fallback_mode": "silent"}
+    assert with_env.extra_rapidsmpf_options == {"known_without_field": "42"}
+    assert with_env != without_env
+    assert with_env.to_dict() == {
+        "fallback_mode": "silent",
+        "extra_rapidsmpf_options": {"known_without_field": "42"},
+    }
     assert StreamingOptions.from_dict(with_env.to_dict()) == with_env
+
+
+def test_extra_rapidsmpf_options_explicit() -> None:
+    opts = StreamingOptions(
+        extra_rapidsmpf_options={"Known_Without_Field": "42", "log": "DEBUG"},
+        log="TRACE",
+    )
+    assert opts.to_rapidsmpf_options().get_strings() == {
+        "known_without_field": "42",
+        "log": "TRACE",
+    }
+    opts = StreamingOptions(extra_rapidsmpf_options={"not_a_real_option": "x"})
+    with pytest.raises(ValueError, match=UNKNOWN_VAR):
+        opts.to_rapidsmpf_options()
 
 
 @pytest.mark.parametrize(

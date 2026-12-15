@@ -84,7 +84,7 @@ def _opt(
         if env_var:
             if env_var.startswith("RAPIDSMPF_"):
                 key = env_var.removeprefix("RAPIDSMPF_").lower()
-                raw = _read_rapidsmpf_env().get(key, (None, None))[1]
+                raw = _read_rapidsmpf_env().get(key)
             else:
                 raw = os.environ.get(env_var)
             if raw is not None:
@@ -119,7 +119,7 @@ _UnknownRapidsmpfEnvMode = Literal["warn", "forward", "raise", "drop"]
 _UNKNOWN_RAPIDSMPF_ENV_MODES = get_args(_UnknownRapidsmpfEnvMode)
 
 
-def _read_rapidsmpf_env() -> dict[str, tuple[str, str]]:
+def _read_rapidsmpf_env() -> dict[str, str]:
     """
     Read the ``RAPIDSMPF_*`` environment variables.
 
@@ -128,37 +128,51 @@ def _read_rapidsmpf_env() -> dict[str, tuple[str, str]]:
 
     Returns
     -------
-    Mapping of option name to ``(variable name, value)``.
+    Mapping of option name to value.
 
     Raises
     ------
     ValueError
         If two variables map to the same option name.
     """
-    ret: dict[str, tuple[str, str]] = {}
+    ret: dict[str, str] = {}
+    names: dict[str, str] = {}
     for suffix, value in get_environment_variables().items():
         key = suffix.strip().lower()
         name = f"RAPIDSMPF_{suffix}"
         if key in ret:
             raise ValueError(
-                f"{ret[key][0]} and {name} both set the rapidsmpf option {key!r}"
+                f"{names[key]} and {name} both set the rapidsmpf option {key!r}"
             )
-        ret[key] = (name, value)
+        ret[key] = value
+        names[key] = name
     return ret
 
 
+def _read_extra_rapidsmpf_options() -> dict[str, str] | Unspecified:
+    """Read the ``RAPIDSMPF_*`` variables that no other field reads."""
+    field_keys = {
+        f.metadata["env_var"].removeprefix("RAPIDSMPF_").lower()
+        for f in dataclasses.fields(StreamingOptions)
+        if (f.metadata.get("env_var") or "").startswith("RAPIDSMPF_")
+    }
+    extra = {k: v for k, v in _read_rapidsmpf_env().items() if k not in field_keys}
+    return extra or UNSPECIFIED
+
+
 def _forward_rapidsmpf_env(
-    env: Mapping[str, tuple[str, str]],
+    env: Mapping[str, str],
     *,
     mode: str | None = None,
 ) -> dict[str, str]:
     """
-    Return the ``RAPIDSMPF_*`` variables to forward to rapidsmpf.
+    Return the rapidsmpf options to forward to rapidsmpf.
 
     Parameters
     ----------
     env
-        ``RAPIDSMPF_*`` variables, as returned by :func:`_read_rapidsmpf_env`.
+        Mapping of rapidsmpf option name to value, such as the result of
+        :func:`_read_rapidsmpf_env`.
     mode
         The policy for variables whose option name is not in
         ``rapidsmpf.config_defaults.DEFAULTS``. ``None`` reads
@@ -176,10 +190,10 @@ def _forward_rapidsmpf_env(
             f"{_UNKNOWN_RAPIDSMPF_ENV_MODES}, got {mode!r}"
         )
     ret: dict[str, str] = {}
-    for key, (name, value) in env.items():
+    for key, value in env.items():
         if key not in _RAPIDSMPF_DEFAULTS:
             msg = (
-                f"{name} is not a rapidsmpf option known to the "
+                f"RAPIDSMPF_{key.upper()} is not a rapidsmpf option known to the "
                 "installed rapidsmpf. Check the spelling or the rapidsmpf version. "
                 "Set unknown_rapidsmpf_env_mode (env: "
                 f"{_UNKNOWN_RAPIDSMPF_ENV_MODE_VAR}) to change how it is handled."
@@ -330,17 +344,23 @@ class StreamingOptions:
         Env: ``RAPIDSMPF_UCXX_PROGRESS_MODE``.
         Default: ``"thread-blocking"``.
         Category: rapidsmpf.
+    extra_rapidsmpf_options
+        Mapping of rapidsmpf option name to value, for options that have no
+        other field. Option names are case-insensitive. The other fields take
+        precedence over it.
+        Env: ``RAPIDSMPF_*`` variables that no other field reads.
+        Default: no extra options.
+        Category: rapidsmpf.
     unknown_rapidsmpf_env_mode
-        Policy for ``RAPIDSMPF_*`` environment variables that rapidsmpf does
-        not recognize:
+        Policy for ``extra_rapidsmpf_options`` that rapidsmpf does not
+        recognize:
 
         - ``"raise"``: raise :exc:`ValueError`.
         - ``"warn"``: forward them with a warning.
         - ``"forward"``: forward them without a warning.
         - ``"drop"``: leave them out.
 
-        Recognized ``RAPIDSMPF_*`` variables are always forwarded, and fields
-        take precedence over them. This option itself is not forwarded.
+        This option itself is not forwarded.
         Env: ``CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE``.
         Default: ``"raise"``.
         Category: rapidsmpf.
@@ -545,6 +565,10 @@ class StreamingOptions:
     ucxx_progress_mode: (
         Literal["polling", "thread-blocking", "thread-polling"] | Unspecified
     ) = _opt("rapidsmpf", "RAPIDSMPF_UCXX_PROGRESS_MODE")
+    extra_rapidsmpf_options: dict[str, str] | Unspecified = dataclasses.field(
+        default_factory=_read_extra_rapidsmpf_options,
+        metadata={"category": "rapidsmpf", "env_var": None},
+    )
     unknown_rapidsmpf_env_mode: (
         Literal["warn", "forward", "raise", "drop"] | Unspecified
     ) = _opt("rapidsmpf", _UNKNOWN_RAPIDSMPF_ENV_MODE_VAR)
@@ -622,18 +646,6 @@ class StreamingOptions:
         "engine", "CUDF_POLARS__ALLOW_GPU_SHARING", parse_boolean
     )
 
-    def __post_init__(self) -> None:
-        """
-        Snapshot the ``RAPIDSMPF_*`` environment variables.
-
-        The snapshot makes variables without a field read at construction time,
-        like the fields. Otherwise, changing the environment between building
-        the options and building the engine would update unmapped options but
-        not mapped ones. The snapshot is not a field, so :meth:`to_dict`,
-        :meth:`from_dict` and ``__eq__`` ignore it.
-        """
-        self._rapidsmpf_env = _read_rapidsmpf_env()
-
     # ------------------------------------------------------------------
     # Conversion helpers used by the engines
     # ------------------------------------------------------------------
@@ -646,14 +658,12 @@ class StreamingOptions:
         """
         Build a ``rapidsmpf.config.Options`` from the RapidsMPF fields.
 
-        Starts from the ``RAPIDSMPF_*`` environment variables at
-        :class:`StreamingOptions` construction time, and sets the RapidsMPF
-        fields that are not :data:`UNSPECIFIED` on top, so fields take precedence.
+        Starts from ``extra_rapidsmpf_options`` and sets the other RapidsMPF
+        fields that are not :data:`UNSPECIFIED` on top, so they take precedence.
         The rapidsmpf C++ library applies its own built-in default for options
         that are not set.
 
-        ``RAPIDSMPF_*`` variables that rapidsmpf does not recognize are handled
-        by a policy:
+        Extra options that rapidsmpf does not recognize are handled by a policy:
 
         - ``"raise"``: raise :exc:`ValueError`.
         - ``"warn"``: forward them with a warning.
@@ -666,26 +676,26 @@ class StreamingOptions:
             The policy to use. ``None`` uses the ``unknown_rapidsmpf_env_mode``
             field of this :class:`StreamingOptions`.
 
+        Returns
+        -------
+        The rapidsmpf options.
+
         Raises
         ------
         ValueError
-            If the mode is ``"raise"`` and a ``RAPIDSMPF_*`` variable is not
-            recognized by rapidsmpf, or if the mode is not a valid mode.
+            If the mode is ``"raise"`` and an extra option is not recognized
+            by rapidsmpf, or if the mode is not a valid mode.
         """
         fields = _category_opts(self, "rapidsmpf")
         field_mode = fields.pop("unknown_rapidsmpf_env_mode", "raise")
-        # Variables that a field reads belong to that field, so an explicit
-        # UNSPECIFIED keeps them out.
-        field_keys = {
-            f.metadata["env_var"].removeprefix("RAPIDSMPF_").lower()
-            for f in dataclasses.fields(self)
-            if (f.metadata.get("env_var") or "").startswith("RAPIDSMPF_")
-        }
-        env = _forward_rapidsmpf_env(
-            {k: v for k, v in self._rapidsmpf_env.items() if k not in field_keys},
+        extra = _forward_rapidsmpf_env(
+            {
+                k.strip().lower(): str(v)
+                for k, v in fields.pop("extra_rapidsmpf_options", {}).items()
+            },
             mode=unknown_rapidsmpf_env_mode or field_mode,
         )
-        return Options(env | {k: str(v) for k, v in fields.items()})
+        return Options(extra | {k: str(v) for k, v in fields.items()})
 
     def to_executor_options(self) -> dict[str, Any]:
         """

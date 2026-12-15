@@ -398,10 +398,13 @@ class _FrameIndexer:
             if cudf.get_option("mode.pandas_compatible") and isinstance(
                 col.dtype, np.dtype
             ):
-                if not selected and col.dtype.kind == "b":
-                    raise MixedTypeError(
-                        "Boolean values with NaN require object storage"
-                    )
+                if (
+                    not selected
+                    and col.dtype.kind == "b"
+                    and not col.null_count
+                    and self._cast_warnings is not None
+                ):
+                    self._cast_warnings.append((col.dtype, np.dtype("object")))
                 if (
                     selected
                     and items[name] is pd.NA

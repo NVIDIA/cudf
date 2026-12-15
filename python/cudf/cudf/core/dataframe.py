@@ -400,7 +400,6 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                 new_ser = new_ser._align_to_index(
                     self._frame.index, how="right"
                 )
-            self._check_new_boolean_column(new_ser)
 
             if len(self._frame) == 0:
                 self._frame.index = (
@@ -685,27 +684,12 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
         series.iloc[positions] = (
             value_col if isinstance(dtype, IntervalDtype) else value
         )
-        self._check_new_boolean_column(series)
         if not len(data):
             data.label_dtype = frame._data.to_pandas_index.insert(
                 0, name
             ).dtype
         data.insert(name, series._column)
         frame._data, frame._index = data, index
-
-    @staticmethod
-    def _check_new_boolean_column(series):
-        if (
-            PANDAS_GE_31
-            and get_option("mode.pandas_compatible")
-            and series.dtype == np.dtype("bool")
-            and series._column.has_nulls()
-        ):
-            # pandas stores unassigned rows as object NaNs. A nullable
-            # boolean column would expose them as None in cudf.pandas.
-            raise NotImplementedError(
-                "Partial boolean column expansion with object NaN is not supported"
-            )
 
 
 class _DataFrameAtIndexer(_DataFrameLocIndexer):
@@ -1662,6 +1646,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         result_dict = dict(self._dtypes)
         if cudf.get_option("mode.pandas_compatible"):
             for key, value in result_dict.items():
+                if value == np.dtype("bool") and self._data[key].null_count:
+                    result_dict[key] = np.dtype("object")
                 if isinstance(
                     value,
                     (

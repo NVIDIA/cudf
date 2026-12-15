@@ -10,6 +10,7 @@ import operator
 import os
 import pickle
 
+import numpy as np
 import pandas as pd
 
 # cuGraph third party integration test, test_cugraph_from_pandas_adjacency,
@@ -367,6 +368,12 @@ if ipython_shell:
 
 def _Series_dtype(self):
     dtype = self._fsproxy_wrapped.dtype
+    if (
+        dtype == np.dtype("bool")
+        and self._fsproxy_state is _State.FAST
+        and self._fsproxy_wrapped._column.null_count
+    ):
+        return np.dtype("object")
     if isinstance(
         dtype,
         (

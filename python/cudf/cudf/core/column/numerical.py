@@ -101,8 +101,14 @@ class NumericalColumn(NumericalBaseColumn):
 
     @property
     def _PANDAS_NA_VALUE(self) -> ScalarLike:
-        """Float columns return np.nan as NA value in pandas compatibility mode."""
-        if self.dtype.kind == "f" and isinstance(self.dtype, np.dtype):
+        """NumPy floats and expanded pandas booleans use NaN for missing values."""
+        if isinstance(self.dtype, np.dtype) and (
+            self.dtype.kind == "f"
+            or (
+                self.dtype.kind == "b"
+                and cudf.get_option("mode.pandas_compatible")
+            )
+        ):
             return np.nan
         return super()._PANDAS_NA_VALUE
 
@@ -256,6 +262,8 @@ class NumericalColumn(NumericalBaseColumn):
 
     def element_indexing(self, index: int) -> ScalarLike | None:
         result = super().element_indexing(index)
+        if result is np.nan and self.dtype.kind == "b":
+            return result
         if isinstance(result, (int, float, bool)):
             return self.dtype.type(result)
         return result

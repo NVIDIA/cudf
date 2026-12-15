@@ -100,12 +100,22 @@ def test_loc_row_expansion_backing_for_temporal_missing_value(dtype, missing):
     not PANDAS_GE_31,
     reason="pandas 3.1 supports partial boolean column expansion",
 )
-def test_loc_partial_boolean_expansion_keeps_object_nan():
+@pytest.mark.parametrize(
+    "rows,values", [(0, True), ([0, 1, 2], [True, False, True])]
+)
+def test_loc_partial_boolean_expansion_keeps_object_nan(
+    monkeypatch, rows, values
+):
     expected = pd.DataFrame(index=range(4))
     actual = xpd.DataFrame(index=range(4))
-    expected.loc[[0, 1, 2], "data"] = [True, False, True]
-    actual.loc[[0, 1, 2], "data"] = [True, False, True]
-    assert isinstance(actual._fsproxy_wrapped, pd.DataFrame)
+    expected.loc[rows, "data"] = values
+    with monkeypatch.context() as m:
+        m.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual.loc[rows, "data"] = values
+        assert isinstance(actual._fsproxy_wrapped, cudf.DataFrame)
+        assert np.isnan(actual["data"].iloc[3])
+    assert actual["data"].dtype == expected["data"].dtype
+    assert actual.dtypes.iloc[0] == expected.dtypes.iloc[0]
     result = actual._fsproxy_slow
     assert_eq(expected, result)
     assert result["data"].iloc[3] is np.nan
@@ -213,6 +223,8 @@ def test_loc_object_expansion(case):
 
     expected, reference = expand(pd)
     actual, caught = expand(xpd)
+    if case == "bool":
+        assert isinstance(actual._fsproxy_wrapped, cudf.DataFrame)
     assert caught == reference
     result = actual._fsproxy_slow
     assert_eq(result, expected)
@@ -254,3 +266,15 @@ def test_loc_new_interval_column_keeps_gpu(monkeypatch):
         m.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
         actual.loc[0, "span"] = pd.Interval(0, 1)
     assert_eq(actual._fsproxy_slow, expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+def test_loc_unassigned_boolean_warning_as_error(monkeypatch):
+    frame = xpd.DataFrame({"flag": [True], "a": [1]})
+    with warnings.catch_warnings(), monkeypatch.context() as m:
+        m.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        warnings.simplefilter("error", pd.errors.Pandas4Warning)
+        with pytest.raises(
+            pd.errors.Pandas4Warning, match="incompatible dtype"
+        ):
+            frame.loc[1, "a"] = 2

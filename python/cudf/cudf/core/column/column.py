@@ -1190,6 +1190,14 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             # xref https://github.com/NVIDIA/cudf/issues/21120
             # TODO: Revisit using pa_array.to_pandas() once pandas 3.0 is supported
             np_array = pa_array.to_numpy(zero_copy_only=False, writable=True)
+            if (
+                self.dtype == np.dtype("bool")
+                and pa_array.null_count
+                and self._PANDAS_NA_VALUE is np.nan
+            ):
+                # Arrow uses None for null booleans. pandas expansion uses
+                # object NaN while cuDF retains the boolean mask on device.
+                np_array[pd.isna(np_array)] = np.nan
             return pd.Index(
                 np_array,
                 dtype=np_array.dtype,

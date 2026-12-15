@@ -50,6 +50,8 @@ def test_pyarrow_empty_columns_preserve_nullable_index(
     )
     frame = cudf.DataFrame(index=rows)
     path = tmp_path / "output"
+    if not dataset:
+        path.touch()
     options = {"basename_template": "part-{i}.parquet"} if dataset else {}
     with cudf.option_context("mode.pandas_compatible", True):
         frame.to_parquet(path, engine="pyarrow", **options)
@@ -60,6 +62,7 @@ def test_pyarrow_empty_columns_preserve_nullable_index(
 
 def test_pyarrow_empty_columns_shared_schema_writes_file(tmp_path):
     path = tmp_path / "empty.parquet"
+    path.touch()
     frame = pd.DataFrame(index=pd.RangeIndex(3, name="row"))
     metadata = []
     with cudf.option_context("mode.pandas_compatible", True):
@@ -104,6 +107,8 @@ def test_pyarrow_index_only_subtree_filesystem_uri(
     child = tmp_path / "output"
     if existing_directory:
         child.mkdir()
+    else:
+        child.touch()
     expected = pd.DataFrame(index=pd.Index([3, 8], name="label"))
     with cudf.option_context("mode.pandas_compatible", True):
         cudf.from_pandas(expected).to_parquet(
@@ -358,3 +363,188 @@ def test_partition_replacement_uses_target_schema(tmp_path, field):
         else "overwrite_or_ignore",
     )
     assert pq.ParquetFile(old).read()["v"].to_pylist() == [2]
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("name", ["café", r"a\b"])
+def test_index_only_default_append_and_projection(tmp_path, compatible, name):
+    path = tmp_path / "dataset"
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        for i in (10, 11):
+            frame = cudf.DataFrame(index=cudf.RangeIndex(i, i + 1, name=name))
+            frame.to_parquet(path, engine="pyarrow")
+        result = cudf.read_parquet(path, columns=[])
+    assert result.index.name == name
+    assert sorted(result.index.to_arrow().to_pylist()) == [10, 11]
+
+
+@pytest.mark.parametrize("dataset", [False, True])
+@pytest.mark.parametrize("kind", ["float", "timestamp", "struct"])
+def test_index_only_preserves_arrow_values(tmp_path, dataset, kind):
+    if kind == "float":
+        index = cudf.Index([float("nan"), None, 10.0], nan_as_null=False)
+    elif kind == "timestamp":
+        index = (
+            cudf.DatetimeIndex(["2025-11-02 05:30", "2025-11-02 06:30"])
+            .tz_localize("UTC")
+            .tz_convert("America/New_York")
+        )
+        _ = index.hour  # Cache the repeated local wall time.
+    else:
+        index = cudf.Index([{"k": 1}], dtype=cudf.StructDtype({"k": "int8"}))
+    frame = cudf.DataFrame(index=index)
+    expected = frame.to_arrow(preserve_index=True)
+    path = tmp_path if dataset else tmp_path / "existing.parquet"
+    pq.write_table(expected, path / "a.parquet" if dataset else path)
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame.to_parquet(path, engine="pyarrow")
+    written = (
+        next(p for p in path.iterdir() if p.name != "a.parquet")
+        if dataset
+        else path
+    )
+    actual = pq.read_table(written).column(0)
+    assert actual.type == expected.column(0).type
+    if kind == "float":
+        assert actual.is_null().to_pylist() == [False, True, False]
+        assert actual.is_nan().to_pylist() == [True, None, False]
+    else:
+        assert actual.equals(expected.column(0))
+    assert len(cudf.read_parquet(path)) == len(index) * (2 if dataset else 1)
+
+
+def test_index_only_file_native_schema(tmp_path):
+    path = tmp_path / "existing.parquet"
+    path.touch()
+    frame = cudf.DataFrame(index=cudf.Index([2, 4]))
+    schema = frame.to_arrow(preserve_index=True).schema
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame.to_parquet(path, engine="pyarrow", schema=schema)
+    pd.testing.assert_frame_equal(
+        pq.read_table(path).to_pandas(), frame.to_pandas()
+    )
+
+
+def test_index_only_failed_timestamp_conversion_preserves_file(tmp_path):
+    path = tmp_path / "existing.parquet"
+    pq.write_table(pa.table({"a": [1]}), path)
+    before = path.read_bytes()
+    index = cudf.DatetimeIndex(["2023-01-01 00:00:00.000001"])
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(pa.ArrowInvalid),
+    ):
+        cudf.DataFrame(index=index).to_parquet(
+            path, engine="pyarrow", coerce_timestamps="ms"
+        )
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("dtype", [None, pa.int8(), pa.decimal128(20, 0)])
+def test_incompatible_physical_index_type(tmp_path, dtype):
+    frame = cudf.DataFrame(index=cudf.RangeIndex(2, name="row"))
+    old = tmp_path / "old.parquet"
+    frame.to_pandas().to_parquet(old, index=True)
+    schema = None
+    if dtype is None:
+        frame = cudf.DataFrame(
+            index=cudf.Index([3, 4], dtype="int8", name="row")
+        )
+    else:
+        schema = pa.schema([("row", dtype)])
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(ValueError, match="index type"),
+    ):
+        frame.to_parquet(tmp_path, engine="pyarrow", schema=schema)
+    assert list(tmp_path.iterdir()) == [old]
+
+
+@pytest.mark.parametrize("data", [{}, {"v": [1]}])
+def test_explicit_schema_keeps_index_metadata(tmp_path, data):
+    first = pd.DataFrame(data, index=pd.RangeIndex(10, 11, name="row"))
+    first.to_parquet(tmp_path / "z-0.parquet", index=True)
+    second = pd.DataFrame(data, index=pd.RangeIndex(11, 12, name="row"))
+    schema = pa.Table.from_pandas(
+        second.reset_index()[[*data, "row"]], preserve_index=False
+    ).schema
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(second).to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            basename_template="a-{i}.parquet",
+            schema=schema,
+        )
+    pd.testing.assert_frame_equal(
+        pd.read_parquet(tmp_path).sort_index(), pd.concat([first, second])
+    )
+
+
+@pytest.mark.parametrize("partitioned", [False, True])
+@pytest.mark.parametrize("unreadable", [True, False])
+def test_index_only_overwrite_ignores_replaced_footer(
+    tmp_path, partitioned, unreadable
+):
+    folder = tmp_path / "part=7" if partitioned else tmp_path
+    folder.mkdir(exist_ok=True)
+    old = folder / "part-0.parquet"
+    if unreadable:
+        old.write_bytes(b"invalid footer")
+    else:
+        pd.DataFrame({"v": [1]}).to_parquet(old)
+    if partitioned:
+        index = cudf.MultiIndex.from_arrays([[7], [3]], names=["part", "row"])
+    else:
+        index = cudf.RangeIndex(3, 4, name="row")
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.DataFrame(index=index).to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            partition_cols=["part"] if partitioned else None,
+            existing_data_behavior="delete_matching"
+            if partitioned
+            else "overwrite_or_ignore",
+            basename_template="part-{i}.parquet",
+        )
+    assert pq.ParquetFile(old).read().column(0).to_pylist() == [3]
+
+
+def test_index_only_replacement_checks_surviving_partition(tmp_path):
+    for part in (7, 8):
+        folder = tmp_path / f"part={part}"
+        folder.mkdir()
+        pd.DataFrame({"v": [1]}).to_parquet(folder / "part-0.parquet")
+    index = cudf.MultiIndex.from_arrays([[7], [3]], names=["part", "row"])
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(ValueError, match="metadata-only RangeIndex"),
+    ):
+        cudf.DataFrame(index=index).to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            partition_cols=["part"],
+            existing_data_behavior="delete_matching",
+        )
+    assert pq.read_table(tmp_path)["v"].to_pylist() == [1, 1]
+
+
+def test_index_only_rejects_hidden_partition(tmp_path):
+    index = cudf.MultiIndex.from_arrays([[7], [3]], names=[None, "row"])
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(ValueError, match="hidden partition"),
+    ):
+        cudf.DataFrame(index=index).to_parquet(
+            tmp_path, engine="pyarrow", partition_cols=["__index_level_0__"]
+        )
+    assert not list(tmp_path.iterdir())
+
+
+def test_index_only_append_checks_encoded_timestamp_unit(tmp_path):
+    index = cudf.DatetimeIndex(["2023-01-01 00:00:00.001000"], name="row")
+    frame = cudf.DataFrame(index=index)
+    frame.to_parquet(tmp_path, engine="pyarrow", coerce_timestamps="ms")
+    frame.to_parquet(tmp_path, engine="pyarrow", coerce_timestamps="ms")
+    with pytest.raises(ValueError, match="index type"):
+        frame.to_parquet(tmp_path, engine="pyarrow", coerce_timestamps="us")
+    assert len(cudf.read_parquet(tmp_path)) == 2

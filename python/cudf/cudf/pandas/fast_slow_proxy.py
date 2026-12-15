@@ -1624,6 +1624,8 @@ def _fast_slow_function_call(
                             "Pandas debugging mode failed. "
                             f"The exception was {e}."
                         )
+    except cudf.errors._UnsafeWriteError:
+        raise
     except Exception as err:
         if type(err) is cudf.errors.MixedTypeError:
             block_transfer_to_fast = True

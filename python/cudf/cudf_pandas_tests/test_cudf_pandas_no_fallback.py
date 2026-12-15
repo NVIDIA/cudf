@@ -190,3 +190,40 @@ def test_no_fallback_in_named_agg(dataframe):
         min_b=pd.NamedAgg(column="b", aggfunc="min"),
         max_c=pd.NamedAgg(column="c", aggfunc="max"),
     )
+
+
+def test_partition_validation_prevents_fallback(tmp_path, monkeypatch):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK")
+    old = tmp_path / "row=7" / "part-0.parquet"
+    old.parent.mkdir()
+    pq.write_table(pa.table({"value": [1]}), old)
+    before = old.read_bytes()
+    frame = pd.DataFrame(index=pd.Index([7], name="row"))
+    with pytest.raises(ValueError, match="at least one non-partition field"):
+        frame.to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            partition_cols=["row"],
+            basename_template="part-{i}.parquet",
+            existing_data_behavior="delete_matching",
+        )
+    assert old.read_bytes() == before
+
+
+def test_timestamp_conversion_prevents_fallback(tmp_path, monkeypatch):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK")
+    old = tmp_path / "existing.parquet"
+    pq.write_table(pa.table({"value": [1]}), old)
+    before = old.read_bytes()
+    frame = pd.DataFrame(
+        index=pd.DatetimeIndex(["2023-01-01 00:00:00.000001"])
+    )
+    with pytest.raises(pa.ArrowInvalid):
+        frame.to_parquet(old, engine="pyarrow", coerce_timestamps="ms")
+    assert old.read_bytes() == before

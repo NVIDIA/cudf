@@ -556,9 +556,13 @@ def test_pyarrow_index_only_native_s3_dataset(
     def unexpected_fsspec(*args, **kwargs):
         pytest.fail("Native S3 writes should use the Arrow filesystem")
 
-    monkeypatch.setattr("fsspec.core.get_fs_token_paths", unexpected_fsspec)
+    monkeypatch.setattr("fsspec.core.url_to_fs", unexpected_fsspec)
     with cudf.option_context("mode.pandas_compatible", True):
         cudf.from_pandas(frame).to_parquet(uri, engine="pyarrow")
+        with pytest.raises(ValueError, match="storage_options"):
+            cudf.from_pandas(frame).to_parquet(
+                uri, engine="pyarrow", storage_options={"anon": False}
+            )
     pd.testing.assert_frame_equal(
         pq.read_table(path, filesystem=filesystem).to_pandas(), frame
     )

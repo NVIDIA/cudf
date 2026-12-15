@@ -281,10 +281,11 @@ partition_cols : list, optional, default None
     Columns are partitioned in the order they are given.
     For remote filesystems, partition files are built in host memory and
     uploaded concurrently.
-    In pandas-compatible mode, a PyArrow write with no data columns
-    writes a single file unless the path is a directory or dataset options
-    are specified. Index-only datasets need at least one physical index
-    field outside the partition keys to preserve their row count.
+    With no data columns, PyArrow writes nonempty frames to a dataset
+    at a new path so subsequent writes append. It writes a single file
+    for buffers, existing files and empty frames at new paths unless
+    dataset options are specified. At least one physical index field
+    must remain outside the partition keys to preserve the row count.
 partition_file_name : str, optional, default None
     File name to use for partitioned datasets. Different partitions
     will be written to different directories, but all files will

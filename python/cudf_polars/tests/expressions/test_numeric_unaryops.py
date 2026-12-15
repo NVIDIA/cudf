@@ -11,6 +11,10 @@ import pytest
 import polars as pl
 from polars.testing import assert_frame_equal
 
+import pylibcudf as plc
+
+from cudf_polars.containers import DataType
+from cudf_polars.dsl import expr
 from cudf_polars.testing.asserts import (
     assert_gpu_result_equal,
     assert_ir_translation_raises,
@@ -175,6 +179,72 @@ def test_null_count(engine: pl.GPUEngine):
         pl.col("baz").is_null().sum(),
     )
     assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "start, stop, step, dtype",
+    [
+        (2, 9, 3, pl.Int32),
+        (5, 0, -2, pl.UInt8),
+        (-128, 127, 130, pl.Int8),
+        (-5, 5, -1, pl.Int64),
+        (0, pl.len(), 1, pl.Int64),
+        (-1, pl.len(), 2, pl.Int16),
+    ],
+)
+@pytest.mark.parametrize("n", [0, 7])
+def test_int_range(engine, start, stop, step, dtype, n):
+    q = pl.LazyFrame({"a": range(n)}).select(
+        pl.int_range(start, stop, step, dtype=dtype)
+    )
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "range_expr, error",
+    [
+        (pl.int_range(0, pl.col("a").max()), NotImplementedError),
+        (pl.int_range(0, 2, step=0), pl.exceptions.InvalidOperationError),
+        (pl.int_range(pl.lit(None, dtype=pl.Int64), 2), pl.exceptions.ComputeError),
+    ],
+)
+def test_int_range_invalid_bounds(in_memory_engine, range_expr, error):
+    q = pl.LazyFrame({"a": [1, 3]}).select(range_expr)
+    assert_ir_translation_raises(q, in_memory_engine, error)
+
+
+def test_int_range_grouped_bounds(in_memory_engine):
+    q = pl.LazyFrame({"g": [1, 1]}).group_by("g").agg(pl.int_range(0, pl.len()))
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
+@pytest.mark.parametrize(
+    "dtype, start, message",
+    [
+        (pl.Float32(), 0, "int_range with dtype"),
+        (pl.Int64(), 0.5, "int_range requires integer bounds"),
+    ],
+)
+def test_int_range_rejects_invalid_ir(dtype, start, message):
+    dtype = DataType(dtype)
+    with pytest.raises(NotImplementedError, match=message):
+        expr.IntRange(dtype, 1, expr.Literal(dtype, start), expr.Literal(dtype, 2))
+
+
+def test_int_range_out_of_bounds_length(in_memory_engine):
+    q = pl.LazyFrame({"a": range(129)}).select(
+        pl.int_range(0, pl.len().cast(pl.Int8, strict=False))
+    )
+    with pytest.raises(pl.exceptions.ComputeError, match="invalid null input"):
+        q.collect(engine=in_memory_engine)
+
+
+def test_int_range_column_size_limit(in_memory_engine, monkeypatch):
+    # Use a reduced size type to exercise the guard with a small allocation.
+    monkeypatch.setattr(plc.types, "SIZE_TYPE", plc.DataType(plc.TypeId.INT8))
+    q = pl.LazyFrame().select(pl.int_range(0, 128))
+    with pytest.raises(NotImplementedError, match="int_range exceeds the libcudf"):
+        q.collect(engine=in_memory_engine)
 
 
 @pytest.mark.parametrize("method", ["ordinal", "dense", "min", "max", "average"])

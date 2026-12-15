@@ -249,12 +249,12 @@ def _layout(info: Any) -> tuple[list[str], list[int], list[int], list[int]]:
             opts.set_column_names(columns)
         return opts
 
+    metadata = plc.io.experimental.HybridScanMetadata.from_parquet_metadata(
+        file_metadata
+    )
+
     def reader(opts: Any) -> Any:
-        return plc.io.experimental.HybridScanReader.from_metadata(
-            plc.io.experimental.HybridScanMetadata.from_parquet_metadata(
-                file_metadata, opts
-            )
-        )
+        return plc.io.experimental.HybridScanReader.from_metadata(metadata, opts)
 
     base = options(None)
     row_groups = reader(base).all_row_groups(base)

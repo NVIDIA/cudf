@@ -214,9 +214,9 @@ class ReservationDeltaIngestor:
 
     def close(self) -> None:
         """End any remaining occupancy traces at query exit."""
-        if self._handles:  # pragma: no cover
-            import cudf_polars_quent
+        import cudf_polars_quent
 
+        if self._handles:  # pragma: no cover
             logger.warning(
                 "Reservation telemetry ended with %d nonzero balances "
                 "(%d recording events dropped)",

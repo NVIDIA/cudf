@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pylibcudf.typing import CudaStreamLike
-from pylibcudf.libcudf.utilities.memory_resource cimport to_device_resource_ref
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 from rmm.pylibrmm.stream cimport Stream
 
@@ -67,7 +66,7 @@ cpdef Column to_timestamps(
             timestamp_type.c_obj,
             c_format,
             _cs,
-            to_device_resource_ref(mr.get_mr())
+            mr.get_mr()
         )
 
     return Column.from_libcudf(move(c_result), _stream, mr)
@@ -117,7 +116,7 @@ cpdef Column from_timestamps(
             c_format,
             c_input_strings_names,
             _cs,
-            to_device_resource_ref(mr.get_mr())
+            mr.get_mr()
         )
 
     return Column.from_libcudf(move(c_result), _stream, mr)
@@ -161,7 +160,7 @@ cpdef Column is_timestamp(
             c_input,
             c_format,
             _cs,
-            to_device_resource_ref(mr.get_mr())
+            mr.get_mr()
         )
 
     return Column.from_libcudf(move(c_result), _stream, mr)

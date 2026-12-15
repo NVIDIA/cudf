@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pylibcudf.typing import CudaStreamLike
-from pylibcudf.libcudf.utilities.memory_resource cimport to_device_resource_ref
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 from rmm.pylibrmm.stream cimport Stream
 from cuda.bindings.cyruntime cimport cudaStream_t
@@ -67,7 +66,7 @@ cpdef Column replace_tokens(
     mr = _get_memory_resource(mr)
     if delimiter is None:
         delimiter = Scalar.from_libcudf(
-            cpp_make_string_scalar("".encode(), _stream.view().get(), to_device_resource_ref(mr.get_mr()))
+            cpp_make_string_scalar("".encode(), _stream.view().get(), mr.get_mr())
         )
     cdef column_view c_input = input.view()
     cdef column_view c_targets = targets.view()
@@ -79,7 +78,7 @@ cpdef Column replace_tokens(
             c_replacements,
             dereference(<const string_scalar*>delimiter.get()),
             _cs,
-            to_device_resource_ref(mr.get_mr())
+            mr.get_mr()
         )
     return Column.from_libcudf(move(c_result), _stream, mr)
 
@@ -123,11 +122,11 @@ cpdef Column filter_tokens(
     mr = _get_memory_resource(mr)
     if delimiter is None:
         delimiter = Scalar.from_libcudf(
-            cpp_make_string_scalar("".encode(), _stream.view().get(), to_device_resource_ref(mr.get_mr()))
+            cpp_make_string_scalar("".encode(), _stream.view().get(), mr.get_mr())
         )
     if replacement is None:
         replacement = Scalar.from_libcudf(
-            cpp_make_string_scalar("".encode(), _stream.view().get(), to_device_resource_ref(mr.get_mr()))
+            cpp_make_string_scalar("".encode(), _stream.view().get(), mr.get_mr())
         )
 
     cdef column_view c_input = input.view()
@@ -138,7 +137,7 @@ cpdef Column filter_tokens(
             dereference(<const string_scalar*>replacement.get()),
             dereference(<const string_scalar*>delimiter.get()),
             _cs,
-            to_device_resource_ref(mr.get_mr())
+            mr.get_mr()
         )
 
     return Column.from_libcudf(move(c_result), _stream, mr)

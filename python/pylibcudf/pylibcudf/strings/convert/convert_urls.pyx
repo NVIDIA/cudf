@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from pylibcudf.typing import CudaStreamLike
 
-from pylibcudf.libcudf.utilities.memory_resource cimport to_device_resource_ref
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 from rmm.pylibrmm.stream cimport Stream
 from cuda.bindings.cyruntime cimport cudaStream_t
@@ -46,7 +45,7 @@ cpdef Column url_encode(Column input, object stream: CudaStreamLike | None = Non
     cdef column_view c_input = input.view()
     with nogil:
         c_result = cpp_convert_urls.url_encode(
-            c_input, _cs, to_device_resource_ref(mr.get_mr())
+            c_input, _cs, mr.get_mr()
         )
 
     return Column.from_libcudf(move(c_result), _stream, mr)
@@ -79,7 +78,7 @@ cpdef Column url_decode(Column input, object stream: CudaStreamLike | None = Non
     cdef column_view c_input = input.view()
     with nogil:
         c_result = cpp_convert_urls.url_decode(
-            c_input, _cs, to_device_resource_ref(mr.get_mr())
+            c_input, _cs, mr.get_mr()
         )
 
     return Column.from_libcudf(move(c_result), _stream, mr)

@@ -15,7 +15,6 @@ from pylibcudf.libcudf.table.table_view cimport table_view
 from pylibcudf.libcudf.partitioning import partition_order as PartitionOrder  # no-cython-lint
 
 from rmm.pylibrmm.stream cimport Stream
-from pylibcudf.libcudf.utilities.memory_resource cimport to_device_resource_ref
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 
 from .column cimport Column
@@ -91,7 +90,7 @@ cpdef tuple[Table, list] hash_partition(
                 hash_function,
                 seed,
                 _cs,
-                to_device_resource_ref(mr.get_mr())
+                mr.get_mr()
             )
     else:
         columns_to_hash = keys
@@ -103,7 +102,7 @@ cpdef tuple[Table, list] hash_partition(
                 hash_function,
                 seed,
                 _cs,
-                to_device_resource_ref(mr.get_mr())
+                mr.get_mr()
             )
     return Table.from_libcudf(move(c_result.first), _stream, mr), list(c_result.second)
 
@@ -160,7 +159,7 @@ cpdef tuple[Column, list] hash_partition_indices(
             hash_function,
             seed,
             _cs,
-            to_device_resource_ref(mr.get_mr())
+            mr.get_mr()
         )
     return (
         Column.from_libcudf(move(c_result.first), _stream, mr),
@@ -215,7 +214,7 @@ cpdef tuple[Table, list] partition(
             c_partition_map,
             c_num_partitions,
             _cs,
-            to_device_resource_ref(mr.get_mr())
+            mr.get_mr()
         )
 
     return Table.from_libcudf(move(c_result.first), _stream, mr), list(c_result.second)
@@ -267,7 +266,7 @@ cpdef tuple[Table, list] round_robin_partition(
             c_num_partitions,
             c_start_partition,
             _cs,
-            to_device_resource_ref(mr.get_mr())
+            mr.get_mr()
         )
 
     return Table.from_libcudf(move(c_result.first), _stream, mr), list(c_result.second)

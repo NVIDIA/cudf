@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pylibcudf.typing import CudaStreamLike
-from pylibcudf.libcudf.utilities.memory_resource cimport to_device_resource_ref
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 from rmm.pylibrmm.stream cimport Stream
 from cuda.bindings.cyruntime cimport cudaStream_t
@@ -80,7 +79,7 @@ cpdef Column minhash(
             c_b,
             width,
             _cs,
-            to_device_resource_ref(mr.get_mr())
+            mr.get_mr()
         )
 
     return Column.from_libcudf(move(c_result), _stream, mr)
@@ -136,7 +135,7 @@ cpdef Column minhash64(
             c_b,
             width,
             _cs,
-            to_device_resource_ref(mr.get_mr())
+            mr.get_mr()
         )
 
     return Column.from_libcudf(move(c_result), _stream, mr)
@@ -193,7 +192,7 @@ cpdef Column minhash_ngrams(
             c_a,
             c_b,
             _cs,
-            to_device_resource_ref(mr.get_mr())
+            mr.get_mr()
         )
 
     return Column.from_libcudf(move(c_result), _stream, mr)
@@ -250,7 +249,7 @@ cpdef Column minhash64_ngrams(
             c_a,
             c_b,
             _cs,
-            to_device_resource_ref(mr.get_mr())
+            mr.get_mr()
         )
 
     return Column.from_libcudf(move(c_result), _stream, mr)

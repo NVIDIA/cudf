@@ -26,7 +26,6 @@ from pylibcudf.libcudf.scalar.scalar cimport scalar
 from pylibcudf.libcudf.types cimport nan_policy, null_policy, size_type
 from rmm.librmm.memory_resource cimport any_device_resource
 from rmm.pylibrmm.stream cimport Stream
-from pylibcudf.libcudf.utilities.memory_resource cimport to_device_resource_ref
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 
 from .aggregation cimport Aggregation
@@ -110,7 +109,7 @@ cpdef Scalar reduce(
             data_type.c_obj,
             c_init,
             _cs,
-            to_device_resource_ref(mr.get_mr())
+            mr.get_mr()
         )
     return Scalar.from_libcudf(move(result))
 
@@ -159,7 +158,7 @@ cpdef Column scan(
             inclusive,
             null_policy.EXCLUDE,
             _cs,
-            to_device_resource_ref(mr.get_mr())
+            mr.get_mr()
         )
     return Column.from_libcudf(move(result), _stream, mr)
 
@@ -198,7 +197,7 @@ cpdef tuple[Scalar, Scalar] minmax(
 
     cdef column_view c_col = col.view()
     with nogil:
-        result = cpp_minmax(c_col, _cs, to_device_resource_ref(mr.get_mr()))
+        result = cpp_minmax(c_col, _cs, mr.get_mr())
 
     min_scalar = Scalar.from_libcudf(move(result.first))
     max_scalar = Scalar.from_libcudf(move(result.second))

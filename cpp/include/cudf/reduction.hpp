@@ -42,7 +42,7 @@ enum class scan_type : bool { INCLUSIVE, EXCLUSIVE };
  * is unspecified; the boolean flag is the source of truth.
  *
  * Only `min` and `max` ops are supported for reduction of non-arithmetic
- * types (e.g. timestamp or string).
+ * types (e.g. timestamp or string), and `sum` for duration types.
  *
  * Any null values are skipped for the operation.
  * If the reduction fails, the output scalar returns with `%is_valid()==false`.
@@ -57,7 +57,8 @@ enum class scan_type : bool { INCLUSIVE, EXCLUSIVE };
  *
  * | Aggregation | Output Type | Init Value | Empty Input | Comments |
  * | :---------: | ----------- | :--------: | ----------- | -------- |
- * | SUM/PRODUCT | output_type | yes | NA | Input accumulated into output_type variable |
+ * | SUM | output_type | yes | NA | Input accumulated into output_type variable. Supports duration types, with col.type as output_type |
+ * | PRODUCT | output_type | yes | NA | Input accumulated into output_type variable |
  * | SUM_OVERFLOW | STRUCT{col.type,BOOL8} | yes | {null,false} | {sum, overflow_flag}, input must be signed integer or decimal |
  * | SUM_OF_SQUARES | output_type | no | NA | Input accumulated into output_type variable |
  * | MIN/MAX | col.type | yes | NA | Supports arithmetic, timestamp, duration, string types only |

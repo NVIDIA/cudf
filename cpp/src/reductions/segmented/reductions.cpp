@@ -61,44 +61,28 @@ struct segmented_reduce_dispatch_functor {
   template <segmented_reduce_aggregation::Kind k>
   std::unique_ptr<column> operator()(segmented_reduce_aggregation const& agg)
   {
-    switch (k) {
-      case segmented_reduce_aggregation::SUM:
-        return segmented_sum(col, offsets, output_dtype, null_handling, init, stream, mr);
-      case segmented_reduce_aggregation::PRODUCT:
-        return segmented_product(col, offsets, output_dtype, null_handling, init, stream, mr);
-      case segmented_reduce_aggregation::MIN:
-        return segmented_min(col, offsets, output_dtype, null_handling, init, stream, mr);
-      case segmented_reduce_aggregation::MAX:
-        return segmented_max(col, offsets, output_dtype, null_handling, init, stream, mr);
-      case segmented_reduce_aggregation::ANY:
-        return segmented_any(col, offsets, output_dtype, null_handling, init, stream, mr);
-      case segmented_reduce_aggregation::ALL:
-        return segmented_all(col, offsets, output_dtype, null_handling, init, stream, mr);
-      case segmented_reduce_aggregation::SUM_OF_SQUARES:
-        return segmented_sum_of_squares(col, offsets, output_dtype, null_handling, stream, mr);
-      case segmented_reduce_aggregation::MEAN:
-        return segmented_mean(col, offsets, output_dtype, null_handling, stream, mr);
-      case segmented_reduce_aggregation::VARIANCE: {
-        auto var_agg = static_cast<cudf::detail::var_aggregation const&>(agg);
-        return segmented_variance(
-          col, offsets, output_dtype, null_handling, var_agg._ddof, stream, mr);
-      }
-      case segmented_reduce_aggregation::STD: {
-        auto var_agg = static_cast<cudf::detail::std_aggregation const&>(agg);
-        return segmented_standard_deviation(
-          col, offsets, output_dtype, null_handling, var_agg._ddof, stream, mr);
-      }
-      case segmented_reduce_aggregation::NUNIQUE:
-        return segmented_nunique(col, offsets, null_handling, stream, mr);
-      case aggregation::HOST_UDF: {
-        auto const& udf_base_ptr =
-          dynamic_cast<cudf::detail::host_udf_aggregation const&>(agg).udf_ptr;
-        auto const udf_ptr = dynamic_cast<segmented_reduce_host_udf const*>(udf_base_ptr.get());
-        CUDF_EXPECTS(udf_ptr != nullptr, "Invalid HOST_UDF instance for segmented reduction.");
-        return (*udf_ptr)(col, offsets, output_dtype, null_handling, init, stream, mr);
-      }  // case aggregation::HOST_UDF
-      default: CUDF_FAIL("Unsupported aggregation type.");
+    if constexpr (segmented_reduces_any<k>) {
+      return algebraic_segmented_reduce<k>(
+        col, offsets, output_dtype, null_handling, init, agg, stream, mr);
+    } else if constexpr (k == segmented_reduce_aggregation::NUNIQUE) {
+      return segmented_nunique(col, offsets, null_handling, stream, mr);
+    } else if constexpr (k == aggregation::HOST_UDF) {
+      auto const& udf_base_ptr =
+        dynamic_cast<cudf::detail::host_udf_aggregation const&>(agg).udf_ptr;
+      auto const udf_ptr = dynamic_cast<segmented_reduce_host_udf const*>(udf_base_ptr.get());
+      CUDF_EXPECTS(udf_ptr != nullptr, "Invalid HOST_UDF instance for segmented reduction.");
+      return (*udf_ptr)(col, offsets, output_dtype, null_handling, init, stream, mr);
+    } else {
+      CUDF_FAIL("Unsupported aggregation type.");
     }
+  }
+};
+
+struct segmented_reduction_supports_init {
+  template <cudf::aggregation::Kind k>
+  [[nodiscard]] constexpr bool operator()() const noexcept
+  {
+    return segmented_reduces_any_with_init<k> or k == aggregation::HOST_UDF;
   }
 };
 
@@ -114,13 +98,9 @@ std::unique_ptr<column> segmented_reduce(column_view const& segmented_values,
   CUDF_EXPECTS(!init.has_value() || cudf::have_same_types(segmented_values, init.value().get()),
                "column and initial value must be the same type",
                cudf::data_type_error);
-  if (init.has_value() && !(agg.kind == aggregation::SUM || agg.kind == aggregation::PRODUCT ||
-                            agg.kind == aggregation::MIN || agg.kind == aggregation::MAX ||
-                            agg.kind == aggregation::ANY || agg.kind == aggregation::ALL ||
-                            agg.kind == aggregation::HOST_UDF)) {
-    CUDF_FAIL(
-      "Initial value is only supported for SUM, PRODUCT, MIN, MAX, ANY, ALL, and HOST_UDF "
-      "aggregation types");
+  if (init.has_value() and
+      not cudf::detail::aggregation_dispatcher(agg.kind, segmented_reduction_supports_init{})) {
+    CUDF_FAIL("Initial value is not supported for this aggregation type");
   }
 
   if (segmented_values.is_empty() && offsets.empty()) {

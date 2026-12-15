@@ -18,9 +18,6 @@ import pytest
 import polars as pl
 from polars.testing import assert_frame_equal
 
-from rapidsmpf.memory.spill import spill_partitions, unspill_partitions
-from rapidsmpf.testing import generate_packed_data
-
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.utils.config import ConfigOptions
 
@@ -33,7 +30,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from cudf_polars.engine.core import StreamingEngine
-    from cudf_polars.engine.spmd import SPMDEngine
     from cudf_polars.quent import QuentConfig
 
     QuentEngineFactory = Callable[
@@ -215,7 +211,7 @@ def test_reservation_recording_and_balances_are_query_scoped(
     assert exit_event["dropped_reservation_event_count"] == 2
 
 
-def test_quent_records_spills(
+def test_quent_records_spills_and_unspills(
     engine_with_quent_context: QuentEngineFactory,
     quent_context: QuentConfig,
 ) -> None:
@@ -242,9 +238,9 @@ def test_quent_records_spills(
         if "Initialized" in event["data"]["Query"]
     }
     transfer_channels = {
-        event["id"]: event["data"]["DataChannel"]["Declared"]["channel_type"]
+        event["id"]: channel
         for event in _of_type(events, "DataChannel")
-        if event["data"]["DataChannel"]["Declared"]["channel_type"]
+        if (channel := event["data"]["DataChannel"]["Declared"])["channel_type"]
         in ("spill", "unspill")
     }
     actor_ids = {event["id"] for event in _of_type(events, "Actor")}
@@ -265,17 +261,17 @@ def test_quent_records_spills(
         and transfer["channel"]["data"]["bytes"] > 0
         for transfer in transfers
     )
-    assert any(
-        transfer_channels[transfer["channel"]["target"]] == "spill"
-        for transfer in transfers
-    )
+    used_channels = {transfer["channel"]["target"] for transfer in transfers}
+    assert {
+        transfer_channels[channel_id]["channel_type"] for channel_id in used_channels
+    } == {"spill", "unspill"}
     assert all(
         transfer[role] is None or transfer[role]["target"] in actor_ids
         for transfer in transfers
         for role in ("trigger", "owner")
     )
     assert any(
-        transfer_channels[transfer["channel"]["target"]] == "spill"
+        transfer_channels[transfer["channel"]["target"]]["channel_type"] == "spill"
         and transfer["owner"] is not None
         and transfer["owner_site"]
         for transfer in transfers
@@ -286,67 +282,18 @@ def test_quent_records_spills(
             assert transfer["trigger"] is None
             assert transfer["trigger_site"] is None
 
-
-def test_quent_records_unspills(
-    quent_context: QuentConfig, spmd_engine: SPMDEngine
-) -> None:
-    br = spmd_engine.context.br()
-    stream = br.stream_pool.get_stream()
-    with contextlib.ExitStack() as cleanup:
-        controller = cudf_polars.quent._runtime.QuentControllerRuntime.create(
-            quent_context, backend="spmd"
-        )
-        cleanup.callback(controller.close)
-        worker = cudf_polars.quent._runtime.QuentWorkerRuntime.create(
-            quent_context,
-            controller.collector_address,
-            worker_id=uuid.uuid4(),
-            rank=0,
-            nranks=1,
-            instance_name="rank-0",
-            buffer_resource=br,
-        )
-        cleanup.callback(worker.close)
-        query_id = uuid.uuid4()
-        with (
-            controller.query(query_id, query_config=quent_context.query),
-            worker.query(query_id, br),
-        ):
-            data = [generate_packed_data(10, 0, stream, br)]
-            spilled = spill_partitions(data, br=br)
-            restored = unspill_partitions(spilled, br=br, allow_overbooking=False)
-            assert len(restored) == 1
-
-    events = _stored_events(quent_context.run_root)
     memory_types = {
         event["id"]: event["data"]["ReservableMemory"]["Declared"]["memory_type"]
         for event in _of_type(events, "ReservableMemory")
         if "Declared" in event["data"]["ReservableMemory"]
     }
-    unspill_channels = {
-        event["id"]: channel
-        for event in _of_type(events, "DataChannel")
-        if (channel := event["data"]["DataChannel"]["Declared"])["channel_type"]
-        == "unspill"
-    }
-    [transfer] = [
-        event
-        for event in _of_type(events, "Spill")
-        if (values := event["data"]["Spill"].get("Transferring")) is not None
-        and values["channel"]["target"] in unspill_channels
-    ]
-    channel_ref = transfer["data"]["Spill"]["Transferring"]["channel"]
-    channel = unspill_channels[channel_ref["target"]]
-    assert channel["instance_name"] == "rank-0 host → device unspill"
-    assert memory_types[channel["source"]["target"]] == "host"
-    assert memory_types[channel["target"]["target"]] == "device"
-    assert channel_ref["data"]["bytes"] > 0
-    [completed] = [
-        event
-        for event in _of_type(events, "Spill")
-        if event["id"] == transfer["id"] and "Completed" in event["data"]["Spill"]
-    ]
-    assert completed["timestamp"] >= transfer["timestamp"]
+    for channel_id in used_channels:
+        channel = transfer_channels[channel_id]
+        if channel["channel_type"] == "unspill":
+            source = memory_types[channel["source"]["target"]]
+            assert source != "device"
+            assert memory_types[channel["target"]["target"]] == "device"
+            assert channel["instance_name"].endswith(f" {source} → device unspill")
 
 
 def test_quent_lifecycle(

@@ -62,7 +62,13 @@ def test_merge_multiindex_matches_numpy_nan_and_null(
 @pytest.mark.parametrize("index_side", ["left", "right"])
 @pytest.mark.parametrize("how", ["inner", "left", "right", "outer"])
 @pytest.mark.parametrize("size", [0, 2])
-def test_mixed_merge_with_empty_column_keys(index_side, how, size):
+@pytest.mark.parametrize(
+    "level", [pd.Index([1, 2]), pd.Index([2**63 + 3, 2**63 + 1])]
+)
+@pytest.mark.parametrize("compat", [False, True])
+def test_mixed_merge_with_empty_column_keys(
+    index_side, how, size, level, compat
+):
     keys = ["k1", "k2"]
     empty = pd.DataFrame(
         {"k1": pd.Series([], dtype=str), "k2": pd.Series([], dtype="int64")},
@@ -71,10 +77,7 @@ def test_mixed_merge_with_empty_column_keys(index_side, how, size):
     indexed = pd.DataFrame(
         {"data": [10, 20][:size]},
         index=pd.MultiIndex.from_arrays(
-            [
-                pd.Series(["a", "b"][:size], dtype=str),
-                pd.Series([1, 2][:size], dtype="int64"),
-            ],
+            [pd.Series(["a", "a"][:size], dtype=str), level[:size]],
             names=keys,
         ),
     )
@@ -90,10 +93,28 @@ def test_mixed_merge_with_empty_column_keys(index_side, how, size):
             empty,
             {"right_on": keys, "left_index": True},
         )
-    expected = left.merge(right, how=how, **kwargs)
-    actual = cudf.from_pandas(left).merge(
-        cudf.from_pandas(right), how=how, **kwargs
+    expected = left.merge(right, how=how, sort=compat, **kwargs)
+    with cudf.option_context("mode.pandas_compatible", compat):
+        actual = cudf.from_pandas(left).merge(
+            cudf.from_pandas(right), how=how, sort=compat, **kwargs
+        )
+    pd.testing.assert_frame_equal(
+        actual.to_pandas(), expected, check_exact=True
     )
+
+
+@pytest.mark.parametrize("how", ["inner", "right"])
+@pytest.mark.parametrize("extra", [False, True])
+def test_merge_named_level_after_differently_named_key(extra, how):
+    keys = ["g", "key"]
+    left = pd.DataFrame(
+        index=pd.MultiIndex.from_tuples([("g", 1)], names=keys)
+    )
+    data = {"v": [2]} if extra else {}
+    right = pd.DataFrame({**data, "other": ["g"], "key": [1]})
+    kwargs = {"left_on": keys, "right_on": ["other", "key"], "how": how}
+    expected = left.merge(right, **kwargs)
+    actual = cudf.from_pandas(left).merge(cudf.from_pandas(right), **kwargs)
     assert_eq(expected, actual)
 
 
@@ -128,3 +149,66 @@ def test_outer_merge_sorts_missing_keys_together(index_side, named):
     values = actual["key"].to_arrow().to_pylist()
     assert values[1] is None
     assert np.isnan(values[2])
+
+
+@pytest.mark.parametrize("nan_on_left", [True, False])
+def test_outer_merge_sorts_missing_multiindex_levels_together(nan_on_left):
+    keys = ["key", "group"]
+    left = cudf.DataFrame(
+        {"key": [np.nan], "group": [2]}, nan_as_null=False
+    ).set_index(keys)
+    right = cudf.DataFrame(
+        {"key": cudf.Series([None], dtype="float64"), "group": [1]}
+    ).set_index(keys)
+    if not nan_on_left:
+        left, right = right, left
+    kwargs = {
+        "left_index": True,
+        "right_index": True,
+        "how": "outer",
+        "sort": True,
+    }
+    expected = left.to_pandas().merge(right.to_pandas(), **kwargs)
+    actual = left.merge(right, **kwargs)
+    assert_eq(expected, actual)
+    if PANDAS_GE_31:
+        values = actual.index.get_level_values("key").to_arrow().to_pylist()
+        assert values[0] is None
+        assert np.isnan(values[1])
+
+
+@pytest.mark.parametrize(
+    "large",
+    [2**53 + 1, -(2**53 + 1), 2**63 - 1, 2**63 + 1, 2**64 - 1],
+)
+@pytest.mark.parametrize("how", ["inner", "left", "leftsemi", "leftanti"])
+def test_large_integer_category_and_fractional_key(large, how):
+    keys = ["key", "group"]
+    index = pd.MultiIndex.from_arrays(
+        [pd.CategoricalIndex([large, 2**53 + 2]), [0, 0]], names=keys
+    )
+    left = pd.DataFrame({"value": [1, 2]}, index=index)
+    right = pd.DataFrame(
+        {"key": [float(large), 0.5, float(2**53 + 2)], "group": 0}
+    )
+    kwargs = {"left_index": True, "right_on": keys, "how": how}
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.from_pandas(left).merge(
+            cudf.from_pandas(right), **kwargs
+        )
+    if how in {"leftsemi", "leftanti"}:
+        expected_key = 2**53 + 2 if how == "leftsemi" else large
+        assert result.index.get_level_values(0).to_arrow().to_pylist() == [
+            expected_key
+        ]
+    else:
+        expected = left.merge(right, **kwargs)
+        # pandas uses object for a mix of integer categories and floats.
+        assert result["key"].to_arrow().to_pylist() == expected["key"].tolist()
+        assert_eq(
+            result,
+            expected,
+            check_dtype=False,
+            check_categorical=False,
+            check_exact=True,
+        )

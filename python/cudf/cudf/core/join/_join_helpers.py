@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from cudf.api.types import is_dtype_equal
+from cudf.core.column import CategoricalColumn, as_column
 from cudf.core.dtype.validators import (
     is_dtype_obj_numeric,
     is_dtype_obj_string,
@@ -26,7 +27,6 @@ from cudf.utils.dtypes import (
 
 if TYPE_CHECKING:
     from cudf.core.column import ColumnBase
-    from cudf.core.column.categorical import CategoricalColumn
     from cudf.core.dataframe import DataFrame
 
 
@@ -67,6 +67,36 @@ class _IndexIndexer(_Indexer):
             obj.index = obj.index._from_data_like_self({self.name: value})
         else:
             obj.index._data.set_by_label(self.name, value)
+
+
+def _categorical_precision_keys(
+    lcol: ColumnBase, rcol: ColumnBase
+) -> tuple[ColumnBase, ColumnBase] | None:
+    """Distinguish integer categories rounded by a float comparison."""
+    if isinstance(lcol, CategoricalColumn) and rcol.dtype.kind == "f":
+        cat, other = lcol, rcol
+    elif isinstance(rcol, CategoricalColumn) and lcol.dtype.kind == "f":
+        cat, other = rcol, lcol
+    else:
+        return None
+
+    values = cat.categories
+    if values.dtype.kind not in "iu" or values.dtype.itemsize < 8:
+        return None
+
+    floats = values.astype(np.dtype("float64"))
+    # The largest integer rounds up, then saturates on conversion back.
+    upper_bound = 2.0 ** (63 if values.dtype.kind == "i" else 64)
+    rounded = (floats.astype(values.dtype) != values) | (floats >= upper_bound)
+    if not rounded.any():
+        return None
+
+    # A rounded integer cannot equal any float. Nulls can still match.
+    mask = rounded.take(cat.codes.fillna(0), check_bounds=False)
+    if cat.null_count:
+        mask = mask & cat.notnull()
+    other_mask = as_column(False, length=len(other))
+    return (mask, other_mask) if cat is lcol else (other_mask, mask)
 
 
 def _match_join_keys(

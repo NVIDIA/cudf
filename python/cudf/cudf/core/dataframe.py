@@ -99,6 +99,7 @@ from cudf.core.indexed_frame import (
     doc_reset_index_template,
 )
 from cudf.core.join import Merge, MergeSemi
+from cudf.core.join._join_helpers import _coerce_to_tuple
 from cudf.core.missing import NA
 from cudf.core.mixins import GetAttrGetItemMixin
 from cudf.core.multiindex import MultiIndex
@@ -5191,79 +5192,54 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         ).perform_merge()
 
         if is_right_join:
-            # After the swap, result columns are ordered as:
-            #   [key_cols (k), right_non_key_cols, self_non_key_cols]
-            # Pandas expects:
-            #   [key_cols (k), self_non_key_cols, right_non_key_cols]
-            # Reorder using integer positions to avoid issues with None/NaN
-            # column names: new positions = [0..k-1, N_r..n-1, k..N_r-1]
+            # The swapped left join puts the original right columns first.
             N_r = right._num_columns
             n_result = result._num_columns
-            if orig_on is not None:
-                # `on` names data columns shared by both sides; they appear once.
-                k = 1 if is_scalar(orig_on) else len(orig_on)
-            elif (
-                orig_left_on is not None
-                and orig_right_on is not None
-                and not orig_left_index
-                and not orig_right_index
-            ):
-                # Count same-name (lk, rk) key-column pairs.
-                orig_left_on_list = (
-                    [orig_left_on]
-                    if is_scalar(orig_left_on)
-                    else list(orig_left_on)
-                )
-                orig_right_on_list = (
-                    [orig_right_on]
-                    if is_scalar(orig_right_on)
-                    else list(orig_right_on)
-                )
-                k = sum(
-                    lk == rk
-                    for lk, rk in zip(
-                        orig_left_on_list, orig_right_on_list, strict=True
-                    )
-                )
-            elif (
-                not orig_left_on
-                and not orig_right_on
-                and not orig_left_index
-                and not orig_right_index
-            ):
-                # Auto-detected keys sit wherever they appear within each
-                # frame, so a segment swap cannot reproduce pandas' layout
-                # (the original left frame's columns in their own order,
-                # then the right frame's non-key columns). No suffixing can
-                # occur here -- any label shared by both frames is a key --
-                # so the result labels are unchanged and a label-based
-                # reorder is exact.
-                common = set(self._column_names) & set(right._column_names)
-                expected = list(self._column_names) + [
-                    name for name in right._column_names if name not in common
-                ]
-                positions = {
-                    label: i for i, label in enumerate(result._column_names)
+            if on is not None:
+                # Includes the common columns inferred before the swap.
+                shared = {
+                    key: pos for pos, key in enumerate(_coerce_to_tuple(on))
                 }
-                if len(expected) == n_result and all(
-                    label in positions for label in expected
-                ):
-                    result = result.iloc[
-                        :, [positions[label] for label in expected]
-                    ]
-                # skip the positional segment swap below
-                k = n_result
-            else:
-                k = 0
-            # Only reorder when there are both right non-key cols and self
-            # non-key cols to swap; use integer positions to avoid NaN issues.
-            if k < N_r < n_result:
-                new_indices = (
-                    list(range(k))
-                    + list(range(N_r, n_result))
-                    + list(range(k, N_r))
+            elif orig_left_on is not None and orig_right_on is not None:
+                pairs = zip(
+                    _coerce_to_tuple(orig_left_on),
+                    _coerce_to_tuple(orig_right_on),
+                    strict=True,
                 )
-                result = result.iloc[:, new_indices]
+                shared = {
+                    lk: pos for pos, (lk, rk) in enumerate(pairs) if lk == rk
+                }
+            else:
+                shared = {}
+
+            if shared and all(name in right._data for name in shared):
+                # Restore the original left columns, then the remaining right
+                # columns. Integer positions work even with suffixed labels.
+                right_pos = {
+                    name: i for i, name in enumerate(right._column_names)
+                }
+                left_pos = iter(range(N_r, n_result))
+                order = [
+                    right_pos[name] if name in shared else next(left_pos)
+                    for name in self._column_names
+                ]
+                order.extend(
+                    i for name, i in right_pos.items() if name not in shared
+                )
+                # A named left index level goes at its key position.
+                for name, pos in shared.items():
+                    if name not in self._data:
+                        order.insert(pos, right_pos[name])
+                result = result.iloc[:, order]
+            else:
+                k = len(shared)
+                if k < N_r < n_result:
+                    order = (
+                        list(range(k))
+                        + list(range(N_r, n_result))
+                        + list(range(k, N_r))
+                    )
+                    result = result.iloc[:, order]
 
         if how != "cross":
             orig_how = "right" if is_right_join else how

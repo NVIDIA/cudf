@@ -149,3 +149,14 @@ def test_merge_multiindex_numeric_keys(
         check_exact=True,
         check_dtype=how == "outer",
     )
+
+
+def test_fractional_key_does_not_round_large_integer_category(monkeypatch):
+    keys = ["key", "group"]
+    index = pd.MultiIndex.from_arrays(
+        [pd.CategoricalIndex([2**53 + 1]), [0]], names=keys
+    )
+    left = xpd.DataFrame(pd.DataFrame({"value": [1]}, index=index))
+    right = xpd.DataFrame({"key": [float(2**53), 0.5], "group": 0})
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    assert left.merge(right, left_index=True, right_on=keys).empty

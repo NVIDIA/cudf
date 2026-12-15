@@ -1711,3 +1711,16 @@ def test_left_merge_empty_right_preserves_key_dtype():
         cudf.merge(left, right, on="key", how="left"),
         pd.merge(pleft, pright, on="key", how="left"),
     )
+
+
+@pytest.mark.parametrize("how", ["leftsemi", "leftanti"])
+@pytest.mark.parametrize("right_key", ["k", "other"])
+def test_sorted_semi_anti_merge_column_keys(how, right_key):
+    left = cudf.DataFrame({"k": [2, 1]}, index=[20, 10])
+    keys = [1, 2] if how == "leftsemi" else []
+    right = cudf.DataFrame({right_key: cudf.Series(keys, dtype="int64")})
+    result = left.merge(
+        right, left_on="k", right_on=right_key, how=how, sort=True
+    )
+    assert isinstance(result.index, cudf.RangeIndex)
+    assert_eq(result, cudf.DataFrame({"k": [1, 2]}))

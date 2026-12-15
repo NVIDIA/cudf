@@ -152,8 +152,8 @@ struct page_stats_caster : public stats_caster_base {
             cuda::counting_iterator<std::size_t>{0},
             cuda::counting_iterator{num_pages_in_colchunk},
             [&](auto page_idx) {
-              auto const& min_value      = column_index.min_values[page_idx];
-              auto const& max_value      = column_index.max_values[page_idx];
+              auto const min_value = std::span<uint8_t const>{column_index.min_values[page_idx]};
+              auto const max_value = std::span<uint8_t const>{column_index.max_values[page_idx]};
               auto const column_page_idx = page_offset_in_colchunk + page_idx;
               // Check if the page is completely null
               if (column_index.null_pages[page_idx]) {
@@ -166,7 +166,8 @@ struct page_stats_caster : public stats_caster_base {
 
               // Also ignore INT96 min/max that cannot bound the converted values
               if (ignore_int96_min_max or
-                  int96_minmax_unusable<T>(colchunk.meta_data.type, min_value, max_value)) {
+                  timestamp_minmax_unusable<T>(
+                    colchunk.meta_data.type, ts_scale, min_value, max_value)) {
                 host_column<T>::set_min_max(
                   min, max, column_page_idx, std::nullopt, std::nullopt, false, {});
               } else {

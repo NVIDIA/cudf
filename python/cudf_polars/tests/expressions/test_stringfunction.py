@@ -1075,6 +1075,115 @@ def test_extract_groups(engine: pl.GPUEngine, ldf_extract):
     assert_gpu_result_equal(q, engine=engine)
 
 
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        r"\d+",
+        r"\d+?",
+        r"[a-z]+=\d+",
+        r"(?:foo|bar)",
+        r"(?i)ab",
+        r"(?i:a)b",
+        r"(?m)^[A-Z]+",
+        r"\$\d+",
+        r"[$]\d+",
+    ],
+)
+def test_extract_all(engine: pl.GPUEngine, pattern):
+    df = pl.LazyFrame(
+        {
+            "a": [
+                "é 123-éé a=1 b=2 $123",
+                "AB Ab foo\nBAR bar",
+                "",
+                "no-match",
+                None,
+            ]
+        }
+    )
+    q = df.select(pl.col("a").str.extract_all(pattern))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "values,pattern",
+    [
+        (["123 abc", None, ""], pl.lit(None, dtype=pl.String)),
+        ([], pl.lit(None, dtype=pl.String)),
+        ([], r"\d+"),
+        ([None, None], r"\d+"),
+    ],
+    ids=[
+        "null-pattern",
+        "empty-null-pattern",
+        "empty",
+        "all-null",
+    ],
+)
+def test_extract_all_edge_cases(engine: pl.GPUEngine, values, pattern):
+    df = pl.LazyFrame({"a": pl.Series(values, dtype=pl.String)})
+    q = df.select(pl.col("a").str.extract_all(pattern))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "",
+        "a\x00b",
+        "\\",
+        r"\b",
+        r"\b\w+\b",
+        r"c\Z",
+        r"\101",
+        r"[\v]",
+        r"[\u0041]",
+        r"\xe9",
+        r"[\t-\r]",
+        "[",
+        "a(?i)b",
+        r"(?<key>[a-z]+)",
+        "[a-z&&[^c]]",
+        r"[^[a-z]]",
+        r"[a[0-9]]",
+        r"[a[:digit:]]",
+        r"(\d+)",
+        r"(\d+)-\w+",
+        r"([a-z]+)=(\d+)",
+        r"(?P<key>[a-z]+)",
+        r"a*",
+        r"a?",
+        r"a{0,3}",
+        r"a|",
+        r"a$",
+        r"^$",
+        r"\B",
+        r"a{1000}",
+        r"(?x)a b",
+        r"(?=a)",
+    ],
+)
+def test_extract_all_unsupported(in_memory_engine: pl.GPUEngine, pattern):
+    df = pl.LazyFrame({"a": ["a-1 b-2"]})
+    q = df.select(pl.col("a").str.extract_all(pattern))
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
+def test_extract_all_column_pattern_unsupported(in_memory_engine: pl.GPUEngine):
+    df = pl.LazyFrame({"a": ["a1", "b2"], "p": [r"\d+", r"[a-z]+"]})
+    q = df.select(pl.col("a").str.extract_all(pl.col("p")))
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
+@pytest.mark.parametrize("pattern", [pl.lit(None), pl.lit(123)])
+def test_extract_all_non_string_pattern_unsupported(
+    in_memory_engine: pl.GPUEngine, pattern
+):
+    df = pl.LazyFrame({"a": ["a1", "b2"]})
+    q = df.select(pl.col("a").str.extract_all(pattern))
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
 def test_len_bytes(engine: pl.GPUEngine, ldf):
     q = ldf.select(pl.col("a").str.len_bytes())
     assert_gpu_result_equal(q, engine=engine)
@@ -1130,6 +1239,7 @@ def test_escape_regex(engine: pl.GPUEngine, data):
     "expr",
     [
         pl.col("s").str.contains(""),
+        pl.col("s").str.extract_all(r"\d"),
         pl.col("s").str.find(""),
         pl.col("s").str.head(0),
         pl.col("s").str.tail(0),

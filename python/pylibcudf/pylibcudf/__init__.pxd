@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 # TODO: Verify consistent usage of relative/absolute imports in pylibcudf.
@@ -12,6 +12,7 @@ from . cimport (
     datetime,
     expressions,
     filling,
+    fixed_point,
     groupby,
     hashing,
     interop,
@@ -64,6 +65,7 @@ __all__ = [
     "datetime",
     "expressions",
     "filling",
+    "fixed_point",
     "gpumemoryview",
     "groupby",
     "hashing",

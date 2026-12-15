@@ -179,7 +179,11 @@ def test_local_repartitioner_hash(
         cudf_df = DataFrame.from_polars(pl_df, stream)
         with reserve_op_id() as op_id:
             async with ShuffleManager(
-                context, comm, num_partitions=comm.nranks, collective_id=op_id
+                context,
+                comm,
+                num_partitions=comm.nranks,
+                collective_id=op_id,
+                reservation_context=None,
             ) as shuffle:
                 async with shuffle.inserting() as inserter:
                     chunk = TableChunk.from_pylibcudf_table(
@@ -270,7 +274,11 @@ def test_local_repartitioner_index(spmd_engine, local_count) -> None:
 
         with reserve_op_id() as op_id:
             async with ShuffleManager(
-                context, comm, num_partitions=comm.nranks, collective_id=op_id
+                context,
+                comm,
+                num_partitions=comm.nranks,
+                collective_id=op_id,
+                reservation_context=None,
             ) as shuffle:
                 async with shuffle.inserting() as inserter:
                     await inserter.insert_index(

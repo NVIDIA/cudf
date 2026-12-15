@@ -48,11 +48,11 @@ auto constexpr following   = 2;
 
 auto preceding_scalar() { return cudf::numeric_scalar<cudf::size_type>(preceding); }
 auto following_scalar() { return cudf::numeric_scalar<cudf::size_type>(following); }
-auto preceding_column()
+auto make_window_starts()
 {
   return cudf::test::fixed_width_column_wrapper<cudf::size_type>{}.release();
 }
-auto following_column()
+auto make_window_ends()
 {
   return cudf::test::fixed_width_column_wrapper<cudf::size_type>{}.release();
 }
@@ -88,8 +88,8 @@ void rolling_output_type_matches(cudf::column_view const& empty_input,
                                  cudf::type_id expected_type,
                                  cudf::type_id expected_child_type = cudf::type_id::EMPTY)
 {
-  auto const preceding_col = preceding_column();
-  auto const following_col = following_column();
+  auto const window_starts = make_window_starts();
+  auto const window_ends   = make_window_ends();
 
   for (auto const& agg : aggs) {
     auto rolling_output_numeric_bounds =
@@ -97,10 +97,10 @@ void rolling_output_type_matches(cudf::column_view const& empty_input,
     rolling_output_type_matches(
       rolling_output_numeric_bounds->view(), expected_type, expected_child_type);
 
-    auto rolling_output_columnar_bounds =
-      cudf::rolling_window(empty_input, *preceding_col, *following_col, min_periods, *agg);
+    auto aggregated_output_columnar_bounds =
+      cudf::aggregate_windows(empty_input, *window_starts, *window_ends, min_periods, *agg);
     rolling_output_type_matches(
-      rolling_output_columnar_bounds->view(), expected_type, expected_child_type);
+      aggregated_output_columnar_bounds->view(), expected_type, expected_child_type);
 
     auto grouped_rolling_output =
       cudf::grouped_rolling_window(cudf::table_view{std::vector{empty_input}},
@@ -254,46 +254,48 @@ TEST_F(RollingEmptyInputTest, Strings)
 
 TEST_F(RollingEmptyInputTest, Dictionaries)
 {
-  auto input_col   = cudf::test::dictionary_column_wrapper<std::string>{}.release();
-  auto empty_input = input_col->view();
+  auto typed_col     = cudf::test::dictionary_column_wrapper<std::string>{}.release();
+  auto childless_col = cudf::make_empty_column(cudf::type_id::DICTIONARY32);
 
-  /// Test aggregations that yield columns of type `size_type`.
-  {
-    auto aggs = agg_vector_t{};
-    aggs.emplace_back(count_valid());
-    aggs.emplace_back(count_all());
-    aggs.emplace_back(row_number());
+  for (auto const& empty_input : {typed_col->view(), childless_col->view()}) {
+    /// Test aggregations that yield columns of type `size_type`.
+    {
+      auto aggs = agg_vector_t{};
+      aggs.emplace_back(count_valid());
+      aggs.emplace_back(count_all());
+      aggs.emplace_back(row_number());
 
-    rolling_output_type_matches(empty_input, aggs, cudf::type_to_id<cudf::size_type>());
-  }
+      rolling_output_type_matches(empty_input, aggs, cudf::type_to_id<cudf::size_type>());
+    }
 
-  /// Test aggregations that yield columns of same type as input.
-  {
-    auto aggs = agg_vector_t{};
-    aggs.emplace_back(min());
-    aggs.emplace_back(max());
-    aggs.emplace_back(lead());
-    aggs.emplace_back(lag());
+    /// Test aggregations that yield columns of same type as input.
+    {
+      auto aggs = agg_vector_t{};
+      aggs.emplace_back(min());
+      aggs.emplace_back(max());
+      aggs.emplace_back(lead());
+      aggs.emplace_back(lag());
 
-    rolling_output_type_matches(empty_input, aggs, cudf::type_id::DICTIONARY32);
-  }
+      rolling_output_type_matches(empty_input, aggs, cudf::type_id::DICTIONARY32);
+    }
 
-  /// For an input type `T`, `COLLECT_LIST` returns a column of type `list<T>`.
-  {
-    auto aggs = agg_vector_t{};
-    aggs.emplace_back(collect_list());
+    /// For an input type `T`, `COLLECT_LIST` returns a column of type `list<T>`.
+    {
+      auto aggs = agg_vector_t{};
+      aggs.emplace_back(collect_list());
 
-    rolling_output_type_matches(
-      empty_input, aggs, cudf::type_to_id<cudf::list_view>(), cudf::type_id::DICTIONARY32);
-  }
+      rolling_output_type_matches(
+        empty_input, aggs, cudf::type_to_id<cudf::list_view>(), cudf::type_id::DICTIONARY32);
+    }
 
-  /// All other aggregations are unsupported.
-  {
-    auto unsupported_aggs = agg_vector_t{};
-    unsupported_aggs.emplace_back(sum());
-    unsupported_aggs.emplace_back(mean());
+    /// All other aggregations are unsupported.
+    {
+      auto unsupported_aggs = agg_vector_t{};
+      unsupported_aggs.emplace_back(sum());
+      unsupported_aggs.emplace_back(mean());
 
-    rolling_window_throws(empty_input, unsupported_aggs);
+      rolling_window_throws(empty_input, unsupported_aggs);
+    }
   }
 }
 

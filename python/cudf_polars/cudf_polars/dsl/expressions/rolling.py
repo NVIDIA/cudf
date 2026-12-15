@@ -770,7 +770,7 @@ class GroupedWindow(Expr):
                 window_key
             )
             if bounds is None:
-                bounds = plc.rolling.make_range_windows(
+                bounds = plc.rolling.make_window_extents(
                     group_keys,
                     dense_index,
                     plc.types.Order.ASCENDING,
@@ -794,7 +794,7 @@ class GroupedWindow(Expr):
                 if window_counts[window_key] > 1:
                     window_bounds_cache[window_key] = bounds
 
-            result = plc.rolling.rolling_window(
+            result = plc.rolling.aggregate_windows(
                 val_col,
                 bounds[0],
                 bounds[1],

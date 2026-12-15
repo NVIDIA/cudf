@@ -53,7 +53,7 @@ def _make_rolling_kernel(device_func):
         i = cuda.grid(1)
         if i < out.size:
             begin = start[i]
-            stop = end[i]
+            stop = max(begin, end[i])
             count = stop - begin
             if count >= min_periods:
                 out[i] = device_func(data[begin:stop])

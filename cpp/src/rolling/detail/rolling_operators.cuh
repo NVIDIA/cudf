@@ -6,6 +6,7 @@
 #pragma once
 
 #include "rolling.hpp"
+#include "rolling_utils.cuh"
 
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column_device_view.cuh>
@@ -210,12 +211,13 @@ struct DeviceRollingArgMinMaxStruct : DeviceRollingArgMinMaxBase<cudf::struct_vi
     // Use the sentinel value (i.e., -1) for the output will help identify null elements while
     // gathering for Min and Max.
     output.element<OutputType>(current_index) =
-      (valid_count >= min_periods) ? thrust::reduce(thrust::seq,
-                                                    cuda::counting_iterator{start_index},
-                                                    cuda::counting_iterator{end_index},
-                                                    size_type{start_index},
-                                                    comp)
-                                   : default_output;
+      (valid_count > 0 && valid_count >= min_periods)
+        ? thrust::reduce(thrust::seq,
+                         cuda::counting_iterator{start_index},
+                         cuda::counting_iterator{end_index},
+                         size_type{start_index},
+                         comp)
+        : default_output;
 
     // The gather mask shouldn't contain null values, so always return true.
     return true;
@@ -489,8 +491,13 @@ struct DeviceRollingRowNumber {
                              size_type end_index,
                              size_type current_index)
   {
-    bool output_is_valid                      = end_index - start_index >= min_periods;
-    output.element<OutputType>(current_index) = current_index - start_index + 1;
+    // The row number is the (1-based) position of the current row in its window, so is null if
+    // the window does not contain the current row (including empty windows).
+    bool const output_is_valid = start_index <= current_index && current_index < end_index &&
+                                 end_index - start_index >= min_periods;
+    if (output_is_valid) {
+      output.element<OutputType>(current_index) = current_index - start_index + 1;
+    }
 
     return output_is_valid;
   }
@@ -507,10 +514,10 @@ struct agg_specific_empty_output {
     }
 
     if constexpr (cudf::is_fixed_width<target_type>()) {
-      return cudf::make_empty_column(type_to_id<target_type>());
+      return cudf::make_empty_column(cudf::detail::target_type(input.type(), op));
     }
 
-    if constexpr (op == aggregation::COLLECT_LIST) {
+    if constexpr (op == aggregation::COLLECT_LIST || op == aggregation::COLLECT_SET) {
       return cudf::make_lists_column(0,
                                      make_empty_column(type_id::INT32),
                                      empty_like(input),
@@ -554,15 +561,17 @@ struct DeviceRollingLead {
                              bool has_nulls,
                              column_device_view const& default_outputs,
                              mutable_column_device_view& output,
-                             size_type,
+                             size_type start_index,
                              size_type end_index,
                              size_type current_index)
   {
-    // Offsets have already been normalized.
+    // Sentinel local to this operator (never escapes), any value outside [0, input.size()).
+    auto constexpr null_index = size_type{-1};
+    auto const index          = rolling::lead_lag_source_index<aggregation::LEAD>(
+      current_index, start_index, end_index, row_offset, null_index);
 
-    // Check if row is invalid.
-    if (row_offset > (end_index - current_index - 1)) {
-      // Invalid row marked. Use default value, if available.
+    // Source row is outside the window. Use default value, if available.
+    if (index == null_index) {
       if (default_outputs.size() == 0 || default_outputs.is_null(current_index)) { return false; }
 
       output.element<OutputType>(current_index) =
@@ -570,8 +579,6 @@ struct DeviceRollingLead {
       return true;
     }
 
-    // Not an invalid row.
-    auto index   = current_index + row_offset;
     auto is_null = has_nulls && input.is_null_nocheck(index);
     if (!is_null) {
       if constexpr (cudf::is_dictionary<InputType>()) {
@@ -618,14 +625,16 @@ struct DeviceRollingLag {
                              column_device_view const& default_outputs,
                              mutable_column_device_view& output,
                              size_type start_index,
-                             size_type,
+                             size_type end_index,
                              size_type current_index)
   {
-    // Offsets have already been normalized.
+    // Sentinel local to this operator (never escapes), any value outside [0, input.size()).
+    auto constexpr null_index = size_type{-1};
+    auto const index          = rolling::lead_lag_source_index<aggregation::LAG>(
+      current_index, start_index, end_index, row_offset, null_index);
 
-    // Check if row is invalid.
-    if (row_offset > (current_index - start_index)) {
-      // Invalid row marked. Use default value, if available.
+    // Source row is outside the window. Use default value, if available.
+    if (index == null_index) {
       if (default_outputs.size() == 0 || default_outputs.is_null(current_index)) { return false; }
 
       output.element<OutputType>(current_index) =
@@ -633,8 +642,6 @@ struct DeviceRollingLag {
       return true;
     }
 
-    // Not an invalid row.
-    auto index   = current_index - row_offset;
     auto is_null = has_nulls && input.is_null_nocheck(index);
     if (!is_null) {
       if constexpr (cudf::is_dictionary<InputType>()) {

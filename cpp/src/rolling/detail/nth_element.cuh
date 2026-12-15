@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "rolling_utils.cuh"
+
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/detail/gather.hpp>
@@ -39,13 +41,13 @@ namespace cudf::detail::rolling {
  *   2. `null_handling == EXCLUDE`: The required value is the `N`th non-null value from the
  *       window's start. i.e. Return index of the `N`th non-null value.
  */
-template <null_policy null_handling, typename PrecedingIter, typename FollowingIter>
+template <null_policy null_handling, typename WindowStartIterator, typename WindowEndIterator>
 struct gather_index_calculator {
   size_type n;
   bitmask_type const* input_nullmask;
   bool exclude_nulls;
-  PrecedingIter preceding;
-  FollowingIter following;
+  WindowStartIterator window_start_begin;
+  WindowEndIterator window_end_begin;
   size_type min_periods;
   cuda::stream_ref stream;
 
@@ -54,15 +56,15 @@ struct gather_index_calculator {
 
   gather_index_calculator(size_type n,
                           column_view input,
-                          PrecedingIter preceding,
-                          FollowingIter following,
+                          WindowStartIterator window_start_begin,
+                          WindowEndIterator window_end_begin,
                           size_type min_periods,
                           cuda::stream_ref stream)
     : n{n},
       input_nullmask{input.null_mask()},
       exclude_nulls{null_handling == null_policy::EXCLUDE and input.has_nulls()},
-      preceding{preceding},
-      following{following},
+      window_start_begin{window_start_begin},
+      window_end_begin{window_end_begin},
       min_periods{min_periods},
       stream{stream}
   {
@@ -83,8 +85,7 @@ struct gather_index_calculator {
 
   size_type __device__ operator()(size_type i) const
   {
-    // preceding[i] includes the current row.
-    auto const window_size = preceding[i] + following[i];
+    auto const window_size = rolling::window_size(window_start_begin[i], window_end_begin[i]);
     if (min_periods > window_size) { return NULL_INDEX; }
 
     auto const wrapped_n = n >= 0 ? n : (window_size + n);
@@ -94,7 +95,7 @@ struct gather_index_calculator {
 
     // Out of short-circuit exits.
     // If nulls don't need to be excluded, a fixed window offset calculation is sufficient.
-    auto const window_start = i - preceding[i] + 1;
+    auto const window_start = window_start_begin[i];
     if (not exclude_nulls) { return window_start + wrapped_n; }
 
     // Must exclude nulls. Must examine each row in the window.
@@ -121,36 +122,41 @@ struct gather_index_calculator {
  *        window's start. If the window has fewer than `N` non-null values, the result is null.
  *
  * @tparam null_handling Whether to include/exclude null rows in the window
- * @tparam PrecedingIter Type of iterator for preceding window
- * @tparam FollowingIter Type of iterator for following window
+ * @tparam WindowStartIterator Iterator type for window starts
+ * @tparam WindowEndIterator Iterator type for window ends
  * @param n The index of the element to be returned
  * @param input The input column
- * @param preceding Iterator specifying the preceding window bound
- * @param following Iterator specifying the following window bound
+ * @param window_start_begin Iterator to the first absolute (inclusive) window start
+ * @param window_start_end Iterator one past the last window start; the number of windows (and
+ * output rows) is `distance(window_start_begin, window_start_end)`
+ * @param window_end_begin Iterator to the first absolute (exclusive) window end
  * @param min_periods The minimum number of rows required in the window
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned column's device memory
- * @return A column the `n`th element of the specified window for each row
+ * @return A column the `n`th element of the specified window for each window
  */
-template <null_policy null_handling, typename PrecedingIter, typename FollowingIter>
+template <null_policy null_handling, typename WindowStartIterator, typename WindowEndIterator>
 std::unique_ptr<column> nth_element(size_type n,
                                     column_view const& input,
-                                    PrecedingIter preceding,
-                                    FollowingIter following,
+                                    WindowStartIterator window_start_begin,
+                                    WindowStartIterator window_start_end,
+                                    WindowEndIterator window_end_begin,
                                     size_type min_periods,
                                     cuda::stream_ref stream,
                                     cudf::memory_resources mr)
 {
+  auto const num_windows =
+    static_cast<size_type>(cuda::std::distance(window_start_begin, window_start_end));
   auto const gather_iter = cudf::detail::make_counting_transform_iterator(
     0,
-    gather_index_calculator<null_handling, PrecedingIter, FollowingIter>{
-      n, input, preceding, following, min_periods, stream});
+    gather_index_calculator<null_handling, WindowStartIterator, WindowEndIterator>{
+      n, input, window_start_begin, window_end_begin, min_periods, stream});
 
   auto gather_map =
-    cuda::device_buffer<size_type>(stream, mr.get_temporary_mr(), input.size(), cuda::no_init);
+    cuda::device_buffer<size_type>(stream, mr.get_temporary_mr(), num_windows, cuda::no_init);
   thrust::copy(cudf::detail::exec_policy_nosync(stream, mr),
                gather_iter,
-               gather_iter + input.size(),
+               gather_iter + num_windows,
                gather_map.begin());
 
   auto gathered = cudf::detail::gather(table_view{{input}},

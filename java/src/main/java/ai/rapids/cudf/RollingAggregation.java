@@ -1,6 +1,6 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2021, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
@@ -125,7 +125,8 @@ public final class RollingAggregation {
 
 
   /**
-   * Get the row number.
+   * Get the 1-based position of the current row within its window, or null if the window does not
+   * contain the current row.
    */
   public static RollingAggregation rowNumber() {
     return new RollingAggregation(Aggregation.rowNumber());

@@ -14,14 +14,16 @@ from pylibcudf.libcudf.column.column_view cimport column_view
 from pylibcudf.libcudf.table.table cimport table
 from pylibcudf.libcudf.table.table_view cimport table_view
 from pylibcudf.libcudf.types cimport size_type
-from rmm.pylibrmm.stream cimport Stream
+from rmm.librmm.cuda_stream_ref cimport stream_ref
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
+from rmm.pylibrmm.stream cimport Stream
 
 from .aggregation cimport Aggregation
 from .column cimport Column
 from .scalar cimport Scalar
 from .types cimport DataType
 from .utils cimport _get_stream, _get_memory_resource
+import warnings
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -35,7 +37,11 @@ __all__ = [
     "CurrentRow",
     "RollingRequest",
     "Unbounded",
+    "aggregate_windows",
     "grouped_range_rolling_window",
+    "is_valid_rolling_aggregation",
+    "make_range_windows",
+    "make_window_extents",
     "rolling_window",
 ]
 
@@ -212,9 +218,19 @@ cpdef Column rolling_window(
     preceding_window : Union[Column, size_type]
         The column containing the preceding window sizes or a scalar value
         indicating the sizes of all windows.
+
+        .. deprecated:: 27.02
+            Passing ``Column`` window sizes is deprecated and will be removed
+            in a future release. Use :func:`aggregate_windows` with
+            ``[start, end)`` window extents instead.
     following_window : Union[Column, size_type]
         The column containing the following window sizes or a scalar value
         indicating the sizes of all windows.
+
+        .. deprecated:: 27.02
+            Passing ``Column`` window sizes is deprecated and will be removed
+            in a future release. Use :func:`aggregate_windows` with
+            ``[start, end)`` window extents instead.
     min_periods : int
         The minimum number of periods to include in the result.
     agg : Aggregation
@@ -242,6 +258,13 @@ cpdef Column rolling_window(
     cdef column_view c_preceding_window
     cdef column_view c_following_window
     if WindowType is Column:
+        warnings.warn(
+            "Passing Column window sizes to rolling_window is deprecated and "
+            "will be removed in a future version of pylibcudf. Use "
+            "aggregate_windows with [start, end) window extents instead.",
+            FutureWarning,
+            stacklevel=2,
+        )
         c_preceding_window = preceding_window.view()
         c_following_window = following_window.view()
         with nogil:
@@ -269,6 +292,70 @@ cpdef Column rolling_window(
     return Column.from_libcudf(move(result), _stream, mr)
 
 
+cpdef Column aggregate_windows(
+    Column input,
+    Column window_starts,
+    Column window_ends,
+    size_type min_periods,
+    Aggregation agg,
+    object stream: CudaStreamLike | None = None,
+    DeviceMemoryResource mr=None,
+):
+    """Aggregate values over contiguous windows of a column.
+
+    For details, see ``cudf::aggregate_windows`` documentation.
+
+    Parameters
+    ----------
+    input : Column
+        The column of values to aggregate.
+    window_starts : Column
+        Non-nullable ``INT32`` column giving the (inclusive) start row index of
+        each window.
+    window_ends : Column
+        Non-nullable ``INT32`` column giving the (exclusive) end row index of
+        each window. A window whose start is at or after its end is empty.
+    min_periods : int
+        The minimum number of valid observations required in a window.
+    agg : Aggregation
+        The aggregation to perform.
+    stream : CudaStreamLike | None
+        CUDA stream on which to perform the operation.
+    mr : DeviceMemoryResource | None
+        Device memory resource used to allocate the returned column's device memory.
+
+    Returns
+    -------
+    Column
+        A column with ``window_starts.size()`` rows containing the aggregated
+        window results, which need not match the number of rows in ``input``;
+        LEAD, LAG and ROW_NUMBER require exactly one window per row of
+        ``input``.
+    """
+    cdef unique_ptr[column] result
+    cdef const rolling_aggregation *c_agg = agg.view_underlying_as_rolling()
+
+    cdef Stream _stream = _get_stream(stream)
+    cdef stream_ref _cs = _stream.view()
+    mr = _get_memory_resource(mr)
+
+    cdef column_view c_input = input.view()
+    cdef column_view c_window_starts = window_starts.view()
+    cdef column_view c_window_ends = window_ends.view()
+    with nogil:
+        result = cpp_rolling.aggregate_windows(
+            c_input,
+            c_window_starts,
+            c_window_ends,
+            min_periods,
+            dereference(c_agg),
+            _cs,
+            mr.get_mr()
+        )
+
+    return Column.from_libcudf(move(result), _stream, mr)
+
+
 cpdef bool is_valid_rolling_aggregation(DataType source, Aggregation agg):
     """
     Return if a rolling aggregation is supported for a given datatype.
@@ -287,6 +374,73 @@ cpdef bool is_valid_rolling_aggregation(DataType source, Aggregation agg):
     return cpp_rolling.is_valid_rolling_aggregation(source.c_obj, agg.kind())
 
 
+cpdef tuple[Column, Column] make_window_extents(
+    Table group_keys,
+    Column orderby,
+    order order,
+    null_order null_order,
+    PrecedingRangeWindowType preceding,
+    FollowingRangeWindowType following,
+    object stream: CudaStreamLike | None = None,
+    DeviceMemoryResource mr=None,
+):
+    """
+    Construct window start and end columns given window range specifications.
+
+    For details, see ``cudf::make_window_extents`` documentation.
+
+    Parameters
+    ----------
+    group_keys
+        Possibly empty table of sorted keys defining groups.
+    orderby
+        Column defining window ranges. Must be sorted; if ``group_keys`` is not
+        empty, must be sorted groupwise.
+    order
+        Sort order of the ``orderby`` column.
+    null_order
+        Null sort order in the sorted ``orderby`` column.
+    preceding
+        Range bound used to compute each inclusive window start.
+    following
+        Range bound used to compute each exclusive window end.
+    stream : CudaStreamLike | None
+        CUDA stream on which to perform the operation.
+    mr : DeviceMemoryResource | None
+        Device memory resource used to allocate the returned columns' device memory.
+
+    Returns
+    -------
+    tuple[Column, Column]
+        A tuple ``(window_starts, window_ends)`` giving each row's window as
+        absolute row indices ``[window_starts[i], window_ends[i])``, suitable
+        for passing to :func:`aggregate_windows`.
+    """
+    cdef pair[unique_ptr[column], unique_ptr[column]] result
+
+    cdef Stream _stream = _get_stream(stream)
+    cdef stream_ref _cs = _stream.view()
+    mr = _get_memory_resource(mr)
+
+    cdef table_view c_group_keys = group_keys.view()
+    cdef column_view c_orderby = orderby.view()
+    with nogil:
+        result = cpp_rolling.make_window_extents(
+            c_group_keys,
+            c_orderby,
+            order,
+            null_order,
+            dereference(preceding.c_obj.get()),
+            dereference(following.c_obj.get()),
+            _cs,
+            mr.get_mr()
+        )
+    return (
+        Column.from_libcudf(move(result.first), _stream, mr),
+        Column.from_libcudf(move(result.second), _stream, mr),
+    )
+
+
 cpdef tuple[Column, Column] make_range_windows(
     Table group_keys,
     Column orderby,
@@ -300,13 +454,17 @@ cpdef tuple[Column, Column] make_range_windows(
     """
     Constructs preceding and following columns given window range specifications.
 
+    .. deprecated:: 27.02
+        ``make_range_windows`` is deprecated and will be removed in a future
+        release. Use :func:`make_window_extents` instead.
+
     Parameters
     ----------
     group_keys
         Possibly empty table of sorted keys defining groups.
     orderby
         Column defining window ranges. Must be sorted, if
-       ``group_keys`` is not empty, must be sorted groupwise.
+        ``group_keys`` is not empty, must be sorted groupwise.
     order
         Sort order of the ``orderby`` column.
     null_order
@@ -320,8 +478,14 @@ cpdef tuple[Column, Column] make_range_windows(
     -------
     tuple[Column, Column]
         A tuple of preceding and following columns that define the window bounds
-        for each row suitable for passing to `rolling_window`.
+        for each row suitable for passing to ``rolling_window``.
     """
+    warnings.warn(
+        "make_range_windows is deprecated and will be removed in a future "
+        "version of pylibcudf. Use make_window_extents instead.",
+        FutureWarning,
+        stacklevel=2,
+    )
     cdef pair[unique_ptr[column], unique_ptr[column]] result
 
     cdef Stream _stream = _get_stream(stream)

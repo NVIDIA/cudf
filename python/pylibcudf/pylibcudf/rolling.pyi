@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from rmm.pylibrmm.memory_resource import DeviceMemoryResource
@@ -48,9 +48,28 @@ def rolling_window[WindowType: (Column, int)](
     stream: CudaStreamLike | None = None,
     mr: DeviceMemoryResource | None = None,
 ) -> Column: ...
+def aggregate_windows(
+    input: Column,
+    window_starts: Column,
+    window_ends: Column,
+    min_periods: int,
+    agg: Aggregation,
+    stream: CudaStreamLike | None = None,
+    mr: DeviceMemoryResource | None = None,
+) -> Column: ...
 def is_valid_rolling_aggregation(
     source: DataType, agg: Aggregation
 ) -> bool: ...
+def make_window_extents(
+    group_keys: Table,
+    orderby: Column,
+    order: Order,
+    null_order: NullOrder,
+    preceding: RangeWindowType,
+    following: RangeWindowType,
+    stream: CudaStreamLike | None = None,
+    mr: DeviceMemoryResource | None = None,
+) -> tuple[Column, Column]: ...
 def make_range_windows(
     group_keys: Table,
     orderby: Column,

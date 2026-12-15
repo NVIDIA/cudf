@@ -3859,11 +3859,12 @@ public class ColumnVectorTest extends CudfTestBase {
   }
 
   @Test
-  void testWindowDynamicNegative() {
-    try (ColumnVector precedingCol = ColumnVector.fromInts(1, 2, 3, 4, 4);
-         ColumnVector followingCol = ColumnVector.fromInts(-1, -1, -1, -1, 0)) {
+  void testWindowDynamicBeforeCurrentRow() {
+    // Absolute [start, end) row indices: windows end before the current row (except the last).
+    try (ColumnVector windowStarts = ColumnVector.fromInts(0, 0, 0, 0, 1);
+         ColumnVector windowEnds = ColumnVector.fromInts(0, 1, 2, 3, 5)) {
       try (WindowOptions window = WindowOptions.builder()
-          .minPeriods(2).window(precedingCol, followingCol).build()) {
+          .minPeriods(2).windowExtents(windowStarts, windowEnds).build()) {
         try (ColumnVector v1 = ColumnVector.fromInts(5, 4, 7, 6, 8);
              ColumnVector expected = ColumnVector.fromBoxedLongs(null, null, 9L, 16L, 25L);
              ColumnVector result = v1.rollingWindow(RollingAggregation.sum(), window)) {
@@ -3890,10 +3891,11 @@ public class ColumnVectorTest extends CudfTestBase {
 
   @Test
   void testWindowDynamic() {
-    try (ColumnVector precedingCol = ColumnVector.fromInts(1, 2, 3, 1, 2);
-         ColumnVector followingCol = ColumnVector.fromInts(2, 2, 2, 1, 0)) {
+    // Absolute [start, end) row indices of each row's window.
+    try (ColumnVector windowStarts = ColumnVector.fromInts(0, 0, 0, 3, 3);
+         ColumnVector windowEnds = ColumnVector.fromInts(3, 4, 5, 5, 5)) {
       try (WindowOptions window = WindowOptions.builder().minPeriods(2)
-          .window(precedingCol, followingCol).build()) {
+          .windowExtents(windowStarts, windowEnds).build()) {
         try (ColumnVector v1 = ColumnVector.fromInts(5, 4, 7, 6, 8);
              ColumnVector expected = ColumnVector.fromLongs(16, 22, 30, 14, 14);
              ColumnVector result = v1.rollingWindow(RollingAggregation.sum(), window)) {
@@ -3904,15 +3906,110 @@ public class ColumnVectorTest extends CudfTestBase {
   }
 
   @Test
+  void testWindowExtentsVariableCountAndEmptyWindows() {
+    try (ColumnVector v1 = ColumnVector.fromInts(5, 4, 7, 6, 8)) {
+      // Fewer windows than rows, including a reversed window [4, 2) and an empty window [2, 2).
+      try (ColumnVector start = ColumnVector.fromInts(0, 1, 4, 2);
+           ColumnVector end = ColumnVector.fromInts(5, 3, 2, 2)) {
+        try (WindowOptions min0 = WindowOptions.builder().minPeriods(0)
+                 .windowExtents(start, end).build();
+             WindowOptions min1 = WindowOptions.builder().minPeriods(1)
+                 .windowExtents(start, end).build()) {
+          try (ColumnVector expectedCount = ColumnVector.fromInts(5, 2, 0, 0);
+               ColumnVector countRes =
+                   v1.rollingWindow(RollingAggregation.count(NullPolicy.INCLUDE), min0)) {
+            assertColumnsAreEqual(expectedCount, countRes);
+          }
+          try (ColumnVector expectedSum = ColumnVector.fromBoxedLongs(30L, 11L, null, null);
+               ColumnVector sumRes = v1.rollingWindow(RollingAggregation.sum(), min1)) {
+            assertColumnsAreEqual(expectedSum, sumRes);
+          }
+          try (ColumnVector expectedLists = ColumnVector.fromLists(
+                   new HostColumnVector.ListType(true, new HostColumnVector.BasicType(true, DType.INT32)),
+                   Arrays.asList(5, 4, 7, 6, 8),
+                   Arrays.asList(4, 7),
+                   null,
+                   null);
+               ColumnVector listRes = v1.rollingWindow(RollingAggregation.collectList(), min1)) {
+            assertColumnsAreEqual(expectedLists, listRes);
+          }
+        }
+      }
+
+      // More windows than rows.
+      try (ColumnVector shortCol = ColumnVector.fromInts(10, 20, 30);
+           ColumnVector start = ColumnVector.fromInts(0, 0, 1, 2, 3, 0, 1);
+           ColumnVector end = ColumnVector.fromInts(3, 1, 2, 3, 3, 2, 3);
+           WindowOptions window = WindowOptions.builder().minPeriods(1)
+               .windowExtents(start, end).build();
+           ColumnVector expected = ColumnVector.fromBoxedLongs(60L, 10L, 20L, 30L, null, 30L, 50L);
+           ColumnVector result = shortCol.rollingWindow(RollingAggregation.sum(), window)) {
+        assertColumnsAreEqual(expected, result);
+      }
+    }
+  }
+
+  @Test
+  void testWindowExtentsCurrentRowAggregations() {
+    // Windows: [2, 4), [3, 2) (reversed), [0, 4), [0, 2)
+    try (ColumnVector v1 = ColumnVector.fromInts(10, 20, 30, 40);
+         ColumnVector start = ColumnVector.fromInts(2, 3, 0, 0);
+         ColumnVector end = ColumnVector.fromInts(4, 2, 4, 2);
+         WindowOptions window = WindowOptions.builder().minPeriods(0)
+             .windowExtents(start, end).build()) {
+      try (ColumnVector expectedLead = ColumnVector.fromBoxedInts(null, null, 40, null);
+           ColumnVector leadRes = v1.rollingWindow(RollingAggregation.lead(1), window)) {
+        assertColumnsAreEqual(expectedLead, leadRes);
+      }
+      try (ColumnVector expectedLag = ColumnVector.fromBoxedInts(null, null, 20, null);
+           ColumnVector lagRes = v1.rollingWindow(RollingAggregation.lag(1), window)) {
+        assertColumnsAreEqual(expectedLag, lagRes);
+      }
+      try (ColumnVector expectedRowNum = ColumnVector.fromBoxedInts(null, null, 3, null);
+           ColumnVector rowNumRes = v1.rollingWindow(RollingAggregation.rowNumber(), window)) {
+        assertColumnsAreEqual(expectedRowNum, rowNumRes);
+      }
+    }
+
+    // LEAD, LAG, and ROW_NUMBER require one window per input row.
+    try (ColumnVector v1 = ColumnVector.fromInts(10, 20, 30, 40);
+         ColumnVector start = ColumnVector.fromInts(0, 1);
+         ColumnVector end = ColumnVector.fromInts(2, 3);
+         WindowOptions window = WindowOptions.builder().minPeriods(0)
+             .windowExtents(start, end).build()) {
+      assertThrows(CudfException.class,
+          () -> v1.rollingWindow(RollingAggregation.lead(1), window).close());
+      assertThrows(CudfException.class,
+          () -> v1.rollingWindow(RollingAggregation.lag(1), window).close());
+      assertThrows(CudfException.class,
+          () -> v1.rollingWindow(RollingAggregation.rowNumber(), window).close());
+    }
+  }
+
+  @Test
   void testWindowThrowsException() {
     try (Scalar one = Scalar.fromInt(1);
          Scalar two = Scalar.fromInt(2);
          Scalar three = Scalar.fromInt(3);
-         ColumnVector arraywindowCol = ColumnVector.fromBoxedInts(1, 2, 3 ,1, 1)) {
+         ColumnVector arraywindowCol = ColumnVector.fromInts(1, 2, 3, 1, 1);
+         ColumnVector shortCol = ColumnVector.fromInts(1, 2, 3);
+         ColumnVector longTypeCol = ColumnVector.fromLongs(0L, 1L, 2L)) {
       assertThrows(IllegalStateException.class, () -> {
         try (WindowOptions options = WindowOptions.builder()
             .window(three, two).minPeriods(3)
-            .window(arraywindowCol, arraywindowCol).build()) {
+            .windowExtents(arraywindowCol, arraywindowCol).build()) {
+        }
+      });
+
+      assertThrows(IllegalArgumentException.class, () -> {
+        try (WindowOptions options = WindowOptions.builder()
+            .windowExtents(arraywindowCol, shortCol).build()) {
+        }
+      });
+
+      assertThrows(IllegalArgumentException.class, () -> {
+        try (WindowOptions options = WindowOptions.builder()
+            .windowExtents(longTypeCol, longTypeCol).build()) {
         }
       });
 

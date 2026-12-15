@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import bisect
@@ -101,7 +101,7 @@ def following_endpoint(request):
 
 
 @pytest.fixture
-def expect(
+def window_bounds(
     groups,
     orderby,
     values,
@@ -109,7 +109,9 @@ def expect(
     preceding_endpoint,
     following_endpoint,
 ):
-    result = []
+    """Absolute ``[start, end)`` row indices of each row's window."""
+    starts = []
+    ends = []
     if len(groups) == 0:
         offsets = [0, len(values)]
         labels = [0] * len(values)
@@ -183,17 +185,51 @@ def expect(
                 orderby, key(orderby[i] + foll_delta), gbegin, gend, key=key
             )
         )
+        starts.append(start)
+        ends.append(end)
+    return starts, ends
 
-        selection = values[start:end]
-        if len(selection) == 0:
-            result.append(None)
-        else:
-            result.append(selection)
+
+@pytest.fixture
+def expect(values, window_bounds):
+    # Reversed windows (start > end) are empty.
+    result = [
+        values[start:end] or None
+        for start, end in zip(*window_bounds, strict=True)
+    ]
     return pa.array(result, type=pa.list_(pa.int64()))
 
 
-def test_rolling_windows(
-    groups,
+@pytest.fixture
+def keys(groups):
+    if len(groups) == 0:
+        return plc.Table([])
+    return plc.Table([plc.Column.from_arrow(pa.array(groups))])
+
+
+def test_make_window_extents(
+    keys,
+    orderby,
+    sort_order,
+    preceding_endpoint,
+    following_endpoint,
+    window_bounds,
+):
+    window_starts, window_ends = plc.rolling.make_window_extents(
+        keys,
+        plc.Column.from_arrow(pa.array(orderby)),
+        sort_order,
+        plc.types.NullOrder.AFTER,
+        preceding_endpoint,
+        following_endpoint,
+    )
+    starts, ends = window_bounds
+    assert_column_eq(pa.array(starts, type=pa.int32()), window_starts)
+    assert_column_eq(pa.array(ends, type=pa.int32()), window_ends)
+
+
+def test_aggregate_windows(
+    keys,
     orderby,
     values,
     sort_order,
@@ -201,11 +237,43 @@ def test_rolling_windows(
     following_endpoint,
     expect,
 ):
-    if len(groups) == 0:
-        keys = plc.Table([])
-    else:
-        keys = plc.Table([plc.Column.from_arrow(pa.array(groups))])
+    window_starts, window_ends = plc.rolling.make_window_extents(
+        keys,
+        plc.Column.from_arrow(pa.array(orderby)),
+        sort_order,
+        plc.types.NullOrder.AFTER,
+        preceding_endpoint,
+        following_endpoint,
+    )
+    got = plc.rolling.aggregate_windows(
+        input=plc.Column.from_arrow(pa.array(values)),
+        window_starts=window_starts,
+        window_ends=window_ends,
+        min_periods=1,
+        agg=plc.aggregation.collect_list(),
+    )
+    assert_column_eq(expect, got)
 
+
+def test_aggregate_windows_variable_count():
+    values = plc.Column.from_arrow(pa.array([5, 4, 7, 6, 8], type=pa.int32()))
+    starts = plc.Column.from_arrow(pa.array([0, 1, 4], type=pa.int32()))
+    ends = plc.Column.from_arrow(pa.array([5, 3, 2], type=pa.int32()))
+    got = plc.rolling.aggregate_windows(
+        values, starts, ends, 1, plc.aggregation.sum()
+    )
+    assert_column_eq(pa.array([30, 11, None], type=pa.int64()), got)
+
+
+def test_rolling_windows(
+    keys,
+    orderby,
+    values,
+    sort_order,
+    preceding_endpoint,
+    following_endpoint,
+    expect,
+):
     orderby = plc.Column.from_arrow(pa.array(orderby))
     values = plc.Column.from_arrow(pa.array(values))
 

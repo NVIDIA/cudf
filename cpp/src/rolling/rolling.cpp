@@ -7,9 +7,7 @@
 
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column_view.hpp>
-#include <cudf/copying.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
-#include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/rolling.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -46,16 +44,8 @@ std::unique_ptr<column> rolling_window(column_view const& input,
                                        cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  auto defaults =
-    cudf::is_dictionary(input.type()) ? dictionary_column_view(input).indices() : input;
-  return detail::rolling_window(input,
-                                empty_like(defaults)->view(),
-                                preceding_window,
-                                following_window,
-                                min_periods,
-                                agg,
-                                stream,
-                                mr);
+  return detail::rolling_window(
+    input, column_view{}, preceding_window, following_window, min_periods, agg, stream, mr);
 }
 
 // Applies a variable-size rolling window function to the values in a column.
@@ -70,6 +60,18 @@ std::unique_ptr<column> rolling_window(column_view const& input,
   CUDF_FUNC_RANGE();
   return detail::rolling_window(
     input, preceding_window, following_window, min_periods, agg, stream, mr);
+}
+
+std::unique_ptr<column> aggregate_windows(column_view const& input,
+                                          column_view const& window_starts,
+                                          column_view const& window_ends,
+                                          size_type min_periods,
+                                          rolling_aggregation const& agg,
+                                          cuda::stream_ref stream,
+                                          cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  return detail::aggregate_windows(input, window_starts, window_ends, min_periods, agg, stream, mr);
 }
 
 bool is_valid_rolling_aggregation(data_type source, aggregation::Kind kind)

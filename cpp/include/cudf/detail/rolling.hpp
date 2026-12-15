@@ -61,9 +61,8 @@ struct preprocessed_group_info {
  *            column_view const& following_window,
  *            size_type min_periods,
  *            rolling_aggregation const& agg,
+ *            cuda::stream_ref stream,
  *            cudf::memory_resources mr)
- *
- * @param stream CUDA stream used for device memory operations and kernel launches.
  */
 std::unique_ptr<column> rolling_window(column_view const& input,
                                        column_view const& preceding_window,
@@ -72,6 +71,24 @@ std::unique_ptr<column> rolling_window(column_view const& input,
                                        rolling_aggregation const& agg,
                                        cuda::stream_ref stream,
                                        cudf::memory_resources mr);
+
+/**
+ * @copydoc cudf::aggregate_windows(
+ *            column_view const& input,
+ *            column_view const& window_starts,
+ *            column_view const& window_ends,
+ *            size_type min_periods,
+ *            rolling_aggregation const& agg,
+ *            cuda::stream_ref stream,
+ *            cudf::memory_resources mr)
+ */
+std::unique_ptr<column> aggregate_windows(column_view const& input,
+                                          column_view const& window_starts,
+                                          column_view const& window_ends,
+                                          size_type min_periods,
+                                          rolling_aggregation const& agg,
+                                          cuda::stream_ref stream,
+                                          cudf::memory_resources mr);
 
 /**
  * @brief Make a column representing the window offsets for a range-based window
@@ -89,8 +106,8 @@ std::unique_ptr<column> rolling_window(column_view const& input,
  * @param stream CUDA stream used for device memory operations and kernel
  * launches.
  * @param mr Device memory resource used for allocations.
- * @return Column representing the window offsets as requested, suitable for passing to
- * `rolling_window`.
+ * @return Column representing the window bounds as requested, suitable for passing to
+ * `aggregate_windows`.
  */
 [[nodiscard]] std::unique_ptr<column> make_range_window(
   column_view const& orderby,

@@ -1,6 +1,6 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2020-2021, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
@@ -23,7 +23,7 @@ public final class AggregationOverWindow {
             throw new IllegalArgumentException("WindowOptions cannot be null!");
         }
 
-        if (windowOptions.getPrecedingCol() != null || windowOptions.getFollowingCol() != null) {
+        if (windowOptions.getWindowStarts() != null || windowOptions.getWindowEnds() != null) {
             throw new UnsupportedOperationException("Dynamic windows (via columns) are currently unsupported!");
         }
     }

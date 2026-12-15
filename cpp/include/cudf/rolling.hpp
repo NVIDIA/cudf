@@ -197,7 +197,40 @@ struct rolling_request {
 };
 
 /**
+ * @brief Constructs window start and end index columns given window range specifications.
+ *
+ * For each row `i` in `orderby`, the returned columns specify the half-open row interval
+ * `[window_starts[i], window_ends[i])` of rows in the window. If `window_starts[i] >=
+ * window_ends[i]`, the window is empty.
+ *
+ * @param group_keys Possibly empty table of sorted keys defining groups.
+ * @param orderby Column defining window ranges. Must be sorted. If `group_keys` is non-empty, must
+ * be sorted groupwise.
+ * @param order Sort order of the `orderby` column.
+ * @param null_order Null sort order in the sorted `orderby` column. Applies groupwise if
+ * `group_keys` is non-empty.
+ * @param preceding Type of the preceding window.
+ * @param following Type of the following window.
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Device memory resource used to allocate the returned columns' device memory
+ * @return Pair of `(window_starts, window_ends)` INT32 columns defining the half-open window
+ * extents for each row, suitable for passing to `aggregate_windows`.
+ */
+std::pair<std::unique_ptr<column>, std::unique_ptr<column>> make_window_extents(
+  table_view const& group_keys,
+  column_view const& orderby,
+  order order,
+  null_order null_order,
+  range_window_type preceding,
+  range_window_type following,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
  * @brief Constructs preceding and following columns given window range specifications.
+ *
+ * @deprecated Deprecated in 27.02 and will be removed in a future release. Use
+ * `make_window_extents` instead.
  *
  * @param group_keys Possibly empty table of sorted keys defining groups.
  * @param orderby Column defining window ranges. Must be sorted. If `group_keys` is non-empty, must
@@ -212,15 +245,16 @@ struct rolling_request {
  * @return pair of preceding and following columns that define the window bounds for each row,
  * suitable for passing to `rolling_window`.
  */
-std::pair<std::unique_ptr<column>, std::unique_ptr<column>> make_range_windows(
-  table_view const& group_keys,
-  column_view const& orderby,
-  order order,
-  null_order null_order,
-  range_window_type preceding,
-  range_window_type following,
-  cuda::stream_ref stream   = cudf::get_default_stream(),
-  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+[[deprecated(
+  "Use make_window_extents instead.")]] std::pair<std::unique_ptr<column>, std::unique_ptr<column>>
+make_range_windows(table_view const& group_keys,
+                   column_view const& orderby,
+                   order order,
+                   null_order null_order,
+                   range_window_type preceding,
+                   range_window_type following,
+                   cuda::stream_ref stream   = cudf::get_default_stream(),
+                   cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief  Applies a fixed-size rolling window function to the values in a column.
@@ -236,6 +270,11 @@ std::pair<std::unique_ptr<column>, std::unique_ptr<column>> make_range_windows(
  *   this function updates the valid bitmask of the column to indicate which elements are valid.
  *
  * @note Windows near the endpoints of the input are automatically clamped to be in-bounds.
+ * @note If the window start lies after its end (`following_window < 1 - preceding_window`), the
+ * window is empty, matching SQL semantics for such frames.
+ * @note `ROW_NUMBER` returns the 1-based position of the current row within its window, or null
+ * if the window does not contain the current row (`preceding_window < 1` or
+ * `following_window < 0`).
  *
  * Notes on return column types:
  * - The returned column for count aggregation always has `INT32` type.
@@ -419,6 +458,10 @@ struct window_bounds {
  *   1. preceding=1  => Window starts at the current row.
  *   2. preceding=0  => Window starts at 1 past the current row.
  *   3. preceding=-1 => Window starts at 2 past the current row. Etc.
+ *
+ * If the window start lies after its end (`following_window < 1 - preceding_window`), the window
+ * is empty, matching SQL semantics for such frames. For `ROW_NUMBER`, if a row's window does not
+ * contain the current row, the result for that row is null.
  *
  * @param[in] group_keys The (pre-sorted) grouping columns
  * @param[in] input The input column (to be aggregated)
@@ -703,6 +746,9 @@ std::unique_ptr<table> grouped_range_rolling_window(
 /**
  * @brief  Applies a variable-size rolling window function to the values in a column.
  *
+ * @deprecated Deprecated in 27.02 and will be removed in a future release. Use
+ * `aggregate_windows` instead.
+ *
  * This function aggregates values in a window around each element i of the input column, and
  * invalidates the bit mask for element i if there are not enough observations. The window size is
  * dynamic (varying for each element). This matches Pandas' API for DataFrame.rolling with a few
@@ -722,15 +768,16 @@ std::unique_ptr<table> grouped_range_rolling_window(
  * @note All entries in `preceding_window` and `following_window` must produce window extents that
  * are in-bounds for the `input`. That is, for all `i`, it is required that the set of rows defined
  * by the interval `[i - preceding_window[i] + 1, ..., i + following_window[i] + 1)` is a subset of
- * `[0, input.size())`.
+ * `[0, input.size())`. If the start lies at or after the end, the window is empty.
  *
  * @throws cudf::logic_error if window column type is not INT32
+ * @throws cudf::logic_error if `preceding_window` or `following_window` size does not match `input`
  *
  * @param[in] input The input column
- * @param[in] preceding_window A non-nullable column of INT32 window sizes in the forward direction.
- *                             `preceding_window[i]` specifies preceding window size for
- *                             element `i`.
- * @param[in] following_window A non-nullable column of INT32 window sizes in the backward
+ * @param[in] preceding_window A non-nullable column of INT32 window sizes in the backward
+ *                             direction. `preceding_window[i]` specifies preceding window size
+ *                             (including element `i`) for element `i`.
+ * @param[in] following_window A non-nullable column of INT32 window sizes in the forward
  *                             direction. `following_window[i]` specifies following window size
  *                             for element `i`.
  * @param[in] min_periods Minimum number of valid (non-null) observations in window required to
@@ -746,10 +793,64 @@ std::unique_ptr<table> grouped_range_rolling_window(
  *
  * @returns   A nullable output column containing the rolling window results
  */
-std::unique_ptr<column> rolling_window(
+[[deprecated("Use aggregate_windows instead.")]] std::unique_ptr<column> rolling_window(
   column_view const& input,
   column_view const& preceding_window,
   column_view const& following_window,
+  size_type min_periods,
+  rolling_aggregation const& agg,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Aggregates values over contiguous windows of an input column.
+ *
+ * Each output row `i` aggregates values in the half-open interval
+ * `[window_starts[i], window_ends[i])` of @p input, invalidating the bit mask for output row `i`
+ * if there are fewer than @p min_periods valid observations.
+ *
+ * Because window extents are specified as absolute row indices into @p input, the number of output
+ * rows is `window_starts.size()`, which need not equal `input.size()`. For all `i`, it is required
+ * that `0 <= window_starts[i] <= input.size()` and `0 <= window_ends[i] <= input.size()`. If
+ * `window_starts[i] >= window_ends[i]`, the window is empty (matching SQL semantics for frames
+ * whose start lies after their end).
+ *
+ * Aggregations that refer to the current row (`LEAD`, `LAG`, and `ROW_NUMBER`) are only defined
+ * when there is exactly one window per input row, i.e. `window_starts.size() == input.size()`.
+ * `ROW_NUMBER` returns the 1-based position of row `i` within `[window_starts[i], window_ends[i])`,
+ * or null if `i` lies outside that interval.
+ *
+ * @throws cudf::logic_error if window column type is not INT32
+ * @throws cudf::logic_error if `window_starts` and `window_ends` have different sizes, or have
+ * nulls.
+ * @throws cudf::logic_error if `agg` is LEAD, LAG, or ROW_NUMBER and
+ * `window_starts.size() != input.size()`
+ * @throws cudf::logic_error if `input` is a childless dictionary column, `window_starts` is
+ * non-empty, and `agg` is MIN or MAX
+ *
+ * @param[in] input The input column
+ * @param[in] window_starts A non-nullable column of INT32 absolute row indices.
+ *                          `window_starts[i]` is the (inclusive) start of window `i`.
+ * @param[in] window_ends A non-nullable column of INT32 absolute row indices.
+ *                        `window_ends[i]` is the (exclusive) end of window `i`.
+ * @param[in] min_periods Minimum number of valid (non-null) observations in window required to
+ *                        produce a valid result. If the number of valid observations is less than
+ *                        `min_periods`, the result for element `i` is null, except when
+ *                        `min_periods=0`. When `min_periods=0`, aggregations return identity values
+ *                        for windows with insufficient observations: SUM and COUNT return 0, MIN
+ *                        returns the maximum value for the type, MAX returns the minimum value for
+ *                        the type. Note: MEAN behavior is undefined for empty windows.
+ * @param[in] agg The window aggregation type (sum, max, min, etc.)
+ * @param[in] stream CUDA stream used for device memory operations and kernel launches
+ * @param[in] mr Device memory resource used to allocate the returned column's device memory
+ *
+ * @returns   A nullable output column with `window_starts.size()` rows containing the aggregated
+ *            window results
+ */
+std::unique_ptr<column> aggregate_windows(
+  column_view const& input,
+  column_view const& window_starts,
+  column_view const& window_ends,
   size_type min_periods,
   rolling_aggregation const& agg,
   cuda::stream_ref stream   = cudf::get_default_stream(),

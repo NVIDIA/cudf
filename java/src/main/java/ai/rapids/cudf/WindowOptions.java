@@ -36,8 +36,9 @@ public class WindowOptions implements AutoCloseable {
   private final int minPeriods;
   private final Scalar precedingScalar;
   private final Scalar followingScalar;
-  private final ColumnVector precedingCol;
-  private final ColumnVector followingCol;
+  private final ColumnVector windowStarts;
+  private final ColumnVector windowEnds;
+  private final boolean windowColsAreExtents;
   // Single internal representation of the order-by columns: three parallel, non-empty arrays.
   // They are null only when no order-by was set, which selects a ROWS frame. The single-column
   // builder setters normalize to length-1 arrays in build(), so both construction paths produce
@@ -59,14 +60,15 @@ public class WindowOptions implements AutoCloseable {
     if (followingScalar != null) {
       followingScalar.incRefCount();
     }
-    this.precedingCol = builder.precedingCol;
-    if (precedingCol != null) {
-      precedingCol.incRefCount();
+    this.windowStarts = builder.windowStarts;
+    if (windowStarts != null) {
+      windowStarts.incRefCount();
     }
-    this.followingCol = builder.followingCol;
-    if (followingCol != null) {
-      followingCol.incRefCount();
+    this.windowEnds = builder.windowEnds;
+    if (windowEnds != null) {
+      windowEnds.incRefCount();
     }
+    this.windowColsAreExtents = builder.windowColsAreExtents;
     this.orderByColumnIndices = builder.normalizedOrderByColumnIndices();
     this.orderByAscendingFlags = builder.normalizedOrderByAscendingFlags();
     this.orderByNullsFirstFlags = builder.normalizedOrderByNullsFirstFlags();
@@ -87,12 +89,17 @@ public class WindowOptions implements AutoCloseable {
               Arrays.equals(this.orderByNullsFirstFlags, o.orderByNullsFirstFlags) &&
               this.frameType == o.frameType &&
               this.precedingBoundsExtent == o.precedingBoundsExtent &&
-              this.followingBoundsExtent == o.followingBoundsExtent;
-      if (precedingCol != null) {
-        ret = ret && precedingCol.equals(o.precedingCol);
+              this.followingBoundsExtent == o.followingBoundsExtent &&
+              this.windowColsAreExtents == o.windowColsAreExtents;
+      if (windowStarts != null) {
+        ret = ret && windowStarts.equals(o.windowStarts);
+      } else {
+        ret = ret && o.windowStarts == null;
       }
-      if (followingCol != null) {
-        ret = ret && followingCol.equals(o.followingCol);
+      if (windowEnds != null) {
+        ret = ret && windowEnds.equals(o.windowEnds);
+      } else {
+        ret = ret && o.windowEnds == null;
       }
       if (precedingScalar != null) {
         ret = ret && precedingScalar.equals(o.precedingScalar);
@@ -113,11 +120,11 @@ public class WindowOptions implements AutoCloseable {
     ret = 31 * ret + Arrays.hashCode(orderByAscendingFlags);
     ret = 31 * ret + Arrays.hashCode(orderByNullsFirstFlags);
     ret = 31 * ret + frameType.hashCode();
-    if (precedingCol != null) {
-      ret = 31 * ret + precedingCol.hashCode();
+    if (windowStarts != null) {
+      ret = 31 * ret + windowStarts.hashCode();
     }
-    if (followingCol != null) {
-      ret = 31 * ret + followingCol.hashCode();
+    if (windowEnds != null) {
+      ret = 31 * ret + windowEnds.hashCode();
     }
     if (precedingScalar != null) {
       ret = 31 * ret + precedingScalar.hashCode();
@@ -127,6 +134,7 @@ public class WindowOptions implements AutoCloseable {
     }
     ret = 31 * ret + precedingBoundsExtent.hashCode();
     ret = 31 * ret + followingBoundsExtent.hashCode();
+    ret = 31 * ret + Boolean.hashCode(windowColsAreExtents);
     return ret;
   }
 
@@ -140,9 +148,11 @@ public class WindowOptions implements AutoCloseable {
 
   Scalar getFollowingScalar() { return this.followingScalar; }
 
-  ColumnVector getPrecedingCol() { return precedingCol; }
+  ColumnVector getWindowStarts() { return this.windowStarts; }
 
-  ColumnVector getFollowingCol() { return this.followingCol; }
+  ColumnVector getWindowEnds() { return this.windowEnds; }
+
+  boolean areWindowColsExtents() { return this.windowColsAreExtents; }
 
   @Deprecated
   int getTimestampColumnIndex() { return getOrderByColumnIndex(); }
@@ -203,8 +213,9 @@ public class WindowOptions implements AutoCloseable {
     // for range window
     private Scalar precedingScalar = null;
     private Scalar followingScalar = null;
-    private ColumnVector precedingCol = null;
-    private ColumnVector followingCol = null;
+    private ColumnVector windowStarts = null;
+    private ColumnVector windowEnds = null;
+    private boolean windowColsAreExtents = false;
     // Single-column order-by accumulators. orderByColumnIndex defaults to -1, but -1 alone does
     // NOT mark the order-by as set; singleColumnOrderBySet (flipped only by the index setter) is
     // the explicit RANGE discriminator, replacing the old "index == -1" sentinel. A bare
@@ -242,7 +253,9 @@ public class WindowOptions implements AutoCloseable {
      *                     precedingCol will be live outside of WindowOptions.
      * @param followingCol the number of rows in the window after the current row.
      *                     followingCol will be live outside of WindowOptions.
+     * @deprecated Use {@link #windowExtents(ColumnVector, ColumnVector)} instead.
      */
+    @Deprecated
     public Builder window(ColumnVector precedingCol, ColumnVector followingCol) {
       if (precedingCol == null || precedingCol.hasNulls()) {
         throw new IllegalArgumentException("preceding cannot be null or have nulls");
@@ -250,14 +263,62 @@ public class WindowOptions implements AutoCloseable {
       if (followingCol == null || followingCol.hasNulls()) {
         throw new IllegalArgumentException("following cannot be null or have nulls");
       }
-      if (precedingBoundsExtent != RangeExtentType.BOUNDED || precedingScalar != null) {
+      if (precedingBoundsExtent != RangeExtentType.BOUNDED || precedingScalar != null || this.windowStarts != null) {
         throw new IllegalStateException("preceding has already been set a different way");
       }
-      if (followingBoundsExtent != RangeExtentType.BOUNDED || followingScalar != null) {
+      if (followingBoundsExtent != RangeExtentType.BOUNDED || followingScalar != null || this.windowEnds != null) {
         throw new IllegalStateException("following has already been set a different way");
       }
-      this.precedingCol = precedingCol;
-      this.followingCol = followingCol;
+      this.windowStarts = precedingCol;
+      this.windowEnds = followingCol;
+      this.windowColsAreExtents = false;
+      return this;
+    }
+
+    /**
+     * Set the extent of each window as absolute row indices into the input column. There is one
+     * output row per window, so the result has {@code windowStarts.getRowCount()} rows, which
+     * need not match the input; LEAD, LAG and ROW_NUMBER require exactly one window per input
+     * row. Output row {@code i} aggregates input rows in the half-open interval
+     * {@code [windowStarts[i], windowEnds[i])}. It is required that, for all {@code i},
+     * {@code 0 <= windowStarts[i] <= input.getRowCount()} and
+     * {@code 0 <= windowEnds[i] <= input.getRowCount()}; this is not checked and violating it
+     * is undefined behaviour. If {@code windowStarts[i] >= windowEnds[i]} the window is empty
+     * (matching SQL semantics for frames whose start lies after their end).
+     *
+     * Note that, unlike {@link #window(Scalar, Scalar)}, these are not window sizes relative
+     * to the current row.
+     *
+     * This does not take ownership of the columns passed in so you have to be sure that the
+     * lifetime of the column outlives this operation.
+     * @param windowStarts INT32 column of the start of each window.
+     *                    windowStarts will be live outside of WindowOptions.
+     * @param windowEnds INT32 column of the end of each window (one past its last row).
+     *                  windowEnds will be live outside of WindowOptions.
+     */
+    public Builder windowExtents(ColumnVector windowStarts, ColumnVector windowEnds) {
+      if (windowStarts == null || windowStarts.hasNulls()) {
+        throw new IllegalArgumentException("windowStarts cannot be null or have nulls");
+      }
+      if (windowEnds == null || windowEnds.hasNulls()) {
+        throw new IllegalArgumentException("windowEnds cannot be null or have nulls");
+      }
+      if (!DType.INT32.equals(windowStarts.getType()) || !DType.INT32.equals(windowEnds.getType())) {
+        throw new IllegalArgumentException("windowStarts and windowEnds must have INT32 type");
+      }
+      if (windowStarts.getRowCount() != windowEnds.getRowCount()) {
+        throw new IllegalArgumentException(
+            "windowStarts and windowEnds must have the same number of rows");
+      }
+      if (precedingBoundsExtent != RangeExtentType.BOUNDED || precedingScalar != null || this.windowStarts != null) {
+        throw new IllegalStateException("window starts have already been set a different way");
+      }
+      if (followingBoundsExtent != RangeExtentType.BOUNDED || followingScalar != null || this.windowEnds != null) {
+        throw new IllegalStateException("window ends have already been set a different way");
+      }
+      this.windowStarts = windowStarts;
+      this.windowEnds = windowEnds;
+      this.windowColsAreExtents = true;
       return this;
     }
 
@@ -349,7 +410,7 @@ public class WindowOptions implements AutoCloseable {
     }
 
     public Builder currentRowPreceding() {
-      if (precedingCol != null || precedingScalar != null) {
+      if (windowStarts != null || precedingScalar != null) {
         throw new IllegalStateException("preceding has already been set a different way");
       }
       this.precedingBoundsExtent = RangeExtentType.CURRENT_ROW;
@@ -357,7 +418,7 @@ public class WindowOptions implements AutoCloseable {
     }
 
     public Builder currentRowFollowing() {
-      if (followingCol != null || followingScalar != null) {
+      if (windowEnds != null || followingScalar != null) {
         throw new IllegalStateException("following has already been set a different way");
       }
       this.followingBoundsExtent = RangeExtentType.CURRENT_ROW;
@@ -365,7 +426,7 @@ public class WindowOptions implements AutoCloseable {
     }
 
     public Builder unboundedPreceding() {
-      if (precedingCol != null || precedingScalar != null) {
+      if (windowStarts != null || precedingScalar != null) {
         throw new IllegalStateException("preceding has already been set a different way");
       }
       this.precedingBoundsExtent = RangeExtentType.UNBOUNDED;
@@ -373,7 +434,7 @@ public class WindowOptions implements AutoCloseable {
     }
 
     public Builder unboundedFollowing() {
-      if (followingCol != null || followingScalar != null) {
+      if (windowEnds != null || followingScalar != null) {
         throw new IllegalStateException("following has already been set a different way");
       }
       this.followingBoundsExtent = RangeExtentType.UNBOUNDED;
@@ -388,7 +449,7 @@ public class WindowOptions implements AutoCloseable {
       if (preceding == null || !preceding.isValid()) {
         throw new IllegalArgumentException("preceding cannot be null");
       }
-      if (precedingBoundsExtent != RangeExtentType.BOUNDED || precedingCol != null) {
+      if (precedingBoundsExtent != RangeExtentType.BOUNDED || windowStarts != null) {
         throw new IllegalStateException("preceding has already been set a different way");
       }
       this.precedingScalar = preceding;
@@ -403,7 +464,7 @@ public class WindowOptions implements AutoCloseable {
       if (following == null || !following.isValid()) {
         throw new IllegalArgumentException("following cannot be null");
       }
-      if (followingBoundsExtent != RangeExtentType.BOUNDED || followingCol != null) {
+      if (followingBoundsExtent != RangeExtentType.BOUNDED || windowEnds != null) {
         throw new IllegalStateException("following has already been set a different way");
       }
       this.followingScalar = following;
@@ -459,11 +520,11 @@ public class WindowOptions implements AutoCloseable {
     if (followingScalar != null) {
       followingScalar.incRefCount();
     }
-    if (precedingCol != null) {
-      precedingCol.incRefCount();
+    if (windowStarts != null) {
+      windowStarts.incRefCount();
     }
-    if (followingCol != null) {
-      followingCol.incRefCount();
+    if (windowEnds != null) {
+      windowEnds.incRefCount();
     }
     return this;
   }
@@ -476,11 +537,11 @@ public class WindowOptions implements AutoCloseable {
     if (followingScalar != null) {
       followingScalar.close();
     }
-    if (precedingCol != null) {
-      precedingCol.close();
+    if (windowStarts != null) {
+      windowStarts.close();
     }
-    if (followingCol != null) {
-      followingCol.close();
+    if (windowEnds != null) {
+      windowEnds.close();
     }
   }
 }

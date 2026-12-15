@@ -82,3 +82,41 @@ def test_at_expansion_preserves_write_from_warning_hook(monkeypatch, frame):
         obj.at[(1, "v") if frame else 1] = 2
     series = obj["v"] if frame else obj
     assert series.to_arrow().to_pylist() == [9, 2]
+
+
+@pytest.mark.parametrize(
+    "index,key",
+    [
+        (pd.to_timedelta([1], unit="D"), pd.Timedelta(days=1)),
+        (pd.Index([0], dtype="uint8"), -1),
+        (pd.Index([255], dtype="uint8"), -1),
+        (None, (slice(None), "a")),
+        (None, (slice(None), "b")),
+    ],
+)
+def test_at_expansion_lookup(index, key):
+    expected = (
+        pd.DataFrame({"a": [1, 2]})
+        if index is None
+        else pd.Series([1], index=index)
+    )
+    actual = cudf.from_pandas(expected)
+
+    def assign(obj):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            obj.at[key] = 9
+        return [(w.category, str(w.message)) for w in caught]
+
+    assert assign(expected) == assign(actual)
+    assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+def test_at_expansion_warns_before_validation():
+    obj = cudf.Series([1], index=["a"])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", pd.errors.Pandas4Warning)
+        with pytest.raises(pd.errors.Pandas4Warning, match="Setting a value"):
+            obj.at["b"] = [2, 3]
+    assert_eq(obj, pd.Series([1], index=["a"]))

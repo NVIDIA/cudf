@@ -39,6 +39,7 @@ from pandas.tseries.holiday import (
 
 import cudf
 from cudf.core._compat import PANDAS_GE_31
+from cudf.core.indexing_utils import warn_at_expansion
 
 from ... import testing as cudf_testing
 from ..annotation import nvtx
@@ -392,10 +393,29 @@ def _slow_to_fast_series(slow):
     return cudf.from_pandas(slow)
 
 
+def _at_setitem(self, key, value):
+    def set_or_defer(indexer, key, value):
+        if isinstance(indexer, pd.core.indexing._AtIndexer):
+            indexer[key] = value
+        elif indexer._is_expanding(key, value):
+            return type(indexer._frame).__name__
+        else:
+            indexer._frame.loc[key] = value
+        return None
+
+    # Emit once outside the retry boundary. A hook can raise or change
+    # the parent's backing object, so dispatch the write on the live parent.
+    name, _ = _fast_slow_function_call(set_or_defer, self, key, value)
+    if name is not None:
+        warn_at_expansion(name)
+        self._fsproxy_parents[0].loc[key] = value
+
+
 _SeriesAtIndexer = make_intermediate_proxy_type(
     "_SeriesAtIndexer",
     cudf.core.series._SeriesAtIndexer,
     pd.core.indexing._AtIndexer,
+    additional_attributes={"__setitem__": _at_setitem} if PANDAS_GE_31 else {},
 )
 
 
@@ -1305,6 +1325,7 @@ _AtIndexer = make_intermediate_proxy_type(
     "_AtIndexer",
     cudf.core.dataframe._DataFrameAtIndexer,
     pd.core.indexing._AtIndexer,
+    additional_attributes={"__setitem__": _at_setitem} if PANDAS_GE_31 else {},
 )
 
 _iAtIndexer = make_intermediate_proxy_type(

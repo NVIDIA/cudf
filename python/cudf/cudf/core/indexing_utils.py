@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
@@ -107,26 +106,34 @@ def invalid_at_indexer(legacy_error: object) -> pd.errors.InvalidIndexError:
     return pd.errors.InvalidIndexError(legacy_error)
 
 
-def warn_if_expanding_at(
-    frame: DataFrame | Series, key: Any, value: Any
-) -> None:
+def is_at_expansion(frame: DataFrame | Series, key: Any) -> bool:
     if not PANDAS_GE_31:
-        return
+        return False
     if isinstance(frame, cudf.DataFrame):
-        if key[0] in frame.index and key[1] in frame._data.to_pandas_index:
-            return
-    elif (
-        key[0] if isinstance(key, tuple) and len(key) == 1 else key
-    ) in frame.index:
-        return
+        row, column = key
+        if (
+            not isinstance(column, slice)
+            and column not in frame._data.to_pandas_index
+        ):
+            return True
+    else:
+        row = key[0] if isinstance(key, tuple) and len(key) == 1 else key
+    if isinstance(row, slice):
+        return False
+    if isinstance(frame.index, (MultiIndex, cudf.RangeIndex)):
+        return row not in frame.index
+    # Use the same label resolution as the write, including timedelta
+    # scalars and labels outside the index dtype's bounds.
+    try:
+        frame.index.to_series().loc._loc_to_iloc(row)
+    except KeyError:
+        return True
+    return False
 
-    # Check support before warning so a pandas fallback warns only once.
-    # Re-evaluate the write on live data after any warning hook runs.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", pd.errors.Pandas4Warning)
-        frame.copy(deep=False).loc[key] = value
+
+def warn_at_expansion(name: str) -> None:
     _warn_pandas_31_deprecation(
-        f"Setting a value on a {type(frame).__name__} via .at with a key "
+        f"Setting a value on a {name} via .at with a key "
         "that does not exist in the index is deprecated "
         "and will raise a KeyError in a future version. "
         "Use .loc instead."

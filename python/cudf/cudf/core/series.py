@@ -360,6 +360,14 @@ class _SeriesLocIndexer(_FrameIndexer):
             arg = arg[0]
         if _is_scalar_or_zero_d_array(arg):
             index_dtype = self._frame.index.dtype
+            if (
+                is_integer(arg)
+                and isinstance(index_dtype, np.dtype)
+                and index_dtype.kind in "iu"
+            ):
+                limits = np.iinfo(index_dtype)
+                if not limits.min <= int(arg) <= limits.max:
+                    raise KeyError(arg)
             if isinstance(index_dtype, cudf.IntervalDtype) and not isinstance(
                 arg, pd.Interval
             ):
@@ -440,12 +448,16 @@ class _SeriesAtIndexer(_SeriesLocIndexer):
         )
         return super().__getitem__(key)
 
-    @_performance_tracking
-    def __setitem__(self, key, value):
+    def _is_expanding(self, key, value):
         labels = key if isinstance(key, tuple) else (key,)
         if any(not is_scalar(label) for label in labels):
             raise indexing_utils.invalid_at_indexer(key)
-        indexing_utils.warn_if_expanding_at(self._frame, key, value)
+        return indexing_utils.is_at_expansion(self._frame, key)
+
+    @_performance_tracking
+    def __setitem__(self, key, value):
+        if self._is_expanding(key, value):
+            indexing_utils.warn_at_expansion(type(self._frame).__name__)
         return super().__setitem__(key, value)
 
 

@@ -32,6 +32,7 @@ import cudf
 from cudf.api.extensions import no_default
 from cudf.api.types import (
     is_dict_like,
+    is_integer,
     is_list_like,
     is_scalar,
     is_string_dtype,
@@ -295,6 +296,14 @@ class _FrameIndexer:
                     new_index_col, name=int_idx.name
                 )
         else:
+            if (
+                is_integer(key_val)
+                and isinstance(idx.dtype, np.dtype)
+                and idx.dtype.kind in "iu"
+                and idx.dtype.itemsize < 8
+            ):
+                # Promote a narrow index using the scalar's range.
+                key_val = np.min_scalar_type(key_val).type(key_val)
             new_index_col = _append_new_row(idx._column, key_val)
             idx_copy = cudf.Index._from_column(new_index_col, name=idx.name)
 

@@ -566,8 +566,7 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
         )
         return super().__getitem__(key)
 
-    @_performance_tracking
-    def __setitem__(self, key, value):
+    def _is_expanding(self, key, value):
         indexing_utils.validate_scalar_key(
             key, "Invalid call for scalar access (getting)!"
         )
@@ -579,7 +578,12 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
             raise ValueError(
                 "Not enough indexers for scalar access (setting)!"
             )
-        indexing_utils.warn_if_expanding_at(self._frame, key, value)
+        return indexing_utils.is_at_expansion(self._frame, key)
+
+    @_performance_tracking
+    def __setitem__(self, key, value):
+        if self._is_expanding(key, value):
+            indexing_utils.warn_at_expansion(type(self._frame).__name__)
         return super().__setitem__(key, value)
 
 

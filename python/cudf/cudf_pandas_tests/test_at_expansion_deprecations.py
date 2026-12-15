@@ -67,3 +67,35 @@ def test_supported_at_expansion_runs_on_gpu(kind, monkeypatch):
     assert actual._fsproxy_state is _State.FAST
     assert len(actual_warnings) == int(PANDAS_GE_31)
     assert actual.at[key] == 2
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+@pytest.mark.parametrize("raises", [True, False])
+def test_at_expansion_warning_hook_runs_once(monkeypatch, raises):
+    def assign():
+        obj = pd.DataFrame({"a": [10]})
+        calls = []
+
+        def callback(message, *args, **kwargs):
+            calls.append(str(message))
+            if raises:
+                raise RuntimeError("callback")
+            obj["a"] = ["x"]
+
+        with warnings.catch_warnings(), monkeypatch.context() as m:
+            warnings.simplefilter("always")
+            m.setattr(warnings, "showwarning", callback)
+            if raises:
+                with pytest.raises(RuntimeError, match="callback"):
+                    obj.at[1, "a"] = 20
+            else:
+                with pytest.raises(TypeError, match="Invalid value"):
+                    obj.at[1, "a"] = 20
+        return calls, obj
+
+    with disable_module_accelerator():
+        expected_calls, expected = assign()
+    calls, obj = assign()
+    assert calls == expected_calls
+    with disable_module_accelerator():
+        pd.testing.assert_frame_equal(_slow_arg(obj), expected)

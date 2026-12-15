@@ -59,15 +59,20 @@ if [[ ${RAPIDS_BUILD_TYPE:-} == pull-request && -n ${NUM_SHARDS} ]]; then
     test_timeout=30m
 fi
 
+pytest_workers=8
 if [[ ${PANDAS_TESTS_BRANCH} == pr ]]; then
     # Nightly tests exercise the default allocator for larger-than-memory workloads.
     export CUDF_PANDAS_RMM_MODE=async
+    # Exercise higher concurrency on the PR test runners.
+    pytest_workers=12
 fi
+
+rapids-logger "Running pytest with ${pytest_workers} workers on $(nproc) available logical CPUs"
 
 timeout "${test_timeout}" bash python/cudf/cudf/pandas/scripts/run-pandas-tests.sh \
   --durations=50 \
   --durations-min=1 \
-  --numprocesses 8 \
+  --numprocesses "${pytest_workers}" \
   --tb=line \
   --max-worker-restart=3 \
   --junitxml="${RAPIDS_TESTS_DIR}/junit-cudf-pandas.xml" \

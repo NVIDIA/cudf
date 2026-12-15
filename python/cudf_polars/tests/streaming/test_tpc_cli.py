@@ -210,11 +210,10 @@ def test_tpc_fixture_raise_on_fail(
     assert options.to_engine_options()["raise_on_fail"] is expected
 
 
-def test_serialize_does_not_apply_unknown_rapidsmpf_env_mode(
+def test_run_config_checks_rapidsmpf_options_at_startup(
     clean_rapidsmpf_env: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     clean_rapidsmpf_env.setenv("RAPIDSMPF_NOT_A_REAL_OPTION", "x")
-    clean_rapidsmpf_env.setenv("CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE", "raise")
     args = parse_args(
         [
             "1",
@@ -228,7 +227,5 @@ def test_serialize_does_not_apply_unknown_rapidsmpf_env_mode(
         num_queries=PDSDSPolarsQueries.num_queries,
     )
     vars(args).update({"query_set": PDSDSPolarsQueries.name})
-    run_config = RunConfig.from_args(args)
-    result = run_config.serialize(engine=None, quent_archive=None)
-    rapidsmpf = result["streaming_options"]["rapidsmpf"]
-    assert rapidsmpf["not_a_real_option"] == "x"
+    with pytest.raises(ValueError, match="RAPIDSMPF_NOT_A_REAL_OPTION"):
+        RunConfig.from_args(args)

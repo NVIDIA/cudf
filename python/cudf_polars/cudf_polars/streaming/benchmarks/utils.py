@@ -666,6 +666,9 @@ class RunConfig:
         from cudf_polars.engine.options import StreamingOptions
 
         streaming_options = StreamingOptions._from_argparse(args)
+        # Fail on unknown rapidsmpf options at startup, also for runs that
+        # build no engine, such as DuckDB.
+        streaming_options.to_rapidsmpf_options()
 
         path = args.path
         name = args.query_set
@@ -823,11 +826,7 @@ class RunConfig:
             "timestamp": self.timestamp,
             "command_line": self.command_line,
             "streaming_options": {
-                # Record the options without applying unknown_rapidsmpf_env_mode,
-                # so a finished run always gets its report.
-                "rapidsmpf": opts.to_rapidsmpf_options(
-                    unknown_rapidsmpf_env_mode="forward"
-                ).get_strings(),
+                "rapidsmpf": opts.to_rapidsmpf_options().get_strings(),
                 "executor": opts.to_executor_options(),
                 "engine": {k: str(v) for k, v in opts.to_engine_options().items()},
             },

@@ -119,7 +119,7 @@ jobs:
         with:
           path: ${{ env.CPM_CACHE_DIR }}
           # A changed dependency declaration gets a fresh entry with no stale fallback.
-          key: cpm-source-v1-linux-${{ inputs.package-format }}-${{ hashFiles('VERSION', 'RAPIDS_BRANCH', 'dependencies.yaml', '**/CMakeLists.txt', '**/*.cmake', '**/*.patch', 'cpp/cmake/thirdparty/patches/**', '**/pyproject.toml', 'conda/recipes/**/*.yaml', 'build.sh', 'ci/build_*.sh', '.github/workflows/package-build.yaml') }}
+          key: cpm-source-linux-${{ inputs.package-format }}-${{ hashFiles('VERSION', 'RAPIDS_BRANCH', 'dependencies.yaml', '**/CMakeLists.txt', '**/*.cmake', '**/*.patch', 'cpp/cmake/thirdparty/patches/**', '**/pyproject.toml', 'conda/recipes/**/*.yaml', 'build.sh', 'ci/build_*.sh', '.github/workflows/package-build.yaml') }}
       - name: Restore Cython cache
         id: cython-cache-restore
         if: inputs.package-format == 'wheel' && inputs.pure-package == false

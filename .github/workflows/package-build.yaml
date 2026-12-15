@@ -231,8 +231,8 @@ jobs:
         if: >-
           inputs.pure-package == false &&
           github.ref == 'refs/heads/main' &&
-          (github.event_name == 'push' ||
-           (github.event_name == 'workflow_dispatch' && inputs.build_type == 'nightly' && inputs.branch == 'main')) &&
+          (inputs.build_type == 'branch' || inputs.build_type == 'nightly') &&
+          (inputs.branch == '' || inputs.branch == 'main') &&
           strategy.job-index == 0 &&
           steps.cpm-cache-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0

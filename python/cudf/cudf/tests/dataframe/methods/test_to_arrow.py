@@ -211,10 +211,13 @@ def test_dataframe_roundtrip_arrow_struct_dtype(data):
 
 
 @pytest.mark.parametrize("compatible", [False, True])
-def test_to_arrow_multiindex_columns_keeps_physical_row_index(compatible):
+@pytest.mark.parametrize("name", ["row", "('a', 'u')"])
+def test_to_arrow_multiindex_columns_keeps_physical_row_index(
+    compatible, name
+):
     source = pd.DataFrame(
         [[1, 2]],
-        index=pd.Index([3], name="row"),
+        index=pd.Index([3], name=name),
         columns=pd.MultiIndex.from_tuples([("a", "u"), ("b", "v")]),
     )
     with (
@@ -224,12 +227,44 @@ def test_to_arrow_multiindex_columns_keeps_physical_row_index(compatible):
         warnings.simplefilter("error", pd.errors.Pandas4Warning)
         table = cudf.from_pandas(source).to_arrow(preserve_index=True)
     pd.testing.assert_frame_equal(table.to_pandas(), source)
+    assert cudf.DataFrame.from_arrow(table).index.name == name
+
+
+@pytest.mark.parametrize("name", [None, "row"])
+def test_arrow_generated_index_name_roundtrip(name):
+    frame = cudf.DataFrame(
+        {"__index_level_0__": [8, 9]},
+        index=cudf.RangeIndex(5, 9, 2, name=name),
+    )
+    table = frame.to_arrow(preserve_index=True)
+    assert table.schema.pandas_metadata["index_columns"] == [
+        "__index_level_1__"
+    ]
+    assert_eq(cudf.DataFrame.from_arrow(table), frame, check_index_type=False)
+
+
+@pytest.mark.parametrize("range_first", [False, True])
+def test_append_range_with_generated_index_collision(tmp_path, range_first):
+    frames = [
+        pd.DataFrame({"__index_level_0__": [10, 11]}, index=index)
+        for index in (pd.RangeIndex(5, 9, 2), pd.Index([2, 4]))
+    ]
+    if not range_first:
+        frames.reverse()
+    for frame in frames:
+        cudf.from_pandas(frame).to_parquet(tmp_path, engine="pyarrow")
+    expected = pd.concat(frames).sort_index()
+    pd.testing.assert_frame_equal(
+        pd.read_parquet(tmp_path).sort_index(), expected
+    )
+    assert_eq(cudf.read_parquet(tmp_path).sort_index(), expected)
 
 
 @pytest.mark.parametrize("spec", ["columns", "arrow", "tuple"])
 @pytest.mark.parametrize("data_key", [False, True])
+@pytest.mark.parametrize("all_fields", [False, True])
 def test_pyarrow_dataset_partitions_by_generated_index_field(
-    tmp_path, spec, data_key
+    tmp_path, spec, data_key, all_fields
 ):
     import pyarrow.dataset as ds
     import pyarrow.parquet as pq
@@ -238,17 +273,30 @@ def test_pyarrow_dataset_partitions_by_generated_index_field(
     frame = pd.DataFrame({"value": [42, 43]}, index=pd.RangeIndex(5, 9, 2))
     if data_key:
         frame[key] = [10, 11]
+    fields = [key]
+    if all_fields:
+        frame = frame.drop(columns="value")
+        if data_key:
+            fields.append("__index_level_1__")
     if spec == "columns":
-        kwargs = {"partition_cols": [key]}
+        kwargs = {"partition_cols": fields}
     elif spec == "tuple":
-        kwargs = {"partitioning": (key,), "partitioning_flavor": "hive"}
+        kwargs = {"partitioning": tuple(fields), "partitioning_flavor": "hive"}
     else:
         kwargs = {
             "partitioning": ds.partitioning(
-                pa.schema([(key, pa.int64())]), flavor="hive"
+                pa.schema([(field, pa.int64()) for field in fields]),
+                flavor="hive",
             )
         }
     storage = tmp_path / "actual"
+    if all_fields:
+        with pytest.raises(ValueError, match="non-partition field"):
+            cudf.from_pandas(frame).to_parquet(
+                storage, engine="pyarrow", **kwargs
+            )
+        assert not storage.exists()
+        return
     cudf.from_pandas(frame).to_parquet(storage, engine="pyarrow", **kwargs)
     values_by_partition = {}
     for part in storage.glob(f"{key}=*/*.parquet"):

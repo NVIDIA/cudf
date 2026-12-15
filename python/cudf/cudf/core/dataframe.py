@@ -6457,16 +6457,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         out = out.set_index(idx)
                 else:
                     out = out.set_index(index_col)
-            if (
-                len(out.index.names) == 1
-                and out.index.names[0] == "__index_level_0__"
-            ):
-                for col_meta in pd_meta["columns"]:
-                    if col_meta["field_name"] == "__index_level_0__":
-                        out.index.name = col_meta["name"]
-                        break
-                else:
-                    out.index.name = None
+                    logical_names = {
+                        col["field_name"]: col["name"]
+                        for col in pd_meta["columns"]
+                    }
+                    out.index.names = [
+                        logical_names.get(name, name) for name in index_col
+                    ]
         return out
 
     @_performance_tracking
@@ -6528,34 +6525,32 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     }
                 ]
             else:
-                if isinstance(index, cudf.RangeIndex):
-                    index = index._as_int_index()
-                    for level in itertools.count():
-                        field_name = f"__index_level_{level}__"
-                        if field_name not in out.column_names:
-                            index.name = field_name
-                            break
                 if isinstance(index, MultiIndex):
-                    index_descr = index._column_names
                     index_levels = index.levels
-                else:
-                    index_descr = (
-                        index.names if index.name is not None else ("index",)
-                    )
-                for gen_name, col_name in zip(
-                    index_descr, index._column_names, strict=True
+                fields = []
+                for level, (label, col) in enumerate(
+                    zip(index.names, index._columns, strict=True)
                 ):
-                    field_name = str(gen_name)
-                    if field_name in out.column_names:
-                        raise ValueError(
-                            f"cannot insert {field_name}, already exists"
-                        )
-                    column = index._data[col_name].to_arrow()
+                    if isinstance(index, cudf.RangeIndex):
+                        label = None
+                    elif label is None and not isinstance(index, MultiIndex):
+                        label = "index"
+                    # Arrow stringifies column labels, including tuples. Use
+                    # a free field and retain the logical name in metadata.
+                    field = str(label)
+                    if label is None or field in out.column_names:
+                        for i in itertools.count(level):
+                            field = f"__index_level_{i}__"
+                            if field not in out.column_names:
+                                break
+                    fields.append(field)
+                    column = col.to_arrow()
                     out = (
-                        out.append_column(field_name, column)
+                        out.append_column(field, column)
                         if out.num_columns
-                        else pa.table({field_name: column})
+                        else pa.table({field: column})
                     )
+                index_descr = fields
 
         # PyArrow stubs don't recognize pandas_compat attribute
         metadata = pa.pandas_compat.construct_metadata(  # type: ignore[attr-defined]

@@ -1737,7 +1737,26 @@ def to_parquet(
         )
 
     else:
+        import pyarrow.dataset as ds
         import pyarrow.parquet as pq
+
+        partitioning = partition_cols or kwargs.get("partitioning")
+        partition_fields = (
+            partitioning.schema.names
+            if isinstance(partitioning, ds.Partitioning)
+            else partitioning or ()
+        )
+        # If the usual range field is occupied, match an unnamed integer
+        # index on append unless the caller partitions on the generated field.
+        if (
+            index is not False
+            and isinstance(df.index, RangeIndex)
+            and df.index.name is None
+            and "__index_level_0__" in df._data
+            and set(partition_fields).issubset(df._data)
+        ):
+            df = df.copy(deep=False)
+            df.index = df.index._as_int_index()
 
         if partition_offsets is not None:
             warnings.warn(
@@ -1763,6 +1782,14 @@ def to_parquet(
         # pyarrow accepts both native pyarrow and fsspec filesystems.
         if filesystem is not None:
             kwargs["filesystem"] = filesystem
+        if (
+            partition_fields
+            and pa_table.num_rows
+            and set(pa_table.column_names).issubset(partition_fields)
+        ):
+            raise ValueError(
+                "A Parquet dataset needs at least one non-partition field to preserve its rows"
+            )
         return pq.write_to_dataset(  # type: ignore[misc]
             pa_table,
             root_path=path,

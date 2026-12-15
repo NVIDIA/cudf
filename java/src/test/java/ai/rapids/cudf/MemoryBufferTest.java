@@ -1,6 +1,6 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2021-2022, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
@@ -98,6 +98,7 @@ public class MemoryBufferTest extends CudfTestBase {
       from.setBytes(0, BYTES, 0, 16);
       to.setBytes(0, BYTES, 0, 16);
       to.copyFromMemoryBufferAsync(1, from, 2, 3, Cuda.DEFAULT_STREAM);
+      Cuda.DEFAULT_STREAM.sync();
       verifyOutput(to);
     }
   }

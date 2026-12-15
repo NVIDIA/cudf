@@ -3,13 +3,15 @@
 
 """Exercise the issue event entry point without sending Slack messages."""
 
+import io
 import json
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from subprocess import TimeoutExpired
 from unittest.mock import Mock, call, patch
+from urllib.parse import parse_qs, urlsplit
 
 from triage import (
     apply_triage_duty,
@@ -19,7 +21,7 @@ from triage import (
     propose,
     review_report,
 )
-from triage_activity import RoutingEvidence
+from triage_activity import RoutingEvidence, log_quota
 
 REPOSITORY = "NVIDIA/cudf"
 
@@ -287,8 +289,8 @@ class ComponentEvidenceTests(unittest.TestCase):
 
 class RoutingEvidenceTests(unittest.TestCase):
     def test_recent_expertise_requires_matching_work_before_the_issue(self):
-        g = Mock()
-        g.get.side_effect = [
+        search = Mock()
+        search.get.side_effect = [
             {
                 "items": [
                     {
@@ -304,6 +306,9 @@ class RoutingEvidenceTests(unittest.TestCase):
                 ]
             },
             {"items": []},
+        ]
+        github = Mock()
+        github.get.side_effect = [
             {"merged_at": "2026-11-12T12:00:00Z"},
             {
                 "merged_at": "2026-11-10T12:00:00Z",
@@ -323,12 +328,35 @@ class RoutingEvidenceTests(unittest.TestCase):
                 },
             ],
         ]
-        match, unavailable = RoutingEvidence(g, REPOSITORY).recent_match(
+        match, unavailable = RoutingEvidence(
+            github, REPOSITORY, search_github=search
+        ).recent_match(
             {"created_at": "2026-11-11T12:00:00Z"},
             ["columnview", "getdata"],
             {"expert", "other"},
         )
         self.assertFalse(unavailable)
+        urls = [
+            urlsplit(request.args[0]) for request in search.get.call_args_list
+        ]
+        self.assertEqual([url.path for url in urls], ["search/issues"] * 2)
+        self.assertEqual(
+            [parse_qs(url.query)["q"][0] for url in urls],
+            [
+                f'repo:{REPOSITORY} is:pr is:merged merged:2026-05-15..2026-11-11 "{term}" in:title,body'
+                for term in ("columnview", "getdata")
+            ],
+        )
+        endpoint = f"repos/{REPOSITORY}/pulls"
+        self.assertEqual(
+            github.get.call_args_list,
+            [
+                call(f"{endpoint}/2", timeout=6),
+                call(f"{endpoint}/1", timeout=6),
+                call(f"{endpoint}/1/files?per_page=30", timeout=6),
+                call(f"{endpoint}/1/reviews?per_page=100", timeout=6),
+            ],
+        )
         self.assertEqual(
             (match["login"], match["number"], match["role"]),
             ("expert", 1, "reviewed"),
@@ -452,3 +480,182 @@ class RoutingEvidenceTests(unittest.TestCase):
         )
         self.assertIn("current", report)
         self.assertIn("DM skipped", report)
+
+
+class DiagnosticsTests(unittest.TestCase):
+    def test_lookup_logs_only_fixed_categories(self):
+        github = Mock()
+        github.get.side_effect = [
+            TimeoutExpired(["gh", "private-query"], 6),
+            RuntimeError(
+                "API rate limit exceeded (HTTP 403): private-response"
+            ),
+            RuntimeError(
+                "You have exceeded a secondary rate limit (HTTP 403)"
+            ),
+            RuntimeError("Forbidden (HTTP 403): private-response"),
+            {"incomplete_results": True},
+        ]
+        evidence = RoutingEvidence(github, REPOSITORY)
+        for stage in (
+            "search",
+            "pr_details",
+            "changed_files",
+            "reviews",
+            "search",
+        ):
+            evidence.get(f"private-query-{github.get.call_count}", stage)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            evidence.log_diagnostics()
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(
+            {row["category"] for row in rows[1:]},
+            {
+                "timeout",
+                "primary_rate_limit",
+                "secondary_rate_limit",
+                "http_403",
+                "incomplete_results",
+            },
+        )
+        self.assertNotIn("private-", output.getvalue())
+
+    def test_quota_only_succeeds_when_only_core_quota_is_available(self):
+        quota = {"limit": 30, "remaining": 15, "used": 15, "reset": 1797000000}
+        core_quota = {**quota, "limit": 5000}
+        output = io.StringIO()
+        with ExitStack() as stack:
+            github, search_github = Mock(), Mock()
+            clients = stack.enter_context(
+                patch("triage.GitHub", side_effect=[github, search_github])
+            )
+            stack.enter_context(
+                patch.dict(
+                    "os.environ", {"TRIAGE_SEARCH_TOKEN": "search-token"}
+                )
+            )
+            github.get.return_value = {
+                "resources": {
+                    "core": core_quota,
+                    "search": "unused",
+                }
+            }
+            search_github.get.side_effect = RuntimeError("HTTP 403")
+            stack.enter_context(
+                patch("sys.argv", ["triage.py", "--diagnostics"])
+            )
+            post = stack.enter_context(patch("triage.post"))
+            token = stack.enter_context(patch("triage.slack_token"))
+            stack.enter_context(redirect_stdout(output))
+            main()
+        post.assert_not_called()
+        token.assert_not_called()
+        self.assertEqual(clients.call_count, 2)
+        clients.assert_called_with(token="search-token")
+        github.get.assert_called_once_with("rate_limit", timeout=10)
+        search_github.get.assert_called_once_with("rate_limit", timeout=10)
+        self.assertEqual(
+            [json.loads(line) for line in output.getvalue().splitlines()],
+            [
+                {"triage_quota_error": "http_403", "credential": "workflow"},
+                {"triage_quota": {"core": core_quota}},
+            ],
+        )
+
+    def test_replay_uses_search_after_workflow_quota_fails(self):
+        core = {
+            "limit": 5000,
+            "remaining": 5000,
+            "used": 0,
+            "reset": 1797000000,
+        }
+        quota = {"resources": {"core": core}}
+        issue = {
+            "number": 42,
+            "html_url": f"https://github.com/{REPOSITORY}/issues/42",
+            "state": "open",
+            "user": {"login": "reporter"},
+            "title": "libcudf direct_inner_join",
+            "body": "",
+            "labels": [],
+            "created_at": "2026-12-11T22:18:30Z",
+        }
+        github = Mock()
+        github.get.side_effect = [
+            quota,
+            issue,
+            [{"login": "maintainer", "type": "User"}],
+            quota,
+        ]
+        search = Mock()
+        error = RuntimeError("private response (HTTP 403)")
+        search.get.side_effect = [error, {"items": []}, error]
+        output = io.StringIO()
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch("triage.GitHub", side_effect=[github, search])
+            )
+            stack.enter_context(
+                patch.dict(
+                    "os.environ", {"TRIAGE_SEARCH_TOKEN": "search-token"}
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "sys.argv",
+                    ["triage.py", "--diagnostics", "--probe-issue", "42"],
+                )
+            )
+            post = stack.enter_context(patch("triage.post"))
+            stack.enter_context(redirect_stdout(output))
+            main()
+
+        post.assert_not_called()
+        self.assertEqual(
+            github.get.call_args_list,
+            [
+                call("rate_limit", timeout=10),
+                call(f"repos/{REPOSITORY}/issues/42", timeout=30),
+                call(
+                    "orgs/NVIDIA/teams/cudf-cpp-codeowners/members?per_page=100",
+                    paginate=True,
+                    timeout=30,
+                ),
+                call("rate_limit", timeout=10),
+            ],
+        )
+        before, query, after = search.get.call_args_list
+        self.assertEqual(before, call("rate_limit", timeout=10))
+        self.assertEqual(after, before)
+        url = urlsplit(query.args[0])
+        self.assertEqual(url.path, "search/issues")
+        self.assertEqual(
+            parse_qs(url.query)["q"],
+            [
+                f'repo:{REPOSITORY} is:pr is:merged merged:2026-06-14..2026-12-11 "direct_inner_join" in:title,body'
+            ],
+        )
+        failure = {"triage_quota_error": "http_403", "credential": "workflow"}
+        available = {"triage_quota": {"core": core}}
+        self.assertEqual(
+            [json.loads(line) for line in output.getvalue().splitlines()],
+            [
+                failure,
+                available,
+                {"triage_lookup_attempts": {"search": 1}},
+                failure,
+                available,
+            ],
+        )
+
+    def test_quota_failure_redacts_raw_error(self):
+        github = Mock()
+        github.get.side_effect = RuntimeError("private response (HTTP 403)")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertFalse(log_quota(github))
+        self.assertEqual(
+            json.loads(output.getvalue()),
+            {"triage_quota_error": "http_403", "credential": "default"},
+        )

@@ -77,25 +77,25 @@ def test_fallback_on_concat_zlice(spmd_engine_factory) -> None:
 
 
 @pytest.mark.parametrize(
-    "kind",
+    "kind, expected_unbounded",
     [
-        "drained",
-        "undrained",
-        "custom",
-        "groupby",
-        "groupby_undrained",
-        "rejoin",
-        "nested",
-        "duplicate",
+        ("drained", False),
+        ("undrained", True),
+        ("shuffle", False),
+        ("groupby", False),
+        ("groupby_undrained", True),
+        ("rejoin", True),
+        ("nested", True),
+        ("duplicate", True),
     ],
 )
-def test_fanout_requires_independent_drains(kind):
+def test_fanout_requires_independent_drains(kind, expected_unbounded):
     source = Empty({})
     shared = Projection(source.schema, source)
     peer = Projection({}, shared)
     left = Repartition({}, shared)
     flags = False, True, True
-    if kind == "custom":
+    if kind == "shuffle":
         peer = Shuffle({}, (), peer)
     if kind in {"groupby", "groupby_undrained"}:
         maintain_order = False
@@ -104,25 +104,26 @@ def test_fanout_requires_independent_drains(kind):
         peer = HConcat({}, *flags, Repartition({}, peer), Shuffle({}, (), peer))
     if kind not in {"undrained", "groupby_undrained"}:
         peer = Repartition({}, peer)
-    root = HConcat({}, *flags, left, peer)
     if kind == "rejoin":
         root = Repartition({}, HConcat({}, *flags, shared, peer))
-    if kind == "duplicate":
+    elif kind == "duplicate":
         root = HConcat({}, *flags, shared, shared)
+    else:
+        root = HConcat({}, *flags, left, peer)
 
     fanout = determine_fanout_nodes(root)
-    assert fanout[shared].unbounded == (kind not in {"drained", "custom", "groupby"})
+    assert fanout[shared].unbounded == expected_unbounded
     assert fanout[shared].num_consumers == 2
     assert source not in fanout
 
 
 @pytest.mark.parametrize("sink_on_left", [False, True])
-def test_fanout_streaming_sink_drains_independently(tmp_path, sink_on_left):
+def test_fanout_streaming_sink_drains_independently(sink_on_left):
     shared = Projection({}, Empty({}))
     sink = Sink(
         {},
         "Parquet",
-        str(tmp_path / "result.parquet"),
+        "unused.parquet",
         ConfigOptions({}).parquet_options,
         {"compression": "Uncompressed"},
         None,

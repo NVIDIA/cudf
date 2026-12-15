@@ -13,6 +13,7 @@ if TYPE_CHECKING:
         Callable,
         Generator,
         Hashable,
+        Iterator,
         Mapping,
         MutableMapping,
         Sequence,
@@ -126,7 +127,7 @@ def post_traversal(nodes: Sequence[NodeT]) -> Generator[NodeT, None, None]:
             lifo.pop()
 
 
-def reverse_post_traversal(nodes: Sequence[NodeT]) -> Generator[NodeT, None, None]:
+def reverse_post_traversal(nodes: Sequence[NodeT]) -> Iterator[NodeT]:
     """
     Traverse nodes in reverse post-order.
 
@@ -135,17 +136,17 @@ def reverse_post_traversal(nodes: Sequence[NodeT]) -> Generator[NodeT, None, Non
     nodes
         Roots of expressions to traverse.
 
-    Yields
-    ------
-    Unique nodes in the reverse order of ``post_traversal``. For a DAG
-    reached from one root, every parent precedes its children, including
-    shared children. This visits consumers before their producers.
+    Returns
+    -------
+    Iterator over unique nodes in reverse post-order. For a DAG reached
+    from one root, every parent precedes its children, including shared
+    children. This visits consumers before their producers.
 
     Notes
     -----
-    Materializes the post-order traversal before yielding any nodes.
+    Materializes the post-order traversal before returning the iterator.
     """
-    yield from reversed(list(post_traversal(nodes)))
+    return reversed(list(post_traversal(nodes)))
 
 
 def reuse_if_unchanged(

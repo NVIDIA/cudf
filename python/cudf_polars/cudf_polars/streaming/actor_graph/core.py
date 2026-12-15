@@ -20,9 +20,7 @@ from cudf_polars.streaming.actor_graph.nodes import (
     generate_ir_sub_network_wrapper,
     metadata_drain_node,
 )
-from cudf_polars.streaming.io import StreamingSink
 from cudf_polars.streaming.partitioning_requests import collect_partitioning_requests
-from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.utils.config import SPMDContext
 
 if TYPE_CHECKING:
@@ -46,11 +44,6 @@ if TYPE_CHECKING:
     from cudf_polars.streaming.base import PartitionInfo, StatsCollector
     from cudf_polars.streaming.parallel import ConfigOptions
     from cudf_polars.utils.config import StreamingExecutor
-
-
-# After the metadata exchange, these operations consume all their input
-# without requiring their output data to be consumed. Subclasses must opt in.
-RELIABLE_DRAIN_TYPES = frozenset({Repartition, StreamingSink})
 
 
 def evaluate_logical_plan(
@@ -156,7 +149,7 @@ def determine_fanout_nodes(ir: IR) -> dict[IR, FanoutInfo]:
     unbounded = {ir}
     # Visit every consumer before its producer, including shared subgraphs.
     for node in reverse_post_traversal([ir]):
-        if type(node) in RELIABLE_DRAIN_TYPES:
+        if node.drains_input_first:
             # This actor drains input even while its output remains unread.
             continue
         if node in unbounded or len(node.children) != 1:

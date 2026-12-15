@@ -5587,12 +5587,7 @@ TEST_F(ParquetReaderTest, DeltaSkipRowsWithNulls)
 
     CUDF_TEST_EXPECT_TABLES_EQUAL(result.tbl->view(), expected[0]);
 
-    // The delta writer needs representative input shapes: a full table, a single row, a slice
-    // just past a validity word, and a slice from multiple source pages.
-    if (p != std::pair{0, num_rows} && p != std::pair{0, 1} && p != std::pair{1, 33} &&
-        p != std::pair{3'000, 5'000}) {
-      continue;
-    }
+    // test writing the result back out as a further check of the delta writer's correctness
     std::vector<char> out_buffer;
     cudf::io::parquet_writer_options out_opts2 =
       cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&out_buffer},

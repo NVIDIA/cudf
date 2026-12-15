@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2025, NVIDIA CORPORATION.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -74,9 +74,8 @@ TEST_P(JsonReaderTest, ByteRange_SingleSource)
   auto datasources  = cudf::io::datasource::create(json_lines_options.get_source().host_buffers());
   auto cdatasources = cudf::io::datasource::create(cjson_lines_options.get_source().host_buffers());
 
-  // The reader sees ranges aligned to record delimiters. For this fixture these sizes produce
-  // one record, two records, and the entire input per read.
-  for (auto chunk_size : {40, 100, 200}) {
+  // Test for different chunk sizes
+  for (auto chunk_size : {7, 10, 15, 20, 40, 50, 100, 200, 500}) {
     auto const tables = split_byte_range_reading(datasources,
                                                  cdatasources,
                                                  json_lines_options,
@@ -212,8 +211,8 @@ TEST_P(JsonReaderTest, ByteRange_MultiSource)
   }
   auto datasources = cudf::io::datasource::create(json_lines_options.get_source().host_buffers());
 
-  // Keep the distinct record-aligned layouts, including a range that crosses source boundaries.
-  for (auto chunk_size : {40, 100, 200, 500, 1000}) {
+  // Test for different chunk sizes
+  for (auto chunk_size : {7, 10, 15, 20, 40, 50, 100, 200, 500, 1000, 2000}) {
     auto const tables = split_byte_range_reading(datasources,
                                                  cdatasources,
                                                  json_lines_options,

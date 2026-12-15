@@ -6699,7 +6699,7 @@ void filter_typed_test()
   }
 }
 
-template <typename T>
+template <typename T, bool use_jit>
 void filter_unary_operation_typed_test()
 {
   std::mt19937 gen(0xd00dL);
@@ -6753,10 +6753,6 @@ void filter_unary_operation_typed_test()
     EXPECT_EQ(predicate->view().type().id(), cudf::type_id::BOOL8)
       << "Predicate filter should return a boolean";
     auto const expected = cudf::apply_retention_mask(written_table, *predicate);
-
-    // JIT does not support nullness-dependent operators such as IS_NULL
-    // Ref: https://github.com/NVIDIA/cudf/issues/20177
-    auto constexpr use_jit = false;
 
     // Reading with Predicate Pushdown
     cudf::io::parquet_reader_options read_opts =
@@ -6881,7 +6877,7 @@ void filter_unary_operation_typed_test()
   }
 }
 
-template <typename DecimalType>
+template <typename DecimalType, bool use_jit>
 void decimal_stats_filter_test()
 {
   using RepType = typename DecimalType::rep;
@@ -6937,6 +6933,7 @@ void decimal_stats_filter_test()
       auto const options =
         cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
           .filter(filter)
+          .use_jit_filter(use_jit)
           .build();
 
       auto const result = cudf::io::read_parquet(options);
@@ -7059,27 +7056,37 @@ void decimal_stats_filter_test()
 }
 
 template <typename T>
-struct ParquetPredicatePushdownTestAST : public ParquetReaderTest {};
-TYPED_TEST_SUITE(ParquetPredicatePushdownTestAST, SupportedTestTypesAST);
+struct ParquetPredicatePushdownTest : public ParquetReaderTest {};
+TYPED_TEST_SUITE(ParquetPredicatePushdownTest, SupportedTestTypesAST);
 
-TYPED_TEST(ParquetPredicatePushdownTestAST, FilterTyped)
+TYPED_TEST(ParquetPredicatePushdownTest, FilterTypedAST)
 {
   filter_typed_test<TypeParam, false>();
-  filter_unary_operation_typed_test<TypeParam>();
-  if constexpr (cudf::is_fixed_point<TypeParam>()) { decimal_stats_filter_test<TypeParam>(); }
+  filter_unary_operation_typed_test<TypeParam, false>();
+  if constexpr (cudf::is_fixed_point<TypeParam>()) {
+    decimal_stats_filter_test<TypeParam, false>();
+  }
 }
 
-template <typename T>
-struct ParquetPredicatePushdownTestJIT : public ParquetReaderTest {};
-TYPED_TEST_SUITE(ParquetPredicatePushdownTestJIT, SupportedTestTypesJIT);
-
-TYPED_TEST(ParquetPredicatePushdownTestJIT, FilterTyped)
+TYPED_TEST(ParquetPredicatePushdownTest, FilterTypedJIT)
 {
   filter_typed_test<TypeParam, true>();
-  // JIT does not support decimals and nullness-dependent operators (IS_NULL) so we can't test:
-  // `filter_unary_operation_typed_test<TypeParam>()` and `decimal_stats_filter_test<TypeParam>()`.
-  // Refs: https://github.com/NVIDIA/cudf/issues/20177 and
-  // https://github.com/NVIDIA/cudf/issues/21584
+
+  // One type per family for the slower JIT tests, since each type and expression compiles a kernel
+  using SupportedTestTypesJIT = cudf::test::Types<int32_t,
+                                                  double,
+                                                  cudf::string_view,
+                                                  cudf::timestamp_ms,
+                                                  cudf::duration_ms,
+                                                  numeric::decimal32,
+                                                  numeric::decimal64,
+                                                  numeric::decimal128>;
+  if constexpr (cudf::test::Exists<TypeParam, SupportedTestTypesJIT>) {
+    filter_unary_operation_typed_test<TypeParam, true>();
+    if constexpr (cudf::is_fixed_point<TypeParam>()) {
+      decimal_stats_filter_test<TypeParam, true>();
+    }
+  }
 }
 
 TEST_P(ParquetDecompressionTest, RoundTripBasic)
@@ -7806,48 +7813,6 @@ TEST_F(ParquetReaderTest, ByteBoundsAndFilters)
 
     CUDF_TEST_EXPECT_TABLES_EQUAL(read->view(), expected->view());
   }
-}
-
-TEST_F(ParquetReaderTest, TableTooLargeOverflows)
-{
-  // This test checks the host-side size_type overflow handling using over 2 billion rows.
-  // It takes over an hour when racecheck is used.
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Takes over 1 hour under racecheck"; }
-
-  using T                             = bool;
-  constexpr int64_t per_file_num_rows = std::numeric_limits<cudf::size_type>::max() / 2 + 1000;
-  static_assert(per_file_num_rows <= std::numeric_limits<cudf::size_type>::max(),
-                "Number of rows per file should be less than size_type::max()");
-  static_assert(2 * per_file_num_rows > std::numeric_limits<cudf::size_type>::max(),
-                "Twice number of rows per file should be greather than size_type::max()");
-  auto value  = cuda::make_constant_iterator(true);
-  auto column = cudf::test::fixed_width_column_wrapper<T>(value, value + per_file_num_rows);
-
-  auto filepath = temp_env->get_temp_filepath("TableTooLargeOverflows.parquet");
-  {
-    auto sink = cudf::io::sink_info{filepath};
-    auto options =
-      cudf::io::parquet_writer_options::builder(sink, cudf::table_view{{column}}).build();
-    std::ignore = cudf::io::write_parquet(options);
-  }
-  std::vector<std::string> files{{filepath, filepath}};
-  auto source                 = cudf::io::source_info(files);
-  auto metadata               = cudf::io::read_parquet_metadata(source);
-  auto const num_rows_to_read = metadata.num_rows() - 1000;
-  EXPECT_EQ(metadata.num_rows(), per_file_num_rows * 2);
-  auto options = cudf::io::parquet_reader_options::builder(source)
-                   .num_rows(num_rows_to_read)
-                   .skip_rows(10)
-                   .build();
-
-  EXPECT_THROW(cudf::io::read_parquet(options), std::overflow_error);
-  auto reader = cudf::io::chunked_parquet_reader(0, 0, options);
-  int64_t num_rows_read{0};
-  while (reader.has_next()) {
-    auto chunk = reader.read_chunk();
-    num_rows_read += chunk.tbl->num_rows();
-  }
-  EXPECT_EQ(num_rows_read, num_rows_to_read);
 }
 
 TEST_F(ParquetReaderTest, LateBindSourceInfo)

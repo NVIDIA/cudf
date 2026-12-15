@@ -30,6 +30,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -63,24 +64,32 @@ jlongArray release_variant_result(JNIEnv* env,
   return result.get_jArray();
 }
 
-// The returned views alias buffers owned by `paths`, which must outlive them.
-std::vector<std::string_view> path_views(cudf::jni::native_jstringArray const& paths)
+// Copies each path into native memory and releases its local reference before reading the
+// next, so a call holds as many JNI local references as a single-path call, whatever the number
+// of paths.
+std::vector<std::string> copy_paths(JNIEnv* env, jobjectArray j_paths)
 {
-  std::vector<std::string_view> views;
-  views.reserve(paths.size());
-  for (int i = 0; i < paths.size(); ++i) {
-    auto const& path = paths[i];
-    CUDF_EXPECTS(!path.is_null(), "path is null", std::invalid_argument);
-    views.push_back(static_cast<std::string_view>(path));
+  auto const num_paths = env->GetArrayLength(j_paths);
+  std::vector<std::string> paths;
+  paths.reserve(num_paths);
+  for (jsize i = 0; i < num_paths; ++i) {
+    auto const j_path = static_cast<jstring>(env->GetObjectArrayElement(j_paths, i));
+    cudf::jni::check_java_exception(env);
+    CUDF_EXPECTS(j_path != nullptr, "path is null", std::invalid_argument);
+    {
+      cudf::jni::native_jstring path(env, j_path);
+      paths.emplace_back(static_cast<std::string_view>(path));
+    }
+    env->DeleteLocalRef(j_path);
   }
-  return views;
+  return paths;
 }
 
 // One independently owned status column per path, so that each result can be closed on its own.
 std::vector<std::unique_ptr<cudf::column>> make_status_columns(std::size_t num_paths,
                                                                cudf::size_type size,
                                                                cuda::stream_ref stream,
-                                                               rmm::device_async_resource_ref mr)
+                                                               cuda::mr::device_resource_ref mr)
 {
   std::vector<std::unique_ptr<cudf::column>> statuses;
   statuses.reserve(num_paths);
@@ -269,8 +278,8 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_VariantUtils_getVariantFieldVal
     auto const stream          = cudf::get_default_stream();
     auto const mr              = cudf::get_current_device_resource_ref();
     auto const& variant_struct = *reinterpret_cast<cudf::column_view const*>(variant_struct_handle);
-    cudf::jni::native_jstringArray n_paths(env, j_paths);
-    auto const paths = path_views(n_paths);
+    auto const path_strings    = copy_paths(env, j_paths);
+    std::vector<std::string_view> const paths(path_strings.begin(), path_strings.end());
     std::vector<std::unique_ptr<cudf::column>> statuses;
     if (with_status) {
       statuses = make_status_columns(paths.size(), variant_struct.size(), stream, mr);
@@ -303,8 +312,8 @@ Java_ai_rapids_cudf_VariantUtils_extractVariantFields(JNIEnv* env,
     auto const stream          = cudf::get_default_stream();
     auto const mr              = cudf::get_current_device_resource_ref();
     auto const& variant_struct = *reinterpret_cast<cudf::column_view const*>(variant_struct_handle);
-    cudf::jni::native_jstringArray n_paths(env, j_paths);
-    auto const paths = path_views(n_paths);
+    auto const path_strings    = copy_paths(env, j_paths);
+    std::vector<std::string_view> const paths(path_strings.begin(), path_strings.end());
     cudf::jni::native_jintArray type_ids(env, j_type_ids);
     cudf::jni::native_jintArray scales(env, j_scales);
     CUDF_EXPECTS(type_ids.size() == scales.size(),

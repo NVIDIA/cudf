@@ -61,7 +61,10 @@ if(NOT rapids-cmake-url)
 endif()
 
 include(FetchContent)
-if(rapids-cmake-fetch-via-git)
+if(FETCHCONTENT_SOURCE_DIR_RAPIDS-CMAKE)
+  FetchContent_Declare(rapids-cmake SOURCE_DIR "${FETCHCONTENT_SOURCE_DIR_RAPIDS-CMAKE}")
+  message(STATUS "Using rapids-cmake from ${FETCHCONTENT_SOURCE_DIR_RAPIDS-CMAKE}")
+elseif(rapids-cmake-fetch-via-git)
   FetchContent_Declare(
     rapids-cmake
     GIT_REPOSITORY "${rapids-cmake-url}"

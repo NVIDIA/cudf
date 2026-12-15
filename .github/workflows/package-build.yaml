@@ -67,6 +67,7 @@ jobs:
       matrix: ${{ fromJSON(needs.compute-matrix.outputs.matrix) }}
     runs-on: linux-${{ matrix.ARCH }}-${{ inputs.node_type }}
     env:
+      # Keep sources outside Rattler work directories and the path stable for sccache.
       CPM_CACHE_DIR: /tmp/cudf-cpm-source-cache
       GH_TOKEN: ${{ github.token }}
       RAPIDS_ARTIFACTS_DIR: ${{ github.workspace }}/artifacts
@@ -112,6 +113,19 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ env.AWS_SECRET_ACCESS_KEY }}
         with:
           log-file: ${{ env.RAPIDS_ARTIFACTS_DIR }}/sccache.log
+      - name: Fetch rapids-cmake for this job
+        id: rapids-cmake
+        if: inputs.pure-package == false
+        run: |
+          rapids_branch=$(<RAPIDS_BRANCH)
+          source_dir=/tmp/cudf-rapids-cmake
+          git clone --depth 1 --single-branch --branch "${rapids_branch}" \
+            https://github.com/rapidsai/rapids-cmake.git "${source_dir}"
+          git -C "${source_dir}" rev-parse HEAD
+          # Hash the manifest from the same checkout the build will use.
+          versions_hash=$(sha256sum "${source_dir}/rapids-cmake/cpm/versions.json")
+          printf 'source-dir=%s\nversions-hash=%s\n' "${source_dir}" "${versions_hash%% *}" >> "${GITHUB_OUTPUT}"
+        shell: bash
       - name: Restore CPM source cache
         id: cpm-cache-restore
         if: inputs.pure-package == false
@@ -119,7 +133,7 @@ jobs:
         with:
           path: ${{ env.CPM_CACHE_DIR }}
           # A changed dependency declaration gets a fresh entry with no stale fallback.
-          key: cpm-source-linux-${{ inputs.package-format }}-${{ hashFiles('VERSION', 'RAPIDS_BRANCH', 'dependencies.yaml', '**/CMakeLists.txt', '**/*.cmake', '**/*.patch', 'cpp/cmake/thirdparty/patches/**', '**/pyproject.toml', 'conda/recipes/**/*.yaml', 'build.sh', 'ci/build_*.sh', '.github/workflows/package-build.yaml') }}
+          key: cpm-source-linux-${{ inputs.package-format }}-${{ steps.rapids-cmake.outputs.versions-hash }}-${{ hashFiles('VERSION', 'RAPIDS_BRANCH', 'dependencies.yaml', '**/CMakeLists.txt', '**/*.cmake', '**/*.patch', 'cpp/cmake/thirdparty/patches/**', '**/pyproject.toml', 'conda/recipes/**/*.yaml', 'build.sh', 'ci/build_*.sh', '.github/workflows/package-build.yaml') }}
       - name: Restore Cython cache
         id: cython-cache-restore
         if: inputs.package-format == 'wheel' && inputs.pure-package == false
@@ -138,6 +152,7 @@ jobs:
           fi
           source "${INPUTS_SCRIPT}"
         env:
+          CUDF_CI_RAPIDS_CMAKE_SOURCE_DIR: ${{ steps.rapids-cmake.outputs.source-dir }}
           INPUTS_PURE_PACKAGE: ${{ inputs.pure-package }}
           INPUTS_SCRIPT: ${{ inputs.script || format('ci/build_{0}{1}.sh', inputs.package-format, inputs.pure-package && '_noarch' || '') }}
           # Match the shared Conda jobs until sharded repodata is reliable in CI.

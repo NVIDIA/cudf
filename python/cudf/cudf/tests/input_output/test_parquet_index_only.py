@@ -548,3 +548,12 @@ def test_index_only_append_checks_encoded_timestamp_unit(tmp_path):
     with pytest.raises(ValueError, match="index type"):
         frame.to_parquet(tmp_path, engine="pyarrow", coerce_timestamps="us")
     assert len(cudf.read_parquet(tmp_path)) == 2
+
+
+def test_explicit_schema_with_matching_range_and_column_names(tmp_path):
+    frame = cudf.DataFrame(
+        {"row": [1, 2]}, index=cudf.RangeIndex(3, 5, name="row")
+    )
+    schema = frame.to_arrow(preserve_index=True).schema
+    frame.to_parquet(tmp_path, engine="pyarrow", schema=schema)
+    pd.testing.assert_frame_equal(pd.read_parquet(tmp_path), frame.to_pandas())

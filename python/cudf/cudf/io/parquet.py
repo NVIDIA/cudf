@@ -1825,18 +1825,17 @@ def _parquet_index_table(
     if isinstance(row_index, RangeIndex) or (
         not isinstance(row_index, MultiIndex) and row_index.name is None
     ):
-        native = (
-            "__index_level_0__"
-            if isinstance(row_index, RangeIndex)
-            else "index"
-        )
+        if isinstance(row_index, RangeIndex):
+            native = names[0] if df._num_columns else "__index_level_0__"
+        else:
+            native = "index"
         alias = (
             str(row_index.name)
             if row_index.name is not None
             else "__index_level_0__"
         )
         requested = list(surviving or ()) or (
-            schema.names if schema is not None else []
+            schema.names[df._num_columns :] if schema is not None else []
         )
         field = (
             alias

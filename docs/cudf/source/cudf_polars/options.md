@@ -58,6 +58,23 @@ Most options have a corresponding environment variable. When an option is not se
 value is read from the environment variable if present; otherwise the underlying library applies
 its built-in default. `raise_on_fail` has no environment variable. The environment variables for
 `join_filter_pushdown` and `quent_context` accept a boolean that enables or disables the feature.
+
+Rapidsmpf options without a dedicated `StreamingOptions` field go in the
+`extra_rapidsmpf_options` field, a mapping of option name to value, and are passed to rapidsmpf
+unchanged. Its default holds the `RAPIDSMPF_*` environment variables that no other field reads.
+As in rapidsmpf, the part of a `RAPIDSMPF_*` name after the prefix is case-insensitive. An extra
+option that the installed rapidsmpf does not recognize raises `ValueError`. Set `unknown_rapidsmpf_env_mode`
+(`CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE`) to `"warn"` to forward it with a warning, to
+`"forward"` to forward it without a warning, or to `"drop"` to leave it out.
+
+`StreamingOptions` resolves its fields and reads the `RAPIDSMPF_*` variables in the process that
+constructs it, and the resolved values are sent to the workers. Variables read by the libraries
+themselves, such as `LIBCUDF_*` and `KVIKIO_*`, are read in each worker process. When `RayEngine`
+or `DaskEngine` starts its own cluster, the workers inherit the environment of the process that
+creates the engine, as it is at that time. When connecting to an
+existing Ray or Dask cluster, you are responsible for setting them on each rank, for example in
+the shell script that starts the workers.
+
 The streaming executor uses metadata and sampled chunks to choose execution algorithms at runtime.
 Tune sampling and scan ordering inference with the `dynamic_planning` field, using a dict or
 {class}`~cudf_polars.utils.config.DynamicPlanningOptions`, or the environment variables

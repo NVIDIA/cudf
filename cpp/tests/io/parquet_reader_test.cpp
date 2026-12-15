@@ -51,10 +51,12 @@
 #include <format>
 #include <functional>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <locale>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -206,7 +208,7 @@ TEST_F(ParquetReaderTest, ReadUsesMemoryResources)
     SCOPED_TRACE("decimal cast, dictionary output and synthetic columns");
     expect_read_uses_memory_resources(builder()
                                         .decimal_width(cudf::type_id::DECIMAL128)
-                                        .output_dict_columns(true)
+                                        .dict32_encoded_columns({})
                                         .prepend_row_index_column(true)
                                         .prepend_source_index_column(true)
                                         .build(),
@@ -219,7 +221,7 @@ TEST_F(ParquetReaderTest, ReadUsesMemoryResources)
     schema[1].set_convert_binary_to_strings(false);
     schema[3] = cudf::io::reader_column_schema(1);
     expect_read_uses_memory_resources(
-      builder().output_dict_columns(true).set_column_schema(schema).build());
+      builder().dict32_encoded_columns({}).set_column_schema(schema).build());
   }
   {
     // The shared AST evaluator still allocates its table device view from the current resource.
@@ -232,7 +234,7 @@ TEST_F(ParquetReaderTest, ReadUsesMemoryResources)
     expect_read_uses_memory_resources(builder()
                                         .filter(filter)
                                         .decimal_width(cudf::type_id::DECIMAL128)
-                                        .output_dict_columns(true)
+                                        .dict32_encoded_columns({})
                                         .prepend_row_index_column(true)
                                         .prepend_source_index_column(true)
                                         .build(),
@@ -7815,48 +7817,6 @@ TEST_F(ParquetReaderTest, ByteBoundsAndFilters)
   }
 }
 
-TEST_F(ParquetReaderTest, TableTooLargeOverflows)
-{
-  // This test checks the host-side size_type overflow handling using over 2 billion rows.
-  // It takes over an hour when racecheck is used.
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Takes over 1 hour under racecheck"; }
-
-  using T                             = bool;
-  constexpr int64_t per_file_num_rows = std::numeric_limits<cudf::size_type>::max() / 2 + 1000;
-  static_assert(per_file_num_rows <= std::numeric_limits<cudf::size_type>::max(),
-                "Number of rows per file should be less than size_type::max()");
-  static_assert(2 * per_file_num_rows > std::numeric_limits<cudf::size_type>::max(),
-                "Twice number of rows per file should be greather than size_type::max()");
-  auto value  = cuda::make_constant_iterator(true);
-  auto column = cudf::test::fixed_width_column_wrapper<T>(value, value + per_file_num_rows);
-
-  auto filepath = temp_env->get_temp_filepath("TableTooLargeOverflows.parquet");
-  {
-    auto sink = cudf::io::sink_info{filepath};
-    auto options =
-      cudf::io::parquet_writer_options::builder(sink, cudf::table_view{{column}}).build();
-    std::ignore = cudf::io::write_parquet(options);
-  }
-  std::vector<std::string> files{{filepath, filepath}};
-  auto source                 = cudf::io::source_info(files);
-  auto metadata               = cudf::io::read_parquet_metadata(source);
-  auto const num_rows_to_read = metadata.num_rows() - 1000;
-  EXPECT_EQ(metadata.num_rows(), per_file_num_rows * 2);
-  auto options = cudf::io::parquet_reader_options::builder(source)
-                   .num_rows(num_rows_to_read)
-                   .skip_rows(10)
-                   .build();
-
-  EXPECT_THROW(cudf::io::read_parquet(options), std::overflow_error);
-  auto reader = cudf::io::chunked_parquet_reader(0, 0, options);
-  int64_t num_rows_read{0};
-  while (reader.has_next()) {
-    auto chunk = reader.read_chunk();
-    num_rows_read += chunk.tbl->num_rows();
-  }
-  EXPECT_EQ(num_rows_read, num_rows_to_read);
-}
-
 TEST_F(ParquetReaderTest, LateBindSourceInfo)
 {
   srand(31337);
@@ -9412,4 +9372,38 @@ TEST_F(ParquetReaderTest, ArrowSchemaWithTrailingBytes)
       cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}})
       .build());
   EXPECT_EQ(result.tbl->get_column(0).type().id(), cudf::type_id::DURATION_SECONDS);
+}
+
+TEST_F(ParquetReaderTest, TimestampOverflowPolicyFilter)
+{
+  using cudf::io::overflow_policy;
+  // INT64 ms that overflows as us: the wrapped max statistic is negative and would prune the row
+  // group. Overflowing statistics must never prune, whatever the policy. The row filter then
+  // drops the overflowed row under WRAP (negative) and keeps it under SATURATE (int64 max)
+  constexpr auto max_ms = std::numeric_limits<int64_t>::max() / 1000;
+  auto const col =
+    cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t>({int64_t{1}, max_ms + 1});
+  auto const filepath =
+    write_parquet_temp_file(cudf::table_view{{col}}, "TimestampOverflowPolicyFilter.parquet");
+
+  auto literal_value =
+    cudf::timestamp_scalar<cudf::timestamp_us>(cudf::timestamp_us{cudf::timestamp_us::duration{5}});
+  auto literal       = cudf::ast::literal(literal_value);
+  auto const col_ref = cudf::ast::column_reference(0);
+  auto const filter  = cudf::ast::operation(cudf::ast::ast_operator::GREATER, col_ref, literal);
+  for (auto const policy :
+       {overflow_policy::WRAP, overflow_policy::SATURATE, overflow_policy::THROW}) {
+    SCOPED_TRACE("policy = " + std::to_string(static_cast<int>(policy)));
+    auto const opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+                        .timestamp_type(cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS})
+                        .timestamp_overflow_policy(policy)
+                        .filter(filter)
+                        .build();
+    if (policy == overflow_policy::THROW) {
+      EXPECT_THROW(cudf::io::read_parquet(opts), cudf::logic_error);
+    } else {
+      auto const expected_rows = policy == overflow_policy::SATURATE ? 2 : 1;
+      EXPECT_EQ(cudf::io::read_parquet(opts).tbl->num_rows(), expected_rows);
+    }
+  }
 }

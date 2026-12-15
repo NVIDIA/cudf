@@ -12,6 +12,7 @@ from cudf_polars.testing.asserts import (
     assert_gpu_result_equal,
     assert_ir_translation_raises,
 )
+from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 
 
 @pytest.fixture
@@ -68,9 +69,13 @@ def test_left_join_on_constant_key(engine: pl.GPUEngine, frames):
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_left_join_with_hidden_predicate_raises(engine: pl.GPUEngine, frames):
-    q = sql(frames, "SELECT g, k FROM t LEFT JOIN u ON g = k AND v > 0")
-    assert_ir_translation_raises(q, engine, NotImplementedError)
+@pytest.mark.parametrize("rhs", ["0", "w"])
+def test_left_join_with_hidden_predicate(engine: pl.GPUEngine, frames, rhs):
+    q = sql(frames, f"SELECT g, k FROM t LEFT JOIN u ON g = k AND v > {rhs}")
+    if POLARS_VERSION_LT_22 or rhs == "w":
+        assert_ir_translation_raises(q, engine, NotImplementedError)
+    else:
+        assert_gpu_result_equal(q, engine=engine, check_row_order=False)
 
 
 def test_array_literal(engine: pl.GPUEngine, frames):

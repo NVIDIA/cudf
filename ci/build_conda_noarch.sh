@@ -13,7 +13,7 @@ PARALLEL_OUTPUT_DIR="${RAPIDS_CONDA_BLD_OUTPUT_DIR}-parallel"
 # These package builds are independent. Isolate their writable channels during the
 # parallel builds, then merge them into the single artifact downstream expects.
 builds=()
-for package in cudf dask-cudf cudf-polars custreamz; do
+for package in cudf dask-cudf cudf-polars; do
   run_logged_build "${package}-parallel-build.log" \
     build_conda_package "${package}" "${PARALLEL_OUTPUT_DIR}/${package}" &
   builds+=("$!" "${package}-parallel-build.log")

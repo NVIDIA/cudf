@@ -768,12 +768,14 @@ void metadata::setup_page_index(std::span<uint8_t const> page_index_bytes, int64
       reader.init(page_index_bytes.data() + offset, col.column_index_length);
       col.column_index = ColumnIndex();
       reader.read(&col.column_index.value());
+      CUDF_EXPECTS(not reader.overread(), "Encountered a truncated Parquet column index");
     }
     if (col.offset_index_length > 0 && col.offset_index_offset > 0) {
       int64_t const offset = col.offset_index_offset - min_offset;
       reader.init(page_index_bytes.data() + offset, col.offset_index_length);
       col.offset_index = OffsetIndex();
       reader.read(&col.offset_index.value());
+      CUDF_EXPECTS(not reader.overread(), "Encountered a truncated Parquet offset index");
     }
   };
 

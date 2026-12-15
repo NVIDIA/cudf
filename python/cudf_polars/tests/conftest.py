@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import concurrent.futures
+import json
+import os
+from collections import defaultdict
 from pathlib import Path
+from time import perf_counter, time
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -20,6 +24,11 @@ from cudf_polars.testing.engine_utils import (
     create_streaming_options,
     merge_streaming_options,
 )
+
+_ENGINE_STATS_DIR = os.environ.get("CUDF_POLARS_ENGINE_STATS")
+_ENGINE_REUSE = os.environ.get("CUDF_POLARS_ENGINE_REUSE", "1") == "1"
+_ENGINE_STATS: defaultdict[tuple[str, str, str], float] = defaultdict(float)
+
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -148,6 +157,7 @@ def _unconfigured_engine(
                 f"{_engine_param.engine_name} engine cannot be constructed "
                 "inside an rrun cluster"
             )
+        start = perf_counter()
         match _engine_param.engine_name:
             case "spmd":
                 from cudf_polars.engine.spmd import SPMDEngine
@@ -174,6 +184,14 @@ def _unconfigured_engine(
                     f"Unknown streaming engine: {_engine_param.engine_name!r}"
                 )
         with engine:
+            backend = _engine_param.engine_name
+            if _ENGINE_STATS_DIR:
+                _ENGINE_STATS["startup_count", backend, "all"] += 1
+                _ENGINE_STATS["startup_seconds", backend, "all"] += (
+                    perf_counter() - start
+                )
+                if backend == "ray":
+                    _ENGINE_STATS["rank_actors", backend, "all"] += ray_num_ranks
             yield engine, create_streaming_options(_engine_param.blocksize_mode)
 
 
@@ -364,15 +382,23 @@ def engine(
 
     assert isinstance(engine, StreamingEngine)
     stash = request.config.stash
-    if not _can_reuse_engine(request.node):
-        stash[_SHARED_ENGINE] = None
-        return configure_streaming_engine(engine, options)
-
+    eligible = _ENGINE_REUSE and _can_reuse_engine(request.node)
     cached = stash.get(_SHARED_ENGINE, None)
-    if cached is not None and cached[0] is engine and cached[1] is options:
-        return engine
-    configure_streaming_engine(engine, options)
-    stash[_SHARED_ENGINE] = engine, options
+    reuse = (
+        eligible and cached is not None and cached[0] is engine and cached[1] is options
+    )
+    if not reuse:
+        start = perf_counter()
+        configure_streaming_engine(engine, options)
+        if _ENGINE_REUSE:
+            stash[_SHARED_ENGINE] = (engine, options) if eligible else None
+        if _ENGINE_STATS_DIR:
+            backend, group = _engine_stats_group(request.node)
+            _ENGINE_STATS["reset_count", backend, group] += 1
+            _ENGINE_STATS["reset_seconds", backend, group] += perf_counter() - start
+    elif _ENGINE_STATS_DIR:
+        backend, group = _engine_stats_group(request.node)
+        _ENGINE_STATS["reuse_count", backend, group] += 1
     return engine
 
 
@@ -383,7 +409,7 @@ def pytest_runtest_protocol(
     try:
         return (yield)
     finally:
-        if not _can_reuse_engine(nextitem):
+        if _ENGINE_REUSE and not _can_reuse_engine(nextitem):
             item.config.stash[_SHARED_ENGINE] = None
 
 
@@ -392,9 +418,42 @@ def pytest_runtest_makereport(
     item: pytest.Item,
 ) -> Generator[None, pytest.TestReport, pytest.TestReport]:
     report = yield
-    if not report.passed:
+    if _ENGINE_STATS_DIR:
+        backend, group = _engine_stats_group(item)
+        _ENGINE_STATS[f"{report.when}_seconds", backend, group] += report.duration
+        if report.when == "call" or not report.passed:
+            _ENGINE_STATS[f"{report.when}_{report.outcome}", backend, group] += 1
+    if _ENGINE_REUSE and not report.passed:
         item.config.stash[_SHARED_ENGINE] = None
     return report
+
+
+def _engine_stats_group(item: pytest.Item) -> tuple[str, str]:
+    params = getattr(item, "callspec", None)
+    backend = (
+        params.params.get("_engine_param", "unparameterized")
+        if params
+        else "unparameterized"
+    )
+    group = item.path.parent.relative_to(_TESTS).as_posix()
+    return backend.removesuffix("-small"), group
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    if _ENGINE_STATS_DIR and (worker := os.environ.get("PYTEST_XDIST_WORKER")):
+        path = Path(_ENGINE_STATS_DIR) / f"{worker}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "worker": worker,
+                    "finished": time(),
+                    "exit": exitstatus,
+                    "stats": [
+                        [*key, value] for key, value in sorted(_ENGINE_STATS.items())
+                    ],
+                }
+            )
+        )
 
 
 @pytest.fixture

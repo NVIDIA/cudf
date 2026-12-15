@@ -3330,6 +3330,19 @@ TEST_F(ParquetReaderTest, DeltaMalformedMiniBlocks)
     }
   }
 
+  // A read of only the first value, which is stored in the header, must still reject a malformed
+  // first mini-block.
+  for (auto const& [name, page] :
+       {std::pair{"first mini-block 65 bits wide", body(3, {65, 0, 0, 0}, 260)},
+        std::pair{"bit-width array cut short", body(3, {0, 0}, 0)}}) {
+    for (auto const* const nz_map : {"0", "1"}) {
+      SCOPED_TRACE(std::string{name} + ", first row only, nz map " + nz_map);
+      tmp_env_var const env{nz_map_env_var, nz_map};
+      EXPECT_THROW(cudf::io::read_parquet(delta_fixture_reader_options(ints(page, 3), 0, 1)),
+                   cudf::logic_error);
+    }
+  }
+
   // Control: only the first mini-block holds values, so the out-of-range widths after it are
   // ignored.
   auto const unused = body(3, {0, 200, 200, 200}, 0);

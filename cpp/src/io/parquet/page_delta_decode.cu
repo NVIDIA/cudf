@@ -641,8 +641,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_block_size)
  * sum stays in a register. Each lane loads the packed bits of its four values with aligned 8-byte
  * loads, one tile ahead of decoding. The reader pads page buffers to a multiple of 8 bytes, so an
  * aligned word holding at least one in-bounds byte cannot leave the allocation; bytes past the end
- * of the page read as zero, matching the bounded byte loads of `delta_binary_decoder`. Page data is
- * prefetched into L2 ahead of the read position.
+ * of the page read as zero, matching the bounded byte loads of `delta_binary_decoder`.
  */
 namespace nz_register_delta {
 
@@ -891,6 +890,13 @@ struct walker {
     pass = 0;
     set_bits(0);
 
+    // A malformed block ends the decode, so stage nothing. This also keeps the bit-width walk below
+    // within the page: a width array running past the end is malformed.
+    if (error) {
+      staged_at = nullptr;
+      return;
+    }
+
     // Stage the header of the following block.
     uint32_t width_sum = 0;
     if (packed) {
@@ -1015,9 +1021,9 @@ struct rank_map_output;
 /**
  * @brief Decodes the values of one DELTA_BINARY_PACKED page.
  *
- * Called by every lane of one warp. `value_limit` below is the header's value count capped at
- * `nz_count`; ordinal 0 is the page's first value, and the remaining ordinals arrive in tiles of
- * `tile_size` starting at ordinal 1. `output` places them in the output column.
+ * Called by every lane of one warp. Decodes ordinals [0, `nz_count`): ordinal 0 is the page's first
+ * value, and the remaining ordinals arrive in tiles of `tile_size` starting at ordinal 1. `output`
+ * places them in the output column. Decoding stops at the first malformed mini-block.
  *
  * @tparam Width Output width in bytes, or 0 to store with `store_delta_binary_value` at run time
  *
@@ -1029,7 +1035,7 @@ struct rank_map_output;
  * @param staged_header `header_words` words of shared memory for the staged block header
  * @param output Places the decoded values
  * @return 0, `DELTA_PARAMS_UNSUPPORTED` if the page header or a mini-block bit width is invalid,
- * or `DATA_STREAM_OVERRUN` if the page holds fewer than `nz_count` values
+ * or `DATA_STREAM_OVERRUN` if the header declares fewer than `nz_count` values
  */
 template <uint32_t Width>
 __device__ kernel_error::value_type decode_page(warp_tile const& warp,
@@ -1050,13 +1056,15 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
   if (not is_valid_delta_header(block_size, mini_block_count, value_count)) {
     return static_cast<kernel_error::value_type>(decode_error::DELTA_PARAMS_UNSUPPORTED);
   }
+  if (value_count < nz_count) {
+    return static_cast<kernel_error::value_type>(decode_error::DATA_STREAM_OVERRUN);
+  }
   walker wk{end,
             staged_header,
             static_cast<uint32_t>(mini_block_count),
             static_cast<uint32_t>((block_size / mini_block_count) / warp_lanes)};
-  uint32_t const value_limit = cuda::std::min(nz_count, static_cast<uint32_t>(value_count));
-  output.place_first(static_cast<uint64_t>(first_value), value_limit);
-  uint32_t position = cuda::std::min(value_limit, uint32_t{1});
+  output.place_first(static_cast<uint64_t>(first_value), nz_count);
+  uint32_t position = cuda::std::min(nz_count, uint32_t{1});
   uint64_t carry    = static_cast<uint64_t>(first_value);
 
   // Prefetch the page into L2 in bursts ahead of the read position.
@@ -1076,25 +1084,30 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
   };
 
   tile_input current{};
-  if (position < value_limit) {
-    prefetch_burst();
+  // Entering the first block checks its first mini-block, as `delta_binary_decoder` does, even
+  // when the read needs only the first value.
+  if (value_count > 1) {
+    if (position < nz_count) { prefetch_burst(); }
     wk.stage_header(p, warp);
     wk.enter_block(p, warp);
-    current = load_tile(wk, value_limit - position, warp);
-    output.prefetch(position, value_limit);
+    if (position < nz_count) {
+      current = load_tile(wk, nz_count - position, warp);
+      output.prefetch(position, nz_count);
+    }
   }
-  while (position < value_limit) {
+  // Every lane walks the same stream, so `wk.error` is uniform across the warp.
+  while (position < nz_count and not wk.error) {
     if (reinterpret_cast<uintptr_t>(wk.mb_start) + prefetch_window / 2 > prefetched &&
         prefetched < page_end) {
       prefetch_burst();
     }
-    uint32_t const remaining     = value_limit - position;
+    uint32_t const remaining     = nz_count - position;
     uint32_t const next_position = position + cuda::std::min(uint32_t{tile_size}, remaining);
     output.next_tile();
     tile_input next{};
-    if (next_position < value_limit) {
-      next = load_tile(wk, value_limit - next_position, warp);
-      output.prefetch(next_position, value_limit);
+    if (next_position < nz_count) {
+      next = load_tile(wk, nz_count - next_position, warp);
+      output.prefetch(next_position, nz_count);
     }
 
     uint64_t values[items_per_lane];
@@ -1121,7 +1134,7 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
     }
     // The values are blocked; transpose them once for coalesced output stores.
     exchange_type(exchange).BlockedToStriped(values, values);
-    output.place(position, values, value_limit);
+    output.place(position, values, nz_count);
     // The next tile's exchange reuses the storage.
     warp.sync();
     position = next_position;
@@ -1129,13 +1142,8 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
   }
   // An in-flight header copy must land before the block's shared memory is released.
   wk.wait_staged();
-  if (wk.error) {
-    return static_cast<kernel_error::value_type>(decode_error::DELTA_PARAMS_UNSUPPORTED);
-  }
-  if (position < nz_count) {
-    return static_cast<kernel_error::value_type>(decode_error::DATA_STREAM_OVERRUN);
-  }
-  return 0;
+  return wk.error ? static_cast<kernel_error::value_type>(decode_error::DELTA_PARAMS_UNSUPPORTED)
+                  : 0;
 }
 
 /**
@@ -1143,8 +1151,7 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
  * `fill_nulls` is set, zero-fills the null rows between them.
  *
  * The rank map entries of a tile are loaded one tile ahead, while the decoder loads that tile's
- * packed input, so the stores do not wait on them. The first row of the null gap before an
- * ordinal follows the previous ordinal's row, which a neighboring lane already holds.
+ * packed input, so the stores do not wait on them.
  *
  * Every lane of the warp calls each member together, so they may use warp collectives.
  * `decode_page` calls `place_first` for ordinal 0, then for each tile `prefetch` while that tile's
@@ -1248,8 +1255,7 @@ struct rank_map_output {
   {
     uint32_t const lane = warp.thread_rank();
     // Row of each ordinal's predecessor: the same item on the previous lane, the previous item on
-    // the last lane, or, for the tile's first ordinal, the last row of the previous (full) tile.
-    // Only the null fill reads them.
+    // the last lane, or, for the tile's first ordinal, `last_row`. Only the null fill reads them.
     int32_t previous[items_per_lane]{};
     if (fill_nulls) {
       for (uint32_t item = 0; item < items_per_lane; ++item) {

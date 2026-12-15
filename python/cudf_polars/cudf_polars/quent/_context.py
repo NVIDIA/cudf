@@ -230,7 +230,7 @@ class WorkerResources:
             worker=self.worker_id,
         )
         context.data_channel_observer().handle(self.disk_to_device_channel_id).declared(
-            instance_name=f"{self.instance_suffix} disk -> device",
+            instance_name=f"{self.instance_suffix} disk → device",
             channel_type="disk-to-device",
             worker=self.worker_id,
             source=self.filesystem_id,
@@ -239,7 +239,7 @@ class WorkerResources:
         for (source, target), channel_id in self.spill_channel_ids.items():
             channel_type = "unspill" if target == "device" else "spill"
             context.data_channel_observer().handle(channel_id).declared(
-                instance_name=f"{self.instance_suffix} {source} -> {target} {channel_type}",
+                instance_name=f"{self.instance_suffix} {source} → {target} {channel_type}",
                 channel_type=channel_type,
                 worker=self.worker_id,
                 source=self.reservable_memory_ids[source],
@@ -249,7 +249,7 @@ class WorkerResources:
             context.data_channel_observer().handle(
                 channel_id
             ).declared(  # TODO: coverage
-                instance_name=f"rank-{self.rank} -> rank-{target_rank}",
+                instance_name=f"rank-{self.rank} → rank-{target_rank}",
                 channel_type="inter-rank",
                 worker=self.worker_id,
                 source=self.device_memory_id,

@@ -337,6 +337,7 @@ def test_quent_records_unspills(
     ]
     channel_ref = transfer["data"]["Spill"]["Transferring"]["channel"]
     channel = unspill_channels[channel_ref["target"]]
+    assert channel["instance_name"] == "rank-0 host → device unspill"
     assert memory_types[channel["source"]["target"]] == "host"
     assert memory_types[channel["target"]["target"]] == "device"
     assert channel_ref["data"]["bytes"] > 0

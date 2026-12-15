@@ -281,28 +281,43 @@ class _FrameIndexer:
     def _try_staged_loc_append(self, key, value):
         if not PANDAS_GE_31 or self._cast_warnings is not None:
             return False
-        # Validate the entire append before delivering a warning. A warning
-        # hook can change the row or its dtype, so retry on the current frame.
-        delivered = []
-        while True:
-            candidate = self._frame.copy(deep=False)
-            loc = candidate.loc
-            pending = loc._cast_warnings = []
-            loc[key] = value
-            for message in delivered:
-                if message in pending:
-                    pending.remove(message)
-            if not pending:
-                self._frame._data, self._frame._index = (
-                    candidate._data,
-                    candidate._index,
+        frame = self._frame
+        # Expansion replaces the data and index. There is no need to copy
+        # user attributes (and invoke arbitrary __deepcopy__ hooks).
+        candidate = frame._from_data(frame._data, index=frame.index)
+        loc = candidate.loc
+        pending = loc._cast_warnings = []
+        loc[key] = value
+        if pending:
+
+            def state():
+                return (
+                    id(frame.index),
+                    frame._column_names,
+                    tuple(col.plc_column for col in frame._columns),
                 )
+
+            before = state()
+            for message in pending:
+                _warn_incompatible_expansion_dtype(*message)
+            if state() != before:
+                # A hook changed the target. Revalidate once against the
+                # live data without recursively warning about its writes.
+                loc = frame.loc
+                loc._cast_warnings = []
+                loc[key] = value
                 return True
-            _warn_incompatible_expansion_dtype(*pending[0])
-            delivered.append(pending[0])
+        frame._data, frame._index = candidate._data, candidate._index
+        return True
 
     def _index_with_new_label(self, label):
         idx = self._frame.index
+        if len(idx) and isinstance(label, str) and idx.dtype.kind in "biuf":
+            raise MixedTypeError(
+                "String and numeric index labels require object storage"
+            )
+        if not len(idx) and not isinstance(idx, RangeIndex):
+            return ensure_index(idx.to_pandas().insert(0, label))
         if isinstance(idx, RangeIndex):
             if isinstance(label, bool):
                 raise KeyError(
@@ -331,45 +346,92 @@ class _FrameIndexer:
         idx_copy = self._index_with_new_label(key_val)
 
         if columns_df is None:
-            columns = [
-                _append_new_row(
-                    self._frame._column,
-                    value,
-                    cast_warnings=self._cast_warnings,
+            col = self._frame._column
+            if (
+                not len(col)
+                and isinstance(col.dtype, np.dtype)
+                and col.dtype.kind in "biuf"
+                and (
+                    value is None
+                    or value is pd.NA
+                    or isinstance(
+                        value, (int, float, bool, np.number, np.bool_)
+                    )
                 )
-            ]
+            ):
+                # There are no previous values to coerce to a common dtype.
+                first = as_column(
+                    np.nan if value is None or value is pd.NA else value,
+                    length=1,
+                )
+                if self._cast_warnings is not None:
+                    if (
+                        col.dtype.kind in "iu"
+                        and first.dtype.kind == "f"
+                        and not pd.isna(value)
+                    ):
+                        first = _append_new_row(
+                            col, value, cast_warnings=self._cast_warnings
+                        )
+                    elif col.dtype.kind == "b" and first.dtype.kind != "b":
+                        self._cast_warnings.append((col.dtype, first.dtype))
+                columns = [first]
+            else:
+                columns = [
+                    _append_new_row(
+                        col, value, cast_warnings=self._cast_warnings
+                    )
+                ]
         else:
-            axis = self._frame._data.to_pandas_index
-            positions = axis.get_indexer(columns_df._data.to_pandas_index)
-            items = dict(zip(positions, value, strict=True))
-            partial = len(items) < len(axis) or is_scalar(key[1])
+            items = dict(zip(columns_df._column_names, value, strict=True))
+            partial = len(items) < self._frame._num_columns or is_scalar(
+                key[1]
+            )
             columns = self._expanded_columns(items, partial=partial)
         data = self._frame._data._from_columns_like_self(columns)
         self._frame._data, self._frame._index = data, idx_copy
 
     def _expanded_columns(self, items, *, partial):
         columns = []
-        for position, col in enumerate(self._frame._columns):
-            selected = position in items
+        for name, col in self._frame._data.items():
+            selected = name in items
+            if cudf.get_option("mode.pandas_compatible") and isinstance(
+                col.dtype, np.dtype
+            ):
+                if not selected and col.dtype.kind == "b":
+                    raise MixedTypeError(
+                        "Boolean values with NaN require object storage"
+                    )
+                if (
+                    selected
+                    and items[name] is pd.NA
+                    and col.dtype.kind in "biuf"
+                ):
+                    raise MixedTypeError(
+                        "Preserving pd.NA requires object storage"
+                    )
             if (
                 partial
                 and isinstance(col.dtype, np.dtype)
                 and col.dtype.kind in "iu"
                 and (not PANDAS_GE_31 or not selected)
-                and _can_promote_expanding_integer(
-                    col, items[position] if selected else None
-                )
+                and _can_promote_expanding_integer(col, items.get(name))
             ):
                 # pandas 3.0 inserts an empty row before assigning.
                 # In 3.1 only unassigned integer columns need a NaN.
                 col = col.astype(np.dtype("float64"))
-            columns.append(
-                _append_new_row(
-                    col, items[position], cast_warnings=self._cast_warnings
+            if selected:
+                new = _append_new_row(
+                    col, items[name], cast_warnings=self._cast_warnings
                 )
-                if selected
-                else col.append(column_empty(1, dtype=col.dtype))
-            )
+            elif isinstance(col, CategoricalColumn):
+                codes = col.codes.append(
+                    column_empty(1, dtype=col.codes.dtype)
+                )
+                new = ColumnBase.create(codes.plc_column, col.dtype)
+            else:
+                new = col.append(column_empty(1, dtype=col.dtype))
+            columns.append(new)
         return columns
 
 
@@ -7780,7 +7842,7 @@ def _append_new_row(
             and col.dtype.kind in "iu"
             and isinstance(res_col.dtype, np.dtype)
             and res_col.dtype.kind == "f"
-            and res_col.has_nulls(include_nan=True)
+            and val_col.has_nulls(include_nan=True)
         )
         if not missing_integer_promotion:
             cast_warnings.append((col.dtype, res_col.dtype))

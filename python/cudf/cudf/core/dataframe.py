@@ -412,12 +412,7 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                 try:
                     # Row indexers must be validated even when no columns
                     # are selected. Use the index as a Series in that case.
-                    row_series = (
-                        self._frame[columns_df._column_names[0]]
-                        if columns_df._num_columns
-                        else self._frame.index.to_series()
-                    )
-                    row_key = row_series.loc._loc_to_iloc(key[0])
+                    row_key = self._row_positions(key[0])
                     # Empty positional selections are no-ops before
                     # validating the scalar's dtype. A full-column
                     # assignment can still change an empty frame's dtype.
@@ -459,14 +454,9 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                             and isinstance(key[1], slice)
                             and key[1] == slice(None)
                         ):
-                            # There are no data columns to transfer. Let pandas
-                            # resolve the new index label and preserve its
-                            # RangeIndex, name, and dtype rules.
-                            index_frame = pd.DataFrame(
-                                index=self._frame.index.to_pandas()
+                            self._frame.index = self._index_with_new_label(
+                                key[0]
                             )
-                            index_frame.loc[key] = value
-                            self._frame.index = ensure_index(index_frame.index)
                         return
                     if self._try_staged_loc_append(
                         key[0] if row_only else key, value
@@ -482,7 +472,6 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                 row_only
                 and is_scalar(key[0])
                 and isinstance(value, (list, tuple))
-                and key[0] not in self._frame.index
                 and all(is_scalar(item) for item in value)
             ):
                 if not columns_df._num_columns:
@@ -493,6 +482,16 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                     raise ValueError(
                         "cannot set a row with mismatched columns"
                     )
+                try:
+                    positions = self._row_positions(key[0])
+                except KeyError:
+                    pass
+                else:
+                    for col, item in zip(
+                        columns_df._column_names, value, strict=True
+                    ):
+                        self._frame[col].iloc[positions] = item
+                    return
                 if self._try_staged_loc_append(key[0], value):
                     return
                 if len(self._frame):
@@ -515,6 +514,13 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                                 and not new.is_all_null
                             ):
                                 if (
+                                    isinstance(old, CategoricalColumn)
+                                    and row.iloc[i] in old.categories
+                                ):
+                                    columns[i] = as_column(
+                                        [row.iloc[i]], dtype=old.dtype
+                                    )
+                                elif (
                                     old.dtype.kind in "iu"
                                     and new.dtype.kind == "f"
                                 ):
@@ -640,16 +646,28 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                             else:
                                 self._frame[col].loc[key[0]] = value[i]
 
+    def _row_positions(self, row):
+        frame = self._frame
+        series = (
+            Series._from_column(frame._columns[0], index=frame.index)
+            if frame._num_columns
+            else frame.index.to_series()
+        )
+        return series.loc._loc_to_iloc(row)
+
     def _insert_scalar_column(self, row, name, value):
         frame = self._frame
-        if row in frame.index:
-            index = frame.index
-            data = frame._data.copy()
-        else:
+        try:
+            positions = self._row_positions(row)
+        except KeyError:
+            positions = len(frame)
             index = self._index_with_new_label(row)
             data = frame._data._from_columns_like_self(
                 self._expanded_columns({}, partial=True)
             )
+        else:
+            index = frame.index
+            data = frame._data._from_columns_like_self(frame._columns)
         value_col = as_column(value, length=1)
         dtype = value_col.dtype
         if (
@@ -658,10 +676,15 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
             and _can_promote_expanding_integer(value_col, value)
         ):
             dtype = np.dtype("float64")
+        elif isinstance(dtype, IntervalDtype) and dtype.subtype.kind in "iu":
+            dtype = IntervalDtype(np.dtype("float64"), closed=dtype.closed)
+            value_col = value_col.astype(dtype)
         series = Series._from_column(
             column_empty(len(index), dtype), index=index
         )
-        series.loc[row] = value
+        series.iloc[positions] = (
+            value_col if isinstance(dtype, IntervalDtype) else value
+        )
         self._check_new_boolean_column(series)
         if not len(data):
             data.label_dtype = frame._data.to_pandas_index.insert(

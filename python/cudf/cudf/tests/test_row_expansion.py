@@ -190,3 +190,126 @@ def test_series_loc_append_rechecks_row_created_by_warning(monkeypatch):
 
     assert len(seen) == 1
     assert_eq(series, pd.Series([7, 2]))
+
+
+def test_loc_expansion_keeps_distinct_column_labels():
+    frame = cudf.DataFrame({2**53: [1], 2**53 + 1: [2], 1.5: [3]})
+    frame.loc[1] = 7
+    assert [col.to_arrow().to_pylist() for col in frame._columns] == [
+        [1, 7],
+        [2, 7],
+        [3, 7],
+    ]
+
+
+def test_loc_list_row_updates_nan():
+    frame = cudf.DataFrame(
+        {"a": [1]}, index=cudf.Index([np.nan], nan_as_null=False)
+    )
+    frame.loc[np.nan] = [9]
+    assert_eq(frame, pd.DataFrame({"a": [9]}, index=[np.nan]))
+
+
+def test_loc_new_column_mixed_index_is_atomic():
+    frame = cudf.DataFrame({"a": [1]})
+    with pytest.raises(TypeError, match="object storage"):
+        frame.loc["0", "new"] = 7
+    assert_eq(frame, pd.DataFrame({"a": [1]}))
+
+
+def test_loc_new_column_preserves_local_times():
+    times = cudf.Series(["2006-03-20 12:00"], dtype="datetime64[s]")
+    frame = times.dt.tz_localize("America/New_York").to_frame("ts")
+    expected = frame.to_pandas()
+    frame.loc[0, "new"] = 1
+    expected.loc[0, "new"] = 1
+    assert_eq(frame, expected)
+
+
+def test_loc_new_interval_column():
+    expected = pd.DataFrame({"a": [1]})
+    actual = cudf.from_pandas(expected)
+    for frame in [expected, actual]:
+        frame.loc[0, "span"] = pd.Interval(0, 1)
+    assert_eq(actual, expected)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 empty column expansion"
+)
+def test_loc_empty_columns_keep_nullable_index():
+    frame = cudf.DataFrame(
+        index=cudf.Index([2**53 + 1, None], dtype="int64", name="rows")
+    )
+    frame.loc[7] = 1
+    assert frame.index.to_arrow().to_pylist() == [2**53 + 1, None, 7]
+    assert frame.index.name == "rows"
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+def test_loc_expansion_old_null_still_warns():
+    series = cudf.Series([1, None], dtype="int64")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", pd.errors.Pandas4Warning)
+        with pytest.raises(
+            pd.errors.Pandas4Warning, match="incompatible dtype"
+        ):
+            series.loc[2] = 0.5
+    assert series.to_arrow().to_pylist() == [1, None]
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+def test_loc_warning_handler_adds_columns(monkeypatch):
+    frame = cudf.DataFrame({"a": [1]})
+
+    def add_column(*args, **kwargs):
+        if len(frame.columns) > 2:
+            pytest.fail("repeated expansion warning")
+        frame[len(frame.columns)] = 1
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", add_column)
+        frame.loc[1] = 1.5
+    assert len(frame.columns) == 2
+    assert frame.at[1, "a"] == 1.5
+
+
+def test_loc_append_keeps_writes_during_attrs_copy():
+    frame = cudf.DataFrame({"a": [1]})
+
+    class Callback:
+        def __deepcopy__(self, memo):
+            nonlocal count
+            count += 1
+            if count == 2:
+                frame["a"] = 7
+            return self
+
+    count = 0
+    frame.attrs["callback"] = Callback()
+    frame.loc[1] = [2]
+    assert frame._columns[0].to_arrow().to_pylist() == [
+        7 if count >= 2 else 1,
+        2,
+    ]
+
+
+@pytest.mark.parametrize("first", [False, True])
+def test_loc_append_ordered_categorical(first):
+    if first and not PANDAS_GE_31:
+        pytest.skip("pandas 3.1 retains compatible categories")
+    grade = pd.Categorical(
+        [] if first else ["low"], categories=["low", "high"], ordered=True
+    )
+    expected = pd.DataFrame({"grade": grade})
+    if not first:
+        expected["a"] = 1
+    actual = cudf.from_pandas(expected)
+    for obj in (expected, actual):
+        if first:
+            obj.loc[0] = ["high"]
+        else:
+            obj.loc[1, "a"] = 2
+    assert_eq(actual, expected)
+    assert actual["grade"].min() == expected["grade"].min()

@@ -1,0 +1,227 @@
+{
+  "tests": {
+    "STREAM_BINARYOP_TEST": {
+      "srcs": [
+        "streams/binaryop_test.cpp"
+      ]
+    },
+    "STREAM_COLUMN_VIEW_TEST": {
+      "srcs": [
+        "streams/column_view_test.cpp"
+      ]
+    },
+    "STREAM_CONCATENATE_TEST": {
+      "srcs": [
+        "streams/concatenate_test.cpp"
+      ]
+    },
+    "STREAM_COPYING_TEST": {
+      "srcs": [
+        "streams/copying_test.cpp"
+      ]
+    },
+    "STREAM_DATETIME_TEST": {
+      "srcs": [
+        "streams/datetime_test.cpp"
+      ]
+    },
+    "STREAM_DICTIONARY_TEST": {
+      "srcs": [
+        "streams/dictionary_test.cpp"
+      ]
+    },
+    "STREAM_FILLING_TEST": {
+      "srcs": [
+        "streams/filling_test.cpp"
+      ]
+    },
+    "STREAM_FIXED_POINT_TEST": {
+      "srcs": [
+        "streams/fixed_point_test.cpp"
+      ]
+    },
+    "STREAM_GROUPBY_TEST": {
+      "srcs": [
+        "streams/groupby_test.cpp"
+      ]
+    },
+    "STREAM_HASHING_TEST": {
+      "srcs": [
+        "streams/hash_test.cpp"
+      ]
+    },
+    "STREAM_INTEROP": {
+      "srcs": [
+        "streams/interop_test.cpp"
+      ]
+    },
+    "STREAM_IO_CSV_TEST": {
+      "srcs": [
+        "streams/io/csv_test.cpp"
+      ]
+    },
+    "STREAM_IO_HYBRID_SCAN_TEST": {
+      "srcs": [
+        "streams/io/experimental/hybrid_scan_test.cpp"
+      ]
+    },
+    "STREAM_IO_JSON_TEST": {
+      "srcs": [
+        "streams/io/json_test.cpp"
+      ]
+    },
+    "STREAM_IO_MULTIBYTE_SPLIT_TEST": {
+      "srcs": [
+        "streams/io/multibyte_split_test.cpp"
+      ]
+    },
+    "STREAM_IO_ORC_TEST": {
+      "srcs": [
+        "streams/io/orc_test.cpp"
+      ]
+    },
+    "STREAM_IO_PARQUET_TEST": {
+      "srcs": [
+        "streams/io/parquet_test.cpp"
+      ]
+    },
+    "STREAM_JOIN_TEST": {
+      "srcs": [
+        "streams/join_test.cpp"
+      ]
+    },
+    "STREAM_LABELING_BINS_TEST": {
+      "srcs": [
+        "streams/labeling_bins_test.cpp"
+      ]
+    },
+    "STREAM_LISTS_TEST": {
+      "srcs": [
+        "streams/lists_test.cpp"
+      ]
+    },
+    "STREAM_MERGE_TEST": {
+      "srcs": [
+        "streams/merge_test.cpp"
+      ]
+    },
+    "STREAM_NULL_MASK_TEST": {
+      "srcs": [
+        "streams/null_mask_test.cpp"
+      ]
+    },
+    "STREAM_PARTITIONING_TEST": {
+      "srcs": [
+        "streams/partitioning_test.cpp"
+      ]
+    },
+    "STREAM_POOL_TEST": {
+      "srcs": [
+        "streams/pool_test.cu"
+      ]
+    },
+    "STREAM_QUANTILE_TEST": {
+      "srcs": [
+        "streams/quantile_test.cpp"
+      ]
+    },
+    "STREAM_REDUCTION_TEST": {
+      "srcs": [
+        "streams/reduction_test.cpp"
+      ]
+    },
+    "STREAM_REPLACE_TEST": {
+      "srcs": [
+        "streams/replace_test.cpp"
+      ]
+    },
+    "STREAM_RESHAPE_TEST": {
+      "srcs": [
+        "streams/reshape_test.cpp"
+      ]
+    },
+    "STREAM_ROARING_BITMAP_TEST": {
+      "srcs": [
+        "streams/roaring_bitmap_test.cpp"
+      ]
+    },
+    "STREAM_ROLLING_TEST": {
+      "srcs": [
+        "streams/rolling_test.cpp"
+      ]
+    },
+    "STREAM_ROUND_TEST": {
+      "srcs": [
+        "streams/round_test.cpp"
+      ]
+    },
+    "STREAM_SCALAR_TEST": {
+      "srcs": [
+        "streams/scalar_test.cpp"
+      ]
+    },
+    "STREAM_SEARCH_TEST": {
+      "srcs": [
+        "streams/search_test.cpp"
+      ]
+    },
+    "STREAM_SORTING_TEST": {
+      "srcs": [
+        "streams/sorting_test.cpp"
+      ]
+    },
+    "STREAM_STREAM_COMPACTION_TEST": {
+      "srcs": [
+        "streams/stream_compaction_test.cpp"
+      ]
+    },
+    "STREAM_STRINGS_TEST": {
+      "srcs": [
+        "streams/strings/attributes_test.cpp",
+        "streams/strings/case_test.cpp",
+        "streams/strings/combine_test.cpp",
+        "streams/strings/contains_test.cpp",
+        "streams/strings/convert_test.cpp",
+        "streams/strings/extract_test.cpp",
+        "streams/strings/factory_test.cpp",
+        "streams/strings/filter_test.cpp",
+        "streams/strings/find_test.cpp",
+        "streams/strings/replace_test.cpp",
+        "streams/strings/reverse_test.cpp",
+        "streams/strings/split_test.cpp",
+        "streams/strings/strings_tests.cpp"
+      ]
+    },
+    "STREAM_TABLE_EQUALITY_TEST": {
+      "srcs": [
+        "streams/table_equality_test.cpp"
+      ]
+    },
+    "STREAM_TEXT_TEST": {
+      "srcs": [
+        "streams/text/bpe_test.cpp",
+        "streams/text/edit_distance_test.cpp",
+        "streams/text/ngrams_test.cpp",
+        "streams/text/replace_test.cpp",
+        "streams/text/stemmer_test.cpp",
+        "streams/text/tokenize_test.cpp",
+        "streams/text/unicode_normalize_test.cpp"
+      ]
+    },
+    "STREAM_TRANSFORM_TEST": {
+      "srcs": [
+        "streams/transform_test.cpp"
+      ]
+    },
+    "STREAM_TRANSPOSE_TEST": {
+      "srcs": [
+        "streams/transpose_test.cpp"
+      ]
+    },
+    "STREAM_UNARY_TEST": {
+      "srcs": [
+        "streams/unary_test.cpp"
+      ]
+    }
+  }
+}

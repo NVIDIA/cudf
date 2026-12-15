@@ -367,6 +367,7 @@ public final class HostColumnVector extends HostColumnVectorCore {
     }
   }
 
+  @SafeVarargs
   public static<T> HostColumnVector fromLists(DataType dataType, List<T>... values) {
     try (ColumnBuilder cb = new ColumnBuilder(dataType, values.length)) {
       cb.appendLists(values);

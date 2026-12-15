@@ -26,8 +26,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_buffer.hpp>
-
 #include <cuda/buffer>
 #include <cuda/stream>
 
@@ -481,12 +479,13 @@ TEST_F(PackedArrowHostTest, UnpackLargeStrings)
   auto offsets = fwcw<int64_t>({0, 1, 3, 3, 6}).release();
   std::string const chars{"abcdef"};
   auto const stream = cudf::test::get_default_stream();
-  auto strings =
-    cudf::make_strings_column(4,
-                              std::move(offsets),
-                              rmm::device_buffer{chars.data(), chars.size(), stream},
-                              1,
-                              cudf::test::detail::make_null_mask(null_at(2), null_at(2) + 4).first);
+  auto strings      = cudf::make_strings_column(
+    4,
+    std::move(offsets),
+    cuda::device_buffer<char>{
+      stream, cudf::get_current_device_resource_ref(), chars.begin(), chars.end()},
+    1,
+    cudf::test::detail::make_null_mask(null_at(2), null_at(2) + 4).first);
   expect_unpack_matches_to_arrow_host(cudf::table_view{{strings->view()}});
 }
 

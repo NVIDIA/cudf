@@ -20,7 +20,9 @@ on:
         required: true
         type: string
       sha:
-        description: "sha: full git commit SHA to check out"
+        description: |
+          sha: full git commit SHA to check out.
+          For older CI layouts, also select a workflow ref with compatible build scripts.
         required: true
         type: string
       build_type:
@@ -69,7 +71,7 @@ jobs:
       enable_check_pr_job_dependencies: false
       enable_check_version_files_changed: false
       enable_check_version_against_tag: false
-  cpp-build:
+  conda-build:
     needs: ["build-details"]
     permissions:
       actions: read
@@ -77,38 +79,19 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
-    uses: rapidsai/shared-workflows/.github/workflows/conda-cpp-build.yaml@main
+    uses: $/.github/workflows/package-build.yaml
     with:
+      package-format: conda
       build_type: ${{ inputs.build_type || 'branch' }}
       build-datetime: ${{ needs.build-details.outputs.build-datetime }}
       branch: ${{ inputs.branch }}
       date: ${{ inputs.date }}
       node_type: cpu16
-      script: ci/build_cpp.sh
+      script: ci/build_conda.sh
       sha: ${{ inputs.sha }}
-      matrix_type: nightly
-  python-build:
-    needs: ["build-details", "cpp-build"]
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-      packages: read
-      pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
-    uses: rapidsai/shared-workflows/.github/workflows/conda-python-build.yaml@main
-    with:
-      build_type: ${{ inputs.build_type || 'branch' }}
-      build-datetime: ${{ needs.build-details.outputs.build-datetime }}
-      branch: ${{ inputs.branch }}
-      date: ${{ inputs.date }}
-      script: ci/build_python.sh
-      sha: ${{ inputs.sha }}
-      # Build a conda package for each CUDA x ARCH x minimum supported Python version
       matrix_filter: group_by({CUDA_VER, ARCH}) | map(min_by(.PY_VER | split(".") | map(tonumber)))
       matrix_type: nightly
-  python-build-noarch:
+  conda-build-noarch:
     needs: ["build-details"]
     permissions:
       actions: read
@@ -116,18 +99,19 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
-    uses: rapidsai/shared-workflows/.github/workflows/conda-python-build.yaml@main
+    uses: $/.github/workflows/package-build.yaml
     with:
+      package-format: conda
       build_type: ${{ inputs.build_type || 'branch' }}
       build-datetime: ${{ needs.build-details.outputs.build-datetime }}
       branch: ${{ inputs.branch }}
       date: ${{ inputs.date }}
-      script: ci/build_python_noarch.sh
+      script: ci/build_conda_noarch.sh
       sha: ${{ inputs.sha }}
-      pure-conda: cuda_major
+      pure-package: true
+      node_type: cpu8
       matrix_type: nightly
-  python-build-cudf-polars-quent:
+  conda-build-cudf-polars-quent:
     needs: ["build-details"]
     permissions:
       actions: read
@@ -141,14 +125,14 @@ jobs:
       build-datetime: ${{ needs.build-details.outputs.build-datetime }}
       branch: ${{ inputs.branch }}
       date: ${{ inputs.date }}
-      script: ci/build_python_cudf_polars_quent.sh
+      script: ci/build_conda_cudf_polars_quent.sh
       sha: ${{ inputs.sha }}
       # The package is abi3 and has no CUDA dependency, so build one per architecture:
       # pick the entry with the oldest Python, then the oldest CUDA.
       matrix_filter: group_by(.ARCH) | map(min_by([(.PY_VER | split(".") | map(tonumber)), (.CUDA_VER | split(".") | map(tonumber))]))
       matrix_type: nightly
   upload-conda:
-    needs: [cpp-build, python-build, python-build-noarch, python-build-cudf-polars-quent]
+    needs: [conda-build, conda-build-noarch, conda-build-cudf-polars-quent]
     permissions:
       actions: read
       contents: read
@@ -174,14 +158,13 @@ jobs:
       matrix_type: nightly
   docs-build:
     if: github.ref_type == 'branch'
-    needs: [docs-build-matrix, python-build, python-build-noarch]
+    needs: [docs-build-matrix, conda-build, conda-build-noarch]
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@main
     strategy:
       fail-fast: false
@@ -247,7 +230,9 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
+    secrets:
+      CONDA_RAPIDSAI_WHEELS_NIGHTLY_TOKEN: ${{ secrets.CONDA_RAPIDSAI_WHEELS_NIGHTLY_TOKEN }}
+      RAPIDSAI_PYPI_TOKEN: ${{ secrets.RAPIDSAI_PYPI_TOKEN }}
     uses: rapidsai/shared-workflows/.github/workflows/wheels-publish.yaml@main
     with:
       build_type: ${{ inputs.build_type || 'branch' }}
@@ -265,9 +250,9 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
-    uses: $/.github/workflows/wheels-build-stage.yaml
+    uses: $/.github/workflows/package-build.yaml
     with:
+      package-format: wheel
       # Build a wheel for each CUDA x ARCH x minimum supported Python version.
       matrix_filter: group_by({CUDA_VER, ARCH}) | map(min_by(.PY_VER | split(".") | map(tonumber)))
       build_type: ${{ inputs.build_type || 'branch' }}
@@ -346,7 +331,9 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
+    secrets:
+      CONDA_RAPIDSAI_WHEELS_NIGHTLY_TOKEN: ${{ secrets.CONDA_RAPIDSAI_WHEELS_NIGHTLY_TOKEN }}
+      RAPIDSAI_PYPI_TOKEN: ${{ secrets.RAPIDSAI_PYPI_TOKEN }}
     uses: rapidsai/shared-workflows/.github/workflows/wheels-publish.yaml@main
     with:
       build_type: ${{ inputs.build_type || 'branch' }}
@@ -357,14 +344,16 @@ jobs:
       package-type: python
       publish-wheel-search-key: cudf_wheel_python_pylibcudf
   wheel-publish-cudf:
-    needs: wheel-python-build-noarch
+    needs: wheel-build-noarch
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
+    secrets:
+      CONDA_RAPIDSAI_WHEELS_NIGHTLY_TOKEN: ${{ secrets.CONDA_RAPIDSAI_WHEELS_NIGHTLY_TOKEN }}
+      RAPIDSAI_PYPI_TOKEN: ${{ secrets.RAPIDSAI_PYPI_TOKEN }}
     uses: rapidsai/shared-workflows/.github/workflows/wheels-publish.yaml@main
     with:
       build_type: ${{ inputs.build_type || 'branch' }}
@@ -375,7 +364,7 @@ jobs:
       package-type: python
       # trailing underscore to avoid collision with `cudf-streaming` and `cudf-polars`
       publish-wheel-search-key: cudf_wheel_python_cudf_
-  wheel-python-build-noarch:
+  wheel-build-noarch:
     needs: ["build-details"]
     permissions:
       actions: read
@@ -383,9 +372,9 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
-    uses: $/.github/workflows/wheels-build-stage.yaml
+    uses: $/.github/workflows/package-build.yaml
     with:
+      package-format: wheel
       # This selects "ARCH=amd64 + the latest supported Python + CUDA".
       matrix_filter: map(select(.ARCH == "amd64")) | group_by(.CUDA_VER|split(".")|map(tonumber)|.[0]) | map(max_by([(.PY_VER|split(".")|map(tonumber)), (.CUDA_VER|split(".")|map(tonumber))]))
       build_type: ${{ inputs.build_type || 'branch' }}
@@ -394,17 +383,19 @@ jobs:
       sha: ${{ inputs.sha }}
       date: ${{ inputs.date }}
       node_type: cpu8
-      pure-wheel: true
+      pure-package: true
       matrix_type: nightly
   wheel-publish-dask-cudf:
-    needs: wheel-python-build-noarch
+    needs: wheel-build-noarch
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
+    secrets:
+      CONDA_RAPIDSAI_WHEELS_NIGHTLY_TOKEN: ${{ secrets.CONDA_RAPIDSAI_WHEELS_NIGHTLY_TOKEN }}
+      RAPIDSAI_PYPI_TOKEN: ${{ secrets.RAPIDSAI_PYPI_TOKEN }}
     uses: rapidsai/shared-workflows/.github/workflows/wheels-publish.yaml@main
     with:
       build_type: ${{ inputs.build_type || 'branch' }}
@@ -415,14 +406,16 @@ jobs:
       package-type: python
       publish-wheel-search-key: cudf_wheel_python_dask-cudf
   wheel-publish-cudf-polars:
-    needs: wheel-python-build-noarch
+    needs: wheel-build-noarch
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
+    secrets:
+      CONDA_RAPIDSAI_WHEELS_NIGHTLY_TOKEN: ${{ secrets.CONDA_RAPIDSAI_WHEELS_NIGHTLY_TOKEN }}
+      RAPIDSAI_PYPI_TOKEN: ${{ secrets.RAPIDSAI_PYPI_TOKEN }}
     uses: rapidsai/shared-workflows/.github/workflows/wheels-publish.yaml@main
     with:
       build_type: ${{ inputs.build_type || 'branch' }}
@@ -459,7 +452,6 @@ jobs:
             -f date=$DATE
   devcontainers:
     name: Build devcontainers
-    secrets: inherit  # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/build-devcontainers.yaml@main
     permissions:
       packages: write
@@ -467,43 +459,29 @@ jobs:
       push: true
       cuda: '["12.9", "13.4"]'
   # Build the cuDF Java JAR for every Maven classifier.
-  java-build-matrix:
-    permissions:
-      contents: read
-    uses: rapidsai/shared-workflows/.github/workflows/compute-matrix.yaml@main
-    with:
-      build_type: ${{ inputs.build_type || 'branch' }}
-      matrix_name: conda-cpp-build
-      matrix_filter: 'map(. + {CUDA_MAJOR: (.CUDA_VER | split(".") | .[0])})'
   java-build:
-    # See Maven release concurrency above. Each matrix variant has its own group.
+    # See Maven release concurrency above.
     concurrency:
-      group: ${{ github.workflow }}-prep-java-build-${{ github.ref }}-${{ github.event_name }}-${{ inputs.build_type || 'branch' }}-${{ toJSON(matrix) }}
+      group: ${{ github.workflow }}-prep-java-build-${{ github.ref }}-${{ github.event_name }}-${{ inputs.build_type || 'branch' }}
       cancel-in-progress: ${{ github.ref_type == 'tag' }}
-    needs: ["build-details", "java-build-matrix"]
+    needs: ["build-details"]
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
-    uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@main
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.java-build-matrix.outputs.matrix) }}
+    uses: $/.github/workflows/java-build.yaml
     with:
       build_type: ${{ inputs.build_type || 'branch' }}
       branch: ${{ inputs.branch }}
       date: ${{ inputs.date }}
       sha: ${{ inputs.sha }}
       build-datetime: ${{ needs.build-details.outputs.build-datetime }}
-      arch: ${{ matrix.ARCH }}
       node_type: cpu16
-      container_image: "rapidsai/ci-wheel:27.02-cuda${{ matrix.CUDA_VER }}-${{ matrix.LINUX_VER }}-py${{ matrix.PY_VER }}"
       script: "ci/build_java.sh"
-      file_to_upload: output_jars
-      artifact-name: cudf_java_${{ matrix.ARCH }}_cu${{ matrix.CUDA_MAJOR }}
+      file-to-upload: output_jars
+      artifact-name-prefix: cudf_java
   # Assemble the per-classifier JARs into one Maven-repository layout.
   java-gather:
     # See Maven release concurrency above.

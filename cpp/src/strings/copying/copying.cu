@@ -7,14 +7,13 @@
 #include <cudf/detail/copy.hpp>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/offsets_iterator_factory.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/strings/detail/copying.hpp>
 #include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_buffer.hpp>
-#include <rmm/exec_policy.hpp>
-
+#include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/stream>
 #include <thrust/transform.h>
@@ -49,7 +48,7 @@ std::unique_ptr<cudf::column> copy_slice(strings_column_view const& input,
       cudf::detail::offsetalator_factory::make_output_iterator(offsets_column->mutable_view());
     auto input_offsets =
       cudf::detail::offsetalator_factory::make_input_iterator(input.offsets(), offsets_offset);
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       input_offsets,
                       input_offsets + offsets_column->size(),
                       d_offsets,
@@ -60,14 +59,18 @@ std::unique_ptr<cudf::column> copy_slice(strings_column_view const& input,
   // slice the chars child column
   auto const data_size =
     static_cast<std::size_t>(get_offset_value(offsets_column->view(), strings_count, stream));
-  auto chars_buffer = rmm::device_buffer{
-    input.chars_begin(stream) + chars_offset, data_size, stream, mr.get_output_mr()};
+  auto chars_buffer =
+    cuda::device_buffer<char>{stream,
+                              mr.get_output_mr(),
+                              input.chars_begin(stream) + chars_offset,
+                              input.chars_begin(stream) + chars_offset + (data_size)};
 
   // slice the null mask
   auto null_mask = cudf::detail::copy_bitmask(
     input.null_mask(), offsets_offset, offsets_offset + strings_count, stream, mr);
 
-  auto null_count = cudf::detail::null_count(null_mask.data(), 0, strings_count, stream);
+  auto null_count =
+    cudf::detail::null_count(null_mask.data(), 0, strings_count, stream, mr.as_temporary());
 
   return make_strings_column(strings_count,
                              std::move(offsets_column),

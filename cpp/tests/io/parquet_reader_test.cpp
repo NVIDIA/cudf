@@ -563,9 +563,7 @@ TEST_F(ParquetReaderTest, NzMapMatchesLevelDecoder)
 }
 
 // Reads struct columns of DELTA leaves with the nz map off and on, in full, sliced mid-page,
-// chunked and with large strings, and requires both to match the input. A struct gets a map
-// because each of its values is still one row; `precompute_struct_nz_map_kernel` also writes every
-// depth's null mask and null count.
+// chunked and with large strings, and requires both to match the input.
 TEST_F(ParquetReaderTest, NzMapStructMatchesLevelDecoder)
 {
   constexpr int num_rows = 50000;
@@ -619,7 +617,7 @@ TEST_F(ParquetReaderTest, NzMapStructMatchesLevelDecoder)
   // 4: a flat column, so one subpass has both flat and struct maps.
   int32_col flat{ints, ints + num_rows, nulls_at(7, 3)};
 
-  // 5: list<struct<int>>, which the classifier declines: a struct inside a list is repeated.
+  // 5: list<struct<int>>, which stays on the level-decoding kernels.
   auto const list_offsets = cudf::detail::make_counting_transform_iterator(
     cudf::size_type{0}, [](auto row) { return static_cast<cudf::size_type>(2 * row); });
   int32_col ls_ints{ints, ints + 2 * num_rows, nulls_at(7, 1)};
@@ -631,7 +629,24 @@ TEST_F(ParquetReaderTest, NzMapStructMatchesLevelDecoder)
                             0,
                             cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
-  auto const expected = table_view({s0, s1, s2, s3, flat, list_of_structs->view()});
+  // 6: a struct nested deeper than `max_cacheable_nesting_decode_info`, so the per-depth state
+  // stays in the page's global `nesting_decode`. Depth d is null where `i % (23 + d) == d`.
+  constexpr int deep_depth = 12;
+  std::unique_ptr<cudf::column> deep;
+  for (int d = 0; d < deep_depth; ++d) {
+    std::vector<std::unique_ptr<cudf::column>> children;
+    if (d == 0) {
+      children.push_back(int32_col(ints, ints + num_rows, nulls_at(7, 0)).release());
+      children.push_back(str_col(prefixed, prefixed + num_rows, nulls_at(9, 1)).release());
+    } else {
+      children.push_back(std::move(deep));
+    }
+    deep = struct_col(std::move(children),
+                      std::vector<bool>(nulls_at(23 + d, d), nulls_at(23 + d, d) + num_rows))
+             .release();
+  }
+
+  auto const expected = table_view({s0, s1, s2, s3, flat, list_of_structs->view(), deep->view()});
 
   auto input_metadata = cudf::io::table_input_metadata{expected};
   auto& md            = input_metadata.column_metadata;
@@ -650,9 +665,14 @@ TEST_F(ParquetReaderTest, NzMapStructMatchesLevelDecoder)
   md[3].child(1).set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
   md[4].set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
   md[5].child(1).child(0).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  auto* deep_md = &md[6];
+  for (int d = 1; d < deep_depth; ++d) {
+    deep_md = &deep_md->child(0);
+  }
+  deep_md->child(0).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  deep_md->child(1).set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
 
-  // A V1 page compresses its levels with its values, behind a length prefix; a V2 page stores them
-  // uncompressed ahead of the values and their lengths in the header. Write both.
+  // V1 and V2 pages lay out their levels differently, so write both.
   for (bool const v2 : {true, false}) {
     SCOPED_TRACE(v2 ? "V2 pages" : "V1 pages");
     std::vector<char> buffer;
@@ -674,27 +694,8 @@ TEST_F(ParquetReaderTest, NzMapStructMatchesLevelDecoder)
       EXPECT_NE(std::ranges::find(encodings, cudf::io::parquet::Encoding::DELTA_BINARY_PACKED),
                 encodings.end());
     }
-    auto const source    = cudf::io::source_info{cudf::host_span<std::byte const>{
-      reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}};
     auto const read_rows = [&](cudf::size_type skip, std::optional<cudf::size_type> rows) {
-      auto opts = cudf::io::parquet_reader_options::builder(source).skip_rows(skip).build();
-      if (rows) { opts.set_num_rows(*rows); }
-      return cudf::io::read_parquet(opts);
-    };
-    auto const read_chunked = [&](cudf::size_type skip, std::optional<cudf::size_type> rows) {
-      auto opts = cudf::io::parquet_reader_options::builder(source).skip_rows(skip).build();
-      if (rows) { opts.set_num_rows(*rows); }
-      auto reader = cudf::io::chunked_parquet_reader(1'024, 8'192, opts);
-      std::vector<std::unique_ptr<cudf::table>> chunks;
-      while (reader.has_next()) {
-        chunks.push_back(reader.read_chunk().tbl);
-      }
-      std::vector<cudf::table_view> views;
-      views.reserve(chunks.size());
-      for (auto const& c : chunks) {
-        views.push_back(c->view());
-      }
-      return std::pair{cudf::concatenate(views), std::move(chunks)};
+      return cudf::io::read_parquet(buffer_reader_options(buffer, skip, rows));
     };
     // 1500 lands mid-page against 1000-row pages.
     constexpr cudf::size_type skip = 1500;
@@ -717,16 +718,11 @@ TEST_F(ParquetReaderTest, NzMapStructMatchesLevelDecoder)
       // Read past the end of the file from mid-page, so the last page is cut short too.
       expect_equal(cudf::slice(expected, {num_rows - 2345, num_rows})[0],
                    read_rows(num_rows - 2345, std::nullopt).tbl->view());
-      {
-        auto const [joined, keep] = read_chunked(0, std::nullopt);
-        EXPECT_GT(keep.size(), 1);
-        expect_chunked_equal(expected, joined->view());
-      }
-      {
-        auto const [joined, keep] = read_chunked(skip, rows);
-        EXPECT_GT(keep.size(), 1);
-        expect_chunked_equal(sliced, joined->view());
-      }
+      expect_chunked_equal(
+        expected,
+        read_chunked(buffer_reader_options(buffer, 0, std::nullopt), 1'024, 8'192)->view());
+      expect_chunked_equal(
+        sliced, read_chunked(buffer_reader_options(buffer, skip, rows), 1'024, 8'192)->view());
       {
         tmp_env_var const threshold{"LIBCUDF_LARGE_STRINGS_THRESHOLD", "1000"};
         auto const full = read_rows(0, std::nullopt);
@@ -736,80 +732,6 @@ TEST_F(ParquetReaderTest, NzMapStructMatchesLevelDecoder)
         expect_equal(sliced, read_rows(skip, rows).tbl->view());
       }
     }
-  }
-}
-
-// A struct nested deeper than the decode kernels' shared nesting cache holds, so
-// `precompute_struct_nz_map_kernel` and the DELTA decode kernels keep the per-depth state in the
-// page's global `nesting_decode` instead.
-TEST_F(ParquetReaderTest, NzMapDeepStruct)
-{
-  constexpr int num_rows  = 20000;
-  constexpr int num_depth = 12;
-  auto const ints         = cudf::detail::make_counting_transform_iterator(
-    0, [](auto i) { return static_cast<int32_t>(i * 3 - 7); });
-  auto const prefixed = cudf::detail::make_counting_transform_iterator(
-    0, [](auto i) { return "prefix_" + std::to_string(i / 3) + std::string(1 + (i % 4), 'x'); });
-  auto const nulls_at = [](int m, int r) {
-    return cudf::detail::make_counting_transform_iterator(0,
-                                                          [m, r](auto i) { return (i % m) != r; });
-  };
-
-  std::vector<std::unique_ptr<cudf::column>> leaves;
-  leaves.push_back(
-    cudf::test::fixed_width_column_wrapper<int32_t>(ints, ints + num_rows, nulls_at(7, 0))
-      .release());
-  leaves.push_back(
-    cudf::test::strings_column_wrapper(prefixed, prefixed + num_rows, nulls_at(9, 1)).release());
-  std::unique_ptr<cudf::column> col;
-  for (int d = 0; d < num_depth; ++d) {
-    std::vector<std::unique_ptr<cudf::column>> children;
-    if (d == 0) {
-      children = std::move(leaves);
-    } else {
-      children.push_back(std::move(col));
-    }
-    // Depth d is null on rows where i % (23 + d) == d, so every depth has its own nulls.
-    col =
-      cudf::test::structs_column_wrapper(
-        std::move(children), std::vector<bool>(nulls_at(23 + d, d), nulls_at(23 + d, d) + num_rows))
-        .release();
-  }
-  auto const expected = table_view({col->view()});
-
-  auto input_metadata = cudf::io::table_input_metadata{expected};
-  auto* md            = &input_metadata.column_metadata[0];
-  for (int d = 1; d < num_depth; ++d) {
-    md = &md->child(0);
-  }
-  md->child(0).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
-  md->child(1).set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
-
-  std::vector<char> buffer;
-  cudf::io::write_parquet(
-    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
-      .write_v2_headers(true)
-      .metadata(input_metadata)
-      .dictionary_policy(cudf::io::dictionary_policy::NEVER)
-      .max_page_size_rows(1000)
-      .build());
-  auto const source = cudf::io::source_info{cudf::host_span<std::byte const>{
-    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}};
-
-  for (auto const* const nz_map : {"0", "1"}) {
-    SCOPED_TRACE(std::string{"nz map "} + nz_map);
-    tmp_env_var const env{nz_map_env_var, nz_map};
-    auto const full =
-      cudf::io::read_parquet(cudf::io::parquet_reader_options::builder(source).build()).tbl;
-    CUDF_TEST_EXPECT_TABLES_EQUAL(expected, full->view());
-    expect_struct_validity_equal(expected, full->view());
-    auto const sliced = cudf::slice(expected, {1500, 1500 + 4321})[0];
-    auto const trimmed =
-      cudf::io::read_parquet(
-        cudf::io::parquet_reader_options::builder(source).skip_rows(1500).num_rows(4321).build())
-        .tbl;
-    CUDF_TEST_EXPECT_TABLES_EQUAL(sliced, trimmed->view());
-    expect_struct_validity_equal(sliced, trimmed->view());
   }
 }
 

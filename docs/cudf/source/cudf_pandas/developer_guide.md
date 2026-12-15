@@ -121,11 +121,12 @@ print(xpd.Series._fsproxy_fast)  # output is cudf.core.series.Series
 ## Upstream pandas tests in CI
 
 CI runs the upstream pandas test suite with the `cudf.pandas` accelerator.
-The shard layout determines which tests each CI job runs.
+PR CI runs the full suite in one job with eight pytest workers. Nightly CI
+uses node-ID sharding. The runner supports two shard layouts.
 
 - **Node-ID sharding (nightly CI)** collects the suite on every shard and assigns
   each test to a shard by hashing its pytest node ID.
-- **Hybrid sharding (PR CI)** uses a snapshot of measured file runtimes to
+- **Hybrid sharding** uses a snapshot of measured file runtimes to
   assign most files whole to one shard. The other shards skip collecting those
   files, which cuts repeated collection. Six heavy files are still collected
   on every shard and split by node ID to balance the work.

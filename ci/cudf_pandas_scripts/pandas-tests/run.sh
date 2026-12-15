@@ -16,9 +16,6 @@ nvidia-smi
 
 PANDAS_TESTS_BRANCH=${1}
 # Optional sharding args: run.sh <branch> [shard_id] [num_shards]
-# When num_shards is provided, only this shard's subset of the suite runs and
-# the diff against the nightly results is deferred to the separate
-# pandas-tests-summary job, which merges every shard's results first.
 SHARD_ID=${2:-}
 NUM_SHARDS=${3:-}
 SHARD_ARGS=()
@@ -85,15 +82,11 @@ if [[ "${PANDAS_TESTS_BRANCH}" == "main" ]]; then
     exit ${EXITCODE}
 fi
 
-# When this run is one shard of a sharded PR run, it only holds part of the
-# results. The diff against the nightly is computed once, by the
-# pandas-tests-summary job, after merging every shard's results. This shard
-# just uploads its partial results (pr-results.json) for that job to collect.
-if [[ -n "${NUM_SHARDS}" ]]; then
-    rapids-logger "Shard ${SHARD_ID}/${NUM_SHARDS}: skipping diff (done by pandas-tests-summary). Exit: ${EXITCODE}"
-    exit ${EXITCODE}
+# Comparing partial results against the nightly would report unrun tests as removed.
+if [[ -n "${NUM_SHARDS}" || "${EXITCODE}" -ne 0 ]]; then
+    rapids-logger "Skipping nightly comparison for incomplete results. Exit: ${EXITCODE}"
+    exit "${EXITCODE}"
 fi
-
 
 MAIN_RUN_ID=$(
     gh run list                       \
@@ -103,7 +96,7 @@ MAIN_RUN_ID=$(
         --status success              \
         --limit 7                     \
         --json 'createdAt,databaseId' \
-        --jq 'sort_by(.createdAt) | reverse | .[0].databaseId // empty'
+        --jq 'sort_by(.createdAt) | reverse | .[0].databaseId // empty' || true
 )
 
 if [[ -z "${MAIN_RUN_ID}" ]]; then
@@ -112,13 +105,11 @@ if [[ -z "${MAIN_RUN_ID}" ]]; then
 fi
 
 rapids-logger "Fetching latest available results from nightly: ${MAIN_RUN_ID}"
-gh run download                  \
-    --repo 'NVIDIA/cudf'          \
-    --name main-results.json \
-    $MAIN_RUN_ID
-
-# Compute the diff and prepare job summary:
-python ci/cudf_pandas_scripts/pandas-tests/job-summary.py main-results.json pr-results.json "${RAPIDS_FULL_VERSION}" >> "$GITHUB_STEP_SUMMARY"
+# Keep the nightly comparison informational if the baseline is unavailable.
+if ! gh run download --repo 'NVIDIA/cudf' --name main-results.json "$MAIN_RUN_ID" ||
+    ! python ci/cudf_pandas_scripts/pandas-tests/job-summary.py main-results.json pr-results.json "${RAPIDS_FULL_VERSION}" >> "$GITHUB_STEP_SUMMARY"; then
+    rapids-logger "Could not render the nightly comparison."
+fi
 
 rapids-logger "Test script exiting with value: $EXITCODE"
 exit ${EXITCODE}

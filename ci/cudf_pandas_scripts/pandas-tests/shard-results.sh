@@ -2,13 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Shared helper for the sharded pandas-tests jobs. Sourced by summary.sh (PR
-# side) and merge-nightly.sh (nightly side): both download every shard's partial
-# per-module summary from the current run and merge them into one file. The two
-# callers differ only in how they react to a missing shard, so that decision is
-# left to them and this returns non-zero instead of exiting.
-
-# merge_shard_results <artifact_prefix> <results_filename> <num_shards> <output>
+# Download the partial per-module results from the current run and merge them.
 merge_shard_results() {
     local prefix=$1 filename=$2 num_shards=$3 output=$4
     local shard

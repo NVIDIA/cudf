@@ -12,10 +12,9 @@
 # Usage:
 #   merge-nightly.sh <num_shards>
 #
-# Unlike the PR-side summary.sh, this script is NOT best effort: main-results.json
-# is the baseline every PR diffs against, and a partial or missing file would show
-# up as spurious "new failures" in those PRs. Failing loudly instead keeps the run
-# from being picked up as the latest successful nightly.
+# main-results.json is the baseline every PR diffs against, and a partial or
+# missing file would show up as spurious "new failures" in those PRs. Failing
+# loudly keeps the run from being picked up as the latest successful nightly.
 
 set -euo pipefail
 

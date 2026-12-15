@@ -14,7 +14,7 @@ from polars import GPUEngine
 from polars.testing import assert_frame_equal
 
 from cudf_polars import Translator
-from cudf_polars.dsl.ir import AsofJoin, Cache, Empty, HConcat, Join, Projection
+from cudf_polars.dsl.ir import Cache, Empty, HConcat, Join, Projection
 from cudf_polars.dsl.traversal import collect_refcount, traversal
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.streaming.actor_graph.core import determine_fanout_nodes
@@ -79,37 +79,34 @@ def test_fallback_on_concat_zlice(spmd_engine_factory) -> None:
         assert_gpu_result_equal(q, engine=streaming_engine)
 
 
-def test_unbounded_fanout_reaches_previously_visited_descendant() -> None:
+@pytest.mark.parametrize("how", ["asof", "conditional", "sliced_conditional"])
+def test_unbounded_fanout_reaches_previously_visited_descendant(how) -> None:
     left = pl.LazyFrame({"time": [1], "left": [1]})
     right = pl.LazyFrame({"time": [1], "right": [1]})
-    query = left.join_asof(right, on="time")
+    query = (
+        left.join_asof(right, on="time")
+        if how == "asof"
+        else left.join_where(right, pl.col("left") < pl.col("right"))
+    )
+    if how == "sliced_conditional":
+        query = query.slice(0, 1)
     translator = Translator(query._ldf.visit(), GPUEngine(executor="streaming"))
-    asof = translator.translate_ir()
-    assert isinstance(asof, AsofJoin)
-    source = asof.children[1]
+    join = translator.translate_ir()
+    source = join.children[1]
     shared = Projection(source.schema, source)
     peer = Projection({"time": source.schema["time"]}, source)
-    asof = AsofJoin(
-        asof.schema,
-        asof.left_on,
-        asof.right_on,
-        asof.left_by,
-        asof.right_by,
-        asof.options,
-        asof.children[0],
-        shared,
-    )
+    join = join.reconstruct([join.children[0], shared])
     should_broadcast, strict, streaming_safe = False, True, True
     root: IR = HConcat(
-        asof.schema, should_broadcast, strict, streaming_safe, shared, peer, asof
+        join.schema, should_broadcast, strict, streaming_safe, shared, peer, join
     )
     partition_info: dict[IR, PartitionInfo] = {
         node: PartitionInfo(2) for node in traversal([root])
     }
     refcounts: defaultdict[IR, int] = defaultdict(int, collect_refcount([root]))
     fanout = determine_fanout_nodes(root, partition_info, refcounts)
-    assert fanout[shared].unbounded
-    assert fanout[source].unbounded
+    assert fanout[shared].unbounded == (how != "sliced_conditional")
+    assert fanout[source].unbounded == (how != "sliced_conditional")
 
 
 # ---------------------------------------------------------------------------

@@ -16,6 +16,7 @@
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/detail/codec.hpp>
 #include <cudf/io/parquet_schema.hpp>
+#include <cudf/io/types.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
@@ -142,6 +143,7 @@ enum class decode_error : kernel_error::value_type {
   INVALID_BYTE_STREAM_SPLIT_SIZE = 0x800,
   STRING_DATA_OVERRUN            = 0x1000,
   PAGE_STRING_SIZE_OVERFLOW      = 0x2000,
+  TIMESTAMP_OVERFLOW             = 0x4000,
 };
 
 /**
@@ -513,7 +515,8 @@ struct ColumnChunkDesc {
                            column_chunk_info const* chunk_info_,
                            float list_bytes_per_row_est_,
                            bool strings_to_categorical_,
-                           int32_t src_file_idx_)
+                           int32_t src_file_idx_,
+                           cudf::io::overflow_policy ts_overflow_policy_)
     : compressed_data(compressed_data_),
       compressed_size(compressed_size_),
       num_values(num_values_),
@@ -528,6 +531,7 @@ struct ColumnChunkDesc {
       codec(codec_),
       logical_type(logical_type_),
       ts_clock_rate(ts_clock_rate_),
+      ts_overflow_policy(ts_overflow_policy_),
       src_col_index(src_col_index_),
       src_col_schema(src_col_schema_),
       h_chunk_info(chunk_info_),
@@ -560,6 +564,7 @@ struct ColumnChunkDesc {
   Compression codec{};                    // compressed codec enum
   cuda::std::optional<LogicalType> logical_type{};  // logical type
   int32_t ts_clock_rate{};  // output timestamp clock frequency (0=default, 1000=ms, 1000000000=ns)
+  cudf::io::overflow_policy ts_overflow_policy{};  // policy for overflowing timestamps
 
   int32_t src_col_index{};   // my input column index
   int32_t src_col_schema{};  // my schema index in the file
@@ -646,17 +651,13 @@ CUDF_HOST_DEVICE constexpr inline size_t max_RLE_page_size(uint8_t value_bit_wid
 {
   if (value_bit_width == 0) { return 0; }
 
-  // Run length = 4, max(rle/bitpack header) = 5. bitpacking worst case is one byte every 8 values
-  // (because bitpacked runs are a multiple of 8). Don't need to round up the last term since that
-  // overhead is accounted for in the '5'.
-  // TODO: this formula does not take into account the data for RLE runs. The worst realistic case
-  // is repeated runs of 8 bitpacked, 2 RLE values. In this case, the formula would be
-  //   0.8 * (num_values * bw / 8 + num_values / 8) + 0.2 * (num_values / 2 * (1 + (bw+7)/8))
-  // for bw < 8 the above value will be larger than below, but in testing it seems like for low
-  // bitwidths it's hard to get the pathological 8:2 split.
-  // If the encoder starts printing the data corruption warning, then this will need to be
-  // revisited.
-  return 4 + 5 + cuda::ceil_div<size_t, size_t>(num_values * value_bit_width, 8) + (num_values / 8);
+  // Run length = 4, max(rle/bitpack header) = 5. Bitpacking costs one byte every 8 values (because
+  // bitpacked runs are a multiple of 8) plus the data itself. The final bitpacked run is padded
+  // with up to 7 values, which the `num_values + 7` term covers. The minimum repeat-run lengths in
+  // `rle_run_mask` keep RLE runs from costing more than bitpacking the same values, so they do not
+  // raise the bound.
+  return 4 + 5 + cuda::ceil_div<size_t, size_t>((num_values + 7) * value_bit_width, 8) +
+         (num_values / 8);
 }
 
 // Bytes needed for the RLE length field

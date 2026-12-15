@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from rmm.librmm.cuda_stream_ref cimport stream_ref
-from pylibcudf.libcudf.utilities.memory_resource cimport device_resource_ref
+from rmm.librmm.memory_resource cimport device_resource_ref
 from pylibcudf.exception_handler cimport libcudf_exception_handler
 from pylibcudf.libcudf.column.column_view cimport column_view
 from pylibcudf.libcudf.table.table_view cimport table_view

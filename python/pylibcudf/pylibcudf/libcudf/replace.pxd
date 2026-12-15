@@ -10,7 +10,7 @@ from pylibcudf.libcudf.column.column_view cimport (
 )
 from pylibcudf.libcudf.scalar.scalar cimport scalar
 from cuda.bindings.cyruntime cimport cudaStream_t
-from pylibcudf.libcudf.utilities.memory_resource cimport device_resource_ref
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 
 cdef extern from "cudf/replace.hpp" namespace "cudf" nogil:

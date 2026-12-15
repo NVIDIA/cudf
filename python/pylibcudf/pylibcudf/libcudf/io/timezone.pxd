@@ -7,7 +7,7 @@ from libcpp.string cimport string
 from pylibcudf.exception_handler cimport libcudf_exception_handler
 from pylibcudf.libcudf.table.table cimport table
 from cuda.bindings.cyruntime cimport cudaStream_t
-from pylibcudf.libcudf.utilities.memory_resource cimport device_resource_ref
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 
 cdef extern from "cudf/timezone.hpp" namespace "cudf" nogil:

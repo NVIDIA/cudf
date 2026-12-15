@@ -9,7 +9,7 @@ from pylibcudf.libcudf.types cimport size_type, data_type
 from pylibcudf.libcudf.utilities.span cimport device_span
 
 from cuda.bindings.cyruntime cimport cudaStream_t
-from pylibcudf.libcudf.utilities.memory_resource cimport device_resource_ref
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 cdef extern from "cuda/functional" namespace "cuda::std":
     cdef cppclass byte:

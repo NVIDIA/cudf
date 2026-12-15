@@ -14,7 +14,7 @@ from pylibcudf.libcudf.io.text cimport byte_range_info
 from pylibcudf.libcudf.utilities.device_buffer cimport (
     device_buffer as cuda_device_buffer,
 )
-from pylibcudf.libcudf.utilities.memory_resource cimport device_resource_ref
+from rmm.librmm.memory_resource cimport device_resource_ref
 from pylibcudf.libcudf.utilities.span cimport device_span
 
 ctypedef const uint8_t const_uint8_t

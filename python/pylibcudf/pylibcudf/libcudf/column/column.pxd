@@ -16,7 +16,7 @@ from pylibcudf.libcudf.utilities.device_buffer cimport (
 
 from pylibcudf.libcudf.types cimport bitmask_type
 from cuda.bindings.cyruntime cimport cudaStream_t
-from pylibcudf.libcudf.utilities.memory_resource cimport device_resource_ref
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 
 cdef extern from "cudf/column/column.hpp" namespace "cudf" nogil:

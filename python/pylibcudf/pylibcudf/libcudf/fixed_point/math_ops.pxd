@@ -10,7 +10,7 @@ from pylibcudf.libcudf.scalar.scalar cimport scalar
 from pylibcudf.libcudf.types cimport data_type, error_policy
 
 from rmm.librmm.cuda_stream_ref cimport stream_ref
-from pylibcudf.libcudf.utilities.memory_resource cimport device_resource_ref
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 
 cdef extern from "cudf/fixed_point/math_ops.hpp" namespace "cudf" nogil:

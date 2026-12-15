@@ -8,13 +8,11 @@ from libcpp.vector cimport vector
 from pylibcudf.exception_handler cimport libcudf_exception_handler
 from pylibcudf.libcudf.table.table_view cimport table_view
 from pylibcudf.libcudf.types cimport size_type
-from pylibcudf.libcudf.utilities.memory_resource cimport (
-    device_resource_ref,
-    memory_resources,
-)
+from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
 from pylibcudf.libcudf.utilities.span cimport device_span
 from rmm.librmm.device_buffer cimport device_buffer
 from cuda.bindings.cyruntime cimport cudaStream_t
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 
 cdef extern from "cudf/contiguous_split.hpp" namespace "cudf" nogil:

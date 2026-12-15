@@ -10,7 +10,7 @@ from pylibcudf.libcudf.types cimport bitmask_type, mask_state, size_type
 from pylibcudf.libcudf.utilities.device_buffer cimport device_buffer
 
 from cuda.bindings.cyruntime cimport cudaStream_t
-from pylibcudf.libcudf.utilities.memory_resource cimport device_resource_ref
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 
 cdef extern from "cudf/null_mask.hpp" namespace "cudf" nogil:

@@ -4,9 +4,7 @@
  */
 
 #include <cudf_test/base_fixture.hpp>
-#include <cudf_test/byte_literals.hpp>
 #include <cudf_test/column_wrapper.hpp>
-#include <cudf_test/large_memory.hpp>
 #include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 
@@ -22,7 +20,6 @@
 
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
-#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <vector>
@@ -753,36 +750,4 @@ TEST_F(DistinctJoinTest, InvalidLoadFactor)
   // Test load factor > 1
   EXPECT_THROW(cudf::distinct_hash_join(t0, cudf::null_equality::EQUAL, 1.1),
                std::invalid_argument);
-}
-
-TEST_F(DistinctJoinTest, DistinctLargeExtentOverflowPrevention)
-{
-  using namespace cudf::test::literals;
-  CUDF_TEST_REQUIRE_DEVICE_MEMORY_OR_SKIP(24_GiB);
-  // Test that validates size_t extent can handle hash table sizes that would
-  // overflow int32_t extent when load_factor < 1.0
-
-  // Use a table size that when divided by low load factor would exceed INT32_MAX
-  // if using int32_t extent, but should work fine with size_t extent
-  constexpr cudf::size_type table_size = 10000000;  // 10M rows
-  constexpr double load_factor         = 0.004;     // Hash table extent would be ~2.5B
-
-  // Validate our test assumptions
-  constexpr auto expected_hash_size = static_cast<size_t>(table_size / load_factor);
-  static_assert(expected_hash_size > std::numeric_limits<cudf::size_type>::max(),
-                "Hash table size should be significant");
-
-  auto const init = cudf::numeric_scalar<cudf::size_type>{0};
-  auto build_col  = cudf::sequence(table_size, init, cudf::numeric_scalar<cudf::size_type>{1});
-
-  auto right_table = cudf::table_view{{build_col->view()}};
-  cudf::table empty_probe_table{};
-
-  // This should succeed with size_t extent - would have failed with int32_t extent
-  // in scenarios approaching the overflow boundary
-  EXPECT_NO_THROW({
-    auto distinct_join = cudf::distinct_hash_join(
-      right_table, cudf::null_equality::EQUAL, load_factor, cudf::get_default_stream());
-    auto result = distinct_join.inner_join(empty_probe_table);
-  });
 }

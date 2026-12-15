@@ -334,6 +334,23 @@
         "labeling/label_bins_tests.cpp"
       ]
     },
+    "LARGE_COPYING_TEST": {
+      "srcs": [
+        "copying/large_concatenate_tests.cpp",
+        "copying/large_pack_tests.cpp",
+        "copying/large_split_tests.cpp"
+      ]
+    },
+    "LARGE_JOIN_TEST": {
+      "srcs": [
+        "join/large_join_tests.cpp"
+      ]
+    },
+    "LARGE_RESHAPE_TEST": {
+      "srcs": [
+        "reshape/large_reshape_tests.cpp"
+      ]
+    },
     "LARGE_STRINGS_CSV_TEST": {
       "srcs": [
         "large_strings/csv_tests.cpp",

@@ -4,13 +4,12 @@
  */
 
 #include <tests/copying/slice_tests.cuh>
+#include <tests/copying/split_test_utils.hpp>
 
 #include <cudf_test/base_fixture.hpp>
-#include <cudf_test/byte_literals.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
-#include <cudf_test/large_memory.hpp>
 #include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 #include <cudf_test/type_list_utilities.hpp>
@@ -33,12 +32,13 @@
 #include <cuda/iterator>
 
 #include <array>
-#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+using cudf::test::do_chunked_pack;
 
 std::vector<cudf::size_type> splits_to_indices(std::vector<cudf::size_type> splits,
                                                cudf::size_type size)
@@ -1405,49 +1405,6 @@ TEST_F(SplitNestedTypesTest, StructsOfList)
 template <typename T>
 struct ContiguousSplitTest : public cudf::test::BaseFixture {};
 
-std::vector<cudf::packed_table> do_chunked_pack(cudf::table_view const& input)
-{
-  auto mr = cudf::get_current_device_resource_ref();
-
-  cuda::device_buffer<std::byte> bounce_buff(
-    cudf::get_default_stream(), mr, 1 * 1024 * 1024, cuda::no_init);
-  auto bounce_buff_span =
-    cudf::device_span<uint8_t>(reinterpret_cast<uint8_t*>(bounce_buff.data()), bounce_buff.size());
-
-  auto chunked_pack =
-    cudf::chunked_pack::create(input, bounce_buff_span.size(), cudf::get_default_stream());
-
-  // right size the final buffer
-  rmm::device_buffer final_buff(
-    chunked_pack->get_total_contiguous_size(), cudf::get_default_stream(), mr);
-
-  std::size_t final_buff_offset = 0;
-  while (chunked_pack->has_next()) {
-    auto bytes_copied = chunked_pack->next(bounce_buff_span);
-    cudaMemcpyAsync((uint8_t*)final_buff.data() + final_buff_offset,
-                    bounce_buff.data(),
-                    bytes_copied,
-                    cudaMemcpyDefault,
-                    cudf::get_default_stream().get());
-    final_buff_offset += bytes_copied;
-  }
-
-  auto packed_column_metas = chunked_pack->build_metadata();
-  // for chunked contig split, this is going to be a size 1 vector if we have
-  // results, or a size 0 if the original table was empty (no columns)
-  std::vector<cudf::packed_table> result;
-  if (packed_column_metas) {
-    result  = std::vector<cudf::packed_table>(1);
-    auto pc = cudf::packed_columns(std::move(packed_column_metas),
-                                   std::make_unique<rmm::device_buffer>(std::move(final_buff)));
-
-    auto unpacked = cudf::unpack(pc);
-    cudf::packed_table pt{std::move(unpacked), std::move(pc)};
-    result[0] = std::move(pt);
-  }
-  return result;
-}
-
 // the various utility functions in slice_tests.cuh don't like the chrono types
 using FixedWidthTypesWithoutChrono =
   cudf::test::Concat<cudf::test::NumericTypes, cudf::test::FixedPointTypes>;
@@ -1848,64 +1805,6 @@ TEST_F(ContiguousSplitUntypedTest, ManyBuffersPreserveValidity)
 
   ASSERT_EQ(result.size(), 10);
   CUDF_TEST_EXPECT_TABLES_EQUAL(input, result.back().table);
-}
-
-TEST_F(ContiguousSplitUntypedTest, VeryLargeColumnTest)
-{
-  using namespace cudf::test::literals;
-  CUDF_TEST_REQUIRE_DEVICE_MEMORY_OR_SKIP(16_GiB);
-  // tests an edge case where buf.elements * buf.element_size overflows an INT32.
-  auto col = cudf::make_fixed_width_column(
-    cudf::data_type{cudf::type_id::INT64}, 400 * 1024 * 1024, cudf::mask_state::UNALLOCATED);
-  auto result = cudf::contiguous_split(cudf::table_view{{*col}}, {});
-  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*col, result[0].table.column(0));
-}
-
-TEST_F(ContiguousSplitUntypedTest, VeryLargeColumnTestChunked)
-{
-  using namespace cudf::test::literals;
-  CUDF_TEST_REQUIRE_DEVICE_MEMORY_OR_SKIP(16_GiB);
-  // tests an edge case where buf.elements * buf.element_size overflows an INT32.
-  auto col = cudf::make_fixed_width_column(
-    cudf::data_type{cudf::type_id::INT64}, 400 * 1024 * 1024, cudf::mask_state::UNALLOCATED);
-  auto result = do_chunked_pack(cudf::table_view{{*col}});
-  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*col, result[0].table.column(0));
-}
-
-// See https://github.com/NVIDIA/cudf/issues/20876 for more info.
-TEST_F(ContiguousSplitUntypedTest, ChunkedPackNextReturnValueOver2GB)
-{
-  using namespace cudf::test::literals;
-  CUDF_TEST_REQUIRE_DEVICE_MEMORY_OR_SKIP(8_GiB);
-  auto const mr = cudf::get_current_device_resource_ref();
-
-  // 270M INT64 elements = 270 * 1024 * 1024 * 8 = 2,264,924,160 bytes > INT32_MAX
-  constexpr cudf::size_type num_rows = 270 * 1024 * 1024;
-  auto const col                     = cudf::make_fixed_width_column(
-    cudf::data_type{cudf::type_id::INT64}, num_rows, cudf::mask_state::UNALLOCATED);
-
-  auto const expected_total_size = static_cast<std::size_t>(num_rows) * sizeof(int64_t);
-  EXPECT_GT(expected_total_size, static_cast<std::size_t>(std::numeric_limits<int32_t>::max()));
-
-  auto const tv = cudf::table_view{{*col}};
-
-  // Bounce buffer large enough to hold all data in a single next() call.
-  // The bug only manifests when a single next() call returns >2GB.
-  auto const bounce_size = expected_total_size + (1024 * 1024);
-
-  auto chunked_packer = cudf::chunked_pack::create(tv, bounce_size, cudf::get_default_stream());
-
-  EXPECT_EQ(chunked_packer->get_total_contiguous_size(), expected_total_size);
-  EXPECT_TRUE(chunked_packer->has_next());
-
-  cuda::device_buffer<std::byte> bounce_buff(
-    cudf::get_default_stream(), mr, bounce_size, cuda::no_init);
-  auto const bounce_span =
-    cudf::device_span<uint8_t>(reinterpret_cast<uint8_t*>(bounce_buff.data()), bounce_buff.size());
-
-  auto const bytes_copied = chunked_packer->next(bounce_span);
-  EXPECT_EQ(bytes_copied, expected_total_size);
-  EXPECT_FALSE(chunked_packer->has_next());
 }
 
 TEST_F(ContiguousSplitUntypedTest, ChunkedPackUsesTemporaryResource)

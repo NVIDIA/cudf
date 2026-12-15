@@ -16,6 +16,8 @@
 #include <cuda/std/algorithm.max.h>
 #include <cuda/std/algorithm.min.h>
 #include <cuda/std/algorithm.upper_bound.h>
+#include <cuda/std/functional>
+#include <cuda/std/utility>
 #include <thrust/reduce.h>
 
 namespace cudf::detail {
@@ -175,7 +177,8 @@ std::pair<cuda::device_buffer<cuda::std::int64_t>, std::size_t> hash_csr_match_o
   device_span<size_type const> match_counts,
   cuda::stream_ref stream,
   cudf::memory_resources mr,
-  bool allocate)
+  bool allocate,
+  size_type* max_count)
 {
   auto const num_rows = static_cast<size_type>(match_counts.size());
   // 64-bit indices keep the end offset's index in range when there are INT32_MAX probe rows
@@ -183,6 +186,31 @@ std::pair<cuda::device_buffer<cuda::std::int64_t>, std::size_t> hash_csr_match_o
                                               padded_counts{match_counts.data(), num_rows});
   cuda::device_buffer<cuda::std::int64_t> offsets(
     stream, mr.get_output_mr(), allocate ? match_counts.size() + 1 : 0, cuda::no_init);
+  if (max_count != nullptr) {
+    CUDF_EXPECTS(not allocate, "Fused max_count is only available on the allocate-free path");
+  }
+  if (max_count != nullptr and num_rows > 0) {
+    // One reduction returns the sum AND the max: the left-outer identity fast path needs both
+    // to size its output and pick the 1:1 branch without a second kernel + host sync.
+    auto const sum_max = thrust::transform_reduce(
+      cudf::detail::exec_policy_nosync(stream, mr.as_temporary()),
+      cuda::counting_iterator<cuda::std::int64_t>{0},
+      cuda::counting_iterator<cuda::std::int64_t>{num_rows},
+      cuda::proclaim_return_type<cuda::std::pair<cuda::std::int64_t, size_type>>(
+        [match_counts = match_counts.data()] __device__(cuda::std::int64_t i) {
+          auto const count = match_counts[i];
+          return cuda::std::pair<cuda::std::int64_t, size_type>{count, count};
+        }),
+      cuda::std::pair<cuda::std::int64_t, size_type>{0, 0},
+      cuda::proclaim_return_type<cuda::std::pair<cuda::std::int64_t, size_type>>(
+        [] __device__(cuda::std::pair<cuda::std::int64_t, size_type> const& lhs,
+                      cuda::std::pair<cuda::std::int64_t, size_type> const& rhs) {
+          return cuda::std::pair<cuda::std::int64_t, size_type>{
+            lhs.first + rhs.first, cuda::std::max(lhs.second, rhs.second)};
+        }));
+    *max_count = sum_max.second;
+    return {std::move(offsets), static_cast<std::size_t>(sum_max.first)};
+  }
   auto const output_size =
     allocate ? cudf::detail::sizes_to_offsets(
                  sizes, sizes + num_rows + 1, offsets.begin(), 0, stream, mr.as_temporary())

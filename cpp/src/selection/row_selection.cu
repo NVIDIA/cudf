@@ -561,6 +561,42 @@ std::unique_ptr<table> gather(selected_table_view const& selected,
       continue;
     }
 
+    // Zero-copy axes: a presence-free EXPLICIT map resolves to its own map span (map values
+    // at absent rows never materialize), and an IDENTITY map over a source subrange resolves
+    // to the counting sequence. Both skip resolve_rows' allocation + transform kernel and
+    // gather straight from iterators over existing elements. STRIDED and presence-carrying
+    // EXPLICIT axes keep resolve_rows.
+    auto const& map_axis = rows.maps[s];
+    auto const zero_copy =
+      (map_axis.kind == row_map_kind::EXPLICIT and map_axis.presence.empty()) or
+      (map_axis.kind == row_map_kind::IDENTITY and num_rows != selected.sources[s].num_rows());
+    if (zero_copy) {
+      if (map_axis.kind == row_map_kind::EXPLICIT) {
+        auto resolved = gather(table_view{bound},
+                               map_axis.map.begin(),
+                               map_axis.map.end(),
+                               out_of_bounds_policy::DONT_CHECK,
+                               stream,
+                               mr);
+        auto released = resolved->release();
+        for (size_t i = 0; i < positions.size(); ++i) {
+          out[positions[i]] = std::move(released[i]);
+        }
+      } else {
+        auto resolved = gather(table_view{bound},
+                               cuda::counting_iterator<size_type>{0},
+                               cuda::counting_iterator<size_type>{0} + num_rows,
+                               out_of_bounds_policy::DONT_CHECK,
+                               stream,
+                               mr);
+        auto released = resolved->release();
+        for (size_t i = 0; i < positions.size(); ++i) {
+          out[positions[i]] = std::move(released[i]);
+        }
+      }
+      continue;
+    }
+
     // Out-of-bounds sentinel for absent rows under NULLIFY; never negative.
     auto const absent_sentinel = selected.sources[s].num_rows();
     auto map = resolve_rows(rows.maps[s], num_rows, absent_sentinel, stream, temp_mr);

@@ -27,7 +27,6 @@
 #include <cuda/std/algorithm.upper_bound.h>
 #include <thrust/copy.h>
 #include <thrust/execution_policy.h>
-#include <thrust/functional.h>
 #include <thrust/sequence.h>
 #include <thrust/transform_reduce.h>
 
@@ -349,7 +348,8 @@ probe_selected_counts(chain_probe_state const& state,
                       cudf::memory_resources mr,
                       bool compute_offsets,
                       cuda::std::uint32_t* matched_groups,
-                      cuda::std::uint64_t* matched_build_rows)
+                      cuda::std::uint64_t* matched_build_rows,
+                      size_type* max_count = nullptr)
 {
   auto const temp_mr = mr.get_temporary_mr();
   // Null-key source rows must fail to match under UNEQUAL, so the probe needs the keys' AND
@@ -394,7 +394,7 @@ probe_selected_counts(chain_probe_state const& state,
   }
 
   auto [offsets, join_size] =
-    hash_csr_match_offsets(match_counts, stream, mr, /*allocate=*/compute_offsets);
+    hash_csr_match_offsets(match_counts, stream, mr, /*allocate=*/compute_offsets, max_count);
   return {std::move(probe_groups), std::move(match_counts), std::move(offsets), join_size};
 }
 
@@ -460,19 +460,26 @@ std::size_t chain_count_unmatched(device_span<size_type const> flags,
                        size_type{0});
 }
 
+// Identity-position outputs (positions_identity, buffer omitted) pass with_positions=false:
+// allocating a positions buffer there would only be freed unused two lines later.
 selected_join_output make_chain_output(cuda::stream_ref stream,
                                        cudf::memory_resources mr,
-                                       std::size_t size)
+                                       std::size_t size,
+                                       bool with_positions = true)
 {
   auto const out_mr = mr.get_output_mr();
   auto result       = selected_join_output{};
   result.num_rows   = static_cast<size_type>(size);
-  result.positions =
-    std::make_unique<cuda::device_buffer<size_type>>(stream, out_mr, size, cuda::no_init);
+  if (with_positions) {
+    result.positions =
+      std::make_unique<cuda::device_buffer<size_type>>(stream, out_mr, size, cuda::no_init);
+    if (size != 0) {
+      cudf::prefetch::detail::prefetch(result.positions->data(), size * sizeof(size_type), stream);
+    }
+  }
   result.right_map =
     std::make_unique<cuda::device_buffer<size_type>>(stream, out_mr, size, cuda::no_init);
   if (size != 0) {
-    cudf::prefetch::detail::prefetch(result.positions->data(), size * sizeof(size_type), stream);
     cudf::prefetch::detail::prefetch(result.right_map->data(), size * sizeof(size_type), stream);
   }
   return result;
@@ -551,9 +558,9 @@ selected_join_output hash_join<Hasher>::left_join_selected_impl(
     // fast path); with absent rows compacted out, positions carries the explicit PRESENT
     // selection positions so the fact axis resolves output rows to source rows.
     auto const absent_rows = count_absent_selection_rows(left_selection, stream, mr);
-    auto result            = make_chain_output(stream, mr, left_selection.num_rows - absent_rows);
+    auto result =
+      make_chain_output(stream, mr, left_selection.num_rows - absent_rows, absent_rows != 0);
     if (absent_rows == 0) {
-      result.positions.reset();
       result.positions_identity = true;
     } else if (result.num_rows != 0) {
       auto const selection_axis = left_selection.maps.front();
@@ -580,6 +587,15 @@ selected_join_output hash_join<Hasher>::left_join_selected_impl(
     return result;
   }
 
+  // 1:0-or-1 fast path: every selection row is PRESENT and matched at most one build row, so
+  // every selection row emits exactly one output row (its match, or an unmatched sentinel)
+  // in selection order — the fact axis is preserved over the selection rows (LeftOuter
+  // algebra), so positions stays the identity and the buffer is omitted. A duplicate match
+  // (max_count > 1) or an absent selection row falls through to the general path; when no
+  // row missed (join_size == num_rows), the right map is all-present and carries no
+  // presence buffer at all. The fused reduction returns join_size and max_count from one
+  // kernel pass and one host sync.
+  size_type max_count                                         = 0;
   auto const [probe_groups, match_counts, offsets, join_size] = probe_selected_counts(
     {_right, _preprocessed_right, _impl->hash_table(), _impl->csr(), _has_nulls, _nulls_equal},
     left_keys,
@@ -588,26 +604,13 @@ selected_join_output hash_join<Hasher>::left_join_selected_impl(
     mr,
     /*compute_offsets=*/false,
     /*matched_groups=*/nullptr,
-    /*matched_build_rows=*/nullptr);
-
-  // 1:0-or-1 fast path: every selection row is PRESENT and matched at most one build row, so
-  // every selection row emits exactly one output row (its match, or an unmatched sentinel)
-  // in selection order — the fact axis is preserved over the selection rows (LeftOuter
-  // algebra), so positions stays the identity and the buffer is omitted. A duplicate match
-  // (max_count > 1) or an absent selection row falls through to the general path; when no
-  // row missed (join_size == num_rows), the right map is all-present and carries no
-  // presence buffer at all.
-  auto const max_count = thrust::reduce(cudf::detail::exec_policy_nosync(stream, mr.as_temporary()),
-                                        match_counts.begin(),
-                                        match_counts.end(),
-                                        size_type{0},
-                                        thrust::maximum<size_type>{});
+    /*matched_build_rows=*/nullptr,
+    /*max_count=*/&max_count);
   auto const one_to_one =
     max_count <= size_type{1} and count_absent_selection_rows(left_selection, stream, mr) == 0;
   if (one_to_one) {
-    auto result     = make_chain_output(stream, mr, left_selection.num_rows);
-    result.num_rows = left_selection.num_rows;
-    result.positions.reset();
+    auto result = make_chain_output(stream, mr, left_selection.num_rows, /*with_positions=*/false);
+    result.num_rows           = left_selection.num_rows;
     result.positions_identity = true;
     if (join_size < static_cast<std::size_t>(left_selection.num_rows)) {
       result.right_map_presence = std::make_unique<cuda::device_buffer<bitmask_type>>(
@@ -860,9 +863,9 @@ selected_join_output hash_join<Hasher>::full_join_selected_impl(
     // selection rows, so positions stays the identity (zero-copy fast path); with absent
     // rows compacted out, positions carries the explicit PRESENT selection positions.
     auto const absent_rows = count_absent_selection_rows(left_selection, stream, mr);
-    auto result            = make_chain_output(stream, mr, left_selection.num_rows - absent_rows);
+    auto result =
+      make_chain_output(stream, mr, left_selection.num_rows - absent_rows, absent_rows != 0);
     if (absent_rows == 0) {
-      result.positions.reset();
       result.positions_identity = true;
     } else if (result.num_rows != 0) {
       auto const selection_axis = left_selection.maps.front();

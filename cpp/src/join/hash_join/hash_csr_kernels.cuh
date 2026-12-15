@@ -453,13 +453,18 @@ CUDF_EXTERN_HASH_CSR_PROBE_SELECTED_COUNT(hash_csr_nested_equal, hash_csr_row_ha
  * With `allocate == false` only the total is computed; the offsets buffer is empty. Callers
  * that only need the output size skip the 8N-byte scan and its host sync.
  *
+ * A non-null `max_count` fuses the maximum match count into the same reduction (allocate-free
+ * only), so a caller that also branches on the largest per-row count avoids a second
+ * reduction kernel and its host-device synchronization.
+ *
  * @return One offset per probe row plus the end offset, and the total number of output pairs
  */
 std::pair<cuda::device_buffer<cuda::std::int64_t>, std::size_t> hash_csr_match_offsets(
   device_span<size_type const> match_counts,
   cuda::stream_ref stream,
   cudf::memory_resources mr,
-  bool allocate = true);
+  bool allocate        = true,
+  size_type* max_count = nullptr);
 
 /**
  * @brief Emits the row index pairs of the probe rows from their output offsets and matching

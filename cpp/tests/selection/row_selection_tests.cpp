@@ -7,6 +7,7 @@
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/cudf_gtest.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 #include <cudf_test/testing_main.hpp>
 
@@ -18,6 +19,7 @@
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_uvector.hpp>
+#include <rmm/mr/statistics_resource_adaptor.hpp>
 
 #include <cuda/buffer>
 #include <cuda/stream_ref>
@@ -353,6 +355,50 @@ TEST_F(RowSelectionTest, GatherBoundaryShapes)  // §6: warp/boundary shapes
     auto const expected = cudf::table_view{{expected_col}};
     CUDF_TEST_EXPECT_TABLES_EQUAL(result->view(), expected);
   }
+}
+
+// Round-2 allocation pins: a zero-copy gather axis must not materialize a resolved map, so the
+// temporary resource stays untouched and the output holds only the gathered column. Each pin
+// also asserts the gathered values, so the pin doubles as a content check.
+
+// Explicit axes whose presence is empty resolve to their own map span (the resolved row of
+// output i is map[i], and the DONT_CHECK bounds policy already applies), so `resolve_rows`
+// must not run.
+TEST_F(RowSelectionTest, GatherExplicitNoPresenceSkipsResolveTemps)
+{
+  cudf::test::fixed_width_column_wrapper<int32_t> col{{7, 8, 9, 10, 11}};
+  auto const src = cudf::table_view{{col}};
+  auto resources = cudf::test::memory_resource_test_harness{};
+  auto selected  = make_selected(src, explicit_selection({4, 0, 2, 4}));
+
+  auto result = cudf::gather(selected.view(), test_stream, resources.resources());
+  resources.expect_output_allocations_live(test_stream);
+  EXPECT_EQ(resources.temporary_mr().get_bytes_counter().total, 0);
+  resources.expect_temporary_allocations_released(test_stream);
+
+  cudf::test::fixed_width_column_wrapper<int32_t> expected{{11, 7, 9, 11}};
+  auto const expected_table = cudf::table_view{{expected}};
+  CUDF_TEST_EXPECT_TABLES_EQUAL(result->view(), expected_table);
+}
+
+// An IDENTITY axis whose row count differs from the source's resolves to the counting
+// sequence, so `resolve_rows` must not run either (the equal-count case is the alias path).
+TEST_F(RowSelectionTest, GatherIdentitySubrangeSkipsResolveTemps)
+{
+  cudf::test::fixed_width_column_wrapper<int32_t> col{{1, 2, 3, 4, 5}};
+  auto const src = cudf::table_view{{col}};
+  auto resources = cudf::test::memory_resource_test_harness{};
+
+  auto rows     = std::make_unique<cudf::selection>(3);
+  auto selected = make_selected(src, std::move(rows));
+  auto result   = cudf::gather(selected.view(), test_stream, resources.resources());
+  resources.expect_output_allocations_live(test_stream);
+  EXPECT_EQ(resources.temporary_mr().get_bytes_counter().total, 0);
+  resources.expect_temporary_allocations_released(test_stream);
+
+  cudf::test::fixed_width_column_wrapper<int32_t> expected{{1, 2, 3}};
+  auto const expected_table = cudf::table_view{{expected}};
+  CUDF_TEST_EXPECT_TABLES_EQUAL(result->view(), expected_table);
 }
 
 CUDF_TEST_PROGRAM_MAIN()

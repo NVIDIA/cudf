@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -288,37 +289,112 @@ def streaming_engine(
     return configure_streaming_engine(engine, options)
 
 
+_TESTS = Path(__file__).parent
+_EXPRESSION_TESTS = _TESTS / "expressions"
+# These tests evaluate queries with the default engine options. Tests of
+# configuration, data sources, and engine lifecycle keep independent setup.
+_QUERY_TEST_FILES = frozenset(
+    {
+        "test_categorical.py",
+        "test_distinct.py",
+        "test_drop_nulls.py",
+        "test_filter.py",
+        "test_groupby.py",
+        "test_groupby_dynamic.py",
+        "test_hconcat.py",
+        "test_hstack.py",
+        "test_join.py",
+        "test_join_fused_predicate.py",
+        "test_join_nested_loop.py",
+        "test_mapfunction.py",
+        "test_merge_sorted.py",
+        "test_rolling.py",
+        "test_select.py",
+        "test_slice.py",
+        "test_sort.py",
+        "test_sql.py",
+        "test_union.py",
+        "test_window_functions.py",
+    }
+)
+_SHARED_ENGINE: pytest.StashKey[tuple[StreamingEngine, StreamingOptions] | None] = (
+    pytest.StashKey()
+)
+_TEST_ISOLATION_FIXTURES = frozenset(
+    {
+        "monkeypatch",
+        "streaming_engine",
+        "streaming_engine_factory",
+        "spmd_engine",
+        "spmd_engine_factory",
+        "dask_engine",
+        "ray_engine",
+    }
+)
+
+
+def _can_reuse_engine(item: object) -> bool:
+    if not isinstance(item, pytest.Function):
+        return False
+    if item.path.parent == _EXPRESSION_TESTS:
+        query_test = True
+    else:
+        query_test = item.path.parent == _TESTS and item.path.name in _QUERY_TEST_FILES
+    return (
+        query_test
+        and "engine" in item.fixturenames
+        and _TEST_ISOLATION_FIXTURES.isdisjoint(item.fixturenames)
+    )
+
+
 @pytest.fixture
 def engine(
+    request: pytest.FixtureRequest,
     _unconfigured_engine: tuple[pl.GPUEngine, StreamingOptions | None],
 ) -> pl.GPUEngine:
-    """
-    Return a :class:`polars.GPUEngine` for each engine variant under test.
+    """Keep the engine configured across read-only queries with the same options.
 
-    Every variant is configured with ``raise_on_fail=True``, so an unsupported
-    GPU path raises instead of silently falling back to the CPU engine.
-
-    Parameters
-    ----------
-    _unconfigured_engine
-        Session-scoped engine selected by pytest parametrization.
-
-    Returns
-    -------
-    Engine instance matching the parametrized variant.
-
-    Notes
-    -----
-    For tests that require a :class:`StreamingEngine` only, use the
-    :func:`streaming_engine` fixture instead.
+    Tests that change engine options use the streaming engine factory.
     """
     engine, options = _unconfigured_engine
     if options is None:
         return engine
+
     from cudf_polars.engine.core import StreamingEngine
 
     assert isinstance(engine, StreamingEngine)
-    return configure_streaming_engine(engine, options)
+    stash = request.config.stash
+    if not _can_reuse_engine(request.node):
+        stash[_SHARED_ENGINE] = None
+        return configure_streaming_engine(engine, options)
+
+    cached = stash.get(_SHARED_ENGINE, None)
+    if cached is not None and cached[0] is engine and cached[1] is options:
+        return engine
+    configure_streaming_engine(engine, options)
+    stash[_SHARED_ENGINE] = engine, options
+    return engine
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_protocol(
+    item: pytest.Item, nextitem: pytest.Item | None
+) -> Generator[None, bool | None, bool | None]:
+    try:
+        return (yield)
+    finally:
+        if not _can_reuse_engine(nextitem):
+            item.config.stash[_SHARED_ENGINE] = None
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(
+    item: pytest.Item,
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    report = yield
+    if not report.passed:
+        item.config.stash[_SHARED_ENGINE] = None
+    return report
 
 
 @pytest.fixture

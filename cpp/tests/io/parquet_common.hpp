@@ -124,6 +124,13 @@ std::unique_ptr<cudf::column> make_parquet_list_list_col(
   int skip_rows, int num_rows, int lists_per_row, int list_size, bool include_validity);
 
 /**
+ * @brief Create a list column with `num_rows` rows of `list_length` values each.
+ */
+template <cudf::concepts::integral_not_bool T>
+std::unique_ptr<cudf::column> make_wide_list_column(cudf::size_type num_rows,
+                                                    cudf::size_type list_length);
+
+/**
  * @brief Reads the footer of a Parquet file into `file_meta_data`
  *
  * @throws cudf::logic_error if the file or metadata is invalid

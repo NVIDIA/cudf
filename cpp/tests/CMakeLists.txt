@@ -165,7 +165,7 @@ endif()
 
 # GPU reservation: these tests use more than 1 GB of GPU memory, so they reserve the whole GPU
 set(_cudf_full_gpu_tests COPYING_TEST JOIN_TEST LARGE_STRINGS_CSV_TEST LARGE_STRINGS_TEST ORC_TEST
-                         PARQUET_TEST RESHAPE_TEST
+                         PARQUET_LARGE_INPUT_TEST RESHAPE_TEST
 )
 foreach(_cudf_gpu_test IN LISTS _cudf_full_gpu_tests)
   rapids_test_gpu_requirements(
@@ -191,7 +191,7 @@ if(TARGET DOCS_TEST)
   target_link_libraries(DOCS_TEST PRIVATE rtcx::rtcx)
 endif()
 target_link_libraries(INTEROP_TEST PRIVATE nanoarrow::nanoarrow)
-target_link_libraries(PARQUET_DELETION_VECTORS_TEST PRIVATE roaring roaring_definitions)
+target_link_libraries(PARQUET_READER_TEST PRIVATE roaring roaring_definitions)
 target_link_libraries(ROARING_BITMAP_TEST PRIVATE roaring roaring_definitions)
 target_link_libraries(STREAM_ROARING_BITMAP_TEST PRIVATE roaring roaring_definitions)
 

@@ -2659,11 +2659,11 @@ public class VariantUtilsTest extends CudfTestBase {
                  VariantOperationStatus.SUCCESS, VariantOperationStatus.ROW_NULL,
                  VariantOperationStatus.MISSING_PATH)});
          CloseableArray<ColumnVector> expectedFused = CloseableArray.wrap(new ColumnVector[] {
-             ColumnVector.fromBoxedInts(7, null, null, null, null),
+             ColumnVector.fromBoxedInts(7, 8, null, null, null),
              ColumnVector.fromStrings("a", null, null, null, null)});
          CloseableArray<ColumnVector> expectedFusedStatus = CloseableArray.wrap(
              new ColumnVector[] {
-                 statuses(VariantOperationStatus.SUCCESS, VariantOperationStatus.TYPE_MISMATCH,
+                 statuses(VariantOperationStatus.SUCCESS, VariantOperationStatus.SUCCESS,
                      VariantOperationStatus.VARIANT_NULL, VariantOperationStatus.ROW_NULL,
                      VariantOperationStatus.MISSING_PATH),
                  statuses(VariantOperationStatus.SUCCESS, VariantOperationStatus.MISSING_PATH,
@@ -2768,12 +2768,17 @@ public class VariantUtilsTest extends CudfTestBase {
 
   @Test
   void multiFieldTypedPerElementTypesAndScales() {
-    VariantEncoder encoder = new VariantEncoder("x", "y", "d", "t");
-    String[] paths = {"$.x", "$.x", "$.y", "$.d", "$.d", "$.t"};
+    VariantEncoder encoder = new VariantEncoder("x", "y", "d", "t", "w");
+    // Paths are read at several target types; integers decode from any encoded width.
+    String[] paths = {"$.x", "$.x", "$.x", "$.w", "$.w", "$.y", "$.y", "$.d", "$.d", "$.t"};
     DType[] types = {
         DType.INT32,
         DType.INT64,
+        DType.INT8,
+        DType.INT8,
+        DType.INT64,
         DType.STRING,
+        DType.INT32,
         DType.create(DType.DTypeEnum.DECIMAL32, -2),
         DType.create(DType.DTypeEnum.DECIMAL64, 2),
         DType.TIMESTAMP_MICROSECONDS};
@@ -2784,13 +2789,15 @@ public class VariantUtilsTest extends CudfTestBase {
                  field("x", VariantEncoder.int32(7)),
                  field("y", VariantEncoder.string("hi")),
                  field("d", VariantEncoder.decimal4(1234567, 3)),
-                 field("t", VariantEncoder.timestamp(1700000000000123L, false, false))))),
+                 field("t", VariantEncoder.timestamp(1700000000000123L, false, false)),
+                 field("w", VariantEncoder.int16(300))))),
              // d = -987.65
              variant(encoder.metadata(), encoder.object(fields(
                  field("x", VariantEncoder.int32(-3)),
                  field("y", VariantEncoder.string("yo")),
                  field("d", VariantEncoder.decimal8(-98765, 2)),
-                 field("t", VariantEncoder.timestamp(-1, false, true))))),
+                 field("t", VariantEncoder.timestamp(-1, false, true)),
+                 field("w", VariantEncoder.int8(-5))))),
              variant(encoder.metadata(), encoder.object(fields())),
              null);
          CloseableArray<ColumnVector> values =
@@ -2799,27 +2806,39 @@ public class VariantUtilsTest extends CudfTestBase {
              VariantUtils.extractVariantFieldsWithStatus(variant, paths, types));
          CloseableArray<ColumnVector> expectedValues = CloseableArray.wrap(new ColumnVector[] {
              ColumnVector.fromBoxedInts(7, -3, null, null),
-             ColumnVector.fromBoxedLongs(null, null, null, null),
+             ColumnVector.fromBoxedLongs(7L, -3L, null, null),
+             ColumnVector.fromBoxedBytes((byte) 7, (byte) -3, null, null),
+             // INT16 300 does not fit INT8.
+             ColumnVector.fromBoxedBytes(null, (byte) -5, null, null),
+             // INT8 -5 is sign-extended.
+             ColumnVector.fromBoxedLongs(300L, -5L, null, null),
              ColumnVector.fromStrings("hi", "yo", null, null),
+             // A string is not an integer.
+             ColumnVector.fromBoxedInts(null, null, null, null),
              // Hundredths: 1234.567 -> 1234.56 and -987.65 -> -987.65.
              ColumnVector.decimalFromBoxedInts(-2, 123456, -98765, null, null),
              // Hundreds, truncated toward zero: 1234.567 -> 12 and -987.65 -> -9.
              ColumnVector.decimalFromBoxedLongs(2, 12L, -9L, null, null),
              ColumnVector.timestampMicroSecondsFromBoxedLongs(1700000000000123L, -1L, null, null)});
-         ColumnVector expectedStatus = statuses(VariantOperationStatus.SUCCESS,
+         ColumnVector decoded = statuses(VariantOperationStatus.SUCCESS,
              VariantOperationStatus.SUCCESS, VariantOperationStatus.MISSING_PATH,
              VariantOperationStatus.ROW_NULL);
-         ColumnVector expectedMismatchStatus = statuses(VariantOperationStatus.TYPE_MISMATCH,
+         ColumnVector overflow = statuses(VariantOperationStatus.OVERFLOW,
+             VariantOperationStatus.SUCCESS, VariantOperationStatus.MISSING_PATH,
+             VariantOperationStatus.ROW_NULL);
+         ColumnVector mismatch = statuses(VariantOperationStatus.TYPE_MISMATCH,
              VariantOperationStatus.TYPE_MISMATCH, VariantOperationStatus.MISSING_PATH,
              VariantOperationStatus.ROW_NULL)) {
+      ColumnVector[] expectedStatuses = {
+          decoded, decoded, decoded, overflow, decoded, decoded, mismatch, decoded, decoded,
+          decoded};
       for (int i = 0; i < paths.length; i++) {
         String name = "paths[" + i + "] as " + types[i];
         assertEquals(types[i], values.get(i).getType(), name);
         assertEquals(types[i], results.get(i).getValue().getType(), name);
         assertColumnsAreEqual(expectedValues.get(i), values.get(i), name);
         assertColumnsAreEqual(expectedValues.get(i), results.get(i).getValue(), name);
-        assertStatusColumnsAreEqual(i == 1 ? expectedMismatchStatus : expectedStatus,
-            results.get(i).getStatus());
+        assertStatusColumnsAreEqual(expectedStatuses[i], results.get(i).getStatus());
       }
       assertMultiMatchesSingle(variant, paths, types);
     }
@@ -2827,8 +2846,8 @@ public class VariantUtilsTest extends CudfTestBase {
 
   @Test
   void multiFieldStatusFeedsCastWithPriorStatus() {
-    String[] paths = {"x", "y", "z", "$.x"};
-    DType[] types = {DType.INT32, DType.STRING, DType.INT32, DType.INT64};
+    String[] paths = {"x", "y", "z", "$.x", "y"};
+    DType[] types = {DType.INT32, DType.STRING, DType.INT32, DType.INT64, DType.INT32};
     try (ColumnVector variant = makeXyzVariantColumn();
          CloseableArray<VariantOperationResult> raw =
              CloseableArray.wrap(VariantUtils.getVariantFieldValuesWithStatus(variant, paths));

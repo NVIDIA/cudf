@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <cuda/memory_resource>
 #include <cuda_runtime_api.h>
 
 #include <climits>
@@ -40,6 +39,7 @@
 
 #include <cub/device/device_transform.cuh>
 #include <cuda/buffer>
+#include <cuda/memory_resource>
 #include <cuda/std/tuple>
 #include <cuda/stream>
 

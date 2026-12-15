@@ -24,6 +24,7 @@
 #include <roaring/roaring.h>
 #include <roaring/roaring64.h>
 
+#include <cstdlib>
 #include <utility>
 
 namespace {
@@ -366,6 +367,9 @@ void test_read_parquet_and_apply_mask(
   test_chunked_table_with_deletion_vector(512, 2048);
   // The smallest pair already covers the row-group splits for multiple sources.
   if constexpr (num_concat == 1) { test_chunked_table_with_deletion_vector(1024, 10240); }
+  if (std::getenv("CUDF_PARQUET_AB_BASELINE") != nullptr) {
+    test_chunked_table_with_deletion_vector(10240, 102400);
+  }
   test_chunked_table_with_deletion_vector(102400, 0);
   test_chunked_table_with_deletion_vector(0, 0);
 }

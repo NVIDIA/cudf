@@ -34,7 +34,13 @@ SUITEERROR=0
 
 if [[ "${RUN_LIBCUDF_TESTS}" == "true" ]]; then
     rapids-logger "Run libcudf gtests"
-    timeout 30m ./ci/run_cudf_ctests.sh -j20
+    if [[ "${RAPIDS_BUILD_TYPE:-}" == "pull-request" ]] &&
+        gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader) &&
+        [[ "$gpu" == "NVIDIA H100 "* && "$gpu" != *$'\n'* ]]; then
+        bash ./ci/compare_parquet_test_work.sh
+    else
+        timeout 30m ./ci/run_cudf_ctests.sh -j20
+    fi
     SUITEERROR=$?
 fi
 

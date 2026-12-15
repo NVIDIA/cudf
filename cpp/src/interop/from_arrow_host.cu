@@ -439,10 +439,9 @@ std::tuple<std::unique_ptr<column>, int64_t, int64_t> copy_offsets_column(
  * @brief Purge non-empty nulls from a copied top-level column
  *
  * Arrow lets null lists and strings span child values, libcudf requires them to be empty.
- * Purging the top-level column also purges its descendants.
- *
- * TODO: Purge columns with `EMPTY` descendants once gather supports `EMPTY` columns. Until then,
- * they keep their non-empty nulls.
+ * Purging the top-level column also purges its descendants. Columns with `EMPTY` descendants
+ * keep their non-empty nulls until gather supports `EMPTY` columns, see
+ * https://github.com/NVIDIA/cudf/issues/12477.
  */
 std::unique_ptr<column> sanitize_nulls(std::unique_ptr<column>&& col,
                                        cuda::stream_ref stream,
@@ -454,6 +453,8 @@ std::unique_ptr<column> sanitize_nulls(std::unique_ptr<column>&& col,
            std::ranges::any_of(
              c.child_begin(), c.child_end(), [&](auto const& child) { return self(self, child); });
   };
+
+  // Purge only dirty columns that gather can handle
   if (cudf::detail::has_nonempty_nulls(col->view(), stream, mr.as_temporary()) &&
       not has_empty_type(has_empty_type, col->view())) {
     return cudf::detail::purge_nonempty_nulls(col->view(), stream, mr);

@@ -19,7 +19,6 @@ if TYPE_CHECKING:
 
     import cudf_polars.quent._context
     from cudf_polars.dsl.ir import IR, IRExecutionContext
-    from cudf_polars.streaming.actor_graph.repartition import ConcatenationStats
     from cudf_polars.streaming.actor_graph.utils import ChannelManager
     from cudf_polars.streaming.base import (
         PartitionInfo,
@@ -58,8 +57,8 @@ class GenState(TypedDict):
         Partition information.
     fanout_nodes
         Dictionary mapping IR nodes to fanout information.
-    repartition_stats
-        Runtime consolidation diagnostics for shared Repartition inputs.
+    repartition_events
+        Nodes that gathered across ranks or concatenated multiple input chunks.
     ir_context
         The execution context for the IR node.
     max_concurrent_io_tasks
@@ -81,7 +80,7 @@ class GenState(TypedDict):
     config_options: ConfigOptions[StreamingExecutor]
     partition_info: MutableMapping[IR, PartitionInfo]
     fanout_nodes: dict[IR, FanoutInfo]
-    repartition_stats: dict[IR, ConcatenationStats]
+    repartition_events: set[IR]
     ir_context: IRExecutionContext
     max_concurrent_io_tasks: MaxConcurrentIOTasks
     stats: StatsCollector

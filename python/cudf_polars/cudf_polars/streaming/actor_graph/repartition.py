@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from cudf_streaming.channel_metadata import ChannelMetadata
@@ -39,13 +38,6 @@ if TYPE_CHECKING:
     from cudf_polars.streaming.actor_graph.dispatch import SubNetGenerator
 
 
-@dataclass
-class ConcatenationStats:
-    """Whether an input needed consolidation before evaluation."""
-
-    required: bool = False
-
-
 @define_actor()
 async def concatenate_actor(
     context: Context,
@@ -56,7 +48,7 @@ async def concatenate_actor(
     ch_in: Channel[TableChunk],
     *,
     collective_id: int,
-    stats: ConcatenationStats | None = None,
+    repartition_events: set[IR],
 ) -> None:
     """
     Concatenation actor.
@@ -81,8 +73,9 @@ async def concatenate_actor(
         The input Channel[TableChunk].
     collective_id
         Pre-allocated collective ID for this operation.
-    stats
-        Optional diagnostic result, populated before emitting the output.
+    repartition_events
+        Record ``ir`` before emitting output if its input was gathered across
+        ranks or concatenated from multiple chunks.
     """
     async with shutdown_on_error(
         context,
@@ -135,8 +128,8 @@ async def concatenate_actor(
                     TableChunk.from_message(msg, br=context.br()) for msg in buffered
                 ]
 
-        if stats is not None:
-            stats.required = need_global_repartition or len(chunks) > 1
+        if need_global_repartition or len(chunks) > 1:
+            repartition_events.add(ir)
 
         if chunks:
             if len(chunks) == 1:
@@ -192,7 +185,6 @@ def _(
     # Look up the reserved shuffle ID for this operation
     collective_id = rec.state["collective_id_map"][ir][0]
     ir_context = ir_context_for_node(rec, ir)
-    stats = rec.state["repartition_stats"][ir] = ConcatenationStats()
 
     nodes[ir] = [
         concatenate_actor(
@@ -203,7 +195,7 @@ def _(
             channels[ir].reserve_input_slot(),
             channels[ir.children[0]].reserve_output_slot(),
             collective_id=collective_id,
-            stats=stats,
+            repartition_events=rec.state["repartition_events"],
         )
     ]
     return nodes, channels

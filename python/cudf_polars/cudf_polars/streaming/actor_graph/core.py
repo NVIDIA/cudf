@@ -227,7 +227,7 @@ def generate_network(
         "config_options": config_options,
         "partition_info": partition_info,
         "fanout_nodes": fanout_nodes,
-        "repartition_stats": {},
+        "repartition_events": set(),
         "ir_context": ir_context,
         "max_concurrent_io_tasks": config_options.executor.max_concurrent_io_tasks,
         "stats": stats,

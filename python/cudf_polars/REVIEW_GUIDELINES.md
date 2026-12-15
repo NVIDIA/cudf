@@ -526,7 +526,7 @@ _pointwise_fns = frozenset({"abs", "round", "unique"})
 - IR nodes and cross-rank payloads must be picklable and deterministic.
 - Call `_lower_ir_fallback` with `msg=` to retain fallback diagnostics.
 - `Fallback` identifies missing streaming support. Its canonical `Repartition`
-  inputs share assembly. Keep runtime consolidation statistics out of IR identity.
+  inputs share assembly. Keep runtime repartition events out of IR identity.
 - `warn` and `raise` report during lowering regardless of estimated counts.
   `warn-lazy` reports actual consolidation on rank 0 after execution.
 

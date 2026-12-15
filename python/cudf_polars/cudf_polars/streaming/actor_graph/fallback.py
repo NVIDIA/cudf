@@ -38,7 +38,6 @@ if TYPE_CHECKING:
 
     from cudf_polars.dsl.ir import IR, IRExecutionContext
     from cudf_polars.streaming.actor_graph.dispatch import SubNetGenerator
-    from cudf_polars.streaming.actor_graph.repartition import ConcatenationStats
 
 
 @asynccontextmanager
@@ -111,7 +110,7 @@ async def fallback_actor(
     ir_context: IRExecutionContext,
     ch_out: Channel[TableChunk],
     chs_in: tuple[Channel[TableChunk], ...],
-    stats: tuple[ConcatenationStats, ...],
+    repartition_events: set[IR],
     collective_id: int,
 ) -> None:
     """Single-partition fallback actor."""
@@ -130,7 +129,7 @@ async def fallback_actor(
                 comm,
                 collective_id,
                 ir.warning_message,
-                any(input_.required for input_ in stats),
+                any(child in repartition_events for child in ir.children),
                 reservation_context=ir_context.maybe_reservation_context(
                     ReservationSite.ALLGATHER_REDUCE
                 ),
@@ -152,7 +151,7 @@ def _(
             ir_context_for_node(rec, ir),
             channels[ir].reserve_input_slot(),
             tuple(channels[child].reserve_output_slot() for child in ir.children),
-            tuple(rec.state["repartition_stats"][child] for child in ir.children),
+            rec.state["repartition_events"],
             rec.state["collective_id_map"][ir][0],
         )
     ]

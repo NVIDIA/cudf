@@ -18,10 +18,7 @@ from cudf_polars.streaming.actor_graph.dispatch import (
 )
 from cudf_polars.streaming.actor_graph.fallback import warn_if_fallback
 from cudf_polars.streaming.actor_graph.nodes import default_node_multi
-from cudf_polars.streaming.actor_graph.repartition import (
-    ConcatenationStats,
-    concatenate_actor,
-)
+from cudf_polars.streaming.actor_graph.repartition import concatenate_actor
 from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
     ChunkSampler,
@@ -135,7 +132,7 @@ async def cartesian_join_actor(
             )
 
         assembled: Channel[TableChunk] = context.create_channel()
-        stats = ConcatenationStats()
+        repartition_events: set[IR] = set()
         inputs = (
             (assembled, input_channels[1])
             if build == 0
@@ -156,7 +153,7 @@ async def cartesian_join_actor(
                     assembled,
                     input_channels[build],
                     collective_id=collective_ids[1],
-                    stats=stats,
+                    repartition_events=repartition_events,
                 ),
                 default_node_multi(
                     context,
@@ -173,7 +170,7 @@ async def cartesian_join_actor(
                 comm,
                 collective_ids[1],
                 warning_message,
-                stats.required,
+                ir.children[build] in repartition_events,
                 reservation_context=ir_context.maybe_reservation_context(
                     ReservationSite.ALLGATHER_REDUCE
                 ),

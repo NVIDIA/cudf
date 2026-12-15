@@ -254,6 +254,12 @@ def test_duration_total_component_extract(engine: pl.GPUEngine, field, dtype):
                     # against precision loss in the unit conversion
                     5857593848682946,
                     -5857593848682946,
+                    # Values on both sides of the us-to-ns overflow boundary.
+                    9_223_372_036_854_775,
+                    9_223_372_036_854_776,
+                    -9_223_372_036_854_775,
+                    -9_223_372_036_854_776,
+                    None,
                 ],
                 dtype=dtype,
             ),
@@ -261,6 +267,17 @@ def test_duration_total_component_extract(engine: pl.GPUEngine, field, dtype):
     )
     q = ldf.select(getattr(pl.col("durations").dt, field)())
     assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "unit,field", [("ms", "total_microseconds"), ("us", "total_nanoseconds")]
+)
+def test_fractional_duration_total_component_extract(engine: pl.GPUEngine, unit, field):
+    durations = pl.Series([1, -1, None, 2**63 - 1], dtype=pl.Duration(unit))
+    query = pl.LazyFrame({"v": durations}).select(
+        getattr(pl.col("v").dt, field)(fractional=True)
+    )
+    assert_gpu_result_equal(query, engine=engine)
 
 
 @pytest.mark.parametrize("method", ["century", "millennium"])

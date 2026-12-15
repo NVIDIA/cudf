@@ -101,12 +101,8 @@ struct result_column_creator {
       }
       return {cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0};
     }();
-    return create_structs_hierarchy(output_size,
-                                    make_children(output_size),
-                                    null_count,
-                                    std::move(null_mask),
-                                    stream,
-                                    cudf::get_current_device_resource_ref());
+    return create_structs_hierarchy(
+      output_size, make_children(output_size), null_count, std::move(null_mask), stream, mr);
   }
 };
 
@@ -144,8 +140,7 @@ void finalize_output(table_view const& values,
 {
   auto result_cols       = agg_results->release();
   auto const null_counts = [&]() -> std::vector<size_type> {
-    auto const has_null_masks = std::any_of(
-      result_cols.begin(), result_cols.end(), [](auto const& col) { return col->nullable(); });
+    auto const has_null_masks = std::ranges::any_of(result_cols, &column::nullable);
     if (!has_null_masks) { return {}; }
 
     auto null_masks =

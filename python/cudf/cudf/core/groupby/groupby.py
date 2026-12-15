@@ -1263,6 +1263,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             raise NotImplementedError(
                 "Passing args to func is currently not supported."
             )
+        from cudf.core import resample
         from cudf.core.dataframe import DataFrame
 
         column_names, columns, normalized_aggs = self._normalize_aggs(
@@ -1284,7 +1285,19 @@ class GroupBy(Serializable, Reducible, Scannable):
             grouped_key_cols,
         )
 
+        is_scan = _is_all_scan_aggregate(normalized_aggs)
         multilevel = _is_multi_agg(func)
+        # Only results reindexed to all bins need promotion. The internal
+        # min/max for all/any must stay boolean until empty groups are filled.
+        has_empty_bins = (
+            not is_scan
+            and isinstance(self.grouping, resample._ResampleGrouping)
+            and (
+                isinstance(self, resample._Resampler)
+                or self._selection is not None
+            )
+            and len(self.grouping.bin_labels) > len(result_index)
+        )
         data = {}
         for col_name, aggs, cols, orig_dtype in zip(
             column_names,
@@ -1340,6 +1353,15 @@ class GroupBy(Serializable, Reducible, Scannable):
                         )
                 elif agg_kind == "NUNIQUE":
                     cast_dtype = np.dtype(np.int64)
+                elif (
+                    has_empty_bins
+                    and agg_kind in {"NTH", "MIN", "MAX"}
+                    and isinstance(orig_dtype, np.dtype)
+                    and orig_dtype.kind in "biu"
+                ):
+                    # Empty bins introduce NaN for first/last/min/max. Pandas
+                    # promotes plain booleans and integers before a later fill.
+                    cast_dtype = np.dtype(np.float64)
                 elif (
                     agg_name in {"cumsum", "cumprod"}
                     and is_pandas_nullable_extension_dtype(orig_dtype)
@@ -1455,7 +1477,6 @@ class GroupBy(Serializable, Reducible, Scannable):
 
         result = DataFrame._from_data(data, index=result_index)
 
-        is_scan = _is_all_scan_aggregate(normalized_aggs)
         if self._sort and not is_scan:
             result = result.sort_index()
         else:
@@ -4657,7 +4678,7 @@ class _Grouping(Serializable):
     def _handle_grouper(self, by):
         if by.freq:
             self._handle_frequency_grouper(by)
-        elif by.key:
+        elif by.key is not None:
             self._handle_label(by.key)
         else:
             self._handle_level(by.level)

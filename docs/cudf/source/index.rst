@@ -22,7 +22,7 @@ suite, and is composed of multiple sub-projects:
      - A CUDA C++ library with `Apache Arrow <https://arrow.apache.org/>`_ compliant data structures and fundamental algorithms for tabular data.
    * - :doc:`pylibcudf <pylibcudf/index>`
      - A Python library providing `Cython <https://cython.org/>`_ bindings for libcudf.
-   * - :doc:`cuDF Java <java/index>`
+   * - :doc:`cuDF for Java <java/index>`
      - A Java library providing JNI bindings for libcudf.
 
 Accelerated Data Engines and Tools
@@ -54,7 +54,7 @@ The following data engines and tools integrate with cuDF:
      - `Presto on GPU tutorial <https://github.com/prestodb/prestorials/tree/main/docker-compose-native/gpu>`_
    * - Velox
      - Velox on GPU (experimental)
-     - `Velox-cuDF documentation <https://github.com/facebookincubator/velox/blob/main/velox/experimental/cudf/README.md>`_
+     - `Velox-cuDF documentation <https://github.com/velox-foundation/velox/blob/main/velox/experimental/cudf/README.md>`_
 
 See the `installation and deployment guide
 <https://docs.nvidia.com/datascience/install/#install-rapids>`_

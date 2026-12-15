@@ -1783,6 +1783,34 @@ def test_write_parquet(
     assert isinstance(result, memoryview)
 
 
+@pytest.mark.parametrize("utc_timestamps", [True, False])
+def test_chunked_parquet_writer_utc_timestamps(utc_timestamps):
+    pa_table = pa.table(
+        {"ts": pa.array([0, 1_000_000, None], type=pa.timestamp("us"))}
+    )
+    plc_table = plc.Table.from_arrow(pa_table)
+    table_meta = plc.io.types.TableInputMetadata(plc_table)
+    table_meta.column_metadata[0].set_name("ts")
+    buf = io.BytesIO()
+    options = (
+        plc.io.parquet.ChunkedParquetWriterOptions.builder(
+            plc.io.SinkInfo([buf])
+        )
+        .metadata(table_meta)
+        .utc_timestamps(utc_timestamps)
+        .build()
+    )
+    writer = plc.io.parquet.ChunkedParquetWriter.from_options(options)
+    writer.write(plc_table)
+    writer.write(plc_table)
+    writer.close([])
+
+    logical_type = json.loads(
+        pq.ParquetFile(buf).schema.column(0).logical_type.to_json()
+    )
+    assert logical_type["isAdjustedToUTC"] is utc_timestamps
+
+
 # cupy allocates on its own stream, so this cannot honor the injected default
 # stream used by the stream-validation test pass.
 @pytest.mark.uses_custom_stream
@@ -1963,7 +1991,9 @@ def test_read_parquet_prepend_source_index_column_with_filter(
 
 
 @pytest.mark.parametrize("use_builder", [True, False])
-def test_read_parquet_output_dict_columns(tmp_path, use_builder):
+def test_read_parquet_dict32_encoded_columns_empty_selects_all(
+    tmp_path, use_builder
+):
     path = tmp_path / "strings.parquet"
     pq.write_table(
         pa.table({"a": ["x", None, "y", "x"], "b": [1, 2, 3, 4]}), path
@@ -1972,14 +2002,14 @@ def test_read_parquet_output_dict_columns(tmp_path, use_builder):
         plc.io.SourceInfo([str(path)])
     )
     if use_builder:
-        options = builder.output_dict_columns(True).build()
+        options = builder.dict32_encoded_columns([]).build()
     else:
         options = builder.build()
-        options.enable_output_dict_columns(True)
+        options.set_dict32_encoded_columns([])
 
     result = plc.io.parquet.read_parquet(options)
 
-    assert options.is_enabled_output_dict_columns()
+    assert options.get_dict32_encoded_columns() == []
     strings, ints = result.tbl.columns()
     assert strings.type().id() == plc.TypeId.DICTIONARY32
     assert ints.type().id() == plc.TypeId.INT64
@@ -1989,6 +2019,112 @@ def test_read_parquet_output_dict_columns(tmp_path, use_builder):
         "y",
         "x",
     ]
+
+
+@pytest.fixture
+def dictionary32_source(tmp_path) -> os.PathLike[str]:
+    path = tmp_path / "dictionary32.parquet"
+    write_table(
+        pa.table(
+            {
+                "key": pa.array([0, 1, 2, 3], type=pa.int64()),
+                "a": pa.array(["x", "y", None, "x"]),
+                "b": pa.array(["bar", "foo", "foo", None]),
+            }
+        ),
+        path,
+    )
+    return path
+
+
+@pytest.mark.parametrize("use_builder", [False, True])
+def test_read_parquet_dict32_encoded_columns(
+    dictionary32_source, use_builder
+) -> None:
+    builder = plc.io.parquet.ParquetReaderOptions.builder(
+        plc.io.SourceInfo([dictionary32_source])
+    )
+    if use_builder:
+        options = builder.dict32_encoded_columns(["b", "missing"]).build()
+    else:
+        options = builder.build()
+        assert options.get_dict32_encoded_columns() is None
+        options.set_dict32_encoded_columns(["b", "missing"])
+
+    assert options.get_dict32_encoded_columns() == ["b", "missing"]
+
+    expect = read_table(dictionary32_source)
+    expect = expect.set_column(
+        2, "b", expect["b"].cast(pa.dictionary(pa.int32(), pa.string()))
+    )
+    assert_table_and_meta_eq(
+        expect,
+        plc.io.parquet.read_parquet(options),
+        check_field_nullability=False,
+    )
+
+
+def test_read_parquet_dict32_encoded_columns_missing_raises(
+    dictionary32_source,
+) -> None:
+    options = (
+        plc.io.parquet.ParquetReaderOptions.builder(
+            plc.io.SourceInfo([dictionary32_source])
+        )
+        .dict32_encoded_columns(["b", "missing"])
+        .ignore_missing_columns(False)
+        .build()
+    )
+    with pytest.raises(ValueError, match="missing"):
+        plc.io.parquet.read_parquet(options)
+
+
+def test_read_parquet_dict32_encoded_columns_non_string_raises(
+    dictionary32_source,
+) -> None:
+    options = plc.io.parquet.ParquetReaderOptions.builder(
+        plc.io.SourceInfo([dictionary32_source])
+    ).build()
+    with pytest.raises(TypeError, match="must be strings"):
+        options.set_dict32_encoded_columns([1])
+    options.set_dict32_encoded_columns(["key"])
+    with pytest.raises(TypeError, match="DICTIONARY32"):
+        plc.io.parquet.read_parquet(options)
+
+
+@pytest.mark.parametrize("case_sensitive", [True, False])
+@pytest.mark.parametrize(
+    "columns,dict32,ignore_missing,expect",
+    [
+        (["s.a"], ["a"], True, None),
+        (None, ["s.a"], False, ValueError),
+        (None, ["s"], True, TypeError),
+    ],
+)
+def test_read_parquet_dict32_encoded_columns_nested(
+    tmp_path, case_sensitive, columns, dict32, ignore_missing, expect
+) -> None:
+    # Only top-level columns match, by name and not by nested path
+    path = tmp_path / "nested.parquet"
+    pq.write_table(pa.table({"s": [{"a": "x"}, {"a": "y"}]}), path)
+    builder = (
+        plc.io.parquet.ParquetReaderOptions.builder(
+            plc.io.SourceInfo([str(path)])
+        )
+        .case_sensitive_names(case_sensitive)
+        .ignore_missing_columns(ignore_missing)
+        .dict32_encoded_columns(dict32)
+    )
+    if columns is not None:
+        builder = builder.column_names(columns)
+    options = builder.build()
+    if expect is None:
+        (col,) = plc.io.parquet.read_parquet(options).tbl.columns()
+        assert col.type().id() == plc.TypeId.STRUCT
+        assert col.child(0).type().id() == plc.TypeId.STRING
+    else:
+        with pytest.raises(expect):
+            plc.io.parquet.read_parquet(options)
 
 
 @pytest.mark.parametrize(

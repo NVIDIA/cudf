@@ -228,9 +228,18 @@ def test_asof_join_interleaved_left_nulls(streaming_engine_factory, by):
     engine = streaming_engine_factory(
         StreamingOptions(max_rows_per_partition=2, fallback_mode="raise")
     )
+    # Polars CPU needs the nulls grouped for its sorted as-of join.
+    expected = (
+        left.with_row_index()
+        .sort("time")
+        .join_asof(right, on="time", by=by)
+        .sort("index")
+        .drop("index")
+        .collect()
+    )
     assert_frame_equal(
         left.join_asof(right, on="time", by=by).collect(engine=engine),
-        left.set_sorted("time").join_asof(right, on="time", by=by).collect(),
+        expected,
     )
 
 

@@ -15,6 +15,7 @@ from pylibcudf.libcudf.fixed_point.math_ops import \
 from pylibcudf.libcudf.round cimport rounding_method
 from pylibcudf.libcudf.scalar.scalar cimport scalar
 from pylibcudf.libcudf.types cimport error_policy
+from pylibcudf.libcudf.utilities.memory_resource cimport to_device_resource_ref
 
 from rmm.pylibrmm.stream cimport Stream
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
@@ -135,7 +136,7 @@ cpdef Column divide_decimal(
             round_method,
             intermediate,
             _cs,
-            mr.get_mr()
+            to_device_resource_ref(mr.get_mr())
         )
 
     return Column.from_libcudf(move(c_result), _stream, mr)
@@ -219,7 +220,7 @@ cpdef Column divide_decimal_column_scalar(
             round_method,
             intermediate,
             _cs,
-            mr.get_mr()
+            to_device_resource_ref(mr.get_mr())
         )
 
     return Column.from_libcudf(move(c_result), _stream, mr)
@@ -303,7 +304,7 @@ cpdef Column divide_decimal_scalar_column(
             round_method,
             intermediate,
             _cs,
-            mr.get_mr()
+            to_device_resource_ref(mr.get_mr())
         )
 
     return Column.from_libcudf(move(c_result), _stream, mr)

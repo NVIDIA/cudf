@@ -75,9 +75,8 @@ namespace {
 {
   std::vector<cudf::data_type> output_dtypes;
   output_dtypes.reserve(output_buffer_template.size());
-  std::ranges::transform(output_buffer_template,
-                         std::back_inserter(output_dtypes),
-                         [](auto const& col) { return col.type; });
+  std::ranges::transform(
+    output_buffer_template, std::back_inserter(output_dtypes), &inline_column_buffer::type);
   return output_dtypes;
 }
 
@@ -147,9 +146,9 @@ namespace {
 {
   auto column_schemas = std::vector<size_type>{};
   column_schemas.reserve(input_columns.size());
-  std::ranges::transform(input_columns, std::back_inserter(column_schemas), [](auto const& col) {
-    return col.schema_idx;
-  });
+  std::ranges::transform(input_columns,
+                         std::back_inserter(column_schemas),
+                         &parquet::detail::input_column_info::schema_idx);
   return column_schemas;
 }
 
@@ -979,9 +978,10 @@ void hybrid_scan_reader_impl::reset_internal_state()
   _output_metadata.reset();
   _sparse_page_io = false;
 
-  _options.timestamp_type = cudf::data_type{};
-  _options.decimal_width  = type_id::EMPTY;
-  _options.num_rows       = std::nullopt;
+  _options.timestamp_type     = cudf::data_type{};
+  _options.ts_overflow_policy = cudf::io::overflow_policy::WRAP;
+  _options.decimal_width      = type_id::EMPTY;
+  _options.num_rows           = std::nullopt;
   _options.row_group_indices.clear();
   _options.use_jit_filter              = false;
   _options.case_sensitive_names        = true;
@@ -1006,6 +1006,7 @@ void hybrid_scan_reader_impl::initialize_reader_config(parquet_reader_options co
   _strings_to_categorical = options.is_enabled_convert_strings_to_categories();
 
   _options.timestamp_type              = cudf::data_type{options.get_timestamp_type().id()};
+  _options.ts_overflow_policy          = options.get_timestamp_overflow_policy();
   _options.decimal_width               = options.get_decimal_width();
   _options.use_jit_filter              = options.is_enabled_use_jit_filter();
   _options.case_sensitive_names        = options.is_enabled_case_sensitive_names();

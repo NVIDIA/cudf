@@ -601,6 +601,7 @@ reader_impl::reader_impl(std::size_t chunk_read_limit,
   : _stream{std::move(stream)},
     _mr{std::move(mr)},
     _options{options.get_timestamp_type(),
+             options.get_timestamp_overflow_policy(),
              options.get_decimal_width(),
              options.get_skip_rows(),
              options.get_num_rows(),
@@ -1037,8 +1038,7 @@ std::unique_ptr<column> reader_impl::compute_row_filter(table_view input) const
 
   auto col_types = std::vector<data_type>{};
   col_types.reserve(input.num_columns());
-  std::ranges::transform(
-    input, std::back_inserter(col_types), [](auto const& col) { return col.type(); });
+  std::ranges::transform(input, std::back_inserter(col_types), &column_view::type);
 
   // `tree` owns the nodes of `filter_expr` and must outlive its evaluation
   [[maybe_unused]] auto const [tree, filter_expr, null_check_col_indices] =

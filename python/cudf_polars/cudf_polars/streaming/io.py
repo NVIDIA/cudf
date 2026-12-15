@@ -1008,6 +1008,8 @@ class StreamingScan(IR):
 class StreamingSink(IR):
     """Sink a dataframe in streaming mode."""
 
+    drains_input_first: ClassVar[bool] = True
+
     __slots__ = ("sink", "sink_to_directory")
     _non_child = ("schema", "sink", "sink_to_directory")
     _n_non_child_args = 0

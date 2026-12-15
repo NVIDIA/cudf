@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 
@@ -7,8 +7,10 @@ import pytest
 
 import cudf
 from cudf.testing import assert_eq
+from cudf.testing._utils import ignore_inplace_warning
 
 
+@ignore_inplace_warning("Series.drop_duplicates")
 @pytest.mark.parametrize("keep", ["first", "last", False])
 @pytest.mark.parametrize("ignore_index", [True, False])
 @pytest.mark.parametrize(
@@ -34,6 +36,6 @@ def test_drop_duplicates_series(data, keep, ignore_index):
         gds.drop_duplicates(keep=keep, ignore_index=ignore_index),
     )
 
-    pds.drop_duplicates(keep=keep, inplace=True, ignore_index=ignore_index)
+    expected = pds.drop_duplicates(keep=keep, ignore_index=ignore_index)
     gds.drop_duplicates(keep=keep, inplace=True, ignore_index=ignore_index)
-    assert_eq(pds, gds)
+    assert_eq(expected, gds)

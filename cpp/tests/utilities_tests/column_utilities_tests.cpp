@@ -19,6 +19,9 @@
 
 #include <cuda/iterator>
 
+#include <cmath>
+#include <initializer_list>
+#include <limits>
 #include <sstream>
 
 template <typename T>
@@ -139,6 +142,44 @@ TYPED_TEST(ColumnUtilitiesTest, NullableToHostAllValid)
   auto masks = std::get<0>(cudf::test::detail::make_null_mask_vector(all_valid, all_valid + size));
 
   EXPECT_TRUE(cudf::test::validate_host_masks(masks, host_data.second, size));
+}
+
+TYPED_TEST(ColumnUtilitiesTestFloatingPoint, ULPDistance)
+{
+  using T           = TypeParam;
+  using limits      = std::numeric_limits<T>;
+  auto stream       = cudf::test::get_default_stream();
+  auto mr           = this->mr();
+  auto const next_n = [](T x, int n) {
+    while (n-- > 0) {
+      x = std::nextafter(x, limits::infinity());
+    }
+    return x;
+  };
+  auto const equiv = [stream, mr](T x, T y, cudf::size_type ulps) {
+    return cudf::test::detail::expect_columns_equivalent(
+      cudf::test::fixed_width_column_wrapper<T>(std::initializer_list<T>{x}, stream, mr),
+      cudf::test::fixed_width_column_wrapper<T>(std::initializer_list<T>{y}, stream, mr),
+      cudf::test::debug_output_level::QUIET,
+      ulps,
+      stream,
+      mr);
+  };
+
+  EXPECT_TRUE(equiv(T{1}, next_n(T{1}, 4), 4));
+  EXPECT_FALSE(equiv(T{1}, next_n(T{1}, 5), 4));
+  EXPECT_TRUE(equiv(T{-1}, next_n(T{-1}, 4), 4));
+  EXPECT_FALSE(equiv(T{-1}, next_n(T{-1}, 5), 4));
+  EXPECT_FALSE(equiv(limits::denorm_min(), next_n(limits::denorm_min(), 1), 0));
+  EXPECT_TRUE(equiv(-limits::denorm_min(), limits::denorm_min(), 2));
+  EXPECT_FALSE(equiv(-limits::denorm_min(), limits::denorm_min(), 1));
+  EXPECT_TRUE(equiv(T{0}, -T{0}, 0));
+  EXPECT_TRUE(equiv(limits::max(), limits::infinity(), 1));
+  EXPECT_FALSE(equiv(limits::max(), limits::infinity(), 0));
+  EXPECT_TRUE(equiv(-limits::max(), -limits::infinity(), 1));
+  EXPECT_FALSE(equiv(limits::infinity(), -limits::infinity(), 4));
+  EXPECT_TRUE(equiv(limits::quiet_NaN(), limits::quiet_NaN(), 0));
+  EXPECT_FALSE(equiv(limits::quiet_NaN(), T{1}, 4));
 }
 
 struct ColumnUtilitiesEquivalenceTest : public cudf::test::BaseFixture {};

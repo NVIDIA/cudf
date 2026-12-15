@@ -14,8 +14,6 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/exec_policy.hpp>
-
 #include <cub/device/device_segmented_reduce.cuh>
 #include <cuda/buffer>
 #include <cuda/execution.tune.h>
@@ -75,7 +73,7 @@ void segmented_reduce(InputIterator d_in,
                                        d_offset_begin + 1,
                                        binary_op,
                                        initial_value,
-                                       cudf::detail::make_env(stream, mr.get_temporary_mr())));
+                                       cudf::detail::make_env(stream, mr.as_temporary())));
 }
 
 template <typename InputIterator,
@@ -143,13 +141,13 @@ void segmented_reduce(InputIterator d_in,
     if constexpr (std::is_same_v<Op, op::variance> || std::is_same_v<Op, op::standard_deviation>) {
       return cudf::detail::make_env(
         stream,
-        mr.get_temporary_mr(),
+        mr.as_temporary(),
         cuda::execution::tune(
           variance_segmented_reduce_policy<IntermediateType,
                                            cuda::std::iter_value_t<OffsetIterator>,
                                            std::remove_cv_t<decltype(binary_op)>>{}));
     } else {
-      return cudf::detail::make_env(stream, mr.get_temporary_mr());
+      return cudf::detail::make_env(stream, mr.as_temporary());
     }
   }();
   CUDF_CUDA_TRY(cub::DeviceSegmentedReduce::Reduce(d_in,
@@ -163,7 +161,7 @@ void segmented_reduce(InputIterator d_in,
 
   // compute the result value from intermediate value in device
   thrust::transform(
-    rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    cudf::detail::exec_policy_nosync(stream, mr),
     cuda::counting_iterator<size_type>{0},
     cuda::counting_iterator<size_type>{num_segments},
     d_out,

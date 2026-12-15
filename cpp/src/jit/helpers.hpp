@@ -56,7 +56,7 @@ column_views_to_device(std::span<ColumnView const> views,
 {
   std::vector<std::unique_ptr<DeviceView, std::function<void(DeviceView*)>>> handles;
 
-  std::transform(views.begin(), views.end(), std::back_inserter(handles), [&](auto const& view) {
+  std::ranges::transform(views, std::back_inserter(handles), [&](auto const& view) {
     return DeviceView::create(view, stream);
   });
 

@@ -40,13 +40,23 @@ def test_explode_multiple_raises(in_memory_engine):
 def test_explode_single(engine: pl.GPUEngine, column):
     df = pl.LazyFrame(
         {
-            "a": [[1, 2], [3, 4], None],
+            "a": [[1, 2], [], None],
             "b": [[5, 6], [7, 8], [9, 10]],
             "c": [None, 11, 12],
         }
     )
     q = df.explode(column)
 
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize("empty_as_null", [False, True])
+@pytest.mark.parametrize("keep_nulls", [False, True])
+def test_explode_empty_and_null_lists(
+    engine: pl.GPUEngine, *, empty_as_null: bool, keep_nulls: bool
+):
+    df = pl.LazyFrame({"id": [1, 2, 3, 4], "a": [[1, None], [], None, [2]]})
+    q = df.explode("a", empty_as_null=empty_as_null, keep_nulls=keep_nulls)
     assert_gpu_result_equal(q, engine=engine)
 
 
@@ -237,11 +247,16 @@ def test_hint_sorted_streaming_lowering_preserves_partitioning() -> None:
     assert partition_info[lowered] is child_partition
 
 
-def test_explode_reconstruct():
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        ([["a"]], (("a",), True, True)),
+        ([["a"], False, True], (("a",), False, True)),
+    ],
+)
+def test_explode_reconstruct(options, expected):
     df = pl.DataFrame({"a": [[1, 2], [3, 4]]})
     child = DataFrameScan({"a": DataType(pl.List(pl.Int64()))}, df._df, None)
-    node = MapFunction(
-        {"a": DataType(pl.Int64())}, "explode", [["a"], False, True], child
-    )
+    node = MapFunction({"a": DataType(pl.Int64())}, "explode", options, child)
     rebuilt = node.reconstruct([child])
-    assert rebuilt.options == node.options == (("a",),)
+    assert rebuilt.options == node.options == expected

@@ -2650,6 +2650,21 @@ public class ColumnVectorTest extends CudfTestBase {
   }
 
   @Test
+  void testGetDataOfEmptyTypeColumn() {
+    try (ColumnVector column = new ColumnVector(DType.EMPTY, 3, Optional.of(3L), null, null, null)) {
+      assertNull(column.getData());
+    }
+  }
+
+  @Test
+  void testGetDataOfSlicedEmptyTypeView() {
+    try (ColumnVector column = new ColumnVector(DType.EMPTY, 3, Optional.of(3L), null, null, null);
+         CloseableArray<ColumnView> slices = CloseableArray.wrap(column.splitAsViews(1))) {
+      assertThrows(CudfException.class, () -> slices.get(1).getData());
+    }
+  }
+
+  @Test
   void testWithOddSlices() {
     try (ColumnVector cv = ColumnVector.fromBoxedInts(10, 12, null, null, 18, 20, 22, 24, 26, 28)) {
       assertThrows(CudfException.class, () -> cv.slice(1, 3, 5, 9, 2, 4, 8));

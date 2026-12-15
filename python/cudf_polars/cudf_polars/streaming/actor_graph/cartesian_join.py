@@ -16,8 +16,12 @@ from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
     ir_context_for_node,
 )
+from cudf_polars.streaming.actor_graph.fallback import warn_if_fallback
 from cudf_polars.streaming.actor_graph.nodes import default_node_multi
-from cudf_polars.streaming.actor_graph.repartition import concatenate_actor
+from cudf_polars.streaming.actor_graph.repartition import (
+    ConcatenationStats,
+    concatenate_actor,
+)
 from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
     ChunkSampler,
@@ -29,6 +33,7 @@ from cudf_polars.streaming.actor_graph.utils import (
     sample_inputs,
     shutdown_on_error,
 )
+from cudf_polars.streaming.join import CONDITIONAL_JOIN_FALLBACK_MSG
 
 if TYPE_CHECKING:
     from cudf_streaming.table_chunk import TableChunk
@@ -52,6 +57,7 @@ async def cartesian_join_actor(
     sample_byte_count: int,
     collective_ids: tuple[int, ...],
     *,
+    warning_message: str | None,
     partitioning_callback: PartitioningCallback | None = None,
 ) -> None:
     """
@@ -129,6 +135,7 @@ async def cartesian_join_actor(
             )
 
         assembled: Channel[TableChunk] = context.create_channel()
+        stats = ConcatenationStats()
         inputs = (
             (assembled, input_channels[1])
             if build == 0
@@ -149,6 +156,7 @@ async def cartesian_join_actor(
                     assembled,
                     input_channels[build],
                     collective_id=collective_ids[1],
+                    stats=stats,
                 ),
                 default_node_multi(
                     context,
@@ -157,6 +165,17 @@ async def cartesian_join_actor(
                     ch_out,
                     inputs,
                     partitioning_callback=partitioning_callback,
+                ),
+            )
+        if warning_message is not None:
+            await warn_if_fallback(
+                context,
+                comm,
+                collective_ids[1],
+                warning_message,
+                stats.required,
+                reservation_context=ir_context.maybe_reservation_context(
+                    ReservationSite.ALLGATHER_REDUCE
                 ),
             )
 
@@ -184,6 +203,12 @@ def generate_cartesian_join_sub_network(
             tuple(channels[child].reserve_output_slot() for child in ir.children),
             rec.state["config_options"].executor.dynamic_planning.sample_byte_count,
             tuple(rec.state["collective_id_map"][ir]),
+            warning_message=(
+                CONDITIONAL_JOIN_FALLBACK_MSG
+                if isinstance(ir, ConditionalJoin)
+                and rec.state["config_options"].executor.fallback_mode == "warn-lazy"
+                else None
+            ),
             partitioning_callback=partitioning_callback,
         )
     ]

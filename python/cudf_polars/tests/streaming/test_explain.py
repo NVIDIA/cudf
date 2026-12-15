@@ -78,14 +78,15 @@ def test_explain_logical_plan(tmp_path, df, executor):
     assert "GROUPBY ('bucket',)" in plan
 
 
-def test_explain_physical_plan_with_groupby(tmp_path, df):
+@pytest.mark.parametrize("agg", [pl.len(), pl.col("x").median()])
+def test_explain_physical_plan_with_groupby(tmp_path, df, agg):
     make_partitioned_source(df, tmp_path, fmt="parquet", n_files=1)
 
     q = (
         pl.scan_parquet(tmp_path)
         .with_columns((pl.col("x") % 3).alias("g"))
         .group_by("g")
-        .agg(pl.len())
+        .agg(agg)
     )
 
     engine = pl.GPUEngine(
@@ -99,6 +100,8 @@ def test_explain_physical_plan_with_groupby(tmp_path, df):
     plan = explain_query(q, engine, physical=True)
 
     assert "GROUPBY ('g',)" in plan
+    if agg.meta.output_name() == "x":
+        assert "FALLBACK GROUPBY ('g',)" in plan
 
 
 def test_explain_physical_plan_with_errornode():
@@ -518,7 +521,11 @@ def test_explain_conditional_join_shows_predicate():
     avg = pl.LazyFrame({"avg_val": [3.5]})
     q = customers.join_where(avg, pl.col("c_val") > pl.col("avg_val"))
 
-    engine = pl.GPUEngine(executor="streaming", raise_on_fail=True)
+    engine = pl.GPUEngine(
+        executor="streaming",
+        raise_on_fail=True,
+        executor_options={"fallback_mode": "warn"},
+    )
     with pytest.warns(UserWarning, match="ConditionalJoin not supported"):
         plan = explain_query(q, engine, physical=True)
 

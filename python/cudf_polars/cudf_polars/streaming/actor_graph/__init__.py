@@ -12,6 +12,7 @@ import cudf_polars.streaming.actor_graph.asof_join
 import cudf_polars.streaming.actor_graph.cartesian_join
 import cudf_polars.streaming.actor_graph.collectives.shuffle
 import cudf_polars.streaming.actor_graph.collectives.sort
+import cudf_polars.streaming.actor_graph.fallback
 import cudf_polars.streaming.actor_graph.groupby
 import cudf_polars.streaming.actor_graph.hint_sorted
 import cudf_polars.streaming.actor_graph.io

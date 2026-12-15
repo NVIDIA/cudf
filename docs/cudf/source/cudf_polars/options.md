@@ -129,7 +129,7 @@ Environment variables follow these patterns:
 | Field                    | Description                                                                                                                                         | Default     |
 |--------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------|-------------|
 | `num_py_executors`       | Workers for the internal Python `ThreadPoolExecutor`.                                                                                               | `8`         |
-| `fallback_mode`          | When an unsupported operation forces a fallback to CPU execution: `"warn"`, `"raise"`, `"silent"`.                                                  | `"warn"`    |
+| `fallback_mode`          | Single-partition GPU fallback diagnostics: `"warn-lazy"`, `"warn"`, `"raise"`, `"silent"`.                                                         | `"warn-lazy"` |
 | `rank_local_cpu_compute` | When to evaluate operations on the CPU with Polars: `"never"`, `"on_oom"` to run an operation on the CPU when it runs out of device memory or its memory reservation overbooks (even with `allow_overbooking_by_default` off), or `"always"`. Unsupported operations always run on the GPU. | `"never"`   |
 | `max_rows_per_partition` | Maximum number of rows per partition. Only used for in-memory `DataFrame` sources, never for disk IO or dynamic planning.                           | `1_000_000` |
 | `broadcast_limit`        | Byte threshold that may guide broadcast strategy selection using estimated sizes. Not a memory cap.                                                                                                        | auto        |
@@ -138,6 +138,13 @@ Environment variables follow these patterns:
 | `dynamic_planning`       | Runtime planning configuration, dict or {class}`~cudf_polars.utils.config.DynamicPlanningOptions`.                                                     | auto        |
 | `join_filter_pushdown`   | Configuration for join filter pushdown plan rewrites, dict or {class}`~cudf_polars.utils.config.JoinFilterPushdownOptions`. `None` disables.        | disabled     |
 | `sink_to_directory`      | Whether `.sink_*()` writes its output as a directory. The `spmd`, `ray`, and `dask` engines always use `True`; passing `False` raises `ValueError`. | `True`      |
+
+#### Notes on `fallback_mode`
+
+`"warn"` and `"raise"` report missing streaming support during lowering,
+regardless of input size. The default, `"warn-lazy"`, warns on rank 0 after
+execution when inputs actually needed consolidation. `"silent"` suppresses
+diagnostics. These modes concern single-partition GPU execution.
 
 ### Category: `engine`
 

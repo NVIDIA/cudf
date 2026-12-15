@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import warnings
 
 import pytest
 
@@ -509,7 +510,7 @@ def test_cartesian_join_build_size(
             max_rows_per_partition=2,
             broadcast_limit=1,
             dynamic_planning={"sample_byte_count": 1},
-            fallback_mode="raise" if how == "cross" else "silent",
+            fallback_mode="raise" if how == "cross" else "warn-lazy",
         )
     )
     # Prefer fewer build rows over fewer build bytes to limit output expansion.
@@ -522,7 +523,7 @@ def test_cartesian_join_build_size(
         )
     elif source == "duplicated":
         narrow = pl.LazyFrame({"x": [0], "padding": ["p" * 256]}).select(
-            pl.col("x").min(), pl.col("padding").first()
+            pl.col("x").min(), pl.col("padding").min()
         )
         # Prefer the duplicated build even when the sharded side is smaller.
         wide = pl.LazyFrame({"y": [4]})
@@ -538,7 +539,9 @@ def test_cartesian_join_build_size(
         wide = wide.filter(pl.col("y") < 0)
     left, right = (wide, narrow) if reverse else (narrow, wide)
     query = _cartesian_query(left, right, how)
-    result = query.collect(engine=engine)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = query.collect(engine=engine)
     copies = 1 if source == "duplicated" else engine.nranks
     expected = pl.concat([query.collect()] * copies)
     assert_frame_equal(result, expected, check_row_order=False)
@@ -549,6 +552,11 @@ def test_cartesian_join_build_size(
     ):
         expected_build = narrow
     assert cartesian_builds == [tuple(expected_build.collect_schema().names())]
+    assert len(caught) == (
+        how == "conditional"
+        and engine.rank == 0
+        and ((engine.nranks > 1 and source != "duplicated") or source == "shared")
+    )
 
 
 @pytest.mark.spmd

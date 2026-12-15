@@ -34,6 +34,9 @@ if TYPE_CHECKING:
     from cudf_polars.streaming.parallel import LowerIRTransformer
 
 
+CONDITIONAL_JOIN_FALLBACK_MSG = "ConditionalJoin not supported for multiple partitions."
+
+
 def _has_non_pointwise_keys(ir: Join) -> bool:
     keys = [ne.value for keys in (ir.left_on, ir.right_on) for ne in keys]
     return not all(expr.is_pointwise for expr in traversal(keys))
@@ -199,7 +202,7 @@ def _(
 
     output_count = max(pi_left[left].count, pi_right[right].count)
     _fallback_inform(
-        "ConditionalJoin not supported for multiple partitions.",
+        CONDITIONAL_JOIN_FALLBACK_MSG,
         config_options,
     )
 

@@ -337,6 +337,9 @@ class IR(Node["IR"]):
     schema: Schema
     """Mapping from column names to their data types."""
 
+    drains_input_first: ClassVar[bool] = False
+    """Whether input data is always drained before output data is emitted."""
+
     is_io_node: bool = False
     """Whether the node is an IO node."""
 

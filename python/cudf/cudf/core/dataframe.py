@@ -170,16 +170,19 @@ def _resolve_join_suffixes(lsuffix, rsuffix, suffixes):
                 "Cannot specify both 'suffixes' and 'lsuffix'/'rsuffix'."
             )
         return suffixes
-    if legacy_suffixes:
+    return (
+        lsuffix if lsuffix is not no_default else "",
+        rsuffix if rsuffix is not no_default else "",
+    )
+
+
+def _warn_legacy_join_suffixes(lsuffix, rsuffix):
+    if lsuffix is not no_default or rsuffix is not no_default:
         _warn_pandas_31_deprecation(
             "The 'lsuffix' and 'rsuffix' keywords in DataFrame.join are "
             "deprecated and will be removed in a future version. "
             "Use the 'suffixes' keyword instead."
         )
-    return (
-        lsuffix if lsuffix is not no_default else "",
-        rsuffix if rsuffix is not no_default else "",
-    )
 
 
 def _shape_mismatch_error(x, y):
@@ -5408,6 +5411,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             - *on* is not supported yet due to lack of multi-index support.
         """
         resolved_suffixes = _resolve_join_suffixes(lsuffix, rsuffix, suffixes)
+        _warn_legacy_join_suffixes(lsuffix, rsuffix)
         if on is not None:
             raise NotImplementedError("The on parameter is not yet supported")
         elif validate is not None:

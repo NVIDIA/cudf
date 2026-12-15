@@ -67,3 +67,19 @@ def test_cross_join_empty_columns(columns, monkeypatch):
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     actual = xpd.DataFrame(left).join(xpd.DataFrame(right), how="cross")
     assert_eq(expected, actual._fsproxy_slow, check_column_type=True)
+
+
+@pytest.mark.parametrize("method", ["join", "rename"])
+def test_rangeindex_unbound_callback(method, monkeypatch):
+    def apply(module):
+        s = module.Series([1, 2])
+        arg = module.RangeIndex(3) if method == "join" else "name"
+        return s.pipe(
+            lambda x, func: func(x.index, arg),
+            getattr(module.RangeIndex, method),
+        )
+
+    expected = apply(pd)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    actual = apply(xpd)
+    assert_eq(expected, actual._fsproxy_fast)

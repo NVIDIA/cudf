@@ -39,7 +39,7 @@ def test_pipe_unbound_join(monkeypatch):
     assert_eq(result._fsproxy_fast, expected)
 
 
-def _join_with_warnings(module, kwargs):
+def _join_with_warnings(module, kwargs, pipe=False):
     left = module.DataFrame({"key": [0, 1], "a": [1.0, 2.0]})
     right_name = "b" if kwargs.get("other_list") else "a"
     right = module.DataFrame({right_name: [3.0, 4.0]})
@@ -52,7 +52,10 @@ def _join_with_warnings(module, kwargs):
         other = right
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        result = left.join(other, **kwargs)
+        if pipe:
+            result = left.pipe(module.DataFrame.join, other, **kwargs)
+        else:
+            result = left.join(other, **kwargs)
     return result, [
         (warning.category, str(warning.message)) for warning in caught
     ]
@@ -67,10 +70,11 @@ def _join_with_warnings(module, kwargs):
         {"other_list": True, "lsuffix": ""},
     ],
 )
-def test_join_legacy_warning_count_including_cpu_fallback(kwargs):
+@pytest.mark.parametrize("pipe", [False, True])
+def test_join_legacy_warning_count_including_cpu_fallback(kwargs, pipe):
     with disable_module_accelerator():
-        expected, expected_warnings = _join_with_warnings(pd, kwargs)
-    actual, actual_warnings = _join_with_warnings(xpd, kwargs)
+        expected, expected_warnings = _join_with_warnings(pd, kwargs, pipe)
+    actual, actual_warnings = _join_with_warnings(xpd, kwargs, pipe)
     assert_eq(actual._fsproxy_slow, expected)
     assert actual_warnings == expected_warnings
     assert len(actual_warnings) == int(PANDAS_GE_31)
@@ -111,3 +115,24 @@ def test_join_suffix_conflict_has_no_warning(legacy):
         with pytest.raises(error):
             frame.join(frame, suffixes=("_left", "_right"), **legacy)
     assert not caught
+
+
+def test_pipe_unbound_join_backend_frame(monkeypatch):
+    left = pd.DataFrame({"a": [1]})
+    right = pd.DataFrame({"b": [2]})
+    expected = left.join(right)
+    gpu_left = xpd.DataFrame(left).as_gpu_object()
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    result = gpu_left.pipe(xpd.DataFrame.join, xpd.DataFrame(right))
+    assert_eq(result._fsproxy_fast, expected)
+
+
+def test_unbound_join_delegated_from_pandas_subclass():
+    class Frame(pd.DataFrame):
+        def join(self, other):
+            return xpd.DataFrame.join(self, other, on="key")
+
+    left = Frame({"key": [0], "a": [1]})
+    right = pd.DataFrame({"b": [2]})
+    expected = pd.DataFrame.join(left, right, on="key")
+    assert_eq(left.join(xpd.DataFrame(right))._fsproxy_slow, expected)

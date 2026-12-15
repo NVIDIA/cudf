@@ -432,7 +432,9 @@ def test_hconcat_spill_reclaims_output_buffers(ownership_context, timeout_second
             await utils.send_metadata(channel, context, ChannelMetadata(local_count=1))
             stream = ir_context.get_cuda_stream()
             chunk = _owned_chunk(host.select(name), stream, br)
-            await utils.send_chunk(context, channel, chunk, 0, tracer=None)
+            await utils.send_chunk(
+                context, channel, chunk, 0, tracer=None, reservation_context=None
+            )
             # HConcat can drop the input owners once both channels drain.
             await release_sources.wait()
             await channel.drain(context)

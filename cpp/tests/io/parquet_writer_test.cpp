@@ -27,6 +27,7 @@
 #include <cudf/unary.hpp>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda/iterator>
 
@@ -2103,99 +2104,45 @@ TEST_F(ParquetWriterTest, TimestampMicrosINT96NoOverflow)
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
 }
 
-TEST_F(ParquetWriterTest, TimestampNanosINT96RoundTrip)
+TEST_F(ParquetWriterTest, TimestampINT96RoundTrip)
 {
   using namespace cudf::io;
-  using rep = cudf::timestamp_ns::rep;
+  using rep = int64_t;
 
-  // Negative and positive values that are not whole microseconds, plus the int64 limits
-  column_wrapper<cudf::timestamp_ns, rep> col{-6795364578871345152,
-                                              1234567890123456789,
-                                              std::numeric_limits<rep>::min(),
-                                              std::numeric_limits<rep>::max()};
-  table_view expected({col});
-
-  auto filepath = temp_env->get_temp_filepath("INT96TimestampNanos.parquet");
-  auto const out_opts =
-    parquet_writer_options::builder(sink_info{filepath}, expected).int96_timestamps(true).build();
-  write_parquet(out_opts);
-
-  auto const in_opts = parquet_reader_options::builder(source_info(filepath))
-                         .timestamp_type(cudf::data_type(cudf::type_id::TIMESTAMP_NANOSECONDS))
-                         .build();
-  auto const result = read_parquet(in_opts);
-
-  CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
-}
-
-TEST_F(ParquetWriterTest, TimestampMicrosINT96RoundTrip)
-{
-  using namespace cudf::io;
-  using rep = cudf::timestamp_us::rep;
-
-  column_wrapper<cudf::timestamp_us, rep> col{-6795364578871345,
-                                              1234567890123456,
-                                              std::numeric_limits<rep>::min(),
-                                              std::numeric_limits<rep>::max()};
-  table_view expected({col});
-
-  auto filepath = temp_env->get_temp_filepath("INT96TimestampMicros.parquet");
-  auto const out_opts =
-    parquet_writer_options::builder(sink_info{filepath}, expected).int96_timestamps(true).build();
-  write_parquet(out_opts);
-
-  auto const in_opts = parquet_reader_options::builder(source_info(filepath))
-                         .timestamp_type(cudf::data_type(cudf::type_id::TIMESTAMP_MICROSECONDS))
-                         .build();
-  auto const result = read_parquet(in_opts);
-
-  CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
-}
-
-TEST_F(ParquetWriterTest, TimestampMillisINT96RoundTrip)
-{
-  using namespace cudf::io;
-  using rep = cudf::timestamp_ms::rep;
-
-  // INT96 stores the Julian day as int32, so the largest values here stay well within that range
-  column_wrapper<cudf::timestamp_ms, rep> col{
-    -6795364578871, 1234567890123, -99'999'999'999'999'999, 99'999'999'999'999'999};
-  table_view expected({col});
-
-  auto filepath = temp_env->get_temp_filepath("INT96TimestampMillis.parquet");
-  auto const out_opts =
-    parquet_writer_options::builder(sink_info{filepath}, expected).int96_timestamps(true).build();
-  write_parquet(out_opts);
-
-  auto const in_opts = parquet_reader_options::builder(source_info(filepath))
-                         .timestamp_type(cudf::data_type(cudf::type_id::TIMESTAMP_MILLISECONDS))
-                         .build();
-  auto const result = read_parquet(in_opts);
-
-  CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
-}
-
-TEST_F(ParquetWriterTest, TimestampSecondsINT96RoundTrip)
-{
-  using namespace cudf::io;
-  using rep = cudf::timestamp_s::rep;
-
-  // INT96 stores the Julian day as int32, so the largest values here stay well within that range
-  column_wrapper<cudf::timestamp_s, rep> col{
+  // INT96 stores the Julian day as int32, so the s and ms values stay well within that range
+  column_wrapper<cudf::timestamp_s, rep> seconds{
     -6795364578, 12345678901, -99'999'999'999'999, 99'999'999'999'999};
-  table_view expected({col});
+  column_wrapper<cudf::timestamp_ms, rep> millis{
+    -6795364578871, 1234567890123, -99'999'999'999'999'999, 99'999'999'999'999'999};
+  column_wrapper<cudf::timestamp_us, rep> micros{-6795364578871345,
+                                                 1234567890123456,
+                                                 std::numeric_limits<rep>::min(),
+                                                 std::numeric_limits<rep>::max()};
+  // Negative and positive values that are not whole microseconds
+  column_wrapper<cudf::timestamp_ns, rep> nanos{-6795364578871345152,
+                                                1234567890123456789,
+                                                std::numeric_limits<rep>::min(),
+                                                std::numeric_limits<rep>::max()};
 
-  auto filepath = temp_env->get_temp_filepath("INT96TimestampSeconds.parquet");
+  table_view expected({seconds, millis, micros, nanos});
+
+  auto filepath = temp_env->get_temp_filepath("INT96Timestamps.parquet");
   auto const out_opts =
     parquet_writer_options::builder(sink_info{filepath}, expected).int96_timestamps(true).build();
   write_parquet(out_opts);
 
-  auto const in_opts = parquet_reader_options::builder(source_info(filepath))
-                         .timestamp_type(cudf::data_type(cudf::type_id::TIMESTAMP_SECONDS))
-                         .build();
-  auto const result = read_parquet(in_opts);
+  // INT96 has no time unit, so read each column separately at its own unit
+  for (cudf::size_type i = 0; i < expected.num_columns(); ++i) {
+    SCOPED_TRACE(cudf::type_to_name(expected.column(i).type()));
 
-  CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
+    auto const in_opts = parquet_reader_options::builder(source_info(filepath))
+                           .column_indices({i})
+                           .timestamp_type(expected.column(i).type())
+                           .build();
+    auto const result = read_parquet(in_opts);
+
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected.column(i), result.tbl->get_column(0));
+  }
 }
 
 TEST_F(ParquetWriterTest, PreserveNullability)

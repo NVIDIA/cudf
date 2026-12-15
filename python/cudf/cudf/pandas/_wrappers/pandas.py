@@ -6,6 +6,7 @@ import copyreg
 import datetime
 import functools
 import inspect
+import operator
 import os
 import pickle
 
@@ -394,9 +395,9 @@ def _slow_to_fast_series(slow):
 
 
 def _at_setitem(self, key, value):
-    def set_or_defer(indexer, key, value):
+    def set_or_defer(assign, indexer, key, value):
         if isinstance(indexer, pd.core.indexing._AtIndexer):
-            indexer[key] = value
+            assign(indexer, key, value)
         elif indexer._is_expanding(key, value):
             return type(indexer._frame).__name__
         else:
@@ -405,7 +406,9 @@ def _at_setitem(self, key, value):
 
     # Emit once outside the retry boundary. A hook can raise or change
     # the parent's backing object, so dispatch the write on the live parent.
-    name, _ = _fast_slow_function_call(set_or_defer, self, key, value)
+    name, _ = _fast_slow_function_call(
+        set_or_defer, operator.setitem, self, key, value
+    )
     if name is not None:
         warn_at_expansion(name)
         self._fsproxy_parents[0].loc[key] = value

@@ -99,3 +99,14 @@ def test_at_expansion_warning_hook_runs_once(monkeypatch, raises):
     assert calls == expected_calls
     with disable_module_accelerator():
         pd.testing.assert_frame_equal(_slow_arg(obj), expected)
+
+
+def test_at_expansion_strict_fallback_error(monkeypatch):
+    from cudf.pandas.fast_slow_proxy import FallbackError
+
+    obj = pd.Series([1])
+    with monkeypatch.context() as m:
+        m.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        with pytest.raises(FallbackError) as err:
+            obj.at[0] = "x"
+    assert isinstance(err.value.__cause__, TypeError)

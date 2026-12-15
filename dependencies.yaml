@@ -12,7 +12,6 @@ files:
       - build_base
       - build_all
       - build_cpp
-      - build_cpp_kafka
       - build_python_common
       - clang
       - cuda
@@ -47,7 +46,6 @@ files:
       - run_cudf
       - run_cudf_polars
       - run_dask_cudf
-      - run_custreamz
       - test_cpp
       - test_python_common
       - test_python_cudf
@@ -137,8 +135,6 @@ files:
       - depends_on_libcudf
       - depends_on_numba_cuda_mlir
       - depends_on_dask_cudf
-      - depends_on_cudf_kafka
-      - depends_on_custreamz
       - depends_on_cudf_polars
       - depends_on_ray
       - depends_on_cudf_streaming
@@ -535,84 +531,6 @@ files:
       - test_python_cudf_common
       - test_python_dask_cudf
       - test_python_s3
-  py_build_cudf_kafka:
-    output: pyproject
-    matrix:
-      use_cuda_wheels: ["true"]
-      cuda_suffixed: ["false"]
-    pyproject_dir: python/cudf_kafka
-    extras:
-      table: build-system
-    includes:
-      - rapids_build_skbuild
-  py_rapids_build_cudf_kafka:
-    output: pyproject
-    matrix:
-      use_cuda_wheels: ["true"]
-      cuda_suffixed: ["false"]
-    pyproject_dir: python/cudf_kafka
-    extras:
-      table: tool.rapids-build-backend
-      key: requires
-    includes:
-      - build_base
-      - build_python_common
-  py_run_cudf_kafka:
-    output: pyproject
-    matrix:
-      use_cuda_wheels: ["true"]
-      cuda_suffixed: ["false"]
-    pyproject_dir: python/cudf_kafka
-    extras:
-      table: project
-    includes:
-      - depends_on_cudf
-  py_test_cudf_kafka:
-    output: pyproject
-    matrix:
-      use_cuda_wheels: ["true"]
-      cuda_suffixed: ["false"]
-    pyproject_dir: python/cudf_kafka
-    extras:
-      table: project.optional-dependencies
-      key: test
-    includes:
-      - test_python_common
-      - test_python_cudf_common
-  py_build_custreamz:
-    output: pyproject
-    matrix:
-      use_cuda_wheels: ["true"]
-      cuda_suffixed: ["false"]
-    pyproject_dir: python/custreamz
-    extras:
-      table: build-system
-    includes:
-      - rapids_build_setuptools
-  py_run_custreamz:
-    output: pyproject
-    matrix:
-      use_cuda_wheels: ["true"]
-      cuda_suffixed: ["false"]
-    pyproject_dir: python/custreamz
-    extras:
-      table: project
-    includes:
-      - run_custreamz
-      - depends_on_cudf
-      - depends_on_cudf_kafka
-  py_test_custreamz:
-    output: pyproject
-    matrix:
-      use_cuda_wheels: ["true"]
-      cuda_suffixed: ["false"]
-    pyproject_dir: python/custreamz
-    extras:
-      table: project.optional-dependencies
-      key: test
-    includes:
-      - test_python_common
-      - test_python_cudf_common
   py_build_libcudf_streaming:
     output: pyproject
     matrix:
@@ -776,11 +694,6 @@ dependencies:
         packages:
           - croaring==4.4.2
           - flatbuffers==24.3.25
-  build_cpp_kafka:
-    common:
-      - output_types: conda
-        packages:
-          - librdkafka<2.15.0a0
   build_java:
     common:
       - output_types: conda
@@ -1154,17 +1067,6 @@ dependencies:
         packages:
           - *nvidia_ml_py
           - rapids-dask-dependency==27.2.*,>=0.0.0a0
-  run_custreamz:
-    common:
-      - output_types: conda
-        packages:
-          - python-confluent-kafka
-      - output_types: [conda, requirements, constraints, pyproject]
-        packages:
-          - streamz
-      - output_types: [requirements, constraints, pyproject]
-        packages:
-          - confluent-kafka
   test_cpp:
     common:
       - output_types: conda
@@ -1178,7 +1080,6 @@ dependencies:
       - output_types: conda
         packages:
           - libcudf-example==27.2.*,>=0.0.0a0
-          - libcudf_kafka==27.2.*,>=0.0.0a0
           - libcudf-tests==27.2.*,>=0.0.0a0
           - libcudf-streaming-tests==27.2.*,>=0.0.0a0
   test_cpp_benchmarks:
@@ -1400,7 +1301,7 @@ dependencies:
     common:
       - output_types: [conda]
         packages:
-          - &numba_cuda_mlir numba-cuda-mlir>=0.3.0
+          - &numba_cuda_mlir numba-cuda-mlir>=0.6.1
     specific:
       - output_types: [requirements, constraints, pyproject]
         matrices:
@@ -1414,13 +1315,13 @@ dependencies:
               cuda_suffixed: "true"
               use_cuda_wheels: "true"
             packages:
-              - numba-cuda-mlir[cu12]>=0.3.0
+              - numba-cuda-mlir[cu12]>=0.6.1
           - matrix:
               cuda: "13.*"
               cuda_suffixed: "true"
               use_cuda_wheels: "true"
             packages:
-              - numba-cuda-mlir[cu13]>=0.3.0
+              - numba-cuda-mlir[cu13]>=0.6.1
               # The CUDA 13.5 nvcc launcher can shadow the system compiler in downstream builds.
               # Cap the metapackage rather than nvidia-cuda-nvcc to avoid pip resolver backtracking.
               - cuda-toolkit<13.5
@@ -1493,11 +1394,6 @@ dependencies:
           - matrix:
               cuda_suffixed: "false"
             packages: [*cudf_unsuffixed]
-  depends_on_cudf_kafka:
-    common:
-      - output_types: [conda, pyproject]
-        packages:
-          - cudf_kafka==27.2.*,>=0.0.0a0
   depends_on_cupy:
     common:
       - output_types: conda
@@ -1895,11 +1791,6 @@ dependencies:
       - output_types: conda
         packages:
           - cuml==27.2.*,>=0.0.0a0
-  depends_on_custreamz:
-    common:
-      - output_types: conda
-        packages:
-          - custreamz==27.2.*,>=0.0.0a0
   depends_on_cudf_polars:
     common:
       - output_types: conda

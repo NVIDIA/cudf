@@ -1168,8 +1168,11 @@ struct rank_map_output {
   uint32_t dtype_len;
   int32_t dtype_len_in;  ///< Physical type width, read by the decimal conversion
   bool is_decimal;
-  int32_t first_row;  ///< First row the page outputs
-  int32_t row_end;    ///< One past the last row the page outputs
+  int32_t ts_scale;  ///< Timestamp scale, read by the run-time store
+  cudf::io::overflow_policy ts_overflow_policy;
+  full_page_decode_state* state;  ///< Receives `TIMESTAMP_OVERFLOW`
+  int32_t first_row;              ///< First row the page outputs
+  int32_t row_end;                ///< One past the last row the page outputs
   bool fill_nulls;
   int32_t rows[items_per_lane]{};       ///< Rows of the tile being placed, striped like the values
   int32_t next_rows[items_per_lane]{};  ///< Rows of the prefetched tile
@@ -1190,8 +1193,15 @@ struct rank_map_output {
     } else if constexpr (Width == sizeof(int32_t)) {
       *reinterpret_cast<int32_t*>(dst) = static_cast<int32_t>(value);
     } else {
-      store_delta_binary_value(
-        dst, static_cast<zigzag128_t>(value), dtype_len, dtype_len_in, is_decimal);
+      if (store_delta_binary_value(dst,
+                                   static_cast<zigzag128_t>(value),
+                                   dtype_len,
+                                   dtype_len_in,
+                                   is_decimal,
+                                   ts_scale,
+                                   ts_overflow_policy)) {
+        state->set_error_code(decode_error::TIMESTAMP_OVERFLOW);
+      }
     }
   }
 
@@ -1337,6 +1347,7 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
   auto const dtype_len_in = s->output_cvt.dtype_len_in;
   auto const is_decimal   = s->setup.col.logical_type.has_value() and
                           s->setup.col.logical_type->type == LogicalType::DECIMAL;
+  auto const ts_scale  = s->output_cvt.ts_scale;
   auto const first_row = s->setup.first_row;
   auto decode          = [&]<uint32_t Width>() {
     // Pages with nulls zero the null slots as the values are placed. Writing every row of the range
@@ -1347,18 +1358,24 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
                                                      dtype_len,
                                                      dtype_len_in,
                                                      is_decimal,
+                                                     ts_scale,
+                                                     s->setup.col.ts_overflow_policy,
+                                                     s,
                                                      first_row,
                                                      first_row + s->setup.num_rows,
                                                      process_nulls};
     auto const error = nz_register_delta::decode_page(
       warp, s->stream.data_start, s->stream.data_end, nz_count, exchange, staged_header, output);
-    if (error == 0) { output.fill_tail(nz_count); }
-    return error;
+    if (error != 0) { return error; }
+    output.fill_tail(nz_count);
+    // Makes the lanes' `TIMESTAMP_OVERFLOW` visible.
+    warp.sync();
+    return static_cast<kernel_error::value_type>(s->setup.error);
   };
   // Resolve the common output widths at compile time. A decimal read at a width other than its
-  // physical type's is converted as it is stored, at run time.
+  // physical type's, or a timestamp that needs scaling, is converted as it is stored, at run time.
   bool const converts_decimal = is_decimal and dtype_len != static_cast<uint32_t>(dtype_len_in);
-  switch (converts_decimal ? 0 : dtype_len) {
+  switch (converts_decimal or ts_scale != 0 ? 0 : dtype_len) {
     case 8: return decode.template operator()<8>();
     case 4: return decode.template operator()<4>();
     default: return decode.template operator()<0>();

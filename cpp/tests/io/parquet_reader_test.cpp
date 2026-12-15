@@ -1126,6 +1126,47 @@ TEST_F(ParquetReaderTest, NzMapDeltaMixedColumns)
   }
 }
 
+TEST_F(ParquetReaderTest, NzMapDeltaTimestampScale)
+{
+  using cudf::io::overflow_policy;
+  constexpr cudf::size_type num_rows = 1'000;
+  constexpr auto max_ms              = std::numeric_limits<int64_t>::max() / 1'000'000;
+  // The last value overflows when read as nanoseconds, so only `THROW` checks it.
+  auto const values = cudf::detail::make_counting_transform_iterator(
+    cudf::size_type{0}, [](auto i) { return i + 1 < num_rows ? int64_t{i} * 1'003 : max_ms + 1; });
+  cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t> const col(
+    values, values + num_rows, cudf::test::iterators::nulls_at_multiples_of(7));
+  auto const written = table_view({col});
+  auto metadata      = cudf::io::table_input_metadata{written};
+  metadata.column_metadata[0].set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  std::vector<char> buffer;
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, written)
+      .metadata(metadata)
+      .dictionary_policy(cudf::io::dictionary_policy::NEVER)
+      .build());
+  auto const source = cudf::io::source_info{cudf::host_span<std::byte const>{
+    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}};
+  auto const read   = [&](overflow_policy policy) {
+    return cudf::io::read_parquet(
+      cudf::io::parquet_reader_options::builder(source)
+        .timestamp_type(cudf::data_type{cudf::type_id::TIMESTAMP_NANOSECONDS})
+        .timestamp_overflow_policy(policy)
+        .build());
+  };
+
+  auto const expected = cudf::cast(col, cudf::data_type{cudf::type_id::TIMESTAMP_NANOSECONDS});
+  for (auto const nz_map : {"0", "1"}) {
+    SCOPED_TRACE(std::string{"nz_map="} + nz_map);
+    tmp_env_var const nz_map_env{nz_map_env_var, nz_map};
+    auto const result = read(overflow_policy::WRAP);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+      cudf::slice(expected->view(), {0, num_rows - 1}).front(),
+      cudf::slice(result.tbl->get_column(0), {0, num_rows - 1}).front());
+    EXPECT_THROW(read(overflow_policy::THROW), cudf::logic_error);
+  }
+}
+
 TEST_F(ParquetReaderTest, UserBounds)
 {
   // trying to read more rows than there are should result in

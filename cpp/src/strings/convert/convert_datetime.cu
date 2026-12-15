@@ -504,7 +504,7 @@ struct check_datetime_format {
    * and the resulting integer is within [`min_value`, `max_value`].
    *
    * @param str Beginning of characters to check.
-   * @param bytes Number of bytes to check.
+   * @param bytes Number of bytes to check. A value of 0 is not valid.
    * @param min_value Inclusive minimum value
    * @param max_value Inclusive maximum value
    * @return If value is valid and number of bytes not successfully processed
@@ -514,7 +514,9 @@ struct check_datetime_format {
                                                           int const min_value,
                                                           int const max_value)
   {
-    if (*str < '0' || *str > '9') { return cuda::std::make_pair(false, bytes); }
+    // bytes is 0 when the string ends before this field, and then str
+    // points past the end of the string.
+    if (bytes <= 0 || *str < '0' || *str > '9') { return cuda::std::make_pair(false, bytes); }
     int32_t value   = 0;
     size_type count = bytes;
     while (count-- > 0) {
@@ -612,7 +614,7 @@ struct check_datetime_format {
           break;
         }
         case 'S': {
-          auto const cv = check_value(ptr, item.length, 0, 59);  // leap seconds not supported
+          auto const cv = check_value(ptr, item.length, 0, 60);  // 60 allows a leap second
           result        = cv.first;
           bytes_read -= cv.second;
           break;

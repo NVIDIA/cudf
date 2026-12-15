@@ -342,13 +342,14 @@ TEST_F(StringsDatetimeTest, IsTimestamp)
                                                         "2020-00-31 01:32:03 1AM +0000",
                                                         "2020-02-00 02:32:03 2AM +0000",
                                                         "2022-08-24 02:32:60 2AM +0000",
+                                                        "2022-08-24 02:32:61 2AM +0000",
                                                         "2020-2-9 9:12:13 9AM +1111",
                                                         "9999-08-24 02:32:06 2AM +0000",
                                                         "20220-08-24 02:32:06 2AM +0000"};
   auto const sv      = cudf::strings_column_view(input);
   auto const results = cudf::strings::is_timestamp(sv, "%Y-%m-%d %H:%M:%S %I%p %z");
   auto const expected =
-    cudf::test::fixed_width_column_wrapper<bool>{1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0};
+    cudf::test::fixed_width_column_wrapper<bool>{1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0};
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
 }
 
@@ -726,4 +727,20 @@ TEST_F(StringsDatetimeTest, IsTimestampLiteralOverrun)
   auto result   = cudf::strings::is_timestamp(sv, format);
   auto expected = cudf::test::fixed_width_column_wrapper<bool>({0});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->view(), expected);
+}
+
+TEST_F(StringsDatetimeTest, IsTimestampMissingField)
+{
+  // Each first value ends before the last field of the format. The next
+  // value starts with a digit, which must not be read as that field.
+  auto const date_hour = cudf::test::strings_column_wrapper{"2024-01-01 ", "12", "2024-01-01 12"};
+  auto results = cudf::strings::is_timestamp(cudf::strings_column_view(date_hour), "%Y-%m-%d %H");
+  auto const date_hour_expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 1});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(results->view(), date_hour_expected);
+
+  // 60 is a valid second, so the check reaches %H.
+  auto const second_hour = cudf::test::strings_column_wrapper{"60", "12", "6012"};
+  results = cudf::strings::is_timestamp(cudf::strings_column_view(second_hour), "%S%H");
+  auto const second_hour_expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 1});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(results->view(), second_hour_expected);
 }

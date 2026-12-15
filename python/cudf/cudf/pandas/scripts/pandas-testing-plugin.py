@@ -9001,7 +9001,6 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/io/json/test_pandas.py::TestPandasContainer::test_tz_range_is_utc[tz_range2]": "Tests private pandas APIs, for example pandas.io.json.ujson_dumps",
     "tests/io/json/test_readlines.py::test_readjson_chunks_closes[1]": "Tests private pandas APIs, for example pandas.io.json._json.JsonReader",
     "tests/io/json/test_readlines.py::test_readjson_chunks_closes[None]": "Tests private pandas APIs, for example pandas.io.json._json.JsonReader",
-    "tests/io/json/test_readlines.py::test_readjson_unicode[pyarrow]": "pandas xfails (reason: Pyarrow only supports a file path as an input and line delimited jsonand doesn't support chunksize parameter.), but xpasses with cudf.pandas",
     "tests/io/json/test_ujson.py::TestNumpyJSONTests::test_0d_array": "Tests private pandas APIs, for example pandas._libs.json.ujson_dumps",
     "tests/io/json/test_ujson.py::TestNumpyJSONTests::test_array_basic": "Tests private pandas APIs, for example pandas._libs.json.ujson_dumps",
     "tests/io/json/test_ujson.py::TestNumpyJSONTests::test_array_float": "Tests private pandas APIs, for example pandas._libs.json.ujson_dumps",

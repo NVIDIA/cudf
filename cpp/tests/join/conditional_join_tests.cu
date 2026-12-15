@@ -34,9 +34,9 @@
 #include <vector>
 
 namespace {
-using PairJoinReturn   = std::pair<std::unique_ptr<rmm::device_uvector<cudf::size_type>>,
-                                   std::unique_ptr<rmm::device_uvector<cudf::size_type>>>;
-using SingleJoinReturn = std::unique_ptr<rmm::device_uvector<cudf::size_type>>;
+using PairJoinReturn   = std::pair<std::unique_ptr<cuda::device_buffer<cudf::size_type>>,
+                                   std::unique_ptr<cuda::device_buffer<cudf::size_type>>>;
+using SingleJoinReturn = std::unique_ptr<cuda::device_buffer<cudf::size_type>>;
 using NullMaskVector   = std::vector<bool>;
 
 template <typename T>
@@ -736,8 +736,8 @@ struct ConditionalJoinSingleReturnTest : public ConditionalJoinTest<T> {
                            expected_outputs.end()));
   }
 
-  void _compare_to_hash_join(std::unique_ptr<rmm::device_uvector<cudf::size_type>> const& result,
-                             std::unique_ptr<rmm::device_uvector<cudf::size_type>> const& reference)
+  void _compare_to_hash_join(std::unique_ptr<cuda::device_buffer<cudf::size_type>> const& result,
+                             std::unique_ptr<cuda::device_buffer<cudf::size_type>> const& reference)
   {
     thrust::sort(
       rmm::exec_policy_nosync(cudf::get_default_stream()), result->begin(), result->end());

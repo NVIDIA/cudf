@@ -5,8 +5,7 @@ description: Use when updating Narwhals for cudf-polars and cudf testing in CI
 
 # Narwhals testing for cudf-polars and cudf
 
-This rule describes the procedure for updating Narwhals unit testing for cudf-polars
-and cudf in CI. A successful update involves verifying locally that the variations of Narwhals unit test run in `ci/test_narwhals.sh` all pass.
+This skill updates the Narwhals unit testing for cudf-polars and cudf in CI. A successful update involves verifying locally that the variations of Narwhals unit test run in `ci/test_narwhals.sh` all pass.
 
 ## Prerequisites
 1. Prompt the user for a suitable development environment that contains both cudf and cudf-polars.

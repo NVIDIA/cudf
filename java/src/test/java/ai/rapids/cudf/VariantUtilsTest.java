@@ -1059,7 +1059,7 @@ public class VariantUtilsTest extends CudfTestBase {
              BINARY_TYPE,
              VariantEncoder.int32(42),
              VariantEncoder.nullValue(),
-             VariantEncoder.int8(5),
+             VariantEncoder.float64(5.0),
              bytes(VariantEncoder.simple(0x05), 0x01),
              bytes(),
              null);
@@ -1076,6 +1076,25 @@ public class VariantUtilsTest extends CudfTestBase {
       assertColumnsAreEqual(expectedValues, result.getValue());
       assertStatusColumnsAreEqual(expectedStatus, result.getStatus());
       assertEquals(0, result.getStatus().getNullCount());
+    }
+  }
+
+  @Test
+  void castIntegerAcceptsEveryEncodedWidth() {
+    try (ColumnVector values = ColumnVector.fromLists(
+             BINARY_TYPE,
+             VariantEncoder.int64(-5),
+             VariantEncoder.int16(300),
+             VariantEncoder.int32(7));
+         VariantOperationResult result =
+             VariantUtils.castVariantValueWithStatus(values, DType.INT8);
+         ColumnVector expectedValues = ColumnVector.fromBoxedBytes((byte) -5, null, (byte) 7);
+         ColumnVector expectedStatus = ColumnVector.fromUnsignedBytes(
+             statusId(VariantOperationStatus.SUCCESS),
+             statusId(VariantOperationStatus.OVERFLOW),
+             statusId(VariantOperationStatus.SUCCESS))) {
+      assertColumnsAreEqual(expectedValues, result.getValue());
+      assertStatusColumnsAreEqual(expectedStatus, result.getStatus());
     }
   }
 
@@ -1240,7 +1259,7 @@ public class VariantUtilsTest extends CudfTestBase {
              VariantEncoder.int32(5),
              VariantEncoder.int32(6),
              VariantEncoder.int32(7),
-             VariantEncoder.int8(8));
+             VariantEncoder.float64(8.0));
          ColumnVector priorStatus = ColumnVector.fromUnsignedBytes(
              statusId(VariantOperationStatus.SUCCESS),
              statusId(VariantOperationStatus.ROW_NULL),
@@ -1294,7 +1313,7 @@ public class VariantUtilsTest extends CudfTestBase {
              variant(encoder.metadata(), encoder.object(fields(
                  field("x", VariantEncoder.nullValue())))),
              variant(encoder.metadata(), encoder.object(fields(
-                 field("x", VariantEncoder.int8(9))))),
+                 field("x", VariantEncoder.float64(9.0))))),
              variant(bytes(0x02), encoder.object(fields(
                  field("x", VariantEncoder.int32(10))))),
              null);
@@ -1666,7 +1685,7 @@ public class VariantUtilsTest extends CudfTestBase {
              variant(encoder.metadata(), encoder.object(fields(
                  field("x", VariantEncoder.int32(7))))),
              variant(encoder.metadata(), encoder.object(fields(
-                 field("x", VariantEncoder.int8(8))))),
+                 field("x", VariantEncoder.float64(8.0))))),
              variant(encoder.metadata(), encoder.object(fields(
                  field("x", VariantEncoder.nullValue())))),
              null,
@@ -1677,7 +1696,7 @@ public class VariantUtilsTest extends CudfTestBase {
          VariantOperationResult fused =
              VariantUtils.extractVariantFieldWithStatus(views.get(1), "x", DType.INT32);
          ColumnVector expectedRaw = ColumnVector.fromLists(BINARY_TYPE,
-             VariantEncoder.int32(7), VariantEncoder.int8(8), VariantEncoder.nullValue(),
+             VariantEncoder.int32(7), VariantEncoder.float64(8.0), VariantEncoder.nullValue(),
              null, null);
          ColumnVector expectedValues = ColumnVector.fromBoxedInts(7, null, null, null, null);
          ColumnVector expectedRawStatus = ColumnVector.fromUnsignedBytes(

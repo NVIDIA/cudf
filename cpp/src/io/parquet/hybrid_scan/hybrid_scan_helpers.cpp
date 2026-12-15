@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -329,6 +330,14 @@ aggregate_reader_metadata::select_payload_columns(
     return select_columns({}, {}, selection_options);
   }
 
+  // Pandas index columns are read with the filter columns
+  auto filter_names = filter_column_names;
+  auto options      = selection_options;
+  if (filter_names.has_value() and options.include_index) {
+    std::ranges::move(get_pandas_index_names(), std::back_inserter(*filter_names));
+    options.include_index = false;
+  }
+
   std::vector<std::string> valid_payload_columns;
 
   // Helper lambda to construct a set of normalized column names for O(1) lookup
@@ -343,22 +352,22 @@ aggregate_reader_metadata::select_payload_columns(
   if (payload_column_names.has_value()) {
     valid_payload_columns = *payload_column_names;
     // Remove filter columns from the provided payload column names
-    if (filter_column_names.has_value() and not filter_column_names->empty()) {
+    if (filter_names.has_value() and not filter_names->empty()) {
       auto const filter_columns_set =
-        construct_filter_columns_set(*filter_column_names, selection_options.case_sensitive_names);
+        construct_filter_columns_set(*filter_names, options.case_sensitive_names);
       // Remove a payload column name if it is also present in the hash set
       auto const filtered = std::ranges::remove_if(
         valid_payload_columns, [&](auto const& col) { return filter_columns_set.count(col) > 0; });
       valid_payload_columns.erase(filtered.begin(), filtered.end());
     }
     // Call the base `select_columns()` method with valid payload columns
-    return select_columns(valid_payload_columns, {}, selection_options);
+    return select_columns(valid_payload_columns, {}, options);
   }
 
   // Else if only filter columns are specified, select all columns that do not appear in the
   // filter expression
   auto const filter_columns_set =
-    construct_filter_columns_set(*filter_column_names, selection_options.case_sensitive_names);
+    construct_filter_columns_set(*filter_names, options.case_sensitive_names);
 
   std::function<void(std::string, int)> add_column_path = [&](std::string path_till_now,
                                                               int schema_idx) {
@@ -368,14 +377,14 @@ aggregate_reader_metadata::select_payload_columns(
     if (filter_columns_set.count(curr_path) == 0) { valid_payload_columns.push_back(curr_path); }
   };
 
-  if (not filter_column_names->empty()) {
+  if (not filter_names->empty()) {
     auto const& root = get_schema(0);
     for (auto const& child_idx : root.children_idx) {
       add_column_path("", child_idx);
     }
   }
 
-  return select_columns(valid_payload_columns, {}, selection_options);
+  return select_columns(valid_payload_columns, {}, options);
 }
 
 std::vector<std::vector<cudf::size_type>>

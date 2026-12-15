@@ -64,7 +64,7 @@ if [[ ${PANDAS_TESTS_BRANCH} == pr ]]; then
     # Nightly tests exercise the default allocator for larger-than-memory workloads.
     export CUDF_PANDAS_RMM_MODE=async
     # Exercise higher concurrency on the PR test runners.
-    pytest_workers=12
+    pytest_workers=10
 fi
 
 rapids-logger "Running pytest with ${pytest_workers} workers on $(nproc) available logical CPUs"

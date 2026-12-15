@@ -47,7 +47,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <functional>
@@ -5590,8 +5589,8 @@ TEST_F(ParquetReaderTest, DeltaSkipRowsWithNulls)
 
     // The delta writer needs representative input shapes: a full table, a single row, a slice
     // just past a validity word, and a slice from multiple source pages.
-    if (std::getenv("CUDF_PARQUET_AB_BASELINE") == nullptr && p != std::pair{0, num_rows} &&
-        p != std::pair{0, 1} && p != std::pair{1, 33} && p != std::pair{3'000, 5'000}) {
+    if (p != std::pair{0, num_rows} && p != std::pair{0, 1} && p != std::pair{1, 33} &&
+        p != std::pair{3'000, 5'000}) {
       continue;
     }
     std::vector<char> out_buffer;

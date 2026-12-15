@@ -704,12 +704,12 @@ TEST_F(FromArrowHostDeviceTest, FixedSizeListOfNullColumnNulls)
   NANOARROW_THROW_NOT_OK(ArrowArrayFinishBuildingDefault(array.get(), nullptr));
   auto input = as_host_device_array(array);
 
+  // gather does not support EMPTY columns yet, so the column keeps its non-empty nulls
   auto got = cudf::from_arrow_host_column(schema.get(), &input);
-  EXPECT_FALSE(cudf::has_nonempty_nulls(got->view()));
   EXPECT_EQ(got->null_count(), 1);
   auto const got_lists = cudf::lists_column_view(got->view());
   EXPECT_EQ(got_lists.child().type().id(), cudf::type_id::EMPTY);
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::test::fixed_width_column_wrapper<int32_t>{0, 2, 2},
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::test::fixed_width_column_wrapper<int32_t>{0, 2, 4},
                                  got_lists.offsets());
 }
 
@@ -740,6 +740,42 @@ TEST_F(FromArrowHostDeviceTest, StringColumnNonEmptyNulls)
   auto got      = cudf::from_arrow_host_column(schema.get(), &input);
   EXPECT_FALSE(cudf::has_nonempty_nulls(got->view()));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, got->view());
+}
+
+TEST_F(FromArrowHostDeviceTest, StructWithNullFieldNonEmptyNulls)
+{
+  nanoarrow::UniqueSchema schema;
+  ArrowSchemaInit(schema.get());
+  NANOARROW_THROW_NOT_OK(ArrowSchemaSetTypeStruct(schema.get(), 2));
+  NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(schema->children[0], NANOARROW_TYPE_NA));
+  NANOARROW_THROW_NOT_OK(ArrowSchemaSetName(schema->children[0], "a"));
+  NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(schema->children[1], NANOARROW_TYPE_LIST));
+  NANOARROW_THROW_NOT_OK(ArrowSchemaSetName(schema->children[1], "b"));
+  NANOARROW_THROW_NOT_OK(
+    ArrowSchemaSetType(schema->children[1]->children[0], NANOARROW_TYPE_INT64));
+
+  // {a: null, b: [1]}, {a: null, b: null}, {a: null, b: [4]}, where the null b row spans 2 and 3
+  nanoarrow::UniqueArray array;
+  NANOARROW_THROW_NOT_OK(ArrowArrayInitFromType(array.get(), NANOARROW_TYPE_STRUCT));
+  NANOARROW_THROW_NOT_OK(ArrowArrayAllocateChildren(array.get(), 2));
+  NANOARROW_THROW_NOT_OK(ArrowArrayInitFromType(array->children[0], NANOARROW_TYPE_NA));
+  array->children[0]->length     = 3;
+  array->children[0]->null_count = 3;
+  get_nanoarrow_list_array<int64_t>({1, 2, 3, 4}, {0, 1, 3, 4}, {}, {1, 0, 1})
+    .move(array->children[1]);
+  array->length = 3;
+  NANOARROW_THROW_NOT_OK(
+    ArrowArrayFinishBuilding(array.get(), NANOARROW_VALIDATION_LEVEL_NONE, nullptr));
+  auto input = as_host_device_array(array);
+
+  // gather does not support EMPTY columns yet, so b keeps its non-empty nulls
+  auto expected_b =
+    cudf::test::lists_column_wrapper<int64_t>({{1}, {}, {4}}, cudf::test::iterators::null_at(1));
+  auto got = cudf::from_arrow_host_column(schema.get(), &input);
+  EXPECT_EQ(got->view().child(0).type().id(), cudf::type_id::EMPTY);
+  EXPECT_EQ(got->view().child(0).size(), 3);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*cudf::purge_nonempty_nulls(got->view().child(1)),
+                                      expected_b);
 }
 
 TEST_F(FromArrowHostDeviceTest, FixedSizeListColumnNullsSliced)

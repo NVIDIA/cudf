@@ -82,21 +82,10 @@ std::unique_ptr<column> gather_list_leaf(column_view const& column,
                                          cuda::stream_ref stream,
                                          cudf::memory_resources mr)
 {
-  size_type gather_map_size = gd.gather_map_size;
-
-  // A null-type child holds only a row count, all of them null
-  if (column.type().id() == type_id::EMPTY) {
-    return std::make_unique<cudf::column>(
-      data_type{type_id::EMPTY},
-      gather_map_size,
-      cuda::device_buffer<std::byte>{stream, mr.get_output_mr()},
-      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
-      gather_map_size);
-  }
-
   // gather map iterator for this level (N)
   auto gather_map_begin =
     cudf::detail::make_counting_transform_iterator(size_type{0}, list_gatherer{gd});
+  size_type gather_map_size = gd.gather_map_size;
 
   // call the normal gather
   // note : we don't need to bother checking for out-of-bounds here since

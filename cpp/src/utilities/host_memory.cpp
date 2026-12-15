@@ -29,7 +29,6 @@
 #include <new>
 #include <optional>
 #include <shared_mutex>
-#include <tuple>
 #include <unordered_set>
 
 namespace cudf {
@@ -182,7 +181,15 @@ class pinned_pool_with_fallback_memory_resource {
     auto const stream = cudf::get_default_stream();
     if (deallocate_impl(stream, ptr, bytes, alignment)) {
       // Cannot throw from a noexcept deallocator; wait for stream-ordered pool release to finish.
-      std::ignore = cudaStreamSynchronize(stream.get());
+      auto const err = cudaStreamSynchronize(stream.get());
+      if (err != cudaSuccess) {
+        try {
+          CUDF_LOG_ERROR("cudaStreamSynchronize failed in deallocate_sync: %s (%s)",
+                         cudaGetErrorName(err),
+                         cudaGetErrorString(err));
+        } catch (...) {
+        }
+      }
     }
   }
 

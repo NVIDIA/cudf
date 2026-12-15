@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -234,6 +235,25 @@ TEST_F(PinnedMemoryTest, HostDeviceVectorMemoryResources)
 
 TEST_F(PinnedMemoryTest, AllocateSyncSynchronizesRecycledBlock)
 {
+  // make_default_pinned_mr bypasses the pool entirely when the computed
+  // max_size is zero; mirror that check so a disabled pool skips explicitly
+  // instead of silently passing without exercising block recycling. When
+  // LIBCUDF_PINNED_POOL_SIZE is unset, the configured or device-memory
+  // default initial size is nonzero in any environment that runs this test.
+  auto const pinned_pool_enabled = []() -> bool {
+    auto const initial_size = []() -> std::size_t {
+      if (auto const env_val = std::getenv("LIBCUDF_PINNED_POOL_SIZE"); env_val != nullptr) {
+        return std::atol(env_val);
+      }
+      return 1;
+    }();
+    if (auto const env_val = std::getenv("LIBCUDF_PINNED_POOL_MAX_SIZE"); env_val != nullptr) {
+      return std::atol(env_val) != 0;
+    }
+    return initial_size != 0;
+  }();
+  if (!pinned_pool_enabled) { GTEST_SKIP() << "Pinned memory pool is disabled"; }
+
   auto mr           = cudf::get_pinned_memory_resource();
   auto const stream = cudf::get_default_stream();
 
@@ -324,6 +344,9 @@ TEST_F(PinnedMemoryTest, AllocateSyncSynchronizesRecycledBlock)
     void* const h2 = mr.allocate_sync(size, rmm::CUDA_ALLOCATION_ALIGNMENT);
     allocation_guard h2_guard{mr, stream, h2, size, true};
     ASSERT_NE(h2, nullptr);
+    ASSERT_EQ(h2, h1)
+      << "Expected allocate_sync to recycle the block released on the same stream (iteration " << i
+      << ")";
 
     // Overwrite the recycled block from the CPU with no manual stream sync.
     std::memset(static_cast<uint8_t*>(h2) + (size - 4096), repl_byte, 4096);

@@ -1,6 +1,6 @@
 # =============================================================================
 # cmake-format: off
-# SPDX-FileCopyrightText: Copyright (c) 2018-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2018-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # cmake-format: on
 # =============================================================================
@@ -33,6 +33,20 @@ if(NOT rapids-cmake-version)
 endif()
 if(NOT rapids-cmake-branch)
   set(rapids-cmake-branch "${RAPIDS_BRANCH}")
+endif()
+# CI hashes the manifest in this checkout, so its default builds must use the same source. Honor
+# explicit source and revision selections when a caller supplies them.
+if(NOT "$ENV{CUDF_CI_RAPIDS_CMAKE_SOURCE_DIR}" STREQUAL ""
+   AND NOT DEFINED FETCHCONTENT_SOURCE_DIR_RAPIDS-CMAKE
+   AND rapids-cmake-branch STREQUAL RAPIDS_BRANCH
+   AND NOT
+       (rapids-cmake-repo
+        OR rapids-cmake-url
+        OR rapids-cmake-sha
+        OR rapids-cmake-tag
+        OR rapids-cmake-fetch-via-git)
+)
+  set(FETCHCONTENT_SOURCE_DIR_RAPIDS-CMAKE "$ENV{CUDF_CI_RAPIDS_CMAKE_SOURCE_DIR}")
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/RAPIDS.cmake")
 

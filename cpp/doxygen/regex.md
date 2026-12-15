@@ -34,6 +34,8 @@ With `EXT_NEWLINE`, a carriage-return/line-feed pair (`\r\n`) is treated as a si
 
 Repeating a group that can match an empty string with an unbounded quantifier (`*`, `+`, or `{n,}`), such as `(a⎮)+` or `(a*)*`, is not supported and throws an exception when the regex program is created. Bounded repeats such as `(a⎮){2}` or `(a*)?` are supported.
 
+A regex pattern may compile to at most 32,767 instructions. A larger pattern, such as one with many nested counted quantifiers like `(?:.{999}){40}`, throws an exception when the regex program is created.
+
 ## Features Supported
 
 ### Characters

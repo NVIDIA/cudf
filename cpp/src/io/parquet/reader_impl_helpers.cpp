@@ -785,7 +785,7 @@ void metadata::setup_page_index(std::span<uint8_t const> page_index_bytes, int64
     constexpr std::size_t parallel_threshold = 256;
     auto const total_column_chunks           = all_column_chunks.size();
     if (total_column_chunks >= parallel_threshold) {
-      // Dynamically calculate number of tasks based the number or row groups and columns
+      // Dynamically calculate number of tasks based on the number or row groups and columns
       constexpr std::size_t min_tasks = 4;
       constexpr std::size_t max_tasks = 32;
       auto const ratio = static_cast<double>(total_column_chunks) / parallel_threshold;

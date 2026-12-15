@@ -72,18 +72,6 @@ class FixedSizeRolling(IR):
         return Select.do_evaluate(exprs, should_broadcast, df, context=context)
 
 
-@lower_ir_node.register(FixedSizeRolling)
-def _(
-    ir: FixedSizeRolling, rec: LowerIRTransformer
-) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
-    """Lower fixed-size rolling expressions for streaming execution."""
-    (child,) = ir.children
-    child, partition_info = rec(child)
-    new_node = ir.reconstruct([child])
-    partition_info[new_node] = PartitionInfo(count=partition_info[child].count)
-    return new_node, partition_info
-
-
 @lower_ir_node.register(Rolling)
 def _(
     ir: Rolling, rec: LowerIRTransformer

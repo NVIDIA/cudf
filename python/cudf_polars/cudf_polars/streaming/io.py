@@ -498,7 +498,7 @@ class ScanTask(IR):
         return (
             type(self),
             tuple(self.schema.items()),
-            self.base_scan.get_hashable(),
+            self.base_scan,
             tuple(self.paths),
             self.split_index,
             self.total_splits,
@@ -590,7 +590,7 @@ class ParquetScanTask(ScanTask):
         return (
             type(self),
             tuple(self.schema.items()),
-            self.base_scan.get_hashable(),
+            self.base_scan,
             tuple(self.paths),
             self.split_index,
             self.total_splits,
@@ -910,9 +910,8 @@ def _(
     # This forces downstream global operators to insert the required reduction
     # instead of evaluating chunkwise.
     #
-    # TODO: Remove this workaround once dynamic planning is mandatory. Under
-    # dynamic planning the runtime adapts to the real chunk count, so this
-    # lowering estimate no longer gates correctness.
+    # TODO: Remove this placeholder after the remaining count-dependent
+    # expression lowering and fanout decisions use runtime metadata.
     return ir, {ir: PartitionInfo(count=2)}
 
 
@@ -990,7 +989,7 @@ class StreamingScan(IR):
     def get_hashable(self) -> Hashable:
         """Hashable representation of the node."""
         # We don't need to include base_scan / schema, since it's in all the scan tasks.
-        return (type(self), *tuple(task.get_hashable() for task in self.tasks))
+        return (type(self), *self.tasks)
 
     @classmethod
     def do_evaluate(

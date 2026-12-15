@@ -10,9 +10,13 @@
 #include <cudf/utilities/error.hpp>
 
 #include <nanoarrow/nanoarrow.h>
+#include <nanoarrow/nanoarrow.hpp>
+#include <nanoarrow/nanoarrow_device.h>
 
 #include <limits>
 #include <stdexcept>
+#include <string>
+#include <utility>
 
 namespace cudf {
 namespace detail {
@@ -204,6 +208,24 @@ size_type checked_row_count(int64_t num_rows, bool requires_offsets_child)
                "Number of rows exceeds cuDF's maximum supported row count (cudf::size_type).",
                std::overflow_error);
   return static_cast<size_type>(num_rows);
+}
+
+unique_device_array_t create_device_array(nanoarrow::UniqueArray&& out)
+{
+  ArrowError error;
+  if (ArrowArrayFinishBuildingDefault(out.get(), &error) != NANOARROW_OK) {
+    CUDF_FAIL(std::string{"Failed to build the Arrow array: "} + error.message);
+  }
+
+  unique_device_array_t result(new ArrowDeviceArray{}, [](ArrowDeviceArray* arr) {
+    if (arr->array.release != nullptr) { ArrowArrayRelease(&arr->array); }
+    delete arr;
+  });
+  result->device_id   = -1;
+  result->device_type = ARROW_DEVICE_CPU;
+  result->sync_event  = nullptr;
+  ArrowArrayMove(out.get(), &result->array);
+  return result;
 }
 
 }  // namespace detail

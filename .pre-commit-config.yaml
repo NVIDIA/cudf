@@ -33,6 +33,13 @@ repos:
             ^python/cudf/cudf/tests/data/vocab.txt
           )
       - id: check-xml
+      - id: check-json
+        files: ^cpp/.*[.]json$
+        exclude: ^cpp/examples/nested_types/example[.]json$
+      - id: pretty-format-json
+        files: ^cpp/.*[.]json$
+        exclude: ^cpp/examples/nested_types/example[.]json$
+        args: ["--autofix", "--indent=2", "--no-sort-keys"]
   - repo: https://github.com/MarcoGorelli/cython-lint
     rev: v0.21.1
     hooks:
@@ -55,8 +62,6 @@ repos:
         args: ["--config-file=pyproject.toml",
                "python/cudf/cudf",
                "python/pylibcudf/pylibcudf",
-               "python/custreamz/custreamz",
-               "python/cudf_kafka/cudf_kafka",
                "python/cudf_polars/cudf_polars",
                "python/cudf_polars/tests",
                "python/dask_cudf/dask_cudf"]
@@ -395,7 +400,7 @@ repos:
         exclude: |
           (?x)
             ^docs/cudf/source/|
-            ^python/(cudf|cudf_kafka|cudf_polars|libcudf|pylibcudf)/README[.]md$
+            ^python/(cudf|cudf_polars|libcudf|pylibcudf)/README[.]md$
         args:
           [
             "--offline",

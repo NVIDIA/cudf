@@ -83,7 +83,6 @@ def engine(spmd_engine_factory) -> SPMDEngine:
 
 def make_config(
     *,
-    dynamic_planning: bool = True,
     join_filter_pushdown: bool = True,
     quent_context: QuentConfig | None = None,
 ) -> ConfigOptions:
@@ -91,8 +90,6 @@ def make_config(
         "join_filter_pushdown": {} if join_filter_pushdown else None,
         "quent_context": quent_context,
     }
-    if not dynamic_planning:
-        executor_options["dynamic_planning"] = None
     return ConfigOptions.from_polars_engine(
         pl.GPUEngine(
             executor="streaming",
@@ -187,12 +184,12 @@ def test_simple_prefilter_filters_large_side(
     assert_gpu_result_equal(simple_query, engine=engine, check_row_order=False)
 
 
-def test_filter_pushdown_is_independent_of_dynamic_planning(
+def test_filter_pushdown_records_decision(
     simple_query: pl.LazyFrame,
     engine: SPMDEngine,
 ) -> None:
     root = translate_query(simple_query, engine)
-    config = make_config(dynamic_planning=False, quent_context=QuentConfig())
+    config = make_config(quent_context=QuentConfig())
     plan_metadata = PlanMetadata()
 
     optimized = optimize_join_filter_pushdown(
@@ -214,9 +211,7 @@ def test_filter_pushdown_is_independent_of_dynamic_planning(
     (details,) = lowering.plan_metadata.operator_details(lowering.optimized)
     assert isinstance(details, JoinFilterPushdownDecision)
     assert details.decision.reason == "applied"
-    assert not any(
-        isinstance(node, JoinWithPrefilter) for node in traversal([lowering.lowered])
-    )
+    assert isinstance(lowering.lowered, JoinWithPrefilter)
 
 
 def test_adjacent_filter_hint_is_recorded_on_lowered_join(

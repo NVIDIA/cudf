@@ -15,10 +15,11 @@ from cudf_streaming.table_chunk import (
     make_table_chunks_available_or_wait,
 )
 
-from cudf_polars.containers import DataFrame, DataType
+from cudf_polars.containers import Column, DataFrame, DataType
 from cudf_polars.dsl.expr import Col, NamedExpr
 from cudf_polars.dsl.ir import Empty, Sort
 from cudf_polars.dsl.utils.naming import names_to_indices, unique_names
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
 from cudf_polars.streaming.actor_graph.utils import (
     chunk_to_frame,
@@ -26,6 +27,7 @@ from cudf_polars.streaming.actor_graph.utils import (
     empty_table_chunk,
 )
 from cudf_polars.utils.cuda_stream import stream_ordered_after
+from cudf_polars.utils.dtypes import make_empty_column
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -173,12 +175,26 @@ def select_local_split_candidates(
     df = df.select(by)
     name_gen = unique_names(df.column_names)
     part_id_dtype = DataType(pl.UInt32())
-    # No candidates from an empty chunk: gathering at row 0 would be out of bounds.
-    candidates = (
-        [i * df.num_rows // num_partitions for i in range(num_partitions)]
-        if df.num_rows > 0
-        else []
-    )
+    if df.num_rows == 0:
+        # Return empty DataFrame with the correct column names and dtypes
+        return DataFrame(
+            [
+                *df.columns,
+                Column(
+                    make_empty_column(part_id_dtype, df.stream),
+                    dtype=part_id_dtype,
+                    name=next(name_gen),
+                ),
+                Column(
+                    make_empty_column(part_id_dtype, df.stream),
+                    dtype=part_id_dtype,
+                    name=next(name_gen),
+                ),
+            ],
+            stream=df.stream,
+        )
+
+    candidates = [i * df.num_rows // num_partitions for i in range(num_partitions)]
     row_id = plc.Column.from_iterable_of_py(
         candidates, part_id_dtype.plc_type, stream=df.stream
     )
@@ -517,7 +533,14 @@ async def compute_sort_boundaries(
             exclusive_view=True,
             br=context.br(),
         )
-        async with AllGatherManager(context, comm, allgather_id) as allgather:
+        async with AllGatherManager(
+            context,
+            comm,
+            allgather_id,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.BOUNDARIES_ALLGATHER
+            ),
+        ) as allgather:
             with allgather.inserting() as inserter:
                 await inserter.insert(comm.rank, chunk)
             concat_table = await allgather.extract_concatenated(
@@ -573,7 +596,13 @@ async def insert_chunk_with_sort_splits(
     # The chunk's data moves into shuffler-owned packed buffers,
     # nothing lasting is added.
     available_chunk, _ = await make_table_chunks_available_or_wait(
-        context, chunk, reserve_extra=0, net_memory_delta=0
+        context,
+        chunk,
+        reserve_extra=0,
+        net_memory_delta=0,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.SHUFFLE_INPUT
+        ),
     )
     tbl = available_chunk.table_view()
     sort_cols_tbl = plc.Table([tbl.columns()[i] for i in by_indices])

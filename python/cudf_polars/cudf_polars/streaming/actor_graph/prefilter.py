@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from cudf_streaming.bloom_filter import BloomFilterChunk
     from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
 
@@ -149,12 +150,19 @@ async def project_key_chunk(
     context: Context,
     chunk: AvailableTableChunk,
     indices: Iterable[int],
+    *,
+    reservation_context: ReservationContext | None,
 ) -> AvailableTableChunk:
     """Copy selected columns into an owning key chunk."""
     columns = tuple(chunk.table_view().columns()[index] for index in indices)
     bytes = sum(column.device_buffer_size() for column in columns)
     with opaque_memory_usage(
-        await reserve_memory(context, size=bytes, net_memory_delta=0)
+        await reserve_memory(
+            context,
+            size=bytes,
+            net_memory_delta=0,
+            reservation_context=reservation_context,
+        )
     ):
         table = plc.Table(columns).copy(stream=chunk.stream, mr=context.br().device_mr)
     return TableChunk.from_pylibcudf_table(
@@ -171,6 +179,9 @@ async def buffer_and_project_keys(
     ch_keys: Channel[TableChunk],
     ch_replay: Channel[TableChunk],
     indices: Iterable[int],
+    *,
+    reservation_context: ReservationContext | None,
+    channel_reservation_context: ReservationContext | None,
 ) -> None:
     """
     Project owning key chunks while spill-buffering an input for replay.
@@ -178,8 +189,7 @@ async def buffer_and_project_keys(
     The key channel is produced in full before replay begins. Its consumer must
     therefore run concurrently with this coroutine.
     """
-    chunks = ChunkStore(context)
-    try:
+    with ChunkStore(context) as chunks:
         async with shutdown_channels_on_error(context, ch_in, ch_keys, ch_replay):
             metadata = await recv_metadata(ch_in, context)
             key_metadata = ChannelMetadata(
@@ -194,17 +204,25 @@ async def buffer_and_project_keys(
                 sequence_number = msg.sequence_number
                 chunk = await TableChunk.from_message(
                     msg, br=context.br()
-                ).make_available_or_wait(context, net_memory_delta=0)
-                key_chunk = await project_key_chunk(context, chunk, indices)
+                ).make_available_or_wait(
+                    context, net_memory_delta=0, reservation_context=reservation_context
+                )
+                key_chunk = await project_key_chunk(
+                    context, chunk, indices, reservation_context=reservation_context
+                )
                 chunks.insert(Message(sequence_number, chunk))
-                await ch_keys.send(context, Message(sequence_number, key_chunk))
+                await ch_keys.send(
+                    context,
+                    Message(sequence_number, key_chunk),
+                    reservation_context=channel_reservation_context,
+                )
 
             await ch_keys.drain(context)
             for msg in chunks:
-                await ch_replay.send(context, msg)
+                await ch_replay.send(
+                    context, msg, reservation_context=channel_reservation_context
+                )
             await ch_replay.drain(context)
-    finally:
-        chunks.clear()
 
 
 async def count_rows_passthrough(
@@ -213,6 +231,8 @@ async def count_rows_passthrough(
     ch_out: Channel[TableChunk],
     prefilter_statistics: RuntimePrefilterStatistics,
     row_count_key: Literal["input_rows", "output_rows"],
+    *,
+    reservation_context: ReservationContext | None,
 ) -> None:
     """Forward a table-chunk channel while recording its row count."""
     async with shutdown_channels_on_error(context, ch_in, ch_out):
@@ -222,7 +242,11 @@ async def count_rows_passthrough(
         while (msg := await ch_in.recv(context)) is not None:
             chunk = TableChunk.from_message(msg, br=context.br())
             row_count += chunk.shape[0]
-            await ch_out.send(context, Message(msg.sequence_number, chunk))
+            await ch_out.send(
+                context,
+                Message(msg.sequence_number, chunk),
+                reservation_context=reservation_context,
+            )
         if row_count_key == "input_rows":
             prefilter_statistics.input_rows = row_count
         else:
@@ -255,10 +279,15 @@ class JoinPrefilterExecution(PrefilterExecution):
         context: Context,
         ch_left: Channel[TableChunk],
         ch_right: Channel[TableChunk],
+        *,
+        reservation_context: ReservationContext | None,
+        channel_reservation_context: ReservationContext | None,
     ) -> None:
         super().__init__(context)
         self.source_inputs = {"left": ch_left, "right": ch_right}
         self.join_inputs = dict(self.source_inputs)
+        self.reservation_context = reservation_context
+        self.channel_reservation_context = channel_reservation_context
         self.buffered_domains: set[JoinSide] = set()
 
     def buffer_domain(
@@ -279,6 +308,8 @@ class JoinPrefilterExecution(PrefilterExecution):
                 ch_keys,
                 ch_replay,
                 indices,
+                reservation_context=self.reservation_context,
+                channel_reservation_context=self.channel_reservation_context,
             )
         )
         self.channels.extend((ch_keys, ch_replay))
@@ -317,6 +348,9 @@ def add_bloom_prefilter(
     ch_filtered: Channel[TableChunk],
     collective_id: int,
     prefilter_statistics: RuntimePrefilterStatistics | None,
+    *,
+    reservation_context: ReservationContext | None,
+    channel_reservation_context: ReservationContext | None,
 ) -> None:
     """Add the channels and actors for an approximate Bloom prefilter."""
     bloom = BloomFilter(
@@ -333,6 +367,7 @@ def add_bloom_prefilter(
             ch_domain_keys,
             ch_filter,
             collective_id,
+            reservation_context=reservation_context,
         )
     )
     ch_apply_input = ch_target
@@ -349,6 +384,7 @@ def add_bloom_prefilter(
                 ch_counted_input,
                 prefilter_statistics,
                 "input_rows",
+                reservation_context=channel_reservation_context,
             )
         )
         execution.add_task(
@@ -358,6 +394,7 @@ def add_bloom_prefilter(
                 ch_filtered,
                 prefilter_statistics,
                 "output_rows",
+                reservation_context=channel_reservation_context,
             )
         )
         ch_apply_input = ch_counted_input
@@ -369,6 +406,7 @@ def add_bloom_prefilter(
             ch_apply_input,
             ch_apply_output,
             target_indices,
+            reservation_context=reservation_context,
         )
     )
 

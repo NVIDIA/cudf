@@ -16,6 +16,8 @@
 
 #include <cuda/stream>
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <span>
 #include <utility>
@@ -25,14 +27,6 @@
  * @file
  * @brief Multi-file variant of the experimental Hybrid Scan Parquet reader.
  */
-
-namespace cudf::io::parquet::hybrid_scan::detail {
-/**
- * @brief Internal experimental Parquet reader optimized for highly selective filters, called a
- *        Hybrid Scan operation.
- */
-class hybrid_scan_reader_impl;
-}  // namespace cudf::io::parquet::hybrid_scan::detail
 
 //! Using `byte_range_info` from cudf::io::text
 using cudf::io::text::byte_range_info;
@@ -62,10 +56,10 @@ class hybrid_scan_multifile {
    *
    * @throws std::invalid_argument if no sources are provided
    *
-   * @param footer_bytes Host span of Parquet file footer byte spans, one per source
+   * @param footer_bytes Span of Parquet file footer byte spans, one per source
    * @param options Parquet reader options
    */
-  explicit hybrid_scan_multifile(cudf::host_span<cudf::host_span<uint8_t const> const> footer_bytes,
+  explicit hybrid_scan_multifile(std::span<std::span<uint8_t const> const> footer_bytes,
                                  parquet_reader_options const& options);
 
   /**
@@ -91,16 +85,34 @@ class hybrid_scan_multifile {
                                  parquet_reader_options const& options);
 
   /**
+   * @brief Constructor that shares pre-parsed Parquet file metadata
+   *
+   * The reader shares the pre-parsed metadata instead of copying it, and validates and interprets
+   * it with the given options. See `hybrid_scan_metadata` for thread safety when setting up the
+   * page index after construction.
+   *
+   * @throws std::invalid_argument if `metadata` has no sources
+   *
+   * @param metadata Shared, pre-parsed Parquet file metadata of all sources to read
+   * @param options Parquet reader options
+   */
+  explicit hybrid_scan_multifile(hybrid_scan_metadata metadata,
+                                 parquet_reader_options const& options);
+
+  /**
    * @brief Destructor for the multi-file experimental Parquet reader
    */
   ~hybrid_scan_multifile();
 
   /**
-   * @brief Get parquet metadatas for all sources
+   * @brief Get the Parquet file metadata of all sources without copying it
    *
-   * @return Vector of parquet metadata, one per source
+   * The metadata contains the materialized page indexes once `setup_page_indexes()` has been
+   * called.
+   *
+   * @return Shared Parquet file metadata, one per source
    */
-  [[nodiscard]] std::vector<FileMetaData> parquet_metadatas() const;
+  [[nodiscard]] std::vector<std::shared_ptr<FileMetaData const>> parquet_metadatas() const;
 
   /**
    * @brief Get byte ranges of the page index for all sources
@@ -114,12 +126,12 @@ class hybrid_scan_multifile {
   /**
    * @brief Setup the per-source page index within each Parquet file metadata
    *
-   * @throws std::invalid_argument if any page index buffer or byte range in the metadata is invalid
+   * @throws std::invalid_argument if the number of byte spans differs from the number of sources or
+   * any page index buffer or byte range in the metadata is invalid
    *
-   * @param page_index_bytes Host span of Parquet page index buffer bytes, one per source
+   * @param page_index_bytes Span of Parquet page index buffer bytes, one per source
    */
-  void setup_page_indexes(
-    cudf::host_span<cudf::host_span<uint8_t const> const> page_index_bytes) const;
+  void setup_page_indexes(std::span<std::span<uint8_t const> const> page_index_bytes) const;
 
   /**
    * @brief Get all available per-source row group indices from the parquet files

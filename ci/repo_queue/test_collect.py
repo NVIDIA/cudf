@@ -4,7 +4,10 @@
 """Check pagination and sampling without GitHub access."""
 
 import json
+import os
 import unittest
+from copy import deepcopy
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -27,6 +30,18 @@ class CollectorTests(unittest.TestCase):
                 self.assertIn("--paginate", command)
                 self.assertIn("--slurp", command)
                 self.assertEqual(command[3], "GET")
+
+    def test_explicit_token_is_scoped_to_the_client(self):
+        with patch.dict(os.environ, {"GH_TOKEN": "default"}, clear=True):
+            with patch("collect.subprocess.run") as run:
+                run.return_value = SimpleNamespace(returncode=0, stdout="{}")
+                GitHub(token="search").get("search/issues")
+                self.assertEqual(
+                    run.call_args.kwargs["env"]["GH_TOKEN"], "search"
+                )
+                GitHub().get("rate_limit")
+                self.assertIsNone(run.call_args.kwargs["env"])
+                self.assertEqual(os.environ["GH_TOKEN"], "default")
 
     def test_api_failure_does_not_turn_into_empty_results(self):
         with patch("collect.subprocess.run") as run:
@@ -104,6 +119,51 @@ class CollectorTests(unittest.TestCase):
             ]
         )
         self.assertEqual(github.get.call_count, 2)
+
+    def test_incremental_trial_refetches_changed_expired_and_missing_prs(self):
+        def row(number):
+            return {
+                "number": number,
+                "node_id": str(number),
+                "updated_at": "2026-12-01T03:00:00Z",
+                "state": "open",
+                "draft": False,
+                "title": "Example",
+                "head": {"sha": "head"},
+                "base": {"ref": "main"},
+                "labels": [],
+                "requested_reviewers": [],
+                "requested_teams": [],
+            }
+
+        previous = {
+            n: {
+                "issue": row(n),
+                "pull_request": {**row(n), "mergeable": True},
+                "observed_at": "2026-12-01T04:00:00Z",
+            }
+            for n in range(1, 6)
+        }
+        previous[3]["observed_at"] = "2026-11-30T05:00:00Z"
+        previous[5]["pull_request"]["mergeable"] = False
+        inventory = [deepcopy(previous[n]["issue"]) for n in (1, 2, 3, 5)]
+        inventory[1]["requested_reviewers"].append({"login": "new-reviewer"})
+        github = Mock()
+        github.get.return_value = inventory
+        with patch(
+            "collect.collect_item", side_effect=lambda _, repo, n, **kw: n
+        ) as collect:
+            result = collect_pr_trial(
+                github,
+                "NVIDIA/cudf",
+                [4],
+                previous=previous,
+                now=datetime(2026, 12, 1, 5, tzinfo=timezone.utc),
+            )
+        self.assertEqual(result, [previous[1], 2, 3, 4, 5])
+        self.assertEqual(
+            {call.args[2] for call in collect.call_args_list}, {2, 3, 4, 5}
+        )
 
     def test_collector_includes_paginated_inline_replies(self):
         github = GitHub()

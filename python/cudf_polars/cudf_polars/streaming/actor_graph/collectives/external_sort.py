@@ -60,6 +60,7 @@ from rapidsmpf.streaming.core.memory_reserve_or_wait import reserve_memory
 from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars.dsl.utils.naming import names_to_indices
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.collectives.shuffle import ShuffleManager
 from cudf_polars.streaming.actor_graph.collectives.sort_utils import (
     append_row_sequence_column,
@@ -450,7 +451,14 @@ async def sort_partition(
         chunk = TableChunk.from_pylibcudf_table(
             table, stream, exclusive_view=True, br=context.br()
         )
-        await send_chunk(context, ch_out, chunk, partition_id, tracer=tracer)
+        await send_chunk(
+            context,
+            ch_out,
+            chunk,
+            partition_id,
+            tracer=tracer,
+            reservation_context=ir_context.channel_reservation_context(),
+        )
 
     sizes = [py_unpack_and_concat_cost([piece]) for piece in pieces]
     total = sum(sizes)
@@ -552,50 +560,48 @@ async def sort_partition(
 # when dynamic planning is disabled (with dynamic planning,
 # ``DynamicPlanningOptions.sample_byte_count`` is used). Boundaries only need to
 # be *consistent* across ranks for correctness; sample size affects balance.
-_BOUNDARY_SAMPLE_CHUNKS = 8
-
-
 async def _sample_chunks_for_boundaries(
     context: Context,
     comm: Communicator,
     ch_in: Channel[TableChunk],
-    num_partitions: int,
     metadata_in: ChannelMetadata,
     executor: StreamingExecutor,
     collective_ids: list[int],
+    *,
+    ir_context: IRExecutionContext,
 ) -> tuple[ChunkStore, int]:
     """
-    Sample an input prefix for range boundaries and the size estimate.
-
-    With dynamic planning the same sample also derives ``num_partitions``.
+    Sample an input prefix for range boundaries and the partition count.
 
     Unlike the previous ``ChunkStore``-based sort, the sample is the *only*
     input buffered before the shuffle starts; every later chunk is
     range-split and inserted into the (disk-spilling) Shuffler as it arrives.
     """
     target_partition_size = executor.target_partition_size
-    if executor.dynamic_planning is not None:
-        sample_byte_count = executor.dynamic_planning.sample_byte_count
-    else:
-        # Cap the sample at one target partition per sampled chunk.
-        sample_byte_count = _BOUNDARY_SAMPLE_CHUNKS * target_partition_size
-
+    reservation_context = ir_context.maybe_reservation_context(
+        ReservationSite.SAMPLE_STATISTICS
+    )
     sample = await _sample_chunks(
         context,
         ch_in,
-        sample_byte_count,
+        executor.dynamic_planning.sample_byte_count,
         metadata_in.local_count,
+        reservation_context=reservation_context,
+        channel_reservation_context=ir_context.channel_reservation_context(),
     )
 
-    if executor.dynamic_planning is not None:
-        size_estimate_id = collective_ids.pop()
-        if comm.nranks > 1 and not metadata_in.duplicated:
-            (global_size,) = await allgather_reduce(
-                context, comm, size_estimate_id, sample.total_size
-            )
-        else:
-            global_size = sample.total_size
-        num_partitions = max(1, math.ceil(global_size / target_partition_size))
+    size_estimate_id = collective_ids.pop()
+    if comm.nranks > 1 and not metadata_in.duplicated:
+        (global_size,) = await allgather_reduce(
+            context,
+            comm,
+            size_estimate_id,
+            sample.total_size,
+            reservation_context=reservation_context,
+        )
+    else:
+        global_size = sample.total_size
+    num_partitions = max(1, math.ceil(global_size / target_partition_size))
 
     return sample.local_sample.chunks, num_partitions
 
@@ -747,7 +753,6 @@ async def global_sort_external(
     ch_out: Channel[TableChunk],
     metadata_in: ChannelMetadata,
     by: list[str],
-    num_partitions: int,
     executor: StreamingExecutor,
     collective_ids: list[int],
     *,
@@ -770,10 +775,10 @@ async def global_sort_external(
         context,
         comm,
         ch_in,
-        num_partitions,
         metadata_in,
         executor,
         collective_ids,
+        ir_context=ir_context,
     )
 
     preparer = _ChunkPreparer(context, comm, ir, ir_context)
@@ -820,6 +825,9 @@ async def global_sort_external(
                     num_partitions,
                     collective_ids.pop(),
                     partition_assignment=PartitionAssignment.CONTIGUOUS,
+                    reservation_context=ir_context.maybe_reservation_context(
+                        ReservationSite.SHUFFLE_DATA
+                    ),
                 )
             )
 

@@ -68,11 +68,6 @@ def _fallback_inform(
             )
 
 
-def _dynamic_planning_on(config_options: ConfigOptions[StreamingExecutor]) -> bool:
-    """Check if dynamic planning is enabled."""
-    return config_options.executor.dynamic_planning is not None
-
-
 def _lower_ir_fallback(
     ir: IR,
     rec: LowerIRTransformer,
@@ -135,17 +130,18 @@ def _contains_over(exprs: Sequence[Expr]) -> bool:
 
 
 def _contains_unsupported_fill_strategy(exprs: Sequence[Expr]) -> bool:
-    for e in traversal(exprs):
-        if (
-            isinstance(e, UnaryFunction)
-            and e.name == "fill_null_with_strategy"
-            and e.options[0] not in ("zero", "one")
-        ):
-            return True
-    return False
+    """Return True if any expression contains a non-pointwise fill_null strategy."""
+    return any(
+        isinstance(e, UnaryFunction)
+        and e.name == "fill_null_with_strategy"
+        and not e.is_pointwise
+        for e in traversal(exprs)
+    )
 
 
-_INPUT_ORDER_WINDOW_OPS = frozenset({"cum_sum", "diff", "shift", "shift_and_fill"})
+_INPUT_ORDER_WINDOW_OPS = frozenset(
+    {"cum_max", "cum_sum", "diff", "shift", "shift_and_fill"}
+)
 
 
 def _contains_input_order_window_without_order_by(exprs: Sequence[Expr]) -> bool:

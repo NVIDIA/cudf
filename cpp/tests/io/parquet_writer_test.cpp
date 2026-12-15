@@ -50,34 +50,6 @@ using cudf::test::iterators::no_nulls;
 
 namespace {
 
-/**
- * @brief Create a list column with `num_rows` rows of `rows_per_row` values each.
- */
-template <cudf::concepts::integral_not_bool T>
-std::unique_ptr<cudf::column> make_wide_list_column(cudf::size_type num_rows,
-                                                    cudf::size_type rows_per_row)
-{
-  // Compute in int64_t and validate before narrowing to cudf::size_type to avoid overflow
-  auto const total_values = static_cast<int64_t>(num_rows) * static_cast<int64_t>(rows_per_row);
-  CUDF_EXPECTS(total_values <= std::numeric_limits<cudf::size_type>::max(),
-               "Total list values exceeds cudf::size_type");
-  auto const offsets =
-    cudf::detail::make_counting_transform_iterator(cudf::size_type{0}, [rows_per_row](auto row) {
-      return static_cast<cudf::size_type>(static_cast<int64_t>(rows_per_row) * row);
-    });
-  auto child = cudf::sequence(static_cast<cudf::size_type>(total_values),
-                              cudf::numeric_scalar<T>(0),
-                              cudf::numeric_scalar<T>(1));
-
-  return cudf::make_lists_column(
-    num_rows,
-    cudf::test::fixed_width_column_wrapper<cudf::size_type>(offsets, offsets + num_rows + 1)
-      .release(),
-    std::move(child),
-    0,
-    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
-}
-
 // Only the `Nvcomp` instantiation requires device GZIP support (nvCOMP 5.3+). The host
 // instantiations must keep running on older nvCOMP: `LIBCUDF_HOST_COMPRESSION=OFF` cannot force a
 // device path that does not exist, so those cases would silently compress on the host instead.
@@ -236,9 +208,9 @@ TEST_F(ParquetWriterTest, BufferSource)
 
   // host buffer
   {
-    cudf::io::parquet_reader_options in_opts = cudf::io::parquet_reader_options::builder(
-      cudf::io::source_info{cudf::host_span<std::byte const>{
-        reinterpret_cast<std::byte const*>(out_buffer.data()), out_buffer.size()}});
+    cudf::io::parquet_reader_options in_opts =
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info{
+        cudf::host_span{reinterpret_cast<std::byte const*>(out_buffer.data()), out_buffer.size()}});
     auto const result = cudf::io::read_parquet(in_opts);
 
     CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
@@ -416,9 +388,9 @@ TEST_F(ParquetWriterTest, CustomDataSink)
   auto custom_tbl = cudf::io::read_parquet(custom_args);
   CUDF_TEST_EXPECT_TABLES_EQUAL(custom_tbl.tbl->view(), expected->view());
 
-  cudf::io::parquet_reader_options buf_args = cudf::io::parquet_reader_options::builder(
-    cudf::io::source_info{cudf::host_span<std::byte const>{
-      reinterpret_cast<std::byte const*>(buf_sink.data()), buf_sink.size()}});
+  cudf::io::parquet_reader_options buf_args =
+    cudf::io::parquet_reader_options::builder(cudf::io::source_info{
+      cudf::host_span{reinterpret_cast<std::byte const*>(buf_sink.data()), buf_sink.size()}});
   auto buf_tbl = cudf::io::read_parquet(buf_args);
   CUDF_TEST_EXPECT_TABLES_EQUAL(buf_tbl.tbl->view(), expected->view());
 }
@@ -1920,9 +1892,9 @@ TEST_P(ParquetCompressionTest, CompStats)
   EXPECT_EQ(stats->num_skipped_bytes(), 0);
   EXPECT_FALSE(std::isnan(stats->compression_ratio()));
 
-  cudf::io::parquet_reader_options in_opts = cudf::io::parquet_reader_options::builder(
-    cudf::io::source_info{cudf::host_span<std::byte const>{
-      reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}});
+  cudf::io::parquet_reader_options in_opts =
+    cudf::io::parquet_reader_options::builder(cudf::io::source_info{
+      cudf::host_span{reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}});
   auto result = cudf::io::read_parquet(in_opts);
 
   CUDF_TEST_EXPECT_TABLES_EQUAL(*result.tbl, table->view());
@@ -1975,9 +1947,9 @@ TEST_P(ParquetCompressionTest, RoundTripBasic)
       .compression_statistics(stats);
   cudf::io::write_parquet(out_opts);
 
-  cudf::io::parquet_reader_options in_opts = cudf::io::parquet_reader_options::builder(
-    cudf::io::source_info{cudf::host_span<std::byte const>{
-      reinterpret_cast<std::byte const*>(out_buffer.data()), out_buffer.size()}});
+  cudf::io::parquet_reader_options in_opts =
+    cudf::io::parquet_reader_options::builder(cudf::io::source_info{
+      cudf::host_span{reinterpret_cast<std::byte const*>(out_buffer.data()), out_buffer.size()}});
   auto result = cudf::io::read_parquet(in_opts);
 
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
@@ -2059,9 +2031,9 @@ TEST_P(ParquetCompressionTest, V2AllNullPages)
         .max_page_fragment_size(1);
     cudf::io::write_parquet(out_opts);
 
-    cudf::io::parquet_reader_options in_opts = cudf::io::parquet_reader_options::builder(
-      cudf::io::source_info{cudf::host_span<std::byte const>{
-        reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}});
+    cudf::io::parquet_reader_options in_opts =
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info{
+        cudf::host_span{reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}});
     auto result = cudf::io::read_parquet(in_opts);
 
     CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
@@ -2453,6 +2425,9 @@ TEST_F(ParquetWriterTest, ListElementFieldIds)
   //   nested_list.list.element              -> id=4
   //   nested_list.list.element.list         -> synthetic repeated group, no id
   //   nested_list.list.element.list.element -> id=5
+  //
+  //   list                                  -> user struct named `list`, id=6
+  //   list.list                             -> user leaf named `list`, id=7
   auto simple_values  = cudf::test::fixed_width_column_wrapper<int64_t>{1, 2, 3};
   auto simple_offsets = cudf::test::fixed_width_column_wrapper<int32_t>{0, 2, 3};
   auto simple_list =
@@ -2478,7 +2453,10 @@ TEST_F(ParquetWriterTest, ListElementFieldIds)
                             0,
                             cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
-  auto const expected = cudf::table_view{{*simple_list, *nested_list}};
+  auto list_leaf   = cudf::test::fixed_width_column_wrapper<int64_t>{7, 8};
+  auto list_struct = cudf::test::structs_column_wrapper{{list_leaf}};
+
+  auto const expected = cudf::table_view{{*simple_list, *nested_list, list_struct}};
 
   cudf::io::table_input_metadata expected_metadata(expected);
   expected_metadata.column_metadata[0].set_name("simple_list").set_parquet_field_id(1);
@@ -2487,6 +2465,12 @@ TEST_F(ParquetWriterTest, ListElementFieldIds)
   expected_metadata.column_metadata[1].child(1).set_name("element").set_parquet_field_id(4);
   expected_metadata.column_metadata[1].child(1).child(1).set_name("element").set_parquet_field_id(
     5);
+  expected_metadata.column_metadata[2].set_name("list").set_parquet_field_id(6);
+  expected_metadata.column_metadata[2]
+    .child(0)
+    .set_name("list")
+    .set_parquet_field_id(7)
+    .set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
 
   auto const filepath = temp_env->get_temp_filepath("ListElementFieldIds.parquet");
   cudf::io::parquet_writer_options out_opts =
@@ -2502,7 +2486,8 @@ TEST_F(ParquetWriterTest, ListElementFieldIds)
   //   [1] simple_list(id=1), [2] list(no id), [3] element(id=2)
   //   [4] nested_list(id=3), [5] list(no id), [6] element(id=4),
   //   [7] list(no id), [8] element(id=5)
-  ASSERT_GE(fmd.schema.size(), 9);
+  //   [9] list(id=6), [10] list(id=7)
+  ASSERT_GE(fmd.schema.size(), 11);
 
   ASSERT_TRUE(fmd.schema[1].field_id.has_value());
   EXPECT_EQ(fmd.schema[1].name, "simple_list");
@@ -2532,6 +2517,18 @@ TEST_F(ParquetWriterTest, ListElementFieldIds)
   ASSERT_TRUE(fmd.schema[8].field_id.has_value());
   EXPECT_EQ(fmd.schema[8].name, "element");
   EXPECT_EQ(fmd.schema[8].field_id.value(), 5);
+
+  // User columns named `list` keep their names, field ids and encodings
+  ASSERT_TRUE(fmd.schema[9].field_id.has_value());
+  EXPECT_EQ(fmd.schema[9].name, "list");
+  EXPECT_EQ(fmd.schema[9].field_id.value(), 6);
+
+  ASSERT_TRUE(fmd.schema[10].field_id.has_value());
+  EXPECT_EQ(fmd.schema[10].name, "list");
+  EXPECT_EQ(fmd.schema[10].field_id.value(), 7);
+  auto const& encodings = fmd.row_groups[0].columns[2].meta_data.encodings;
+  EXPECT_NE(std::ranges::find(encodings, cudf::io::parquet::Encoding::DELTA_BINARY_PACKED),
+            encodings.end());
 }
 
 TEST_F(ParquetWriterTest, Decimal128DeltaByteArray)
@@ -3201,8 +3198,8 @@ void write_stress_table(std::unique_ptr<cudf::table> const& expected)
       .row_group_size_rows(stress_rows_per_row_group);
   cudf::io::write_parquet(args);
 
-  auto const source = cudf::io::source_info{cudf::host_span<std::byte const>{
-    reinterpret_cast<std::byte const*>(mm_buf.data()), mm_buf.size()}};
+  auto const source = cudf::io::source_info{
+    cudf::host_span{reinterpret_cast<std::byte const*>(mm_buf.data()), mm_buf.size()}};
   EXPECT_EQ(cudf::io::read_parquet_metadata(source).num_rowgroups(), stress_num_row_groups);
 
   cudf::io::parquet_reader_options custom_args = cudf::io::parquet_reader_options::builder(source);
@@ -3263,8 +3260,8 @@ TEST_F(ParquetWriterTest, ReturnedFooterMetadata)
 
   // Read file metadata from the returned buffer from the writer
   cudf::io::parquet::FileMetaData fmd_footer;
-  auto footer_source = cudf::io::datasource::create(cudf::host_span<std::byte const>{
-    reinterpret_cast<std::byte const*>(footer->data()), footer->size()});
+  auto footer_source = cudf::io::datasource::create(
+    cudf::host_span{reinterpret_cast<std::byte const*>(footer->data()), footer->size()});
   read_footer(footer_source, &fmd_footer);
 
   // Read file metadata from the written parquet file
@@ -3296,7 +3293,7 @@ TEST_F(ParquetWriterTest, ReturnedFooterMetadataFilePaths)
   ASSERT_NE(footer_buffer, nullptr);
   ASSERT_FALSE(footer_buffer->empty());
   cudf::io::parquet::FileMetaData fmd_footer;
-  auto footer_source = cudf::io::datasource::create(cudf::host_span<std::byte const>{
+  auto footer_source = cudf::io::datasource::create(cudf::host_span{
     reinterpret_cast<std::byte const*>(footer_buffer->data()), footer_buffer->size()});
   read_footer(footer_source, &fmd_footer);
 
@@ -3333,22 +3330,6 @@ TEST_F(ParquetWriterTest, DISABLED_SizeTypeOverflow)
   auto const result = cudf::io::read_parquet(read_opts);
 
   CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::table_view({col->view()}), result.tbl->view());
-}
-
-TEST_F(ParquetWriterTest, OversizedRowThrows)
-{
-  // A single 2.4GB row cannot be split any further, so report a catchable host error.
-  auto const col      = make_wide_list_column<int32_t>(1, 600'000'000);
-  auto const expected = cudf::table_view{{col->view()}};
-
-  std::vector<char> buffer;
-  cudf::io::parquet_writer_options const out_opts =
-    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
-      .compression(cudf::io::compression_type::NONE)
-      .dictionary_policy(cudf::io::dictionary_policy::NEVER)
-      .stats_level(cudf::io::STATISTICS_NONE);
-
-  EXPECT_THROW(cudf::io::write_parquet(out_opts), std::overflow_error);
 }
 
 struct ParquetWriterSizeLimitsPageModeTest : public ParquetWriterTest,

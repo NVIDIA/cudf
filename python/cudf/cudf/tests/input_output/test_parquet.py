@@ -5,6 +5,7 @@ import datetime
 import decimal
 import glob
 import hashlib
+import json
 import math
 import os
 import pathlib
@@ -318,14 +319,14 @@ def test_parquet_reader_index_col(tmp_path, index_col, columns):
 
     if index_col is None:
         # No index column
-        df.reset_index(drop=True, inplace=True)
+        df = df.reset_index(drop=True)
     elif index_col == "Nameless":
         # Index column but no name
-        df.set_index("a", inplace=True)
+        df = df.set_index("a")
         df.index.name = None
     else:
         # Index column as normal
-        df.set_index(index_col, inplace=True)
+        df = df.set_index(index_col)
 
     fname = tmp_path / "test_pq_reader_index_col.parquet"
 
@@ -352,7 +353,7 @@ def test_parquet_reader_pandas_metadata(tmp_path, columns, pandas_compat):
             "d": ["abc", "def", "xyz"],
         }
     )
-    df.set_index("b", inplace=True)
+    df = df.set_index("b")
 
     fname = tmp_path / "test_pq_reader_pandas_metadata.parquet"
     df.to_parquet(fname)
@@ -631,7 +632,7 @@ def test_parquet_reader_spark_decimals(datadir):
     assert_eq(expect, got)
 
 
-def test_parquet_reader_file_logical_type(datadir):
+def test_parquet_file_logical_type(datadir):
     # Written with arrow-rs (parquet 60.1.0), one column per way a FILE value
     # can appear: inline_only {inline, content_type}, external_whole {uri,
     # content_type, checksum}, external_prefix {uri, size}, external_range
@@ -772,6 +773,24 @@ def test_parquet_reader_file_logical_type(datadir):
     )
 
     assert_eq(cudf.DataFrame.from_arrow(expect), got)
+
+    # `inline` reads back as binary only if every group is written as FILE
+    buffer = BytesIO()
+    got.to_parquet(
+        buffer,
+        file_columns={
+            "inline_only",
+            "external_whole",
+            "external_prefix",
+            "external_range",
+            "inline_and_locator",
+            "repeated_file.list.element",
+            "file_list.list.element",
+            "nested.file",
+            "required_file",
+        },
+    )
+    assert_eq(cudf.read_parquet(buffer), got)
 
 
 @pytest.mark.parametrize(
@@ -1278,7 +1297,7 @@ def test_parquet_reader_list_large_multi_rowgroup(tmp_path):
     # group categories by document_id to create a list column
     expect = documents.groupby("document_id").agg({"category_id": ["collect"]})
     expect.columns = expect.columns.get_level_values(0)
-    expect.reset_index(inplace=True)
+    expect = expect.reset_index()
 
     # round trip the dataframe to/from parquet
     fname = tmp_path / "test_parquet_reader_list_large_multi_rowgroup.parquet"
@@ -1923,6 +1942,43 @@ def test_parquet_writer_int96_timestamps(tmp_path, pdf, gdf):
 
     # verify INT96 timestamps were converted back to the same data.
     assert_eq(expect, got, check_categorical=False, check_dtype=False)
+
+
+@pytest.mark.parametrize("store_schema", [False, True])
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [({}, True), ({"utc_timestamps": False}, False)],
+)
+def test_parquet_writer_chunked_utc_timestamps(
+    tmp_path, kwargs, expected, store_schema
+):
+    gdf = cudf.DataFrame(
+        {
+            "ts": cudf.Series([0, 1_000_000, None], dtype="datetime64[us]"),
+            "td": cudf.Series([0, 1_000_000, None], dtype="timedelta64[us]"),
+        }
+    )
+    fname = tmp_path / "gdf.parquet"
+
+    with ParquetWriter(fname, store_schema=store_schema, **kwargs) as writer:
+        writer.write_table(gdf)
+        writer.write_table(gdf)
+
+    schema = pq.ParquetFile(fname).schema
+    ts_type = json.loads(schema.column(0).logical_type.to_json())
+    td_type = json.loads(schema.column(1).logical_type.to_json())
+    assert ts_type["isAdjustedToUTC"] is expected
+    if store_schema:
+        # Durations are written as unannotated INT64 with the arrow schema
+        assert td_type["Type"] == "None"
+        arrow_tz = pq.read_schema(fname).field("ts").type.tz
+        assert arrow_tz == ("UTC" if expected else None)
+    else:
+        assert td_type["Type"] == "Time"
+        assert td_type["isAdjustedToUTC"] is expected
+    assert_eq(
+        cudf.read_parquet(fname), cudf.concat([gdf, gdf], ignore_index=True)
+    )
 
 
 def test_multifile_parquet_folder(tmp_path):
@@ -3225,13 +3281,24 @@ def test_parquet_writer_non_string_label_options():
     assert fmd.schema.column(2).physical_type == "FIXED_LEN_BYTE_ARRAY"
     assert fmd.schema.column(3).converted_type == "NONE"
 
+    # pyarrow cannot open FILE groups, so check that `inline` reads back as
+    # binary, which only happens in a FILE group
+    buffer = BytesIO()
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.DataFrame({0: [{"inline": "ab"}]}).to_parquet(
+            buffer, file_columns={0}
+        )
+    assert cudf.read_parquet(buffer)["0"].dtype == cudf.StructDtype(
+        {"inline": cudf.ListDtype("uint8")}
+    )
+
 
 def test_parquet_writer_nulls_pandas_read(tmp_path, pdf):
     pdf = pdf.copy()
     if "col_bool" in pdf.columns:
-        pdf.drop(columns="col_bool", inplace=True)
+        pdf = pdf.drop(columns="col_bool")
     if "col_category" in pdf.columns:
-        pdf.drop(columns="col_category", inplace=True)
+        pdf = pdf.drop(columns="col_category")
     gdf = cudf.from_pandas(pdf)
 
     num_rows = len(gdf)
@@ -4390,13 +4457,27 @@ def test_parquet_writer_roundtrip_with_arrow_schema(index):
 
     # drop the index column for comparison: __index_level_0__
     if index:
-        got.drop(columns="__index_level_0__", inplace=True)
-        got2.drop(columns="__index_level_0__", inplace=True)
+        got = got.drop(columns="__index_level_0__")
+        got2 = got2.drop(columns="__index_level_0__")
 
     # Check results
     assert_eq(expected, got)
     assert_eq(expected, got2)
     assert_eq(expected, got3)
+
+
+def test_parquet_writer_binary_with_arrow_schema():
+    df = cudf.DataFrame(
+        {
+            "s": cudf.Series([1, 2], dtype="timedelta64[s]"),
+            "b": cudf.Series([[97], [98]], dtype=cudf.ListDtype("uint8")),
+        }
+    )
+    buffer = BytesIO()
+    df.to_parquet(buffer, store_schema=True, output_as_binary={"b"})
+
+    assert cudf.read_parquet(buffer)["s"].dtype == df["s"].dtype
+    assert pq.read_schema(buffer).field("b").type == pa.binary()
 
 
 def test_parquet_writer_int96_timestamps_and_arrow_schema():

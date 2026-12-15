@@ -27,6 +27,8 @@ from rapidsmpf.streaming.chunks.utils cimport py_deleter
 from rapidsmpf.streaming.core.context cimport Context
 from rapidsmpf.streaming.core.message cimport Message, cpp_Message
 
+from typing import Protocol
+
 from pylibcudf.interop import ColumnMetadata
 from rapidsmpf.memory.buffer import MemoryType as py_MemoryType
 from rapidsmpf.streaming.core.memory_reserve_or_wait import reserve_memory
@@ -210,6 +212,22 @@ cdef extern from * nogil:
     ) except +ex_handler
 
 
+class ArrowArrayExportable(Protocol):
+    """An object implementing ``__arrow_c_array__`` of the Arrow PyCapsule
+    interface, such as a ``pyarrow.RecordBatch``."""
+
+    def __arrow_c_array__(self, requested_schema=None):
+        ...
+
+
+class ArrowStreamExportable(Protocol):
+    """An object implementing ``__arrow_c_stream__`` of the Arrow PyCapsule
+    interface, such as a ``pyarrow.Table`` or a ``polars.DataFrame``."""
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        ...
+
+
 cdef class ArrowHostArray:
     """
     Arrow host data to pack into a TableChunk with :meth:`TableChunk.from_arrow`.
@@ -308,7 +326,8 @@ cdef class _ArrowHostData:
     cdef object _array
 
     def __arrow_c_array__(self, requested_schema=None):
-        # A requested schema is not applied, the consumer casts if needed
+        # Schema requests are best effort in the Arrow PyCapsule interface, so the
+        # data is exported as is
         if self._array is None:
             raise RuntimeError("The Arrow data has already been exported")
         result = (self._schema, self._array)

@@ -45,13 +45,13 @@ struct arrow_host_table {
    *
    * The stream is released. A stream without batches gives a table without rows.
    *
-   * @param stream The Arrow stream.
-   * @return The schema and the batch of @p stream.
+   * @param input The Arrow stream.
+   * @return The schema and the batch of @p input.
    *
-   * @throws std::invalid_argument If @p stream has more than one batch.
-   * @throws std::runtime_error If @p stream fails to produce its schema or a batch.
+   * @throws std::invalid_argument If @p input has more than one batch.
+   * @throws std::runtime_error If @p input fails to produce its schema or a batch.
    */
-  [[nodiscard]] static arrow_host_table from_stream(ArrowArrayStream* stream);
+  [[nodiscard]] static arrow_host_table from_stream(ArrowArrayStream* input);
 
   /**
    * @brief Import an Arrow schema and host array, taking ownership of both.
@@ -341,7 +341,8 @@ class table_chunk {
    * is copied with `cudf::to_arrow_host`. Packed data on disk is first read into host
    * memory allocated from @p reservation, which is released when this function returns.
    *
-   * The chunk is left unchanged.
+   * The chunk is left unchanged. It must not be modified, for example by another thread, during
+   * the call.
    *
    * @param metadata Names and other metadata of the columns, one entry per column, as for
    * `cudf::to_arrow_schema`.

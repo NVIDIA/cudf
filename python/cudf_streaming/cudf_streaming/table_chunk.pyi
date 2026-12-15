@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import Any, Protocol, overload
+from typing import Protocol, overload
 
 from pylibcudf.interop import ColumnMetadata
 from pylibcudf.table import Table
-from typing_extensions import TypeIs
+from typing_extensions import CapsuleType, TypeIs
 
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.buffer_resource import BufferResource
@@ -18,19 +18,19 @@ from rapidsmpf.streaming.core.context import Context
 from rapidsmpf.streaming.core.message import Message
 from rmm.pylibrmm.stream import Stream
 
-class _ArrowArrayExportable(Protocol):
+class ArrowArrayExportable(Protocol):
     def __arrow_c_array__(
-        self, requested_schema: Any | None = None
-    ) -> tuple[Any, Any]: ...
+        self, requested_schema: object | None = None
+    ) -> tuple[CapsuleType, CapsuleType]: ...
 
-class _ArrowStreamExportable(Protocol):
+class ArrowStreamExportable(Protocol):
     def __arrow_c_stream__(
-        self, requested_schema: Any | None = None
-    ) -> Any: ...
+        self, requested_schema: object | None = None
+    ) -> CapsuleType: ...
 
 class ArrowHostArray:
     def __init__(
-        self, obj: _ArrowArrayExportable | _ArrowStreamExportable
+        self, obj: ArrowArrayExportable | ArrowStreamExportable
     ) -> None: ...
 
 class TableChunk:
@@ -46,7 +46,7 @@ class TableChunk:
     def from_packed_data(pd: PackedData, br: BufferResource) -> TableChunk: ...
     @staticmethod
     def from_arrow(
-        obj: ArrowHostArray | _ArrowArrayExportable | _ArrowStreamExportable,
+        obj: ArrowHostArray | ArrowArrayExportable | ArrowStreamExportable,
         stream: Stream,
         *,
         reservation: MemoryReservation,
@@ -92,7 +92,7 @@ class TableChunk:
         *,
         column_metadata: list[ColumnMetadata | str],
         reservation: MemoryReservation,
-    ) -> _ArrowArrayExportable: ...
+    ) -> ArrowArrayExportable: ...
     def is_spillable(self) -> bool: ...
     def copy(self, reservation: MemoryReservation) -> TableChunk: ...
     def into_packed_data_cost(self) -> int: ...

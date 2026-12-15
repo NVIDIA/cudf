@@ -32,7 +32,7 @@ from rapidsmpf.streaming.core.spillable_messages import SpillableMessages
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from cudf_streaming.table_chunk import _ArrowArrayExportable
+    from cudf_streaming.table_chunk import ArrowArrayExportable
     from rapidsmpf.memory.memory_reservation import MemoryReservation
     from rapidsmpf.streaming.core.context import Context
     from rmm.pylibrmm.stream import Stream
@@ -839,7 +839,7 @@ def _to_arrow(
     context: Context,
     chunk: TableChunk,
     column_metadata: list[plc.interop.ColumnMetadata | str],
-) -> _ArrowArrayExportable:
+) -> ArrowArrayExportable:
     """Copy ``chunk`` to Arrow, reserving ``to_arrow_host_cost()`` of host memory."""
     res, _ = context.br().reserve(
         MemoryType.HOST, chunk.to_arrow_host_cost(), allow_overbooking=True

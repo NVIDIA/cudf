@@ -41,13 +41,17 @@ from cudf_streaming.partition_utils import (
     unpack_and_concat_cost,
 )
 from cudf_streaming.table_chunk import (
+    ArrowArrayExportable,
     ArrowHostArray,
+    ArrowStreamExportable,
     TableChunk,
     make_table_chunks_available_or_wait,
 )
 
 __all__ = [
+    "ArrowArrayExportable",
     "ArrowHostArray",
+    "ArrowStreamExportable",
     "BloomFilter",
     "CardinalityEstimate",
     "CardinalityEstimator",

@@ -134,17 +134,17 @@ arrow_host_table make_arrow_host_table(nanoarrow::UniqueSchema&& schema,
 
 }  // namespace
 
-arrow_host_table arrow_host_table::from_stream(ArrowArrayStream* stream)
+arrow_host_table arrow_host_table::from_stream(ArrowArrayStream* input)
 {
-  nanoarrow::UniqueArrayStream input{stream};
+  nanoarrow::UniqueArrayStream stream{input};
   nanoarrow::UniqueSchema schema;
   nanoarrow::UniqueArray array;
   ArrowError error{};
   auto const check = [&](ArrowErrorCode code) {
     if (code != NANOARROW_OK) { throw std::runtime_error(error.message); }
   };
-  check(ArrowArrayStreamGetSchema(input.get(), schema.get(), &error));
-  check(ArrowArrayStreamGetNext(input.get(), array.get(), &error));
+  check(ArrowArrayStreamGetSchema(stream.get(), schema.get(), &error));
+  check(ArrowArrayStreamGetNext(stream.get(), array.get(), &error));
   if (array->release == nullptr) {
     // A stream without batches is a table without rows
     check(ArrowArrayInitFromSchema(array.get(), schema.get(), &error));
@@ -152,7 +152,7 @@ arrow_host_table arrow_host_table::from_stream(ArrowArrayStream* stream)
     return make_arrow_host_table(std::move(schema), std::move(array));
   }
   nanoarrow::UniqueArray next;
-  check(ArrowArrayStreamGetNext(input.get(), next.get(), &error));
+  check(ArrowArrayStreamGetNext(stream.get(), next.get(), &error));
   RAPIDSMPF_EXPECTS(next->release == nullptr,
                     "The Arrow stream has more than one batch. Combine its chunks into one first.",
                     std::invalid_argument);

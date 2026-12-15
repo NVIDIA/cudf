@@ -38,8 +38,11 @@ impl CudfPolarsUiAnalyzer {
     ) -> AnalyzerResult<(quent_time::bin::BinnedSpanSec, UiResourceTimeline)> {
         let epoch = self.model.query_epoch(query_id)?;
         let config = request.config().try_into_binned_span(epoch)?;
-        let query_operator_ids = self.query_operator_ids(query_id)?;
         let query_view = self.model.query_view(query_id)?;
+        let query_operator_ids: HashSet<_> = query_view
+            .operators()
+            .map(|operator| operator.id())
+            .collect();
         let engine_id = query_view.engine()?.id();
         let query_worker_ids: HashSet<_> = query_view.workers().map(|worker| worker.id()).collect();
 
@@ -154,8 +157,14 @@ impl CudfPolarsUiAnalyzer {
             include_spills
                 && selected_resource_ids.contains(&spill.channel_id)
                 && spill
-                    .operator_ids(&self.actor_operator_ids)
-                    .selected(&query_operator_ids, &requested_operator_ids)
+                    .selected_operators(
+                        &self.actor_operator_ids,
+                        query_id,
+                        &query_worker_ids,
+                        &query_operator_ids,
+                        &requested_operator_ids,
+                    )
+                    .is_some()
         });
         let resource_type = resource_type(&resource_type_name);
         let occupancies = self.occupancies.iter().filter(|occupancy| {

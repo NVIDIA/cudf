@@ -31,6 +31,8 @@ class SpillEventIngestor:
         The Quent context, which provides access to the spill observer.
     worker_id
         The worker on which the spills happened.
+    query_id
+        The query during which the spills were recorded.
     channel_ids
         Mapping from ``(source, destination)`` memory type names to the
         worker's tier-to-tier data channels.
@@ -38,17 +40,19 @@ class SpillEventIngestor:
     Notes
     -----
     Spills of unattributed data, or spills triggered without a requester (e.g. a
-    periodic spill) recorded, but the owning or triggering Actor is not set.
+    periodic spill) are recorded, but the owning or triggering Actor is not set.
     """
 
     def __init__(
         self,
         context: quent_bindings.Context,
         worker_id: uuid.UUID,
+        query_id: uuid.UUID,
         channel_ids: Mapping[tuple[str, str], uuid.UUID],
     ) -> None:
         self.context = context
         self.worker_id = worker_id
+        self._query_id = query_id
         self._channel_ids = dict(channel_ids)
         self._dropped_event_count = 0
 
@@ -82,6 +86,7 @@ class SpillEventIngestor:
         self.context.spill_observer().handle(uuid.uuid4()).transferring_at(
             event.start_ns,
             worker=self.worker_id,
+            query=self._query_id,
             reason=event.reason.name.lower(),
             trigger=trigger,
             owner=owner,

@@ -23,7 +23,11 @@ impl CudfPolarsUiAnalyzer {
     ) -> AnalyzerResult<EntityListResponse> {
         let query_id = request.app_params.query_id;
         let epoch = self.model.query_epoch(query_id)?;
-        let query_operator_ids = self.query_operator_ids(query_id)?;
+        let query_view = self.model.query_view(query_id)?;
+        let query_operator_ids: HashSet<_> = query_view
+            .operators()
+            .map(|operator| operator.id())
+            .collect();
         let entry = request.entry;
         let requested_operator_ids: HashSet<_> =
             entry.application.operator_ids.into_iter().collect();
@@ -44,7 +48,7 @@ impl CudfPolarsUiAnalyzer {
                 total: 0,
             });
         }
-        let engine_id = self.model.query_view(query_id)?.engine()?.id();
+        let engine_id = query_view.engine()?.id();
         let scope = match entry.filter.scope.as_ref() {
             Some(EntityScope::Resource { resource_id }) => {
                 if !self.resources.contains_key(resource_id) {
@@ -189,13 +193,18 @@ impl CudfPolarsUiAnalyzer {
             );
         }
         if include_spills {
+            let query_worker_ids = query_view.workers().map(|worker| worker.id()).collect();
             ranked.extend(self.spills.iter().filter_map(|spill| {
-                let operators = spill.operator_ids(&self.actor_operator_ids);
-                if !operators.selected(&query_operator_ids, &requested_operator_ids)
-                    || !uses_scope(spill.channel_id)
-                {
+                if !uses_scope(spill.channel_id) {
                     return None;
                 }
+                let operators = spill.selected_operators(
+                    &self.actor_operator_ids,
+                    query_id,
+                    &query_worker_ids,
+                    &query_operator_ids,
+                    &requested_operator_ids,
+                )?;
                 let metric = spill.span.intersection(&window)?.duration();
                 if min_usage.is_some_and(|minimum| metric < minimum) {
                     return None;

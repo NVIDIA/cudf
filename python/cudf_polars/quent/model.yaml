@@ -451,7 +451,7 @@ fsms:
       `owner` is the Actor holding the data that moved. Either may be absent,
       for example for periodic spilling or unattributed data.
 
-      The duration is observed on the host and does not cover *completion* of of
+      The duration is observed on the host and does not cover *completion* of
       the spill or unspill. So `bytes / duration` is just a host-observed rate,
       and not a transfer bandwidth.
     states:
@@ -459,6 +459,7 @@ fsms:
         initial: true
         attributes:
           worker: { scope-ref: Worker }
+          query: { option: { ref: Query } }
           reason: string
           trigger: { option: { ref: Actor } }
           owner: { option: { ref: Actor } }

@@ -1117,8 +1117,21 @@ struct SpillFixture {
     unspill_channel_id: Uuid,
     left_operator_id: Uuid,
     right_operator_id: Uuid,
-    spill_ids: [Uuid; 5],
+    spill_ids: [Uuid; 4],
+    unattributed_spill_id: Uuid,
     unspill_id: Uuid,
+}
+
+impl SpillFixture {
+    fn query_spill_ids(&self) -> [Uuid; 4] {
+        let [left_to_right, other_to_left, left_to_left, _] = self.spill_ids;
+        [
+            left_to_right,
+            other_to_left,
+            left_to_left,
+            self.unattributed_spill_id,
+        ]
+    }
 }
 
 fn spill_fixture() -> SpillFixture {
@@ -1137,7 +1150,8 @@ fn spill_fixture() -> SpillFixture {
     let host_id = Uuid::now_v7();
     let channel_id = Uuid::now_v7();
     let unspill_channel_id = Uuid::now_v7();
-    let spill_ids = [(); 5].map(|_| Uuid::now_v7());
+    let spill_ids = [(); 4].map(|_| Uuid::now_v7());
+    let unattributed_spill_id = Uuid::now_v7();
     let unspill_id = Uuid::now_v7();
     let mut events = vec![
         Event::new(
@@ -1283,25 +1297,55 @@ fn spill_fixture() -> SpillFixture {
             ),
         ]);
     }
-    // Trigger and owner actors, and bytes, for each spill.
+    // Recorded query, trigger and owner actors, and bytes, for each spill.
     let spills = [
-        (Some(left_actor_id), Some(right_actor_id), 100),
-        (Some(other_actor_id), Some(left_actor_id), 50),
-        (Some(left_actor_id), Some(left_actor_id), 10),
-        (Some(other_actor_id), Some(other_actor_id), 7),
-        (None, None, 3),
+        (None, Some(left_actor_id), Some(right_actor_id), 100),
+        (
+            Some(query_ids[1]),
+            Some(other_actor_id),
+            Some(left_actor_id),
+            50,
+        ),
+        (
+            Some(query_ids[0]),
+            Some(left_actor_id),
+            Some(left_actor_id),
+            10,
+        ),
+        (
+            Some(query_ids[1]),
+            Some(other_actor_id),
+            Some(other_actor_id),
+            7,
+        ),
     ];
     let transfers = spill_ids
         .into_iter()
         .zip(spills)
         .map(|(id, data)| (id, channel_id, "device_reservation", data))
-        .chain([(
-            unspill_id,
-            unspill_channel_id,
-            "unknown",
-            (Some(left_actor_id), None, 20),
-        )]);
-    for (index, (spill_id, channel, reason, (trigger, owner, bytes))) in transfers.enumerate() {
+        .chain([
+            (
+                unattributed_spill_id,
+                channel_id,
+                "periodic",
+                (Some(query_ids[0]), None, None, 3),
+            ),
+            (
+                Uuid::now_v7(),
+                channel_id,
+                "periodic",
+                (Some(query_ids[1]), None, None, 5),
+            ),
+            (
+                unspill_id,
+                unspill_channel_id,
+                "unknown",
+                (Some(query_ids[0]), Some(left_actor_id), None, 20),
+            ),
+        ]);
+    for (index, (spill_id, channel, reason, (query, trigger, owner, bytes))) in
+        transfers.enumerate()
+    {
         let start = 11 + 2 * index as u64;
         events.extend([
             Event::new(
@@ -1310,6 +1354,7 @@ fn spill_fixture() -> SpillFixture {
                 CudfPolarsEvent::Spill(SpillEvent::Transferring {
                     seq: 0,
                     worker: EntityRef::new(worker_id, ()),
+                    query: query.map(|id| EntityRef::new(id, ())),
                     reason: reason.to_owned(),
                     trigger: trigger.map(|id| EntityRef::new(id, ())),
                     owner: owner.map(|id| EntityRef::new(id, ())),
@@ -1349,6 +1394,7 @@ fn spill_fixture() -> SpillFixture {
         left_operator_id,
         right_operator_id,
         spill_ids,
+        unattributed_spill_id,
         unspill_id,
     }
 }
@@ -1420,9 +1466,15 @@ fn attributes_spills_to_query_operators() {
     request.entry.window.end = 40e-9;
     request.entry.filter.entity_type_name = Some(SPILL_ENTITY_TYPE.to_owned());
     let listed = fixture.analyzer.list_entities(request).unwrap();
+    let unattributed = listed
+        .items
+        .iter()
+        .find(|item| item.entity.fsm.id == fixture.unattributed_spill_id)
+        .unwrap();
+    assert_eq!(unattributed.entity.operator_id, None);
     let mut listed_ids: Vec<_> = listed.items.iter().map(|item| item.entity.fsm.id).collect();
     listed_ids.sort();
-    let mut expected_ids = fixture.spill_ids[..3].to_vec();
+    let mut expected_ids = fixture.query_spill_ids();
     expected_ids.sort();
     assert_eq!(listed_ids, expected_ids);
 
@@ -1442,16 +1494,14 @@ fn attributes_spills_to_query_operators() {
 #[test]
 fn data_channel_timeline_includes_query_spills_and_unspills() {
     let fixture = spill_fixture();
-    let request = |resource_id, entity_type_name: &str| {
+    let request = |resource_id, entity_type_name: Option<&str>, operator_ids| {
         TimelineRequest::Resource(quent_ui::timeline::request::ResourceTimelineRequest {
             resource_id,
             long_entities_threshold_s: Some(1e-9),
             entity_filter: quent_ui::timeline::request::EntityFilter {
-                entity_type_name: Some(entity_type_name.to_owned()),
+                entity_type_name: entity_type_name.map(str::to_owned),
             },
-            application: OperatorFilter {
-                operator_ids: vec![],
-            },
+            application: OperatorFilter { operator_ids },
             config: quent_ui::timeline::request::TimelineConfig {
                 num_bins: 4,
                 start: 0.0,
@@ -1465,15 +1515,24 @@ fn data_channel_timeline_includes_query_spills_and_unspills() {
             entries: [
                 (
                     "spill".to_owned(),
-                    request(fixture.channel_id, SPILL_ENTITY_TYPE),
+                    request(fixture.channel_id, Some(SPILL_ENTITY_TYPE), vec![]),
+                ),
+                ("all".to_owned(), request(fixture.channel_id, None, vec![])),
+                (
+                    "filtered".to_owned(),
+                    request(
+                        fixture.channel_id,
+                        Some(SPILL_ENTITY_TYPE),
+                        vec![fixture.right_operator_id],
+                    ),
                 ),
                 (
                     "unspill".to_owned(),
-                    request(fixture.unspill_channel_id, SPILL_ENTITY_TYPE),
+                    request(fixture.unspill_channel_id, Some(SPILL_ENTITY_TYPE), vec![]),
                 ),
                 (
                     "evaluate".to_owned(),
-                    request(fixture.channel_id, EVALUATE_ENTITY_TYPE),
+                    request(fixture.channel_id, Some(EVALUATE_ENTITY_TYPE), vec![]),
                 ),
             ]
             .into_iter()
@@ -1496,9 +1555,34 @@ fn data_channel_timeline_includes_query_spills_and_unspills() {
     );
     let mut long_ids: Vec<_> = timeline.long_fsms.iter().map(|fsm| fsm.id).collect();
     long_ids.sort();
-    let mut expected_ids = fixture.spill_ids[..3].to_vec();
+    let mut expected_ids = fixture.query_spill_ids();
     expected_ids.sort();
     assert_eq!(long_ids, expected_ids);
+    let BulkTimelinesResponseEntry::Ok {
+        data: UiResourceTimeline::Binned(all),
+        ..
+    } = &response.entries["all"]
+    else {
+        panic!("expected an unkeyed data channel timeline")
+    };
+    let mut all_ids: Vec<_> = all.long_fsms.iter().map(|fsm| fsm.id).collect();
+    all_ids.sort();
+    assert_eq!(all_ids, expected_ids);
+    assert_eq!(
+        all.capacities_values["bytes"],
+        timeline.capacities_states_values["bytes"]["transferring"]
+    );
+    let BulkTimelinesResponseEntry::Ok {
+        data: UiResourceTimeline::BinnedByState(filtered),
+        ..
+    } = &response.entries["filtered"]
+    else {
+        panic!("expected a state-keyed filtered spill timeline")
+    };
+    let [spill] = filtered.long_fsms.as_slice() else {
+        panic!("expected one spill for the requested operator")
+    };
+    assert_eq!(spill.id, fixture.spill_ids[0]);
     let BulkTimelinesResponseEntry::Ok { data, .. } = &response.entries["unspill"] else {
         panic!("unspill timeline entry failed")
     };

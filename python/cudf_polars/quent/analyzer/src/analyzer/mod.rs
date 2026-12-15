@@ -6,9 +6,9 @@ mod entities;
 mod query_bundle;
 mod timeline;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use quent_analyzer::{AnalyzerError, AnalyzerResult, Entity};
+use quent_analyzer::{AnalyzerError, AnalyzerResult};
 use quent_dynamic_attributes::DynamicAttribute;
 use quent_events::Event;
 use quent_query_engine_analyzer::{QueryEngineModel, ui::UiAnalyzer};
@@ -77,15 +77,6 @@ pub struct CudfPolarsUiAnalyzer {
 }
 
 impl CudfPolarsUiAnalyzer {
-    pub(super) fn query_operator_ids(&self, query_id: Uuid) -> AnalyzerResult<HashSet<Uuid>> {
-        Ok(self
-            .model
-            .query_view(query_id)?
-            .operators()
-            .map(|operator| operator.id())
-            .collect())
-    }
-
     pub(super) fn evaluate_operator_id(&self, evaluate: &EvaluateSpan) -> Option<Uuid> {
         self.actors
             .get(&evaluate.actor_id)

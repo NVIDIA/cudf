@@ -316,6 +316,7 @@ class QuentWorkerRuntime:
         spill_ingestor = SpillEventIngestor(
             self.session.binding_context,
             self.worker_resources.worker_id,
+            query_id,
             self.worker_resources.spill_channel_ids,
         )
         state = QuentQueryWorkerState(

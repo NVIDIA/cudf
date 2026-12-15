@@ -236,6 +236,11 @@ def test_quent_records_spills(
         assert result.height == 97
 
     events = _stored_events(quent_context.run_root)
+    [query_id] = {
+        event["id"]
+        for event in _of_type(events, "Query")
+        if "Initialized" in event["data"]["Query"]
+    }
     transfer_channels = {
         event["id"]: event["data"]["DataChannel"]["Declared"]["channel_type"]
         for event in _of_type(events, "DataChannel")
@@ -255,7 +260,8 @@ def test_quent_records_spills(
         states == ["Transferring", "Completed"] for states in spill_states.values()
     )
     assert all(
-        transfer["channel"]["target"] in transfer_channels
+        transfer["query"]["target"] == query_id
+        and transfer["channel"]["target"] in transfer_channels
         and transfer["channel"]["data"]["bytes"] > 0
         for transfer in transfers
     )

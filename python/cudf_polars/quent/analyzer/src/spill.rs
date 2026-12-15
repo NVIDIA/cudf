@@ -19,6 +19,7 @@ pub(crate) const SPILL_ENTITY_TYPE: &str = "Spill";
 #[derive(Default)]
 pub(crate) struct SpillBuilder {
     worker_id: Option<Uuid>,
+    query_id: Option<Uuid>,
     reason: Option<String>,
     trigger_id: Option<Uuid>,
     owner_id: Option<Uuid>,
@@ -34,6 +35,7 @@ impl SpillBuilder {
         match event {
             SpillEvent::Transferring {
                 worker,
+                query,
                 reason,
                 trigger,
                 owner,
@@ -43,6 +45,7 @@ impl SpillBuilder {
                 ..
             } => {
                 self.worker_id = Some(worker.target);
+                self.query_id = query.as_ref().map(|query| query.target);
                 self.reason = Some(reason.clone());
                 self.trigger_id = trigger.as_ref().map(|actor| actor.target);
                 self.owner_id = owner.as_ref().map(|actor| actor.target);
@@ -74,6 +77,7 @@ impl SpillBuilder {
         Ok(SpillSpan {
             id,
             worker_id,
+            query_id: self.query_id,
             unspill: unspill_channels.contains(&channel_id),
             reason,
             trigger_id: self.trigger_id,
@@ -93,6 +97,7 @@ impl SpillBuilder {
 pub(crate) struct SpillSpan {
     pub(crate) id: Uuid,
     pub(crate) worker_id: Uuid,
+    query_id: Option<Uuid>,
     unspill: bool,
     reason: String,
     pub(crate) trigger_id: Option<Uuid>,
@@ -140,6 +145,26 @@ impl SpillSpan {
             trigger: operator(self.trigger_id),
             owner: operator(self.owner_id),
         }
+    }
+
+    pub(crate) fn selected_operators(
+        &self,
+        actor_operator_ids: &HashMap<Uuid, Uuid>,
+        query_id: Uuid,
+        query_worker_ids: &HashSet<Uuid>,
+        query_operator_ids: &HashSet<Uuid>,
+        requested_operator_ids: &HashSet<Uuid>,
+    ) -> Option<SpillOperators> {
+        let operators = self.operator_ids(actor_operator_ids);
+        let selected = if self.trigger_id.is_none() && self.owner_id.is_none() {
+            requested_operator_ids.is_empty()
+                && self.query_id == Some(query_id)
+                && query_worker_ids.contains(&self.worker_id)
+        } else {
+            operators.any_in(query_operator_ids)
+                && (requested_operator_ids.is_empty() || operators.any_in(requested_operator_ids))
+        };
+        selected.then_some(operators)
     }
 
     pub(crate) fn to_ui_fsm(&self, epoch: TimeUnixNanoSec) -> FiniteStateMachine {
@@ -198,17 +223,6 @@ impl SpillOperators {
             .into_iter()
             .flatten()
             .any(|operator_id| operator_ids.contains(&operator_id))
-    }
-
-    /// Whether this spill belongs to a query, and to the requested operators
-    /// if any were requested.
-    pub(crate) fn selected(
-        &self,
-        query_operator_ids: &HashSet<Uuid>,
-        requested_operator_ids: &HashSet<Uuid>,
-    ) -> bool {
-        self.any_in(query_operator_ids)
-            && (requested_operator_ids.is_empty() || self.any_in(requested_operator_ids))
     }
 }
 

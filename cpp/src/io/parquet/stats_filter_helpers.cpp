@@ -144,7 +144,9 @@ ast::expression const& stats_expression_converter::push_non_null_guard(
   return _tree.push(ast::operation{ast_operator::NULL_LOGICAL_AND, not_all_null, stats_expr});
 }
 
-ast::expression const& stats_expression_converter::push_nan_guard(size_type col_index,
+ast::expression const& stats_expression_converter::push_nan_guard(ast::ast_operator op,
+                                                                  bool negated,
+                                                                  size_type col_index,
                                                                   ast::expression const& literal,
                                                                   ast::expression const& stats_expr)
 {
@@ -152,29 +154,53 @@ ast::expression const& stats_expression_converter::push_nan_guard(size_type col_
 
   if (not cudf::is_floating_point(_output_dtypes[col_index])) { return stats_expr; }
 
-  // A `NaN` literal satisfies the predicate for every non-null value, which `lit != lit` detects
-  auto const& is_nan_lit = _tree.push(ast::operation{ast_operator::NOT_EQUAL, literal, literal});
-  auto const& has_nan    = _tree.push(ast::column_reference{col_index * stats_cols_per_column + 3});
-  auto const& nan_matches =
-    _tree.push(ast::operation{ast_operator::NULL_LOGICAL_OR, is_nan_lit, has_nan});
+  auto const is_nan_lit = [&]() -> ast::expression const& {
+    return _tree.push(ast::operation{ast_operator::NOT_EQUAL, literal, literal});
+  };
+  auto const has_nan = [&]() -> ast::expression const& {
+    return _tree.push(ast::column_reference{col_index * stats_cols_per_column + 3});
+  };
+  auto const nan_matches = [&]() -> simplified_expression_opt {
+    if (_nan_semantics == nan_semantics::TOTALLY_ORDERED) {
+      switch (op) {
+        // A `NaN` value is greater than every other value, so it also differs from them
+        case ast_operator::GREATER: [[fallthrough]];
+        case ast_operator::GREATER_EQUAL: [[fallthrough]];
+        case ast_operator::NOT_EQUAL: return has_nan();
+        // Every other value is less than a `NaN` literal
+        case ast_operator::LESS: [[fallthrough]];
+        case ast_operator::LESS_EQUAL: return is_nan_lit();
+        // A `NaN` value equals a `NaN` literal
+        case ast_operator::EQUAL:
+          return _tree.push(
+            ast::operation{ast_operator::NULL_LOGICAL_AND, is_nan_lit(), has_nan()});
+        default: return std::nullopt;
+      }
+    }
+    // IEEE-754 makes every comparison with a `NaN` false except `!=`, so a `NaN` value or literal
+    // satisfies `col != val` and every negated comparison except `NOT(col != val)`.
+    auto const nan_satisfies = negated ? op != ast_operator::EQUAL : op == ast_operator::NOT_EQUAL;
+    if (not nan_satisfies) { return std::nullopt; }
+    return _tree.push(ast::operation{ast_operator::NULL_LOGICAL_OR, is_nan_lit(), has_nan()});
+  }();
+  if (not nan_matches.has_value()) { return stats_expr; }
 
   // Null-aware so that a chunk known to be NaN-free is decided by `stats_expr` alone, while one
   // whose NaN count is unknown is always kept.
-  return _tree.push(ast::operation{ast_operator::NULL_LOGICAL_OR, nan_matches, stats_expr});
+  return _tree.push(ast::operation{ast_operator::NULL_LOGICAL_OR, nan_matches->get(), stats_expr});
 }
 
 simplified_expression_opt stats_expression_converter::simplify_comparison(
   ast::ast_operator op, ast::column_reference const& col_ref, ast::literal const& literal_ref)
 {
   if (not is_prunable_comparison(op)) { return std::nullopt; }
-  return push_comparison(
-    op, col_ref.get_column_index(), literal_ref, op == ast::ast_operator::NOT_EQUAL);
+  return push_comparison(op, col_ref.get_column_index(), literal_ref, false);
 }
 
 ast::expression const& stats_expression_converter::push_comparison(ast::ast_operator op,
                                                                    size_type col_index,
                                                                    ast::literal const& literal_ref,
-                                                                   bool nan_satisfies)
+                                                                   bool negated)
 {
   using cudf::ast::ast_operator;
 
@@ -223,10 +249,7 @@ ast::expression const& stats_expression_converter::push_comparison(ast::ast_oper
     }
   }();
 
-  // A `NaN` satisfies `!=` and negated ordered comparisons but is excluded from the min and max, so
-  // a chunk that may hold one is kept.
-  auto const& nan_guarded =
-    nan_satisfies ? push_nan_guard(col_index, literal, stats_expr) : stats_expr;
+  auto const& nan_guarded = push_nan_guard(op, negated, col_index, literal, stats_expr);
   // A null satisfies no comparison, and an all-null chunk has no min or max to make the test
   // decisive, so the non-null guard prunes it.
   return push_non_null_guard(col_index, nan_guarded);
@@ -265,11 +288,7 @@ simplified_expression_opt stats_expression_converter::simplify_negated_compariso
   if (not negated_op.has_value() or not is_prunable_comparison(*negated_op)) {
     return std::nullopt;
   }
-  // IEEE-754 makes every ordered comparison with a `NaN` false, so a `NaN` value or literal
-  // satisfies `NOT(col < val)` but not `col >= val`. Equality complements exactly, so only
-  // `NOT(col == val)`, i.e. `col != val`, is satisfied by a `NaN` among those.
-  return push_comparison(
-    *negated_op, col_ref.get_column_index(), literal, *negated_op != ast::ast_operator::EQUAL);
+  return push_comparison(*negated_op, col_ref.get_column_index(), literal, true);
 }
 
 simplified_expression_opt stats_expression_converter::get_stats_expr() const { return _stats_expr; }

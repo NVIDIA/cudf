@@ -435,6 +435,12 @@ TEST_F(HybridScanTest, FilterFloatsWithNanCounts)
   auto not_col0_lt_nan = cudf::ast::operation(cudf::ast::ast_operator::NOT, col0_lt_nan);
   auto col0_ne_min     = cudf::ast::operation(cudf::ast::ast_operator::NOT_EQUAL, col_ref_0, min);
   auto col0_ne_nan     = cudf::ast::operation(cudf::ast::ast_operator::NOT_EQUAL, col_ref_0, nan);
+  auto max_value       = cudf::numeric_scalar<T>(99);
+  auto max             = cudf::ast::literal(max_value);
+  auto col0_gt_max     = cudf::ast::operation(cudf::ast::ast_operator::GREATER, col_ref_0, max);
+  auto col0_lt_min     = cudf::ast::operation(cudf::ast::ast_operator::LESS, col_ref_0, min);
+  auto col0_eq_nan     = cudf::ast::operation(cudf::ast::ast_operator::EQUAL, col_ref_0, nan);
+  auto semantics       = cudf::nan_semantics::UNORDERED;
 
   // Patches the NaN counts of the first column into the metadata, with `nan_count` NaNs in the
   // first row group and its first page, and none elsewhere. std::nullopt removes them. The
@@ -469,7 +475,8 @@ TEST_F(HybridScanTest, FilterFloatsWithNanCounts)
       page_nan_counts.front()              = is_first ? *nan_count : 0;
     }
     if (drop_first_column_index) { first_chunk.column_index.reset(); }
-    auto const filter_options = cudf::io::parquet_reader_options::builder().filter(filter).build();
+    auto const filter_options =
+      cudf::io::parquet_reader_options::builder().filter(filter).nan_semantics(semantics).build();
     auto patched_reader =
       cudf::io::parquet::experimental::hybrid_scan_reader(patched, filter_options);
     auto const kept_row_groups =
@@ -519,6 +526,23 @@ TEST_F(HybridScanTest, FilterFloatsWithNanCounts)
   // A chunk without a column index keeps all its pages
   EXPECT_EQ(prune(not_col0_lt_1, 0, /*first_all_null=*/false, /*drop_first_column_index=*/true),
             std::pair(row_groups_type{2, 3}, int64_t{num_ordered_rows / 2 + rows_per_page}));
+
+  // `col0 > 99` prunes everything with UNORDERED, even with unknown NaN counts
+  EXPECT_EQ(prune(col0_gt_max, std::nullopt), std::pair(row_groups_type{}, int64_t{0}));
+
+  // With TOTALLY_ORDERED, a NaN is greater than every other value and equals a NaN literal, so
+  // `col0 > 99` and `col0 == NaN` keep the row groups and pages that may hold one
+  semantics = cudf::nan_semantics::TOTALLY_ORDERED;
+  for (auto const* filter : {&col0_gt_max, &col0_eq_nan}) {
+    EXPECT_EQ(prune(*filter, std::nullopt),
+              std::pair(row_groups_type{0, 1, 2, 3}, int64_t{num_ordered_rows}));
+    EXPECT_EQ(prune(*filter, 1), std::pair(row_groups_type{0}, int64_t{rows_per_page}));
+    EXPECT_EQ(prune(*filter, 0), std::pair(row_groups_type{}, int64_t{0}));
+  }
+  // Every other value is less than a NaN literal, while no NaN is less than -100
+  EXPECT_EQ(prune(col0_lt_nan, 0),
+            std::pair(row_groups_type{0, 1, 2, 3}, int64_t{num_ordered_rows}));
+  EXPECT_EQ(prune(col0_lt_min, std::nullopt), std::pair(row_groups_type{}, int64_t{0}));
 }
 
 TEST_F(HybridScanTest, FilterInt96Stats)

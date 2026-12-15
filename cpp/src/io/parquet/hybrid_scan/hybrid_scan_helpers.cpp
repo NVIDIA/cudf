@@ -744,6 +744,7 @@ parquet_filter_normalizer::parquet_filter_normalizer(
   }
 
   expr.value().get().accept(*this);
+  set_nan_semantics(expr.value().get(), options.get_nan_semantics());
 }
 
 std::reference_wrapper<ast::expression const> parquet_filter_normalizer::visit(

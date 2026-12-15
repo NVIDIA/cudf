@@ -417,7 +417,8 @@ class bloom_filter_expression_converter final : public parquet_expression_simpli
     auto const col_literal_offset =
       _col_literals_offsets[col_idx] + static_cast<cudf::size_type>(*literal_iter);
     auto const& value = _tree.push(ast::column_reference{col_literal_offset});
-    return _tree.push(ast::operation{ast_operator::IDENTITY, value});
+    return push_nan_equality_guard(
+      col_ref, literal, _tree.push(ast::operation{ast_operator::IDENTITY, value}));
   }
 
  private:

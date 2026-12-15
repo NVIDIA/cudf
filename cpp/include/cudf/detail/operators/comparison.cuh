@@ -252,6 +252,13 @@ __device__ bool totally_ordered_equal(A a, B b)
 }
 
 template <typename A, typename B>
+__device__ bool totally_ordered_not_equal(A a, B b)
+  requires(!nullable<A> && !nullable<B> && requires { a != b; })
+{
+  return !totally_ordered_equal(a, b);
+}
+
+template <typename A, typename B>
 __device__ bool totally_ordered_less(A a, B b)
   requires(!nullable<A> && !nullable<B> && requires { a < b; })
 {
@@ -259,6 +266,42 @@ __device__ bool totally_ordered_less(A a, B b)
   auto const b_nan = is_nan_value(b);
   // With a NaN operand, a < b only when b is the NaN and a is not
   return (a_nan || b_nan) ? !a_nan : (a < b);
+}
+
+template <typename A, typename B>
+__device__ bool totally_ordered_greater(A a, B b)
+  requires(!nullable<A> && !nullable<B> && requires { a > b; })
+{
+  return totally_ordered_less(b, a);
+}
+
+template <typename A, typename B>
+__device__ bool totally_ordered_less_equal(A a, B b)
+  requires(!nullable<A> && !nullable<B> && requires { a <= b; })
+{
+  return !totally_ordered_less(b, a);
+}
+
+template <typename A, typename B>
+__device__ bool totally_ordered_greater_equal(A a, B b)
+  requires(!nullable<A> && !nullable<B> && requires { a >= b; })
+{
+  return !totally_ordered_less(a, b);
+}
+
+template <typename A, typename B>
+__device__ bool totally_ordered_null_equal(A a, B b)
+  requires(!nullable<A> && !nullable<B> && requires { a == b; })
+{
+  return totally_ordered_equal(a, b);
+}
+
+template <typename A, typename B>
+__device__ bool totally_ordered_null_equal(cuda::std::optional<A> a, cuda::std::optional<B> b)
+  requires(!nullable<A> && !nullable<B> && requires { a == b; })
+{
+  if (a.has_value() && b.has_value()) { return totally_ordered_equal(*a, *b); }
+  return a.has_value() == b.has_value();
 }
 
 }  // namespace ops

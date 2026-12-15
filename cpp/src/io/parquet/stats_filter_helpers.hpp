@@ -117,14 +117,14 @@ class stats_caster_base {
    * For INT96, this is the case if either bound is missing, has nanoseconds outside of a day so
    * that it no longer orders like the converted values, or overflows `T` so that its rows would
    * wrap around. For INT64 upscaled by `ts_scale`, it is the case if either bound is missing or
-   * overflows, as a single bound does not show that the other values fit.
+   * overflows, as a single bound does not show that the other values fit. The bounds are taken as
+   * spans so that calling this for every page does not copy them.
    */
   template <typename T>
-  [[nodiscard]] static bool timestamp_minmax_unusable(
-    Type type,
-    int32_t ts_scale,
-    std::optional<std::vector<uint8_t>> const& min,
-    std::optional<std::vector<uint8_t>> const& max)
+  [[nodiscard]] static bool timestamp_minmax_unusable(Type type,
+                                                      int32_t ts_scale,
+                                                      std::optional<std::span<uint8_t const>> min,
+                                                      std::optional<std::span<uint8_t const>> max)
   {
     if constexpr (cudf::is_timestamp<T>()) {
       if (type == Type::INT64) {
@@ -391,6 +391,16 @@ class stats_caster_base {
       }
     }
 
+    /**
+     * @brief Copies host strings to device as chars, offsets and sizes buffers
+     *
+     * @param host_strings Host strings to copy
+     * @param host_chars Host chars of strings, taken as a `host_span` to preserve the pinned memory
+     * property
+     * @param stream CUDA stream used for device memory operations and kernel launches
+     * @param mr Memory resources used to allocate the returned device buffers
+     * @return Device buffers of the chars, offsets and sizes
+     */
     static inline std::tuple<cuda::device_buffer<char>,
                              cuda::device_buffer<size_type>,
                              cuda::device_buffer<size_type>>

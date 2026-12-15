@@ -390,7 +390,7 @@ std::unique_ptr<column> binary_operation(column_view const& lhs,
                         {},
                         std::nullopt,
                         stream,
-                        mr.get_output_mr());
+                        mr);
 
   auto columns = result->release();
   return std::move(columns.front());

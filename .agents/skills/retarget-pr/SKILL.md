@@ -9,7 +9,7 @@ Require a cuDF PR URL or number (bare number means `NVIDIA/cudf`) and a target b
 
 ## Workflow
 
-Run `.agents/skills/retarget-pr/retarget.sh <pr> <target-branch>` from a cuDF checkout. It fetches, picks the right path, rebases in a separate worktree under the repository's git dir (so local edits are untouched), verifies, and prints the follow-up commands. It never pushes or edits the PR. Act on its exit code:
+Run `.agents/skills/retarget-pr/scripts/retarget.sh <pr> <target-branch>` from a cuDF checkout. It fetches, picks the right path, rebases in a separate worktree under the repository's git dir (so local edits are untouched), verifies, and prints the follow-up commands. It never pushes or edits the PR. Act on its exit code:
 
 - **0, `MODE=base-only`**: the PR has nothing the target lacks, so no rewrite or push. Run the printed `gh api -X PATCH` command to change the base (more reliable than `gh pr edit --base`, which can fail on a Projects (classic) GraphQL error).
 - **0, `MODE=rewrite`**: report the worktree, branch, commit count, `unsigned_commits`, and `whitespace_errors` (reported, not fatal). Give the user the printed force-with-lease push command (its target is the PR's own head repo and branch, taken from `gh pr view`); do not run it unless asked. The user needs write access to the PR head repository, and pushing to any other fork does not update the PR.

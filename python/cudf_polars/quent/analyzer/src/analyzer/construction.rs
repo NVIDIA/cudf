@@ -198,6 +198,11 @@ impl CudfPolarsUiAnalyzer {
             .map(|(index, spill)| (spill.id, index))
             .collect();
         let mut model = builder.try_build()?;
+        for spill in &spills {
+            if let Some(query_id) = spill.periodic_spill_query_id() {
+                model.add_periodic_spill_bytes(query_id, spill.byte_count());
+            }
+        }
         for actor in &actors {
             if let Ok(operator) = model.operator_mut(actor.operator_id) {
                 operator.extend_active_span(actor.span);

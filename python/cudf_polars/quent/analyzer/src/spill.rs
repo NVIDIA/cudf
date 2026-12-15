@@ -136,6 +136,11 @@ impl SpillSpan {
         self.bytes.value.unwrap_or(0)
     }
 
+    pub(crate) fn periodic_spill_query_id(&self) -> Option<Uuid> {
+        self.query_id
+            .filter(|_| !self.unspill && self.reason == "periodic")
+    }
+
     /// Return the operators of this spill's trigger and owner Actors.
     pub(crate) fn operator_ids(&self, actor_operator_ids: &HashMap<Uuid, Uuid>) -> SpillOperators {
         let operator = |actor_id: Option<Uuid>| {

@@ -196,6 +196,7 @@ type QueryBuilder = AnalyzedFsmBuilder<QueryEvent>;
 pub struct Query {
     fsm: AnalyzedFsm<QueryEvent>,
     query_group_name: Option<String>,
+    periodic_spill_bytes: u64,
 }
 
 impl Query {
@@ -282,6 +283,10 @@ impl QueryEntity for Query {
                 .as_ref()
                 .map(|name| DynamicAttribute::string("query_group", name))
                 .into_iter()
+                .chain([DynamicAttribute::u64(
+                    "bytes_spilled_by_periodic_checks",
+                    self.periodic_spill_bytes,
+                )])
                 .collect(),
             start_unix_ns: epoch,
             planning_s,
@@ -696,6 +701,12 @@ pub struct QueryView<'a> {
 }
 
 impl CudfPolarsModel {
+    pub(crate) fn add_periodic_spill_bytes(&mut self, query_id: Uuid, bytes: u64) {
+        if let Some(query) = self.queries.get_mut(&query_id) {
+            query.periodic_spill_bytes = query.periodic_spill_bytes.saturating_add(bytes);
+        }
+    }
+
     pub fn query_view(&self, query_id: Uuid) -> AnalyzerResult<QueryView<'_>> {
         let query = self.query(query_id)?;
         let plans: HashMap<_, _> = self
@@ -931,6 +942,7 @@ impl CudfPolarsModelBuilder {
                         let query = Query {
                             fsm,
                             query_group_name: None,
+                            periodic_spill_bytes: 0,
                         };
                         let query_group_name = query
                             .query_group_id_inner()

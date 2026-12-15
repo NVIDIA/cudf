@@ -716,9 +716,14 @@ by default; select these in *Columns* to view the statistics):
 - *Induced bytes spilled*: Bytes moved to a slower tier *to satisfy a request by
    the operator* (e.g. a memory reservation) regardless of who owns the data.
 
-Note that a spill might be induced by Quent's background thread, which won't
-be included in the **Operators** view (though *Bytes spilled* will appear,
-under the operator's owner).
+A spill might be induced by rapidsmpf's periodic spill check, which induces
+spilling when it sees that the outstanding reservations exceed memory. Since the
+periodic spill thread isn't an Operator, it won't be included in the
+**Operators** view  (though
+*Bytes spilled* will appear, under the operator's owner).
+
+A query-level statistic includes the total bytes induced to spill by the
+periodic spill thread that weren't otherwise attributed to some other cause.
 
 ### Implementation Notes
 

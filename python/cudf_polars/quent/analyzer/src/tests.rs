@@ -4,7 +4,10 @@
 use quent_analyzer::AnalyzerError;
 use quent_dynamic_attributes::{DynamicAttribute, DynamicAttributes, DynamicValue};
 use quent_events::{EntityRef, Event, EventModel};
-use quent_query_engine_analyzer::ui::{QuentViewer, UiAnalyzer};
+use quent_query_engine_analyzer::{
+    QueryEngineModel, QueryEntity,
+    ui::{QuentViewer, UiAnalyzer},
+};
 use quent_query_engine_ui::{OperatorFilter, QueryFilter};
 use quent_ui::{
     entities::request::{EntityListRequest, EntityScope, SortDir},
@@ -1337,10 +1340,28 @@ fn spill_fixture() -> SpillFixture {
                 (Some(query_ids[1]), None, None, 5),
             ),
             (
+                Uuid::now_v7(),
+                channel_id,
+                "periodic",
+                (Some(query_ids[1]), None, Some(other_actor_id), 7),
+            ),
+            (
+                Uuid::now_v7(),
+                channel_id,
+                "headroom_request",
+                (Some(query_ids[1]), None, None, 11),
+            ),
+            (
                 unspill_id,
                 unspill_channel_id,
                 "unknown",
                 (Some(query_ids[0]), Some(left_actor_id), None, 20),
+            ),
+            (
+                Uuid::now_v7(),
+                channel_id,
+                "periodic",
+                (None, None, None, 13),
             ),
         ]);
     for (index, (spill_id, channel, reason, (query, trigger, owner, bytes))) in
@@ -1397,6 +1418,30 @@ fn spill_fixture() -> SpillFixture {
         unattributed_spill_id,
         unspill_id,
     }
+}
+
+#[test]
+fn reports_periodic_spill_bytes_in_query_metadata() {
+    let fixture = spill_fixture();
+    let mut queries: Vec<_> = fixture
+        .analyzer
+        .query_engine_model()
+        .queries()
+        .map(|query| query.to_ui().unwrap())
+        .collect();
+    queries.sort_by(|left, right| left.instance_name.cmp(&right.instance_name));
+    assert_eq!(queries.len(), 2);
+    for (query, bytes) in queries.iter().zip([3, 12]) {
+        assert!(query.custom_attributes.contains(&DynamicAttribute::u64(
+            "bytes_spilled_by_periodic_checks",
+            bytes,
+        )));
+    }
+    let bundle = fixture.analyzer.query_bundle(fixture.query_id).unwrap();
+    assert_eq!(
+        bundle.entities.query.custom_attributes,
+        queries[0].custom_attributes
+    );
 }
 
 #[test]

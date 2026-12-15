@@ -17,13 +17,12 @@ jobs:
       - checks
       - cmake-tests
       - cudf-polars-quent
-      - conda-cpp-build
+      - conda-build
       - cpp-linters
       - conda-cpp-checks
       - conda-cpp-tests
-      - conda-python-build
-      - conda-python-build-noarch
-      - conda-python-build-cudf-polars-quent
+      - conda-build-noarch
+      - conda-build-cudf-polars-quent
       - conda-python-import-tests
       - conda-python-cudf-tests
       - conda-python-cudf-polars-tests
@@ -40,7 +39,7 @@ jobs:
       - wheel-tests-cudf-polars
       - cudf-polars-polars-tests
       - cudf-polars-test-summary
-      - wheel-python-build-noarch
+      - wheel-build-noarch
       - wheel-tests-dask-cudf
       - devcontainer
       - unit-tests-cudf-pandas
@@ -97,8 +96,11 @@ jobs:
           - 'RAPIDS_BRANCH'
           - 'build.sh'
           - 'dependencies.yaml'
-          - 'ci/build_cpp.sh'
-          - 'ci/build_cpp_runtime.sh'
+          - 'ci/build_conda_runtime.sh'
+          - 'ci/build_conda.sh'
+          - 'ci/build_conda_common.sh'
+          - 'ci/build_common.sh'
+          - '.github/workflows/package-build.yaml'
           - 'ci/test_cpp.sh'
           - 'ci/test_cpp_common.sh'
           - '.github/workflows/pr.yaml'
@@ -226,13 +228,13 @@ jobs:
         test_python_conda_builds:
           - 'conda/**'
           - 'build.sh'
-          - 'ci/build_cpp.sh'
-          - 'ci/build_cpp_runtime.sh'
-          - 'ci/build_python.sh'
-          - 'ci/build_python_noarch.sh'
-          - 'ci/build_python_cudf_polars_quent.sh'
-          - 'ci/build_python_common.sh'
-          - 'ci/build_parallel.sh'
+          - 'ci/build_conda_runtime.sh'
+          - 'ci/build_conda.sh'
+          - 'ci/build_conda_noarch.sh'
+          - 'ci/build_conda_cudf_polars_quent.sh'
+          - '.github/workflows/package-build.yaml'
+          - 'ci/build_conda_common.sh'
+          - 'ci/build_common.sh'
         test_python_conda_common:
           - 'ci/test_python_common.sh'
           - 'ci/test_python_imports.sh'
@@ -252,10 +254,10 @@ jobs:
           - 'ci/build_wheel_noarch.sh'
           - 'ci/build_wheel.sh'
           - 'ci/build_wheel_common.sh'
-          - 'ci/build_parallel.sh'
+          - 'ci/build_common.sh'
           - 'ci/validate_wheel.sh'
           - '.github/workflows/build.yaml'
-          - '.github/workflows/wheels-build-stage.yaml'
+          - '.github/workflows/package-build.yaml'
         test_python_wheel_cudf:
           - 'ci/test_wheel_cudf.sh'
         test_python_wheel_cudf_polars:
@@ -290,7 +292,7 @@ jobs:
       # Main builds seed this cache. PR merge refs can restore it but should not create
       # duplicate archives that are inaccessible to other PRs.
       pre-commit-cache-read-only: true
-  conda-cpp-build:
+  conda-build:
     needs: [build-details, checks, changed-files]
     permissions:
       actions: read
@@ -298,9 +300,9 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
-    uses: rapidsai/shared-workflows/.github/workflows/conda-cpp-build.yaml@main
+    uses: $/.github/workflows/package-build.yaml
     with:
+      package-format: conda
       build_type: pull-request
       build-datetime: ${{ needs.build-details.outputs.build-datetime }}
       node_type: cpu16
@@ -315,7 +317,8 @@ jobs:
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_cpp_examples ||
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_cpp_kafka ||
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_cpp_streaming)
-        && 'ci/build_cpp.sh' || 'ci/build_cpp_runtime.sh' }}
+        && 'ci/build_conda.sh' || 'ci/build_conda_runtime.sh' }}
+      matrix_filter: group_by({CUDA_VER, ARCH}) | map(min_by(.PY_VER | split(".") | map(tonumber)))
       matrix_type: pull-request
   cmake-tests:
     needs: [checks, changed-files]
@@ -325,7 +328,6 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@main
     if: >
       fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
@@ -374,7 +376,6 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     needs: [checks, changed-files]
     uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@main
     if: >
@@ -388,7 +389,7 @@ jobs:
       build_type: pull-request
       script: "ci/cpp_linters.sh"
   conda-cpp-checks:
-    needs: conda-cpp-build
+    needs: conda-build
     permissions:
       actions: read
       contents: read
@@ -400,14 +401,13 @@ jobs:
       build_type: pull-request
       package_name: libcudf
   conda-cpp-tests:
-    needs: [conda-cpp-build, changed-files]
+    needs: [conda-build, changed-files]
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/conda-cpp-tests.yaml@main
     if: >
       fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
@@ -479,24 +479,7 @@ jobs:
       # https://github.com/NVIDIA/cudf/issues/23498
       matrix_filter: map(select(.GPU != "gb300" and .GPU != "gh200"))
       matrix_type: pull-request
-  conda-python-build:
-    needs: [build-details, conda-cpp-build]
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-      packages: read
-      pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
-    uses: rapidsai/shared-workflows/.github/workflows/conda-python-build.yaml@main
-    with:
-      build_type: pull-request
-      build-datetime: ${{ needs.build-details.outputs.build-datetime }}
-      script: ci/build_python.sh
-      # Build a conda package for each CUDA x ARCH x minimum supported Python version
-      matrix_filter: group_by({CUDA_VER, ARCH}) | map(min_by(.PY_VER | split(".") | map(tonumber)))
-      matrix_type: pull-request
-  conda-python-build-noarch:
+  conda-build-noarch:
     needs: [build-details, checks]
     permissions:
       actions: read
@@ -504,15 +487,16 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
-    uses: rapidsai/shared-workflows/.github/workflows/conda-python-build.yaml@main
+    uses: $/.github/workflows/package-build.yaml
     with:
+      package-format: conda
       build_type: pull-request
       build-datetime: ${{ needs.build-details.outputs.build-datetime }}
-      script: ci/build_python_noarch.sh
-      pure-conda: cuda_major
+      script: ci/build_conda_noarch.sh
+      pure-package: true
+      node_type: cpu8
       matrix_type: pull-request
-  conda-python-build-cudf-polars-quent:
+  conda-build-cudf-polars-quent:
     needs: [build-details, checks, changed-files]
     permissions:
       actions: read
@@ -535,20 +519,19 @@ jobs:
     with:
       build_type: pull-request
       build-datetime: ${{ needs.build-details.outputs.build-datetime }}
-      script: ci/build_python_cudf_polars_quent.sh
+      script: ci/build_conda_cudf_polars_quent.sh
       # The package is abi3 and has no CUDA dependency, so build one per architecture (the
       # cudf-polars tests run on both): pick the entry with the oldest Python, then the oldest CUDA.
       matrix_filter: group_by(.ARCH) | map(min_by([(.PY_VER | split(".") | map(tonumber)), (.CUDA_VER | split(".") | map(tonumber))]))
       matrix_type: pull-request
   conda-python-import-tests:
-    needs: [conda-python-build, conda-python-build-noarch, changed-files]
+    needs: [conda-build, conda-build-noarch, changed-files]
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@main
     if: >
       fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
@@ -577,14 +560,15 @@ jobs:
       container_image: "rapidsai/ci-conda:27.02-latest"
       script: "ci/test_python_imports.sh"
   conda-python-cudf-tests:
-    needs: [conda-python-build, conda-python-build-noarch, changed-files]
+    needs: [conda-build, conda-build-noarch, changed-files]
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
     uses: rapidsai/shared-workflows/.github/workflows/conda-python-tests.yaml@main
     if: >
       fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
@@ -629,9 +613,9 @@ jobs:
   conda-python-cudf-polars-tests:
     needs:
       [
-        conda-python-build,
-        conda-python-build-noarch,
-        conda-python-build-cudf-polars-quent,
+        conda-build,
+        conda-build-noarch,
+        conda-build-cudf-polars-quent,
         changed-files,
       ]
     permissions:
@@ -640,7 +624,8 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
     uses: rapidsai/shared-workflows/.github/workflows/conda-python-tests.yaml@main
     if: >
       fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
@@ -688,14 +673,15 @@ jobs:
       matrix_filter: map(select(.ARCH == "amd64" and .GPU != "gb300" and .GPU != "gh200")) | [max_by([(.PY_VER|split(".")|map(tonumber)), (.CUDA_VER|split(".")|map(tonumber))])]
       matrix_type: pull-request
   conda-python-cudf-polars-tests-integration-optional:
-    needs: [conda-python-build, conda-python-build-noarch, changed-files]
+    needs: [conda-build, conda-build-noarch, changed-files]
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
     uses: rapidsai/shared-workflows/.github/workflows/conda-python-tests.yaml@main
     if: >
       fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
@@ -715,14 +701,15 @@ jobs:
       matrix_type: pull-request
   conda-python-other-tests:
     # Tests for dask_cudf, cudf_kafka, custreamz, and cudf_streaming run separately from cudf_polars.
-    needs: [conda-python-build, conda-python-build-noarch, changed-files]
+    needs: [conda-build, conda-build-noarch, changed-files]
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
     uses: rapidsai/shared-workflows/.github/workflows/conda-python-tests.yaml@main
     if: >
       fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
@@ -794,7 +781,6 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: $/.github/workflows/java-build.yaml
     if: >
       fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
@@ -819,21 +805,19 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: $/.github/workflows/java-test.yaml
     with:
       build_type: pull-request
       script: "ci/test_packaged_java.sh"
       matrix_filter: 'map(.GPU = (if .ARCH == "amd64" then "rtxpro6000" else "l4" end))'
   conda-notebook-tests:
-    needs: [conda-python-build, conda-python-build-noarch, changed-files]
+    needs: [conda-build, conda-build-noarch, changed-files]
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@main
     if: fromJSON(needs.changed-files.outputs.changed_file_groups).test_notebooks
     with:
@@ -851,14 +835,13 @@ jobs:
       matrix_name: docs-build
       matrix_type: pull-request
   docs-build:
-    needs: [docs-build-matrix, conda-python-build, conda-python-build-noarch, changed-files]
+    needs: [docs-build-matrix, conda-build, conda-build-noarch, changed-files]
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@main
     strategy:
       fail-fast: false
@@ -908,16 +891,16 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
-    uses: $/.github/workflows/wheels-build-stage.yaml
+    uses: $/.github/workflows/package-build.yaml
     with:
+      package-format: wheel
       # Build all non-noarch wheels for each CUDA x ARCH x minimum Python.
       matrix_filter: group_by({CUDA_VER, ARCH}) | map(min_by(.PY_VER | split(".") | map(tonumber)))
       build_type: pull-request
       build-datetime: ${{ needs.build-details.outputs.build-datetime }}
       node_type: cpu16
       matrix_type: pull-request
-  wheel-python-build-noarch:
+  wheel-build-noarch:
     needs: [build-details, checks]
     permissions:
       actions: read
@@ -925,25 +908,24 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
-    uses: $/.github/workflows/wheels-build-stage.yaml
+    uses: $/.github/workflows/package-build.yaml
     with:
+      package-format: wheel
       # This selects amd64 and the latest Python for each CUDA major version.
       matrix_filter: map(select(.ARCH == "amd64")) | group_by(.CUDA_VER|split(".")|map(tonumber)|.[0]) | map(max_by([(.PY_VER|split(".")|map(tonumber)), (.CUDA_VER|split(".")|map(tonumber))]))
       build_type: pull-request
       build-datetime: ${{ needs.build-details.outputs.build-datetime }}
       node_type: cpu8
-      pure-wheel: true
+      pure-package: true
       matrix_type: pull-request
   wheel-tests-cudf:
-    needs: [wheel-build, wheel-python-build-noarch, changed-files]
+    needs: [wheel-build, wheel-build-noarch, changed-files]
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/wheels-test.yaml@main
     if: >
       fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
@@ -989,14 +971,13 @@ jobs:
       matrix_type: pull-request
   wheel-tests-cudf-polars:
     needs:
-      [wheel-build, wheel-python-build-noarch, cudf-polars-quent, changed-files]
+      [wheel-build, wheel-build-noarch, cudf-polars-quent, changed-files]
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/wheels-test.yaml@main
     with:
       # This selects "ARCH=amd64 + the latest supported Python + CUDA".
@@ -1006,14 +987,13 @@ jobs:
       script: "env POLARS_VERSIONS=earliest ci/test_wheel_cudf_polars.sh"
       matrix_type: pull-request
   cudf-polars-polars-tests:
-    needs: [wheel-build, wheel-python-build-noarch, changed-files]
+    needs: [wheel-build, wheel-build-noarch, changed-files]
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@main
     if: >
       fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
@@ -1047,7 +1027,6 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@main
     with:
       build_type: pull-request
@@ -1062,14 +1041,13 @@ jobs:
       file_to_upload: cudf-polars-fallback-diagnostics
       artifact-name: cudf-polars-fallback-diagnostics
   wheel-tests-dask-cudf:
-    needs: [wheel-build, wheel-python-build-noarch, changed-files]
+    needs: [wheel-build, wheel-build-noarch, changed-files]
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/wheels-test.yaml@main
     if: >
       fromJSON(needs.changed-files.outputs.changed_file_groups).test_wheel_dask_cudf ||
@@ -1090,7 +1068,6 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     needs: ["changed-files"]
     if: fromJSON(needs.changed-files.outputs.changed_file_groups).devcontainer_build_inputs
     uses: rapidsai/shared-workflows/.github/workflows/build-in-devcontainer.yaml@main
@@ -1108,14 +1085,13 @@ jobs:
         build-all -j0 --verbose -DBUILD_BENCHMARKS=ON;
         sccache --show-adv-stats;
   unit-tests-cudf-pandas:
-    needs: [wheel-build, wheel-python-build-noarch, changed-files]
+    needs: [wheel-build, wheel-build-noarch, changed-files]
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/wheels-test.yaml@main
     if: fromJSON(needs.changed-files.outputs.changed_file_groups).unit_tests_cudf_pandas
     with:
@@ -1129,14 +1105,13 @@ jobs:
       script: ci/cudf_pandas_scripts/run_tests.sh
       matrix_type: pull-request
   third-party-integration-tests-cudf-pandas:
-    needs: [conda-python-build, conda-python-build-noarch, changed-files]
+    needs: [conda-build, conda-build-noarch, changed-files]
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@main
     if: >
       fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all ||
@@ -1154,14 +1129,13 @@ jobs:
       script: |
         ci/cudf_pandas_scripts/third-party-integration/test.sh python/cudf/cudf_pandas_tests/third_party_integration_tests/dependencies.yaml
   cuml-compat-tests:
-    needs: [conda-python-build, conda-python-build-noarch, changed-files]
+    needs: [conda-build, conda-build-noarch, changed-files]
     permissions:
       actions: read
       contents: read
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@main
     if: >
       fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all ||
@@ -1198,7 +1172,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
   pandas-tests:
     # run the Pandas unit tests using PR branch, sharded across runners.
-    needs: [wheel-build, wheel-python-build-noarch, changed-files, pandas-tests-shards]
+    needs: [wheel-build, wheel-build-noarch, changed-files, pandas-tests-shards]
     strategy:
       fail-fast: false
       matrix:

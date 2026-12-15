@@ -356,18 +356,11 @@ std::unique_ptr<column> dispatch_copy_from_arrow_host::operator()<cudf::list_vie
                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr)),
                            0};
 
-  auto result = make_lists_column(static_cast<size_type>(input->length),
-                                  std::move(offsets_column),
-                                  std::move(child_column),
-                                  null_count,
-                                  std::move(*out_mask));
-  // Arrow lets a null list span child values, and a null fixed-size list always does. libcudf
-  // requires null lists to be empty.
-  if (auto const result_view = result->view();
-      null_count > 0 && cudf::detail::has_nonempty_nulls(result_view, stream, mr.as_temporary())) {
-    return cudf::detail::purge_nonempty_nulls(result_view, stream, mr);
-  }
-  return result;
+  return make_lists_column(static_cast<size_type>(input->length),
+                           std::move(offsets_column),
+                           std::move(child_column),
+                           null_count,
+                           std::move(*out_mask));
 }
 
 /**
@@ -543,7 +536,14 @@ std::unique_ptr<table> from_arrow_host(ArrowSchema const* schema,
                    ArrowSchemaView view;
                    NANOARROW_THROW_NOT_OK(ArrowSchemaViewInit(&view, child_schema, nullptr));
                    auto type = arrow_to_cudf_type(&view);
-                   return get_column_copy(&view, child, type, false, stream, mr);
+                   auto col  = get_column_copy(&view, child, type, false, stream, mr);
+                   // Arrow lets null lists and strings span child values, libcudf requires them
+                   // to be empty. Purging the top-level column also purges its descendants.
+                   if (auto const col_view = col->view();
+                       cudf::detail::has_nonempty_nulls(col_view, stream, mr.as_temporary())) {
+                     return cudf::detail::purge_nonempty_nulls(col_view, stream, mr);
+                   }
+                   return col;
                  });
 
   // A zero-column struct still has a length, preserve it as the table row count.
@@ -571,6 +571,12 @@ std::unique_ptr<column> from_arrow_host_column(ArrowSchema const* schema,
 
   auto type   = arrow_to_cudf_type(&view);
   auto result = get_column_copy(&view, &input->array, type, false, stream, mr);
+  // Arrow lets null lists and strings span child values, libcudf requires them to be empty.
+  // Purging the top-level column also purges its descendants.
+  if (auto const result_view = result->view();
+      cudf::detail::has_nonempty_nulls(result_view, stream, mr.as_temporary())) {
+    result = cudf::detail::purge_nonempty_nulls(result_view, stream, mr);
+  }
   cudf::detail::sync_stream(stream);
   return result;
 }

@@ -545,10 +545,9 @@ the API's stream usage. These tests should be placed in the `cpp/tests/streams` 
 corresponding to the header containing the tested APIs, e.g. `cpp/tests/streams/copying_test.cpp`
 for all APIs declared in `cpp/include/cudf/copying.hpp`. These tests should contain a minimal
 invocation of the tested API with no additional assertions since they are solely designed to check
-stream usage. When adding these tests to `cpp/tests/CMakeLists.txt`, the `ConfigureTest` CMake
-function should be provided the arguments `STREAM_MODE testing`. This change is sufficient for
-CTest to set up the test to automatically load the preload library compiled in `testing` mode when
-running the test.
+stream usage. These tests should be declared in `cpp/tests/stream_tests.json` instead of
+`cpp/tests/tests.json`. This is sufficient for CTest to set up the test to automatically load the
+preload library compiled in `testing` mode when running the test.
 
 The rest of the test suite is configured to run with the preload library in `cudf` mode. As a
 result, all test runs with `ctest` will always include stream validation. Since this configuration

@@ -690,6 +690,8 @@ void metadata::sanitize_schema()
       elem.logical_type         = LogicalType{LogicalType::UNDEFINED};
       elem.converted_type       = std::nullopt;
       elem.logical_type_payload = {};
+      elem.decimal_scale        = 0;
+      elem.decimal_precision    = 0;
     }
 
     // Recursive `process` may append to `schema`; index into it each iteration

@@ -75,26 +75,62 @@ std::unique_ptr<column> rolling_window(column_view const& input,
 
 /**
  * @copydoc cudf::rolling_window(column_view const& input,
- *                               column_view const& window_start,
- *                               column_view const& window_end,
+ *                               column_view const& preceding_window,
+ *                               column_view const& following_window,
  *                               size_type min_periods,
  *                               rolling_aggregation const& agg,
- *                               cudf::memory_resources mr);
- *
- * @param stream CUDA stream to use for device memory operations
+ *                               cuda::stream_ref stream,
+ *                               cudf::memory_resources mr)
  */
 std::unique_ptr<column> rolling_window(column_view const& input,
-                                       column_view const& window_start,
-                                       column_view const& window_end,
+                                       column_view const& preceding_window,
+                                       column_view const& following_window,
                                        size_type min_periods,
                                        rolling_aggregation const& agg,
                                        cuda::stream_ref stream,
                                        cudf::memory_resources mr);
 
+/**
+ * @copydoc cudf::aggregate_windows(column_view const& input,
+ *                                  column_view const& window_starts,
+ *                                  column_view const& window_ends,
+ *                                  size_type min_periods,
+ *                                  rolling_aggregation const& agg,
+ *                                  cuda::stream_ref stream,
+ *                                  cudf::memory_resources mr)
+ */
+std::unique_ptr<column> aggregate_windows(column_view const& input,
+                                          column_view const& window_starts,
+                                          column_view const& window_ends,
+                                          size_type min_periods,
+                                          rolling_aggregation const& agg,
+                                          cuda::stream_ref stream,
+                                          cudf::memory_resources mr);
+
 bool is_valid_rolling_aggregation(data_type input_type, aggregation::Kind kind);
 
 /**
- * @brief Construct preceding and following columns for a multi-column order-by RANGE window.
+ * @copydoc cudf::make_window_extents(table_view const& group_keys,
+ *                                    column_view const& orderby,
+ *                                    order order,
+ *                                    null_order null_order,
+ *                                    range_window_type preceding,
+ *                                    range_window_type following,
+ *                                    cuda::stream_ref stream,
+ *                                    cudf::memory_resources mr)
+ */
+[[nodiscard]] std::pair<std::unique_ptr<column>, std::unique_ptr<column>> make_window_extents(
+  table_view const& group_keys,
+  column_view const& orderby,
+  order order,
+  null_order null_order,
+  range_window_type preceding,
+  range_window_type following,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr);
+
+/**
+ * @brief Construct window start and end columns for a multi-column order-by RANGE window.
  *
  * Implementation detail of the multi-column `grouped_range_rolling_window` overload. Multi-column
  * order-by windows support only peer-frame endpoints (`unbounded` and `current_row`) since a scalar
@@ -109,9 +145,9 @@ bool is_valid_rolling_aggregation(data_type input_type, aggregation::Kind kind);
  * @param following Type of the following window. Must be `unbounded` or `current_row`.
  * @param stream CUDA stream used for device memory operations and kernel launches.
  * @param mr Device memory resource used to allocate the returned columns' device memory.
- * @return Pair of preceding and following columns suitable for passing to `rolling_window`.
+ * @return Pair of window start and end columns suitable for passing to `aggregate_windows`.
  */
-[[nodiscard]] std::pair<std::unique_ptr<column>, std::unique_ptr<column>> make_range_windows(
+[[nodiscard]] std::pair<std::unique_ptr<column>, std::unique_ptr<column>> make_window_extents(
   table_view const& group_keys,
   table_view const& orderby,
   host_span<order const> orders,

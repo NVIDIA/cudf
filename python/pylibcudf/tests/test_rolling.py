@@ -207,7 +207,7 @@ def keys(groups):
     return plc.Table([plc.Column.from_arrow(pa.array(groups))])
 
 
-def test_make_range_windows(
+def test_make_window_extents(
     keys,
     orderby,
     sort_order,
@@ -215,7 +215,7 @@ def test_make_range_windows(
     following_endpoint,
     window_bounds,
 ):
-    preceding, following = plc.rolling.make_range_windows(
+    window_starts, window_ends = plc.rolling.make_window_extents(
         keys,
         plc.Column.from_arrow(pa.array(orderby)),
         sort_order,
@@ -224,11 +224,11 @@ def test_make_range_windows(
         following_endpoint,
     )
     starts, ends = window_bounds
-    assert_column_eq(pa.array(starts, type=pa.int32()), preceding)
-    assert_column_eq(pa.array(ends, type=pa.int32()), following)
+    assert_column_eq(pa.array(starts, type=pa.int32()), window_starts)
+    assert_column_eq(pa.array(ends, type=pa.int32()), window_ends)
 
 
-def test_rolling_window_absolute_bounds(
+def test_aggregate_windows(
     keys,
     orderby,
     values,
@@ -237,7 +237,7 @@ def test_rolling_window_absolute_bounds(
     following_endpoint,
     expect,
 ):
-    preceding, following = plc.rolling.make_range_windows(
+    window_starts, window_ends = plc.rolling.make_window_extents(
         keys,
         plc.Column.from_arrow(pa.array(orderby)),
         sort_order,
@@ -245,14 +245,56 @@ def test_rolling_window_absolute_bounds(
         preceding_endpoint,
         following_endpoint,
     )
-    got = plc.rolling.rolling_window(
+    got = plc.rolling.aggregate_windows(
         plc.Column.from_arrow(pa.array(values)),
-        preceding,
-        following,
+        window_starts,
+        window_ends,
         1,
         plc.aggregation.collect_list(),
     )
     assert_column_eq(expect, got)
+
+
+def test_aggregate_windows_variable_count():
+    values = plc.Column.from_arrow(pa.array([5, 4, 7, 6, 8], type=pa.int32()))
+    starts = plc.Column.from_arrow(pa.array([0, 1, 4], type=pa.int32()))
+    ends = plc.Column.from_arrow(pa.array([5, 3, 2], type=pa.int32()))
+    got = plc.rolling.aggregate_windows(
+        values, starts, ends, 1, plc.aggregation.sum()
+    )
+    assert_column_eq(pa.array([30, 11, None], type=pa.int64()), got)
+
+
+def test_deprecated_make_range_windows_and_rolling_window():
+    orderby = plc.Column.from_arrow(
+        pa.array([10, 12, 15, 20, 21], type=pa.int32())
+    )
+    keys = plc.Table(
+        [plc.Column.from_arrow(pa.array([0, 0, 0, 1, 1], type=pa.int32()))]
+    )
+    values = plc.Column.from_arrow(pa.array([1, 2, 3, 4, 5], type=pa.int32()))
+
+    with pytest.warns(FutureWarning, match="make_range_windows is deprecated"):
+        preceding, following = plc.rolling.make_range_windows(
+            keys,
+            orderby,
+            plc.types.Order.ASCENDING,
+            plc.types.NullOrder.BEFORE,
+            plc.rolling.BoundedClosed(
+                plc.Scalar.from_py(2, plc.types.SIZE_TYPE)
+            ),
+            plc.rolling.BoundedClosed(
+                plc.Scalar.from_py(3, plc.types.SIZE_TYPE)
+            ),
+        )
+    assert_column_eq(pa.array([1, 2, 1, 1, 2], type=pa.int32()), preceding)
+    assert_column_eq(pa.array([1, 1, 0, 1, 0], type=pa.int32()), following)
+
+    with pytest.warns(FutureWarning, match="rolling_window is deprecated"):
+        got = plc.rolling.rolling_window(
+            values, preceding, following, 1, plc.aggregation.sum()
+        )
+    assert_column_eq(pa.array([3, 6, 3, 9, 9], type=pa.int64()), got)
 
 
 def test_rolling_windows(

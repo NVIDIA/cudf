@@ -257,13 +257,13 @@ std::unique_ptr<table> grouped_range_rolling_window_impl(table_view const& group
                                         *req.aggregation)) {
         return optimized_unbounded_window(group_keys, req.values, *req.aggregation, stream, mr);
       } else {
-        return detail::rolling_window(req.values,
-                                      preceding_view,
-                                      following_view,
-                                      req.min_periods,
-                                      *req.aggregation,
-                                      stream,
-                                      mr);
+        return detail::aggregate_windows(req.values,
+                                         preceding_view,
+                                         following_view,
+                                         req.min_periods,
+                                         *req.aggregation,
+                                         stream,
+                                         mr);
       }
     });
   return std::make_unique<table>(std::move(results));
@@ -288,7 +288,7 @@ std::unique_ptr<table> grouped_range_rolling_window(table_view const& group_keys
     following,
     orderby.size(),
     [&] {
-      return make_range_windows(
+      return detail::make_window_extents(
         group_keys, orderby, order, null_order, preceding, following, stream, mr.as_temporary());
     },
     stream,
@@ -328,7 +328,7 @@ std::unique_ptr<table> grouped_range_rolling_window(table_view const& group_keys
     following,
     orderby.num_rows(),
     [&] {
-      return detail::make_range_windows(
+      return detail::make_window_extents(
         group_keys, orderby, orders, null_orders, preceding, following, stream, mr.as_temporary());
     },
     stream,
@@ -481,18 +481,18 @@ std::unique_ptr<column> grouped_range_rolling_window(table_view const& group_key
                ? null_order::BEFORE
                : null_order::AFTER)
           : null_order::BEFORE;
-      return make_range_windows(group_keys,
-                                order_by_column,
-                                order,
-                                null_order,
-                                get_window_type(preceding),
-                                get_window_type(following),
-                                stream,
-                                mr.as_temporary());
+      return detail::make_window_extents(group_keys,
+                                         order_by_column,
+                                         order,
+                                         null_order,
+                                         get_window_type(preceding),
+                                         get_window_type(following),
+                                         stream,
+                                         mr.as_temporary());
     }
   }();
 
-  return detail::rolling_window(
+  return detail::aggregate_windows(
     input, preceding_column->view(), following_column->view(), min_periods, aggr, stream, mr);
 }
 

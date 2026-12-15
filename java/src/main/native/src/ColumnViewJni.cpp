@@ -437,16 +437,18 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_quantile(
   JNI_CATCH(env, 0);
 }
 
-JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_rollingWindow(JNIEnv* env,
-                                                                     jclass clazz,
-                                                                     jlong input_col,
-                                                                     jlong default_output_col,
-                                                                     jint min_periods,
-                                                                     jlong agg_ptr,
-                                                                     jint preceding,
-                                                                     jint following,
-                                                                     jlong preceding_col,
-                                                                     jlong following_col)
+JNIEXPORT jlong JNICALL
+Java_ai_rapids_cudf_ColumnView_rollingWindow(JNIEnv* env,
+                                             jclass clazz,
+                                             jlong input_col,
+                                             jlong default_output_col,
+                                             jint min_periods,
+                                             jlong agg_ptr,
+                                             jint preceding,
+                                             jint following,
+                                             jlong preceding_col,
+                                             jlong following_col,
+                                             jboolean window_cols_are_extents)
 {
   JNI_NULL_CHECK(env, input_col, "native handle is null", 0);
   JNI_NULL_CHECK(env, agg_ptr, "aggregation handle is null", 0);
@@ -471,8 +473,16 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_rollingWindow(JNIEnv* env
         *n_input_col, *n_default_output_col, preceding, following, min_periods, *agg);
     } else {
       if (n_preceding_col != nullptr && n_following_col != nullptr) {
-        ret =
-          cudf::rolling_window(*n_input_col, *n_preceding_col, *n_following_col, min_periods, *agg);
+        if (window_cols_are_extents) {
+          ret = cudf::aggregate_windows(
+            *n_input_col, *n_preceding_col, *n_following_col, min_periods, *agg);
+        } else {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+          ret = cudf::rolling_window(
+            *n_input_col, *n_preceding_col, *n_following_col, min_periods, *agg);
+#pragma GCC diagnostic pop
+        }
       } else {
         ret = cudf::rolling_window(*n_input_col, preceding, following, min_periods, *agg);
       }

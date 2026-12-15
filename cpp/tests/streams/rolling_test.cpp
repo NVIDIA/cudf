@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -41,6 +41,8 @@ TEST_F(RollingTest, FixedSizeDefault)
                        cudf::test::get_default_stream());
 }
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 TEST_F(RollingTest, VariableSize)
 {
   cudf::test::fixed_width_column_wrapper<cudf::size_type> input({1, 2, 3, 4, 5, 6, 7, 8, 9});
@@ -54,6 +56,36 @@ TEST_F(RollingTest, VariableSize)
                        *cudf::make_min_aggregation<cudf::rolling_aggregation>(),
                        cudf::test::get_default_stream());
 }
+
+TEST_F(RollingTest, AggregateWindows)
+{
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> input({1, 2, 3, 4, 5, 6, 7, 8, 9});
+  auto const delta =
+    cudf::numeric_scalar<cudf::size_type>{2, true, cudf::test::get_default_stream()};
+  auto const [starts, ends] = cudf::make_window_extents(cudf::table_view{},
+                                                        input,
+                                                        cudf::order::ASCENDING,
+                                                        cudf::null_order::BEFORE,
+                                                        cudf::bounded_closed{delta},
+                                                        cudf::bounded_closed{delta},
+                                                        cudf::test::get_default_stream());
+
+  cudf::aggregate_windows(input,
+                          *starts,
+                          *ends,
+                          1,
+                          *cudf::make_min_aggregation<cudf::rolling_aggregation>(),
+                          cudf::test::get_default_stream());
+
+  cudf::make_range_windows(cudf::table_view{},
+                           input,
+                           cudf::order::ASCENDING,
+                           cudf::null_order::BEFORE,
+                           cudf::bounded_closed{delta},
+                           cudf::bounded_closed{delta},
+                           cudf::test::get_default_stream());
+}
+#pragma GCC diagnostic pop
 
 class GroupedRollingTest : public cudf::test::BaseFixture {};
 

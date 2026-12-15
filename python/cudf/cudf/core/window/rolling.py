@@ -279,7 +279,7 @@ class Rolling(GetAttrGetItemMixin, _RollingBase, Reducible):
     def _plc_windows(self) -> WindowTypePair:
         """
         Return the preceding and following windows to pass into
-        pylibcudf.rolling.rolling_window
+        pylibcudf.rolling.rolling_window or pylibcudf.rolling.aggregate_windows
 
         For ungrouped integer windows these are the (relative) integer window
         sizes, which select the fixed-size rolling window path. Otherwise they
@@ -329,7 +329,7 @@ class Rolling(GetAttrGetItemMixin, _RollingBase, Reducible):
                 pre, fwd = self._fixed_window_sizes
                 # TODO: Expose cudf::grouped_rolling_window and use
                 # that instead (perhaps), or implement an equivalent
-                # to make_range_windows that takes integer window
+                # to make_window_extents that takes integer window
                 # bounds and group keys.
                 orderby_obj = ColumnBase.from_range(range(len(self.obj)))
             if self._group_keys is not None:
@@ -339,7 +339,7 @@ class Rolling(GetAttrGetItemMixin, _RollingBase, Reducible):
             else:
                 group_cols = []
             group_keys = plc.Table(group_cols)
-            return plc.rolling.make_range_windows(
+            return plc.rolling.make_window_extents(
                 group_keys,
                 orderby_obj.plc_column,
                 plc.types.Order.ASCENDING,
@@ -406,13 +406,25 @@ class Rolling(GetAttrGetItemMixin, _RollingBase, Reducible):
                 min_periods = 1
 
         with source_column.access(mode="read", scope="internal"):
-            plc_result = plc.rolling.rolling_window(
-                source_column.plc_column,
-                pre,
-                fwd,
-                min_periods,
-                rolling_agg,
-            )
+            if isinstance(pre, int) and isinstance(fwd, int):
+                plc_result = plc.rolling.rolling_window(
+                    source_column.plc_column,
+                    pre,
+                    fwd,
+                    min_periods,
+                    rolling_agg,
+                )
+            else:
+                assert isinstance(pre, plc.Column) and isinstance(
+                    fwd, plc.Column
+                )
+                plc_result = plc.rolling.aggregate_windows(
+                    source_column.plc_column,
+                    pre,
+                    fwd,
+                    min_periods,
+                    rolling_agg,
+                )
             col = ColumnBase.create(
                 plc_result, dtype_from_pylibcudf_column(plc_result)
             )

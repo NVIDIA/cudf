@@ -153,7 +153,7 @@ void select_and_write_offsets(range_window_type const& preceding,
 
 }  // namespace
 
-std::pair<std::unique_ptr<column>, std::unique_ptr<column>> make_range_windows(
+std::pair<std::unique_ptr<column>, std::unique_ptr<column>> make_window_extents(
   table_view const& group_keys,
   table_view const& orderby,
   host_span<order const> orders,
@@ -173,14 +173,14 @@ std::pair<std::unique_ptr<column>, std::unique_ptr<column>> make_range_windows(
                "ORDER BY column count must match null-order vector");
 
   if (orderby.num_columns() == 1) {
-    return detail::make_range_windows(group_keys,
-                                      orderby.column(0),
-                                      orders.front(),
-                                      null_orders.front(),
-                                      preceding,
-                                      following,
-                                      stream,
-                                      mr);
+    return detail::make_window_extents(group_keys,
+                                       orderby.column(0),
+                                       orders.front(),
+                                       null_orders.front(),
+                                       preceding,
+                                       following,
+                                       stream,
+                                       mr);
   }
 
   auto const is_peer_bound = [](range_window_type const& window) {

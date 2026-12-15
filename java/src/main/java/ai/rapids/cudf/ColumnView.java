@@ -2162,18 +2162,19 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * // result = [9, 16, 17, 21, 14], DType = INT64
    * }</pre>
    *
-   * Windows may also be given per row as columns of absolute row indices (see
-   * {@link WindowOptions.Builder#window(ColumnVector, ColumnVector)}); the same result as above
-   * is obtained with:
+   * Windows may also be given as columns of absolute row indices (see
+   * {@link WindowOptions.Builder#windowExtents(ColumnVector, ColumnVector)}); the same result as
+   * above is obtained with:
    * <pre>{@code
    * ColumnVector start = ColumnVector.fromInts(0, 0, 1, 2, 3);
    * ColumnVector end   = ColumnVector.fromInts(2, 3, 4, 5, 5);
-   * WindowOptions options = WindowOptions.builder().minPeriods(2).window(start, end).build();
+   * WindowOptions options = WindowOptions.builder().minPeriods(2).windowExtents(start, end).build();
    * }</pre>
    *
    * @param op the operation to perform.
    * @param options various window function arguments.
-   * @return Column containing aggregate function result.
+   * @return Column containing aggregate function result. With scalar bounds it has one row per
+   *         input row; with {@link WindowOptions.Builder#windowExtents} it has one row per window.
    * @throws IllegalArgumentException if unsupported window specification * (i.e. other than {@link WindowOptions.FrameType#ROWS} is used.
    */
   public final ColumnVector rollingWindow(RollingAggregation op, WindowOptions options) {
@@ -2195,7 +2196,8 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
               p == null || !p.isValid() ? 0 : p.getInt(),
               f == null || !f.isValid() ? 0 : f.getInt(),
               options.getPrecedingCol() == null ? 0 : options.getPrecedingCol().getNativeView(),
-              options.getFollowingCol() == null ? 0 : options.getFollowingCol().getNativeView()));
+              options.getFollowingCol() == null ? 0 : options.getFollowingCol().getNativeView(),
+              options.areWindowColsExtents()));
     } finally {
       Aggregation.close(nativePtr);
     }
@@ -5213,7 +5215,8 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
       int preceding,
       int following,
       long preceding_col,
-      long following_col);
+      long following_col,
+      boolean windowColsAreExtents);
 
   private static native long scan(long viewHandle, long aggregation,
       boolean isInclusive, boolean includeNulls) throws CudfException;

@@ -13,6 +13,7 @@
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/rolling.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/rolling.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -25,7 +26,9 @@
 #include <cub/device/device_segmented_reduce.cuh>
 #include <cuda/buffer>
 #include <cuda/functional>
+#include <cuda/iterator>
 #include <cuda/stream>
+#include <thrust/for_each.h>
 
 #include <cstddef>
 #include <memory>
@@ -104,7 +107,7 @@ std::unique_ptr<column> make_range_window(
     window);
 }
 
-std::pair<std::unique_ptr<column>, std::unique_ptr<column>> make_range_windows(
+std::pair<std::unique_ptr<column>, std::unique_ptr<column>> make_window_extents(
   table_view const& group_keys,
   column_view const& orderby,
   order order,
@@ -114,6 +117,9 @@ std::pair<std::unique_ptr<column>, std::unique_ptr<column>> make_range_windows(
   cuda::stream_ref stream,
   cudf::memory_resources mr)
 {
+  CUDF_EXPECTS(
+    group_keys.num_columns() == 0 || group_keys.num_rows() == orderby.size(),
+    "If a grouping table is provided, it must have same number of rows as the orderby column.");
   if (group_keys.num_columns() > 0) {
     using cudf::groupby::detail::groupby_helper;
     groupby_helper helper{group_keys, null_policy::INCLUDE, sorted::YES};
@@ -155,7 +161,39 @@ std::pair<std::unique_ptr<column>, std::unique_ptr<column>> make_range_windows(
   }
 }
 
+void extents_to_relative_windows(mutable_column_view starts,
+                                 mutable_column_view ends,
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
+{
+  if (starts.size() == 0) { return; }
+  auto* d_starts = starts.begin<size_type>();
+  auto* d_ends   = ends.begin<size_type>();
+  thrust::for_each(cudf::detail::exec_policy_nosync(stream, mr),
+                   cuda::counting_iterator<size_type>{0},
+                   cuda::counting_iterator<size_type>{starts.size()},
+                   [d_starts, d_ends] __device__(size_type i) {
+                     d_starts[i] = i - d_starts[i] + 1;
+                     d_ends[i]   = d_ends[i] - i - 1;
+                   });
+}
+
 }  // namespace detail
+
+std::pair<std::unique_ptr<column>, std::unique_ptr<column>> make_window_extents(
+  table_view const& group_keys,
+  column_view const& orderby,
+  order order,
+  null_order null_order,
+  range_window_type preceding,
+  range_window_type following,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  return detail::make_window_extents(
+    group_keys, orderby, order, null_order, preceding, following, stream, mr);
+}
 
 std::pair<std::unique_ptr<column>, std::unique_ptr<column>> make_range_windows(
   table_view const& group_keys,
@@ -168,11 +206,10 @@ std::pair<std::unique_ptr<column>, std::unique_ptr<column>> make_range_windows(
   cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  CUDF_EXPECTS(
-    group_keys.num_columns() == 0 || group_keys.num_rows() == orderby.size(),
-    "If a grouping table is provided, it must have same number of rows as the orderby column.");
-  return detail::make_range_windows(
+  auto [starts, ends] = detail::make_window_extents(
     group_keys, orderby, order, null_order, preceding, following, stream, mr);
+  detail::extents_to_relative_windows(starts->mutable_view(), ends->mutable_view(), stream, mr);
+  return {std::move(starts), std::move(ends)};
 }
 
 }  // namespace CUDF_EXPORT cudf

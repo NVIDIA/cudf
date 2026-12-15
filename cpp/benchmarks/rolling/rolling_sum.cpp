@@ -60,11 +60,11 @@ void bench_row_variable_rolling_sum(nvbench::state& state, nvbench::type_list<Ty
     return create_random_column(cudf::type_to_id<Type>(), row_count{num_rows}, profile);
   }();
 
-  auto preceding = [&] {
+  auto starts = [&] {
     auto data = std::vector<cudf::size_type>(num_rows);
     auto it   = cuda::counting_iterator<cudf::size_type>{0};
     std::transform(it, it + num_rows, data.begin(), [num_rows, preceding_size](auto i) {
-      return std::min(i + 1, std::max(preceding_size, i + 1 - num_rows));
+      return std::clamp(i - preceding_size + 1, cudf::size_type{0}, num_rows);
     });
     auto buf = cuda::device_buffer<cudf::size_type>(cudf::get_default_stream(),
                                                     cudf::get_current_device_resource_ref(),
@@ -78,11 +78,11 @@ void bench_row_variable_rolling_sum(nvbench::state& state, nvbench::type_list<Ty
                                           0);
   }();
 
-  auto following = [&] {
+  auto ends = [&] {
     auto data = std::vector<cudf::size_type>(num_rows);
     auto it   = cuda::counting_iterator<cudf::size_type>{0};
     std::transform(it, it + num_rows, data.begin(), [num_rows, following_size](auto i) {
-      return std::max(-i - 1, std::min(following_size, num_rows - i - 1));
+      return std::clamp(i + following_size + 1, cudf::size_type{0}, num_rows);
     });
     auto buf = cuda::device_buffer<cudf::size_type>(cudf::get_default_stream(),
                                                     cudf::get_current_device_resource_ref(),
@@ -102,7 +102,7 @@ void bench_row_variable_rolling_sum(nvbench::state& state, nvbench::type_list<Ty
   state.set_cuda_stream(nvbench::make_cuda_stream_view(cudf::get_default_stream().get()));
   state.exec(nvbench::exec_tag::sync, [&](nvbench::launch& launch) {
     auto const result =
-      cudf::rolling_window(vals->view(), preceding->view(), following->view(), 1, *req);
+      cudf::aggregate_windows(vals->view(), starts->view(), ends->view(), 1, *req);
   });
   auto const elapsed_time = state.get_summary("nv/cold/time/gpu/mean").get_float64("value");
   state.add_element_count(static_cast<double>(num_rows) / elapsed_time / 1'000'000., "Mrows/s");

@@ -76,7 +76,28 @@ cpdef Column rolling_window(
     DeviceMemoryResource mr = *,
 )
 
+cpdef Column aggregate_windows(
+    Column source,
+    Column window_starts,
+    Column window_ends,
+    size_type min_periods,
+    Aggregation agg,
+    object stream = *,
+    DeviceMemoryResource mr = *,
+)
+
 cpdef bool is_valid_rolling_aggregation(DataType source, Aggregation agg)
+
+cpdef tuple[Column, Column] make_window_extents(
+    Table group_keys,
+    Column orderby,
+    order order,
+    null_order null_order,
+    PrecedingRangeWindowType preceding,
+    FollowingRangeWindowType following,
+    object stream = *,
+    DeviceMemoryResource mr = *,
+)
 
 cpdef tuple[Column, Column] make_range_windows(
     Table group_keys,

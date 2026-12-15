@@ -97,8 +97,16 @@ void rolling_output_type_matches(cudf::column_view const& empty_input,
     rolling_output_type_matches(
       rolling_output_numeric_bounds->view(), expected_type, expected_child_type);
 
+    auto aggregated_output_columnar_bounds =
+      cudf::aggregate_windows(empty_input, *preceding_col, *following_col, min_periods, *agg);
+    rolling_output_type_matches(
+      aggregated_output_columnar_bounds->view(), expected_type, expected_child_type);
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
     auto rolling_output_columnar_bounds =
       cudf::rolling_window(empty_input, *preceding_col, *following_col, min_periods, *agg);
+#pragma GCC diagnostic pop
     rolling_output_type_matches(
       rolling_output_columnar_bounds->view(), expected_type, expected_child_type);
 

@@ -35,7 +35,7 @@ using size_type_column = cudf::test::fixed_width_column_wrapper<cudf::size_type>
  * @brief Convert window extents relative to the current row into absolute row indices.
  *
  * The expectations in this file are written relative to the current row `i` (`preceding` counts
- * the current row). `make_range_windows` returns the absolute half-open window
+ * the current row). `make_window_extents` returns the absolute half-open window
  * `[i - preceding + 1, i + following + 1)`.
  */
 std::pair<size_type_column, size_type_column> relative_to_absolute(
@@ -51,7 +51,7 @@ std::pair<size_type_column, size_type_column> relative_to_absolute(
 }
 
 /**
- * @brief Compare `make_range_windows` output against expectations written as relative extents.
+ * @brief Compare `make_window_extents` output against expectations written as relative extents.
  */
 void expect_range_windows_equal(
   std::pair<std::unique_ptr<cudf::column>, std::unique_ptr<cudf::column>> const& result,
@@ -76,26 +76,26 @@ TEST(MultiOrderByRangeWindows, UngroupedPeerBounds)
   auto const orderby = cudf::table_view{{orderby0, orderby1}};
 
   expect_range_windows_equal(
-    cudf::detail::make_range_windows(cudf::table_view{},
-                                     orderby,
-                                     orders,
-                                     null_orders,
-                                     cudf::current_row{},
-                                     cudf::current_row{},
-                                     cudf::get_default_stream(),
-                                     cudf::get_current_device_resource_ref()),
+    cudf::detail::make_window_extents(cudf::table_view{},
+                                      orderby,
+                                      orders,
+                                      null_orders,
+                                      cudf::current_row{},
+                                      cudf::current_row{},
+                                      cudf::get_default_stream(),
+                                      cudf::get_current_device_resource_ref()),
     size_type_column{1, 2, 1, 1, 2, 1},
     size_type_column{1, 0, 0, 1, 0, 0});
 
   expect_range_windows_equal(
-    cudf::detail::make_range_windows(cudf::table_view{},
-                                     orderby,
-                                     orders,
-                                     null_orders,
-                                     cudf::unbounded{},
-                                     cudf::current_row{},
-                                     cudf::get_default_stream(),
-                                     cudf::get_current_device_resource_ref()),
+    cudf::detail::make_window_extents(cudf::table_view{},
+                                      orderby,
+                                      orders,
+                                      null_orders,
+                                      cudf::unbounded{},
+                                      cudf::current_row{},
+                                      cudf::get_default_stream(),
+                                      cudf::get_current_device_resource_ref()),
     size_type_column{1, 2, 3, 4, 5, 6},
     size_type_column{1, 0, 0, 1, 0, 0});
 }
@@ -110,26 +110,26 @@ TEST(MultiOrderByRangeWindows, GroupedPeerBounds)
   std::vector<cudf::null_order> null_orders{cudf::null_order::BEFORE, cudf::null_order::BEFORE};
 
   expect_range_windows_equal(
-    cudf::detail::make_range_windows(cudf::table_view{{group_keys}},
-                                     cudf::table_view{{orderby0, orderby1}},
-                                     orders,
-                                     null_orders,
-                                     cudf::unbounded{},
-                                     cudf::current_row{},
-                                     cudf::get_default_stream(),
-                                     cudf::get_current_device_resource_ref()),
+    cudf::detail::make_window_extents(cudf::table_view{{group_keys}},
+                                      cudf::table_view{{orderby0, orderby1}},
+                                      orders,
+                                      null_orders,
+                                      cudf::unbounded{},
+                                      cudf::current_row{},
+                                      cudf::get_default_stream(),
+                                      cudf::get_current_device_resource_ref()),
     size_type_column{1, 2, 3, 1, 2, 3, 4, 5},
     size_type_column{0, 0, 0, 1, 0, 0, 1, 0});
 
   expect_range_windows_equal(
-    cudf::detail::make_range_windows(cudf::table_view{{group_keys}},
-                                     cudf::table_view{{orderby0, orderby1}},
-                                     orders,
-                                     null_orders,
-                                     cudf::current_row{},
-                                     cudf::unbounded{},
-                                     cudf::get_default_stream(),
-                                     cudf::get_current_device_resource_ref()),
+    cudf::detail::make_window_extents(cudf::table_view{{group_keys}},
+                                      cudf::table_view{{orderby0, orderby1}},
+                                      orders,
+                                      null_orders,
+                                      cudf::current_row{},
+                                      cudf::unbounded{},
+                                      cudf::get_default_stream(),
+                                      cudf::get_current_device_resource_ref()),
     size_type_column{1, 1, 1, 1, 2, 1, 1, 2},
     size_type_column{2, 1, 0, 4, 3, 2, 1, 0});
 }
@@ -144,26 +144,26 @@ TEST(MultiOrderByRangeWindows, GroupedPeerBoundsAscDesc)
   std::vector<cudf::null_order> null_orders{cudf::null_order::BEFORE, cudf::null_order::BEFORE};
 
   expect_range_windows_equal(
-    cudf::detail::make_range_windows(cudf::table_view{{group_keys}},
-                                     cudf::table_view{{orderby0, orderby1}},
-                                     orders,
-                                     null_orders,
-                                     cudf::unbounded{},
-                                     cudf::current_row{},
-                                     cudf::get_default_stream(),
-                                     cudf::get_current_device_resource_ref()),
+    cudf::detail::make_window_extents(cudf::table_view{{group_keys}},
+                                      cudf::table_view{{orderby0, orderby1}},
+                                      orders,
+                                      null_orders,
+                                      cudf::unbounded{},
+                                      cudf::current_row{},
+                                      cudf::get_default_stream(),
+                                      cudf::get_current_device_resource_ref()),
     size_type_column{1, 2, 3, 1, 2, 3, 4, 5},
     size_type_column{0, 0, 0, 0, 1, 0, 1, 0});
 
   expect_range_windows_equal(
-    cudf::detail::make_range_windows(cudf::table_view{{group_keys}},
-                                     cudf::table_view{{orderby0, orderby1}},
-                                     orders,
-                                     null_orders,
-                                     cudf::current_row{},
-                                     cudf::unbounded{},
-                                     cudf::get_default_stream(),
-                                     cudf::get_current_device_resource_ref()),
+    cudf::detail::make_window_extents(cudf::table_view{{group_keys}},
+                                      cudf::table_view{{orderby0, orderby1}},
+                                      orders,
+                                      null_orders,
+                                      cudf::current_row{},
+                                      cudf::unbounded{},
+                                      cudf::get_default_stream(),
+                                      cudf::get_current_device_resource_ref()),
     size_type_column{1, 1, 1, 1, 1, 2, 1, 2},
     size_type_column{2, 1, 0, 4, 3, 2, 1, 0});
 }
@@ -178,26 +178,26 @@ TEST(MultiOrderByRangeWindows, GroupedPeerBoundsDescDesc)
   std::vector<cudf::null_order> null_orders{cudf::null_order::BEFORE, cudf::null_order::BEFORE};
 
   expect_range_windows_equal(
-    cudf::detail::make_range_windows(cudf::table_view{{group_keys}},
-                                     cudf::table_view{{orderby0, orderby1}},
-                                     orders,
-                                     null_orders,
-                                     cudf::unbounded{},
-                                     cudf::current_row{},
-                                     cudf::get_default_stream(),
-                                     cudf::get_current_device_resource_ref()),
+    cudf::detail::make_window_extents(cudf::table_view{{group_keys}},
+                                      cudf::table_view{{orderby0, orderby1}},
+                                      orders,
+                                      null_orders,
+                                      cudf::unbounded{},
+                                      cudf::current_row{},
+                                      cudf::get_default_stream(),
+                                      cudf::get_current_device_resource_ref()),
     size_type_column{1, 2, 3, 1, 2, 3, 4, 5},
     size_type_column{0, 0, 0, 1, 0, 0, 1, 0});
 
   expect_range_windows_equal(
-    cudf::detail::make_range_windows(cudf::table_view{{group_keys}},
-                                     cudf::table_view{{orderby0, orderby1}},
-                                     orders,
-                                     null_orders,
-                                     cudf::current_row{},
-                                     cudf::unbounded{},
-                                     cudf::get_default_stream(),
-                                     cudf::get_current_device_resource_ref()),
+    cudf::detail::make_window_extents(cudf::table_view{{group_keys}},
+                                      cudf::table_view{{orderby0, orderby1}},
+                                      orders,
+                                      null_orders,
+                                      cudf::current_row{},
+                                      cudf::unbounded{},
+                                      cudf::get_default_stream(),
+                                      cudf::get_current_device_resource_ref()),
     size_type_column{1, 1, 1, 1, 2, 1, 1, 2},
     size_type_column{2, 1, 0, 4, 3, 2, 1, 0});
 }
@@ -211,14 +211,14 @@ TEST(MultiOrderByRangeWindows, CurrentRowIncludesNullPeers)
   std::vector<cudf::null_order> null_orders{cudf::null_order::BEFORE, cudf::null_order::BEFORE};
 
   expect_range_windows_equal(
-    cudf::detail::make_range_windows(cudf::table_view{},
-                                     cudf::table_view{{orderby0, orderby1}},
-                                     orders,
-                                     null_orders,
-                                     cudf::current_row{},
-                                     cudf::current_row{},
-                                     cudf::get_default_stream(),
-                                     cudf::get_current_device_resource_ref()),
+    cudf::detail::make_window_extents(cudf::table_view{},
+                                      cudf::table_view{{orderby0, orderby1}},
+                                      orders,
+                                      null_orders,
+                                      cudf::current_row{},
+                                      cudf::current_row{},
+                                      cudf::get_default_stream(),
+                                      cudf::get_current_device_resource_ref()),
     size_type_column{1, 2, 1, 1},
     size_type_column{1, 0, 0, 0});
 }
@@ -249,14 +249,14 @@ TEST(MultiOrderByRangeWindows, CurrentRowPeerDetectionAcrossAllNullPositions)
           auto const sorted = cudf::sort(unsorted, orders, null_orders);
 
           auto const [preceding, following] =
-            cudf::detail::make_range_windows(cudf::table_view{},
-                                             sorted->view(),
-                                             orders,
-                                             null_orders,
-                                             cudf::current_row{},
-                                             cudf::current_row{},
-                                             cudf::get_default_stream(),
-                                             cudf::get_current_device_resource_ref());
+            cudf::detail::make_window_extents(cudf::table_view{},
+                                              sorted->view(),
+                                              orders,
+                                              null_orders,
+                                              cudf::current_row{},
+                                              cudf::current_row{},
+                                              cudf::get_default_stream(),
+                                              cudf::get_current_device_resource_ref());
 
           auto const [preceding_host, _p_valid] = cudf::test::to_host<cudf::size_type>(*preceding);
           auto const [following_host, _f_valid] = cudf::test::to_host<cudf::size_type>(*following);
@@ -287,14 +287,14 @@ TEST(MultiOrderByRangeWindows, BoundedRangesAreUnsupported)
   std::vector<cudf::null_order> null_orders{cudf::null_order::BEFORE, cudf::null_order::BEFORE};
 
   EXPECT_THROW(
-    static_cast<void>(cudf::detail::make_range_windows(cudf::table_view{},
-                                                       cudf::table_view{{orderby0, orderby1}},
-                                                       orders,
-                                                       null_orders,
-                                                       cudf::bounded_closed{*delta},
-                                                       cudf::current_row{},
-                                                       cudf::get_default_stream(),
-                                                       cudf::get_current_device_resource_ref())),
+    static_cast<void>(cudf::detail::make_window_extents(cudf::table_view{},
+                                                        cudf::table_view{{orderby0, orderby1}},
+                                                        orders,
+                                                        null_orders,
+                                                        cudf::bounded_closed{*delta},
+                                                        cudf::current_row{},
+                                                        cudf::get_default_stream(),
+                                                        cudf::get_current_device_resource_ref())),
     cudf::logic_error);
 }
 
@@ -339,7 +339,7 @@ struct UngroupedBase : cudf::test::BaseFixture {
                 cudf::column_view const& expect_preceding,
                 cudf::column_view const& expect_following)
   {
-    auto result = cudf::make_range_windows(
+    auto result = cudf::make_window_extents(
       cudf::table_view{}, orderby, order, null_order, preceding, following);
     expect_range_windows_equal(result, expect_preceding, expect_following);
   }
@@ -879,7 +879,7 @@ struct GroupedBase : cudf::test::BaseFixture {
                 cudf::column_view const& expect_preceding,
                 cudf::column_view const& expect_following)
   {
-    auto result = cudf::make_range_windows(
+    auto result = cudf::make_window_extents(
       cudf::table_view{{this->group_keys}}, orderby, order, null_order, preceding, following);
     expect_range_windows_equal(result, expect_preceding, expect_following);
   }
@@ -1852,18 +1852,18 @@ void expect_column_delta_matches_scalar(cudf::table_view const& group_keys,
   cudf::column_view const delta_col = delta_wrapper;
   auto const scalar                 = cudf::make_fixed_width_scalar<T>(delta_value);
 
-  auto const closed_column = cudf::make_range_windows(group_keys,
-                                                      orderby,
-                                                      order,
-                                                      null_order,
-                                                      cudf::bounded_closed_column{delta_col},
-                                                      cudf::bounded_closed_column{delta_col});
-  auto const closed_scalar = cudf::make_range_windows(group_keys,
-                                                      orderby,
-                                                      order,
-                                                      null_order,
-                                                      cudf::bounded_closed{*scalar},
-                                                      cudf::bounded_closed{*scalar});
+  auto const closed_column = cudf::make_window_extents(group_keys,
+                                                       orderby,
+                                                       order,
+                                                       null_order,
+                                                       cudf::bounded_closed_column{delta_col},
+                                                       cudf::bounded_closed_column{delta_col});
+  auto const closed_scalar = cudf::make_window_extents(group_keys,
+                                                       orderby,
+                                                       order,
+                                                       null_order,
+                                                       cudf::bounded_closed{*scalar},
+                                                       cudf::bounded_closed{*scalar});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(closed_column.first->view(),
                                  closed_scalar.first->view(),
                                  cudf::test::debug_output_level::ALL_ERRORS);
@@ -1871,18 +1871,18 @@ void expect_column_delta_matches_scalar(cudf::table_view const& group_keys,
                                  closed_scalar.second->view(),
                                  cudf::test::debug_output_level::ALL_ERRORS);
 
-  auto const open_column = cudf::make_range_windows(group_keys,
-                                                    orderby,
-                                                    order,
-                                                    null_order,
-                                                    cudf::bounded_open_column{delta_col},
-                                                    cudf::bounded_open_column{delta_col});
-  auto const open_scalar = cudf::make_range_windows(group_keys,
-                                                    orderby,
-                                                    order,
-                                                    null_order,
-                                                    cudf::bounded_open{*scalar},
-                                                    cudf::bounded_open{*scalar});
+  auto const open_column = cudf::make_window_extents(group_keys,
+                                                     orderby,
+                                                     order,
+                                                     null_order,
+                                                     cudf::bounded_open_column{delta_col},
+                                                     cudf::bounded_open_column{delta_col});
+  auto const open_scalar = cudf::make_window_extents(group_keys,
+                                                     orderby,
+                                                     order,
+                                                     null_order,
+                                                     cudf::bounded_open{*scalar},
+                                                     cudf::bounded_open{*scalar});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(open_column.first->view(),
                                  open_scalar.first->view(),
                                  cudf::test::debug_output_level::ALL_ERRORS);
@@ -1978,12 +1978,12 @@ TEST(UngroupedColumnDeltaRangeWindows, VaryingDeltaMatchesPerRowScalar)
   auto const delta_col        = ints_column(deltas.begin(), deltas.end());
   cudf::column_view const dcv = delta_col;
 
-  auto const result         = cudf::make_range_windows(cudf::table_view{},
-                                               orderby,
-                                               cudf::order::ASCENDING,
-                                               cudf::null_order::BEFORE,
-                                               cudf::bounded_closed_column{dcv},
-                                               cudf::bounded_closed_column{dcv});
+  auto const result         = cudf::make_window_extents(cudf::table_view{},
+                                                orderby,
+                                                cudf::order::ASCENDING,
+                                                cudf::null_order::BEFORE,
+                                                cudf::bounded_closed_column{dcv},
+                                                cudf::bounded_closed_column{dcv});
   auto const preceding_host = cudf::test::to_host<cudf::size_type>(result.first->view()).first;
   auto const following_host = cudf::test::to_host<cudf::size_type>(result.second->view()).first;
 
@@ -1992,12 +1992,12 @@ TEST(UngroupedColumnDeltaRangeWindows, VaryingDeltaMatchesPerRowScalar)
   std::set<int32_t> const unique_deltas(deltas.begin(), deltas.end());
   for (int32_t const d : unique_deltas) {
     auto const scalar = cudf::make_fixed_width_scalar<int32_t>(d);
-    auto const sc     = cudf::make_range_windows(cudf::table_view{},
-                                             orderby,
-                                             cudf::order::ASCENDING,
-                                             cudf::null_order::BEFORE,
-                                             cudf::bounded_closed{*scalar},
-                                             cudf::bounded_closed{*scalar});
+    auto const sc     = cudf::make_window_extents(cudf::table_view{},
+                                              orderby,
+                                              cudf::order::ASCENDING,
+                                              cudf::null_order::BEFORE,
+                                              cudf::bounded_closed{*scalar},
+                                              cudf::bounded_closed{*scalar});
     auto const sp     = cudf::test::to_host<cudf::size_type>(sc.first->view()).first;
     auto const sf     = cudf::test::to_host<cudf::size_type>(sc.second->view()).first;
     for (cudf::size_type i = 0; i < n; ++i) {
@@ -2019,36 +2019,36 @@ TEST(UngroupedColumnDeltaRangeWindows, ValidationThrows)
   {
     auto const bad              = ints_column{1, 1, 1};
     cudf::column_view const dcv = bad;
-    EXPECT_THROW(static_cast<void>(cudf::make_range_windows(cudf::table_view{},
-                                                            orderby,
-                                                            cudf::order::ASCENDING,
-                                                            cudf::null_order::BEFORE,
-                                                            cudf::bounded_closed_column{dcv},
-                                                            cudf::current_row{})),
+    EXPECT_THROW(static_cast<void>(cudf::make_window_extents(cudf::table_view{},
+                                                             orderby,
+                                                             cudf::order::ASCENDING,
+                                                             cudf::null_order::BEFORE,
+                                                             cudf::bounded_closed_column{dcv},
+                                                             cudf::current_row{})),
                  cudf::logic_error);
   }
   // Delta column contains nulls.
   {
     auto const bad              = ints_column{{1, 1, 1, 1, 1}, cudf::test::iterators::null_at(2)};
     cudf::column_view const dcv = bad;
-    EXPECT_THROW(static_cast<void>(cudf::make_range_windows(cudf::table_view{},
-                                                            orderby,
-                                                            cudf::order::ASCENDING,
-                                                            cudf::null_order::BEFORE,
-                                                            cudf::bounded_closed_column{dcv},
-                                                            cudf::current_row{})),
+    EXPECT_THROW(static_cast<void>(cudf::make_window_extents(cudf::table_view{},
+                                                             orderby,
+                                                             cudf::order::ASCENDING,
+                                                             cudf::null_order::BEFORE,
+                                                             cudf::bounded_closed_column{dcv},
+                                                             cudf::current_row{})),
                  cudf::logic_error);
   }
   // Delta column type differs from the orderby type.
   {
     auto const bad              = cudf::test::fixed_width_column_wrapper<int64_t>{1, 1, 1, 1, 1};
     cudf::column_view const dcv = bad;
-    EXPECT_THROW(static_cast<void>(cudf::make_range_windows(cudf::table_view{},
-                                                            orderby,
-                                                            cudf::order::ASCENDING,
-                                                            cudf::null_order::BEFORE,
-                                                            cudf::bounded_closed_column{dcv},
-                                                            cudf::current_row{})),
+    EXPECT_THROW(static_cast<void>(cudf::make_window_extents(cudf::table_view{},
+                                                             orderby,
+                                                             cudf::order::ASCENDING,
+                                                             cudf::null_order::BEFORE,
+                                                             cudf::bounded_closed_column{dcv},
+                                                             cudf::current_row{})),
                  cudf::data_type_error);
   }
 }
@@ -2061,12 +2061,12 @@ TEST(UngroupedColumnDeltaRangeWindows, FixedPointOrderByRejectsColumnDelta)
     cudf::test::fixed_point_column_wrapper<int32_t>({1, 1, 1, 1, 1}, numeric::scale_type{0});
   cudf::column_view const ocv = orderby;
   cudf::column_view const dcv = delta;
-  EXPECT_THROW(static_cast<void>(cudf::make_range_windows(cudf::table_view{},
-                                                          ocv,
-                                                          cudf::order::ASCENDING,
-                                                          cudf::null_order::BEFORE,
-                                                          cudf::bounded_closed_column{dcv},
-                                                          cudf::current_row{})),
+  EXPECT_THROW(static_cast<void>(cudf::make_window_extents(cudf::table_view{},
+                                                           ocv,
+                                                           cudf::order::ASCENDING,
+                                                           cudf::null_order::BEFORE,
+                                                           cudf::bounded_closed_column{dcv},
+                                                           cudf::current_row{})),
                cudf::data_type_error);
 }
 
@@ -2081,14 +2081,14 @@ TEST(MultiOrderByColumnDeltaRangeWindows, ColumnBoundsAreUnsupported)
   std::vector<cudf::null_order> null_orders{cudf::null_order::BEFORE, cudf::null_order::BEFORE};
 
   EXPECT_THROW(
-    static_cast<void>(cudf::detail::make_range_windows(cudf::table_view{},
-                                                       cudf::table_view{{orderby0, orderby1}},
-                                                       orders,
-                                                       null_orders,
-                                                       cudf::bounded_closed_column{dcv},
-                                                       cudf::current_row{},
-                                                       cudf::get_default_stream(),
-                                                       cudf::get_current_device_resource_ref())),
+    static_cast<void>(cudf::detail::make_window_extents(cudf::table_view{},
+                                                        cudf::table_view{{orderby0, orderby1}},
+                                                        orders,
+                                                        null_orders,
+                                                        cudf::bounded_closed_column{dcv},
+                                                        cudf::current_row{},
+                                                        cudf::get_default_stream(),
+                                                        cudf::get_current_device_resource_ref())),
     cudf::logic_error);
 }
 
@@ -2110,18 +2110,18 @@ TEST(UngroupedColumnDeltaRangeWindows, TimestampColumnDeltaMatchesScalar)
   cudf::column_view const delta_col = delta_wrapper;
   auto const scalar                 = cudf::duration_scalar<Duration>{Duration{2000}, true};
 
-  auto const column_result = cudf::make_range_windows(cudf::table_view{},
-                                                      orderby,
-                                                      cudf::order::ASCENDING,
-                                                      cudf::null_order::BEFORE,
-                                                      cudf::bounded_closed_column{delta_col},
-                                                      cudf::bounded_closed_column{delta_col});
-  auto const scalar_result = cudf::make_range_windows(cudf::table_view{},
-                                                      orderby,
-                                                      cudf::order::ASCENDING,
-                                                      cudf::null_order::BEFORE,
-                                                      cudf::bounded_closed{scalar},
-                                                      cudf::bounded_closed{scalar});
+  auto const column_result = cudf::make_window_extents(cudf::table_view{},
+                                                       orderby,
+                                                       cudf::order::ASCENDING,
+                                                       cudf::null_order::BEFORE,
+                                                       cudf::bounded_closed_column{delta_col},
+                                                       cudf::bounded_closed_column{delta_col});
+  auto const scalar_result = cudf::make_window_extents(cudf::table_view{},
+                                                       orderby,
+                                                       cudf::order::ASCENDING,
+                                                       cudf::null_order::BEFORE,
+                                                       cudf::bounded_closed{scalar},
+                                                       cudf::bounded_closed{scalar});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(column_result.first->view(),
                                  scalar_result.first->view(),
                                  cudf::test::debug_output_level::ALL_ERRORS);
@@ -2129,3 +2129,37 @@ TEST(UngroupedColumnDeltaRangeWindows, TimestampColumnDeltaMatchesScalar)
                                  scalar_result.second->view(),
                                  cudf::test::debug_output_level::ALL_ERRORS);
 }
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+TEST(DeprecatedRangeWindows, MatchesRelativeExtentsAndRollingWindow)
+{
+  auto const group_keys = ints_column{0, 0, 0, 1, 1};
+  auto const orderby    = ints_column{10, 12, 15, 20, 21};
+  auto const values     = ints_column{1, 2, 3, 4, 5};
+  auto const prec_delta = cudf::make_fixed_width_scalar<int32_t>(2);
+  auto const foll_delta = cudf::make_fixed_width_scalar<int32_t>(3);
+
+  auto const [preceding, following] = cudf::make_range_windows(cudf::table_view{{group_keys}},
+                                                               orderby,
+                                                               cudf::order::ASCENDING,
+                                                               cudf::null_order::BEFORE,
+                                                               cudf::bounded_closed{*prec_delta},
+                                                               cudf::bounded_closed{*foll_delta});
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(preceding->view(), size_type_column{1, 2, 1, 1, 2});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(following->view(), size_type_column{1, 1, 0, 1, 0});
+
+  auto const [starts, ends] = cudf::make_window_extents(cudf::table_view{{group_keys}},
+                                                        orderby,
+                                                        cudf::order::ASCENDING,
+                                                        cudf::null_order::BEFORE,
+                                                        cudf::bounded_closed{*prec_delta},
+                                                        cudf::bounded_closed{*foll_delta});
+
+  auto const sum          = cudf::make_sum_aggregation<cudf::rolling_aggregation>();
+  auto const deprecated   = cudf::rolling_window(values, *preceding, *following, 1, *sum);
+  auto const non_depr_res = cudf::aggregate_windows(values, *starts, *ends, 1, *sum);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(deprecated->view(), non_depr_res->view());
+}
+#pragma GCC diagnostic pop

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from libcpp cimport bool
 from libcpp.memory cimport unique_ptr
@@ -57,6 +57,15 @@ cdef extern from "cudf/rolling.hpp" namespace "cudf" nogil:
         cudaStream_t stream,
         device_async_resource_ref mr) except +libcudf_exception_handler
 
+    cdef unique_ptr[column] aggregate_windows(
+        column_view source,
+        column_view window_starts,
+        column_view window_ends,
+        size_type min_periods,
+        rolling_aggregation& agg,
+        cudaStream_t stream,
+        device_async_resource_ref mr) except +libcudf_exception_handler
+
     cdef unique_ptr[column] rolling_window(
         column_view source,
         size_type preceding_window,
@@ -65,6 +74,17 @@ cdef extern from "cudf/rolling.hpp" namespace "cudf" nogil:
         rolling_aggregation& agg,
         cudaStream_t stream,
         device_async_resource_ref mr) except +libcudf_exception_handler
+
+    cdef pair[unique_ptr[column], unique_ptr[column]] make_window_extents(
+        const table_view& group_keys,
+        const column_view& orderby,
+        order order,
+        null_order null_order,
+        range_window_type preceding,
+        range_window_type following,
+        cudaStream_t stream,
+        device_async_resource_ref mr
+    ) except +libcudf_exception_handler
 
     cdef pair[unique_ptr[column], unique_ptr[column]] make_range_windows(
         const table_view& group_keys,

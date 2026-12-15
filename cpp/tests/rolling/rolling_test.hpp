@@ -19,9 +19,9 @@
  * @brief Convert window extents relative to the current row into absolute row indices.
  *
  * Many tests are most naturally written with per-row relative extents: row `i` aggregates over
- * `[i - preceding[i] + 1, i + following[i]]` (so `preceding` counts the current row). The
- * variable-window `rolling_window` API takes absolute half-open windows
- * `[preceding[i], following[i])`; this converts the former into the latter.
+ * `[i - preceding[i] + 1, i + following[i]]` (so `preceding` counts the current row).
+ * `aggregate_windows` takes absolute half-open windows `[window_starts[i], window_ends[i])`; this
+ * converts the former into the latter.
  *
  * The converted windows must be in bounds and not reversed (this is checked).
  */

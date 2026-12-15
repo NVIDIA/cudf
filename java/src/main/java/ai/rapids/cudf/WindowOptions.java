@@ -38,6 +38,7 @@ public class WindowOptions implements AutoCloseable {
   private final Scalar followingScalar;
   private final ColumnVector windowStart;
   private final ColumnVector windowEnd;
+  private final boolean windowColsAreExtents;
   // Single internal representation of the order-by columns: three parallel, non-empty arrays.
   // They are null only when no order-by was set, which selects a ROWS frame. The single-column
   // builder setters normalize to length-1 arrays in build(), so both construction paths produce
@@ -67,6 +68,7 @@ public class WindowOptions implements AutoCloseable {
     if (windowEnd != null) {
       windowEnd.incRefCount();
     }
+    this.windowColsAreExtents = builder.windowColsAreExtents;
     this.orderByColumnIndices = builder.normalizedOrderByColumnIndices();
     this.orderByAscendingFlags = builder.normalizedOrderByAscendingFlags();
     this.orderByNullsFirstFlags = builder.normalizedOrderByNullsFirstFlags();
@@ -87,12 +89,17 @@ public class WindowOptions implements AutoCloseable {
               Arrays.equals(this.orderByNullsFirstFlags, o.orderByNullsFirstFlags) &&
               this.frameType == o.frameType &&
               this.precedingBoundsExtent == o.precedingBoundsExtent &&
-              this.followingBoundsExtent == o.followingBoundsExtent;
+              this.followingBoundsExtent == o.followingBoundsExtent &&
+              this.windowColsAreExtents == o.windowColsAreExtents;
       if (windowStart != null) {
         ret = ret && windowStart.equals(o.windowStart);
+      } else {
+        ret = ret && o.windowStart == null;
       }
       if (windowEnd != null) {
         ret = ret && windowEnd.equals(o.windowEnd);
+      } else {
+        ret = ret && o.windowEnd == null;
       }
       if (precedingScalar != null) {
         ret = ret && precedingScalar.equals(o.precedingScalar);
@@ -127,6 +134,7 @@ public class WindowOptions implements AutoCloseable {
     }
     ret = 31 * ret + precedingBoundsExtent.hashCode();
     ret = 31 * ret + followingBoundsExtent.hashCode();
+    ret = 31 * ret + Boolean.hashCode(windowColsAreExtents);
     return ret;
   }
 
@@ -143,6 +151,8 @@ public class WindowOptions implements AutoCloseable {
   ColumnVector getPrecedingCol() { return windowStart; }
 
   ColumnVector getFollowingCol() { return this.windowEnd; }
+
+  boolean areWindowColsExtents() { return this.windowColsAreExtents; }
 
   @Deprecated
   int getTimestampColumnIndex() { return getOrderByColumnIndex(); }
@@ -205,6 +215,7 @@ public class WindowOptions implements AutoCloseable {
     private Scalar followingScalar = null;
     private ColumnVector windowStart = null;
     private ColumnVector windowEnd = null;
+    private boolean windowColsAreExtents = false;
     // Single-column order-by accumulators. orderByColumnIndex defaults to -1, but -1 alone does
     // NOT mark the order-by as set; singleColumnOrderBySet (flipped only by the index setter) is
     // the explicit RANGE discriminator, replacing the old "index == -1" sentinel. A bare
@@ -235,6 +246,36 @@ public class WindowOptions implements AutoCloseable {
     }
 
     /**
+     * Set the size of the window, one entry per row. This does not take ownership of the
+     * columns passed in so you have to be sure that the lifetime of the column outlives
+     * this operation.
+     * @param precedingCol the number of rows in the window before and including the current row.
+     *                     precedingCol will be live outside of WindowOptions.
+     * @param followingCol the number of rows in the window after the current row.
+     *                     followingCol will be live outside of WindowOptions.
+     * @deprecated Use {@link #windowExtents(ColumnVector, ColumnVector)} instead.
+     */
+    @Deprecated
+    public Builder window(ColumnVector precedingCol, ColumnVector followingCol) {
+      if (precedingCol == null || precedingCol.hasNulls()) {
+        throw new IllegalArgumentException("preceding cannot be null or have nulls");
+      }
+      if (followingCol == null || followingCol.hasNulls()) {
+        throw new IllegalArgumentException("following cannot be null or have nulls");
+      }
+      if (precedingBoundsExtent != RangeExtentType.BOUNDED || precedingScalar != null || this.windowStart != null) {
+        throw new IllegalStateException("preceding has already been set a different way");
+      }
+      if (followingBoundsExtent != RangeExtentType.BOUNDED || followingScalar != null || this.windowEnd != null) {
+        throw new IllegalStateException("following has already been set a different way");
+      }
+      this.windowStart = precedingCol;
+      this.windowEnd = followingCol;
+      this.windowColsAreExtents = false;
+      return this;
+    }
+
+    /**
      * Set the extent of each window as absolute row indices into the input column. There is one
      * output row per window, so the result has {@code windowStart.getRowCount()} rows, which
      * need not match the input; LEAD, LAG and ROW_NUMBER require exactly one window per input
@@ -251,25 +292,33 @@ public class WindowOptions implements AutoCloseable {
      * This does not take ownership of the columns passed in so you have to be sure that the
      * lifetime of the column outlives this operation.
      * @param windowStart INT32 column of the start of each window.
-     *                     windowStart will be live outside of WindowOptions.
+     *                    windowStart will be live outside of WindowOptions.
      * @param windowEnd INT32 column of the end of each window (one past its last row).
-     *                     windowEnd will be live outside of WindowOptions.
+     *                  windowEnd will be live outside of WindowOptions.
      */
-    public Builder window(ColumnVector windowStart, ColumnVector windowEnd) {
+    public Builder windowExtents(ColumnVector windowStart, ColumnVector windowEnd) {
       if (windowStart == null || windowStart.hasNulls()) {
-        throw new IllegalArgumentException("preceding cannot be null or have nulls");
+        throw new IllegalArgumentException("windowStart cannot be null or have nulls");
       }
       if (windowEnd == null || windowEnd.hasNulls()) {
-        throw new IllegalArgumentException("following cannot be null or have nulls");
+        throw new IllegalArgumentException("windowEnd cannot be null or have nulls");
       }
-      if (precedingBoundsExtent != RangeExtentType.BOUNDED || precedingScalar != null) {
+      if (!DType.INT32.equals(windowStart.getType()) || !DType.INT32.equals(windowEnd.getType())) {
+        throw new IllegalArgumentException("windowStart and windowEnd must have INT32 type");
+      }
+      if (windowStart.getRowCount() != windowEnd.getRowCount()) {
+        throw new IllegalArgumentException(
+            "windowStart and windowEnd must have the same number of rows");
+      }
+      if (precedingBoundsExtent != RangeExtentType.BOUNDED || precedingScalar != null || this.windowStart != null) {
         throw new IllegalStateException("preceding has already been set a different way");
       }
-      if (followingBoundsExtent != RangeExtentType.BOUNDED || followingScalar != null) {
+      if (followingBoundsExtent != RangeExtentType.BOUNDED || followingScalar != null || this.windowEnd != null) {
         throw new IllegalStateException("following has already been set a different way");
       }
       this.windowStart = windowStart;
       this.windowEnd = windowEnd;
+      this.windowColsAreExtents = true;
       return this;
     }
 

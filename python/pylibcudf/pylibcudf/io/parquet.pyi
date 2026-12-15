@@ -20,8 +20,9 @@ from pylibcudf.table import Table
 from pylibcudf.types import TypeId
 from pylibcudf.utils import CudaStreamLike
 
-class _OpenedParquetSources(SourceInfo):
-    def __init__(self, source: SourceInfo) -> None: ...
+class _ParquetSourceInfo(SourceInfo):
+    rows_per_file: list[int]
+    rows_per_group: list[list[int]]
 
 class ParquetReaderOptions:
     def __init__(self): ...

@@ -1169,6 +1169,7 @@ def read_parquet(
         ignore_missing_columns=ignore_missing_columns,
         case_sensitive_names=case_sensitive_names,
         filters=ast_filter,
+        filtered_row_groups=filters is not None and row_groups is not None,
         **kwargs,
     )
     # Build a lookup from (possibly lowered) name -> actual DataFrame column name
@@ -1273,12 +1274,7 @@ def _apply_post_filters(
     # Can re-set the index before returning if we filter
     # out rows from a DataFrame with a default RangeIndex
     # (to reduce memory usage)
-    reset_index = (
-        isinstance(df.index, RangeIndex)
-        and df.index.name is None
-        and df.index.start == 0
-        and df.index.step == 1
-    )
+    reset_index = _is_default_range(df.index)
 
     try:
         selection: Series = reduce(
@@ -1302,6 +1298,15 @@ def _apply_post_filters(
             f"Row-wise filtering failed in read_parquet for {filters}"
         )
         return df
+
+
+def _is_default_range(index):
+    return (
+        isinstance(index, RangeIndex)
+        and index.name is None
+        and index.start == 0
+        and index.step == 1
+    )
 
 
 @_performance_tracking
@@ -1400,9 +1405,28 @@ def _parquet_to_frame(
             dfs[-1][name] = col
 
     if len(dfs) > 1:
-        # Concatenate dfs and return.
-        # Assume we can ignore the index if it has no name.
-        return concat(dfs, ignore_index=dfs[-1].index.name is None)
+        # cuDF partitioned writes can split a single default range among
+        # the partitions in an order different from directory traversal.
+        if all(
+            isinstance(df.index, RangeIndex)
+            and df.index.name is None
+            and df.index.step == 1
+            for df in dfs
+        ):
+            bounds = sorted((df.index.start, df.index.stop) for df in dfs)
+            if bounds[0][0] == 0 and all(
+                stop == start
+                for (_, stop), (start, _) in itertools.pairwise(bounds)
+            ):
+                return concat(dfs, ignore_index=True)
+        # Give positional partitions dataset offsets without discarding
+        # labels recovered from any of the other partitions.
+        offset = 0
+        for df in dfs:
+            if _is_default_range(df.index):
+                df.index = RangeIndex(offset, offset + len(df))
+            offset += len(df)
+        return concat(dfs)
     else:
         return dfs[0]
 
@@ -1420,6 +1444,7 @@ def _read_parquet(
     ignore_missing_columns: bool = True,
     case_sensitive_names: bool = True,
     filters: plc_expr.Expression | None = None,
+    filtered_row_groups: bool = False,
     *args,
     **kwargs,
 ) -> DataFrame:
@@ -1443,15 +1468,21 @@ def _read_parquet(
         if skip_rows is None:
             skip_rows = 0
         empty_columns = columns is not None and len(columns) == 0
-        source = plc.io.SourceInfo(filepaths_or_buffers)
-        footers = None
+        low_memory = get_option("io.parquet.low_memory")
+        # A projected read may match no columns, and chunks report partial
+        # counts. Collect the unsliced counts from the reader's own footers.
         if filters is None and (
-            row_groups is not None or skip_rows or nrows >= 0 or empty_columns
+            low_memory
+            or row_groups is not None
+            or skip_rows
+            or nrows >= 0
+            or columns is not None
         ):
-            # Read metadata and payload from the same opened objects. An atomic
-            # replacement of a path must not change the labels on returned rows.
-            source = plc.io.parquet._OpenedParquetSources(source)
-            footers = plc.io.parquet_metadata.read_parquet_footers(source)
+            source: plc.io.SourceInfo = plc.io.parquet._ParquetSourceInfo(
+                filepaths_or_buffers
+            )
+        else:
+            source = plc.io.SourceInfo(filepaths_or_buffers)
         options = (
             plc.io.parquet.ParquetReaderOptions.builder(source)
             .use_pandas_metadata(use_pandas_metadata)
@@ -1471,41 +1502,35 @@ def _read_parquet(
         if filters is not None:
             options.set_filter(filters)
 
-        if get_option("io.parquet.low_memory"):
+        rows_per_file = []
+        rows_per_group = []
+        if low_memory:
             reader = plc.io.parquet.ChunkedParquetReader(
                 options,
-                parquet_metadatas=footers,
                 chunk_read_limit=kwargs.get("_chunk_read_limit", 0),
                 pass_read_limit=kwargs.get("_pass_read_limit", 1024000000),
             )
 
-            tbl_w_meta = reader.read_chunk()
-            column_names = tbl_w_meta.column_names(include_children=False)
-            child_names = tbl_w_meta.child_names
-            per_file_user_data = tbl_w_meta.per_file_user_data
-            rows_per_file = tbl_w_meta.num_rows_per_source
-            concatenated_columns = tbl_w_meta.tbl.release()
+            try:
+                tbl_w_meta = reader.read_chunk()
+                column_names = tbl_w_meta.column_names(include_children=False)
+                child_names = tbl_w_meta.child_names
+                per_file_user_data = tbl_w_meta.per_file_user_data
+                concatenated_columns = tbl_w_meta.tbl.release()
 
-            # save memory
-            del tbl_w_meta
+                # save memory
+                del tbl_w_meta
 
-            while reader.has_next():
-                chunk = reader.read_chunk()
-                if footers is None and rows_per_file:
-                    rows_per_file = [
-                        prev + count
-                        for prev, count in zip(
-                            rows_per_file,
-                            chunk.num_rows_per_source,
-                            strict=True,
+                while reader.has_next():
+                    columns = reader.read_chunk().tbl.release()
+                    # Iterate in reverse to avoid O(n²) cost from popping
+                    for i in range(len(concatenated_columns) - 1, -1, -1):
+                        concatenated_columns[i] = plc.concatenate.concatenate(
+                            [concatenated_columns[i], columns.pop()]
                         )
-                    ]
-                columns = chunk.tbl.release()
-                # Iterate in reverse to avoid O(n²) cost from popping
-                for i in range(len(concatenated_columns) - 1, -1, -1):
-                    concatenated_columns[i] = plc.concatenate.concatenate(
-                        [concatenated_columns[i], columns.pop()]
-                    )
+            finally:
+                # A retained exception must not keep the reader's files open.
+                del reader
 
             plc_table = plc.Table(concatenated_columns)
             df = DataFrame.from_pylibcudf(
@@ -1516,23 +1541,26 @@ def _read_parquet(
                 },
             )
         else:
-            tbl_w_meta = plc.io.parquet.read_parquet(
-                options, parquet_metadatas=footers
-            )
+            tbl_w_meta = plc.io.parquet.read_parquet(options)
             df = DataFrame.from_pylibcudf(tbl_w_meta)
             column_names = tbl_w_meta.column_names(include_children=False)
             per_file_user_data = tbl_w_meta.per_file_user_data
-            rows_per_file = tbl_w_meta.num_rows_per_source
+            if not isinstance(source, plc.io.parquet._ParquetSourceInfo):
+                rows_per_file = tbl_w_meta.num_rows_per_source
 
+        if isinstance(source, plc.io.parquet._ParquetSourceInfo):
+            rows_per_file = source.rows_per_file
+            rows_per_group = source.rows_per_group
         return _process_metadata(
             df,
             column_names,
             per_file_user_data,
             rows_per_file,
             row_groups,
-            footers,
+            rows_per_group,
             use_pandas_metadata,
             filtered=filters is not None,
+            filtered_row_groups=filtered_row_groups,
             empty_columns=empty_columns,
             nrows=nrows,
             skip_rows=skip_rows,
@@ -2585,67 +2613,115 @@ def _get_stat_freq(
     return result
 
 
+def _range_name(name):
+    # JSON encodes tuple names (including nested tuples) as arrays.
+    return tuple(map(_range_name, name)) if isinstance(name, list) else name
+
+
+def _join_parquet_ranges(parts: list[range], name: Hashable) -> Index:
+    """Keep regular labels lazy and materialize other ranges in one batch."""
+    first = parts[0]
+    if len(parts) == 1:
+        return RangeIndex(first, name=name)
+
+    step = first.step if len(first) > 1 else parts[1].start - first.start
+    # Two int64 labels can be farther apart than an int64 step can encode.
+    if (
+        step
+        and np.iinfo(np.int64).min <= step <= np.iinfo(np.int64).max
+        and all(
+            curr.start == prev[-1] + step
+            and (len(curr) == 1 or curr.step == step)
+            for prev, curr in itertools.pairwise(parts)
+        )
+    ):
+        return RangeIndex(first.start, parts[-1][-1] + step, step, name=name)
+
+    starts = as_column([p.start for p in parts], dtype=np.dtype("int64"))
+    sizes = as_column([len(p) for p in parts], dtype=np.dtype("int32"))
+    steps = as_column(
+        [p.step if len(p) > 1 else 1 for p in parts], dtype=np.dtype("int64")
+    )
+    with access_columns(starts, sizes, steps, mode="read", scope="internal"):
+        labels = plc.lists.sequences(
+            starts.plc_column, sizes.plc_column, steps.plc_column
+        ).child(1)
+    return Index._from_column(ColumnBase.from_pylibcudf(labels), name=name)
+
+
+def _parquet_file_range(descriptor, size, offset):
+    # A fragment can inherit the range of a larger, unsliced Arrow table.
+    # Trust labels only when the stored range matches the file's row count.
+    if descriptor is not None:
+        labels = range(
+            descriptor["start"], descriptor["stop"], descriptor["step"]
+        )
+        name = _range_name(descriptor["name"])
+        if len(labels) == size and (
+            labels.start != 0 or labels.step != 1 or name is not None
+        ):
+            return labels, name
+    return range(offset, offset + size), None
+
+
 def _parquet_range_index(
     descriptors,
     rows_per_file,
-    footers,
+    rows_per_group,
     row_groups,
     skip_rows,
     nrows,
     use_pandas_metadata,
 ):
-    # A fragment can inherit the range of a larger, unsliced Arrow table.
-    # Trust labels only when the stored range matches the file's row count.
     selected = []
     names = set()
     offset = 0
-    for i, (descriptor, size) in enumerate(
-        zip(descriptors, rows_per_file, strict=True)
-    ):
-        labels = range(
-            descriptor["start"], descriptor["stop"], descriptor["step"]
+    # A mix of files with and without range metadata uses positional labels.
+    positional = len(descriptors) != len(rows_per_file) or (
+        not use_pandas_metadata
+        and (len(descriptors) > 1 or row_groups is not None)
+    )
+    for i, size in enumerate(rows_per_file):
+        labels, name = _parquet_file_range(
+            None if positional else descriptors[i],
+            size,
+            offset if row_groups is None else 0,
         )
-        name = descriptor["name"]
-        if (
-            len(labels) != size
-            or (len(descriptors) > 1 and not use_pandas_metadata)
-            or (labels.start == 0 and labels.step == 1 and name is None)
-        ):
-            start = offset if row_groups is None else 0
-            idx = RangeIndex(start, start + size)
-        else:
-            idx = RangeIndex(labels, name=name)
-        names.add(idx.name)
         offset += size
 
         if row_groups is not None:
-            bounds = list(
-                itertools.accumulate(footers[i].row_group_num_rows, initial=0)
-            )
-            # A single file uses row positions for explicit group selection.
+            bounds = list(itertools.accumulate(rows_per_group[i], initial=0))
             for group in row_groups[i]:
-                lo, hi = bounds[group], bounds[group + 1]
-                selected.append(
-                    RangeIndex(lo, hi) if len(descriptors) == 1 else idx[lo:hi]
-                )
+                part = labels[bounds[group] : bounds[group + 1]]
+                if part:
+                    selected.append(part)
+                    names.add(name)
         else:
             start = min(skip_rows, size)
             skip_rows -= start
-            part = idx[start : start + nrows if nrows >= 0 else None]
-            if len(descriptors) == 1:
-                return part
-            if len(part):
+            part = labels[start : start + nrows if nrows >= 0 else None]
+            if len(rows_per_file) == 1:
+                return RangeIndex(part, name=name)
+            if part:
                 selected.append(part)
+                names.add(name)
             if nrows >= 0:
                 nrows -= len(part)
             if nrows == 0 and selected:
                 break
 
     if not selected:
-        if len(descriptors) == 1:
-            return idx[:0]
+        if len(rows_per_file) == 1:
+            return RangeIndex(labels[:0], name=name)
+        names = (
+            set()
+            if positional
+            else {_range_name(d["name"]) for d in descriptors}
+        )
         return RangeIndex(0, name=names.pop() if len(names) == 1 else None)
-    return selected[0] if len(selected) == 1 else concat(selected)
+    return _join_parquet_ranges(
+        selected, names.pop() if len(names) == 1 else None
+    )
 
 
 def _process_metadata(
@@ -2654,10 +2730,11 @@ def _process_metadata(
     per_file_user_data: list,
     rows_per_file: list[int],
     row_groups,
-    footers,
+    rows_per_group: list[list[int]],
     use_pandas_metadata: bool,
     *,
     filtered: bool,
+    filtered_row_groups: bool,
     empty_columns: bool,
     nrows: int = -1,
     skip_rows: int = 0,
@@ -2711,31 +2788,29 @@ def _process_metadata(
             ):
                 df._data[col] = df._data[col].astype(np.dtype("object"))
 
-    # A full read supplies the file sizes directly. Windows and projections
-    # need the unsliced counts from the same footers used by the reader.
-    if footers is not None:
-        rows_per_file = [footer.num_rows for footer in footers]
-    recover_empty_rows = empty_columns and not filtered and PYARROW_GE_26
+    recover_empty_rows = (
+        (empty_columns or not names) and not filtered and PYARROW_GE_26
+    )
     if range_descriptors and index_col_names is None:
         if filtered or (empty_columns and not recover_empty_rows):
             return df
-        if len(range_descriptors) == len(per_file_user_data):
-            if len(range_descriptors) == 1 and not meta["columns"]:
-                # Older files without fields store row counts only in metadata.
-                desc = range_descriptors[0]
-                rows_per_file = [
-                    len(range(desc["start"], desc["stop"], desc["step"]))
-                ]
-            df.index = _parquet_range_index(
-                range_descriptors,
-                rows_per_file,
-                footers,
-                row_groups,
-                skip_rows,
-                nrows,
-                use_pandas_metadata,
-            )
-            recover_empty_rows = False
+        if len(per_file_user_data) == 1 and not meta["columns"]:
+            # Older files without fields store row counts only in metadata.
+            desc = range_descriptors[0]
+            rows_per_file = [
+                len(range(desc["start"], desc["stop"], desc["step"]))
+            ]
+        df.index = _parquet_range_index(
+            range_descriptors,
+            rows_per_file,
+            rows_per_group,
+            row_groups,
+            skip_rows,
+            nrows,
+            # Groups selected for row-wise filtering use file positions.
+            use_pandas_metadata and not filtered_row_groups,
+        )
+        recover_empty_rows = False
     elif index_col:
         if set(index_col).issubset(names):
             index_data = df[index_col]
@@ -2758,8 +2833,7 @@ def _process_metadata(
     if recover_empty_rows and len(df.index) == 0:
         if row_groups is not None:
             count = 0
-            for footer, groups in zip(footers, row_groups, strict=True):
-                sizes = footer.row_group_num_rows
+            for sizes, groups in zip(rows_per_group, row_groups, strict=True):
                 count += sum(sizes[group] for group in groups)
         else:
             count = max(sum(rows_per_file) - skip_rows, 0)

@@ -39,17 +39,21 @@ from pylibcudf.libcudf.io.parquet cimport (
     chunked_parquet_writer_options,
     merge_row_group_metadata as cpp_merge_row_group_metadata,
 )
+from pylibcudf.libcudf.io.parquet_metadata cimport (
+    const_unique_ptr_datasource,
+    read_parquet_footers as cpp_read_parquet_footers,
+)
 from pylibcudf.libcudf.io.parquet_schema cimport FileMetaData as cpp_FileMetaData
 from pylibcudf.libcudf.io.types cimport (
     compression_type,
     dictionary_policy as dictionary_policy_t,
     partition_info,
-    source_info,
     statistics_freq,
     table_with_metadata,
 )
 from pylibcudf.libcudf.table.table_view cimport table_view
 from pylibcudf.libcudf.types cimport size_type, type_id
+from pylibcudf.libcudf.utilities.span cimport host_span
 from pylibcudf.table cimport Table
 from pylibcudf.utils cimport _get_stream, _get_memory_resource
 from typing import TYPE_CHECKING
@@ -75,22 +79,32 @@ __all__ = [
 ]
 
 
-cdef class _OpenedParquetSources(SourceInfo):
-    """Hold native Parquet sources open while reading their footers and data."""
+cdef class _ParquetSourceInfo(SourceInfo):
+    """Collect unsliced row counts while loading the reader's own footers."""
 
-    cdef SourceInfo _input
-    cdef vector[unique_ptr[datasource]] _opened
+    cdef readonly list rows_per_file
+    cdef readonly list rows_per_group
 
-    def __init__(self, SourceInfo source not None):
-        cdef vector[datasource*] refs
-        cdef size_t i
-        self._input = source
-        with nogil:
-            self._opened = make_datasources(source.c_obj)
-            refs.reserve(self._opened.size())
-            for i in range(self._opened.size()):
-                refs.push_back(self._opened[i].get())
-            self.c_obj = source_info(refs)
+    cdef void _collect_counts(
+        self, const vector[cpp_FileMetaData]& footers, bool include_row_groups
+    ):
+        cdef size_t i, j
+        cdef int64_t count
+        self.rows_per_file = []
+        self.rows_per_group = []
+        for i in range(footers.size()):
+            count = footers[i].num_rows
+            # Match libcudf's fallback for files with no file-level total.
+            if count == 0 or include_row_groups:
+                groups = [
+                    footers[i].row_groups[j].num_rows
+                    for j in range(footers[i].row_groups.size())
+                ]
+                if include_row_groups:
+                    self.rows_per_group.append(groups)
+                if count == 0:
+                    count = sum(groups)
+            self.rows_per_file.append(count)
 
 
 def _warn_deprecated(api_name, new_api):
@@ -101,36 +115,56 @@ def _warn_deprecated(api_name, new_api):
     )
 
 
-cdef vector[cpp_FileMetaData*] _parquet_metadata_ptrs(
+cdef void _prepare_parquet_metadata(
+    ParquetReaderOptions options,
     object parquet_metadatas,
-    size_t num_sources,
+    vector[unique_ptr[datasource]]& sources,
+    vector[cpp_FileMetaData]& footers,
 ) except *:
-    """Validate Python FileMetaData list and collect non-owning C++ pointers.
-
-    The expensive deep clone must happen later under the same ``nogil`` block as
-    ``read_parquet`` / the chunked reader ctor. Returning ``vector[FileMetaData]``
-    from a cdef helper copies again with the GIL held (no libcudf NVTX).
-    """
+    """Populate the reader's inputs in place to avoid copying the footer vector."""
     cdef vector[cpp_FileMetaData*] metadata_ptrs
     cdef object metadata
-    if parquet_metadatas is None:
-        return metadata_ptrs
+    cdef size_t i
+    with nogil:
+        sources = move(make_datasources(options.c_obj.get_source()))
 
-    for metadata in parquet_metadatas:
+    if parquet_metadatas is None:
+        # Read from the same open sources as the payload, even when another
+        # process replaces a path during the read. Only counts escape to Python.
+        with nogil:
+            footers = move(
+                cpp_read_parquet_footers(
+                    host_span[const_unique_ptr_datasource](
+                        <const_unique_ptr_datasource*>sources.data(), sources.size()
+                    )
+                )
+            )
+        (<_ParquetSourceInfo?>options.source)._collect_counts(
+            footers, not options.c_obj.get_row_groups().empty()
+        )
+        return
+
+    # User-supplied footers are reusable. Pin their owners while cloning
+    # without the GIL, even if the caller mutates the original container.
+    metadata_holders = tuple(parquet_metadatas)
+    for metadata in metadata_holders:
         if not isinstance(metadata, FileMetaData):
             raise TypeError(
                 "parquet_metadatas must contain only FileMetaData objects"
             )
-        metadata_ptrs.push_back((<FileMetaData>metadata).c_obj.get())
+        metadata_ptrs.push_back((<FileMetaData?>metadata).c_obj.get())
 
-    if metadata_ptrs.size() != num_sources:
+    if metadata_ptrs.size() != sources.size():
         raise ValueError(
             f"Length of 'parquet_metadatas' ({metadata_ptrs.size()}) "
             f"must match the number of input sources "
-            f"({num_sources})"
+            f"({sources.size()})"
         )
 
-    return metadata_ptrs
+    with nogil:
+        footers.reserve(metadata_ptrs.size())
+        for i in range(metadata_ptrs.size()):
+            footers.push_back(dereference(metadata_ptrs[i]))
 
 
 cdef class ParquetReaderOptions:
@@ -733,10 +767,10 @@ cdef class ChunkedParquetReader:
         self._filter = options._filter
         cdef vector[unique_ptr[datasource]] sources
         cdef vector[cpp_FileMetaData] c_metadatas
-        cdef vector[cpp_FileMetaData*] metadata_ptrs
         cdef cudaStream_t stream_view = self._stream.view().get()
-        cdef size_t i
-        if parquet_metadatas is None:
+        if parquet_metadatas is None and not isinstance(
+            options.source, _ParquetSourceInfo
+        ):
             with nogil:
                 self.reader.reset(
                     new cpp_chunked_parquet_reader(
@@ -748,18 +782,10 @@ cdef class ChunkedParquetReader:
                     )
                 )
         else:
-            with nogil:
-                sources = make_datasources(options.c_obj.get_source())
-            # Pin wrappers for the nogil clone; do not rely on the caller's
-            # mutable parquet_metadatas container remaining unchanged.
-            metadata_holders = tuple(parquet_metadatas)
-            metadata_ptrs = _parquet_metadata_ptrs(
-                metadata_holders, sources.size()
+            _prepare_parquet_metadata(
+                options, parquet_metadatas, sources, c_metadatas
             )
             with nogil:
-                c_metadatas.reserve(metadata_ptrs.size())
-                for i in range(metadata_ptrs.size()):
-                    c_metadatas.push_back(dereference(metadata_ptrs[i]))
                 self.reader.reset(
                     new cpp_chunked_parquet_reader(
                         chunk_read_limit,
@@ -840,26 +866,16 @@ cpdef TableWithMetadata read_parquet(
     cdef cudaStream_t _cs = s.view().get()
     cdef vector[unique_ptr[datasource]] sources
     cdef vector[cpp_FileMetaData] c_metadatas
-    cdef vector[cpp_FileMetaData*] metadata_ptrs
     cdef table_with_metadata c_result
-    cdef size_t i
     mr = _get_memory_resource(mr)
-    if parquet_metadatas is None:
+    if parquet_metadatas is None and not isinstance(
+        options.source, _ParquetSourceInfo
+    ):
         with nogil:
             c_result = move(cpp_read_parquet(options.c_obj, _cs, mr.get_mr()))
     else:
-        # Collect pointers under GIL; clone + read must share one nogil block so
-        # Cython does not deep-copy vector[FileMetaData] while holding the GIL.
+        _prepare_parquet_metadata(options, parquet_metadatas, sources, c_metadatas)
         with nogil:
-            sources = make_datasources(options.c_obj.get_source())
-        # Pin wrappers for the nogil clone; do not rely on the caller's
-        # mutable parquet_metadatas container remaining unchanged.
-        metadata_holders = tuple(parquet_metadatas)
-        metadata_ptrs = _parquet_metadata_ptrs(metadata_holders, sources.size())
-        with nogil:
-            c_metadatas.reserve(metadata_ptrs.size())
-            for i in range(metadata_ptrs.size()):
-                c_metadatas.push_back(dereference(metadata_ptrs[i]))
             c_result = move(
                 cpp_read_parquet(
                     move(sources),

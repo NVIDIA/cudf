@@ -111,6 +111,15 @@ def test_read_parquet_basic(
     assert res.num_row_groups_after_stats_filter is None
     assert res.num_row_groups_after_bloom_filter is None
 
+    options.set_num_rows(None)
+    options.set_column_names(None)
+    options.set_column_indices(None)
+    assert_table_and_meta_eq(
+        table_data[1].slice(offset=skiprows),
+        plc.io.parquet.read_parquet(options, stream),
+        check_field_nullability=False,
+    )
+
 
 def test_read_parquet_column_field_ids(binary_source_or_sink):
     schema = pa.schema(
@@ -146,6 +155,8 @@ def test_read_parquet_column_field_ids(binary_source_or_sink):
     source_info = plc.io.SourceInfo([source])
     options = (
         plc.io.parquet.ParquetReaderOptions.builder(source_info)
+        .column_names(["col_string"])
+        .column_names(None)
         .column_field_ids([30, 10])
         .build()
     )
@@ -155,6 +166,13 @@ def test_read_parquet_column_field_ids(binary_source_or_sink):
     assert_table_and_meta_eq(
         pa_table.select(["col_bool", "col_int64"]),
         res,
+        check_field_nullability=False,
+    )
+
+    options.set_column_field_ids(None)
+    assert_table_and_meta_eq(
+        pa_table,
+        plc.io.parquet.read_parquet(options),
         check_field_nullability=False,
     )
 
@@ -190,6 +208,10 @@ def test_read_parquet_filters_metadata(tmp_path, if_prune_rowgroup, result):
         plc_table_w_meta.num_input_row_groups == 1
     )  # Input has only one rowgroup
     assert plc_table_w_meta.num_row_groups_after_stats_filter == result
+
+    options.set_filter(None)
+    res = plc.io.parquet.read_parquet(options)
+    assert res.num_row_groups_after_stats_filter is None
 
 
 @pytest.mark.parametrize("chunked", [True, False])
@@ -283,6 +305,13 @@ def test_read_parquet_filters(
     exp = read_table(source, filters=pa_filters)
     assert_table_and_meta_eq(
         exp, plc_table_w_meta, check_field_nullability=False
+    )
+
+    options.set_filter(None)
+    assert_table_and_meta_eq(
+        pa_table,
+        plc.io.parquet.read_parquet(options),
+        check_field_nullability=False,
     )
 
 

@@ -8,6 +8,7 @@ from libc.stdint cimport int32_t, int64_t, uint8_t
 
 from libcpp cimport bool
 from libcpp.memory cimport unique_ptr, make_unique
+from libcpp.optional cimport nullopt
 from libcpp.string cimport string
 from libcpp.utility cimport move
 from libcpp.vector cimport vector
@@ -176,14 +177,14 @@ cdef class ParquetReaderOptions:
 
         self.c_obj.set_row_groups(outer)
 
-    cpdef void set_num_rows(self, int64_t nrows):
+    cpdef void set_num_rows(self, object nrows):
         """
         Sets number of rows to read.
 
         Parameters
         ----------
-        nrows : int64_t
-            Number of rows to read after skip
+        nrows : int64_t | None
+            Number of rows to read after skip, or None to unset it
 
         Notes
         -----
@@ -195,7 +196,10 @@ cdef class ParquetReaderOptions:
         -------
         None
         """
-        self.c_obj.set_num_rows(nrows)
+        if nrows is None:
+            self.c_obj.set_num_rows(nullopt)
+        else:
+            self.c_obj.set_num_rows(<int64_t>nrows)
 
     cpdef void set_skip_rows(self, int64_t skip_rows):
         """
@@ -229,55 +233,64 @@ cdef class ParquetReaderOptions:
         _warn_deprecated("set_columns", "set_column_names")
         self.set_column_names(col_names)
 
-    cpdef void set_column_names(self, list col_names: list[str]):
+    cpdef void set_column_names(self, list col_names: list[str] | None):
         """
         Sets names of the columns to be read.
 
         Parameters
         ----------
-        col_names : list
-            List of column names
+        col_names : list | None
+            List of column names, or None to unset it
 
         Returns
         -------
         None
         """
+        if col_names is None:
+            self.c_obj.set_column_names(nullopt)
+            return
         cdef vector[string] vec
         for name in col_names:
             vec.push_back(<string>str(name).encode())
         self.c_obj.set_column_names(vec)
 
-    cpdef void set_column_indices(self, list col_indices: list[int]):
+    cpdef void set_column_indices(self, list col_indices: list[int] | None):
         """
         Sets indices of the top-level columns to be read.
 
         Parameters
         ----------
-        col_indices : list
-            List of top-level column indices
+        col_indices : list | None
+            List of top-level column indices, or None to unset it
 
         Returns
         -------
         None
         """
+        if col_indices is None:
+            self.c_obj.set_column_indices(nullopt)
+            return
         cdef vector[size_type] vec
         for idx in col_indices:
             vec.push_back(idx)
         self.c_obj.set_column_indices(vec)
 
-    cpdef void set_column_field_ids(self, list column_field_ids: list[int]):
+    cpdef void set_column_field_ids(self, list column_field_ids: list[int] | None):
         """
         Sets Parquet field IDs of the columns/fields to be read.
 
         Parameters
         ----------
-        column_field_ids : list
-            List of Parquet field IDs
+        column_field_ids : list | None
+            List of Parquet field IDs, or None to unset it
 
         Returns
         -------
         None
         """
+        if column_field_ids is None:
+            self.c_obj.set_column_field_ids(nullopt)
+            return
         cdef vector[int32_t] vec
         for field_id in column_field_ids:
             vec.push_back(field_id)
@@ -289,14 +302,17 @@ cdef class ParquetReaderOptions:
 
         Parameters
         ----------
-        filter : Expression
-            AST expression to use as filter
+        filter : Expression | None
+            AST expression to use as filter, or None to unset it
 
         Returns
         -------
         None
         """
-        self.c_obj.set_filter(<expression &>dereference(filter.c_obj))
+        if filter is None:
+            self.c_obj.set_filter(nullopt)
+        else:
+            self.c_obj.set_filter(<expression &>dereference(filter.c_obj))
         self._filter = filter
 
     cpdef void set_source(self, SourceInfo src):
@@ -492,14 +508,17 @@ cdef class ParquetReaderOptionsBuilder:
 
         Parameters
         ----------
-        filter : Expression
-            AST expression to use as filter
+        filter : Expression | None
+            AST expression to use as filter, or None to unset it
 
         Returns
         -------
         ParquetReaderOptionsBuilder
         """
-        self.c_obj.filter(<expression &>dereference(filter.c_obj))
+        if filter is None:
+            self.c_obj.filter(nullopt)
+        else:
+            self.c_obj.filter(<expression &>dereference(filter.c_obj))
         self._filter = filter
         return self
 
@@ -520,57 +539,66 @@ cdef class ParquetReaderOptionsBuilder:
         _warn_deprecated("columns", "column_names")
         return self.column_names(col_names)
 
-    cpdef ParquetReaderOptionsBuilder column_names(self, list col_names: list[str]):
+    cpdef ParquetReaderOptionsBuilder column_names(self, list col_names: list[str] | None):
         """
         Sets names of the columns to be read.
 
         Parameters
         ----------
-        col_names : list[str]
-            List of column names
+        col_names : list[str] | None
+            List of column names, or None to unset it
 
         Returns
         -------
         ParquetReaderOptionsBuilder
         """
+        if col_names is None:
+            self.c_obj.column_names(nullopt)
+            return self
         cdef vector[string] vec
         for name in col_names:
             vec.push_back(<string>str(name).encode())
         self.c_obj.column_names(vec)
         return self
 
-    cpdef ParquetReaderOptionsBuilder column_indices(self, list col_indices: list[int]):
+    cpdef ParquetReaderOptionsBuilder column_indices(self, list col_indices: list[int] | None):
         """
         Sets indices of the top-level columns to be read.
 
         Parameters
         ----------
-        col_indices : list[int]
-            List of top-level column indices
+        col_indices : list[int] | None
+            List of top-level column indices, or None to unset it
 
         Returns
         -------
         ParquetReaderOptionsBuilder
         """
+        if col_indices is None:
+            self.c_obj.column_indices(nullopt)
+            return self
         cdef vector[size_type] vec
         for idx in col_indices:
             vec.push_back(idx)
         self.c_obj.column_indices(vec)
         return self
 
-    cpdef ParquetReaderOptionsBuilder column_field_ids(self, list column_field_ids: list[int]):
+    cpdef ParquetReaderOptionsBuilder column_field_ids(self, list column_field_ids: list[int] | None):
         """
         Sets Parquet field IDs of the columns/fields to be read.
 
         Parameters
         ----------
-        column_field_ids : list[int]
-            List of Parquet field IDs
+        column_field_ids : list[int] | None
+            List of Parquet field IDs, or None to unset it
 
         Returns
         -------
         ParquetReaderOptionsBuilder
         """
+        if column_field_ids is None:
+            self.c_obj.column_field_ids(nullopt)
+            return self
         cdef vector[int32_t] vec
         for field_id in column_field_ids:
             vec.push_back(field_id)

@@ -46,7 +46,7 @@ cdef class ParquetReaderOptions:
     # Hold on to the filter expression since the C++ options only reference it
     cdef Expression _filter
     cpdef void set_row_groups(self, list row_groups)
-    cpdef void set_num_rows(self, int64_t nrows)
+    cpdef void set_num_rows(self, object nrows)
     cpdef void set_skip_rows(self, int64_t skip_rows)
     cpdef void set_columns(self, list col_names)
     cpdef void set_column_names(self, list col_names)

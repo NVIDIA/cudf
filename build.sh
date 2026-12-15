@@ -18,8 +18,8 @@ ARGS=$*
 # script, and that this script resides in the repo dir!
 REPODIR=$(cd "$(dirname "$0")"; pwd)
 
-VALIDARGS="clean libcudf pylibcudf cudf cudf_polars cudf_polars_quent dask_cudf benchmarks tests libcudf_kafka cudf_kafka custreamz libcudf_streaming cudf_streaming -v -g -n --pydevelop --release -l --allgpuarch --disable_nvtx --opensource_nvcomp  --hide_depr_warn --ptds -h --build_metrics --incl_cache_stats --disable_large_strings"
-HELP="$0 [clean] [libcudf] [pylibcudf] [cudf] [cudf_polars] [cudf_polars_quent] [dask_cudf] [benchmarks] [tests] [libcudf_kafka] [cudf_kafka] [custreamz] [libcudf_streaming] [cudf_streaming] [-v] [-g] [-n] [--release] [-h] [--cmake-args=\\\"<args>\\\"]
+VALIDARGS="clean libcudf pylibcudf cudf cudf_polars cudf_polars_quent dask_cudf benchmarks tests libcudf_streaming cudf_streaming -v -g -n --pydevelop --release -l --allgpuarch --disable_nvtx --opensource_nvcomp  --hide_depr_warn --ptds -h --build_metrics --incl_cache_stats --disable_large_strings"
+HELP="$0 [clean] [libcudf] [pylibcudf] [cudf] [cudf_polars] [cudf_polars_quent] [dask_cudf] [benchmarks] [tests] [libcudf_streaming] [cudf_streaming] [-v] [-g] [-n] [--release] [-h] [--cmake-args=\\\"<args>\\\"]
    clean                         - remove all existing build artifacts and configuration (start
                                    over)
    libcudf                       - build the cudf C++ code only
@@ -31,9 +31,6 @@ HELP="$0 [clean] [libcudf] [pylibcudf] [cudf] [cudf_polars] [cudf_polars_quent] 
    dask_cudf                     - build the dask_cudf Python package
    benchmarks                    - build benchmarks
    tests                         - build tests
-   libcudf_kafka                 - build the libcudf_kafka C++ code only
-   cudf_kafka                    - build the cudf_kafka Python package
-   custreamz                     - build the custreamz Python package
    libcudf_streaming              - build the libcudf_streaming C++ code only
    cudf_streaming                - build the cudf_streaming Python package
    -v                            - verbose build mode
@@ -56,17 +53,14 @@ HELP="$0 [clean] [libcudf] [pylibcudf] [cudf] [cudf_polars] [cudf_polars_quent] 
    default action (no args) is to build and install 'libcudf', 'pylibcudf', 'cudf', 'libcudf_streaming', 'cudf_streaming', 'cudf_polars', and 'dask_cudf' targets
 "
 LIB_BUILD_DIR=${LIB_BUILD_DIR:=${REPODIR}/cpp/build}
-KAFKA_LIB_BUILD_DIR=${KAFKA_LIB_BUILD_DIR:=${REPODIR}/cpp/libcudf_kafka/build}
 STREAMING_LIB_BUILD_DIR=${STREAMING_LIB_BUILD_DIR:=${REPODIR}/cpp/libcudf_streaming/build}
-CUDF_KAFKA_BUILD_DIR=${REPODIR}/python/cudf_kafka/build
 CUDF_BUILD_DIR=${REPODIR}/python/cudf/build
 DASK_CUDF_BUILD_DIR=${REPODIR}/python/dask_cudf/build
 PYLIBCUDF_BUILD_DIR=${REPODIR}/python/pylibcudf/build
-CUSTREAMZ_BUILD_DIR=${REPODIR}/python/custreamz/build
 CUDF_JAR_JAVA_BUILD_DIR="$REPODIR/java/target"
 CUDF_POLARS_QUENT_BUILD_DIR=${REPODIR}/python/cudf_polars/quent/target
 
-BUILD_DIRS="${LIB_BUILD_DIR} ${CUDF_BUILD_DIR} ${DASK_CUDF_BUILD_DIR} ${KAFKA_LIB_BUILD_DIR} ${CUDF_KAFKA_BUILD_DIR} ${CUSTREAMZ_BUILD_DIR} ${CUDF_JAR_JAVA_BUILD_DIR} ${PYLIBCUDF_BUILD_DIR} ${STREAMING_LIB_BUILD_DIR} ${CUDF_POLARS_QUENT_BUILD_DIR}"
+BUILD_DIRS="${LIB_BUILD_DIR} ${CUDF_BUILD_DIR} ${DASK_CUDF_BUILD_DIR} ${CUDF_JAR_JAVA_BUILD_DIR} ${PYLIBCUDF_BUILD_DIR} ${STREAMING_LIB_BUILD_DIR} ${CUDF_POLARS_QUENT_BUILD_DIR}"
 
 RAPIDS_CUDA_VERSION_MAJOR_MINOR="${RAPIDS_CUDA_VERSION%.*}"
 CUDA_VERSION="${RAPIDS_CUDA_VERSION_MAJOR_MINOR:-$(nvcc --version | sed -E -n 's/^.*release ([0-9]+\.[0-9]+).*$/\1/p')}"
@@ -287,7 +281,7 @@ if buildAll || hasArg libcudf; then
 fi
 
 # If `RAPIDS_PY_VERSION` is set, use that as the lower-bound for the stable ABI CPython version
-# This is only applied to pylibcudf, cudf, and cudf_kafka, not other Python packages
+# Only the pylibcudf and cudf_streaming builds use this setting.
 PY_API_ARGS=()
 if [ -n "${RAPIDS_PY_VERSION:-}" ]; then
     RAPIDS_PY_API="cp${RAPIDS_PY_VERSION//./}"
@@ -312,7 +306,6 @@ if buildAll || hasArg cudf; then
     SKBUILD_CMAKE_ARGS="-DCMAKE_PREFIX_PATH=${INSTALL_PREFIX};-DCMAKE_LIBRARY_PATH=${LIBCUDF_BUILD_DIR};-DCMAKE_CUDA_ARCHITECTURES=${CUDF_CMAKE_CUDA_ARCHITECTURES};${EXTRA_CMAKE_ARGS[*]}" \
         python -m pip install \
             "${PYTHON_ARGS_FOR_INSTALL[@]}" \
-            "${PY_API_ARGS[@]}" \
             .
 fi
 
@@ -399,39 +392,5 @@ fi
 if buildAll || hasArg dask_cudf; then
 
     cd "${REPODIR}/python/dask_cudf"
-    python -m pip install "${PYTHON_ARGS_FOR_INSTALL[@]}" .
-fi
-
-# Build libcudf_kafka library
-if hasArg libcudf_kafka; then
-    cmake -S "$REPODIR/cpp/libcudf_kafka" -B "${KAFKA_LIB_BUILD_DIR}" \
-          -DCMAKE_INSTALL_PREFIX="${INSTALL_PREFIX}" \
-          -DBUILD_TESTS=${BUILD_TESTS} \
-          -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
-          "${EXTRA_CMAKE_ARGS[@]}"
-
-
-    cd "${KAFKA_LIB_BUILD_DIR}"
-    cmake --build . -j"${PARALLEL_LEVEL}" ${VERBOSE_FLAG}
-
-    if [[ ${INSTALL_TARGET} != "" ]]; then
-        cmake --build . -j"${PARALLEL_LEVEL}" --target install ${VERBOSE_FLAG}
-    fi
-fi
-
-# build cudf_kafka Python package
-if hasArg cudf_kafka; then
-    cd "${REPODIR}/python/cudf_kafka"
-    # shellcheck disable=2034
-    SKBUILD_CMAKE_ARGS="-DCMAKE_PREFIX_PATH=${INSTALL_PREFIX};-DCMAKE_LIBRARY_PATH=${LIBCUDF_BUILD_DIR};${EXTRA_CMAKE_ARGS[*]}"
-        python -m pip install \
-            "${PYTHON_ARGS_FOR_INSTALL[@]}" \
-            "${PY_API_ARGS[@]}" \
-            .
-fi
-
-# build custreamz Python package
-if hasArg custreamz; then
-    cd "${REPODIR}/python/custreamz"
     python -m pip install "${PYTHON_ARGS_FOR_INSTALL[@]}" .
 fi

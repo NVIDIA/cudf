@@ -41,23 +41,22 @@ TEST_F(RollingTest, FixedSizeDefault)
                        cudf::test::get_default_stream());
 }
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 TEST_F(RollingTest, VariableSize)
 {
   cudf::test::fixed_width_column_wrapper<cudf::size_type> input({1, 2, 3, 4, 5, 6, 7, 8, 9});
-  cudf::test::fixed_width_column_wrapper<cudf::size_type> preceding({1, 2, 2, 2, 3, 3, 3, 3, 3});
-  cudf::test::fixed_width_column_wrapper<cudf::size_type> following({3, 3, 3, 3, 3, 2, 2, 1, 0});
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> window_starts(
+    {0, 0, 1, 2, 2, 3, 4, 5, 6});
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> window_ends({4, 5, 6, 7, 8, 8, 9, 9, 9});
 
-  cudf::rolling_window(input,
-                       preceding,
-                       following,
-                       1,
-                       *cudf::make_min_aggregation<cudf::rolling_aggregation>(),
-                       cudf::test::get_default_stream());
+  cudf::aggregate_windows(input,
+                          window_starts,
+                          window_ends,
+                          1,
+                          *cudf::make_min_aggregation<cudf::rolling_aggregation>(),
+                          cudf::test::get_default_stream());
 }
 
-TEST_F(RollingTest, AggregateWindows)
+TEST_F(RollingTest, MakeWindowExtents)
 {
   cudf::test::fixed_width_column_wrapper<cudf::size_type> input({1, 2, 3, 4, 5, 6, 7, 8, 9});
   auto const delta =
@@ -76,16 +75,7 @@ TEST_F(RollingTest, AggregateWindows)
                           1,
                           *cudf::make_min_aggregation<cudf::rolling_aggregation>(),
                           cudf::test::get_default_stream());
-
-  cudf::make_range_windows(cudf::table_view{},
-                           input,
-                           cudf::order::ASCENDING,
-                           cudf::null_order::BEFORE,
-                           cudf::bounded_closed{delta},
-                           cudf::bounded_closed{delta},
-                           cudf::test::get_default_stream());
 }
-#pragma GCC diagnostic pop
 
 class GroupedRollingTest : public cudf::test::BaseFixture {};
 

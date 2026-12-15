@@ -260,7 +260,7 @@ TEST(MultiOrderByRangeWindows, CurrentRowPeerDetectionAcrossAllNullPositions)
 
           auto const [preceding_host, _p_valid] = cudf::test::to_host<cudf::size_type>(*preceding);
           auto const [following_host, _f_valid] = cudf::test::to_host<cudf::size_type>(*following);
-          // make_range_windows returns absolute [start, end); convert back to extents relative to
+          // make_window_extents returns absolute [start, end); convert back to extents relative to
           // the current row so the expectation is independent of where the peer group lands.
           std::multiset<std::pair<cudf::size_type, cudf::size_type>> actual_pairs;
           for (cudf::size_type i = 0; i < static_cast<cudf::size_type>(preceding_host.size());
@@ -2129,37 +2129,3 @@ TEST(UngroupedColumnDeltaRangeWindows, TimestampColumnDeltaMatchesScalar)
                                  scalar_result.second->view(),
                                  cudf::test::debug_output_level::ALL_ERRORS);
 }
-
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-TEST(DeprecatedRangeWindows, MatchesRelativeExtentsAndRollingWindow)
-{
-  auto const group_keys = ints_column{0, 0, 0, 1, 1};
-  auto const orderby    = ints_column{10, 12, 15, 20, 21};
-  auto const values     = ints_column{1, 2, 3, 4, 5};
-  auto const prec_delta = cudf::make_fixed_width_scalar<int32_t>(2);
-  auto const foll_delta = cudf::make_fixed_width_scalar<int32_t>(3);
-
-  auto const [preceding, following] = cudf::make_range_windows(cudf::table_view{{group_keys}},
-                                                               orderby,
-                                                               cudf::order::ASCENDING,
-                                                               cudf::null_order::BEFORE,
-                                                               cudf::bounded_closed{*prec_delta},
-                                                               cudf::bounded_closed{*foll_delta});
-
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(preceding->view(), size_type_column{1, 2, 1, 1, 2});
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(following->view(), size_type_column{1, 1, 0, 1, 0});
-
-  auto const [starts, ends] = cudf::make_window_extents(cudf::table_view{{group_keys}},
-                                                        orderby,
-                                                        cudf::order::ASCENDING,
-                                                        cudf::null_order::BEFORE,
-                                                        cudf::bounded_closed{*prec_delta},
-                                                        cudf::bounded_closed{*foll_delta});
-
-  auto const sum          = cudf::make_sum_aggregation<cudf::rolling_aggregation>();
-  auto const deprecated   = cudf::rolling_window(values, *preceding, *following, 1, *sum);
-  auto const non_depr_res = cudf::aggregate_windows(values, *starts, *ends, 1, *sum);
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(deprecated->view(), non_depr_res->view());
-}
-#pragma GCC diagnostic pop

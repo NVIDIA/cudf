@@ -265,38 +265,6 @@ def test_aggregate_windows_variable_count():
     assert_column_eq(pa.array([30, 11, None], type=pa.int64()), got)
 
 
-def test_deprecated_make_range_windows_and_rolling_window():
-    orderby = plc.Column.from_arrow(
-        pa.array([10, 12, 15, 20, 21], type=pa.int32())
-    )
-    keys = plc.Table(
-        [plc.Column.from_arrow(pa.array([0, 0, 0, 1, 1], type=pa.int32()))]
-    )
-    values = plc.Column.from_arrow(pa.array([1, 2, 3, 4, 5], type=pa.int32()))
-
-    with pytest.warns(FutureWarning, match="make_range_windows is deprecated"):
-        preceding, following = plc.rolling.make_range_windows(
-            keys,
-            orderby,
-            plc.types.Order.ASCENDING,
-            plc.types.NullOrder.BEFORE,
-            plc.rolling.BoundedClosed(
-                plc.Scalar.from_py(2, plc.types.SIZE_TYPE)
-            ),
-            plc.rolling.BoundedClosed(
-                plc.Scalar.from_py(3, plc.types.SIZE_TYPE)
-            ),
-        )
-    assert_column_eq(pa.array([1, 2, 1, 1, 2], type=pa.int32()), preceding)
-    assert_column_eq(pa.array([1, 1, 0, 1, 0], type=pa.int32()), following)
-
-    with pytest.warns(FutureWarning, match="rolling_window is deprecated"):
-        got = plc.rolling.rolling_window(
-            values, preceding, following, 1, plc.aggregation.sum()
-        )
-    assert_column_eq(pa.array([3, 6, 3, 9, 9], type=pa.int64()), got)
-
-
 def test_rolling_windows(
     keys,
     orderby,

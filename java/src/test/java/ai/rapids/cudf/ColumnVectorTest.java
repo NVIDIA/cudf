@@ -3859,12 +3859,12 @@ public class ColumnVectorTest extends CudfTestBase {
   }
 
   @Test
-  @SuppressWarnings("deprecation")
-  void testWindowDynamicNegative() {
-    try (ColumnVector precedingCol = ColumnVector.fromInts(1, 2, 3, 4, 4);
-         ColumnVector followingCol = ColumnVector.fromInts(-1, -1, -1, -1, 0)) {
+  void testWindowDynamicBeforeCurrentRow() {
+    // Absolute [start, end) row indices: windows end before the current row (except the last).
+    try (ColumnVector windowStart = ColumnVector.fromInts(0, 0, 0, 0, 1);
+         ColumnVector windowEnd = ColumnVector.fromInts(0, 1, 2, 3, 5)) {
       try (WindowOptions window = WindowOptions.builder()
-          .minPeriods(2).window(precedingCol, followingCol).build()) {
+          .minPeriods(2).windowExtents(windowStart, windowEnd).build()) {
         try (ColumnVector v1 = ColumnVector.fromInts(5, 4, 7, 6, 8);
              ColumnVector expected = ColumnVector.fromBoxedLongs(null, null, 9L, 16L, 25L);
              ColumnVector result = v1.rollingWindow(RollingAggregation.sum(), window)) {
@@ -3890,41 +3890,17 @@ public class ColumnVectorTest extends CudfTestBase {
   }
 
   @Test
-  @SuppressWarnings("deprecation")
   void testWindowDynamic() {
-    try (ColumnVector precedingCol = ColumnVector.fromInts(1, 2, 3, 1, 2);
-         ColumnVector followingCol = ColumnVector.fromInts(2, 2, 2, 1, 0)) {
+    // Absolute [start, end) row indices of each row's window.
+    try (ColumnVector windowStart = ColumnVector.fromInts(0, 0, 0, 3, 3);
+         ColumnVector windowEnd = ColumnVector.fromInts(3, 4, 5, 5, 5)) {
       try (WindowOptions window = WindowOptions.builder().minPeriods(2)
-          .window(precedingCol, followingCol).build()) {
+          .windowExtents(windowStart, windowEnd).build()) {
         try (ColumnVector v1 = ColumnVector.fromInts(5, 4, 7, 6, 8);
              ColumnVector expected = ColumnVector.fromLongs(16, 22, 30, 14, 14);
              ColumnVector result = v1.rollingWindow(RollingAggregation.sum(), window)) {
           assertColumnsAreEqual(expected, result);
         }
-      }
-    }
-  }
-
-  @Test
-  void testWindowExtents() {
-    try (ColumnVector v1 = ColumnVector.fromInts(5, 4, 7, 6, 8)) {
-      try (ColumnVector start = ColumnVector.fromInts(0, 0, 0, 3, 3);
-           ColumnVector end = ColumnVector.fromInts(3, 4, 5, 5, 5);
-           WindowOptions window = WindowOptions.builder().minPeriods(2)
-               .windowExtents(start, end).build();
-           ColumnVector expected = ColumnVector.fromLongs(16, 22, 30, 14, 14);
-           ColumnVector result = v1.rollingWindow(RollingAggregation.sum(), window)) {
-        assertColumnsAreEqual(expected, result);
-      }
-
-      // Windows ending before the current row (except the last).
-      try (ColumnVector start = ColumnVector.fromInts(0, 0, 0, 0, 1);
-           ColumnVector end = ColumnVector.fromInts(0, 1, 2, 3, 5);
-           WindowOptions window = WindowOptions.builder().minPeriods(2)
-               .windowExtents(start, end).build();
-           ColumnVector expected = ColumnVector.fromBoxedLongs(null, null, 9L, 16L, 25L);
-           ColumnVector result = v1.rollingWindow(RollingAggregation.sum(), window)) {
-        assertColumnsAreEqual(expected, result);
       }
     }
   }
@@ -4011,21 +3987,13 @@ public class ColumnVectorTest extends CudfTestBase {
   }
 
   @Test
-  @SuppressWarnings("deprecation")
   void testWindowThrowsException() {
     try (Scalar one = Scalar.fromInt(1);
          Scalar two = Scalar.fromInt(2);
          Scalar three = Scalar.fromInt(3);
-         ColumnVector arraywindowCol = ColumnVector.fromBoxedInts(1, 2, 3 ,1, 1);
+         ColumnVector arraywindowCol = ColumnVector.fromInts(1, 2, 3, 1, 1);
          ColumnVector shortCol = ColumnVector.fromInts(1, 2, 3);
          ColumnVector longTypeCol = ColumnVector.fromLongs(0L, 1L, 2L)) {
-      assertThrows(IllegalStateException.class, () -> {
-        try (WindowOptions options = WindowOptions.builder()
-            .window(three, two).minPeriods(3)
-            .window(arraywindowCol, arraywindowCol).build()) {
-        }
-      });
-
       assertThrows(IllegalStateException.class, () -> {
         try (WindowOptions options = WindowOptions.builder()
             .window(three, two).minPeriods(3)

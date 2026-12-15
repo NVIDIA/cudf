@@ -664,8 +664,6 @@ TEST_F(RollingErrorTest, WindowArraySizeMismatch)
   cudf::test::fixed_width_column_wrapper<cudf::size_type> five_elements(five.begin(), five.end());
   cudf::test::fixed_width_column_wrapper<cudf::size_type> four_elements(four.begin(), four.end());
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   // this runs ok
   EXPECT_NO_THROW(
     cudf::aggregate_windows(input,
@@ -673,11 +671,6 @@ TEST_F(RollingErrorTest, WindowArraySizeMismatch)
                             five_elements,
                             1,
                             *cudf::make_sum_aggregation<cudf::rolling_aggregation>()));
-  EXPECT_NO_THROW(cudf::rolling_window(input,
-                                       five_elements,
-                                       five_elements,
-                                       1,
-                                       *cudf::make_sum_aggregation<cudf::rolling_aggregation>()));
 
   // mismatch for the window array
   EXPECT_THROW(cudf::aggregate_windows(input,
@@ -685,12 +678,6 @@ TEST_F(RollingErrorTest, WindowArraySizeMismatch)
                                        five_elements,
                                        1,
                                        *cudf::make_sum_aggregation<cudf::rolling_aggregation>()),
-               cudf::logic_error);
-  EXPECT_THROW(cudf::rolling_window(input,
-                                    four_elements,
-                                    five_elements,
-                                    1,
-                                    *cudf::make_sum_aggregation<cudf::rolling_aggregation>()),
                cudf::logic_error);
 
   // mismatch for the forward window array
@@ -700,17 +687,8 @@ TEST_F(RollingErrorTest, WindowArraySizeMismatch)
                                        1,
                                        *cudf::make_sum_aggregation<cudf::rolling_aggregation>()),
                cudf::logic_error);
-  EXPECT_THROW(cudf::rolling_window(input,
-                                    five_elements,
-                                    four_elements,
-                                    1,
-                                    *cudf::make_sum_aggregation<cudf::rolling_aggregation>()),
-               cudf::logic_error);
-#pragma GCC diagnostic pop
 }
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 TEST_F(RollingErrorTest, EmptyInput)
 {
   cudf::test::fixed_width_column_wrapper<int32_t> empty_col{};
@@ -728,13 +706,6 @@ TEST_F(RollingErrorTest, EmptyInput)
                                      2,
                                      *cudf::make_sum_aggregation<cudf::rolling_aggregation>()));
   EXPECT_EQ(output->size(), 0);
-  EXPECT_NO_THROW(output =
-                    cudf::rolling_window(empty_col,
-                                         preceding_window,
-                                         following_window,
-                                         2,
-                                         *cudf::make_sum_aggregation<cudf::rolling_aggregation>()));
-  EXPECT_EQ(output->size(), 0);
 
   cudf::test::fixed_width_column_wrapper<int32_t> nonempty_col{{1, 2, 3}};
   EXPECT_NO_THROW(
@@ -743,13 +714,6 @@ TEST_F(RollingErrorTest, EmptyInput)
                                      following_window,
                                      2,
                                      *cudf::make_sum_aggregation<cudf::rolling_aggregation>()));
-  EXPECT_EQ(output->size(), 0);
-  EXPECT_NO_THROW(output =
-                    cudf::rolling_window(nonempty_col,
-                                         preceding_window,
-                                         following_window,
-                                         2,
-                                         *cudf::make_sum_aggregation<cudf::rolling_aggregation>()));
   EXPECT_EQ(output->size(), 0);
 }
 
@@ -768,13 +732,6 @@ TEST_F(RollingErrorTest, SizeMismatch)
                                        2,
                                        *cudf::make_sum_aggregation<cudf::rolling_aggregation>()),
       cudf::logic_error);
-    EXPECT_THROW(
-      output = cudf::rolling_window(nonempty_col,
-                                    preceding_window,
-                                    following_window,
-                                    2,
-                                    *cudf::make_sum_aggregation<cudf::rolling_aggregation>()),
-      cudf::logic_error);
   }
   {
     cudf::test::fixed_width_column_wrapper<int32_t> preceding_window{{1, 1, 1}};
@@ -785,24 +742,6 @@ TEST_F(RollingErrorTest, SizeMismatch)
                                        following_window,
                                        2,
                                        *cudf::make_sum_aggregation<cudf::rolling_aggregation>()),
-      cudf::logic_error);
-    EXPECT_THROW(
-      output = cudf::rolling_window(nonempty_col,
-                                    preceding_window,
-                                    following_window,
-                                    2,
-                                    *cudf::make_sum_aggregation<cudf::rolling_aggregation>()),
-      cudf::logic_error);
-  }
-  {
-    // Deprecated rolling_window requires window count == input.size().
-    cudf::test::fixed_width_column_wrapper<int32_t> two_windows{{1, 1}};
-    EXPECT_THROW(
-      output = cudf::rolling_window(nonempty_col,
-                                    two_windows,
-                                    two_windows,
-                                    1,
-                                    *cudf::make_sum_aggregation<cudf::rolling_aggregation>()),
       cudf::logic_error);
   }
 }
@@ -821,15 +760,7 @@ TEST_F(RollingErrorTest, WindowWrongDtype)
                                      2,
                                      *cudf::make_sum_aggregation<cudf::rolling_aggregation>()),
     cudf::logic_error);
-  EXPECT_THROW(
-    output = cudf::rolling_window(nonempty_col,
-                                  preceding_window,
-                                  following_window,
-                                  2,
-                                  *cudf::make_sum_aggregation<cudf::rolling_aggregation>()),
-    cudf::logic_error);
 }
-#pragma GCC diagnostic pop
 
 // incorrect type/aggregation combo: sum of timestamps
 TEST_F(RollingErrorTest, SumTimestampNotSupported)
@@ -1602,10 +1533,6 @@ TEST_F(RollingDictionaryTest, CountWithNoWindows)
 
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::aggregate_windows(*input, bounds, bounds, 0, *count),
                                  bounds);
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::rolling_window(*input, bounds, bounds, 0, *count), bounds);
-#pragma GCC diagnostic pop
 }
 
 TEST_F(RollingDictionaryTest, MinMax)
@@ -1989,30 +1916,5 @@ TEST_F(RollingCurrentRowWindowBoundsTest, RowNumberRequiresCurrentRowInWindow)
     *cudf::grouped_rolling_window(cudf::table_view{}, input, 3, -1, 1, *row_number),
     cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 0, 0, 0}, all_nulls()));
 }
-
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-TEST_F(RollingCurrentRowWindowBoundsTest, DeprecatedRelativeRollingWindow)
-{
-  using cudf::test::iterators::no_nulls;
-  using cudf::test::iterators::nulls_at;
-  cudf::test::fixed_width_column_wrapper<int32_t> const input{5, 4, 7, 6, 8};
-  auto const sum = cudf::make_sum_aggregation<cudf::rolling_aggregation>();
-
-  // Standard relative window sizes: [0, 3), [0, 4), [0, 5), [3, 5), [3, 5).
-  cudf::test::fixed_width_column_wrapper<cudf::size_type> const preceding{1, 2, 3, 1, 2};
-  cudf::test::fixed_width_column_wrapper<cudf::size_type> const following{2, 2, 2, 1, 0};
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
-    *cudf::rolling_window(input, preceding, following, 2, *sum),
-    cudf::test::fixed_width_column_wrapper<int64_t>({16, 22, 30, 14, 14}, no_nulls()));
-
-  // Negative relative following sizes: [0, 0), [0, 1), [0, 2), [0, 3), [1, 5).
-  cudf::test::fixed_width_column_wrapper<cudf::size_type> const neg_prec{1, 2, 3, 4, 4};
-  cudf::test::fixed_width_column_wrapper<cudf::size_type> const neg_foll{-1, -1, -1, -1, 0};
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
-    *cudf::rolling_window(input, neg_prec, neg_foll, 2, *sum),
-    cudf::test::fixed_width_column_wrapper<int64_t>({0, 0, 9, 16, 25}, nulls_at({0, 1})));
-}
-#pragma GCC diagnostic pop
 
 CUDF_TEST_PROGRAM_MAIN()

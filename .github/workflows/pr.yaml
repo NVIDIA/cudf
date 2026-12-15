@@ -586,6 +586,19 @@ jobs:
       pull-requests: read
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+    strategy:
+      fail-fast: false
+      # Keep each batch below the shared workflow's job timeout.
+      matrix:
+        include:
+          - repeat: 1
+            threads: "auto,1,6,3"
+          - repeat: 1
+            threads: "8,2,4"
+          - repeat: 2
+            threads: "3,6,1,auto"
+          - repeat: 2
+            threads: "4,2,8"
     uses: rapidsai/shared-workflows/.github/workflows/conda-python-tests.yaml@main
     if: >
       fromJSON(needs.changed-files.outputs.changed_file_groups).cpp_build_inputs_common ||
@@ -601,7 +614,10 @@ jobs:
       build_type: pull-request
       # https://github.com/NVIDIA/cudf/pull/22381/changes#r3196736965
       container-options: "--cap-add CAP_SYS_PTRACE --shm-size=8g --ulimit=nofile=1000000:1000000"
-      script: "env POLARS_VERSIONS=latest ci/test_python_cudf_polars.sh"
+      script: >-
+        env CUDF_POLARS_THREAD_SWEEP=${{ matrix.threads }}
+        CUDF_POLARS_THREAD_SWEEP_REPEAT=${{ matrix.repeat }}
+        POLARS_VERSIONS=latest ci/test_python_cudf_polars.sh
       # https://github.com/NVIDIA/cudf/issues/23498
       matrix_filter: map(select(.GPU != "gb300" and .GPU != "gh200"))
       matrix_type: pull-request
@@ -888,13 +904,29 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
+    strategy:
+      fail-fast: false
+      # Keep each batch below the shared workflow's job timeout.
+      matrix:
+        include:
+          - repeat: 1
+            threads: "auto,1,6,3"
+          - repeat: 1
+            threads: "8,2,4"
+          - repeat: 2
+            threads: "3,6,1,auto"
+          - repeat: 2
+            threads: "4,2,8"
     uses: rapidsai/shared-workflows/.github/workflows/wheels-test.yaml@main
     with:
       # This selects "ARCH=amd64 + the latest supported Python + CUDA".
       matrix_filter: map(select(.ARCH == "amd64")) | group_by(.CUDA_VER|split(".")|map(tonumber)|.[0]) | map(max_by([(.PY_VER|split(".")|map(tonumber)), (.CUDA_VER|split(".")|map(tonumber))]))
       build_type: pull-request
       container-options: "--cap-add CAP_SYS_PTRACE --shm-size=8g --ulimit=nofile=1000000:1000000"
-      script: "env POLARS_VERSIONS=earliest ci/test_wheel_cudf_polars.sh"
+      script: >-
+        env CUDF_POLARS_THREAD_SWEEP=${{ matrix.threads }}
+        CUDF_POLARS_THREAD_SWEEP_REPEAT=${{ matrix.repeat }}
+        POLARS_VERSIONS=earliest ci/test_wheel_cudf_polars.sh
       matrix_type: pull-request
   cudf-polars-polars-tests:
     needs: [wheel-build, wheel-build-noarch, changed-files]

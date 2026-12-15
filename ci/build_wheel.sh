@@ -52,7 +52,9 @@ build_libcudf_wheel() {
   SKBUILD_CMAKE_ARGS="-DUSE_NVCOMP_RUNTIME_WHEEL=ON" \
     build_package_wheel libcudf libcudf python/libcudf
 
-  repair_wheel python/libcudf/dist/*
+  # Use faster compression for this large wheel while staying under the
+  # 575 MiB pydistcheck limit.
+  AUDITWHEEL_ZIP_COMPRESSION_LEVEL=2 repair_wheel python/libcudf/dist/*
 
   WHEEL_EXPORT_DIR="$(mktemp -d)"
   unzip -d "${WHEEL_EXPORT_DIR}" "${RAPIDS_WHEEL_BLD_OUTPUT_DIR}"/*

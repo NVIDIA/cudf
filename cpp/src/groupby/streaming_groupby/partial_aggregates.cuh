@@ -10,6 +10,8 @@
 #include <cudf/table/table_device_view.cuh>
 #include <cudf/types.hpp>
 
+#include <cuda/std/concepts>
+
 #include <cstdint>
 
 namespace cudf::groupby {
@@ -34,8 +36,11 @@ struct merge_element_aggregator {
       if constexpr (k == aggregation::COUNT_VALID) {
         if (source.is_null(source_index)) { return; }
       }
-      cudf::detail::atomic_add(&target.element<size_type>(target_index),
-                               source.element<size_type>(source_index));
+      // A count column is `size_type` or INT64, and `Source` is its type.
+      if constexpr (cuda::std::same_as<Source, size_type> || cuda::std::same_as<Source, int64_t>) {
+        cudf::detail::atomic_add(&target.element<Source>(target_index),
+                                 source.element<Source>(source_index));
+      }
     } else if constexpr ((k == aggregation::SUM || k == aggregation::MEAN ||
                           k == aggregation::SUM_OF_SQUARES || k == aggregation::PRODUCT ||
                           k == aggregation::MIN || k == aggregation::MAX) &&

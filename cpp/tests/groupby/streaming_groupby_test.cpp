@@ -11,10 +11,12 @@
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/aggregation.hpp>
+#include <cudf/column/column_factories.hpp>
 #include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/aggregation/aggregation.hpp>
 #include <cudf/groupby.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
@@ -31,6 +33,7 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -754,6 +757,8 @@ TEST_F(StreamingGroupbyTest, ConcurrentAggregate)
 
   auto reqs = single_agg_req(1, cudf::make_sum_aggregation<cudf::groupby_aggregation>());
   cudf::groupby::streaming_groupby streaming_agg(KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS);
+  // Keys 0 to num_batches + 1 double as group IDs.
+  cudf::groupby::direct_groupby direct_agg(num_batches + 2, reqs);
 
   std::vector<std::thread> threads;
   std::vector<std::exception_ptr> errors(num_batches);
@@ -771,6 +776,7 @@ TEST_F(StreamingGroupbyTest, ConcurrentAggregate)
       }
       try {
         streaming_agg.aggregate(batches[i], *streams[i]);
+        direct_agg.aggregate(batches[i].column(0), batches[i], *streams[i]);
       } catch (...) {
         errors[i] = std::current_exception();
       }
@@ -792,6 +798,10 @@ TEST_F(StreamingGroupbyTest, ConcurrentAggregate)
 
   auto [out_keys, results] = streaming_agg.finalize();
   verify_against_groupby(out_keys, results, batches, KEY_COL, reqs);
+
+  auto direct_keys    = cudf::sort(out_keys->view());
+  auto direct_results = direct_agg.finalize();
+  verify_against_groupby(direct_keys, direct_results, batches, KEY_COL, reqs);
 }
 
 TEST_F(StreamingGroupbyTest, EmptyBatch)
@@ -1286,6 +1296,11 @@ TEST_F(StreamingGroupbyTest, StdBasic)
 TEST_F(StreamingGroupbyTest, UnsupportedAggThrows)
 {
   auto reqs = single_agg_req(1, cudf::make_collect_list_aggregation<cudf::groupby_aggregation>());
+  EXPECT_THROW(cudf::groupby::streaming_groupby(KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS),
+               std::invalid_argument);
+
+  reqs = single_agg_req(1, cudf::make_count_aggregation<cudf::groupby_aggregation>());
+  reqs.front().output_type = cudf::data_type{cudf::type_id::INT64};
   EXPECT_THROW(cudf::groupby::streaming_groupby(KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS),
                std::invalid_argument);
 }
@@ -2230,4 +2245,162 @@ TEST_F(StreamingGroupbyTest, SharedM2DependenciesPreserveRequestOrder)
     auto [released_keys, released_results] = std::move(gb).finalize_and_release();
     check(released_keys, released_results, cudf::table_view{{expected_keys}}, expected);
   }
+}
+
+struct DirectGroupbyTest : public cudf::test::BaseFixture {};
+
+TEST_F(DirectGroupbyTest, NegativeIdsAndEmptyGroups)
+{
+  constexpr cudf::size_type num_groups = 4;
+  constexpr cudf::size_type num_rows   = 2048;
+  auto harness                         = cudf::test::memory_resource_test_harness{};
+  auto const stream                    = cudf::get_default_stream();
+
+  // The other requests keep their default output type.
+  auto const make_requests = [](cudf::data_type count_all_type, cudf::data_type count_valid_type) {
+    std::vector<cudf::groupby::streaming_aggregation_request> requests;
+    requests.push_back(make_req(
+      0, cudf::make_count_aggregation<cudf::groupby_aggregation>(cudf::null_policy::INCLUDE)));
+    requests.push_back(make_req(
+      0, cudf::make_count_aggregation<cudf::groupby_aggregation>(cudf::null_policy::EXCLUDE)));
+    requests.push_back(make_req(0, cudf::make_sum_aggregation<cudf::groupby_aggregation>()));
+    requests.push_back(make_req(0, cudf::make_mean_aggregation<cudf::groupby_aggregation>()));
+    requests.push_back(make_req(0, cudf::make_variance_aggregation<cudf::groupby_aggregation>()));
+    requests.push_back(make_req(0, cudf::make_std_aggregation<cudf::groupby_aggregation>()));
+    requests[0].output_type = count_all_type;
+    requests[1].output_type = count_valid_type;
+    return requests;
+  };
+  auto const default_type = cudf::data_type{cudf::type_id::EMPTY};
+  auto const int64_type   = cudf::data_type{cudf::type_id::INT64};
+  auto const requests     = make_requests(default_type, default_type);
+
+  EXPECT_THROW(cudf::groupby::direct_groupby(0, requests), std::invalid_argument);
+  EXPECT_THROW(cudf::groupby::direct_groupby(
+                 num_groups, make_requests(cudf::data_type{cudf::type_id::INT8}, default_type)),
+               cudf::data_type_error);
+  auto sum_with_output_type           = make_requests(default_type, default_type);
+  sum_with_output_type[2].output_type = int64_type;
+  EXPECT_THROW(cudf::groupby::direct_groupby(num_groups, sum_with_output_type),
+               cudf::data_type_error);
+  cudf::groupby::direct_groupby direct(num_groups, requests, harness.output_mr());
+
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> no_ids{};
+  cudf::test::fixed_width_column_wrapper<int32_t> no_values{};
+  direct.aggregate(cudf::column_view{no_ids}, cudf::table_view{{no_values}});
+  EXPECT_THROW(static_cast<void>(direct.finalize()), cudf::logic_error);
+
+  // Groups 1 and 3 never receive a row.
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> small_ids{0, 2, -1};
+  cudf::test::fixed_width_column_wrapper<int32_t> small_values{1, 1, 1};
+  direct.aggregate(cudf::column_view{small_ids}, cudf::table_view{{small_values}});
+
+  // Two requests for the same count share one result, so they cannot differ in output type.
+  auto conflicting_requests = make_requests(default_type, int64_type);
+  conflicting_requests.push_back(make_req(
+    0, cudf::make_count_aggregation<cudf::groupby_aggregation>(cudf::null_policy::EXCLUDE)));
+  cudf::groupby::direct_groupby conflicting(num_groups, conflicting_requests);
+  EXPECT_THROW(
+    conflicting.aggregate(cudf::column_view{small_ids}, cudf::table_view{{small_values}}),
+    std::invalid_argument);
+
+  // The same two requests on two columns conflict only when both columns are one view. A call
+  // that fails this way changes nothing, so the next call starts from a clean state.
+  std::vector<cudf::groupby::streaming_aggregation_request> two_counts;
+  two_counts.push_back(make_req(
+    0, cudf::make_count_aggregation<cudf::groupby_aggregation>(cudf::null_policy::EXCLUDE)));
+  two_counts.push_back(make_req(
+    1, cudf::make_count_aggregation<cudf::groupby_aggregation>(cudf::null_policy::EXCLUDE)));
+  two_counts[0].output_type = int64_type;
+  cudf::groupby::direct_groupby retried(num_groups, two_counts);
+  EXPECT_THROW(
+    retried.aggregate(cudf::column_view{small_ids}, cudf::table_view{{small_values, small_values}}),
+    std::invalid_argument);
+  cudf::test::fixed_width_column_wrapper<int32_t> other_values{{1, 1, 1}, {true, false, true}};
+  retried.aggregate(cudf::column_view{small_ids}, cudf::table_view{{small_values, other_values}});
+  auto const retried_results = retried.finalize();
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::test::fixed_width_column_wrapper<int64_t>({1, 0, 1, 0}),
+                                 *retried_results[0].results[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>({1, 0, 0, 0}),
+    *retried_results[1].results[0]);
+
+  // 2,048 rows over four groups raise the state to two partials per group. Unless skipped, the
+  // -2 rows in a block of the second partial land in group 2 of the first partial.
+  constexpr std::array<cudf::size_type, 4> id_cycle{
+    0, 2, -2, std::numeric_limits<cudf::size_type>::min()};
+  std::vector<cudf::size_type> id_data(num_rows);
+  std::vector<int32_t> value_data(num_rows, 3);
+  std::vector<bool> validity(num_rows);
+  for (cudf::size_type i = 0; i < num_rows; ++i) {
+    id_data[i]  = id_cycle[i % 4];
+    validity[i] = i % 8 != 0;
+  }
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> ids(id_data.begin(), id_data.end());
+  cudf::test::fixed_width_column_wrapper<int32_t> values(
+    value_data.begin(), value_data.end(), validity.begin());
+
+  EXPECT_THROW(direct.aggregate(cudf::column_view{small_ids}, cudf::table_view{{values}}),
+               std::invalid_argument);
+  {
+    auto const current_scope = harness.fail_on_current_device_resource_use();
+    direct.aggregate(
+      cudf::column_view{ids}, cudf::table_view{{values}}, stream, harness.resources());
+    harness.synchronize(stream);
+  }
+  harness.expect_output_allocations_live(stream);
+  harness.expect_temporary_allocation_activity(stream);
+  harness.expect_temporary_allocations_released(stream);
+
+  auto const results = direct.finalize();
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> count_all{513, 0, 513, 0};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> count_valid{257, 0, 513, 0};
+  cudf::test::fixed_width_column_wrapper<int64_t> sum{{769, 0, 1537, 0},
+                                                      {true, false, true, false}};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(count_all, *results[0].results[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(count_valid, *results[1].results[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(sum, *results[2].results[0]);
+
+  // An INT64 count changes its own type and nothing else, also when only one count has it.
+  for (auto const count_valid_type : {int64_type, cudf::data_type{cudf::type_id::INT32}}) {
+    cudf::groupby::direct_groupby direct_int64(num_groups,
+                                               make_requests(int64_type, count_valid_type));
+    direct_int64.aggregate(cudf::column_view{small_ids}, cudf::table_view{{small_values}});
+    direct_int64.aggregate(cudf::column_view{ids}, cudf::table_view{{values}});
+    auto const results_int64 = direct_int64.finalize();
+    for (std::size_t i = 0; i < results.size(); ++i) {
+      SCOPED_TRACE(::testing::Message() << "count_valid_int64=" << (count_valid_type == int64_type)
+                                        << ", request=" << i);
+      auto const& expected = *results[i].results[0];
+      auto const& result   = *results_int64[i].results[0];
+      if (i == 0 || (i == 1 && count_valid_type == int64_type)) {
+        CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::cast(expected, int64_type), result);
+      } else {
+        CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, result);
+      }
+    }
+  }
+
+  // Group 0 receives more rows than an INT32 count holds.
+  constexpr cudf::size_type batch_rows = 1 << 24;
+  constexpr int64_t num_batches        = 129;
+  auto const zero_ids =
+    cudf::make_column_from_scalar(cudf::numeric_scalar<cudf::size_type>{0}, batch_rows);
+  auto const ones = cudf::make_column_from_scalar(cudf::numeric_scalar<int32_t>{1}, batch_rows);
+  cudf::groupby::direct_groupby direct_large(num_groups, make_requests(int64_type, int64_type));
+  for (int64_t i = 0; i < num_batches; ++i) {
+    direct_large.aggregate(zero_ids->view(), cudf::table_view{{ones->view()}});
+  }
+  auto const results_large = direct_large.finalize();
+  cudf::test::fixed_width_column_wrapper<int64_t> large_count{
+    num_batches * batch_rows, int64_t{0}, int64_t{0}, int64_t{0}};
+  cudf::test::fixed_width_column_wrapper<double> ones_mean{{1., 0., 0., 0.},
+                                                           {true, false, false, false}};
+  cudf::test::fixed_width_column_wrapper<double> ones_spread{{0., 0., 0., 0.},
+                                                             {true, false, false, false}};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(large_count, *results_large[0].results[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(large_count, *results_large[1].results[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(ones_mean, *results_large[3].results[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(ones_spread, *results_large[4].results[0]);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(ones_spread, *results_large[5].results[0]);
 }

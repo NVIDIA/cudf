@@ -53,6 +53,9 @@ void streaming_groupby::impl::do_merge(impl const& other,
   CUDF_EXPECTS(other._agg_kinds == _agg_kinds,
                "Cannot merge streaming_groupby objects with different aggregation schemas.",
                std::invalid_argument);
+  CUDF_EXPECTS(other._aggregate_output_types == _aggregate_output_types,
+               "Cannot merge streaming_groupby objects with different output types.",
+               std::invalid_argument);
   CUDF_EXPECTS(other._key_indices == _key_indices,
                "Cannot merge streaming_groupby objects with different key column indices.",
                std::invalid_argument);
@@ -82,7 +85,7 @@ void streaming_groupby::impl::do_merge(impl const& other,
       if (this == &other) {
         // Partials collapse into the first partial. A self-merge must snapshot first so its first
         // partial cannot observe contributions concurrently arriving from other partials.
-        source_snapshot           = other.gather_agg_results(stream, mr.as_temporary());
+        source_snapshot = other.gather_agg_results(other_distinct_keys, stream, mr.as_temporary());
         source_partials_per_group = 1;
         source_capacity           = other_distinct_keys;
         return source_snapshot->view();

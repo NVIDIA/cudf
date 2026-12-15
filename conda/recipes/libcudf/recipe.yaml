@@ -43,7 +43,7 @@ outputs:
           fi
 
           ./build.sh -n -v \
-              libcudf libcudf_kafka libcudf_streaming "${test_targets[@]}" \
+              libcudf libcudf_streaming "${test_targets[@]}" \
               --build_metrics --incl_cache_stats --allgpuarch \
               --cmake-args="\"-DCUDF_ENABLE_ARROW_S3=ON -DCUDF_DOWNLOAD_ZSTD=OFF ${CMAKE_ARGS:-}\""
         secrets:
@@ -51,6 +51,9 @@ outputs:
           - AWS_SECRET_ACCESS_KEY
           - AWS_SESSION_TOKEN
           - SCCACHE_DIST_AUTH_TOKEN
+          # script.env values are included in the build hash. Use runtime passthrough
+          # so the random socket path does not invalidate the staging cache.
+          - SCCACHE_SERVER_UDS
         env:
           BUILD_CPP_TESTS: ${{ env.get("BUILD_CPP_TESTS", default="true") }}
           CMAKE_C_COMPILER_LAUNCHER: ${{ env.get("CMAKE_C_COMPILER_LAUNCHER") }}
@@ -106,7 +109,6 @@ outputs:
         - libnvcomp-dev ${{ nvcomp_version }}
         - croaring ${{ croaring_version }}
         - dlpack ${{ dlpack_version }}
-        - librdkafka
         - flatbuffers =${{ flatbuffers_version }}
         - rapids-logger =0.3
         - zlib ${{ zlib_version }}
@@ -179,52 +181,12 @@ outputs:
           - flatbuffers
           - libcufile
           - libkvikio
-          - librdkafka
           - libzlib
           - librmm
     about:
       homepage: ${{ load_from_file("python/libcudf/pyproject.toml").project.urls.Homepage }}
       license: ${{ load_from_file("python/libcudf/pyproject.toml").project.license }}
       summary: ${{ load_from_file("python/libcudf/pyproject.toml").project.description }}
-
-  - package:
-      name: libcudf_kafka
-      version: ${{ version }}
-    inherit: libcudf-build
-    build:
-      script:
-        - cmake --install cpp/libcudf_kafka/build
-      string: cuda${{ cuda_major }}_${{ datetime_string }}_${{ head_rev }}
-      dynamic_linking:
-        overlinking_behavior: "error"
-    requirements:
-      build:
-        - cmake ${{ cmake_version }}
-        - ${{ stdlib("c") }}
-      host:
-        - librdkafka
-        - ${{ pin_subpackage("libcudf", exact=True) }}
-      run:
-        - librdkafka
-        - ${{ pin_subpackage("libcudf", exact=True) }}
-      ignore_run_exports:
-        by_name:
-          - cuda-cudart
-          - cuda-nvrtc
-          - cuda-nvtx
-          - cuda-version
-          - flatbuffers
-          - libcufile
-          - libcudf
-          - libkvikio
-          - librdkafka
-          - librmm
-          - libzlib
-          - libnvcomp
-    about:
-      homepage: https://docs.nvidia.com/cudf/
-      license: Apache-2.0
-      summary: libcudf_kafka library
 
   - package:
       name: libcudf-streaming
@@ -262,7 +224,6 @@ outputs:
           - libcufile
           - libcurand
           - libkvikio
-          - librdkafka
           - librmm
           - libzlib
           - libnvcomp
@@ -285,6 +246,9 @@ outputs:
           - AWS_SECRET_ACCESS_KEY
           - AWS_SESSION_TOKEN
           - SCCACHE_DIST_AUTH_TOKEN
+          # script.env values are included in the build hash. Use runtime passthrough
+          # so the random socket path does not invalidate the staging cache.
+          - SCCACHE_SERVER_UDS
         env:
           CMAKE_C_COMPILER_LAUNCHER: ${{ env.get("CMAKE_C_COMPILER_LAUNCHER") }}
           CMAKE_CUDA_COMPILER_LAUNCHER: ${{ env.get("CMAKE_CUDA_COMPILER_LAUNCHER") }}
@@ -350,7 +314,6 @@ outputs:
           - flatbuffers
           - libcufile
           - libkvikio
-          - librdkafka
           - librmm
           - zstd
           - xxhash
@@ -371,7 +334,6 @@ outputs:
       skip: not build_cpp_tests
       script:
         - cmake --install cpp/build --component testing
-        - cmake --install cpp/libcudf_kafka/build --component testing
       string: cuda${{ cuda_major }}_${{ datetime_string }}_${{ head_rev }}
       dynamic_linking:
         overlinking_behavior: "error"
@@ -382,10 +344,8 @@ outputs:
         - ${{ stdlib("c") }}
       host:
         - ${{ pin_subpackage("libcudf", exact=True) }}
-        - ${{ pin_subpackage("libcudf_kafka", exact=True) }}
       run:
         - ${{ pin_subpackage("libcudf", exact=True) }}
-        - ${{ pin_subpackage("libcudf_kafka", exact=True) }}
         - croaring ${{ croaring_version }}
         - librmm =${{ minor_version }}
         - rapids-logger =0.3

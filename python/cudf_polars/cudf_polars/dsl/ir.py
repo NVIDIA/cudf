@@ -3896,7 +3896,7 @@ class Join(IR):
                             if name not in left.column_names_set
                             else f"{name}{suffix}"
                         ),
-                        left=False,
+                        left=swap,
                         stream=stream,
                     )
                     return DataFrame(

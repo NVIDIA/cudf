@@ -62,16 +62,16 @@ __device__ constexpr int rolling_idx(int pos) { return rolling_index<rle_buffer_
 
 // max V1 header size
 // also valid for dict page header (V1 or V2)
-constexpr int MAX_V1_HDR_SIZE = cuda::round_up(27, 8);
+constexpr int max_v1_hdr_size = cuda::round_up(27, 8);
 
 // do not truncate statistics
-constexpr int32_t NO_TRUNC_STATS = 0;
+constexpr int32_t no_trunc_stats = 0;
 
 // minimum scratch space required for encoding statistics
-constexpr size_t MIN_STATS_SCRATCH_SIZE = sizeof(__int128_t);
+constexpr size_t min_stats_scratch_size = sizeof(__int128_t);
 
 // mask to determine lane id
-constexpr uint32_t WARP_MASK = cudf::detail::warp_size - 1;
+constexpr uint32_t warp_mask = cudf::detail::warp_size - 1;
 
 struct frag_init_state_s {
   parquet_column_device_view col;
@@ -454,7 +454,7 @@ CUDF_KERNEL void __launch_bounds__(encode_block_size)
   gpuInitFragmentStats(device_span<statistics_group> groups,
                        device_span<PageFragment const> fragments)
 {
-  uint32_t const lane_id = threadIdx.x & WARP_MASK;
+  uint32_t const lane_id = threadIdx.x & warp_mask;
   uint32_t const frag_id = blockIdx.x * num_encode_warps + (threadIdx.x / cudf::detail::warp_size);
   if (frag_id < fragments.size()) {
     if (lane_id == 0) {
@@ -585,7 +585,7 @@ CUDF_KERNEL void __launch_bounds__(encode_block_size)
   auto const data_page_type = write_v2_headers ? PageType::DATA_PAGE_V2 : PageType::DATA_PAGE;
 
   // Max page header size excluding statistics
-  auto const max_data_page_hdr_size = write_v2_headers ? MAX_V2_HDR_SIZE : MAX_V1_HDR_SIZE;
+  auto const max_data_page_hdr_size = write_v2_headers ? MAX_V2_HDR_SIZE : max_v1_hdr_size;
   auto const aligned = [page_align](auto value) { return cuda::round_up(value, page_align); };
 
   if (t == 0) {
@@ -645,7 +645,7 @@ CUDF_KERNEL void __launch_bounds__(encode_block_size)
         page_g.max_lvl_size    = 0;
         page_g.comp_data_size  = 0;
         page_g.is_compressed   = false;
-        page_g.max_hdr_size    = aligned(static_cast<uint32_t>(MAX_V1_HDR_SIZE));
+        page_g.max_hdr_size    = aligned(static_cast<uint32_t>(max_v1_hdr_size));
         page_g.max_data_size   = ck_g.uniq_data_size;
         page_g.data_size       = ck_g.uniq_data_size;
         page_g.start_row       = cur_row;
@@ -700,7 +700,7 @@ CUDF_KERNEL void __launch_bounds__(encode_block_size)
           }
           // encoded min/max values are truncated to at most `stats_len_limit` bytes, except
           // fixed-length values which must keep their full width
-          if (stats_len_limit != NO_TRUNC_STATS and
+          if (stats_len_limit != no_trunc_stats and
               col_g.physical_type != Type::FIXED_LEN_BYTE_ARRAY) {
             minmax_len = cuda::std::min<uint32_t>(minmax_len, stats_len_limit);
           }
@@ -923,8 +923,10 @@ CUDF_KERNEL void __launch_bounds__(encode_block_size)
 /**
  * @brief Mask table representing how many consecutive repeats are needed to code a repeat run
  *[nbits-1]
+ *
+ * `max_RLE_page_size` assumes these minimums. Shorter runs can make RLE larger than its bound.
  */
-static __device__ __constant__ uint32_t kRleRunMask[24] = {
+static __device__ __constant__ uint32_t rle_run_mask[24] = {
   0x00ff'ffff, 0x0fff, 0x00ff, 0x3f, 0x0f, 0x0f, 0x7, 0x7, 0x3, 0x3, 0x3, 0x3,
   0x1,         0x1,    0x1,    0x1,  0x1,  0x1,  0x1, 0x1, 0x1, 0x1, 0x1, 0x1};
 
@@ -947,9 +949,9 @@ inline __device__ uint8_t* VlqEncode(uint8_t* p, uint32_t v)
 inline __device__ void PackLiteralsShuffle(
   uint8_t* dst, uint32_t v, uint32_t count, uint32_t w, uint32_t t)
 {
-  constexpr uint32_t MASK2T = 1;  // mask for 2 thread leader
-  constexpr uint32_t MASK4T = 3;  // mask for 4 thread leader
-  constexpr uint32_t MASK8T = 7;  // mask for 8 thread leader
+  constexpr uint32_t mask_2t = 1;  // mask for 2 thread leader
+  constexpr uint32_t mask_4t = 3;  // mask for 4 thread leader
+  constexpr uint32_t mask_8t = 7;  // mask for 8 thread leader
   uint64_t v64;
 
   if (t > (count | 0x1f)) { return; }
@@ -960,18 +962,18 @@ inline __device__ void PackLiteralsShuffle(
       v |= shuffle_xor(v, 2) << 2;  // grab bits 2-3 from 2 lanes over
       v |= shuffle_xor(v, 4) << 4;  // grab bits 4-7 from 4 lanes over
       // sub-warp leader writes the combined bits
-      if (t < count && !(t & MASK8T)) { dst[(t * w) >> 3] = v; }
+      if (t < count && !(t & mask_8t)) { dst[(t * w) >> 3] = v; }
       return;
     case 2:
       v |= shuffle_xor(v, 1) << 2;
       v |= shuffle_xor(v, 2) << 4;
-      if (t < count && !(t & MASK4T)) { dst[(t * w) >> 3] = v; }
+      if (t < count && !(t & mask_4t)) { dst[(t * w) >> 3] = v; }
       return;
     case 3:
       v |= shuffle_xor(v, 1) << 3;
       v |= shuffle_xor(v, 2) << 6;
       v |= shuffle_xor(v, 4) << 12;
-      if (t < count && !(t & MASK8T)) {
+      if (t < count && !(t & mask_8t)) {
         dst[(t >> 3) * 3 + 0] = v;
         dst[(t >> 3) * 3 + 1] = v >> 8;
         dst[(t >> 3) * 3 + 2] = v >> 16;
@@ -979,13 +981,13 @@ inline __device__ void PackLiteralsShuffle(
       return;
     case 4:
       v |= shuffle_xor(v, 1) << 4;
-      if (t < count && !(t & MASK2T)) { dst[(t * w) >> 3] = v; }
+      if (t < count && !(t & mask_2t)) { dst[(t * w) >> 3] = v; }
       return;
     case 5:
       v |= shuffle_xor(v, 1) << 5;
       v |= shuffle_xor(v, 2) << 10;
       v64 = static_cast<uint64_t>(shuffle_xor(v, 4)) << 20 | v;
-      if (t < count && !(t & MASK8T)) {
+      if (t < count && !(t & mask_8t)) {
         dst[(t >> 3) * 5 + 0] = v64;
         dst[(t >> 3) * 5 + 1] = v64 >> 8;
         dst[(t >> 3) * 5 + 2] = v64 >> 16;
@@ -996,7 +998,7 @@ inline __device__ void PackLiteralsShuffle(
     case 6:
       v |= shuffle_xor(v, 1) << 6;
       v |= shuffle_xor(v, 2) << 12;
-      if (t < count && !(t & MASK4T)) {
+      if (t < count && !(t & mask_4t)) {
         dst[(t >> 2) * 3 + 0] = v;
         dst[(t >> 2) * 3 + 1] = v >> 8;
         dst[(t >> 2) * 3 + 2] = v >> 16;
@@ -1008,7 +1010,7 @@ inline __device__ void PackLiteralsShuffle(
     case 10:
       v |= shuffle_xor(v, 1) << 10;
       v64 = static_cast<uint64_t>(shuffle_xor(v, 2)) << 20 | v;
-      if (t < count && !(t & MASK4T)) {
+      if (t < count && !(t & mask_4t)) {
         dst[(t >> 2) * 5 + 0] = v64;
         dst[(t >> 2) * 5 + 1] = v64 >> 8;
         dst[(t >> 2) * 5 + 2] = v64 >> 16;
@@ -1018,7 +1020,7 @@ inline __device__ void PackLiteralsShuffle(
       return;
     case 12:
       v |= shuffle_xor(v, 1) << 12;
-      if (t < count && !(t & MASK2T)) {
+      if (t < count && !(t & mask_2t)) {
         dst[(t >> 1) * 3 + 0] = v;
         dst[(t >> 1) * 3 + 1] = v >> 8;
         dst[(t >> 1) * 3 + 2] = v >> 16;
@@ -1032,7 +1034,7 @@ inline __device__ void PackLiteralsShuffle(
       return;
     case 20:
       v64 = static_cast<uint64_t>(shuffle_xor(v, 1)) << 20 | v;
-      if (t < count && !(t & MASK2T)) {
+      if (t < count && !(t & mask_2t)) {
         dst[(t >> 1) * 5 + 0] = v64;
         dst[(t >> 1) * 5 + 1] = v64 >> 8;
         dst[(t >> 1) * 5 + 2] = v64 >> 16;
@@ -1060,11 +1062,11 @@ inline __device__ void PackLiteralsRoundRobin(
 {
   // Scratch space to temporarily write to. Needed because we will use atomics to write 32 bit
   // words but the destination mem may not be a multiple of 4 bytes.
-  constexpr uint32_t NUM_THREADS  = encode_block_size;
-  constexpr uint32_t NUM_BYTES    = (NUM_THREADS * MAX_DICT_BITS) >> 3;
-  constexpr uint32_t SCRATCH_SIZE = NUM_BYTES / sizeof(uint32_t);
-  __shared__ uint32_t scratch[SCRATCH_SIZE];
-  for (uint32_t i = t; i < SCRATCH_SIZE; i += NUM_THREADS) {
+  constexpr uint32_t num_threads  = encode_block_size;
+  constexpr uint32_t num_bytes    = (num_threads * MAX_DICT_BITS) >> 3;
+  constexpr uint32_t scratch_size = num_bytes / sizeof(uint32_t);
+  __shared__ uint32_t scratch[scratch_size];
+  for (uint32_t i = t; i < scratch_size; i += num_threads) {
     scratch[i] = 0;
   }
   __syncthreads();
@@ -1088,7 +1090,7 @@ inline __device__ void PackLiteralsRoundRobin(
   auto available_bytes = (count * w + 7) / 8;
 
   auto scratch_bytes = reinterpret_cast<char*>(&scratch[0]);
-  for (uint32_t i = t; i < available_bytes; i += NUM_THREADS) {
+  for (uint32_t i = t; i < available_bytes; i += num_threads) {
     dst[i] = scratch_bytes[i];
   }
   __syncthreads();
@@ -1190,7 +1192,7 @@ static __device__ void RleEncode(
         uint32_t pos8        = (t * 8) % warp_size;
         uint32_t m0          = (idx8 < 4) ? s->rpt_map[idx8] : 0;
         uint32_t m1          = (idx8 < 3) ? s->rpt_map[idx8 + 1] : 0;
-        uint32_t needed_mask = kRleRunMask[nbits - 1];
+        uint32_t needed_mask = rle_run_mask[nbits - 1];
         mask                 = ballot((__funnelshift_r(m0, m1, pos8) & needed_mask) == needed_mask);
         if (!t) {
           uint32_t rle_run_start =
@@ -2866,7 +2868,7 @@ using extremum = cuda::std::pair<void const*, uint32_t>;
                                                                        void* scratch,
                                                                        int32_t truncate_length)
 {
-  if (truncate_length == NO_TRUNC_STATS or str.size_bytes() <= truncate_length) {
+  if (truncate_length == no_trunc_stats or str.size_bytes() <= truncate_length) {
     return extremum{str.data(), str.size_bytes()};
   }
 
@@ -2888,7 +2890,7 @@ using extremum = cuda::std::pair<void const*, uint32_t>;
 [[nodiscard]] __device__ cuda::std::optional<extremum> truncate_byte_array(
   statistics::byte_array_view const& arr, bool is_min, void* scratch, int32_t truncate_length)
 {
-  if (truncate_length == NO_TRUNC_STATS or arr.size_bytes() <= truncate_length) {
+  if (truncate_length == no_trunc_stats or arr.size_bytes() <= truncate_length) {
     return extremum{arr.data(), arr.size_bytes()};
   }
 
@@ -2906,7 +2908,7 @@ using extremum = cuda::std::pair<void const*, uint32_t>;
                                            statistics_dtype dtype,
                                            int32_t truncate_length)
 {
-  if (truncate_length == NO_TRUNC_STATS) { return false; }
+  if (truncate_length == no_trunc_stats) { return false; }
   switch (dtype) {
     case dtype_string: return stats_val.str_val.length > truncate_length;
     case dtype_byte_array: return stats_val.byte_val.length > truncate_length;
@@ -2962,7 +2964,7 @@ using extremum = cuda::std::pair<void const*, uint32_t>;
 [[nodiscard]] __device__ bool is_flba_too_wide(parquet_column_device_view const& col,
                                                int32_t truncate_length)
 {
-  return col.physical_type == Type::FIXED_LEN_BYTE_ARRAY and truncate_length != NO_TRUNC_STATS and
+  return col.physical_type == Type::FIXED_LEN_BYTE_ARRAY and truncate_length != no_trunc_stats and
          col.type_length >
            cuda::std::max(truncate_length, static_cast<int32_t>(sizeof(__int128_t)));
 }
@@ -2980,7 +2982,7 @@ __device__ uint8_t* EncodeStatistics(uint8_t* start,
   // omitted if too wide
   auto const has_minmax = s->has_minmax and not is_flba_too_wide(col, statistics_truncate_length);
   auto const truncate_length =
-    col.physical_type == Type::FIXED_LEN_BYTE_ARRAY ? NO_TRUNC_STATS : statistics_truncate_length;
+    col.physical_type == Type::FIXED_LEN_BYTE_ARRAY ? no_trunc_stats : statistics_truncate_length;
 
   uint8_t* end;
   header_encoder encoder(start);
@@ -3022,7 +3024,7 @@ CUDF_KERNEL void __launch_bounds__(encode_block_size)
                        statistics_chunk const* chunk_stats,
                        int32_t statistics_truncate_length)
 {
-  __align__(8) unsigned char scratch[MIN_STATS_SCRATCH_SIZE];
+  __align__(8) unsigned char scratch[min_stats_scratch_size];
 
   auto const page_idx = cudf::detail::grid_1d::global_thread_id();
   if (page_idx >= pages.size()) { return; }
@@ -3337,7 +3339,7 @@ CUDF_KERNEL void __launch_bounds__(1)
                          int32_t statistics_truncate_length,
                          int32_t stats_len_limit)
 {
-  __align__(8) unsigned char s_scratch[MIN_STATS_SCRATCH_SIZE];
+  __align__(8) unsigned char s_scratch[min_stats_scratch_size];
   uint8_t* col_idx_end;
 
   if (column_stats.empty()) { return; }
@@ -3363,7 +3365,7 @@ CUDF_KERNEL void __launch_bounds__(1)
   // Fixed-length min/max values must keep their full width so are never truncated. If too wide
   // for the chunk statistics, they are omitted there so no column index is written for the chunk
   auto const ci_truncate_length = col_g.physical_type == Type::FIXED_LEN_BYTE_ARRAY
-                                    ? NO_TRUNC_STATS
+                                    ? no_trunc_stats
                                     : column_index_truncate_length;
   auto const is_too_wide        = is_flba_too_wide(col_g, statistics_truncate_length);
 
@@ -3371,7 +3373,7 @@ CUDF_KERNEL void __launch_bounds__(1)
   // how much scratch space is available for this chunk, including space for
   // truncation scratch + padding for alignment.
   void* scratch =
-    column_index_truncate_length < MIN_STATS_SCRATCH_SIZE
+    column_index_truncate_length < min_stats_scratch_size
       ? s_scratch
       : align8(ck_g->column_index_blob + ck_g->column_index_size - column_index_truncate_length);
 
@@ -3405,7 +3407,7 @@ CUDF_KERNEL void __launch_bounds__(1)
     auto const& max_value = column_stats[pageidx + page].max_value;
     auto max = get_extremum(&max_value, col_g.stats_dtype, scratch, false, ci_truncate_length);
     if (not max.has_value() and not is_truncated(max_value, col_g.stats_dtype, stats_len_limit)) {
-      max = get_extremum(&max_value, col_g.stats_dtype, scratch, false, NO_TRUNC_STATS);
+      max = get_extremum(&max_value, col_g.stats_dtype, scratch, false, no_trunc_stats);
     }
     has_unbounded_max |= not max.has_value();
     // the column index is discarded if any max is missing, so write an empty placeholder

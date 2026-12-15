@@ -647,8 +647,9 @@ CUDF_HOST_DEVICE constexpr inline size_t max_RLE_page_size(uint8_t value_bit_wid
 
   // Run length = 4, max(rle/bitpack header) = 5. Bitpacking costs one byte every 8 values (because
   // bitpacked runs are a multiple of 8) plus the data itself. The final bitpacked run is padded
-  // with up to 7 values, which the `num_values + 7` term covers. RLE runs never cost more than
-  // bitpacking the same values, so they do not raise the bound.
+  // with up to 7 values, which the `num_values + 7` term covers. The minimum repeat-run lengths in
+  // `rle_run_mask` keep RLE runs from costing more than bitpacking the same values, so they do not
+  // raise the bound.
   return 4 + 5 + cuda::ceil_div<size_t, size_t>((num_values + 7) * value_bit_width, 8) +
          (num_values / 8);
 }

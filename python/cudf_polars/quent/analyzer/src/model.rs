@@ -491,6 +491,12 @@ pub struct Operator {
     active_span: Option<SpanUnixNanoSec>,
 }
 
+impl Operator {
+    pub(crate) fn instance_name(&self) -> Option<&str> {
+        self.entity.accumulator().instance_name.as_deref()
+    }
+}
+
 impl Entity for Operator {
     fn id(&self) -> Uuid {
         self.entity.id()

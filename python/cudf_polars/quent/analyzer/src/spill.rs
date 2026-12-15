@@ -167,7 +167,11 @@ impl SpillSpan {
         selected.then_some(operators)
     }
 
-    pub(crate) fn to_ui_fsm(&self, epoch: TimeUnixNanoSec) -> FiniteStateMachine {
+    pub(crate) fn to_ui_fsm<'a>(
+        &self,
+        epoch: TimeUnixNanoSec,
+        operator_name_for_actor: impl Fn(Uuid) -> Option<&'a str>,
+    ) -> FiniteStateMachine {
         let mut attributes = vec![
             DynamicAttribute::string("worker_id", self.worker_id.to_string()),
             DynamicAttribute::string("reason", self.reason.clone()),
@@ -183,6 +187,16 @@ impl SpillSpan {
                 .into_iter()
                 .filter_map(|(key, value)| value.map(|value| DynamicAttribute::string(key, value))),
         );
+        let derived_attributes = [
+            ("owner_operator_name", self.owner_id),
+            ("trigger_operator_name", self.trigger_id),
+        ]
+        .into_iter()
+        .filter_map(|(key, id)| {
+            let name = operator_name_for_actor(id?)?;
+            Some(DynamicAttribute::string(key, name))
+        })
+        .collect();
         FiniteStateMachine {
             id: self.id,
             type_name: SPILL_ENTITY_TYPE.to_owned(),
@@ -196,7 +210,7 @@ impl SpillSpan {
                     }],
                     timestamp: to_secs_relative(self.span.start(), epoch),
                     attributes,
-                    derived_attributes: vec![],
+                    derived_attributes,
                 },
                 FsmTransition {
                     name: "completed".to_owned(),
@@ -226,37 +240,44 @@ impl SpillOperators {
     }
 }
 
-/// Transferred bytes per operator, split by the operator's role.
+/// Transferred bytes per operator. Spilling can count toward both the owner's
+/// spilled bytes and the requester's induced spill bytes.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct OperatorSpillBytes {
-    pub(crate) triggered: u64,
-    pub(crate) owned: u64,
+    pub(crate) spilled: u64,
+    pub(crate) unspilled: u64,
+    pub(crate) induced_spill: u64,
 }
 
-/// Sum bytes by query operator and transfer kind (spill or unspill).
+/// Sum recorded transfers for the operators in this query.
 pub(crate) fn aggregate_operator_spills(
     spills: &[SpillSpan],
     actor_operator_ids: &HashMap<Uuid, Uuid>,
     query_operator_ids: &HashSet<Uuid>,
-) -> HashMap<(Uuid, &'static str), OperatorSpillBytes> {
+) -> HashMap<Uuid, OperatorSpillBytes> {
     let mut totals = HashMap::<_, OperatorSpillBytes>::new();
     for spill in spills {
         let operators = spill.operator_ids(actor_operator_ids);
         let bytes = spill.byte_count();
-        let kind = spill.kind();
         if let Some(operator_id) = operators
             .trigger
             .filter(|operator_id| query_operator_ids.contains(operator_id))
         {
-            let total = totals.entry((operator_id, kind)).or_default();
-            total.triggered = total.triggered.saturating_add(bytes);
+            let total = totals.entry(operator_id).or_default();
+            let count = if spill.unspill {
+                &mut total.unspilled
+            } else {
+                &mut total.induced_spill
+            };
+            *count = count.saturating_add(bytes);
         }
-        if let Some(operator_id) = operators
-            .owner
-            .filter(|operator_id| query_operator_ids.contains(operator_id))
+        if !spill.unspill
+            && let Some(operator_id) = operators
+                .owner
+                .filter(|operator_id| query_operator_ids.contains(operator_id))
         {
-            let total = totals.entry((operator_id, kind)).or_default();
-            total.owned = total.owned.saturating_add(bytes);
+            let total = totals.entry(operator_id).or_default();
+            total.spilled = total.spilled.saturating_add(bytes);
         }
     }
     totals

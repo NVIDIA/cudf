@@ -213,7 +213,8 @@ impl CudfPolarsUiAnalyzer {
                     .into_iter()
                     .flatten()
                     .find(|operator_id| query_operator_ids.contains(operator_id));
-                Some((spill.to_ui_fsm(epoch), operator_id, metric, spill.id))
+                let fsm = spill.to_ui_fsm(epoch, |id| self.operator_name_for_actor(id));
+                Some((fsm, operator_id, metric, spill.id))
             }));
         }
         ranked.sort_by(

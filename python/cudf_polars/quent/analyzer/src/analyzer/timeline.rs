@@ -192,6 +192,11 @@ impl CudfPolarsUiAnalyzer {
                 },
             )
         });
+        let spill_fsm = |&id| {
+            self.spill(id).map(|spill| {
+                spill.to_ui_fsm(epoch, |actor_id| self.operator_name_for_actor(actor_id))
+            })
+        };
         let data = if entity_type_name.is_some() {
             let mut builder = ResourceTimelineByKeyBuilder::try_new(
                 &resource_type,
@@ -251,13 +256,7 @@ impl CudfPolarsUiAnalyzer {
                         .filter_map(|id| self.occupancy(*id))
                         .map(|occupancy| occupancy.to_ui_fsm(epoch)),
                 )
-                .chain(
-                    result
-                        .long_entities
-                        .iter()
-                        .filter_map(|id| self.spill(*id))
-                        .map(|spill| spill.to_ui_fsm(epoch)),
-                )
+                .chain(result.long_entities.iter().filter_map(spill_fsm))
                 .collect();
             let mut capacities_states_values = HashMap::new();
             for ((state_name, capacity_name), values) in result.data {
@@ -321,13 +320,7 @@ impl CudfPolarsUiAnalyzer {
                         .filter_map(|id| self.occupancy(*id))
                         .map(|occupancy| occupancy.to_ui_fsm(epoch)),
                 )
-                .chain(
-                    result
-                        .long_entities
-                        .iter()
-                        .filter_map(|id| self.spill(*id))
-                        .map(|spill| spill.to_ui_fsm(epoch)),
-                )
+                .chain(result.long_entities.iter().filter_map(spill_fsm))
                 .collect();
             UiResourceTimeline::Binned(ResourceTimelineBinned {
                 config: result.config.try_to_secs_relative(epoch)?,

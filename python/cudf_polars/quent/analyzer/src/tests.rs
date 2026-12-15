@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use quent_analyzer::AnalyzerError;
-use quent_dynamic_attributes::{DynamicAttributes, DynamicValue};
+use quent_dynamic_attributes::{DynamicAttribute, DynamicAttributes, DynamicValue};
 use quent_events::{EntityRef, Event, EventModel};
 use quent_query_engine_analyzer::ui::{QuentViewer, UiAnalyzer};
 use quent_query_engine_ui::{OperatorFilter, QueryFilter};
@@ -1399,20 +1399,6 @@ fn spill_fixture() -> SpillFixture {
     }
 }
 
-fn operator_statistic(
-    bundle: &quent_query_engine_ui::QueryBundle,
-    operator_id: Uuid,
-    key: &str,
-) -> Option<DynamicValue> {
-    bundle.entities.operators[&operator_id]
-        .statistics
-        .as_ref()?
-        .custom_statistics
-        .iter()
-        .find(|statistic| statistic.value.key == key)
-        .and_then(|statistic| statistic.value.value.clone())
-}
-
 #[test]
 fn attributes_spills_to_query_operators() {
     let fixture = spill_fixture();
@@ -1429,31 +1415,25 @@ fn attributes_spills_to_query_operators() {
                     && attribute.value == Some(DynamicValue::U64(4))
             })
     );
-    for (operator_id, triggered, owned) in [
-        (fixture.left_operator_id, 110, 60),
-        (fixture.right_operator_id, 0, 100),
+    for (operator_id, spilled, unspilled, induced) in [
+        (fixture.left_operator_id, 60, 20, 110),
+        (fixture.right_operator_id, 100, 0, 0),
     ] {
-        assert_eq!(
-            operator_statistic(&bundle, operator_id, "spill_triggered_bytes"),
-            Some(DynamicValue::U64(triggered))
-        );
-        assert_eq!(
-            operator_statistic(&bundle, operator_id, "spill_owned_bytes"),
-            Some(DynamicValue::U64(owned))
-        );
+        let stats = &bundle.entities.operators[&operator_id]
+            .statistics
+            .as_ref()
+            .unwrap()
+            .custom_statistics;
+        for (name, bytes) in [
+            ("Bytes spilled", spilled),
+            ("Bytes unspilled", unspilled),
+            ("Induced bytes spilled", induced),
+        ] {
+            let stat = stats.iter().find(|stat| stat.value.key == name).unwrap();
+            assert_eq!(stat.value.value, Some(DynamicValue::U64(bytes)), "{name}");
+            assert_eq!(stat.quantity.as_deref(), Some("bytes"));
+        }
     }
-    assert_eq!(
-        operator_statistic(&bundle, fixture.left_operator_id, "unspill_triggered_bytes"),
-        Some(DynamicValue::U64(20))
-    );
-    assert_eq!(
-        operator_statistic(
-            &bundle,
-            fixture.right_operator_id,
-            "unspill_triggered_bytes"
-        ),
-        None
-    );
 
     let mut request = entity_list_request(
         fixture.query_id,
@@ -1472,6 +1452,11 @@ fn attributes_spills_to_query_operators() {
         .find(|item| item.entity.fsm.id == fixture.unattributed_spill_id)
         .unwrap();
     assert_eq!(unattributed.entity.operator_id, None);
+    assert!(
+        unattributed.entity.fsm.transitions[0]
+            .derived_attributes
+            .is_empty()
+    );
     let mut listed_ids: Vec<_> = listed.items.iter().map(|item| item.entity.fsm.id).collect();
     listed_ids.sort();
     let mut expected_ids = fixture.query_spill_ids();
@@ -1489,6 +1474,14 @@ fn attributes_spills_to_query_operators() {
     let listed = fixture.analyzer.list_entities(request).unwrap();
     assert_eq!(listed.items.len(), 1);
     assert_eq!(listed.items[0].entity.fsm.id, fixture.spill_ids[0]);
+    let transferring = &listed.items[0].entity.fsm.transitions[0];
+    assert_eq!(
+        transferring.derived_attributes,
+        [
+            DynamicAttribute::string("owner_operator_name", "right"),
+            DynamicAttribute::string("trigger_operator_name", "left"),
+        ]
+    );
 }
 
 #[test]
@@ -1594,6 +1587,10 @@ fn data_channel_timeline_includes_query_spills_and_unspills() {
     };
     assert_eq!(unspill.id, fixture.unspill_id);
     assert!(unspill.instance_name.contains("unspill"));
+    assert_eq!(
+        unspill.transitions[0].derived_attributes,
+        [DynamicAttribute::string("trigger_operator_name", "left")]
+    );
     let BulkTimelinesResponseEntry::Ok { data, .. } = &response.entries["evaluate"] else {
         panic!("evaluate timeline entry failed")
     };

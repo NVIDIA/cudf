@@ -693,6 +693,33 @@ Certain entities have special lifecycle rules, so they should be modeled as a
 [fsm]: https://rapidsai.github.io/quent/tutorial/instrumentation/modules/finite-state-machine/index.html
 [qr]: https://rapidsai.github.io/quent/tutorial/instrumentation/modules/resource/index.html
 
+### Spilling Telemetry
+
+While executing a query, cudf-polars might need to spill intermediate results to
+a larger, slower memory tier (host memory or disk). For example, a
+
+```
+df = pl.scan_parquet("*.parquet").group_by("A").agg(pl.col("B").sum())
+```
+
+Spills (and unspills) show up as *transfers* in the **Timeline** view. A spill
+is a transfer from faster to slower memory tiers (e.g. "device" to "pinned host
+memory") and is given in units like MB/s. But note that this is *not* a measure
+of spill bandwidth, since the "completion" is marked by the host's spill call
+completing, while the actual spill might still be running in the background.
+
+In the **Operators** view, spilling is displayed under a few columns (all hidden
+by default; select these in *Columns* to view the statistics):
+
+- *Bytes spilled*: Bytes moved to a slower tier *for buffers owned by the Operator*
+- *Bytes unspilled*: Bytes moved back to device memory *at the Operator's request*
+- *Induced bytes spilled*: Bytes moved to a slower tier *to satisfy a request by
+   the operator* (e.g. a memory reservation) regardless of who owns the data.
+
+Note that a spill might be induced by Quent's background thread, which won't
+be included in the **Operators** view (though *Bytes spilled* will appear,
+under the operator's owner).
+
 ### Implementation Notes
 
 The telemetry model is declared in [model.yaml](../quent/model.yaml). The

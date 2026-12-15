@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use quent_analyzer::{AnalyzerError, AnalyzerResult};
 use quent_dynamic_attributes::DynamicAttribute;
 use quent_events::Event;
-use quent_query_engine_analyzer::{QueryEngineModel, ui::UiAnalyzer};
+use quent_query_engine_analyzer::{OperatorEntity, QueryEngineModel, ui::UiAnalyzer};
 use quent_query_engine_ui::{
     DataFlowTimelineBinned, EntityListResponse, OperatorFilter, QueryBundle, QueryFilter,
 };
@@ -77,6 +77,14 @@ pub struct CudfPolarsUiAnalyzer {
 }
 
 impl CudfPolarsUiAnalyzer {
+    fn operator_name_for_actor(&self, actor_id: Uuid) -> Option<&str> {
+        let operator_id = *self.actor_operator_ids.get(&actor_id)?;
+        let operator = self.model.operator(operator_id).ok()?;
+        operator
+            .instance_name()
+            .or_else(|| operator.operator_type_name())
+    }
+
     pub(super) fn evaluate_operator_id(&self, evaluate: &EvaluateSpan) -> Option<Uuid> {
         self.actors
             .get(&evaluate.actor_id)

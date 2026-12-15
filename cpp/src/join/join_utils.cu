@@ -221,7 +221,7 @@ VectorPair finalize_full_join(VectorPair&& indices,
 
   // TODO(https://github.com/NVIDIA/cccl/issues/12051): Grow the existing buffers when supported.
   // Replace one buffer at a time so the old and the new pair are never all alive at once.
-  auto const grow = [&](std::unique_ptr<cuda::device_buffer<size_type>>& buffer) {
+  auto const grow = [&](auto& buffer) {
     auto grown = std::make_unique<cuda::device_buffer<size_type>>(
       stream, mr.get_output_mr(), match_total + unmatched, cuda::no_init);
     thrust::copy(

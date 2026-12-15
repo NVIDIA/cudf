@@ -33,6 +33,8 @@ std::unique_ptr<column> aggregate_windows(column_view const& input,
 
   CUDF_EXPECTS(window_starts.size() == window_ends.size(),
                "start and end windows must be the same size");
+  CUDF_EXPECTS(!window_starts.has_nulls() && !window_ends.has_nulls(),
+               "start and end windows cannot have nulls");
   CUDF_EXPECTS(
     window_starts.type().id() == type_id::INT32 && window_ends.type().id() == type_id::INT32,
     "window_starts/window_ends must have type_id::INT32 type");

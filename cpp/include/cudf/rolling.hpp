@@ -821,7 +821,8 @@ std::unique_ptr<table> grouped_range_rolling_window(
  * or null if `i` lies outside that interval.
  *
  * @throws cudf::logic_error if window column type is not INT32
- * @throws cudf::logic_error if `window_starts` and `window_ends` have different sizes
+ * @throws cudf::logic_error if `window_starts` and `window_ends` have different sizes, or have
+ * nulls.
  * @throws cudf::logic_error if `agg` is LEAD, LAG, or ROW_NUMBER and
  * `window_starts.size() != input.size()`
  * @throws cudf::logic_error if `input` is a childless dictionary column, `window_starts` is

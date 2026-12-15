@@ -164,10 +164,19 @@ class TemporalBaseColumn(ColumnBase, Scannable):
                 )
         if (
             isinstance(value, pd.arrays.DatetimeArray)
-            and isinstance(self.dtype, pd.DatetimeTZDtype)
-            and value.dtype == self.dtype
+            and self.dtype.kind == "M"
         ):
-            return as_column(value)
+            # An unchecked cast to the target unit would silently truncate
+            # fractional timestamps before the scatter.
+            if value.dtype != self.dtype:
+                try:
+                    value = value.as_unit(self.time_unit, round_ok=False)
+                except (ValueError, OverflowError) as err:
+                    raise TypeError(
+                        f"Invalid value '{value}' for dtype '{self.dtype}'"
+                    ) from err
+            if value.dtype == self.dtype:
+                return as_column(value)
         return super()._cast_setitem_value(value)
 
     def _process_values_for_isin(

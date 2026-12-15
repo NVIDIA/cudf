@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 
 
@@ -17,13 +18,20 @@ from cudf.testing import assert_eq
 @pytest.mark.parametrize("box", [np.asarray, cudf.Series, cudf.Index])
 def test_frame_iloc_single_column_vector_assignment(dtype, rows, box):
     values = np.arange(12, dtype="int64").reshape(4, 3).astype(dtype)
-    expected = values.copy()
-    replacement = np.arange(100, 100 + len(expected[rows]), dtype="int64")
+    expected = pd.DataFrame(values)
+    replacement = np.arange(100, 100 + len(values[rows]), dtype="int64")
     replacement = replacement.astype(dtype)
-    expected[rows, 1] = replacement
     actual = cudf.DataFrame(values)
-    actual.iloc[rows, [1]] = box(replacement)
-    assert_eq(pd.DataFrame(expected), actual)
+    if PANDAS_GE_31 or isinstance(rows, range):
+        expected.iloc[rows, [1]] = replacement
+        actual.iloc[rows, [1]] = box(replacement)
+    else:
+        # pandas 3.0 reports an internal AssertionError for datetimes.
+        with pytest.raises((ValueError, AssertionError)):
+            expected.iloc[rows, [1]] = replacement
+        with pytest.raises(ValueError):
+            actual.iloc[rows, [1]] = box(replacement)
+    assert_eq(expected, actual)
 
 
 @pytest.mark.parametrize("rows", [np.array(0), np.array([[0], [1]])])
@@ -74,10 +82,71 @@ def test_iloc_datetime_array_rectangle(shape):
     replacement = np.arange(100, 100 + np.prod(shape), dtype="int64").reshape(
         shape
     )
-    frame = cudf.from_pandas(pd.DataFrame(array(values)))
-    frame.iloc[range(2), range(2)] = array(replacement)
-    values[np.ix_([0, 1], [0, 1])] = replacement
-    assert_eq(pd.DataFrame(array(values)), frame)
+    expected = pd.DataFrame(array(values))
+    frame = cudf.from_pandas(expected)
+    for target in (expected, frame):
+        target.iloc[[0, 1], [0, 1]] = array(replacement)
+    assert_eq(expected, frame)
+
+
+def test_iloc_reversed_columns_zero_dimensional_row():
+    expected = pd.DataFrame({"a": [1, 2], "b": [3, 4]}, copy=False)
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        with pytest.raises(TypeError, match="unsized object"):
+            frame.iloc[np.array(0), ::-1] = 99
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("columns", [slice(None, None, -1), [2, 0]])
+def test_iloc_dataframe_assigns_by_position(columns):
+    expected = pd.DataFrame(np.arange(6).reshape(2, 3), columns=list("abc"))
+    actual = cudf.from_pandas(expected)
+    width = len(expected.columns[columns])
+    replacement = pd.DataFrame(
+        np.arange(100, 100 + 2 * width).reshape(2, width),
+        columns=list("abc")[:width],
+    )
+    expected.iloc[::-1, columns] = replacement
+    actual.iloc[::-1, columns] = cudf.from_pandas(replacement)
+    assert_eq(expected, actual)
+
+
+def test_iloc_failed_reverse_assignment_is_atomic():
+    expected = pd.DataFrame({"a": [1, 2], "b": [3.0, 4.0], "c": ["x", "y"]})
+    actual = cudf.from_pandas(expected)
+    with pytest.raises(TypeError):
+        actual.iloc[::-1, :] = 42
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("fraction", [0, 1])
+def test_iloc_datetime_array_precision(fraction):
+    expected = pd.DataFrame(np.arange(4).reshape(2, 2).astype("datetime64[s]"))
+    actual = cudf.from_pandas(expected)
+    values = np.arange(100, 104) * 10**9 + fraction
+    replacement = pd.array(values.astype("datetime64[ns]")).reshape(2, 2)
+    for frame in (expected, actual):
+        if fraction:
+            with pytest.raises(TypeError, match="Invalid value"):
+                frame.iloc[[0, 1], [0, 1]] = replacement
+        else:
+            frame.iloc[[0, 1], [0, 1]] = replacement
+    assert_eq(expected, actual)
+
+
+def test_iloc_single_column_broadcast_does_not_gather(monkeypatch):
+    expected = pd.DataFrame(np.arange(20).reshape(10, 2))
+    actual = cudf.from_pandas(expected)
+
+    def unexpected_gather(*args, **kwargs):
+        pytest.fail("Assignment must not gather the selected data")
+
+    with monkeypatch.context() as context:
+        context.setattr(cudf.DataFrame, "_gather", unexpected_gather)
+        for frame in (expected, actual):
+            frame.iloc[range(0, 10, 2), [1]] = np.array([99])
+    assert_eq(expected, actual)
 
 
 @pytest.fixture(scope="module")

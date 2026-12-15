@@ -72,9 +72,7 @@
 namespace cudf {
 namespace {
 
-// Align all column size allocations to this boundary so that all output column buffers
-// start at that alignment.
-static constexpr std::size_t split_align = 64;
+using detail::split_align;
 
 // The size that contiguous split uses internally as the GPU unit of work.
 // The number of `desired_batch_size` batches equals the number of CUDA blocks

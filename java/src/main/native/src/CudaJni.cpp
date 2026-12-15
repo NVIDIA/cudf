@@ -11,7 +11,6 @@
 #include <rmm/detail/runtime_capabilities.hpp>
 
 #include <cuda/buffer>
-
 #include <cuda/stream>
 
 #ifdef CUDF_JNI_ENABLE_PROFILING

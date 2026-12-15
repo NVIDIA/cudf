@@ -1116,7 +1116,6 @@ class TemporalFunction(Expr):
         ConvertTimeZone = auto()
         DSTOffset = auto()
         Date = auto()
-        DateDiff = auto()
         Datetime = auto()
         DatetimeFunction = auto()
         Day = auto()
@@ -1155,6 +1154,9 @@ class TemporalFunction(Expr):
         WeekDay = auto()
         WithTimeUnit = auto()
         Year = auto()
+        # Serialized plans carry these numbers, so new members go at the end
+        # to keep the numbers of existing ones unchanged.
+        DateDiff = auto()
 
         @classmethod
         def from_polars(cls, obj: polars._expr_nodes.TemporalFunction) -> Self:

@@ -122,8 +122,6 @@ class StringFunction(Expr):
         Find = auto()
         FindMany = auto()
         Format = auto()
-        FormatWithSpecs = auto()
-        FromCodePoint = auto()
         Head = auto()
         HexDecode = auto()
         HexEncode = auto()
@@ -156,6 +154,10 @@ class StringFunction(Expr):
         ToInteger = auto()
         Uppercase = auto()
         ZFill = auto()
+        # Serialized plans carry these numbers, so new members go at the end
+        # to keep the numbers of existing ones unchanged.
+        FormatWithSpecs = auto()
+        FromCodePoint = auto()
 
         @classmethod
         def from_polars(cls, obj: polars._expr_nodes.StringFunction) -> Self:

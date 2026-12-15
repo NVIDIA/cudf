@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import pandas as pd
@@ -32,6 +32,27 @@ def test_range_index_and_int_index_equality(
         idx2,
         exact=exact,
     )
+
+
+@pytest.mark.parametrize("check_order", [True, False])
+def test_assert_equal_range_indexes_stay_lazy(check_order):
+    left = cudf.RangeIndex(0, 3, 5)
+    right = cudf.RangeIndex(0, 1)
+
+    assert_index_equal(left, right, check_order=check_order)
+
+    assert "_column" not in vars(left)
+    assert "_column" not in vars(right)
+
+
+def test_assert_equal_range_indexes_check_cached_dtype():
+    with cudf.option_context("default_integer_bitwidth", 32):
+        left = cudf.RangeIndex(3)
+        _ = left._column
+
+    with cudf.option_context("default_integer_bitwidth", 64):
+        with pytest.raises(AssertionError, match="Dtypes are different"):
+            assert_index_equal(left, cudf.RangeIndex(3), exact=True)
 
 
 @pytest.mark.parametrize("rdata", [3, 4], ids=["same", "different"])

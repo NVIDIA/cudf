@@ -46,7 +46,7 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
         bool is_enabled_use_jit_filter() noexcept
         bool is_enabled_case_sensitive_names() noexcept
         bool is_enabled_prepend_source_index_column() noexcept
-        bool is_enabled_output_dict_columns() noexcept
+        const optional[vector[string]]& get_dict32_encoded_columns() noexcept
         # setter
 
         void set_source(source_info src) except +libcudf_exception_handler
@@ -80,7 +80,9 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
         ) noexcept
         void enable_case_sensitive_names(bool val) noexcept
         void enable_prepend_source_index_column(bool val) noexcept
-        void enable_output_dict_columns(bool val) noexcept
+        void set_dict32_encoded_columns(
+            vector[string] col_names
+        ) except +libcudf_exception_handler
 
         @staticmethod
         parquet_reader_options_builder builder(
@@ -143,9 +145,9 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
         parquet_reader_options_builder& prepend_source_index_column(
             bool val
         ) noexcept
-        parquet_reader_options_builder& output_dict_columns(
-            bool val
-        ) noexcept
+        parquet_reader_options_builder& dict32_encoded_columns(
+            vector[string] col_names
+        ) except +libcudf_exception_handler
         parquet_reader_options build() except +libcudf_exception_handler
 
     cdef table_with_metadata read_parquet(

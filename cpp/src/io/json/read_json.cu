@@ -655,10 +655,8 @@ table_with_metadata read_json_impl(host_span<std::unique_ptr<datasource>> source
         construct_schema(grandchildren_cols, children_props[element_idx].children, child_schema);
     } else {
       std::vector<std::string> col_order;
-      std::transform(children_props.begin(),
-                     children_props.end(),
-                     std::back_inserter(col_order),
-                     [](auto& c_prop) { return c_prop.name; });
+      std::ranges::transform(
+        children_props, std::back_inserter(col_order), &column_name_info::name);
       schema.column_order = std::move(col_order);
       for (auto i = 0ul; i < children.size(); i++) {
         schema_element child_schema{children[i].type()};

@@ -7,7 +7,6 @@
 
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column_view.hpp>
-#include <cudf/copying.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/rolling.hpp>
 #include <cudf/types.hpp>
@@ -45,14 +44,8 @@ std::unique_ptr<column> rolling_window(column_view const& input,
                                        cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  return detail::rolling_window(input,
-                                empty_like(input)->view(),
-                                preceding_window,
-                                following_window,
-                                min_periods,
-                                agg,
-                                stream,
-                                mr);
+  return detail::rolling_window(
+    input, column_view{}, preceding_window, following_window, min_periods, agg, stream, mr);
 }
 
 // Applies a variable-size rolling window function to the values in a column.

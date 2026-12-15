@@ -872,8 +872,10 @@ TEST_F(LeadLagNonFixedWidthTest, StringsNoDefaults)
       {"A_22", "A_333", "A_4444", "A_55555", "", "", "B_22", "B_333", "B_4444", "B_55555", "", ""},
       cudf::test::iterators::nulls_at(std::vector{4, 5, 10, 11})});
 
-  auto lag_1 = grouped_rolling_window(grouping_keys,
+  auto const empty_defaults = cudf::make_empty_column(cudf::type_id::INT32);
+  auto lag_1                = grouped_rolling_window(grouping_keys,
                                       input_col->view(),
+                                      empty_defaults->view(),
                                       preceding,
                                       following,
                                       min_periods,

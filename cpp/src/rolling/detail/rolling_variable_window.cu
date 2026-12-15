@@ -5,7 +5,6 @@
 
 #include "rolling.cuh"
 
-#include <cudf/copying.hpp>
 #include <cudf/detail/aggregation/aggregation.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/execution_env.hpp>
@@ -40,7 +39,7 @@ std::unique_ptr<column> aggregate_windows(column_view const& input,
     "window_starts/window_ends must have type_id::INT32 type");
 
   return cudf::detail::rolling_window(input,
-                                      empty_like(input)->view(),
+                                      column_view{},
                                       window_starts.begin<size_type>(),
                                       window_starts.end<size_type>(),
                                       window_ends.begin<size_type>(),

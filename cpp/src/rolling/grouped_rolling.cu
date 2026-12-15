@@ -162,7 +162,7 @@ std::unique_ptr<column> grouped_rolling_window(table_view const& group_keys,
 {
   return detail::grouped_rolling_window(group_keys,
                                         input,
-                                        empty_like(input)->view(),
+                                        column_view{},
                                         preceding_window,
                                         following_window,
                                         min_periods,

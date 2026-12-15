@@ -442,7 +442,8 @@ struct rolling_window_launcher {
         make_fixed_width_column(out_type, num_windows, mask_state::UNINITIALIZED, stream, mr);
 
       auto const d_inp_ptr         = column_device_view::create(input, stream);
-      auto const d_default_out_ptr = column_device_view::create(default_outputs, stream);
+      auto const d_default_out_ptr = column_device_view::create(
+        default_outputs.is_empty() ? column_view{} : default_outputs, stream);
       auto const d_out_ptr = mutable_column_device_view::create(output->mutable_view(), stream);
       auto d_valid_count = cudf::detail::device_scalar<size_type>{0, stream, mr.get_temporary_mr()};
 

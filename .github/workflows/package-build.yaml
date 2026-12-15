@@ -226,11 +226,13 @@ jobs:
           name: ${{ steps.build-packages.outputs.cudf_polars_artifact_name }}
           path: ${{ steps.build-packages.outputs.cudf_polars_output_dir }}
       - name: Save CPM source cache
-        # One full build per format seeds main's cache. PRs, including runtime-only
-        # Conda builds, may restore it but never publish partial entries.
+        # Main pushes and nightlies seed one cache per format. Nightlies also
+        # refresh the cache when rapids-cmake changes without a cuDF commit.
         if: >-
           inputs.pure-package == false &&
-          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' ||
+           (github.event_name == 'workflow_dispatch' && inputs.build_type == 'nightly' && inputs.branch == 'main')) &&
           strategy.job-index == 0 &&
           steps.cpm-cache-restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0

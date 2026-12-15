@@ -14,7 +14,6 @@ from statistics import median
 
 import pytest
 
-from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas.fast_slow_proxy import (
     _fast_function_call,
     _slow_function_call,
@@ -379,9 +378,6 @@ NODEIDS_THAT_FAIL = {
     "tests/arrays/sparse/test_constructors.py::TestConstructors::test_constructor_copy": "TODO: Add a reason for failure",
     "tests/arrays/string_/test_string_arrow.py::test_pickle_roundtrip[na_value0]": "https://github.com/NVIDIA/cudf/issues/18659#issuecomment-3710985854",
     "tests/arrays/string_/test_string_arrow.py::test_pickle_roundtrip[nan]": "https://github.com/NVIDIA/cudf/issues/18659#issuecomment-3710985854",
-    "tests/arrays/test_datetimelike.py::test_searchsorted_datetimelike_with_listlike_invalid_dtype[arg0-values1]": "TODO: Add a reason for failure"
-    if not PANDAS_GE_31
-    else None,
     "tests/arrays/test_datetimes.py::TestDatetimeArray::test_astype_to_same": "TODO: Add a reason for failure",
     "tests/arrays/test_datetimes.py::TestDatetimeArray::test_date_range_lowercase_frequency_deprecated": "AssertionError: Index are different",
     "tests/base/test_conversion.py::test_array[index-arr3-_left]": "TODO: Add a reason for failure",
@@ -1886,9 +1882,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/timedeltas/test_formats.py::TestTimedeltaIndexRendering::test_representation[__str__]": "TODO: Add a reason for failure",
     "tests/indexes/timedeltas/test_indexing.py::TestContains::test_contains": "TODO: Add a reason for failure",
     "tests/indexes/timedeltas/test_indexing.py::TestWhere::test_where_invalid_dtypes": "TODO: Add a reason for failure",
-    "tests/indexes/timedeltas/test_searchsorted.py::TestSearchSorted::test_searchsorted_invalid_argument_dtype[arg0]": "TODO: Add a reason for failure"
-    if not PANDAS_GE_31
-    else None,
     "tests/indexes/timedeltas/test_setops.py::TestTimedeltaIndex::test_intersection_non_monotonic[None-rng2-expected2]": "TODO: Add a reason for failure",
     "tests/indexes/timedeltas/test_setops.py::TestTimedeltaIndex::test_union_freq_infer": "TODO: Add a reason for failure",
     "tests/indexing/interval/test_interval.py::TestIntervalIndexInsideMultiIndex::test_reindex_behavior_with_interval_index[1010]": "TODO: Add a reason for failure",

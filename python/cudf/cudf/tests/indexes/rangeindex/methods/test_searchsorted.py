@@ -3,10 +3,10 @@
 
 
 import numpy as np
+import pandas as pd
 import pytest
 
 import cudf
-from cudf.core._compat import PANDAS_GE_31
 
 
 def test_index_rangeindex_searchsorted():
@@ -23,12 +23,7 @@ def test_index_rangeindex_searchsorted():
 @pytest.mark.parametrize("side", ["left", "right"])
 @pytest.mark.parametrize(
     "value",
-    [-20, -1, 0, 7, 20]
-    + (
-        [-np.inf, -12.5, -0.1, 0.0, 6.5, np.inf, np.nan]
-        if PANDAS_GE_31
-        else []
-    ),
+    [-20, -1, 0, 7, 20, -np.inf, -12.5, -0.1, 0.0, 6.5, np.inf, np.nan],
 )
 @pytest.mark.parametrize("na_position", ["first", "last"])
 def test_rangeindex_searchsorted_bounds(range_args, side, value, na_position):
@@ -53,3 +48,28 @@ def test_rangeindex_searchsorted_bounds(range_args, side, value, na_position):
     ).searchsorted(
         value, side=side, ascending=ascending, na_position=na_position
     )
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize(
+    "args, key",
+    [
+        ((0, 75001, 25000), np.float16(np.inf)),
+        ((-75000, 1, 25000), np.float16(-np.inf)),
+        ((0, 75001, 25000), np.float16(2)),
+        ((2**53 + 1, 2**53 + 5), float(2**53)),
+        ((2**53 + 1, 2**53 + 5), np.longdouble(2**53)),
+        ((-(2**53) - 4, -(2**53)), float(-(2**53))),
+        ((1, -1, -3), 1.5),
+    ],
+)
+def test_rangeindex_float_precision(args, key, side):
+    with np.errstate(over="raise"):
+        expected = pd.RangeIndex(*args)
+        actual = cudf.RangeIndex(*args)
+        assert actual.searchsorted(key, side=side) == expected.searchsorted(
+            key, side=side
+        )
+        assert actual.get_slice_bound(key, side) == expected.get_slice_bound(
+            key, side
+        )

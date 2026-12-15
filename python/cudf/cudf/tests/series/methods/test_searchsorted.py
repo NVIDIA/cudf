@@ -8,19 +8,19 @@ import pytest
 import cudf
 from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
-from cudf.testing._utils import gen_rand
+from cudf.testing._utils import assert_exceptions_equal, gen_rand
 
 
-@pytest.mark.skipif(
-    not PANDAS_GE_31, reason="Pandas-compatible validation in 3.1"
-)
 @pytest.mark.parametrize("target", [1, np.int64(1), np.arange(3, dtype="i8")])
-@pytest.mark.parametrize("box", [cudf.Series, cudf.TimedeltaIndex])
+@pytest.mark.parametrize("box", ["Series", "TimedeltaIndex"])
 def test_searchsorted_timedelta_rejects_numeric(target, box):
-    source = box(np.arange(3).view("timedelta64[ns]"))
-    with cudf.option_context("mode.pandas_compatible", True):
-        with pytest.raises(TypeError, match="compatible dtype"):
-            source.searchsorted(target)
+    data = np.arange(3).view("timedelta64[ns]")
+    expected = getattr(pd, box)(data)
+    actual = getattr(cudf, box)(data)
+    assert_exceptions_equal(
+        lambda: expected.searchsorted(target),
+        lambda: actual.searchsorted(target),
+    )
 
 
 @pytest.mark.parametrize("side", ["left", "right"])
@@ -153,13 +153,12 @@ def test_searchsorted_mixed_str_int():
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="New pandas 3.1 scalar option")
 @pytest.mark.parametrize("python_scalars", [False, True])
-@pytest.mark.parametrize("klass", [cudf.Series, cudf.Index, cudf.RangeIndex])
-def test_searchsorted_python_scalar_option(klass, python_scalars):
-    obj = klass(1, 4) if klass is cudf.RangeIndex else klass([1, 2, 3])
-    with (
-        cudf.option_context("mode.pandas_compatible", True),
-        pd.option_context("future.python_scalars", python_scalars),
-    ):
-        result = obj.searchsorted(2)
-    assert result == 1
-    assert type(result) is (int if python_scalars else np.intp)
+@pytest.mark.parametrize("klass", ["Series", "Index", "RangeIndex"])
+@pytest.mark.parametrize("key", [2, np.int64(2)])
+def test_searchsorted_python_scalar_option(klass, python_scalars, key):
+    args = (1, 4) if klass == "RangeIndex" else ([1, 2, 3],)
+    with pd.option_context("future.python_scalars", python_scalars):
+        expected = getattr(pd, klass)(*args).searchsorted(key)
+        actual = getattr(cudf, klass)(*args).searchsorted(key)
+    assert actual == expected
+    assert type(actual) is type(expected)

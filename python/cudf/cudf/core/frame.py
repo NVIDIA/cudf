@@ -1442,6 +1442,12 @@ class Frame(BinaryOperand, Scannable, Serializable):
     # Alias for notna
     notnull = notna
 
+    @staticmethod
+    def _searchsorted_scalar(position: int) -> int | np.intp:
+        if PANDAS_GE_31 and not pd.get_option("future.python_scalars"):
+            return np.intp(position)
+        return int(position)
+
     @_performance_tracking
     def searchsorted(
         self,
@@ -1528,18 +1534,13 @@ class Frame(BinaryOperand, Scannable, Serializable):
         if len(values) != self._num_columns:
             raise ValueError("Mismatch number of columns to search for.")
 
+        if self.ndim == 1 and any(
+            col.dtype.kind == "m" and val.dtype.kind in "biuf"
+            for col, val in zip(self._columns, values, strict=True)
+        ):
+            raise TypeError("searchsorted requires compatible dtype or scalar")
+
         if cudf.get_option("mode.pandas_compatible"):
-            if (
-                PANDAS_GE_31
-                and self.ndim == 1
-                and any(
-                    col.dtype.kind == "m" and val.dtype.kind in "biuf"
-                    for col, val in zip(self._columns, values, strict=True)
-                )
-            ):
-                raise TypeError(
-                    "searchsorted requires compatible dtype or scalar"
-                )
             if any(
                 is_pandas_nullable_extension_dtype(col.dtype)
                 and col.has_nulls(include_nan=True)
@@ -1588,16 +1589,8 @@ class Frame(BinaryOperand, Scannable, Serializable):
         # If values is scalar, result is expected to be scalar.
         result = outcol.values
         if scalar_flag:
-            scalar = result[0].item()
-            if (
-                PANDAS_GE_31
-                and cudf.get_option("mode.pandas_compatible")
-                and not pd.get_option("future.python_scalars")
-            ):
-                return np.intp(scalar)
-            return scalar
-        else:
-            return result
+            return self._searchsorted_scalar(result[0].item())
+        return result
 
     @_performance_tracking
     def argsort(

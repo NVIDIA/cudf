@@ -240,17 +240,6 @@ class reader_impl {
   std::pair<bool, std::future<void>> read_column_chunks();
 
   /**
-   * @brief Get the names of the selected columns to skip when collecting filter-only columns.
-   *
-   * @param options Reader options
-   * @param select_column_names Names of the projected columns
-   * @return Names of the projected columns and, if pandas metadata is used, the index columns
-   */
-  [[nodiscard]] std::vector<std::string> get_filter_skip_names(
-    parquet_reader_options const& options,
-    std::vector<std::string> const& select_column_names) const;
-
-  /**
    * @brief Build the `column_selection_options` bundle for `select_columns()`.
    *
    * @param options Reader options

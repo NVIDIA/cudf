@@ -274,11 +274,13 @@ void hybrid_scan_reader_impl::select_columns(read_columns_mode columns_mode,
     // https://github.com/NVIDIA/cudf/blob/a8b25cd205dc5d04b9918dcb0b3abd6b8c4e4a74/cpp/src/io/parquet/reader_impl.cpp#L556-L569
     std::optional<std::vector<std::string>> filter_only_columns_names;
     if (options.get_filter().has_value() and select_column_names.has_value()) {
+      // Pandas index columns are always selected, so a filter on one must not read it again
+      auto skip_names = *select_column_names;
+      if (options.is_enabled_use_pandas_metadata()) {
+        std::ranges::move(_metadata->get_pandas_index_names(), std::back_inserter(skip_names));
+      }
       filter_only_columns_names = parquet::detail::get_column_names_in_expression(
-        options.get_filter(),
-        get_filter_skip_names(options, *select_column_names),
-        options,
-        _extended_metadata->get_schema_tree());
+        options.get_filter(), skip_names, options, _extended_metadata->get_schema_tree());
       _num_filter_only_columns = filter_only_columns_names->size();
     }
     std::tie(_input_columns, _output_buffers, _output_column_schemas) =

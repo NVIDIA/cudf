@@ -101,11 +101,9 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
 def clean_rapidsmpf_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     """Remove ``RAPIDSMPF_*`` variables and the unknown-variable policy."""
     for key in list(os.environ):
-        if (
-            key.startswith("RAPIDSMPF_")
-            or key == "CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE"
-        ):
+        if key.startswith("RAPIDSMPF_"):
             monkeypatch.delenv(key)
+    monkeypatch.delenv("CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE", raising=False)
     return monkeypatch
 
 

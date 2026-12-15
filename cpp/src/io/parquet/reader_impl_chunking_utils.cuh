@@ -923,13 +923,13 @@ CUDF_HOST_DEVICE inline void compute_page_level_decode_sizes(PageInfo const& pag
 }
 
 /**
- * @brief Computes the size of the valid-rank map for a page with a flat nz map.
+ * @brief Computes the size of the valid-rank map for a page with an nz map.
  *
  * One `uint32_t` per value the producer can index: the page's values in the pass's row range, the
  * same count its definition levels are decoded for. A required page gets none, since its map is
  * the identity and the consumer computes it from the rank.
  *
- * @param page Page with a flat nz map
+ * @param page Page with an nz map
  * @param chunk Column chunk the page belongs to
  * @param skip_rows Starting row for the pass
  * @param num_rows Number of rows to read in the pass

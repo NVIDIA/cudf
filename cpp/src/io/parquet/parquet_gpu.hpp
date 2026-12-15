@@ -372,10 +372,8 @@ struct page_nz_map {
   // Valid-rank map: `nz_idx[rank]` is the input position of the rank-th valid value. Null for a
   // required page, whose map is the identity and is synthesized by the consumer.
   uint32_t* nz_idx{};
-  // DELTA_STRUCT only: each nesting depth's null count over the rows this page contributes, one
-  // entry per depth. `precompute_struct_nz_map_kernel` writes them and the DELTA decode kernels
-  // copy them into their nesting state.
-  // Null for a flat or required page.
+  // Each nesting depth's null count over the rows this page contributes. Null for a flat or
+  // required page.
   int32_t* level_null_counts{};
   // Negative until the producer runs; the page's valid count afterwards.
   int32_t nz_count{not_yet_produced};
@@ -477,8 +475,7 @@ struct PageInfo {
   }
 
   /**
-   * @brief True when this page carries an nz map that the delta decode kernels read, flat or
-   * struct.
+   * @brief True when this page carries an nz map that the delta decode kernels read.
    *
    * @return True if the page carries a `DELTA_FLAT` or `DELTA_STRUCT` nz map
    */
@@ -1255,11 +1252,12 @@ void preprocess_levels(cudf::detail::hostdevice_span<PageInfo> pages,
  *
  * Runs once per output chunk, before the decode kernels, over the pages `classify_nz_map_kind`
  * selected a consumer for. Writes `page_nz_map::nz_idx` / `nz_count` and the leaf column's null
- * mask; a struct page also gets the null mask and null count of every nesting depth. The matching
- * decode kernel can then place values without walking definition levels itself. A subpass may
- * yield several output chunks, each with its own `min_row` / `num_rows`, and the map covers one
- * chunk's range at a time — unlike the allocation, which is sized once per subpass over the pass's
- * row range.
+ * mask, so that the matching decode kernel can place values without walking definition levels
+ * itself. A subpass may yield several output chunks, each with its own `min_row` / `num_rows`, and
+ * the map covers one chunk's range at a time — unlike the allocation, which is sized once per
+ * subpass over the pass's row range.
+ *
+ * A struct page also gets every nesting depth's null mask and `level_null_counts`.
  *
  * @param[in,out] pages All pages to be processed
  * @param[in] chunks All chunks to be processed

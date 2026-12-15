@@ -164,8 +164,7 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
   int const warp_id  = t / cudf::detail::warp_size;
   int valid_count    = 0;
 
-  // The last tile advances only by the values left, so `value_base` stops at `value_limit` and
-  // cannot overflow when `value_limit` is near INT_MAX.
+  // Clamp the step at `value_limit` because a full step can overflow `value_base` near INT_MAX.
   for (int value_base = 0; value_base < value_limit;
        value_base += cuda::std::min(int{level_decode_block_size}, value_limit - value_base)) {
     int const value_pos   = value_base + t;
@@ -218,12 +217,11 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
  * @brief Computes the nz map for each page of a struct column, one block per page.
  *
  * Walks the page's already-decoded definition levels once, writing
- *  - the null mask of every nesting depth for the rows this page contributes; depth d is valid
- *    where the definition level is at least that depth's `max_def_level`
- *  - each depth's null count to `page_nz_map::level_null_counts`
- *  - `nz_idx[rank] = input position of the rank-th value that reaches the leaf`, and `nz_count`.
- * The column has no repetition levels, so each value is one row and the rank map indexes it as for
- * a flat column.
+ *  - every nesting depth's null mask for the rows this page contributes
+ *  - every depth's null count to `page_nz_map::level_null_counts`
+ *  - `nz_idx[rank] = input position of the rank-th value that reaches the leaf`
+ *  - `nz_count`.
+ * The column has no repetition levels, so each value is one row.
  *
  * @param[in,out] pages All pages to be processed
  * @param[in] chunks All chunks to be processed
@@ -265,8 +263,7 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
   int const num_depths  = s->setup.col.max_nesting_depth;
   auto* const counts    = pp->nz_map->level_null_counts;
 
-  // A page with no nulls keeps the identity map and leaves `counts` unwritten: the DELTA decode
-  // kernels see the same `should_process_nulls` and leave every null count at zero.
+  // The decode kernels skip `counts` on the same `should_process_nulls`, so leave them unwritten.
   if (!should_process_nulls(s)) {
     if (t == 0) { pp->nz_map->nz_count = value_limit; }
     return;
@@ -290,20 +287,17 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
   int const warp_id        = t / cudf::detail::warp_size;
   int valid_count          = 0;
 
-  // The last tile advances only by the values left, so `value_base` stops at `value_limit` and
-  // cannot overflow when `value_limit` is near INT_MAX.
+  // Clamp the step at `value_limit` because a full step can overflow `value_base` near INT_MAX.
   for (int value_base = 0; value_base < value_limit;
        value_base += cuda::std::min(int{level_decode_block_size}, value_limit - value_base)) {
     int const value_pos    = value_base + t;
     bool const in_page     = value_pos < value_limit;
     int const def_level    = in_page ? static_cast<int>(def[value_pos]) : -1;
     auto const output_mask = ballot(in_page && value_pos >= first_row);
-    // `countr_zero` is `warp_size` on an empty mask, which is what rejects a warp with no lane in
-    // range.
+    // `countr_zero` is `warp_size` on an empty mask, so warps with no lane in range write nothing.
     int const write_start = cuda::std::countr_zero(output_mask);
     int const write_end   = cuda::std::bit_width(output_mask);
 
-    // Write each depth's null mask and count its nulls.
     uint32_t valid_mask = 0;
     for (int d = 0; d < num_depths; ++d) {
       auto& ni   = nesting_info[d];
@@ -315,14 +309,13 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
                          valid_mask >> write_start,
                          write_end - write_start);
         }
-        // `atomicAdd` because lane 0 of every warp adds to the same count. `nesting_info` is in
-        // shared memory, or in global memory when the column is too deep to cache.
+        // `atomicAdd` because lane 0 of every warp adds to the same count.
         int const nulls = cuda::std::popcount(output_mask & ~valid_mask);
         if (nulls > 0) { atomicAdd(&ni.null_count, nulls); }
       }
     }
 
-    // The last depth is the leaf, whose mask selects the values the rank map indexes.
+    // The rank map indexes the values valid at the last depth, the leaf.
     auto const leaf_mask = valid_mask;
     bool const is_valid  = (leaf_mask >> lane) & 1;
     if (lane == 0) { warp_valid_counts[warp_id] = cuda::std::popcount(leaf_mask); }

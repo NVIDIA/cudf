@@ -99,7 +99,7 @@ struct subpass_intermediate_data {
   cuda::device_buffer<std::uint8_t> decomp_page_data;
 
   cuda::device_buffer<std::byte> level_decode_data;
-  // Backing store for the flat nz maps. `allocate_level_decode_space`
+  // Backing store for the nz maps. `allocate_level_decode_space`
   // sub-allocates one slice of this per mapped page that has definition levels. Empty unless some
   // page has an nz map.
   cuda::device_buffer<std::byte> nz_map_data;

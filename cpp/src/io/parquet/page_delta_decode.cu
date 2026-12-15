@@ -623,10 +623,9 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_block_size)
   return num_rows - (nz_count - prefix_valid_count);
 }
 
-// Sets the null counts that the level decoder would have set, for the DELTA decode kernels that
-// use the nz map. A struct page copies every depth's count from `precompute_struct_nz_map_kernel`,
-// since only the definition levels determine them; a flat page counts its leaf's nulls from the
-// rank map. Called by one thread, after `setup_local_page_info` zeroed the counts.
+// Sets the null counts the level decoder would set. A struct page copies every depth's count from
+// `precompute_struct_nz_map_kernel`; a flat page counts its leaf's nulls from the rank map. Called
+// by one thread, after `setup_local_page_info` zeroed the counts.
 __device__ void set_nz_map_null_counts(auto* s, page_nz_map const& map, bool process_nulls)
 {
   if (not process_nulls) { return; }
@@ -642,8 +641,8 @@ __device__ void set_nz_map_null_counts(auto* s, page_nz_map const& map, bool pro
   }
 }
 
-// Decodes DELTA_BINARY_PACKED pages of a non-repeated column, like `decode_delta_binary_kernel`,
-// but places values using the nz map's rank map instead of decoding definition levels itself.
+// Decodes DELTA_BINARY_PACKED pages, like `decode_delta_binary_kernel`, but places values
+// using the nz map's rank map instead of decoding definition levels itself.
 CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size)
   decode_delta_binary_kernel_with_nz_map(PageInfo* pages,
                                          device_span<ColumnChunkDesc const> chunks,
@@ -1021,8 +1020,7 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
 }
 
 /**
- * @brief Decodes DELTA_BYTE_ARRAY pages of a non-repeated column using the nz map instead of
- * definition levels
+ * @brief Decodes DELTA_BYTE_ARRAY pages using the nz map instead of definition levels
  *
  * Warps 0 and 1 decode the prefix and suffix lengths of batch b + 1 while the other six warps
  * build the strings of batch b. Byte j of string i is byte `j - p_k` of the suffix of the latest
@@ -1742,9 +1740,8 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
   if (block.thread_rank() == 0 and s->setup.error != 0) { set_error(s->setup.error, error_code); }
 }
 
-// Decodes DELTA_LENGTH_BYTE_ARRAY pages of a non-repeated column like
-// `decode_delta_length_byte_array_kernel`, but places values using the nz map instead of decoding
-// definition levels.
+// Decodes DELTA_LENGTH_BYTE_ARRAY pages like `decode_delta_length_byte_array_kernel`, but
+// places values using the nz map instead of decoding definition levels.
 CUDF_KERNEL void __launch_bounds__(decode_block_size)
   decode_delta_length_byte_array_kernel_with_nz_map(PageInfo* pages,
                                                     device_span<ColumnChunkDesc const> chunks,

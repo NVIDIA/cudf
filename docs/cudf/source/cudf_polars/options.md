@@ -62,9 +62,9 @@ its built-in default. `raise_on_fail` has no environment variable. The environme
 `RAPIDSMPF_*` environment variables without a `StreamingOptions` field are passed to rapidsmpf
 unchanged, and fields take precedence over them. As in rapidsmpf, the part of a `RAPIDSMPF_*` name
 after the prefix is case-insensitive. A `RAPIDSMPF_*` variable that the installed
-rapidsmpf does not recognize is forwarded with a warning. Set `unknown_rapidsmpf_env_mode`
-(`CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE`) to `"forward"` to forward it without a warning, to
-`"raise"` to make it an error, or to `"drop"` to leave it out.
+rapidsmpf does not recognize raises `ValueError`. Set `unknown_rapidsmpf_env_mode`
+(`CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE`) to `"warn"` to forward it with a warning, to
+`"forward"` to forward it without a warning, or to `"drop"` to leave it out.
 
 `StreamingOptions` resolves its fields and reads the `RAPIDSMPF_*` variables in the process that
 constructs it, and the resolved values are sent to the workers. Variables read by the libraries

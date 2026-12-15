@@ -162,14 +162,14 @@ def _forward_rapidsmpf_env(
     mode
         The policy for variables whose option name is not in
         ``rapidsmpf.config_defaults.DEFAULTS``. ``None`` reads
-        ``CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE``, defaulting to ``"warn"``.
+        ``CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE``, defaulting to ``"raise"``.
 
     Returns
     -------
     Mapping of lower case option name to value.
     """
     if mode is None:
-        mode = os.environ.get(_UNKNOWN_RAPIDSMPF_ENV_MODE_VAR, "warn")
+        mode = os.environ.get(_UNKNOWN_RAPIDSMPF_ENV_MODE_VAR, "raise")
     if mode not in _UNKNOWN_RAPIDSMPF_ENV_MODES:
         raise ValueError(
             f"unknown_rapidsmpf_env_mode must be one of "
@@ -334,15 +334,15 @@ class StreamingOptions:
         Policy for ``RAPIDSMPF_*`` environment variables that rapidsmpf does
         not recognize:
 
+        - ``"raise"``: raise :exc:`ValueError`.
         - ``"warn"``: forward them with a warning.
         - ``"forward"``: forward them without a warning.
-        - ``"raise"``: raise :exc:`ValueError`.
         - ``"drop"``: leave them out.
 
         Recognized ``RAPIDSMPF_*`` variables are always forwarded, and fields
         take precedence over them. This option itself is not forwarded.
         Env: ``CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE``.
-        Default: ``"warn"``.
+        Default: ``"raise"``.
         Category: rapidsmpf.
     num_py_executors
         Workers for the internal Python ``ThreadPoolExecutor``.
@@ -654,9 +654,9 @@ class StreamingOptions:
         ``RAPIDSMPF_*`` variables that rapidsmpf does not recognize are handled
         by a policy:
 
+        - ``"raise"``: raise :exc:`ValueError`.
         - ``"warn"``: forward them with a warning.
         - ``"forward"``: forward them without a warning.
-        - ``"raise"``: raise :exc:`ValueError`.
         - ``"drop"``: leave them out.
 
         Parameters
@@ -672,7 +672,7 @@ class StreamingOptions:
             recognized by rapidsmpf, or if the mode is not a valid mode.
         """
         fields = _category_opts(self, "rapidsmpf")
-        field_mode = fields.pop("unknown_rapidsmpf_env_mode", "warn")
+        field_mode = fields.pop("unknown_rapidsmpf_env_mode", "raise")
         # Variables that a field reads belong to that field, so an explicit
         # UNSPECIFIED keeps them out.
         field_keys = {
@@ -1007,7 +1007,7 @@ class StreamingOptions:
             help=textwrap.dedent("""\
                 How to handle RAPIDSMPF_* environment variables that rapidsmpf
                 does not recognize: forward with a warning, forward, raise, or drop.
-                Env: CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE. Built-in default: warn."""),
+                Env: CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE. Built-in default: raise."""),
         )
         g.add_argument(
             "--hardware-binding",

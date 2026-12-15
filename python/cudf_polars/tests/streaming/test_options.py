@@ -667,10 +667,10 @@ def test_rapidsmpf_env_snapshot_not_in_dict_or_eq(
 @pytest.mark.parametrize(
     "mode,source",
     [
-        ("warn", "default"),
+        ("raise", "default"),
+        ("raise", "explicit"),
         ("warn", "explicit"),
         ("forward", "explicit"),
-        ("raise", "explicit"),
         ("drop", "explicit"),
         ("drop", "env"),
     ],
@@ -759,17 +759,14 @@ def test_rapidsmpf_env_prefixed_name_of_non_rapidsmpf_field_is_forwarded(
     assert strings == {"experimental_unbounded_file_read_cache": "host"}
 
 
-def test_resolve_rapidsmpf_options_none_warns(
+def test_resolve_rapidsmpf_options_none_raises(
     clean_rapidsmpf_env: pytest.MonkeyPatch,
 ) -> None:
     from cudf_polars.engine.core import resolve_rapidsmpf_options
 
     clean_rapidsmpf_env.setenv(UNKNOWN_VAR, "x")
-    clean_rapidsmpf_env.setenv(KNOWN_VAR, "42")
-    with pytest.warns(UserWarning, match=UNKNOWN_VAR):
-        strings = resolve_rapidsmpf_options(None).get_strings()
-    assert strings["not_a_real_option"] == "x"
-    assert strings["known_without_field"] == "42"
+    with pytest.raises(ValueError, match=UNKNOWN_VAR):
+        resolve_rapidsmpf_options(None)
 
 
 def test_resolve_rapidsmpf_options_none_reads_mode_from_env(
@@ -778,9 +775,12 @@ def test_resolve_rapidsmpf_options_none_reads_mode_from_env(
     from cudf_polars.engine.core import resolve_rapidsmpf_options
 
     clean_rapidsmpf_env.setenv(UNKNOWN_VAR, "x")
-    clean_rapidsmpf_env.setenv("CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE", "raise")
-    with pytest.raises(ValueError, match=UNKNOWN_VAR):
-        resolve_rapidsmpf_options(None)
+    clean_rapidsmpf_env.setenv(KNOWN_VAR, "42")
+    clean_rapidsmpf_env.setenv("CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE", "warn")
+    with pytest.warns(UserWarning, match=UNKNOWN_VAR):
+        strings = resolve_rapidsmpf_options(None).get_strings()
+    assert strings["not_a_real_option"] == "x"
+    assert strings["known_without_field"] == "42"
 
 
 def test_rapidsmpf_options_memory_reserve_spill_on_timeout(

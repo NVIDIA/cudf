@@ -111,6 +111,8 @@ class parquet_reader_options {
   data_type _timestamp_type{type_id::EMPTY};
   // Cast decimal columns to a specific width
   type_id _decimal_width{type_id::EMPTY};
+  // Policy for timestamps that overflow the output timestamp type
+  overflow_policy _timestamp_overflow_policy{overflow_policy::WRAP};
   // Whether to use JIT compilation for filtering
   bool _use_jit_filter = false;
   // Whether to output flat string columns as DICT32 encoded columns
@@ -296,6 +298,16 @@ class parquet_reader_options {
    * @return Timestamp type used to cast timestamp columns
    */
   [[nodiscard]] data_type get_timestamp_type() const { return _timestamp_type; }
+
+  /**
+   * @brief Returns the policy for timestamps that overflow the output timestamp type.
+   *
+   * @return Timestamp overflow policy
+   */
+  [[nodiscard]] overflow_policy get_timestamp_overflow_policy() const
+  {
+    return _timestamp_overflow_policy;
+  }
 
   /**
    * @brief Returns decimal width used to cast decimal columns.
@@ -639,6 +651,24 @@ class parquet_reader_options {
   void set_timestamp_type(data_type type);
 
   /**
+   * @brief Sets the policy for timestamps that overflow the output timestamp type.
+   *
+   * Applies to INT64 timestamps upscaled to a finer unit and INT96 timestamps converted to the
+   * output unit (nanoseconds by default).
+   *
+   * Defaults to `overflow_policy::WRAP`. Statistics, page index and dictionary filtering never
+   * prune on values that overflow, regardless of the policy.
+   *
+   * @note Bloom filters may incorrectly prune row groups with overflowing INT96 values.
+   *
+   * @param policy Timestamp overflow policy
+   */
+  void set_timestamp_overflow_policy(overflow_policy policy)
+  {
+    _timestamp_overflow_policy = policy;
+  }
+
+  /**
    * @brief Sets decimal width used to cast decimal columns.
    *
    * @param width The decimal type_id (DECIMAL32, DECIMAL64, or DECIMAL128) to which all decimal
@@ -931,6 +961,18 @@ class parquet_reader_options_builder {
   parquet_reader_options_builder& timestamp_type(data_type type)
   {
     options.set_timestamp_type(type);
+    return *this;
+  }
+
+  /**
+   * @brief Sets the policy for timestamps that overflow the output timestamp type.
+   *
+   * @param policy Timestamp overflow policy
+   * @return this for chaining
+   */
+  parquet_reader_options_builder& timestamp_overflow_policy(overflow_policy policy)
+  {
+    options.set_timestamp_overflow_policy(policy);
     return *this;
   }
 

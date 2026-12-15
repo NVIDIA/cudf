@@ -974,9 +974,10 @@ void hybrid_scan_reader_impl::reset_internal_state()
   _output_metadata.reset();
   _sparse_page_io = false;
 
-  _options.timestamp_type = cudf::data_type{};
-  _options.decimal_width  = type_id::EMPTY;
-  _options.num_rows       = std::nullopt;
+  _options.timestamp_type     = cudf::data_type{};
+  _options.ts_overflow_policy = cudf::io::overflow_policy::WRAP;
+  _options.decimal_width      = type_id::EMPTY;
+  _options.num_rows           = std::nullopt;
   _options.row_group_indices.clear();
   _options.use_jit_filter              = false;
   _options.case_sensitive_names        = true;
@@ -1001,6 +1002,7 @@ void hybrid_scan_reader_impl::initialize_reader_config(parquet_reader_options co
   _strings_to_categorical = options.is_enabled_convert_strings_to_categories();
 
   _options.timestamp_type              = cudf::data_type{options.get_timestamp_type().id()};
+  _options.ts_overflow_policy          = options.get_timestamp_overflow_policy();
   _options.decimal_width               = options.get_decimal_width();
   _options.use_jit_filter              = options.is_enabled_use_jit_filter();
   _options.case_sensitive_names        = options.is_enabled_case_sensitive_names();

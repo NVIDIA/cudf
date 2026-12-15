@@ -314,10 +314,10 @@ void reader_impl::allocate_level_decode_space()
 
   // Size the level buffers and the nz map scratch in one walk over the pages, and hand them out in
   // a second.
-  auto const page_mask     = subpass_page_mask_span();
-  size_t total_memory_size = 0;
-  size_t num_mapped        = 0;
-  size_t total_map_scratch = 0;
+  auto const page_mask       = subpass_page_mask_span();
+  size_t total_memory_size   = 0;
+  size_t num_mapped          = 0;
+  size_t total_map_data_size = 0;
   for (size_t idx = 0; idx < num_pages; idx++) {
     auto& page = pages[idx];
     // Clear any selection left over from a previous subpass, on every page, including masked-out
@@ -352,11 +352,11 @@ void reader_impl::allocate_level_decode_space()
     total_memory_size += def_level_sizes[idx] + rep_level_sizes[idx];
 
     if (page.map_kind != nz_map_kind::NONE) {
-      // `compute_nz_map_sizes` includes these sizes in the pass read limit. A page outside the row
-      // range gets no map; the map-building kernel sees `def == nullptr` there and reports a zero
+      // `compute_nz_map_sizes` includes this size in the pass read limit. A page outside the row
+      // range gets no map; `precompute_nz_map` sees `def == nullptr` there and reports a zero
       // count.
       rank_map_sizes[idx] = compute_page_rank_map_size(page, chunk, pass.skip_rows, pass.num_rows);
-      total_map_scratch +=
+      total_map_data_size +=
         rank_map_sizes[idx] + compute_page_level_null_counts_size(page.map_kind, chunk);
       ++num_mapped;
     }
@@ -371,13 +371,13 @@ void reader_impl::allocate_level_decode_space()
     subpass.nz_map_buf =
       cudf::detail::hostdevice_vector<page_nz_map>(num_mapped, _stream, _mr.as_temporary());
     subpass.nz_map_data = cuda::device_buffer<std::byte>{
-      _stream, _mr.get_temporary_mr(), total_map_scratch, cuda::no_init};
+      _stream, _mr.get_temporary_mr(), total_map_data_size, cuda::no_init};
   }
 
   // Set buffer pointers and decoded count for each page using running offsets
-  auto* current_ptr     = reinterpret_cast<uint8_t*>(subpass.level_decode_data.data());
-  auto* map_scratch_ptr = reinterpret_cast<uint8_t*>(subpass.nz_map_data.data());
-  size_t nz_map_slot    = 0;
+  auto* current_ptr  = reinterpret_cast<uint8_t*>(subpass.level_decode_data.data());
+  auto* map_data_ptr = reinterpret_cast<uint8_t*>(subpass.nz_map_data.data());
+  size_t nz_map_slot = 0;
   for (size_t idx = 0; idx < num_pages; idx++) {
     auto& page = pages[idx];
     // Mapped pages take their `page_nz_map` in page order. The page carries the device address,
@@ -392,14 +392,14 @@ void reader_impl::allocate_level_decode_space()
       state.level_null_counts = nullptr;
       // Both slices hold 4-byte elements, so packing them back to back keeps each aligned.
       if (rank_map_sizes[idx] != 0) {
-        state.nz_idx = reinterpret_cast<uint32_t*>(map_scratch_ptr);
-        map_scratch_ptr += rank_map_sizes[idx];
+        state.nz_idx = reinterpret_cast<uint32_t*>(map_data_ptr);
+        map_data_ptr += rank_map_sizes[idx];
       }
       auto const level_counts_size =
         compute_page_level_null_counts_size(page.map_kind, pass.chunks[page.chunk_idx]);
       if (level_counts_size != 0) {
-        state.level_null_counts = reinterpret_cast<int32_t*>(map_scratch_ptr);
-        map_scratch_ptr += level_counts_size;
+        state.level_null_counts = reinterpret_cast<int32_t*>(map_data_ptr);
+        map_data_ptr += level_counts_size;
       }
       ++nz_map_slot;
     }

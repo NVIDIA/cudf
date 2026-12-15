@@ -2170,6 +2170,7 @@ Java_ai_rapids_cudf_Table_readParquetFromDataSource(JNIEnv* env,
                                                     jobjectArray filter_col_names,
                                                     jbooleanArray j_col_binary_read,
                                                     jint unit,
+                                                    jint overflow_policy,
                                                     jlong ds_handle)
 {
   JNI_NULL_CHECK(env, ds_handle, "no data source handle given", 0);
@@ -2193,6 +2194,7 @@ Java_ai_rapids_cudf_Table_readParquetFromDataSource(JNIEnv* env,
     cudf::io::parquet_reader_options opts =
       builder.convert_strings_to_categories(false)
         .timestamp_type(cudf::data_type(static_cast<cudf::type_id>(unit)))
+        .timestamp_overflow_policy(static_cast<cudf::io::overflow_policy>(overflow_policy))
         // Ignore any missing projected column(s) by default
         .ignore_missing_columns(true)
         .build();
@@ -2207,7 +2209,8 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_readParquet(JNIEnv* env,
                                                                    jbooleanArray j_col_binary_read,
                                                                    jstring inputfilepath,
                                                                    jlongArray addrs_and_sizes,
-                                                                   jint unit)
+                                                                   jint unit,
+                                                                   jint overflow_policy)
 {
   JNI_NULL_CHECK(env, j_col_binary_read, "null col_binary_read", 0);
   bool read_buffer = true;
@@ -2250,6 +2253,7 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_readParquet(JNIEnv* env,
     cudf::io::parquet_reader_options opts =
       builder.convert_strings_to_categories(false)
         .timestamp_type(cudf::data_type(static_cast<cudf::type_id>(unit)))
+        .timestamp_overflow_policy(static_cast<cudf::io::overflow_policy>(overflow_policy))
         // Ignore any missing projected column(s) by default
         .ignore_missing_columns(true)
         .build();

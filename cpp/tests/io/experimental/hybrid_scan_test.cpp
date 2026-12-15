@@ -1017,6 +1017,7 @@ TEST_F(HybridScanTest, MaterializeUsesMemoryResources)
   payload_tasks.get();
 
   {
+    // The shared AST evaluator still allocates its table device view from the current resource.
     auto const filter_table =
       reader
         ->materialize_filter_columns(row_groups,
@@ -1027,6 +1028,8 @@ TEST_F(HybridScanTest, MaterializeUsesMemoryResources)
                                      stream,
                                      harness.resources())
         .tbl;
+    // Applying the mask to list columns calls the shared gather, whose offset scan still uses
+    // the current resource.
     auto const payload_table =
       reader
         ->materialize_payload_columns(row_groups,
@@ -1050,6 +1053,28 @@ TEST_F(HybridScanTest, MaterializeUsesMemoryResources)
                                        payload_table->view());
   }
   harness.expect_no_live_allocations(stream);
+
+  auto const unfiltered_options = cudf::io::parquet_reader_options::builder(options.get_source())
+                                    .column_names({"col1", "col2", "col3"})
+                                    .decimal_width(cudf::type_id::DECIMAL128)
+                                    .build();
+  auto const unfiltered_expected = cudf::io::read_parquet(unfiltered_options, stream);
+  cudf::test::memory_resource_test_harness unfiltered_harness;
+  cudf::test::expect_api_uses_memory_resources(
+    unfiltered_harness,
+    [&](auto mr) {
+      auto unfiltered_reader =
+        cudf::io::parquet::experimental::hybrid_scan_reader{*footer_buffer, unfiltered_options};
+      return unfiltered_reader.materialize_all_columns(
+        row_groups, payload_data, unfiltered_options, stream, mr);
+    },
+    [](auto const& result) { return result.tbl->alloc_size(); },
+    [&](auto const& result) {
+      CUDF_TEST_EXPECT_TABLES_EQUAL(unfiltered_expected.tbl->view(), result.tbl->view());
+    },
+    {cudf::test::output_allocation_expectation::AT_LEAST_LIVE,
+     cudf::test::temporary_allocation_expectation::SOME},
+    stream);
 }
 
 TEST_F(HybridScanTest, MaterializeStructs)
@@ -1465,13 +1490,12 @@ TEST_F(HybridScanTest, SharedMetadataReaderMatchesReadParquet)
   auto const footer_buffer = cudf::io::parquet::fetch_footer_to_host(*datasource);
 
   // Parse the file metadata once and share it across independent readers.
-  auto const metadata =
-    cudf::io::parquet::experimental::hybrid_scan_metadata{*footer_buffer, options};
+  auto const metadata = cudf::io::parquet::experimental::hybrid_scan_metadata{*footer_buffer};
 
   // Read all columns (single step) through a reader that borrows the shared metadata.
   auto const read_all_columns = [&] {
     auto const reader =
-      std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(metadata);
+      std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(metadata, options);
     auto const row_groups       = reader->all_row_groups(options);
     auto const chunk_ranges     = reader->all_column_chunks_byte_ranges(row_groups, options);
     auto [buffers, data, tasks] = cudf::io::parquet::fetch_byte_ranges_to_device_async(
@@ -1516,15 +1540,15 @@ TEST_F(HybridScanTest, SharedMetadataFromFileMetaDataMatchesReadParquet)
   auto file_metadata = *seed_reader->parquet_metadata();
 
   // Build shared metadata from the FileMetaData by copy and by move
-  auto const copied_metadata =
-    cudf::io::parquet::experimental::hybrid_scan_metadata{file_metadata, options};
+  auto const copied_metadata = cudf::io::parquet::experimental::hybrid_scan_metadata{
+    cudf::io::parquet::FileMetaData{file_metadata}};
   auto const moved_metadata =
-    cudf::io::parquet::experimental::hybrid_scan_metadata{std::move(file_metadata), options};
+    cudf::io::parquet::experimental::hybrid_scan_metadata{std::move(file_metadata)};
 
   // Readers from either FileMetaData-derived metadata each produce the correct table.
   auto const read_all_columns = [&](auto const& metadata) {
     auto const reader =
-      std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(metadata);
+      std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(metadata, options);
     auto const row_groups       = reader->all_row_groups(options);
     auto const chunk_ranges     = reader->all_column_chunks_byte_ranges(row_groups, options);
     auto [buffers, data, tasks] = cudf::io::parquet::fetch_byte_ranges_to_device_async(
@@ -1564,12 +1588,11 @@ TEST_F(HybridScanTest, SharedMetadataConcurrentReadersMatchReadParquet)
 
   // Parse the metadata once and share it, by value, across two readers that are alive at the
   // same time, each responsible for a disjoint range of the file's row groups.
-  auto const metadata =
-    cudf::io::parquet::experimental::hybrid_scan_metadata{*footer_buffer, options};
+  auto const metadata = cudf::io::parquet::experimental::hybrid_scan_metadata{*footer_buffer};
   auto const reader_a =
-    std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(metadata);
+    std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(metadata, options);
   auto const reader_b =
-    std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(metadata);
+    std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(metadata, options);
 
   // Only one of the readers sharing this metadata sets up the page index.
   auto const page_index_byte_range = reader_a->page_index_byte_range();

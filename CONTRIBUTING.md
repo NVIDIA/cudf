@@ -28,7 +28,7 @@ To make a contribution only to cuDF documentation:
 
 ```bash
 conda activate cudf_dev
-conda install cudf -c rapidsai-nightly -c conda-forge
+conda install cudf cudf-polars dask-cudf -c rapidsai-nightly -c conda-forge
 ```
 
 3. Build and view the docs locally following the instructions in the [Building
@@ -93,7 +93,7 @@ Compilers:
 
 * `gcc` version 13.3+
 * `nvcc` version 12.9+
-* `cmake` version 4.0+
+* `cmake` version 4.3+
 
 CUDA/GPU Runtime:
 
@@ -171,9 +171,7 @@ cd $CUDF_HOME
 ./build.sh libcudf cudf  # libcudf and cudf only
 ```
 
-- Other libraries like `cudf-kafka` and `custreamz` can be installed with this
-  script. For the complete list of libraries as well as details about the script usage, run the
-  `help` command:
+Run the following command for the full list of build targets and options.
 
 ```bash
 ./build.sh --help
@@ -186,7 +184,7 @@ To build C++ tests, you can also request that build.sh build the `tests` target.
 To build all libraries and tests, with Python packages in development mode, simply run
 
 ```bash
-./build.sh --pydevelop tests libcudf libcudf_kafka libcudf_streaming pylibcudf cudf cudf_streaming cudf_polars dask_cudf cudf_kafka custreamz
+./build.sh --pydevelop tests libcudf libcudf_streaming pylibcudf cudf cudf_streaming cudf_polars dask_cudf
 ```
 
 - **Note**: if Cython files (`*.pyx` or `*.pxd`) have changed, the Python build must be rerun.
@@ -195,7 +193,6 @@ To run the C++ tests, run
 
 ```bash
 ctest --test-dir ${CUDF_HOME}/cpp/build  # libcudf
-ctest --test-dir ${CUDF_HOME}/cpp/libcudf_kafka/build  # libcudf_kafka
 ctest --test-dir ${CUDF_HOME}/cpp/libcudf_streaming/build  # libcudf_streaming
 ```
 
@@ -207,7 +204,6 @@ cd $CUDF_HOME/python
 pytest -v ${CUDF_HOME}/python/cudf/cudf/tests
 pytest -v ${CUDF_HOME}/python/dask_cudf/dask_cudf/ # There are tests in both tests/ and io/tests/
 pytest -v ${CUDF_HOME}/python/cudf_streaming/cudf_streaming/tests
-pytest -v ${CUDF_HOME}/python/custreamz/custreamz/tests
 ```
 
 #### `cudf` (Java):

@@ -6,7 +6,6 @@
 #pragma once
 
 #include "groupby/hash/hash_csr_kernels.cuh"
-#include "warp_aggregate.hpp"
 
 #include <cudf/detail/cuco_helpers.hpp>
 #include <cudf/detail/row_operator/equality.cuh>
@@ -185,7 +184,7 @@ auto build_cross_comparators(
   using eq_t = cudf::detail::row::equality::device_row_comparator<
     has_nested_columns,
     cudf::nullate::DYNAMIC,
-    cudf::detail::row::equality::nan_equal_physical_equality_comparator>;
+    cudf::detail::row::equality::nan_equal_physical_equality_comparator<>>;
 
   auto const num_batches = static_cast<size_type>(preprocessed_batches.size());
 
@@ -203,22 +202,16 @@ auto build_cross_comparators(
   return cudf::detail::make_device_buffer(h_eqs, stream, mr.get_output_mr());
 }
 
-/*
- * Maps slot bits to aggregate rows. With several partials, rows of the same thread block share
- * one partial so concurrent blocks spread their atomics over different copies of each group.
- */
-struct resolve_aggregate_targets {
+/// Maps slot bits to dense group IDs.
+struct resolve_group_ids {
   size_type const* slots;
-  size_type* targets;
-  size_type capacity;
-  size_type partials_per_group;
+  size_type* group_ids;
 
   __device__ void operator()(size_type row) const
   {
-    auto const slot = cuda::std::bit_cast<cuda::std::uint32_t>(targets[row]);
+    auto const slot = cuda::std::bit_cast<cuda::std::uint32_t>(group_ids[row]);
     if (slot == detail::hash::hash_csr_no_slot) { return; }
-    auto const partial = (row / partial_aggregation_block_size) % partials_per_group;
-    targets[row]       = partial * capacity + slots[slot];
+    group_ids[row] = slots[slot];
   }
 };
 
@@ -308,7 +301,7 @@ struct streaming_groupby::impl {
        null_policy null_handling,
        cuda::mr::any_resource<cuda::mr::device_accessible> mr);
 
-  void initialize(table_view const& data, cuda::stream_ref stream);
+  void initialize(table_view const& data, cuda::stream_ref stream, cudf::memory_resources temp_mr);
   void create_key_set(cuda::stream_ref stream);
   void ensure_aggregate_capacity(size_type required,
                                  cuda::stream_ref stream,
@@ -332,13 +325,12 @@ struct streaming_groupby::impl {
   void update_nullable_state(table_view const& batch_keys);
 
   /*
-   * Inserts the batch keys and returns each row's aggregate row, or the no-slot sentinel for
-   * excluded rows. `use_partials` spreads rows over the per-group partials (aggregate);
-   * otherwise every row targets the group's first partial (merge).
+   * Inserts the batch keys and returns each row's dense group ID, or the no-slot sentinel for
+   * excluded rows. Without aggregations, the other rows keep their slot bits.
    */
   cuda::device_buffer<size_type> probe_and_insert(table_view const& batch_keys,
-                                                  bool use_partials,
-                                                  cuda::stream_ref stream);
+                                                  cuda::stream_ref stream,
+                                                  cudf::memory_resources mr);
 
   /*
    * Template implementation of probe_and_insert, split by has_nested.
@@ -346,10 +338,10 @@ struct streaming_groupby::impl {
    */
   template <bool has_nested>
   cuda::device_buffer<size_type> probe_and_insert_impl(table_view const& batch_keys,
-                                                       bool use_partials,
-                                                       cuda::stream_ref stream);
+                                                       cuda::stream_ref stream,
+                                                       cudf::memory_resources mr);
 
-  void do_aggregate(table_view const& data, cuda::stream_ref stream);
+  void do_aggregate(table_view const& data, cuda::stream_ref stream, cudf::memory_resources mr);
 
   [[nodiscard]] std::unique_ptr<table> gather_agg_results(cuda::stream_ref stream,
                                                           cudf::memory_resources mr) const;
@@ -366,7 +358,7 @@ struct streaming_groupby::impl {
   [[nodiscard]] std::pair<std::unique_ptr<table>, std::vector<aggregation_result>>
   do_finalize_and_release(cuda::stream_ref stream, cudf::memory_resources mr);
 
-  void do_merge(impl const& other, cuda::stream_ref stream);
+  void do_merge(impl const& other, cuda::stream_ref stream, cudf::memory_resources mr);
 };
 
 }  // namespace cudf::groupby

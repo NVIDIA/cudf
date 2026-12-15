@@ -20,9 +20,9 @@ from rmm.pylibrmm.stream cimport Stream
 
 from rapidsmpf._detail.exception_handling cimport ex_handler
 from rapidsmpf.memory.buffer_resource cimport (
+    AllowOverbooking,
     BufferResource,
     cpp_BufferResource,
-    device_async_resource_ref,
 )
 from rapidsmpf.memory.memory_reservation cimport (
     MemoryReservation,
@@ -47,13 +47,7 @@ cdef extern from "<cudf_streaming/partition_utils.hpp>" nogil:
             uint32_t seed,
             stream_ref stream,
             cpp_BufferResource* br,
-        ) except +ex_handler
-
-    cdef size_t cpp_partition_and_pack_cost \
-        "cudf_streaming::partition_and_pack_cost"(
-            const table_view& table,
-            stream_ref stream,
-            device_async_resource_ref temp_mr,
+            AllowOverbooking allow_overbooking,
         ) except +ex_handler
 
     cdef unordered_map[uint32_t, cpp_PackedData] cpp_partition_and_pack_reserved \
@@ -73,13 +67,7 @@ cdef extern from "<cudf_streaming/partition_utils.hpp>" nogil:
             const vector[size_type] &splits,
             stream_ref stream,
             cpp_BufferResource* br,
-        ) except +ex_handler
-
-    cdef size_t cpp_split_and_pack_cost \
-        "cudf_streaming::split_and_pack_cost"(
-            const table_view& table,
-            stream_ref stream,
-            device_async_resource_ref temp_mr,
+            AllowOverbooking allow_overbooking,
         ) except +ex_handler
 
     cdef unordered_map[uint32_t, cpp_PackedData] cpp_split_and_pack_reserved \
@@ -89,6 +77,30 @@ cdef extern from "<cudf_streaming/partition_utils.hpp>" nogil:
             stream_ref stream,
             cpp_MemoryReservation& reservation,
         ) except +ex_handler
+
+
+cdef extern from * nogil:
+    """
+    namespace {
+    std::size_t cpp_partition_and_pack_cost(
+        cudf::table_view const& table, cuda::stream_ref stream, rapidsmpf::BufferResource& br
+    ) {
+        return cudf_streaming::partition_and_pack_cost(table, stream, br.device_mr());
+    }
+
+    std::size_t cpp_split_and_pack_cost(
+        cudf::table_view const& table, cuda::stream_ref stream, rapidsmpf::BufferResource& br
+    ) {
+        return cudf_streaming::split_and_pack_cost(table, stream, br.device_mr());
+    }
+    }
+    """
+    size_t cpp_partition_and_pack_cost(
+        const table_view& table, stream_ref stream, cpp_BufferResource& br
+    ) except +ex_handler
+    size_t cpp_split_and_pack_cost(
+        const table_view& table, stream_ref stream, cpp_BufferResource& br
+    ) except +ex_handler
 
 
 cpdef size_t partition_and_pack_cost(
@@ -124,7 +136,7 @@ cpdef size_t partition_and_pack_cost(
     cdef table_view tbl = table.view()
     cdef size_t ret
     with nogil:
-        ret = cpp_partition_and_pack_cost(tbl, _stream, deref(_br).device_mr())
+        ret = cpp_partition_and_pack_cost(tbl, _stream, deref(_br))
     return ret
 
 
@@ -198,6 +210,7 @@ cpdef object partition_and_pack(
                 seed,
                 _stream,
                 _br,
+                AllowOverbooking.YES,
             )
         else:
             _ret = cpp_partition_and_pack_reserved(
@@ -252,7 +265,7 @@ cpdef size_t split_and_pack_cost(
     cdef table_view tbl = table.view()
     cdef size_t ret
     with nogil:
-        ret = cpp_split_and_pack_cost(tbl, _stream, deref(_br).device_mr())
+        ret = cpp_split_and_pack_cost(tbl, _stream, deref(_br))
     return ret
 
 
@@ -317,6 +330,7 @@ cpdef object split_and_pack(
                 _splits,
                 _stream,
                 _br,
+                AllowOverbooking.YES,
             )
         else:
             _ret = cpp_split_and_pack_reserved(
@@ -352,6 +366,7 @@ cdef extern from "<cudf_streaming/partition_utils.hpp>" nogil:
             vector[cpp_PackedData] partition,
             stream_ref stream,
             cpp_BufferResource* br,
+            AllowOverbooking allow_overbooking,
         ) except +ex_handler
 
     cdef size_t cpp_unpack_and_concat_cost \
@@ -479,6 +494,7 @@ cpdef object unpack_and_concat(
                 move(_partitions),
                 _stream,
                 _br,
+                AllowOverbooking.YES,
             )
         else:
             _ret = cpp_unpack_and_concat_reserved(

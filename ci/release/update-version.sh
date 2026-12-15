@@ -107,19 +107,17 @@ DEPENDENCIES=(
   cudf-polars
   cudf-polars-quent
   cudf-streaming
-  cudf_kafka
   cugraph
   cuml
-  custreamz
   dask-cuda
   dask-cudf
   kvikio
   libcudf
+  libcudf-benchmarks
   libcudf-example
   libcudf-streaming
   libcudf-streaming-tests
   libcudf-tests
-  libcudf_kafka
   libkvikio
   librapidsmpf
   librmm
@@ -207,8 +205,6 @@ sed_runner "s|-b \\bmain\\b|-b ${RAPIDS_BRANCH_NAME}|g" java/ci/README.md
 sed_runner "s|/blob/release/[0-9]\+\.[0-9]\+/|/blob/${RAPIDS_BRANCH_NAME}/|g" docs/cudf/source/pylibcudf/developer_docs.md
 sed_runner "s|/blob/\\bmain\\b/|/blob/${RAPIDS_BRANCH_NAME}/|g" docs/cudf/source/pylibcudf/developer_docs.md
 
-sed_runner "s|/blob/release/[0-9]\+\.[0-9]\+/|/blob/${RAPIDS_BRANCH_NAME}/|g" python/custreamz/README.md
-sed_runner "s|/blob/\\bmain\\b/|/blob/${RAPIDS_BRANCH_NAME}/|g" python/custreamz/README.md
 
 # .devcontainer files
 find .devcontainer/ -type f -name devcontainer.json -print0 | while IFS= read -r -d '' filename; do

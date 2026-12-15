@@ -10,9 +10,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_buffer.hpp>
-#include <rmm/resource_ref.hpp>
-
 #include <cuda/buffer>
 #include <cuda/stream>
 
@@ -136,7 +133,7 @@ enum class io_submission_policy : int8_t {
  * @return A tuple containing the device buffers, the device spans of the fetched data, and a future
  * to wait on the read tasks
  */
-std::tuple<std::vector<rmm::device_buffer>,
+std::tuple<std::vector<cuda::device_buffer<uint8_t>>,
            std::vector<cudf::device_span<uint8_t const>>,
            std::future<void>>
 fetch_byte_ranges_to_device_async(
@@ -160,7 +157,7 @@ fetch_byte_ranges_to_device_async(
  * @return A tuple containing a vector of device buffers, a vector of vectors of device spans (one
  * per byte range per datasource), and a future to wait on the read tasks
  */
-std::tuple<std::vector<rmm::device_buffer>,
+std::tuple<std::vector<cuda::device_buffer<uint8_t>>,
            std::vector<std::vector<cudf::device_span<uint8_t const>>>,
            std::future<void>>
 fetch_byte_ranges_to_device_async(
@@ -183,7 +180,7 @@ fetch_byte_ranges_to_device_async(
  * @param mr Memory resources used to allocate the returned device buffers
  *
  * @return A pair containing buffers that own the fetched bitsets and one device span per input byte
- * range
+ * range. Each span is a header-stripped, 32-byte aligned bitset.
  */
 std::pair<std::vector<cuda::device_buffer<uint8_t>>, std::vector<cudf::device_span<uint8_t const>>>
 fetch_bloom_filters_to_device(cudf::io::datasource& datasource,
@@ -205,7 +202,7 @@ fetch_bloom_filters_to_device(cudf::io::datasource& datasource,
  * @param mr Memory resources used to allocate the returned device buffers
  *
  * @return A pair containing buffers that own the fetched bitsets and per-source device spans, with
- * one inner vector per datasource
+ * one inner vector per datasource. Each span is a header-stripped, 32-byte aligned bitset.
  */
 std::pair<std::vector<cuda::device_buffer<uint8_t>>,
           std::vector<std::vector<cudf::device_span<uint8_t const>>>>
@@ -215,88 +212,6 @@ fetch_bloom_filters_to_device(
   io_submission_policy policy,
   cuda::stream_ref stream   = cudf::get_default_stream(),
   cudf::memory_resources mr = cudf::get_current_device_resource_ref());
-
-/**
- * @brief Fetches a list of byte ranges from a datasource into device buffers
- *
- * @ingroup io_utils
- *
- * @deprecated Use the overload that takes `io_submission_policy`.
- *
- * @note The `io_submission_policy::SERIALIZE` policy is equivalent to the
- * behavior of this deprecated function.
- *
- * @param datasource Input datasource
- * @param byte_ranges Byte ranges to fetch
- * @param stream CUDA stream
- * @param mr Memory resources used to allocate the returned device buffers
- *
- * @return A tuple containing the device buffers, the device spans of the fetched data, and a future
- * to wait on the read tasks
- */
-[[deprecated("Use the overload that takes io_submission_policy.")]]
-std::tuple<std::vector<rmm::device_buffer>,
-           std::vector<cudf::device_span<uint8_t const>>,
-           std::future<void>>
-fetch_byte_ranges_to_device_async(
-  cudf::io::datasource& datasource,
-  std::span<byte_range_info const> byte_ranges,
-  cuda::stream_ref stream   = cudf::get_default_stream(),
-  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
-
-/**
- * @brief Fetches lists of byte ranges from multiple datasources into device buffers
- *
- * @ingroup io_utils
- *
- * @deprecated Use the overload that takes `io_submission_policy`.
- *
- * @note The `io_submission_policy::SERIALIZE` policy is equivalent to the
- * behavior of this deprecated function.
- *
- * @param datasources Input datasources
- * @param byte_ranges_per_source Vector of byte ranges to fetch, one per datasource
- * @param stream CUDA stream
- * @param mr Memory resources used to allocate the returned device buffers
- *
- * @return A tuple containing a vector of device buffers, a vector of vectors of device spans (one
- * per byte range per datasource), and a future to wait on the read tasks
- */
-[[deprecated("Use the overload that takes io_submission_policy.")]]
-std::tuple<std::vector<rmm::device_buffer>,
-           std::vector<std::vector<cudf::device_span<uint8_t const>>>,
-           std::future<void>>
-fetch_byte_ranges_to_device_async(
-  cudf::host_span<std::reference_wrapper<cudf::io::datasource> const> datasources,
-  cudf::host_span<std::vector<byte_range_info> const> byte_ranges_per_source,
-  cuda::stream_ref stream   = cudf::get_default_stream(),
-  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
-
-/**
- * @brief Fetches Parquet bloom filter bitsets from a datasource into device buffers
- *
- * @ingroup io_utils
- *
- * @deprecated Use the overload that takes `io_submission_policy`.
- *
- * @note The `io_submission_policy::SERIALIZE` policy is equivalent to the
- * behavior of this deprecated function.
- *
- * @param datasource Input datasource
- * @param bloom_filter_byte_ranges Byte ranges of complete bloom filters to fetch, must span a
- * complete bloom filter
- * @param stream CUDA stream
- * @param mr Memory resources used to allocate the returned device buffers
- *
- * @return A pair containing buffers that own the fetched bitsets and one device span per input byte
- * range
- */
-[[deprecated("Use the overload that takes io_submission_policy.")]]
-std::pair<std::vector<cuda::device_buffer<uint8_t>>, std::vector<cudf::device_span<uint8_t const>>>
-fetch_bloom_filters_to_device(cudf::io::datasource& datasource,
-                              cudf::host_span<byte_range_info const> bloom_filter_byte_ranges,
-                              cuda::stream_ref stream   = cudf::get_default_stream(),
-                              cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Fetches Parquet bloom filter bitsets from multiple datasources into device buffers
@@ -315,7 +230,7 @@ fetch_bloom_filters_to_device(cudf::io::datasource& datasource,
  * @param mr Memory resources used to allocate the returned device buffers
  *
  * @return A pair containing buffers that own the fetched bitsets and per-source device spans, with
- * one inner vector per datasource
+ * one inner vector per datasource. Each span is a header-stripped, 32-byte aligned bitset.
  */
 [[deprecated("Use the overload that takes io_submission_policy.")]]
 std::pair<std::vector<cuda::device_buffer<uint8_t>>,
@@ -380,7 +295,7 @@ fetch_page_indexes_to_host(
  */
 template <typename = void>
 [[deprecated("Use the overload that takes std::span.")]] std::tuple<
-  std::vector<rmm::device_buffer>,
+  std::vector<cuda::device_buffer<uint8_t>>,
   std::vector<std::vector<cudf::device_span<uint8_t const>>>,
   std::future<void>>
 fetch_byte_ranges_to_device_async(
@@ -412,7 +327,7 @@ fetch_byte_ranges_to_device_async(
  * @param mr Memory resources used to allocate the returned device buffers
  *
  * @return A pair containing buffers that own the fetched bitsets and one device span per input byte
- * range
+ * range. Each span is a header-stripped, 32-byte aligned bitset.
  */
 template <typename = void>
 [[deprecated("Use the overload that takes std::span.")]] std::
@@ -445,7 +360,7 @@ template <typename = void>
  * @param mr Memory resources used to allocate the returned device buffers
  *
  * @return A pair containing buffers that own the fetched bitsets and per-source device spans, with
- * one inner vector per datasource
+ * one inner vector per datasource. Each span is a header-stripped, 32-byte aligned bitset.
  */
 template <typename = void>
 [[deprecated("Use the overload that takes std::span.")]] std::pair<

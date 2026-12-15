@@ -13,8 +13,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_uvector.hpp>
-
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <optional>
@@ -88,8 +87,8 @@ using output_size_data_type = std::optional<std::pair<std::size_t, device_span<s
  * @return A pair of vectors [`left_indices`, `right_indices`] that can be used to construct
  * the result of performing a mixed inner join between the four input tables.
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 mixed_inner_join(table_view const& left_equality,
                  table_view const& right_equality,
                  table_view const& left_conditional,
@@ -149,8 +148,8 @@ mixed_inner_join(table_view const& left_equality,
  * @return A pair of vectors [`left_indices`, `right_indices`] that can be used to construct
  * the result of performing a mixed left join between the four input tables.
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 mixed_left_join(table_view const& left_equality,
                 table_view const& right_equality,
                 table_view const& left_conditional,
@@ -210,8 +209,8 @@ mixed_left_join(table_view const& left_equality,
  * @return A pair of vectors [`left_indices`, `right_indices`] that can be used to construct
  * the result of performing a mixed full join between the four input tables.
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 mixed_full_join(table_view const& left_equality,
                 table_view const& right_equality,
                 table_view const& left_conditional,
@@ -257,9 +256,9 @@ mixed_full_join(table_view const& left_equality,
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned table and columns' device memory
  *
- * @return A vector of indices from the left table that have matches in the right table.
+ * @return A device buffer of indices from the left table that have matches in the right table.
  */
-std::unique_ptr<rmm::device_uvector<size_type>> mixed_left_semi_join(
+std::unique_ptr<cuda::device_buffer<size_type>> mixed_left_semi_join(
   table_view const& left_equality,
   table_view const& right_equality,
   table_view const& left_conditional,
@@ -305,9 +304,10 @@ std::unique_ptr<rmm::device_uvector<size_type>> mixed_left_semi_join(
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned table and columns' device memory
  *
- * @return A vector of indices from the left table that do not have matches in the right table.
+ * @return A device buffer of indices from the left table that do not have matches in the right
+ * table.
  */
-std::unique_ptr<rmm::device_uvector<size_type>> mixed_left_anti_join(
+std::unique_ptr<cuda::device_buffer<size_type>> mixed_left_anti_join(
   table_view const& left_equality,
   table_view const& right_equality,
   table_view const& left_conditional,
@@ -349,7 +349,7 @@ std::unique_ptr<rmm::device_uvector<size_type>> mixed_left_anti_join(
  * be relied upon, simply passed to the corresponding `mixed_inner_join` API as
  * is.
  */
-std::pair<std::size_t, std::unique_ptr<rmm::device_uvector<size_type>>> mixed_inner_join_size(
+std::pair<std::size_t, std::unique_ptr<cuda::device_buffer<size_type>>> mixed_inner_join_size(
   table_view const& left_equality,
   table_view const& right_equality,
   table_view const& left_conditional,
@@ -391,7 +391,7 @@ std::pair<std::size_t, std::unique_ptr<rmm::device_uvector<size_type>>> mixed_in
  * be relied upon, simply passed to the corresponding `mixed_left_join` API as
  * is.
  */
-std::pair<std::size_t, std::unique_ptr<rmm::device_uvector<size_type>>> mixed_left_join_size(
+std::pair<std::size_t, std::unique_ptr<cuda::device_buffer<size_type>>> mixed_left_join_size(
   table_view const& left_equality,
   table_view const& right_equality,
   table_view const& left_conditional,

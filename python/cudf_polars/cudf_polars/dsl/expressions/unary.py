@@ -18,6 +18,7 @@ from cudf_polars.dsl.expressions.base import ExecutionContext, Expr
 from cudf_polars.dsl.expressions.literal import Literal, LiteralColumn
 from cudf_polars.dsl.utils.reshape import broadcast
 from cudf_polars.utils import dtypes, sorting
+from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -210,6 +211,21 @@ def _check_negate_supported(dtype: DataType) -> None:
         )
 
 
+def _extremum_input(column: Column, stream: Stream) -> Column:
+    """
+    Prepare the input of a libcudf ARGMIN or ARGMAX to select the row Polars selects.
+
+    Polars ignores NaN unless every non-null value is NaN, while libcudf ARGMIN and
+    ARGMAX select the first NaN. For floating-point input, mask the NaNs out, which
+    keeps nulls and row positions. If every non-null value is NaN, return the input as
+    is, so libcudf selects the first NaN.
+    """
+    if not plc.traits.is_floating_point(column.dtype.plc_type):
+        return column
+    masked = column.mask_nans(stream=stream)
+    return column if masked.null_count == masked.size else masked
+
+
 class UnaryFunction(Expr):
     """Class representing unary functions of an expression."""
 
@@ -334,7 +350,6 @@ class UnaryFunction(Expr):
             "as_struct",
             "clip",
             "fill_null",
-            "fill_null_with_strategy",
             "hash",
             "mask_nans",
             "reinterpret",
@@ -355,7 +370,10 @@ class UnaryFunction(Expr):
         self.name = name
         self.options = options
         self.children = children
-        self.is_pointwise = self.name in UnaryFunction._pointwise_fns
+        self.is_pointwise = self.name in UnaryFunction._pointwise_fns or (
+            self.name == "fill_null_with_strategy"
+            and (self.options[0] in {"zero", "one"} or self.options[1] == 0)
+        )
 
         if self.name not in UnaryFunction._supported_fns:
             raise NotImplementedError(f"Unary function {name=}")  # pragma: no cover
@@ -497,7 +515,8 @@ class UnaryFunction(Expr):
         if isinstance(k_expr, Literal):
             return UnaryFunction._validate_top_k(k_expr.value)
         k_col = k_expr.evaluate(df, context=context)
-        if k_col.size != 1:
+        # Polars 2.2 validates that k is a scalar
+        if POLARS_VERSION_LT_22 and k_col.size != 1:  # pragma: no cover
             raise ComputeError(
                 f"got {k_col.size} values for 'k' in top_k, expected exactly one"
             )
@@ -744,17 +763,14 @@ class UnaryFunction(Expr):
                 if self.name == "arg_max"
                 else plc.aggregation.argmin()
             )
+            index = plc.reduce.reduce(
+                _extremum_input(column, df.stream).obj,
+                arg_agg,
+                plc.DataType(plc.TypeId.INT32),
+                stream=df.stream,
+            )
             return Column(
-                plc.Column.from_scalar(
-                    plc.reduce.reduce(
-                        column.obj,
-                        arg_agg,
-                        plc.DataType(plc.TypeId.INT32),
-                        stream=df.stream,
-                    ),
-                    1,
-                    stream=df.stream,
-                ),
+                plc.Column.from_scalar(index, 1, stream=df.stream),
                 dtype=DataType(pl.Int32()),
             ).astype(self.dtype, stream=df.stream)
         if self.name == "arg_sort":
@@ -802,7 +818,7 @@ class UnaryFunction(Expr):
             column = self.children[0].evaluate(df, context=context)
             obj = column.obj
             if column.dtype != self.dtype:
-                obj = plc.unary.bit_cast(obj, self.dtype.plc_type, stream=df.stream)
+                obj = plc.unary.bit_cast(obj, self.dtype.plc_type)
             return Column(
                 obj,
                 dtype=self.dtype,
@@ -834,14 +850,15 @@ class UnaryFunction(Expr):
         if self.name == "entropy":
             base, normalize = self.options
             column = self.children[0].evaluate(df, context=context)
-            if (
-                column.size == 0
-                or column.null_count == column.size
-                or (column.size == 1 and normalize)
+            if column.null_count == column.size or (
+                POLARS_VERSION_LT_22 and column.size == 1 and normalize
             ):
+                entropy = math.nan if normalize and not POLARS_VERSION_LT_22 else 0.0
                 return Column(
                     plc.Column.from_scalar(
-                        plc.Scalar.from_py(0.0, self.dtype.plc_type, stream=df.stream),
+                        plc.Scalar.from_py(
+                            entropy, self.dtype.plc_type, stream=df.stream
+                        ),
                         1,
                         stream=df.stream,
                     ),
@@ -888,6 +905,39 @@ class UnaryFunction(Expr):
             terms = plc.transform.compute_column(
                 plc.Table([pk]), expression, stream=df.stream
             )
+            if not POLARS_VERSION_LT_22:
+                # Polars 2.2 defines 0 * log(0) as zero.
+                zero = plc.Scalar.from_py(0.0, self.dtype.plc_type, stream=df.stream)
+                zero_probability = plc.transform.compute_column(
+                    plc.Table([pk]),
+                    plc.expressions.Operation(
+                        plc.expressions.ASTOperator.EQUAL,
+                        col_ref,
+                        plc.expressions.Literal(zero),
+                    ),
+                    stream=df.stream,
+                )
+                terms = plc.copying.copy_if_else(
+                    zero, terms, zero_probability, stream=df.stream
+                )
+                if normalize:
+                    # A negative weight can become positive or underflow to zero
+                    # when divided by the total. Its term must still be NaN.
+                    negative_weight = plc.binaryop.binary_operation(
+                        pk,
+                        zero,
+                        plc.binaryop.BinaryOperator.LESS,
+                        plc.DataType(plc.TypeId.BOOL8),
+                        stream=df.stream,
+                    )
+                    terms = plc.copying.copy_if_else(
+                        plc.Scalar.from_py(
+                            math.nan, self.dtype.plc_type, stream=df.stream
+                        ),
+                        terms,
+                        negative_weight,
+                        stream=df.stream,
+                    )
             return Column(
                 plc.Column.from_scalar(
                     plc.reduce.reduce(
@@ -1055,28 +1105,7 @@ class UnaryFunction(Expr):
                 # A scalar operand (e.g. a literal or an aggregation) applies
                 # to every row of the other operand.
                 val, by = broadcast(val, by, stream=df.stream)
-            unmasked = by
-            by = by.mask_nans(stream=df.stream)
-            agg = (
-                plc.aggregation.argmax()
-                if self.name == "max_by"
-                else plc.aggregation.argmin()
-            )
-            index = plc.reduce.reduce(
-                by.obj, agg, plc.types.SIZE_TYPE, stream=df.stream
-            )
-            if not index.is_valid(stream=df.stream):
-                if unmasked.null_count != unmasked.size:
-                    valid = plc.unary.is_valid(unmasked.obj, stream=df.stream)
-                    filtered = plc.stream_compaction.apply_retention_mask(
-                        plc.Table([val.obj]), valid, stream=df.stream
-                    )
-                    return Column(
-                        plc.copying.slice(
-                            filtered.columns()[0], [0, 1], stream=df.stream
-                        )[0],
-                        dtype=self.dtype,
-                    )
+            if by.null_count == by.size:
                 return Column(
                     plc.Column.from_scalar(
                         plc.Scalar.from_py(None, self.dtype.plc_type, stream=df.stream),
@@ -1087,6 +1116,17 @@ class UnaryFunction(Expr):
                 )
             if val.is_scalar:
                 return val
+            agg = (
+                plc.aggregation.argmax()
+                if self.name == "max_by"
+                else plc.aggregation.argmin()
+            )
+            index = plc.reduce.reduce(
+                _extremum_input(by, df.stream).obj,
+                agg,
+                plc.types.SIZE_TYPE,
+                stream=df.stream,
+            )
             return Column(
                 plc.copying.gather(
                     plc.Table([val.obj]),
@@ -1570,15 +1610,26 @@ class UnaryFunction(Expr):
             )
         elif self.name == "fill_null":
             column = self.children[0].evaluate(df, context=context)
-            if column.null_count == 0:
-                return column
             fill_value = self.children[1]
+            if column.null_count == 0 and (
+                column.size != 1 or isinstance(fill_value, Literal)
+            ):
+                return column
             if isinstance(fill_value, Literal):
                 arg = plc.Scalar.from_py(
                     fill_value.value, fill_value.dtype.plc_type, stream=df.stream
                 )
             else:
                 evaluated = fill_value.evaluate(df, context=context)
+                if column.size == 1:
+                    if column.null_count == 0:
+                        (column,) = broadcast(
+                            column, target_length=evaluated.size, stream=df.stream
+                        )
+                        return column
+                    return Column(evaluated.obj, dtype=self.dtype).sorted_like(
+                        evaluated
+                    )
                 arg = (
                     evaluated.obj_scalar(stream=df.stream)
                     if evaluated.is_scalar
@@ -1616,17 +1667,20 @@ class UnaryFunction(Expr):
                 replacement = plc.replace.ReplacePolicy.PRECEDING
             elif strategy == "backward":
                 replacement = plc.replace.ReplacePolicy.FOLLOWING
-            elif strategy == "min":
+            elif strategy in {"min", "max"}:
+                # Polars ignores NaN here unless every non-null value is NaN, while
+                # libcudf min/max propagate NaN, so mask the NaNs out first. If every
+                # non-null value is NaN, reduce the input as is to get the NaN.
+                source = column
+                if plc.traits.is_floating_point(column.dtype.plc_type):
+                    masked = column.mask_nans(stream=df.stream)
+                    if masked.null_count != masked.size:
+                        source = masked
                 replacement = plc.reduce.reduce(
-                    column.obj,
-                    plc.aggregation.min(),
-                    column.dtype.plc_type,
-                    stream=df.stream,
-                )
-            elif strategy == "max":
-                replacement = plc.reduce.reduce(
-                    column.obj,
-                    plc.aggregation.max(),
+                    source.obj,
+                    plc.aggregation.min()
+                    if strategy == "min"
+                    else plc.aggregation.max(),
                     column.dtype.plc_type,
                     stream=df.stream,
                 )
@@ -1673,6 +1727,7 @@ class UnaryFunction(Expr):
                 target_length=max(non_unit_sizes) if non_unit_sizes else None,
                 stream=df.stream,
             )
+            # libcudf ignores a struct child's own offset, so copy sliced children.
             return Column(
                 plc.Column(
                     data_type=self.dtype.plc_type,
@@ -1681,7 +1736,10 @@ class UnaryFunction(Expr):
                     mask=None,
                     null_count=0,
                     offset=0,
-                    children=[c.obj for c in broadcasted],
+                    children=[
+                        c.obj.copy(stream=df.stream) if c.obj.offset() != 0 else c.obj
+                        for c in broadcasted
+                    ],
                 ),
                 dtype=self.dtype,
             )

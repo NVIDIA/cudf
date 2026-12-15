@@ -15,7 +15,6 @@ def test_user_hconcat_falls_back_for_multiple_partitions(spmd_engine_factory) ->
     engine = spmd_engine_factory(
         StreamingOptions(
             max_rows_per_partition=2,
-            dynamic_planning=None,
             fallback_mode="raise",
             raise_on_fail=True,
         )

@@ -8,15 +8,11 @@
 #include <cudf/column/column.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/types.hpp>
-#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
-#include <cudf/utilities/traits.hpp>
 
 #include <cuda/buffer>
-#include <cuda/std/concepts>
-#include <cuda/std/type_traits>
 #include <cuda/stream>
 
 #include <memory>
@@ -106,48 +102,6 @@ enum class binary_operator : int32_t {
 };
 
 /**
- * @brief Binary operation common type default
- *
- * The third template parameter is unused. It is deprecated and will be removed in a future
- * release.
- */
-template <typename L, typename R, typename = void>
-struct binary_op_common_type {};
-
-/// @cond
-// Doxygen merges partial specializations that share an argument list, which breaks the Sphinx build
-template <typename L, typename R>
-  requires(has_common_type_v<L, R>)
-struct binary_op_common_type<L, R> {
-  using type = cuda::std::common_type_t<L, R>;
-};
-
-template <cudf::concepts::fixed_point L, cuda::std::floating_point R>
-struct binary_op_common_type<L, R> {
-  using type = L;
-};
-
-template <cuda::std::floating_point L, cudf::concepts::fixed_point R>
-struct binary_op_common_type<L, R> {
-  using type = R;
-};
-/// @endcond
-
-/// Binary operation common type helper
-template <typename L, typename R>
-using binary_op_common_type_t = typename binary_op_common_type<L, R>::type;
-
-namespace detail {
-// Keeps the requires expression out of the documented declaration, which Sphinx cannot parse
-template <typename L, typename R>
-concept binary_op_has_common_type_impl = requires { typename binary_op_common_type_t<L, R>; };
-}  // namespace detail
-
-/// Checks if binary operation types have a common type
-template <typename L, typename R>
-constexpr inline bool binary_op_has_common_type_v = detail::binary_op_has_common_type_impl<L, R>;
-
-/**
  * @brief Performs a binary operation between a scalar and a column.
  *
  * The output contains the result of `op(lhs, rhs[i])` for all `0 <= i < rhs.size()`
@@ -178,6 +132,40 @@ std::unique_ptr<column> binary_operation(
   column_view const& rhs,
   binary_operator op,
   data_type output_type,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Performs a binary operation between a scalar and a column, comparing floating-point NaN
+ * values as selected by @p semantics
+ *
+ * Same as the overload without @p semantics, which uses `nan_semantics::DEFAULT`.
+ *
+ * @throw cudf::logic_error if @p output_type dtype isn't fixed-width
+ * @throw cudf::logic_error if @p output_type dtype isn't boolean for comparison and logical
+ * operations.
+ * @throw cudf::data_type_error if the operation is not supported for the types of @p lhs and @p rhs
+ * @throw cudf::data_type_error if @p rhs or @p output_type is a dictionary type
+ *
+ * @param lhs         The left operand scalar
+ * @param rhs         The right operand column
+ * @param op          The binary operator
+ * @param output_type The desired data type of the output column
+ * @param semantics   How floating-point NaN values compare in the comparison operators (EQUAL,
+ *                    NOT_EQUAL, LESS, GREATER, LESS_EQUAL, GREATER_EQUAL, NULL_EQUALS,
+ *                    NULL_NOT_EQUALS) and in NULL_MAX and NULL_MIN. It has no effect on other
+ *                    operators or on non-floating-point operands.
+ * @param stream      CUDA stream used for device memory operations and kernel launches
+ * @param mr          Memory resources used for temporary allocations and the returned column
+ * @return            Output column of `output_type` type containing the result of
+ *                    the binary operation
+ */
+std::unique_ptr<column> binary_operation(
+  scalar const& lhs,
+  column_view const& rhs,
+  binary_operator op,
+  data_type output_type,
+  nan_semantics semantics,
   cuda::stream_ref stream   = cudf::get_default_stream(),
   cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
@@ -216,6 +204,40 @@ std::unique_ptr<column> binary_operation(
   cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
+ * @brief Performs a binary operation between a column and a scalar, comparing floating-point NaN
+ * values as selected by @p semantics
+ *
+ * Same as the overload without @p semantics, which uses `nan_semantics::DEFAULT`.
+ *
+ * @throw cudf::logic_error if @p output_type dtype isn't fixed-width
+ * @throw cudf::logic_error if @p output_type dtype isn't boolean for comparison and logical
+ * operations.
+ * @throw cudf::data_type_error if the operation is not supported for the types of @p lhs and @p rhs
+ * @throw cudf::data_type_error if @p lhs or @p output_type is a dictionary type
+ *
+ * @param lhs         The left operand column
+ * @param rhs         The right operand scalar
+ * @param op          The binary operator
+ * @param output_type The desired data type of the output column
+ * @param semantics   How floating-point NaN values compare in the comparison operators (EQUAL,
+ *                    NOT_EQUAL, LESS, GREATER, LESS_EQUAL, GREATER_EQUAL, NULL_EQUALS,
+ *                    NULL_NOT_EQUALS) and in NULL_MAX and NULL_MIN. It has no effect on other
+ *                    operators or on non-floating-point operands.
+ * @param stream      CUDA stream used for device memory operations and kernel launches
+ * @param mr          Memory resources used for temporary allocations and the returned column
+ * @return            Output column of `output_type` type containing the result of
+ *                    the binary operation
+ */
+std::unique_ptr<column> binary_operation(
+  column_view const& lhs,
+  scalar const& rhs,
+  binary_operator op,
+  data_type output_type,
+  nan_semantics semantics,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
  * @brief Performs a binary operation between two columns.
  *
  * The output contains the result of `op(lhs[i], rhs[i])` for all `0 <= i < lhs.size()`
@@ -245,6 +267,41 @@ std::unique_ptr<column> binary_operation(
   column_view const& rhs,
   binary_operator op,
   data_type output_type,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Performs a binary operation between two columns, comparing floating-point NaN values as
+ * selected by @p semantics
+ *
+ * Same as the overload without @p semantics, which uses `nan_semantics::DEFAULT`.
+ *
+ * @throw cudf::logic_error if @p lhs and @p rhs are different sizes
+ * @throw cudf::logic_error if @p output_type dtype isn't boolean for comparison and logical
+ * operations.
+ * @throw cudf::logic_error if @p output_type dtype isn't fixed-width
+ * @throw cudf::data_type_error if the operation is not supported for the types of @p lhs and @p rhs
+ * @throw cudf::data_type_error if @p lhs, @p rhs, or @p output_type is a dictionary type
+ *
+ * @param lhs         The left operand column
+ * @param rhs         The right operand column
+ * @param op          The binary operator
+ * @param output_type The desired data type of the output column
+ * @param semantics   How floating-point NaN values compare in the comparison operators (EQUAL,
+ *                    NOT_EQUAL, LESS, GREATER, LESS_EQUAL, GREATER_EQUAL, NULL_EQUALS,
+ *                    NULL_NOT_EQUALS) and in NULL_MAX and NULL_MIN. It has no effect on other
+ *                    operators or on non-floating-point operands.
+ * @param stream      CUDA stream used for device memory operations and kernel launches
+ * @param mr          Memory resources used for temporary allocations and the returned column
+ * @return            Output column of `output_type` type containing the result of
+ *                    the binary operation
+ */
+std::unique_ptr<column> binary_operation(
+  column_view const& lhs,
+  column_view const& rhs,
+  binary_operator op,
+  data_type output_type,
+  nan_semantics semantics,
   cuda::stream_ref stream   = cudf::get_default_stream(),
   cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
@@ -438,6 +495,7 @@ namespace binops::compiled::detail {
  * @param is_rhs_scalar true if @p rhs is a single element column representing a scalar
  * @param op binary operator identifier
  * @param stream CUDA stream used for device memory operations
+ * @param mr Memory resources used for temporary allocations
  */
 void apply_sorting_struct_binary_op(mutable_column_view& out,
                                     column_view const& lhs,
@@ -445,6 +503,7 @@ void apply_sorting_struct_binary_op(mutable_column_view& out,
                                     bool is_lhs_scalar,
                                     bool is_rhs_scalar,
                                     binary_operator op,
-                                    cuda::stream_ref stream);
+                                    cuda::stream_ref stream,
+                                    cudf::memory_resources mr);
 }  // namespace binops::compiled::detail
 }  // namespace CUDF_EXPORT cudf

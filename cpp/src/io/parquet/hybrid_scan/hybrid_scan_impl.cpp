@@ -10,19 +10,16 @@
 #include "io/parquet/reader_impl_chunking_utils.cuh"
 #include "io/parquet/synthetic_column_helpers.hpp"
 #include "page_index_filter_utils.hpp"
-#include "runtime/context.hpp"
 
 #include <cudf/detail/copy.hpp>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/stream_compaction.hpp>
 #include <cudf/detail/structs/utilities.hpp>
-#include <cudf/detail/transform.hpp>
 #include <cudf/detail/utilities/stream_pool.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/io/parquet_schema.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/detail/utilities.hpp>
-#include <cudf/transform.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -235,9 +232,9 @@ hybrid_scan_reader_impl::hybrid_scan_reader_impl(
   _extended_metadata = static_cast<aggregate_reader_metadata*>(_metadata.get());
 }
 
-std::vector<FileMetaData> hybrid_scan_reader_impl::parquet_metadatas() const
+std::vector<std::shared_ptr<FileMetaData const>> hybrid_scan_reader_impl::parquet_metadatas() const
 {
-  return _extended_metadata->parquet_metadatas();
+  return _extended_metadata->get_parquet_metadatas();
 }
 
 std::vector<byte_range_info> hybrid_scan_reader_impl::page_index_byte_ranges() const
@@ -977,9 +974,10 @@ void hybrid_scan_reader_impl::reset_internal_state()
   _output_metadata.reset();
   _sparse_page_io = false;
 
-  _options.timestamp_type = cudf::data_type{};
-  _options.decimal_width  = type_id::EMPTY;
-  _options.num_rows       = std::nullopt;
+  _options.timestamp_type     = cudf::data_type{};
+  _options.ts_overflow_policy = cudf::io::overflow_policy::WRAP;
+  _options.decimal_width      = type_id::EMPTY;
+  _options.num_rows           = std::nullopt;
   _options.row_group_indices.clear();
   _options.use_jit_filter              = false;
   _options.case_sensitive_names        = true;
@@ -1004,6 +1002,7 @@ void hybrid_scan_reader_impl::initialize_reader_config(parquet_reader_options co
   _strings_to_categorical = options.is_enabled_convert_strings_to_categories();
 
   _options.timestamp_type              = cudf::data_type{options.get_timestamp_type().id()};
+  _options.ts_overflow_policy          = options.get_timestamp_overflow_policy();
   _options.decimal_width               = options.get_decimal_width();
   _options.use_jit_filter              = options.is_enabled_use_jit_filter();
   _options.case_sensitive_names        = options.is_enabled_case_sensitive_names();
@@ -1266,19 +1265,8 @@ table_with_metadata hybrid_scan_reader_impl::finalize_output(
   if constexpr (std::is_same_v<RowMaskView, cudf::mutable_column_view>) {
     CUDF_EXPECTS(columns_mode == read_columns_mode::FILTER_COLUMNS, "Invalid read mode");
 
-    // Compute the final filter expression incorporating any column reference offsets in _expr_conv
-    auto const final_filter      = compute_offset_filter();
-    auto const final_filter_expr = final_filter.get_converted_expr();
-
-    auto const use_jit = cudf::get_context().use_jit() or _options.use_jit_filter;
-    auto final_row_mask =
-      use_jit ? cudf::compute_column_jit(read_table->view(),
-                                         final_filter_expr.value().get(),
-                                         {},
-                                         _stream,
-                                         _mr.get_temporary_mr())
-              : cudf::detail::compute_column(
-                  *read_table, final_filter_expr.value().get(), _stream, _mr.get_temporary_mr());
+    // Evaluate the filter with column references adjusted for any prepended columns.
+    auto final_row_mask = compute_row_filter(read_table->view());
     CUDF_EXPECTS(final_row_mask->view().type().id() == type_id::BOOL8,
                  "Predicate filter should return a boolean");
 

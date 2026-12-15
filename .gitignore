@@ -10,6 +10,7 @@ __pycache__
 .vscode
 *.swp
 *.pytest_cache
+devcontainer-lock.json
 DartConfiguration.tcl
 .DS_Store
 *.manifest
@@ -33,10 +34,6 @@ python/cudf/*.ipynb
 python/cudf/.ipynb_checkpoints
 python/*/record.txt
 python/cudf/cudf/core/udf/*.ptx
-python/cudf_kafka/*/_lib/**/*.cpp
-python/cudf_kafka/*/_lib/**/*.h
-python/custreamz/*/_lib/**/*.cpp
-python/custreamz/*/_lib/**/*.h
 .Python
 env/
 develop-eggs/

@@ -167,6 +167,7 @@ extensions = [
     "sphinx.ext.autosummary",
     "sphinx_copybutton",
     "sphinx_remove_toctrees",
+    "sphinxcontrib.mermaid",
     "sphinx.ext.linkcode",
     "numpydoc",
     "IPython.sphinxext.ipython_console_highlighting",
@@ -575,6 +576,7 @@ _all_namespaces = _generate_namespaces(
             "ast::expression",
             "io::text",
         },
+        "cudf::io": {"orc"},
         "numeric": {},
         "nvtext": {},
     }
@@ -627,9 +629,6 @@ _names_to_skip_in_cpp = {
     "concepts",
     # Test-only helper types are intentionally not published as API pages.
     "classcudf_1_1test_1_1",
-    # kafka objects
-    "python_callable_type",
-    "kafka_oauth_callback_wrapper_type",
     "jit_compilation_error",
     # Template types
     "Radix",
@@ -872,6 +871,7 @@ nitpick_ignore = [
     ("py:class", "pl.Expr"),
     ("py:class", "pl.GPUEngine"),
     ("py:class", "pl.LazyFrame"),
+    ("py:class", "pl.QueryOptFlags"),
     ("py:class", "polars.LazyFrame"),
     ("py:class", "polars.DataFrame"),
     ("py:class", "polars.dataframe.frame.DataFrame"),
@@ -904,10 +904,8 @@ nitpick_ignore_regex = [
 # based on pandas doc/source/conf.py
 _python_source_roots = {
     "cudf": "python/cudf/cudf",
-    "cudf_kafka": "python/cudf_kafka/cudf_kafka",
     "cudf_polars": "python/cudf_polars/cudf_polars",
     "cudf_streaming": "python/cudf_streaming/cudf_streaming",
-    "custreamz": "python/custreamz/custreamz",
     "dask_cudf": "python/dask_cudf/dask_cudf",
     "libcudf": "python/libcudf/libcudf",
     "libcudf_streaming": "python/libcudf_streaming/libcudf_streaming",
@@ -1051,7 +1049,7 @@ def register_sections_as_label(app: Sphinx, document: Node) -> None:
 
 
 _libcudf_developer_guide_documents = {
-    "DEVELOPER_GUIDE.md": "libcudf/developer_guide/DEVELOPER_GUIDE",
+    "DEVELOPER_GUIDE.md": "libcudf/developer_guide/index",
     "DOCUMENTATION.md": "libcudf/developer_guide/DOCUMENTATION",
     "TESTING.md": "libcudf/developer_guide/TESTING",
     "BENCHMARKING.md": "libcudf/developer_guide/BENCHMARKING",

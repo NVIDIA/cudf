@@ -9,6 +9,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/concatenate.hpp>
 #include <cudf/detail/copy.hpp>
+#include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/row_operator/equality.cuh>
 #include <cudf/detail/row_operator/lexicographic.cuh>
 #include <cudf/detail/row_operator/preprocessed_table.cuh>
@@ -418,23 +419,42 @@ auto replace_child(column_view const& input,
                    cuda::stream_ref stream,
                    cudf::memory_resources mr)
 {
-  auto const make_output = [&input](auto const& offsets_cv, auto const& child_cv) {
+  // A view without rows can still carry the null count of the column it was sliced from.
+  auto const null_count = input.is_empty() ? 0 : input.null_count();
+
+  auto const make_output = [&input, null_count](auto const& offsets_cv,
+                                                auto const& child_cv,
+                                                bitmask_type const* null_mask) {
     return column_view{data_type{type_id::LIST},
                        input.size(),
                        nullptr,
-                       input.null_mask(),
-                       input.null_count(),
+                       null_mask,
+                       null_count,
                        0,
                        {offsets_cv, child_cv}};
   };
 
   if (input.offset() == 0) {
-    return make_output(input.child(lists_column_view::offsets_column_index), new_child);
+    return make_output(
+      input.child(lists_column_view::offsets_column_index), new_child, input.null_mask());
+  }
+
+  // The output has offset 0 so the input's null mask must also be shifted to start at bit 0.
+  // The copied mask is held by a childless STRUCT column to keep it alive in out_cols.
+  auto null_mask = static_cast<bitmask_type const*>(nullptr);
+  if (input.nullable()) {
+    out_cols.emplace_back(
+      std::make_unique<column>(data_type{type_id::STRUCT},
+                               input.size(),
+                               cuda::device_buffer<std::byte>{stream, mr.get_output_mr()},
+                               cudf::detail::copy_bitmask(input, stream, mr.get_output_mr()),
+                               null_count));
+    null_mask = out_cols.back()->view().null_mask();
   }
 
   out_cols.emplace_back(cudf::lists::detail::get_normalized_offsets(
     lists_column_view{input}, stream, mr.get_output_mr()));
-  return make_output(out_cols.back()->view(), new_child);
+  return make_output(out_cols.back()->view(), new_child, null_mask);
 }
 
 /**
@@ -474,7 +494,7 @@ auto compute_ranks(column_view const& input,
                             column_null_order,
                             false /*percentage*/,
                             stream,
-                            mr.get_output_mr());
+                            mr);
 }
 
 /**
@@ -871,8 +891,10 @@ two_table_comparator::two_table_comparator(table_view const& left,
                                            table_view const& right,
                                            cuda::stream_ref stream,
                                            rmm::device_async_resource_ref temp_mr)
-  : d_left_table{preprocessed_table::create(left, stream, temp_mr)},
-    d_right_table{preprocessed_table::create(right, stream, temp_mr)}
+  : d_left_table{preprocessed_table::create(
+      left, stream, cudf::memory_resources{temp_mr, temp_mr})},
+    d_right_table{
+      preprocessed_table::create(right, stream, cudf::memory_resources{temp_mr, temp_mr})}
 {
   check_shape_compatibility(left, right);
 }

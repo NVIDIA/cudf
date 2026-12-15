@@ -9,7 +9,7 @@ import operator
 import os
 import urllib
 from io import BufferedWriter, BytesIO, IOBase, TextIOWrapper
-from threading import Thread
+from threading import Lock, Thread
 from typing import TYPE_CHECKING, Any
 
 # import fsspec locally for performance
@@ -2276,12 +2276,15 @@ def _fsspec_data_transfer(
     return buf.tobytes()
 
 
-def _assign_block(fs, path_or_fob, local_buffer, offset, nbytes):
+def _assign_block(fs, path_or_fob, local_buffer, offset, nbytes, lock=None):
     if fs is None:
-        # We have an open fsspec file object
-        path_or_fob.seek(offset)
+        # We have an open fsspec file object. Its position is shared by
+        # every thread, so the seek and read must not interleave.
+        with lock or Lock():
+            path_or_fob.seek(offset)
+            data = path_or_fob.read(nbytes)
         local_buffer[offset : offset + nbytes] = np.frombuffer(
-            path_or_fob.read(nbytes),
+            data,
             dtype="b",
         )
     else:
@@ -2302,18 +2305,19 @@ def _read_byte_ranges(
 ):
     # Simple utility to copy remote byte ranges
     # into a local buffer for IO in libcudf
+    lock = Lock()
     workers = []
     for offset, nbytes in ranges:
         if len(ranges) > 1:
             workers.append(
                 Thread(
                     target=_assign_block,
-                    args=(fs, path_or_fob, local_buffer, offset, nbytes),
+                    args=(fs, path_or_fob, local_buffer, offset, nbytes, lock),
                 )
             )
             workers[-1].start()
         else:
-            _assign_block(fs, path_or_fob, local_buffer, offset, nbytes)
+            _assign_block(fs, path_or_fob, local_buffer, offset, nbytes, lock)
 
     for worker in workers:
         worker.join()

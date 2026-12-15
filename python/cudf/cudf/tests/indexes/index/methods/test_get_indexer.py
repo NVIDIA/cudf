@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import pandas as pd
@@ -37,6 +37,12 @@ def test_get_indexer_single_unique_numeric(data, method):
         with cudf.option_context("mode.pandas_compatible", True):
             got = gi.get_indexer(key, method=method)
         assert_eq(expected, got, check_dtype=True)
+
+
+def test_get_indexer_large_integer_categories():
+    index = cudf.Index([float(2**53), 0.5])
+    target = cudf.CategoricalIndex([2**53 + 1, 2**53])
+    assert index.get_indexer(target).tolist() == [-1, 0]
 
 
 @pytest.mark.parametrize(

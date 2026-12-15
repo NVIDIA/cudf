@@ -39,7 +39,19 @@ def test_pipe_unbound_join(monkeypatch):
     assert_eq(result._fsproxy_fast, expected)
 
 
-def _join_with_warnings(module, kwargs, pipe=False):
+@pytest.mark.skipif(not PANDAS_GE_31, reason="legacy join suffix warnings")
+def test_pipe_join_warning_as_error(monkeypatch):
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    for module in (pd, xpd):
+        left = module.DataFrame({"a": [1]})
+        right = module.DataFrame({"b": [2]})
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", pd.errors.Pandas4Warning)
+            with pytest.raises(pd.errors.Pandas4Warning, match="lsuffix"):
+                left.pipe(module.DataFrame.join, right, lsuffix="_left")
+
+
+def _join_with_warnings(module, kwargs, call="direct"):
     left = module.DataFrame({"key": [0, 1], "a": [1.0, 2.0]})
     right_name = "b" if kwargs.get("other_list") else "a"
     right = module.DataFrame({right_name: [3.0, 4.0]})
@@ -52,7 +64,9 @@ def _join_with_warnings(module, kwargs, pipe=False):
         other = right
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        if pipe:
+        if call == "lambda":
+            result = left.pipe(lambda frame: frame.join(other, **kwargs))
+        elif call == "pipe":
             result = left.pipe(module.DataFrame.join, other, **kwargs)
         else:
             result = left.join(other, **kwargs)
@@ -70,11 +84,11 @@ def _join_with_warnings(module, kwargs, pipe=False):
         {"other_list": True, "lsuffix": ""},
     ],
 )
-@pytest.mark.parametrize("pipe", [False, True])
-def test_join_legacy_warning_count_including_cpu_fallback(kwargs, pipe):
+@pytest.mark.parametrize("call", ["direct", "pipe", "lambda"])
+def test_join_legacy_warning_count_including_cpu_fallback(kwargs, call):
     with disable_module_accelerator():
-        expected, expected_warnings = _join_with_warnings(pd, kwargs, pipe)
-    actual, actual_warnings = _join_with_warnings(xpd, kwargs, pipe)
+        expected, expected_warnings = _join_with_warnings(pd, kwargs, call)
+    actual, actual_warnings = _join_with_warnings(xpd, kwargs, call)
     assert_eq(actual._fsproxy_slow, expected)
     assert actual_warnings == expected_warnings
     assert len(actual_warnings) == int(PANDAS_GE_31)

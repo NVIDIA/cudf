@@ -160,3 +160,16 @@ def test_fractional_key_does_not_round_large_integer_category(monkeypatch):
     right = xpd.DataFrame({"key": [float(2**53), 0.5], "group": 0})
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     assert left.merge(right, left_index=True, right_on=keys).empty
+
+
+def test_left_merge_sorts_integer_categories_by_value(monkeypatch):
+    left = pd.DataFrame(
+        {"key": pd.Categorical([2, 1], categories=[2**53 + 1, 2, 1])}
+    )
+    right = pd.DataFrame({"key": [1.0, 2.0, 0.5]})
+    expected = left.merge(right, on="key", how="left", sort=True)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    actual = xpd.DataFrame(left).merge(
+        xpd.DataFrame(right), on="key", how="left", sort=True
+    )
+    assert_eq(expected, actual._fsproxy_slow)

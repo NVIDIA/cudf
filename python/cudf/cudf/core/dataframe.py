@@ -99,7 +99,6 @@ from cudf.core.indexed_frame import (
     doc_reset_index_template,
 )
 from cudf.core.join import Merge, MergeSemi
-from cudf.core.join._join_helpers import _coerce_to_tuple
 from cudf.core.missing import NA
 from cudf.core.mixins import GetAttrGetItemMixin
 from cudf.core.multiindex import MultiIndex
@@ -5128,61 +5127,18 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if validate is not None:
             raise NotImplementedError("validate is currently not supported.")
 
-        lhs, rhs = self, right
-        merge_cls = Merge
-        is_right_join = how == "right"
         if isinstance(suffixes, (Index, Series)):
-            suffixes = suffixes.to_arrow().to_pylist()
+            # Preserve the distinction between a nullable pd.NA and None.
+            suffixes = suffixes.to_pandas()
         if is_list_like(suffixes) or isinstance(
             suffixes, (pd.Index, pd.Series)
         ):
             suffixes = tuple(suffixes)
-            # pandas only unpacks the pair when columns overlap.
-            if (
-                len(suffixes) != 2
-                and isinstance(right, (DataFrame, Series))
-                and set(self._data).isdisjoint(right._data)
-            ):
-                suffixes = ("", "")
-            elif is_right_join:
-                suffixes = suffixes[::-1]
-        if is_right_join:
-            # Merge doesn't support right, so just swap.
-            # Capture original key params before swap so we can restore
-            # the expected column order (self columns first) after the merge.
-            orig_on = on
-            orig_left_on = left_on
-            orig_right_on = right_on
-            orig_left_index = left_index
-            orig_right_index = right_index
-            how = "left"
-            lhs, rhs = right, self
-            left_on, right_on = right_on, left_on
-            left_index, right_index = right_index, left_index
-            if (
-                orig_on is None
-                and orig_left_on is None
-                and orig_right_on is None
-                and not orig_left_index
-                and not orig_right_index
-            ):
-                # Merge infers the common key columns from its (post-swap)
-                # left frame, but pandas keys an inferred merge by the
-                # *original* left frame's column order regardless of ``how``.
-                # Pass the keys explicitly to preserve that order (it decides
-                # both the key column order and the sort priority).
-                right_names = set(right._column_names)
-                inferred_on = [
-                    name for name in self._column_names if name in right_names
-                ]
-                if inferred_on:
-                    on = inferred_on
-        elif how in {"leftsemi", "leftanti"}:
-            merge_cls = MergeSemi
 
-        result = merge_cls(
-            lhs,
-            rhs,
+        merge_cls = MergeSemi if how in {"leftsemi", "leftanti"} else Merge
+        merge = merge_cls(
+            self,
+            right,
             on=on,
             left_on=left_on,
             right_on=right_on,
@@ -5192,66 +5148,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             sort=sort,
             indicator=indicator,
             suffixes=suffixes,
-        ).perform_merge()
+        )
+        result = merge.perform_merge()
 
-        if is_right_join:
-            # The swapped left join puts the original right columns first.
-            N_r = right._num_columns
-            n_result = result._num_columns
-            if on is not None:
-                # Includes the common columns inferred before the swap.
-                shared = {
-                    key: pos for pos, key in enumerate(_coerce_to_tuple(on))
-                }
-            elif orig_left_on is not None and orig_right_on is not None:
-                pairs = zip(
-                    _coerce_to_tuple(orig_left_on),
-                    _coerce_to_tuple(orig_right_on),
-                    strict=True,
-                )
-                shared = {
-                    lk: pos for pos, (lk, rk) in enumerate(pairs) if lk == rk
-                }
-            else:
-                shared = {}
-
-            if shared and all(name in right._data for name in shared):
-                # Restore the original left columns, then the remaining right
-                # columns. Integer positions work even with suffixed labels.
-                right_pos = {
-                    name: i for i, name in enumerate(right._column_names)
-                }
-                left_pos = iter(range(N_r, n_result))
-                order = [
-                    right_pos[name] if name in shared else next(left_pos)
-                    for name in self._column_names
-                ]
-                order.extend(
-                    i for name, i in right_pos.items() if name not in shared
-                )
-                # A named left index level goes at its key position.
-                for name, pos in shared.items():
-                    if name not in self._data:
-                        order.insert(pos, right_pos[name])
-                result = result.iloc[:, order]
-            else:
-                k = len(shared)
-                if k < N_r < n_result:
-                    order = (
-                        list(range(k))
-                        + list(range(N_r, n_result))
-                        + list(range(k, N_r))
-                    )
-                    result = result.iloc[:, order]
-
-        if how != "cross":
-            orig_how = "right" if is_right_join else how
-            if is_right_join:
-                key_on, key_lon, key_ron = orig_on, orig_left_on, orig_right_on
-                key_li, key_ri = orig_left_index, orig_right_index
-            else:
-                key_on, key_lon, key_ron = on, left_on, right_on
-                key_li, key_ri = left_index, right_index
+        if how != "cross" and not left_index and not right_index:
 
             def _restore_key_dtype(name, target, right_dtype):
                 # Restore a result key column to ``target`` to match pandas.
@@ -5275,75 +5175,47 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     return
                 result[name] = result[name].astype(target)
 
-            def _keep_left_dtype(target, right_dtype):
-                if (
-                    PANDAS_GE_31
-                    and isinstance(target, np.dtype)
-                    and isinstance(right_dtype, np.dtype)
-                    and target.kind == right_dtype.kind == "M"
-                ):
-                    # pandas 3.1 keeps the common timestamp resolution.
-                    return False
-                # pandas presents a shared-name key with the LEFT dtype when an
-                # extension dtype is involved (all joins) or for inner/left
-                # joins; right/outer numpy keys take the common type.
-                one_extension = (not isinstance(target, np.dtype)) or (
-                    right_dtype is not None
-                    and not isinstance(right_dtype, np.dtype)
-                )
-                return one_extension or orig_how in {
-                    "inner",
-                    "left",
-                    "leftsemi",
-                    "leftanti",
-                }
-
-            if not key_li and not key_ri:
-                if key_lon is not None and key_ron is not None:
-                    lon = [key_lon] if is_scalar(key_lon) else list(key_lon)
-                    ron = [key_ron] if is_scalar(key_ron) else list(key_ron)
-                    for lk, rk in zip(lon, ron, strict=True):
-                        if lk == rk:
-                            if lk in self._data:
-                                target = self._data[lk].dtype
-                                rd = (
-                                    right._data[lk].dtype
-                                    if lk in right._data
-                                    else None
-                                )
-                                if _keep_left_dtype(target, rd):
-                                    _restore_key_dtype(lk, target, rd)
-                        else:
-                            # Differently-named keys both survive, each with
-                            # its own operand's dtype.
-                            if lk in self._data:
-                                _restore_key_dtype(
-                                    lk, self._data[lk].dtype, None
-                                )
-                            if rk in right._data:
-                                _restore_key_dtype(
-                                    rk, right._data[rk].dtype, None
-                                )
-                else:
-                    if key_on is not None:
-                        key_names = (
-                            [key_on] if is_scalar(key_on) else list(key_on)
+            for lkey, rkey, _ in merge._key_pairs():
+                if how == "right":
+                    lkey, rkey = rkey, lkey
+                lk, rk = lkey.name, rkey.name
+                if lk != rk:
+                    # Differently named keys can each overlap a payload.
+                    if lk in self._data:
+                        _restore_key_dtype(
+                            merge._output_name(lk, left=how != "right"),
+                            self._data[lk].dtype,
+                            None,
                         )
-                    else:
-                        key_names = list(
-                            set(self._column_names) & set(right._column_names)
+                    if (
+                        how not in {"leftsemi", "leftanti"}
+                        and rk in right._data
+                    ):
+                        _restore_key_dtype(
+                            merge._output_name(rk, left=how == "right"),
+                            right._data[rk].dtype,
+                            None,
                         )
-                    for name in key_names:
-                        if name not in self._data:
-                            continue
-                        target = self._data[name].dtype
-                        rd = (
-                            right._data[name].dtype
-                            if name in right._data
-                            else None
+                elif lk in self._data:
+                    target = self._data[lk].dtype
+                    rd = right._data[rk].dtype if rk in right._data else None
+                    if (
+                        isinstance(target, np.dtype)
+                        and isinstance(rd, np.dtype)
+                        and target.kind == rd.kind == "M"
+                        and target != rd
+                        and how not in {"leftsemi", "leftanti"}
+                    ):
+                        target = merge._datetime_key_dtype(
+                            target, rd, len(result)
                         )
-                        if _keep_left_dtype(target, rd):
-                            _restore_key_dtype(name, target, rd)
+                    elif (
+                        how in {"right", "outer"}
+                        and isinstance(target, np.dtype)
+                        and (rd is None or isinstance(rd, np.dtype))
+                    ):
+                        continue
+                    _restore_key_dtype(lk, target, rd)
 
         return result
 

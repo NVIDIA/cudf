@@ -40,6 +40,7 @@ from pandas.tseries.holiday import (
 import cudf
 from cudf.api.extensions import no_default
 from cudf.core._compat import PANDAS_GE_31
+from cudf.core.common import pipe
 from cudf.core.dataframe import (
     _resolve_join_suffixes,
     _warn_legacy_join_suffixes,
@@ -308,9 +309,17 @@ def _ExcelWriter__init__(self, *args, **kwargs):
     pass
 
 
+class _DataFramePipe(_MethodProxy):
+    def __call__(self, frame, /, *args, **kwargs):
+        if not is_proxy_object(frame):
+            return super().__call__(frame, *args, **kwargs)
+        # Pass a shallow copy like pandas, keeping it proxied so fallback
+        # retries only the failing operation and never the whole callback.
+        return pipe(frame.copy(deep=False), *args, **kwargs)
+
+
 def _DataFrame_join(
     join,
-    callback,
     /,
     self,
     other,
@@ -324,11 +333,8 @@ def _DataFrame_join(
     suffixes=no_default,
 ):
     suffixes = _resolve_join_suffixes(lsuffix, rsuffix, suffixes)
-    # Direct calls warn before dispatch. For an unbound callback, only the
-    # successful backend should warn, since pipe can retry the call on CPU.
-    if not callback:
-        _warn_legacy_join_suffixes(lsuffix, rsuffix)
-    result = join(
+    _warn_legacy_join_suffixes(lsuffix, rsuffix)
+    return join(
         self,
         other,
         on=on,
@@ -337,17 +343,11 @@ def _DataFrame_join(
         validate=validate,
         suffixes=suffixes,
     )
-    if callback:
-        _warn_legacy_join_suffixes(lsuffix, rsuffix)
-    return result
 
 
 class _DataFrameJoin(_MethodProxy):
-    def __init__(self, fast, slow):
-        super().__init__(functools.partial(_DataFrame_join, fast, True), slow)
-
-    def __call__(self, *args, **kwargs):
-        return _DataFrame_join(super().__call__, False, *args, **kwargs)
+    def __call__(self, /, *args, **kwargs):
+        return _DataFrame_join(super().__call__, *args, **kwargs)
 
 
 def _groupby_fast_rejection(*args, **kwargs):
@@ -364,6 +364,7 @@ DataFrame = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=cudf.from_pandas,
     additional_attributes={
+        "pipe": _FastSlowAttribute("pipe", method_proxy=_DataFramePipe),
         "join": _FastSlowAttribute(
             "join", method_proxy=_DataFrameJoin if PANDAS_GE_31 else None
         ),
@@ -548,7 +549,7 @@ def Index__setattr__(self, name, value):
 
 
 class _IndexRename(_MethodProxy):
-    def __call__(self, index, name, inplace=False):
+    def __call__(self, index, name, *, inplace=False):
         # A slow Index can be shared with a Categorical or another pandas owner.
         # Mutating a GPU copy would leave that original owner's name unchanged.
         if inplace and is_proxy_object(index):

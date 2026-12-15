@@ -91,6 +91,17 @@ def test_categories_from_named_series_can_rename_inplace():
     )
 
 
+def test_index_rename_requires_keyword_inplace(monkeypatch):
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "0")
+    for module in (pd, xpd):
+        index = module.Index([1, "a"], name="before")
+        with monkeypatch.context() as context:
+            context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+            with pytest.raises(TypeError, match="positional"):
+                index.rename("after", True)
+        assert index.name == "before"
+
+
 def test_strict_rename_preserves_shared_owner(monkeypatch):
     cat = xpd.Categorical.from_codes([0, 1], categories=_index("base"))
     index = cat.categories

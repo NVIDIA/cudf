@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.dtypes import CategoricalDtype, Decimal64Dtype, Decimal128Dtype
 from cudf.testing import assert_eq
 from cudf.testing._utils import (
@@ -27,23 +28,27 @@ PANDAS_MERGE_HOWS_WITH_CROSS = (*PANDAS_MERGE_HOWS, "cross")
     [("s", "ns"), ("us", "ns"), ("ns", "us"), ("ms", "s")],
 )
 @pytest.mark.parametrize("shared_name", [False, True])
+@pytest.mark.parametrize("offset", [0, 1, 2, None])
 def test_merge_datetime_key_resolution(
-    how, left_unit, right_unit, shared_name
+    how, left_unit, right_unit, shared_name, offset
 ):
     left_key = "t" if shared_name else "left"
     right_key = "t" if shared_name else "right"
+    dates = pd.date_range("2023-05-12", periods=4)
+    if offset is None:
+        left_dates = right_dates = [dates[0], pd.NaT]
+    else:
+        left_dates, right_dates = dates[:2], dates[offset : offset + 2]
     left = pd.DataFrame(
         {
-            left_key: pd.array(
-                ["2023-05-12", "2023-05-13"], dtype=f"datetime64[{left_unit}]"
-            ),
+            left_key: pd.array(left_dates, dtype=f"datetime64[{left_unit}]"),
             "a": [1.0, 2.0],
         }
     )
     right = pd.DataFrame(
         {
             right_key: pd.array(
-                ["2023-05-13", "2023-05-14"], dtype=f"datetime64[{right_unit}]"
+                right_dates, dtype=f"datetime64[{right_unit}]"
             ),
             "b": [3.0, 4.0],
         }
@@ -1715,12 +1720,101 @@ def test_left_merge_empty_right_preserves_key_dtype():
 
 @pytest.mark.parametrize("how", ["leftsemi", "leftanti"])
 @pytest.mark.parametrize("right_key", ["k", "other"])
-def test_sorted_semi_anti_merge_column_keys(how, right_key):
-    left = cudf.DataFrame({"k": [2, 1]}, index=[20, 10])
-    keys = [1, 2] if how == "leftsemi" else []
-    right = cudf.DataFrame({right_key: cudf.Series(keys, dtype="int64")})
+@pytest.mark.parametrize(
+    "ldtype, rdtype", [("int64", "int64"), ("datetime64[s]", "datetime64[ns]")]
+)
+def test_sorted_semi_anti_merge_column_keys(how, right_key, ldtype, rdtype):
+    keys = np.array([1, 2], dtype=ldtype)
+    left = cudf.DataFrame({"k": keys[::-1]}, index=[20, 10])
+    right_keys = keys if how == "leftsemi" else keys[:0]
+    right = cudf.DataFrame({right_key: right_keys.astype(rdtype)})
     result = left.merge(
         right, left_on="k", right_on=right_key, how=how, sort=True
     )
     assert isinstance(result.index, cudf.RangeIndex)
-    assert_eq(result, cudf.DataFrame({"k": [1, 2]}))
+    assert_eq(result, cudf.DataFrame({"k": keys}))
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{}, {"on": "k"}, {"left_on": "k", "right_on": "k"}]
+)
+def test_merge_unused_suffixes(kwargs):
+    left = cudf.DataFrame({"k": [1], "a": [2]})
+    right = cudf.DataFrame({"k": [1], "b": [3]})
+    assert_eq(
+        left.merge(right, suffixes=(), **kwargs),
+        left.to_pandas().merge(right.to_pandas(), suffixes=(), **kwargs),
+    )
+    with pytest.raises(ValueError, match="unpack"):
+        left.merge(left, on="k", suffixes=())
+
+
+def test_merge_missing_suffix():
+    frame = cudf.DataFrame({"x": [1]})
+    suffixes = cudf.Index([pd.NA, "_r"], dtype="string[pyarrow]")
+    with pytest.raises(TypeError, match="boolean value of NA is ambiguous"):
+        frame.merge(
+            frame, left_index=True, right_index=True, suffixes=suffixes
+        )
+
+
+@pytest.mark.parametrize("how", ["inner", "right"])
+@pytest.mark.parametrize("suffixes", [(None, "_r"), ("_l", "_r")])
+def test_merge_suffixed_key_dtype(how, suffixes):
+    left = pd.DataFrame({"k": [1, 2], "r": [1 + 2**-40, None]})
+    right = pd.DataFrame({"r": np.array([1, 2], dtype="float32")})
+    kwargs = dict(
+        left_on="k", right_on="r", suffixes=suffixes, how=how, sort=True
+    )
+    result = cudf.from_pandas(left).merge(cudf.from_pandas(right), **kwargs)
+    pd.testing.assert_frame_equal(
+        result.to_pandas(), left.merge(right, **kwargs), check_exact=True
+    )
+
+
+@pytest.mark.parametrize("key", [0, ""])
+def test_merge_right_scalar_key(key):
+    left = pd.DataFrame({key: [1], "v": [2]})
+    right = pd.DataFrame({key: [1], "v": [3]})
+    assert_eq(
+        cudf.from_pandas(left).merge(
+            cudf.from_pandas(right), how="right", on=key
+        ),
+        left.merge(right, how="right", on=key),
+    )
+
+
+@pytest.mark.parametrize("how", ["inner", "right"])
+@pytest.mark.parametrize("repeated", [False, True])
+@pytest.mark.parametrize("payload", [False, True])
+def test_merge_named_index_key_order(how, repeated, payload):
+    columns = pd.DataFrame({"payload": [1], "k": [7]})
+    indexed = pd.DataFrame(
+        {"r": [2]} if payload else {}, index=pd.Index([7], name="k")
+    )
+    left, right = (columns, indexed) if how == "right" else (indexed, columns)
+    kwargs = {"on": ["k", "k"] if repeated else "k", "how": how}
+    assert_eq(
+        cudf.from_pandas(left).merge(cudf.from_pandas(right), **kwargs),
+        left.merge(right, **kwargs),
+    )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 matches missing MultiIndex keys"
+)
+@pytest.mark.parametrize("how", ["left", "outer"])
+def test_merge_present_null_key(how):
+    keys = ["k", "g"]
+    left = cudf.DataFrame({"k": cudf.Series([None, 1.0]), "g": [0, 1]})
+    right = cudf.DataFrame(
+        {"k": [np.nan, 1.0, 2.0], "g": [0, 1, 2], "v": [3, 4, 5]},
+        nan_as_null=False,
+    ).set_index(keys)
+    result = left.merge(
+        right, left_on=keys, right_index=True, how=how, sort=True
+    )
+    assert result["k"].to_arrow().to_pylist() == (
+        [1.0, None] if how == "left" else [1.0, 2.0, None]
+    )
+    assert result["v"].to_arrow().to_pylist()[-1] == 3

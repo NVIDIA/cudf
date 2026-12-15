@@ -212,3 +212,51 @@ def test_large_integer_category_and_fractional_key(large, how):
             check_categorical=False,
             check_exact=True,
         )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 matches missing MultiIndex merge keys"
+)
+@pytest.mark.parametrize("index_side", ["left", "right"])
+@pytest.mark.parametrize("fractional", [False, True])
+def test_merge_nullable_integer_categorical_level(index_side, fractional):
+    keys = ["key", "group"]
+    level = pd.CategoricalIndex([None, 1], categories=[2**53 + 1, 1])
+    index = pd.MultiIndex.from_arrays([level, [0, 0]], names=keys)
+    indexed = pd.DataFrame({"value": [1, 2]}, index=index)
+    data = pd.DataFrame(
+        {"key": [np.nan, 1.0] + ([0.5] if fractional else []), "group": 0}
+    )
+
+    def merge(indexed, data):
+        if index_side == "left":
+            return indexed.merge(
+                data, left_index=True, right_on=keys, how="left"
+            )
+        return data.merge(indexed, left_on=keys, right_index=True)
+
+    expected = merge(indexed, data)
+    actual = merge(
+        cudf.from_pandas(indexed), cudf.DataFrame(data, nan_as_null=False)
+    )
+    assert_eq(expected, actual, check_dtype=False, check_like=True)
+    assert actual._data["key"].null_count == 0
+    assert actual._data["key"].nan_count == 1
+
+
+@pytest.mark.parametrize(
+    "dtype, expected_dtype",
+    [
+        ("float64", "int64"),
+        ("Float64", "Int64"),
+        ("float64[pyarrow]", "int64[pyarrow]"),
+    ],
+)
+def test_outer_merge_integer_category_and_integral_float(
+    dtype, expected_dtype
+):
+    left = cudf.DataFrame({"key": pd.Categorical([2**53 + 1])})
+    right = cudf.DataFrame({"key": pd.Series([float(2**53)], dtype=dtype)})
+    result = left.merge(right, on="key", how="outer", sort=True)
+    assert result["key"].dtype == expected_dtype
+    assert result["key"].to_arrow().to_pylist() == [2**53, 2**53 + 1]

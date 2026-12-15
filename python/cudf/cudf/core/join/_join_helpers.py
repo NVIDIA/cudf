@@ -69,6 +69,15 @@ class _IndexIndexer(_Indexer):
             obj.index._data.set_by_label(self.name, value)
 
 
+def _integer_float_rounding_mask(values: ColumnBase) -> ColumnBase:
+    if values.null_count:
+        values = values.fillna(0)
+    floats = values.astype(np.dtype("float64"))
+    # The largest integer rounds up, then saturates on conversion back.
+    upper_bound = 2.0 ** (63 if values.dtype.kind == "i" else 64)
+    return (floats.astype(values.dtype) != values) | (floats >= upper_bound)
+
+
 def _categorical_precision_keys(
     lcol: ColumnBase, rcol: ColumnBase
 ) -> tuple[ColumnBase, ColumnBase] | None:
@@ -84,10 +93,7 @@ def _categorical_precision_keys(
     if values.dtype.kind not in "iu" or values.dtype.itemsize < 8:
         return None
 
-    floats = values.astype(np.dtype("float64"))
-    # The largest integer rounds up, then saturates on conversion back.
-    upper_bound = 2.0 ** (63 if values.dtype.kind == "i" else 64)
-    rounded = (floats.astype(values.dtype) != values) | (floats >= upper_bound)
+    rounded = _integer_float_rounding_mask(values)
     if not rounded.any():
         return None
 
@@ -110,30 +116,36 @@ def _match_join_keys(
     ltype = lcol.dtype
     rtype = rcol.dtype
 
-    # if either side is categorical, different logic
     left_is_categorical = isinstance(ltype, CategoricalDtype)
     right_is_categorical = isinstance(rtype, CategoricalDtype)
     if left_is_categorical and right_is_categorical:
         return _match_categorical_dtypes_both(lcol, rcol, how)  # type: ignore[arg-type]
     elif left_is_categorical or right_is_categorical:
-        if left_is_categorical:
-            categories, other = ltype.categories.dtype, rcol  # type: ignore[union-attr]
-        else:
-            categories, other = rtype.categories.dtype, lcol  # type: ignore[union-attr]
-        # Compare both numeric domains without truncating fractional keys to
-        # integer categories. Semi/anti joins must also avoid spurious nulls.
-        if (left_is_categorical and how in {"leftsemi", "leftanti"}) or (
-            categories.kind in "iu"
-            and other.dtype.kind == "f"
-            and (
-                not isinstance(other.dtype, np.dtype)
-                or not other.can_cast_safely(categories)
+        cat, other = (lcol, rcol) if left_is_categorical else (rcol, lcol)
+        assert isinstance(cat, CategoricalColumn)
+        categories = cat.categories.dtype
+
+        # Avoid truncating fractional keys or introducing spurious nulls
+        # in semi/anti joins. Integral floats can use the exact integer type.
+        promote = left_is_categorical and how in {"leftsemi", "leftanti"}
+        if categories.kind in "iu" and other.dtype.kind == "f":
+            # Arrow dtypes do not support the modulo in can_cast_safely.
+            floats = other.astype(
+                getattr(other.dtype, "numpy_dtype", other.dtype)
             )
-        ):
+            with floats.access(mode="read", scope="internal"):
+                promote = not (
+                    floats.is_all_null or floats.can_cast_safely(categories)
+                )
+        if promote:
             common_type = find_common_type((categories, other.dtype))
         else:
             common_type = get_dtype_of_same_kind(other.dtype, categories)
-        return lcol.astype(common_type), rcol.astype(common_type)
+
+        # Decode first to retain the mask on nullable integer categories.
+        decoded = cat._get_decategorized_column().astype(common_type)
+        other = other.astype(common_type)
+        return (decoded, other) if left_is_categorical else (other, decoded)
 
     if is_dtype_equal(ltype, rtype):
         return lcol, rcol
@@ -164,7 +176,9 @@ def _match_join_keys(
     elif (ltype.kind == "M" and rtype.kind == "M") or (
         ltype.kind == "m" and rtype.kind == "m"
     ):
+        # Compare at the finer resolution without filling NaT with an integer.
         common_type = max(ltype, rtype)
+        return lcol.astype(common_type), rcol.astype(common_type)
     elif ltype.kind in "mM" and not rcol.fillna(0).can_cast_safely(ltype):
         raise TypeError(
             f"Cannot join between {ltype} and {rtype}, please type-cast both "

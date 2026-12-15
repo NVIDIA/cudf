@@ -25,6 +25,7 @@ from cudf.core.join._join_helpers import (
     _coerce_to_tuple,
     _ColumnIndexer,
     _IndexIndexer,
+    _integer_float_rounding_mask,
     _match_join_keys,
 )
 from cudf.options import get_option
@@ -112,7 +113,7 @@ class Merge:
             are to be used as join keys in order.
         how : string
             The type of join. Possible values are
-            'inner', 'outer', 'left', 'leftsemi' and 'leftanti'
+            'inner', 'outer', 'left', 'right', 'leftsemi' and 'leftanti'
         sort : bool
             Boolean flag indicating if the output Frame is to be
             sorted on the output's join keys, in left to right order.
@@ -120,6 +121,13 @@ class Merge:
             Left and right suffixes specified together, unpacked into lsuffix
             and rsuffix.
         """
+        # A scalar label such as 0 or "" still specifies a join key.
+        on = _coerce_to_tuple(on) if on is not None else ()
+        left_on = _coerce_to_tuple(left_on) if left_on is not None else ()
+        right_on = _coerce_to_tuple(right_on) if right_on is not None else ()
+        self._right_join = how == "right"
+        if self._right_join:
+            how = "left"
         self._validate_merge_params(
             lhs,
             rhs,
@@ -132,6 +140,12 @@ class Merge:
             suffixes=suffixes,
         )
 
+        # Execute a right join as a left join with swapped operands.
+        if self._right_join:
+            lhs, rhs = rhs, lhs
+            left_on, right_on = right_on, left_on
+            left_index, right_index = right_index, left_index
+
         self.lhs = lhs.copy(deep=False)
         self.rhs = rhs.copy(deep=False)
         self.how = how
@@ -139,6 +153,7 @@ class Merge:
         # each side; computed in ``perform_merge``. Only nulls *introduced*
         # by the join trigger pandas' int -> float64 upcast (a column may
         # already hold cudf-native nulls before the merge).
+        self._left_all_unmatched = self._right_all_unmatched = False
         self._left_unmatched = False
         self._right_unmatched = False
         # If the user requests that the result is sorted or we're in
@@ -179,7 +194,6 @@ class Merge:
             "left",
             "right",
         }
-        self.lsuffix, self.rsuffix = suffixes
 
         # Record whether the caller passed the ``left_index``/``right_index``
         # boolean flags. This is distinct from ``_using_{left,right}_index``
@@ -202,34 +216,22 @@ class Merge:
         # don't have any other args, so we can apply it directly to left_on and
         # right_on.
         self._using_left_index = bool(left_index)
-        left_on = (
-            lhs.index._column_names
-            if left_index
-            else left_on
-            if left_on
-            else on
-        )
+        left_on = lhs.index._column_names if left_index else left_on or on
         self._using_right_index = bool(right_index)
-        right_on = (
-            rhs.index._column_names
-            if right_index
-            else right_on
-            if right_on
-            else on
-        )
+        right_on = rhs.index._column_names if right_index else right_on or on
 
         if left_on or right_on:
             self._left_keys = [
                 _ColumnIndexer(name=on)
                 if not self._using_left_index and on in lhs._data
                 else _IndexIndexer(name=on)
-                for on in (_coerce_to_tuple(left_on) if left_on else [])
+                for on in left_on
             ]
             self._right_keys = [
                 _ColumnIndexer(name=on)
                 if not self._using_right_index and on in rhs._data
                 else _IndexIndexer(name=on)
-                for on in (_coerce_to_tuple(right_on) if right_on else [])
+                for on in right_on
             ]
             if len(self._left_keys) != len(self._right_keys):
                 raise ValueError(
@@ -249,12 +251,14 @@ class Merge:
             # order -- and hence the sorted output of an outer merge --
             # vary with the process hash seed). A cross join has no keys:
             # same-named columns are kept from both sides and suffixed.
-            right_names = set(rhs._column_names)
+            first, second = (rhs, lhs) if self._right_join else (lhs, rhs)
             on_names = (
                 []
                 if how == "cross"
                 else [
-                    name for name in lhs._column_names if name in right_names
+                    name
+                    for name in first._column_names
+                    if name in second._data
                 ]
             )
             self._left_keys = [_ColumnIndexer(name=on) for on in on_names]
@@ -262,21 +266,72 @@ class Merge:
             self._using_left_index = False
             self._using_right_index = False
 
-        self._key_columns_with_same_name = (
-            set(_coerce_to_tuple(on))
-            if on
-            else {
-                lkey.name
-                for lkey, rkey in zip(
-                    self._left_keys, self._right_keys, strict=True
+        self._key_columns_with_same_name = {
+            lk.name
+            for lk, rk in zip(self._left_keys, self._right_keys, strict=True)
+            if not (left_index or right_index) and lk.name == rk.name
+        }
+
+        # Duplicate key columns are removed before validating suffixes.
+        self._cols_to_suffix = (
+            set(lhs._data) & set(rhs._data)
+        ) - self._key_columns_with_same_name
+        self.lsuffix = self.rsuffix = None
+        if self._cols_to_suffix:
+            self.lsuffix, self.rsuffix = suffixes
+            if not (self.lsuffix or self.rsuffix):
+                raise ValueError(
+                    "there are overlapping columns but "
+                    "lsuffix and rsuffix are not defined"
                 )
-                if lkey.name == rkey.name
-                and not (
-                    isinstance(lkey, _IndexIndexer)
-                    or isinstance(rkey, _IndexIndexer)
+            if self._right_join:
+                self.lsuffix, self.rsuffix = self.rsuffix, self.lsuffix
+
+    def _output_name(self, name, *, left):
+        if name not in self._cols_to_suffix or self.how in {
+            "leftsemi",
+            "leftanti",
+        }:
+            return name
+        suffix = self.lsuffix if left else self.rsuffix
+        return name if suffix is None else f"{name}{suffix}"
+
+    def _datetime_key_dtype(self, left, right, size):
+        # pandas 3.1 reconciles units only when the join reindexed a
+        # side. A key supplied entirely by one side keeps that side's unit.
+        if not PANDAS_GE_31:
+            unmatched = (
+                self._right_unmatched
+                if self._right_join
+                else self._left_unmatched
+            )
+            if not unmatched:
+                return left
+        elif not size:
+            if (
+                not len(self.lhs)
+                and not len(self.rhs)
+                and (self.how == "outer" or self._right_join and self.sort)
+            ):
+                return left
+            return right
+        elif size == len(self.lhs) == len(self.rhs):
+            keys = [lk.get(self.lhs) for lk in self._left_keys]
+            if all(
+                col.equals(rk.get(self.rhs))
+                for col, rk in zip(keys, self._right_keys, strict=True)
+            ) and (
+                not (self.sort or self.how == "outer")
+                or sorting.is_sorted(
+                    keys, [True] * len(keys), ["first"] * len(keys)
                 )
-            }
-        )
+            ):
+                return left
+        if self._right_all_unmatched:
+            return right if self._right_join else left
+        if self._left_all_unmatched:
+            return left if self._right_join else right
+        return max(left, right)
 
     def _gather_maps(self, left_cols, right_cols):
         # Produce gather maps for the join, optionally reordering to
@@ -343,8 +398,10 @@ class Merge:
     def perform_merge(self) -> DataFrame:
         left_join_cols = []
         right_join_cols = []
+        keep_rows = self._mixed_multiindex
 
         for left_key, right_key, matches_missing in self._key_pairs():
+            keep_rows |= matches_missing
             lcol = left_key.get(self.lhs)
             rcol = right_key.get(self.rhs)
             if len(lcol) and len(rcol):
@@ -391,12 +448,15 @@ class Merge:
                 if extra is not None:
                     left_join_cols.append(extra[0])
                     right_join_cols.append(extra[1])
-                    if isinstance(lcol, CategoricalColumn) and self.how in {
-                        "left",
-                        "leftsemi",
-                        "leftanti",
-                    }:
-                        output_lcol = lcol
+                # Left keys retain their exact integer values. Sorting must
+                # follow numeric order, independent of the category codes.
+                if (
+                    isinstance(lcol, CategoricalColumn)
+                    and lcol.categories.dtype.kind in "iu"
+                    and rcol.dtype.kind == "f"
+                    and self.how in {"left", "leftsemi", "leftanti"}
+                ):
+                    output_lcol = lcol._get_decategorized_column()
 
             # pandas keeps an *empty* key column at its original dtype even when
             # the other (empty) side has a different numeric/object dtype;
@@ -419,6 +479,7 @@ class Merge:
 
         from cudf.core.dataframe import DataFrame
 
+        left_rows = right_rows = None
         if self.how == "cross":
             lib_table = plc.join.cross_join(
                 plc.Table(
@@ -461,20 +522,17 @@ class Merge:
             left_rows, right_rows = self._gather_maps(
                 left_join_cols, right_join_cols
             )
-            if self.how not in {"inner", "leftsemi", "leftanti"}:
+            if self.how in {"left", "outer"} and len(left_rows):
                 # libcudf marks unmatched rows in a gather map with a negative
                 # out-of-bounds sentinel; gathering with such a map nullifies
                 # that side's columns at those rows.
-                self._left_unmatched = (
-                    left_rows is not None
-                    and len(left_rows) > 0
-                    and left_rows.minmax()[0] < 0
-                )
-                self._right_unmatched = (
-                    right_rows is not None
-                    and len(right_rows) > 0
-                    and right_rows.minmax()[0] < 0
-                )
+                if self.how == "outer":
+                    lo, hi = left_rows.minmax()
+                    self._left_unmatched = lo < 0
+                    self._left_all_unmatched = hi < 0
+                lo, hi = right_rows.minmax()
+                self._right_unmatched = lo < 0
+                self._right_all_unmatched = hi < 0
             gather_kwargs = {
                 "keep_index": self._using_left_index
                 or self._using_right_index,
@@ -489,6 +547,10 @@ class Merge:
                 if left_rows is not None
                 else DataFrame._from_data({})
             )
+            # Only unmatched MultiIndex rows need the maps for coalescing
+            # keys or recovering row labels. Release large maps promptly.
+            if not (keep_rows and self._left_unmatched):
+                left_rows = None
             right_result = (
                 self.rhs._gather(
                     GatherMap.from_column_unchecked(
@@ -499,26 +561,29 @@ class Merge:
                 if right_rows is not None
                 else DataFrame._from_data({})
             )
-        data, index = self._merge_results(left_result, right_result)
+            if not (keep_rows and self._right_unmatched):
+                right_rows = None
+        data, index = self._merge_results(
+            left_result, right_result, left_rows, right_rows
+        )
         if self._mixed_multiindex:
             if self._right_index_flag:
                 source, indexed_result = self.lhs, right_result
-                rows, unmatched = left_rows, self._left_unmatched
+                rows = left_rows
             else:
                 source, indexed_result = self.rhs, left_result
-                rows, unmatched = right_rows, self._right_unmatched
+                rows = right_rows
             if self._empty_column_side:
                 if self.how != "left" or self._left_index_flag:
                     index = indexed_result.index
-            elif unmatched:
+            elif rows is not None:
                 # pandas takes -1 as the last source index label in a
                 # mixed MultiIndex join, even though data cells stay null.
                 index = source.index._gather(
                     rows.clip(-1, None), check_bounds=False
                 )
             del rows
-        if self.how != "cross":
-            del left_rows, right_rows
+        del left_rows, right_rows
         if self.how == "cross" and not data:
             from cudf.core.index import RangeIndex
 
@@ -627,41 +692,51 @@ class Merge:
         col = Merge._promote_column_with_nulls(col)
         return cudf.Index._from_column(col, name=None)
 
-    def _merge_results(self, left_result: DataFrame, right_result: DataFrame):
+    def _merge_results(
+        self,
+        left_result: DataFrame,
+        right_result: DataFrame,
+        left_rows,
+        right_rows,
+    ):
         # Merge the DataFrames `left_result` and `right_result` into a single
         # `DataFrame`, suffixing column names if necessary.
 
-        def fill_missing_key(primary, secondary, matches_missing):
+        def fill_missing_key(primary, secondary, matches_missing, rows):
             if self._empty_column_side:
                 return secondary if len(primary) else primary
-            # A left join can take the exact key from the categorical side.
-            if self.how == "left":
-                primary_cat = isinstance(primary, CategoricalColumn)
-                secondary_cat = isinstance(secondary, CategoricalColumn)
-                if primary_cat != secondary_cat:
-                    return primary if primary_cat else secondary
-            # Preserve valid NumPy NaNs when coalescing a MultiIndex key.
-            preserve_nan = (
+            # A left join can take exact integers from the indexed side
+            # if the column key cannot represent an unmatched value.
+            if (
+                self.how == "left"
+                and self._right_unmatched
+                and primary.dtype.kind == "f"
+                and secondary.dtype.kind in "iu"
+                and secondary.dtype.itemsize == 8
+                and _integer_float_rounding_mask(secondary).any()
+            ):
+                return secondary
+            if (
                 matches_missing
                 and isinstance(primary.dtype, np.dtype)
                 and primary.dtype.kind == "f"
-            )
-            if preserve_nan:
-                if not primary.null_count:
+            ):
+                # A matched key may itself be null or a valid NaN.
+                if rows is None:
                     return primary
                 if (
                     is_dtype_obj_numeric(secondary.dtype)
                     and secondary.dtype.kind in "iuf"
                 ):
-                    # Unmatched rows draw from both key domains.
                     primary = primary.astype(
                         find_common_type((primary.dtype, secondary.dtype))
                     )
-            return primary.fillna(secondary, include_nan=not preserve_nan)
+                return primary.where(rows >= 0, secondary, inplace=False)
+            return primary.fillna(secondary)
 
         # Fill the surviving key column from the opposite side. A named
         # index level can supply the key even without an explicit index flag.
-        named_keys = []
+        named_keys = {}
         for pos, (lkey, rkey, matches_missing) in enumerate(self._key_pairs()):
             common_outer_key = self.how == "outer" and lkey.name == rkey.name
             if (
@@ -669,17 +744,19 @@ class Merge:
                 and isinstance(rkey, _ColumnIndexer)
                 and (self._left_index_flag or lkey.name == rkey.name)
             ):
+                if rkey.name in named_keys:
+                    continue
                 column = fill_missing_key(
                     rkey.get(right_result),
                     lkey.get(left_result),
                     matches_missing,
+                    right_rows,
                 )
-                if self._left_index_flag:
+                if self._left_index_flag or self._right_join:
                     rkey.set(right_result, column)
                 else:
                     # Key positions refer to the combined output columns.
-                    named_keys.append((pos, rkey.name, column))
-                    del right_result._data[rkey.name]
+                    named_keys[rkey.name] = (pos, column)
             elif common_outer_key or (
                 self._right_index_flag and isinstance(lkey, _ColumnIndexer)
             ):
@@ -689,29 +766,9 @@ class Merge:
                         lkey.get(left_result),
                         rkey.get(right_result),
                         matches_missing,
+                        left_rows,
                     ),
                 )
-
-        # All columns from the left table make it into the output. Non-key
-        # columns that share a name with a column in the right table are
-        # suffixed with the provided suffix.
-        common_names = set(left_result._column_names) & set(
-            right_result._column_names
-        )
-
-        cols_to_suffix = (
-            common_names
-            if self.how == "cross"
-            else common_names - self._key_columns_with_same_name
-        )
-
-        def _suffixed(name, suffix):
-            # Mirror pandas: a ``None`` suffix leaves the label (and its type,
-            # e.g. an integer column name) unchanged, while a string suffix is
-            # appended (coercing the label to a string).
-            if name in cols_to_suffix and suffix is not None:
-                return f"{name}{suffix}"
-            return name
 
         # All left columns appear in the output; right key columns that share a
         # name with a left key *column* are dropped (their values come from the
@@ -723,19 +780,21 @@ class Merge:
         right_items = [
             (name, col)
             for name, col in right_result._column_labels_and_values
-            if name not in common_names
-            or self.how == "cross"
-            or name not in self._key_columns_with_same_name
+            if name not in named_keys
+            and not (
+                name in left_result._data
+                and name in self._key_columns_with_same_name
+            )
         ]
         left_names = [name for name, _ in left_items]
         right_names = [name for name, _ in right_items]
-        llabels = [_suffixed(name, self.lsuffix) for name in left_names]
-        rlabels = [_suffixed(name, self.rsuffix) for name in right_names]
+        llabels = [self._output_name(name, left=True) for name in left_names]
+        rlabels = [self._output_name(name, left=False) for name in right_names]
 
         # pandas raises MergeError when suffixing would introduce a duplicate
         # column label that was not already duplicated in the inputs.
         self._check_duplicate_output_labels(
-            left_names, right_names, llabels, rlabels, cols_to_suffix
+            left_names, right_names, llabels, rlabels, self._cols_to_suffix
         )
 
         # pandas permits some duplicate output labels (e.g. two ``B_x`` columns
@@ -766,6 +825,34 @@ class Merge:
                 strict=True,
             )
         }
+
+        if self._right_join:
+            # Undo the swap using the original column order. A named level
+            # with no column on the original left goes at its key position.
+            order = [
+                self._output_name(name, left=False)
+                for name in self.rhs._column_names
+            ]
+            order.extend(
+                name
+                for name in llabels
+                if name not in self._key_columns_with_same_name
+            )
+            column_keys = (
+                (lk, rk)
+                for lk, rk, _ in self._key_pairs()
+                if isinstance(lk, _ColumnIndexer)
+                or isinstance(rk, _ColumnIndexer)
+            )
+            for pos, (lk, rk) in enumerate(column_keys):
+                if (
+                    lk.name == rk.name
+                    and isinstance(rk, _IndexIndexer)
+                    and not self._right_index_flag
+                    and lk.name not in order
+                ):
+                    order.insert(pos, lk.name)
+            data = {name: data[name] for name in order}
 
         # determine if the result has multiindex columns.  The result
         # of a join has a MultiIndex as its columns if:
@@ -841,7 +928,7 @@ class Merge:
             multiindex=multiindex_columns,
             rangeindex=rangeindex_columns,
         )
-        for pos, name, column in named_keys:
+        for name, (pos, column) in named_keys.items():
             output.insert(name, column, loc=min(pos, len(output)))
         return output, index
 
@@ -868,15 +955,24 @@ class Merge:
                 _normalize_join_key(lkey.get(result), matches_missing)
                 for lkey, _, matches_missing in self._key_pairs()
             )
-        elif self._using_left_index or self._using_right_index:
-            for lkey, rkey, matches_missing in self._key_pairs():
-                key = rkey if self._using_left_index else lkey
-                by.append(
-                    _normalize_join_key(key.get(result), matches_missing)
-                )
         else:
-            by.extend(result._data[col.name] for col in self._left_keys)
-            by.extend(result._data[col.name] for col in self._right_keys)
+            for lkey, rkey, matches_missing in self._key_pairs():
+                left = not self._using_left_index
+                key = lkey if left else rkey
+                col = result._data[self._output_name(key.name, left=left)]
+                # A differently named outer key has two output columns.
+                # Sort by the actual key, not the nulls from the gather.
+                if (
+                    self._left_unmatched
+                    and lkey.name != rkey.name
+                    and isinstance(lkey, _ColumnIndexer)
+                    and isinstance(rkey, _ColumnIndexer)
+                ):
+                    other = result._data[
+                        self._output_name(rkey.name, left=False)
+                    ]
+                    col = col.fillna(other, include_nan=False)
+                by.append(_normalize_join_key(col, matches_missing))
         return by
 
     @staticmethod
@@ -896,7 +992,13 @@ class Merge:
                 to_sort,
                 by,
                 itertools.repeat(True, times=len(by)),
-                itertools.repeat("last", times=len(by)),
+                # pandas orders NaT by its integer sentinel for column keys.
+                (
+                    "first"
+                    if not keep_index and key.dtype.kind == "M"
+                    else "last"
+                    for key in by
+                ),
                 stable=True,
             )
             result = result._from_columns_like_self(
@@ -1025,22 +1127,6 @@ class Merge:
         ):
             raise ValueError("No common columns to perform merge on")
 
-        lsuffix, rsuffix = suffixes
-        for name in same_named_columns:
-            if name == left_on == right_on:
-                continue
-            elif left_on and right_on:
-                if (name in left_on and name in right_on) and (
-                    left_on.index(name) == right_on.index(name)
-                ):
-                    continue
-            else:
-                if not (lsuffix or rsuffix):
-                    raise ValueError(
-                        "there are overlapping columns but "
-                        "lsuffix and rsuffix are not defined"
-                    )
-
         if (
             isinstance(lhs, DataFrame)
             and isinstance(rhs, DataFrame)
@@ -1088,7 +1174,9 @@ class MergeSemi(Merge):
                 SIZE_TYPE_DTYPE,
             ), None
 
-    def _merge_results(self, lhs: DataFrame, rhs: DataFrame):
+    def _merge_results(
+        self, lhs: DataFrame, rhs: DataFrame, left_rows, right_rows
+    ):
         # semi-join result includes only lhs columns
         keep_index = self._using_left_index or self._using_right_index
         return lhs._data, lhs.index if keep_index else None

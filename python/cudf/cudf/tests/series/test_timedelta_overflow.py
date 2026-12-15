@@ -79,3 +79,15 @@ def test_arrow_negative_total_seconds():
     result = cudf.from_pandas(expected).dt.total_seconds()
     assert result.iloc[0] == expected.dt.total_seconds().iloc[0]
     assert_eq(expected.dt.total_seconds(), result)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="checked timedelta multiplication"
+)
+def test_timedelta_multiply_unpaired_extrema():
+    durations = pd.Series([2**62, 1, None], dtype="m8[ns]")
+    factors = pd.Series([1, -3, 4])
+    assert_eq(
+        durations * factors,
+        cudf.from_pandas(durations) * cudf.from_pandas(factors),
+    )

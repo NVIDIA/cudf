@@ -2582,14 +2582,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             return attrs
 
         if _is_scalar_or_zero_d_array(other):
-            if (
-                self._num_columns
-                and isinstance(other, (cupy.ndarray, np.ndarray))
-                and other.ndim == 0
-                and other.dtype.kind in "iuf"
-            ):
+            if self._num_columns:
                 # All columns share the scalar; copy it from the device once.
-                other = cupy.asnumpy(other)[()]
+                other = self._normalize_binop_scalar(other)
             rhs = {name: other for name in self._data}
             equal_columns = True
             ca_attributes = _fill_same_ca_attributes(ca_attributes, self._data)
@@ -7256,8 +7251,32 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 return res
 
         def _apply_reduction(col, op, kwargs):
+            if (
+                not PANDAS_GE_31
+                and reduction_axis == 0
+                and op == "sum"
+                and col.dtype.kind == "m"
+            ):
+                return col.sum(_array_result=True, **kwargs)
             return getattr(col, op)(**kwargs)
 
+        if (
+            reduction_axis == 2
+            and op == "sum"
+            and source._num_columns
+            and all(
+                isinstance(col.dtype, np.dtype) and col.dtype.kind == "m"
+                for col in source._columns
+            )
+        ):
+            # Partial sums can overflow before values in other columns cancel.
+            dtype = find_common_type([col.dtype for col in source._columns])
+            result = concat_columns(
+                [col.astype(dtype) for col in source._columns]
+            ).sum(**kwargs)
+            if result is pd.NaT:
+                return np.timedelta64("NaT").astype(dtype)
+            return result.to_timedelta64()
         if (
             reduction_axis == 2
             and op in {"kurtosis", "skew"}

@@ -44,6 +44,7 @@ from cudf.utils.scalar import pa_scalar_to_plc_scalar
 from cudf.utils.temporal import (
     infer_format,
     raise_if_datetime_seconds_out_of_bounds,
+    unit_to_nanoseconds_conversion,
 )
 from cudf.utils.utils import is_na_like
 
@@ -406,46 +407,57 @@ class StringColumn(ColumnBase, Scannable):
             format = infer_format(not_null.element_indexing(0))
         return self.strptime(dtype, format)  # type: ignore[return-value]
 
-    def _can_parse_arrow_duration_clock(
-        self, dtype: pd.ArrowDtype, *, pandas_compatible: bool = True
-    ) -> bool:
-        if pandas_compatible:
-            # pandas' object and Python-backed string casts have different
-            # rules for specifying the target unit.
-            if isinstance(self.dtype, pd.StringDtype):
-                if (
-                    self.dtype.storage != "pyarrow"
-                    and dtype.pyarrow_dtype.unit != "ns"
-                ):
-                    return False
-            elif not isinstance(self.dtype, pd.ArrowDtype):
-                return False
-        # Both parsers use a nanosecond intermediate. For the longest
-        # canonical clocks, their numeric order is their lexical order.
-        pattern = r"[0-9]{1,6} days ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
-        if not pandas_compatible:
-            pattern += r"(\.[0-9]{1,9})?"
-        if not self.matches_re(pattern + r"\Z", 0).all():
-            return False
-        six_digit_days = self.slice_strings(6, 11) == " days"
-        latest = "106751 days 23:47:16.854775807"
-        return not (six_digit_days & (self > latest)).any()
+    def _supports_arrow_duration_source(self, dtype: pd.ArrowDtype) -> bool:
+        # pandas rejects a unit on object strings, and Python-backed strings
+        # can only convert directly to nanoseconds.
+        if isinstance(self.dtype, pd.StringDtype):
+            return (
+                self.dtype.storage == "pyarrow"
+                or dtype.pyarrow_dtype.unit == "ns"
+            )
+        return isinstance(self.dtype, pd.ArrowDtype) or self.is_all_null
+
+    def _arrow_duration_format(self, dtype: pd.ArrowDtype) -> str | None:
+        clock = r"[0-9]{1,6} days ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
+        if PANDAS_GE_31:
+            clock = "(" + clock + r"(\.[0-9]{1,9})?|NaT)"
+        if self.matches_re(clock + r"\Z", 0).all():
+            fmt = "%D days %H:%M:%S"
+            magnitude = self
+        elif (
+            PANDAS_GE_31
+            and self.matches_re(r"(-?[0-9]{1,6} days|NaT)\Z", 0).all()
+        ):
+            fmt = "%D days"
+            magnitude = self.replace_with_backrefs(r"^-(.+)", r"\1")
+        else:
+            return None
+        # Only libcudf's seconds parser can bypass the nanosecond intermediate.
+        if dtype.pyarrow_dtype.unit != "s" or cudf.get_option(
+            "mode.pandas_compatible"
+        ):
+            six_digit_days = magnitude.slice_strings(6, 11) == " days"
+            latest = "106751 days 23:47:16.854775807"
+            if (six_digit_days & (magnitude > latest)).any():
+                return None
+        return fmt
 
     def as_timedelta_column(self, dtype: np.dtype) -> TimeDeltaColumn:
         if PANDAS_GE_31 and isinstance(dtype, pd.ArrowDtype):
-            integer_dtype = np.dtype(np.int64)
-            if not self.is_all_integer(integer_dtype):
-                if self._can_parse_arrow_duration_clock(
-                    dtype,
-                    pandas_compatible=cudf.get_option(
-                        "mode.pandas_compatible"
-                    ),
-                ):
-                    return self.strptime(dtype, "%D days %H:%M:%S")  # type: ignore[return-value]
+            if cudf.get_option(
+                "mode.pandas_compatible"
+            ) and not self._supports_arrow_duration_source(dtype):
+                raise ValueError("Cannot specify a unit for this string dtype")
+            # Check spelling and width before parsing. Larger inputs can wrap
+            # in the int64 parser and must already use pandas' precision rules.
+            if not self.matches_re(r"[+-]?[0-9]{1,16}\Z", 0).all():
+                fmt = self._arrow_duration_format(dtype)
+                if fmt is not None:
+                    return self.strptime(dtype, fmt)  # type: ignore[return-value]
                 raise NotImplementedError(
                     "Non-integer Arrow duration strings require pandas parsing"
                 )
-            values = self.as_numerical_column(integer_dtype)
+            values = self.as_numerical_column(np.dtype(np.int64))
             if values.null_count < len(values):
                 lower, upper = values.minmax()
                 if lower <= -(2**53) or upper >= 2**53:
@@ -455,10 +467,12 @@ class StringColumn(ColumnBase, Scannable):
                     raise NotImplementedError(
                         "Large Arrow duration strings require pandas parsing"
                     )
-            return cast(
-                "TimeDeltaColumn",
-                values.astype(dtype),
-            )
+            scale = unit_to_nanoseconds_conversion[dtype.pyarrow_dtype.unit]
+            if scale != 1 and (self.slice_strings(0, 1) == "+").any():
+                # A leading plus invalidates Arrow's integer cast. pandas then
+                # interprets the entire column as nanoseconds.
+                values = values // scale
+            return cast("TimeDeltaColumn", values.astype(dtype))
         format = _infer_timedelta_format(self)
         return self.strptime(dtype, format)  # type: ignore[return-value]
 

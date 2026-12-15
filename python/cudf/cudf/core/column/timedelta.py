@@ -124,6 +124,49 @@ class TimeDeltaColumn(TemporalBaseColumn):
             return False
         return super().__contains__(item.to_numpy())
 
+    def _check_mul_overflow(self, other: pa.Scalar | ColumnBase) -> None:
+        limit = np.iinfo(np.int64).max
+
+        def max_abs(column: ColumnBase) -> int:
+            with column.access(mode="read", scope="internal"):
+                low, high = plc.reduce.minmax(column.plc_column)
+                lo, hi = low.to_py(), high.to_py()
+            if lo is None:
+                return 0
+            assert isinstance(lo, int) and isinstance(hi, int)
+            if hi > limit:
+                # pandas converts unsigned factors to int64 before multiplying.
+                raise pd.errors.OutOfBoundsTimedelta(
+                    "Overflow in int64 multiplication"
+                )
+            return max(abs(lo), abs(hi))
+
+        if isinstance(other, pa.Scalar):
+            if not other.is_valid:
+                return
+            factor = abs(int(other.as_py()))
+        else:
+            factor = max_abs(other)
+
+        if factor <= 1:
+            return
+        ticks = self.astype(self._UNDERLYING_DTYPE)
+        if max_abs(ticks) * factor <= limit:
+            return
+        if not isinstance(other, pa.Scalar):
+            # The extrema might occur on different rows. Only then check the
+            # exact products, ignoring pairs containing a missing value.
+            dtype = Decimal128Dtype(38, 0)
+            products = ticks.astype(dtype) * other.astype(dtype)
+            if products.is_all_null:
+                return
+            lo, hi = products.minmax()
+            if -limit <= lo and hi <= limit:
+                return
+        raise pd.errors.OutOfBoundsTimedelta(
+            "Overflow in int64 multiplication"
+        )
+
     def _binaryop(self, other: ColumnBinaryOperand, op: str) -> ColumnBase:
         reflect, op = self._check_reflected_op(op)
         _raise_on_invalid_ordering_scalar(self.dtype, other, op)
@@ -218,42 +261,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
                 and not isinstance(self.dtype, pd.ArrowDtype)
                 and not isinstance(other_cudf_dtype, pd.ArrowDtype)
             ):
-                lower = np.iinfo(np.int64).min + 1
-                upper = np.iinfo(np.int64).max
-                bounds: tuple[Any, Any] | None = None
-                if isinstance(other, pa.Scalar):
-                    if other.is_valid:
-                        factor = int(other.as_py())
-                        if abs(factor) > 1 and self.null_count < len(self):
-                            lo, hi = self.astype(
-                                self._UNDERLYING_DTYPE
-                            ).minmax()
-                            products = (int(lo) * factor, int(hi) * factor)
-                            bounds = (min(products), max(products))
-                else:
-                    if (
-                        other_cudf_dtype.kind == "u"
-                        and other.null_count < len(other)
-                        and int(other.max()) > upper
-                    ):
-                        raise pd.errors.OutOfBoundsTimedelta(
-                            "Overflow in int64 multiplication"
-                        )
-                    # Every int64-duration/uint64-factor product fits in the
-                    # decimal128 accumulator. Check before the int64 kernel
-                    # can wrap, ignoring pairs containing a missing value.
-                    dtype = Decimal128Dtype(38, 0)
-                    products = self.astype(self._UNDERLYING_DTYPE).astype(
-                        dtype
-                    ) * other.astype(dtype)
-                    if products.null_count < len(products):
-                        bounds = products.minmax()
-                if bounds is not None and (
-                    bounds[0] < lower or bounds[1] > upper
-                ):
-                    raise pd.errors.OutOfBoundsTimedelta(
-                        "Overflow in int64 multiplication"
-                    )
+                self._check_mul_overflow(other)
             if (
                 PANDAS_GE_31
                 and op == "__mul__"
@@ -428,6 +436,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
             "%D days %H:%M:%S" if has_subday or has_fraction else "%D days",
             has_fraction=has_fraction,
             pad_whole_seconds=PANDAS_GE_31,
+            keep_nanos=PANDAS_GE_31 and has_nanos,
         )
 
     def _as_string_pandas_compat(
@@ -437,6 +446,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
         *,
         has_fraction: bool,
         pad_whole_seconds: bool,
+        keep_nanos: bool = False,
     ) -> StringColumn:
         """Convert to string using pandas-compatible formatting."""
         with self.access(mode="read", scope="internal"):
@@ -456,7 +466,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
             )
 
         if has_fraction:
-            if self.time_unit == "ns":
+            if self.time_unit == "ns" and not keep_nanos:
                 # Rows that are exact microseconds: strip the
                 # trailing "000" → 6 digits.
                 plc_result = plc.strings.replace_re.replace_with_backrefs(
@@ -477,7 +487,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
                         r"(\d{2}:\d{2}:\d{2})$",
                         plc.strings.regex_flags.RegexFlags.DEFAULT,
                     ),
-                    r"\1.000000",
+                    r"\1.000000000" if keep_nanos else r"\1.000000",
                 )
             else:
                 plc_result = plc.strings.replace_re.replace_with_backrefs(
@@ -503,6 +513,8 @@ class TimeDeltaColumn(TemporalBaseColumn):
         self,
         skipna: bool = True,
         min_count: int = 0,
+        *,
+        _array_result: bool = False,
         **kwargs: Any,
     ) -> pd.Timedelta:
         values = self.astype(self._UNDERLYING_DTYPE)
@@ -528,6 +540,11 @@ class TimeDeltaColumn(TemporalBaseColumn):
                 # pandas 3.0 casts the signed float64 reduction on the host.
                 # At the rounded int64 limit, that cast is platform-dependent.
                 total = np.float64(values.astype(np.dtype("float64")).sum())
+                if _array_result:
+                    # The array result is cast without the scalar overflow check.
+                    return pd.Timedelta(
+                        np.asarray(total).astype(self.dtype)[()]
+                    )
                 if abs(total) > float(upper):
                     raise ValueError("overflow in timedelta operation")
                 if abs(total) == float(upper):

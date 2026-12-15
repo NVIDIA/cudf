@@ -18,6 +18,14 @@ def test_timedelta_calendar_units_match_pandas(unit):
     values = np.array([1, 2, -1, 0, 12], dtype=f"m8[{unit}]")
     values[-1] = "NaT"
     assert_eq(pd.Series(values), cudf.Series(values))
+    assert_eq(
+        pd.Series(values, dtype="category"),
+        cudf.Series(values, dtype="category"),
+    )
+    assert_eq(
+        pd.DataFrame(values, dtype="category"),
+        cudf.DataFrame(values, dtype="category"),
+    )
 
 
 @pytest.mark.skipif(

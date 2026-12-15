@@ -24,7 +24,15 @@ pytestmark = pytest.mark.skipif(
 )
 @pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
 @pytest.mark.parametrize(
-    "values", [["33", None, "444444444"], [], [None, None]]
+    "values",
+    [
+        ["33", None, "444444444"],
+        ["42", "+7", "-7", None],
+        ["1 days", "-2 days", None],
+        ["1 days 00:00:00", "NaT", None],
+        [],
+        [None, None],
+    ],
 )
 def test_string_to_arrow_duration_preserves_ticks_and_mask(
     source_dtype, unit, values

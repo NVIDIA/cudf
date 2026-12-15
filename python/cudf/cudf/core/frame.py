@@ -1751,6 +1751,20 @@ class Frame(BinaryOperand, Scannable, Serializable):
         )
 
     @staticmethod
+    def _normalize_binop_scalar(value):
+        if (
+            isinstance(value, (np.ndarray, cupy.ndarray))
+            and value.ndim == 0
+            and value.dtype.kind in "iuf"
+        ):
+            if isinstance(value, np.ma.MaskedArray) and np.ma.is_masked(value):
+                raise NotImplementedError(
+                    "Masked scalar operands are unsupported"
+                )
+            return cupy.asnumpy(value)[()]
+        return value
+
+    @staticmethod
     @_performance_tracking
     def _colwise_binop(
         operands: dict[str | None, tuple[ColumnBase, Any, bool, Any]],
@@ -1823,13 +1837,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
             # TODO: Disable logical and binary operators between columns that
             # are not numerical using the new binops mixin.
 
-            if (
-                isinstance(right_column, (np.ndarray, cupy.ndarray))
-                and right_column.ndim == 0
-                and right_column.dtype.kind in "iuf"
-            ):
-                # Dispatch a scalar, including for reflected CuPy operations.
-                right_column = cupy.asnumpy(right_column)[()]
+            right_column = Frame._normalize_binop_scalar(right_column)
             outcol = (
                 getattr(operator, fn)(right_column, left_column)
                 if reflect

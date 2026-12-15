@@ -13,17 +13,19 @@ from cudf.pandas.fast_slow_proxy import (
 )
 from cudf.pandas.module_accelerator import disable_module_accelerator
 
+_FAST_INTEGERS = ("42", "-7", "+7", str(2**53 - 1), str(-(2**53 - 1)))
+
 
 @pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
 @pytest.mark.parametrize(
     "value",
     [
-        "42",
-        "-7",
+        *_FAST_INTEGERS,
         "2 days 01:02:03",
         "1 day",
         "1.5",
         "1_000",
+        "-92233720368547758080",
         str(2**53 + 1),
         str(2**63 - 1),
         str(-(2**63)),
@@ -47,7 +49,9 @@ def test_arrow_duration_parser_boundaries_match_pandas(unit, value):
         return
 
     actual = convert()
-    if value == "2 days 01:02:03" or (PANDAS_GE_31 and value in {"42", "-7"}):
+    if value == "2 days 01:02:03" or (
+        PANDAS_GE_31 and value in _FAST_INTEGERS
+    ):
         assert actual._fsproxy_state is _State.FAST
     with disable_module_accelerator():
         pd.testing.assert_series_equal(_slow_arg(actual), expected)
@@ -115,6 +119,8 @@ def test_astype_ignore_preserves_copy_warning(valid, copy):
     assert [str(w.message) for w in emitted] == [
         str(w.message) for w in reference
     ]
+    assert emitted[0].filename == reference[0].filename
+    assert emitted[0].lineno == reference[0].lineno
     assert actual._fsproxy_state is (_State.FAST if valid else _State.SLOW)
     with disable_module_accelerator():
         pd.testing.assert_series_equal(_slow_arg(actual), expected)
@@ -167,15 +173,19 @@ def test_legacy_duration_clock_boundaries(
 @pytest.mark.parametrize(
     "source_dtype", [object, "string[python]", "string[pyarrow]"]
 )
-@pytest.mark.parametrize("value", ["1 days 00:00:00", "-1 days 23:59:59"])
-def test_duration_clock_uses_source_dtype(monkeypatch, source_dtype, value):
+@pytest.mark.parametrize(
+    "value", ["1 days 00:00:00", "-1 days 23:59:59", "42"]
+)
+def test_arrow_duration_uses_source_dtype(monkeypatch, source_dtype, value):
     with disable_module_accelerator():
         dtype = pd.ArrowDtype(pa.duration("s"))
         expected = pd.Series([value], dtype=source_dtype).astype(
             dtype, errors="ignore"
         )
     data = pd.Series([value], dtype=source_dtype)
-    fast = source_dtype == "string[pyarrow]" and value == "1 days 00:00:00"
+    fast = source_dtype == "string[pyarrow]" and (
+        value == "1 days 00:00:00" or (PANDAS_GE_31 and value == "42")
+    )
     with monkeypatch.context() as strict:
         if fast:
             strict.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
@@ -196,3 +206,17 @@ def test_strict_list_cast_keeps_input_on_gpu(as_frame, monkeypatch):
     with pytest.raises(NotImplementedFallbackError):
         values.astype(pd.ArrowDtype(pa.list_(pa.float64())), errors="ignore")
     assert values._fsproxy_state is _State.FAST
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_empty_object_to_arrow_duration(monkeypatch, unit):
+    with disable_module_accelerator():
+        dtype = pd.ArrowDtype(pa.duration(unit))
+        expected = pd.Series([], dtype=object).astype(dtype)
+    source = pd.Series([], dtype=object)
+    with monkeypatch.context() as strict:
+        strict.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        result = source.astype(dtype)
+    assert result._fsproxy_state is _State.FAST
+    with disable_module_accelerator():
+        pd.testing.assert_series_equal(result._fsproxy_slow, expected)

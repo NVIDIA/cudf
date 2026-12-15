@@ -23,6 +23,31 @@ def test_timedelta_sum_overflow(klass):
         obj.sum()
 
 
+@pytest.mark.parametrize("axis", [0, None])
+def test_timedelta_frame_sum_overflow(axis):
+    frame = pd.DataFrame({"a": [2**62] * 3, "b": [0, 1, 2]}, dtype="m8[ns]")
+    actual = cudf.from_pandas(frame)
+    with np.errstate(invalid="ignore"):
+        try:
+            expected = frame.sum(axis=axis)
+        except ValueError as exc:
+            with pytest.raises(type(exc), match="overflow"):
+                actual.sum(axis=axis)
+        else:
+            assert_eq(actual.sum(axis=axis), expected)
+
+
+def test_timedelta_frame_sum_large_values_cancel():
+    frame = pd.DataFrame(
+        {"a": [2**62, 2**62 + 2], "b": [-3, 0]}, dtype="m8[ns]"
+    )
+    with np.errstate(invalid="ignore"):
+        expected = frame.sum(axis=None)
+        result = cudf.from_pandas(frame).sum(axis=None)
+    assert result.dtype == expected.dtype
+    np.testing.assert_equal(result, expected)
+
+
 def test_timedelta_sum_large_values_cancel():
     maximum = np.iinfo(np.int64).max
     values = np.array([maximum, -maximum, 1], dtype="m8[ns]")
@@ -115,12 +140,13 @@ def test_native_ignore_preserves_supported_duration_clock_cast(unit):
 
 
 @pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
-def test_native_arrow_fractional_duration_clock(unit):
+@pytest.mark.parametrize("compatible", [True, False])
+def test_native_arrow_fractional_duration_clock(unit, compatible):
     values = ["1 days 01:02:03.5", None, "106751 days 23:47:16.854775807"]
     dtype = pd.ArrowDtype(pa.duration(unit))
-    with cudf.option_context("mode.pandas_compatible", False):
-        result = cudf.Series(values).astype(dtype)
-        if PANDAS_GE_31:
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        result = cudf.Series(values, dtype="string[pyarrow]").astype(dtype)
+        if PANDAS_GE_31 and (compatible or unit != "s"):
             with pytest.raises(NotImplementedError, match="pandas parsing"):
                 cudf.Series(["106751 days 23:47:16.854775808"]).astype(dtype)
     ticks = (
@@ -134,4 +160,14 @@ def test_native_arrow_fractional_duration_clock(unit):
         ticks[0],
         None,
         ticks[1],
+    ]
+
+
+def test_native_arrow_seconds_beyond_nanosecond_limit():
+    with cudf.option_context("mode.pandas_compatible", False):
+        result = cudf.Series(["106752 days 00:00:01"]).astype(
+            pd.ArrowDtype(pa.duration("s"))
+        )
+    assert result.to_arrow().cast(pa.int64()).to_pylist() == [
+        106752 * 86400 + 1
     ]

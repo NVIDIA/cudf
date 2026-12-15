@@ -8,6 +8,7 @@ import functools
 import inspect
 import os
 import pickle
+import warnings
 
 import pandas as pd
 
@@ -223,8 +224,8 @@ _CategoricalAccessor = make_intermediate_proxy_type(
 )
 
 
-def _fast_astype(frame, dtype, copy=no_default, errors="raise"):
-    if not PANDAS_GE_31:
+def _fast_astype(frame, dtype, errors="raise"):
+    if not PANDAS_GE_31 or not len(frame):
         # The older native parser accepts a restricted strptime format and
         # can silently parse other Arrow duration strings as zero.
         mapping = cudf.api.types.is_dict_like(dtype)
@@ -235,7 +236,13 @@ def _fast_astype(frame, dtype, copy=no_default, errors="raise"):
                 columns = (frame._data[name],) if mapping else frame._columns
                 if any(
                     isinstance(col, cudf.core.column.StringColumn)
-                    and not col._can_parse_arrow_duration_clock(target)
+                    and (
+                        not col._supports_arrow_duration_source(target)
+                        or (
+                            len(col)
+                            and col._arrow_duration_format(target) is None
+                        )
+                    )
                     for col in columns
                 ):
                     raise NotImplementedError(
@@ -243,19 +250,26 @@ def _fast_astype(frame, dtype, copy=no_default, errors="raise"):
                     )
     # Let pandas apply "ignore" if the GPU cannot complete the cast. This
     # also lets pandas handle partially convertible DataFrame dtype mappings.
-    result = frame.astype(
+    return frame.astype(
         dtype, errors="raise" if errors == "ignore" else errors
     )
-    pd.DataFrame._check_copy_deprecation(copy)
-    return result
 
 
 _pandas_astype = _FunctionProxy(_fast_astype, pd.DataFrame.astype)
 
 
 @functools.wraps(pd.DataFrame.astype)
-def _astype(self, *args, **kwargs):
-    return _pandas_astype(self, *args, **kwargs)
+def _astype(self, dtype, copy=no_default, errors="raise"):
+    if copy is not no_default:
+        warnings.warn(
+            "The copy keyword is deprecated and will be removed in a future "
+            "version. Copy-on-Write is active in pandas since 3.0 which utilizes "
+            "a lazy copy mechanism that defers copies until necessary. Use "
+            ".copy() to make an eager copy if necessary.",
+            pd.errors.Pandas4Warning,
+            stacklevel=2,
+        )
+    return _pandas_astype(self, dtype, errors=errors)
 
 
 def _DataFrame__dir__(self):

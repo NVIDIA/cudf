@@ -164,7 +164,10 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
   int const warp_id  = t / cudf::detail::warp_size;
   int valid_count    = 0;
 
-  for (int value_base = 0; value_base < value_limit; value_base += level_decode_block_size) {
+  // The last tile advances only by the values left, so `value_base` stops at `value_limit` and
+  // cannot overflow when `value_limit` is near INT_MAX.
+  for (int value_base = 0; value_base < value_limit;
+       value_base += cuda::std::min(int{level_decode_block_size}, value_limit - value_base)) {
     int const value_pos   = value_base + t;
     int const is_valid    = value_pos < value_limit && def[value_pos] > 0;
     auto const valid_mask = ballot(is_valid);

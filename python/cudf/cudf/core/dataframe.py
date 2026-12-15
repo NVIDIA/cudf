@@ -5070,9 +5070,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         sort : bool, default False
             Sort the resulting dataframe by the columns that were merged on,
             starting from the left.
-        suffixes: Tuple[str, str], defaults to ('_x', '_y')
-            Suffixes applied to overlapping column names on the left and right
-            sides
+        suffixes : ordered iterable, default ('_x', '_y')
+            A pair of suffixes for overlapping left and right column names.
+            The pair is unpacked only when columns overlap.
 
         Returns
         -------
@@ -5117,8 +5117,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         .. pandas-compat::
             :meth:`pandas.DataFrame.merge`
 
-            DataFrames merges in cuDF result in non-deterministic row
-            ordering.
+            Row order may differ from pandas.
+
+            A left merge of an integer categorical index level with a
+            floating column raises ``MixedTypeError`` if the output key
+            would need both a valid NaN and an integer that cannot be
+            represented exactly in float64. In this case, ``cudf.pandas``
+            uses pandas to preserve both values.
         """
         if indicator:
             raise NotImplementedError(
@@ -5130,10 +5135,6 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if isinstance(suffixes, (Index, Series)):
             # Preserve the distinction between a nullable pd.NA and None.
             suffixes = suffixes.to_pandas()
-        if is_list_like(suffixes) or isinstance(
-            suffixes, (pd.Index, pd.Series)
-        ):
-            suffixes = tuple(suffixes)
 
         merge_cls = MergeSemi if how in {"leftsemi", "leftanti"} else Merge
         merge = merge_cls(
@@ -5267,8 +5268,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             * "many_to_many" or "m:m": allowed, but does not result in checks.
 
             Currently not supported.
-        suffixes : tuple of str or None, optional
-            Suffixes for overlapping left and right column names. Requires
+        suffixes : ordered iterable, optional
+            A pair of suffixes for overlapping column names. Requires
             pandas 3.1 or later and cannot be combined with ``lsuffix`` or
             ``rsuffix``. Defaults to ``('', '')``.
 

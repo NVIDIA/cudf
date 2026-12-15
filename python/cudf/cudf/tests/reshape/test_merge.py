@@ -1407,6 +1407,27 @@ def test_merge_suffixes_duplicate_label_raises():
         result.merge(df_cudf, on=["a"], suffixes=("", "_right"))
 
 
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"left_on": "k", "right_index": True},
+        {"left_index": True, "right_on": "k"},
+        {"left_index": True, "right_index": True},
+        {"on": "k"},
+    ],
+)
+def test_merge_sort_nat(temporal_types_as_str, kwargs):
+    keys = np.array([1, "NaT"], dtype=temporal_types_as_str)
+    indexed = pd.DataFrame({"v": [1, 2]}, index=pd.Index(keys, name="k"))
+    left = indexed.reset_index() if "left_on" in kwargs else indexed
+    right = indexed.reset_index() if "right_on" in kwargs else indexed
+    expected = left.merge(right, how="left", sort=True, **kwargs)
+    result = cudf.from_pandas(left).merge(
+        cudf.from_pandas(right), how="left", sort=True, **kwargs
+    )
+    assert_eq(result, expected)
+
+
 def test_merge_left_on_right_index_sort():
     ser = cudf.Series(range(10), name="left_ser")
     ser2 = cudf.Series(

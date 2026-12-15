@@ -7,6 +7,7 @@ import pytest
 
 import cudf
 from cudf.core._compat import PANDAS_GE_31
+from cudf.errors import MixedTypeError
 from cudf.testing import assert_eq
 
 
@@ -260,3 +261,28 @@ def test_outer_merge_integer_category_and_integral_float(
     result = left.merge(right, on="key", how="outer", sort=True)
     assert result["key"].dtype == expected_dtype
     assert result["key"].to_arrow().to_pylist() == [2**53, 2**53 + 1]
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 matches missing MultiIndex keys"
+)
+@pytest.mark.parametrize("large", [2**53 + 1, 2**64 - 1])
+@pytest.mark.parametrize("nan_as_null", [False, True])
+@pytest.mark.parametrize("other", [0.5, 1.0])
+def test_merge_large_integer_and_missing_category(large, nan_as_null, other):
+    keys = ["key", "group"]
+    index = pd.MultiIndex.from_arrays(
+        [pd.CategoricalIndex([None, large]), [0, 1]], names=keys
+    )
+    left = cudf.from_pandas(pd.DataFrame({"value": [1, 2]}, index=index))
+    right = cudf.DataFrame(
+        {"key": [np.nan, other], "group": [0, 1]}, nan_as_null=nan_as_null
+    )
+    kwargs = {"how": "left", "left_index": True, "right_on": keys}
+    if nan_as_null:
+        result = left.merge(right, **kwargs)
+        assert result["key"].to_arrow().to_pylist() == [None, large]
+        assert int(result["key"].to_pandas().iloc[1]) == large
+    else:
+        with pytest.raises(MixedTypeError, match="NaN"):
+            left.merge(right, **kwargs)

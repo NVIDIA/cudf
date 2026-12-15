@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import itertools
+from collections.abc import Iterable, Mapping, Set
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -28,8 +29,13 @@ from cudf.core.join._join_helpers import (
     _integer_float_rounding_mask,
     _match_join_keys,
 )
+from cudf.errors import MixedTypeError
 from cudf.options import get_option
-from cudf.utils.dtypes import SIZE_TYPE_DTYPE, find_common_type
+from cudf.utils.dtypes import (
+    SIZE_TYPE_DTYPE,
+    dtype_to_pandas_nullable_extension_type,
+    find_common_type,
+)
 
 if TYPE_CHECKING:
     from cudf.core.dataframe import DataFrame
@@ -710,11 +716,25 @@ class Merge:
             if (
                 self.how == "left"
                 and self._right_unmatched
-                and primary.dtype.kind == "f"
                 and secondary.dtype.kind in "iu"
                 and secondary.dtype.itemsize == 8
+                and (
+                    primary.dtype.kind == "f"
+                    or (self._left_index_flag and secondary.null_count)
+                )
                 and _integer_float_rounding_mask(secondary).any()
             ):
+                if primary.nan_count:
+                    raise MixedTypeError(
+                        "A merge key cannot represent both NaN and an "
+                        "integer that loses precision in float64."
+                    )
+                if secondary.null_count:
+                    # Keep masked integers exact through pandas conversion.
+                    dtype = dtype_to_pandas_nullable_extension_type(
+                        secondary.dtype
+                    )
+                    return secondary.astype(dtype)
                 return secondary
             if (
                 matches_missing
@@ -975,9 +995,8 @@ class Merge:
                 by.append(_normalize_join_key(col, matches_missing))
         return by
 
-    @staticmethod
     def _sort_result(
-        result: DataFrame, by: list[ColumnBase], *, keep_index: bool
+        self, result: DataFrame, by: list[ColumnBase], *, keep_index: bool
     ) -> DataFrame:
         if by:
             if keep_index:
@@ -988,14 +1007,16 @@ class Merge:
             else:
                 to_sort = list(result._columns)
                 index_names = None
+            # Only explicit index-to-index joins use index ordering.
+            # Otherwise pandas sorts NaT by its integer sentinel.
+            index_join = self._left_index_flag and self._right_index_flag
             result_columns = sorting.sort_by_key(
                 to_sort,
                 by,
                 itertools.repeat(True, times=len(by)),
-                # pandas orders NaT by its integer sentinel for column keys.
                 (
                     "first"
-                    if not keep_index and key.dtype.kind == "M"
+                    if not index_join and key.dtype.kind in "mM"
                     else "last"
                     for key in by
                 ),
@@ -1043,9 +1064,12 @@ class Merge:
                 f"right_index parameter must be of type bool, not "
                 f"{type(right_index)}"
             )
-        # ``suffixes`` must be an ordered pair; pandas rejects unordered/mapping
-        # containers such as sets and dicts.
-        if not isinstance(suffixes, (list, tuple)):
+        # Leave ordered iterators untouched until overlapping columns need them.
+        if (
+            not isinstance(suffixes, Iterable)
+            or isinstance(suffixes, (str, bytes, Mapping, Set))
+            or getattr(suffixes, "ndim", 1) == 0
+        ):
             raise TypeError(
                 f"Passing 'suffixes' as a {type(suffixes)}, is not supported. "
                 "Provide 'suffixes' as a tuple instead."

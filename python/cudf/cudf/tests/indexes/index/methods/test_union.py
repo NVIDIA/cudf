@@ -99,10 +99,16 @@ def test_union_temporal_with_categorical(temporal, reverse):
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_union_categorical_datetime_mismatched_awareness(reverse):
+@pytest.mark.parametrize("both_categorical", [False, True])
+def test_union_categorical_datetime_mismatched_awareness(
+    reverse, both_categorical
+):
     naive = pd.date_range("2024-01-01", periods=2)
     categorical = cudf.from_pandas(pd.CategoricalIndex(naive))
-    aware = cudf.from_pandas(naive.tz_localize("UTC"))
+    aware = naive.tz_localize("UTC")
+    if both_categorical:
+        aware = pd.CategoricalIndex(aware)
+    aware = cudf.from_pandas(aware)
     left, right = (categorical, aware) if reverse else (aware, categorical)
     with pytest.raises(cudf.errors.MixedTypeError):
         left.union(right)

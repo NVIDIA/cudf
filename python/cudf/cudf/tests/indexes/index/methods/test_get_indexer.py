@@ -39,10 +39,13 @@ def test_get_indexer_single_unique_numeric(data, method):
         assert_eq(expected, got, check_dtype=True)
 
 
-def test_get_indexer_large_integer_categories():
-    index = cudf.Index([float(2**53), 0.5])
-    target = cudf.CategoricalIndex([2**53 + 1, 2**53])
-    assert index.get_indexer(target).tolist() == [-1, 0]
+@pytest.mark.parametrize("float_index", [cudf.Index, cudf.CategoricalIndex])
+def test_get_indexer_large_integer_categories(float_index):
+    floats = float_index([float(2**53), 0.5])
+    integers = cudf.CategoricalIndex([2**53 + 1, 2**53])
+    assert floats.get_indexer(integers).tolist() == [-1, 0]
+    assert integers.get_indexer(floats).tolist() == [1, -1]
+    assert integers[:1].get_indexer(floats).tolist() == [-1, -1]
 
 
 @pytest.mark.parametrize(

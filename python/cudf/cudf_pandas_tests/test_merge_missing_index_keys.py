@@ -173,3 +173,23 @@ def test_left_merge_sorts_integer_categories_by_value(monkeypatch):
         xpd.DataFrame(right), on="key", how="left", sort=True
     )
     assert_eq(expected, actual._fsproxy_slow)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 matches missing MultiIndex keys"
+)
+def test_merge_large_integer_and_nan_fallback(monkeypatch):
+    keys = ["key", "group"]
+    large = 2**53 + 1
+    index = pd.MultiIndex.from_arrays(
+        [pd.CategoricalIndex([None, large]), [0, 1]], names=keys
+    )
+    left = pd.DataFrame({"value": [1, 2]}, index=index)
+    right = pd.DataFrame({"key": [np.nan, 0.5], "group": [0, 1]})
+    kwargs = {"how": "left", "left_index": True, "right_on": keys}
+    expected = left.merge(right, **kwargs)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "0")
+    result = xpd.DataFrame(left).merge(xpd.DataFrame(right), **kwargs)
+    pd.testing.assert_frame_equal(
+        result._fsproxy_slow, expected, check_exact=True
+    )

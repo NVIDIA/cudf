@@ -90,7 +90,8 @@ def test_join_suffix_conflict_has_no_warning(legacy):
 
 
 @pytest.mark.parametrize(
-    "suffixes", [None, "_right", {}, (), ("_left",), ("a", "b", "c")]
+    "suffixes",
+    [None, "_r", {}, {"l", "r"}, np.array(0), (), ("l",), ("a", "b", "c")],
 )
 @pytest.mark.parametrize("how", ["left", "right"])
 def test_join_invalid_preferred_suffixes(suffixes, how):
@@ -112,15 +113,19 @@ def test_join_invalid_preferred_suffixes(suffixes, how):
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 join suffixes")
 @pytest.mark.parametrize("how", ["left", "right"])
-def test_join_disjoint_columns_unused_suffixes(how):
+@pytest.mark.parametrize(
+    "column, suffixes", [("x", ("_l", "_r")), ("y", ("a", "b", "c"))]
+)
+def test_join_suffix_iterator(how, column, suffixes):
     left = pd.DataFrame({"x": [1]})
-    right = pd.DataFrame({"y": [2]})
-    suffixes = ("a", "b", "c")
-    expected = left.join(right, how=how, suffixes=suffixes)
+    right = pd.DataFrame({column: [2]})
+    expected_suffixes, actual_suffixes = iter(suffixes), iter(suffixes)
+    expected = left.join(right, how=how, suffixes=expected_suffixes)
     actual = cudf.from_pandas(left).join(
-        cudf.from_pandas(right), how=how, suffixes=suffixes
+        cudf.from_pandas(right), how=how, suffixes=actual_suffixes
     )
     assert_eq(expected, actual)
+    assert list(expected_suffixes) == list(actual_suffixes)
 
 
 def test_join_legacy_warning_error_preserves_inputs():

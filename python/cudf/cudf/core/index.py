@@ -105,6 +105,12 @@ def ensure_index(index_like: Any, nan_as_null=no_default) -> Index:
     return index_like
 
 
+def _value_dtype(dtype: DtypeObj) -> DtypeObj:
+    if isinstance(dtype, CategoricalDtype):
+        return dtype.categories.dtype
+    return dtype
+
+
 def _get_result_name(
     left_name: Hashable, right_name: Hashable
 ) -> Hashable | None:
@@ -829,22 +835,15 @@ class Index(SingleColumnFrame):
             self_kind = self.dtype.kind
             other_kind = other.dtype.kind
 
-            if self_kind in "Mm" or other_kind in "Mm":
-                # The merge decategorizes its keys. Inspect their value
-                # dtypes before it can stringify timestamps or timedeltas.
-                left, right = (
-                    dtype.categories.dtype
-                    if isinstance(dtype, CategoricalDtype)
-                    else dtype
-                    for dtype in (self.dtype, other.dtype)
-                )
-                if left.kind != right.kind or (
-                    isinstance(left, pd.DatetimeTZDtype)
-                    != isinstance(right, pd.DatetimeTZDtype)
-                ):
-                    raise MixedTypeError(
-                        "Cannot perform union with mixed types"
-                    )
+            # A merge can stringify timestamps. Check the value dtypes
+            # even when both operands are categorical.
+            left, right = _value_dtype(self.dtype), _value_dtype(other.dtype)
+            if (left.kind in "Mm" or right.kind in "Mm") and (
+                left.kind != right.kind
+                or isinstance(left, pd.DatetimeTZDtype)
+                != isinstance(right, pd.DatetimeTZDtype)
+            ):
+                raise MixedTypeError("Cannot perform union with mixed types")
 
             if (self_kind == "b" and other_kind != "b") or (
                 self_kind != "b" and other_kind == "b"
@@ -1932,7 +1931,12 @@ class Index(SingleColumnFrame):
 
         keys = [(lcol, rcol)]
         if lcol.dtype.kind == "f":
-            extra = _categorical_precision_keys(needle, haystack)
+            # Keep the original integer categories on either side, even
+            # when both operands are categorical.
+            if _value_dtype(needle.dtype).kind == "f":
+                extra = _categorical_precision_keys(lcol, self._column)
+            else:
+                extra = _categorical_precision_keys(needle, haystack)
             if extra is not None:
                 keys.append(extra)
         with access_columns(keys, mode="read", scope="internal"):

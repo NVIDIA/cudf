@@ -142,7 +142,11 @@ void bench_read_encoding(nvbench::state& state,
   cuio_source_sink_pair source_sink(source_type);
 
   auto const num_rows_written = [&]() {
-    auto const leaf_types = cycle_dtypes(d_types, num_cols);
+    // With a `struct_depth` axis, each column is a struct of `d_types` leaves.
+    auto const struct_depth =
+      static_cast<cudf::size_type>(state.get_int64_or_default("struct_depth", 0));
+    auto const leaf_types =
+      cycle_dtypes(struct_depth > 0 ? std::vector{cudf::type_id::STRUCT} : d_types, num_cols);
     // Set the string length distribution so the `max_string_length` axis can raise the maximum
     // string length above the generator's default of 32, which the axis also defaults to. Nested
     // tables do not use this profile.
@@ -156,6 +160,7 @@ void bench_read_encoding(nvbench::state& state,
           0,
           static_cast<cudf::size_type>(state.get_int64_or_default("max_string_length", 32)))
         .null_probability(null_probability_from_percent(null_percent));
+    if (struct_depth > 0) { profile_builder.struct_depth(struct_depth).struct_types(d_types); }
     auto const tbl =
       nesting > 0 ? create_nested_table(leaf_types, data_size, cardinality, run_length, nesting)
                   : create_random_table(leaf_types, table_size_bytes{data_size}, profile_builder);
@@ -181,51 +186,6 @@ void bench_read_encoding(nvbench::state& state,
       write_opts.set_max_page_fragment_size(page_rows);
     }
     cudf::io::write_parquet(write_opts);
-    return view.num_rows();
-  }();
-
-  parquet_read_common(num_rows_written, num_cols, source_sink, state);
-}
-
-/**
- * @brief Reads struct columns whose leaves are all written with the requested encoding
- *
- * `null_percent` applies at every level, so rows are null at the struct and at the leaves
- * independently.
- *
- * @param state nvbench state
- * @param leaf_types Leaf types of each struct
- */
-void bench_read_struct_encoding(nvbench::state& state, std::vector<cudf::type_id> const& leaf_types)
-{
-  auto const encoding     = retrieve_column_encoding_enum(state.get_string("encoding"));
-  auto const source_type  = retrieve_io_type_enum(state.get_string("io_type"));
-  auto const data_size    = static_cast<size_t>(state.get_int64("data_size"));
-  auto const null_percent = state.get_int64("null_percent");
-  auto const depth        = static_cast<cudf::size_type>(state.get_int64("struct_depth"));
-
-  cuio_source_sink_pair source_sink(source_type);
-  auto const num_rows_written = [&]() {
-    data_profile const profile = data_profile_builder()
-                                   .cardinality(0)
-                                   .avg_run_length(1)
-                                   .struct_depth(depth)
-                                   .struct_types(leaf_types)
-                                   .null_probability(null_probability_from_percent(null_percent));
-    auto const tbl = create_random_table(
-      cycle_dtypes({cudf::type_id::STRUCT}, num_cols), table_size_bytes{data_size}, profile);
-    auto const view = tbl->view();
-
-    cudf::io::table_input_metadata metadata(view);
-    for (cudf::size_type col_idx = 0; col_idx < view.num_columns(); col_idx++) {
-      set_encoding_recursive(metadata.column_metadata[col_idx], view.column(col_idx), encoding);
-    }
-    cudf::io::write_parquet(
-      cudf::io::parquet_writer_options::builder(source_sink.make_sink_info(), view)
-        .metadata(std::move(metadata))
-        .compression(cudf::io::compression_type::NONE)
-        .dictionary_policy(cudf::io::dictionary_policy::NEVER)
-        .write_v2_headers(true));
     return view.num_rows();
   }();
 
@@ -314,12 +274,12 @@ void BM_parquet_read_delta_string(nvbench::state& state)
 
 void BM_parquet_read_delta_struct_binary(nvbench::state& state)
 {
-  bench_read_struct_encoding(state, {cudf::type_id::INT32, cudf::type_id::INT64});
+  bench_read_encoding(state, {cudf::type_id::INT32, cudf::type_id::INT64});
 }
 
 void BM_parquet_read_delta_struct_string(nvbench::state& state)
 {
-  bench_read_struct_encoding(state, {cudf::type_id::STRING, cudf::type_id::STRING});
+  bench_read_encoding(state, {cudf::type_id::STRING, cudf::type_id::STRING});
 }
 
 void BM_parquet_read_delta_binary_nullable_page_sizes(nvbench::state& state)
@@ -361,6 +321,9 @@ NVBENCH_BENCH(BM_parquet_read_delta_struct_binary)
   .add_int64_axis("null_percent", {0, 1, 10, 50})
   .add_string_axis("encoding", {"DELTA_BINARY_PACKED"})
   .add_string_axis("io_type", {"DEVICE_BUFFER"})
+  .add_int64_axis("cardinality", {0})
+  .add_int64_axis("run_length", {1})
+  .add_int64_axis("nesting", {0})
   .add_int64_axis("struct_depth", {1, 3})
   .add_int64_axis("data_size", {64 << 20, 512 << 20});
 
@@ -370,6 +333,9 @@ NVBENCH_BENCH(BM_parquet_read_delta_struct_string)
   .add_int64_axis("null_percent", {0, 1, 10, 50})
   .add_string_axis("encoding", {"DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY"})
   .add_string_axis("io_type", {"DEVICE_BUFFER"})
+  .add_int64_axis("cardinality", {0})
+  .add_int64_axis("run_length", {1})
+  .add_int64_axis("nesting", {0})
   .add_int64_axis("struct_depth", {1, 3})
   .add_int64_axis("data_size", {64 << 20, 512 << 20});
 

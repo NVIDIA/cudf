@@ -483,6 +483,20 @@ class ColumnAccessor(MutableMapping):
         None, this function operates in-place.
         """
         name = self._pad_key(name)
+        if (
+            self.multiindex
+            and self._level_dtypes is not None
+            and isinstance(name, tuple)
+        ):
+            # Empty strings in temporal levels denote missing labels.
+            name = tuple(
+                pd.NaT
+                if isinstance(label, str)
+                and not label
+                and (dtype.kind in "Mm" or isinstance(dtype, pd.PeriodDtype))
+                else label
+                for label, dtype in zip(name, self._level_dtypes, strict=True)
+            )
         if name in self._data:
             raise ValueError(f"Cannot insert '{name}', already exists")
 
@@ -499,7 +513,9 @@ class ColumnAccessor(MutableMapping):
         elif old_ncols > 0 and len(value) != self.nrows:
             raise ValueError("All columns must be of equal length")
 
-        if cudf.get_option("mode.pandas_compatible"):
+        # MultiIndex labels are already padded tuples. The single-level
+        # mixed-dtype check would rebuild two identical MultiIndexes.
+        if not self.multiindex and cudf.get_option("mode.pandas_compatible"):
             try:
                 pd_idx1 = pd.Index(
                     [*list(self.names), name], dtype=self.label_dtype
@@ -515,7 +531,7 @@ class ColumnAccessor(MutableMapping):
                     )
             except Exception as e:
                 raise e
-        else:
+        elif not self.multiindex:
             self.label_dtype = None
         # TODO: we should move all insert logic here
         if loc == old_ncols:

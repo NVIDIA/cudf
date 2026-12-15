@@ -1799,6 +1799,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                             scatter_map
                         ]
         elif is_scalar(arg) or isinstance(arg, tuple):
+            if self._data.multiindex:
+                prefix = arg if isinstance(arg, tuple) else (arg,)
+                if len(prefix) < self._data.nlevels:
+                    group = self._data._select_by_label_with_wildcard(prefix)
+                    if group:
+                        if isinstance(value, DataFrame):
+                            _setitem_with_dataframe(
+                                self, value, list(group), None
+                            )
+                        else:
+                            for col in group:
+                                self[col] = value
+                        return
             if isinstance(value, DataFrame):
                 _setitem_with_dataframe(
                     input_df=self,
@@ -1852,6 +1865,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         name=arg,
                         value=value,
                         ignore_index=False,
+                        check_key=True,
                     )
 
         elif can_convert_to_column(arg):
@@ -2060,11 +2074,15 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         1  1  4
         2  2  5
         """
-        new_df = self.copy(deep=False)
-        for k, v in kwargs.items():
-            key = new_df._new_column_key(k, assign=True)
-            new_df[key] = v(new_df) if callable(v) else v
-        return new_df
+        return self._assign_columns(self.copy(deep=False), kwargs)
+
+    def _assign_columns(self, result, kwargs):
+        # Keyword names are unique. Reuse the original groups across
+        # insertions instead of rebuilding the growing column index.
+        for name, value in kwargs.items():
+            key = self._new_column_key(name, assign=True)
+            result[key] = value(result) if callable(value) else value
+        return result
 
     @classmethod
     @_performance_tracking
@@ -3998,15 +4016,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     "Item must have length equal to number of levels."
                 )
             return key
-        if not PANDAS_GE_31 or key in self._data.to_pandas_index:
+        if key in self._data._grouped_data:
             return key
-        if get_option("mode.pandas_compatible"):
-            raise NotImplementedError(
-                "Deprecated MultiIndex expansion requires pandas insertion semantics"
-            )
+        if not PANDAS_GE_31:
+            return self._data._pad_key(key)
         hint = "Use a full-length tuple key instead."
         if assign:
-            key = (key,) + ("",) * (self._data.nlevels - 1)
+            key = self._data._pad_key(key)
             hint = f"DataFrame.assign cannot take a tuple key; use df[{key}] = ... instead."
         _warn_pandas_31_deprecation(
             "Setting a new column on a DataFrame with a MultiIndex using a "
@@ -4054,10 +4070,20 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             value=value,
             nan_as_null=nan_as_null,
             ignore_index=False,
+            check_key=True,
         )
 
     @_performance_tracking
-    def _insert(self, loc, name, value, nan_as_null=None, ignore_index=True):
+    def _insert(
+        self,
+        loc,
+        name,
+        value,
+        nan_as_null=None,
+        ignore_index=True,
+        *,
+        check_key=False,
+    ):
         """
         Same as `insert`, with additional `ignore_index` param.
 
@@ -4067,7 +4093,6 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             If False, a reindexing operation is performed if
             `value.index` is not equal to `self.index`.
         """
-        name = self._new_column_key(name, assign=False)
         num_cols = self._num_columns
         if loc < 0:
             loc += num_cols + 1
@@ -4120,6 +4145,15 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 length=len(self),
                 dtype=dtype,
             )
+
+        if check_key and self._data.multiindex:
+            # Convert unsupported inputs before warning so pandas fallback
+            # emits only one warning. Validate before changing an empty axis.
+            if not isinstance(value, (Series, pd.Series, ColumnBase)) and len(
+                value
+            ):
+                value = as_column(value, nan_as_null=nan_as_null)
+            name = self._new_column_key(name, assign=False)
 
         if len(self) == 0:
             if isinstance(value, (pd.Series, Series)):

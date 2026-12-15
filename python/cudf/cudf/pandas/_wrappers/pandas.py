@@ -309,6 +309,19 @@ def _groupby_fast_rejection(*args, **kwargs):
     return None
 
 
+_assign = _FunctionProxy(cudf.DataFrame.assign, pd.DataFrame.assign)
+
+
+@functools.wraps(pd.DataFrame.assign)
+def _DataFrame_assign(self, **kwargs):
+    frame = self._fsproxy_wrapped
+    if isinstance(frame, cudf.DataFrame) and frame._data.multiindex:
+        # Dispatch each write separately so fallback on a later key
+        # cannot replay an earlier user callback.
+        return frame._assign_columns(self.copy(deep=False), kwargs)
+    return _assign(self, **kwargs)
+
+
 DataFrame = make_final_proxy_type(
     "DataFrame",
     cudf.DataFrame,
@@ -316,6 +329,7 @@ DataFrame = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=cudf.from_pandas,
     additional_attributes={
+        "assign": _DataFrame_assign,
         "groupby": _FastSlowAttribute(
             "groupby", fast_rejection=_groupby_fast_rejection
         ),

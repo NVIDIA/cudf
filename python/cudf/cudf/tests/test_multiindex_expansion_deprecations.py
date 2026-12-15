@@ -70,3 +70,66 @@ def test_multiindex_column_expansion_warning(operation, key, empty):
     ]
     assert len(actual_warnings) == int(PANDAS_GE_31 and isinstance(key, str))
     assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("key", ["a", ("a",)])
+def test_multiindex_existing_group(key):
+    expected = pd.DataFrame(
+        [[1, 3, 5], [4, 5, 6]],
+        columns=pd.MultiIndex.from_tuples(
+            [("a", "b"), ("a", "c"), ("d", "e")]
+        ),
+    )
+    actual = cudf.from_pandas(expected)
+    expected[key] = 2
+    actual[key] = 2
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_multiindex_internal_insert_no_warning(compatible):
+    expected = pd.DataFrame(
+        [[1]],
+        columns=pd.MultiIndex.from_tuples([("a", "b")]),
+        index=pd.Index([1], name="row"),
+    )
+    actual = cudf.from_pandas(expected)
+    with (
+        cudf.option_context("mode.pandas_compatible", compatible),
+        warnings.catch_warnings(),
+    ):
+        warnings.simplefilter("error", pd.errors.Pandas4Warning)
+        table = actual.to_arrow()
+    assert table.num_columns == 2
+    assert table.num_rows == 1
+
+
+@pytest.mark.parametrize("compatible", [True, False])
+def test_multiindex_assign_reuses_column_groups(monkeypatch, compatible):
+    original = pd.DataFrame(
+        [[1]], columns=pd.MultiIndex.from_tuples([("a", "b")])
+    )
+    frame = cudf.from_pandas(original)
+
+    def fail(*args, **kwargs):
+        pytest.fail("materialized a pandas MultiIndex")
+
+    with (
+        monkeypatch.context() as m,
+        warnings.catch_warnings(),
+        cudf.option_context("mode.pandas_compatible", compatible),
+    ):
+        warnings.simplefilter("ignore", pd.errors.Pandas4Warning)
+        m.setattr(pd.MultiIndex, "from_tuples", fail)
+        result = frame.assign(one=1, two=2, three=3)
+    assert result.shape == (1, 4)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+def test_multiindex_warning_as_error_preserves_empty_frame():
+    expected = pd.DataFrame(columns=pd.MultiIndex.from_tuples([("a", "b")]))
+    frame = cudf.from_pandas(expected)
+    with warnings.catch_warnings(), pytest.raises(pd.errors.Pandas4Warning):
+        warnings.simplefilter("error", pd.errors.Pandas4Warning)
+        frame["new"] = [2, 3]
+    assert_eq(frame, expected)

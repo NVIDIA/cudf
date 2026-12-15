@@ -435,7 +435,6 @@ cdef class ParquetReaderOptions:
             return None
         return [name.decode() for name in names.value()]
 
-
     cpdef void set_timestamp_type(self, DataType type_):
         """
         Sets the timestamp type to which all timestamp columns are cast.

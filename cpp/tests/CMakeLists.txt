@@ -48,8 +48,8 @@ endif()
 #
 # **Guidelines:**
 #
-# * Tests using <=1 GB: Use default (no GPUS/PERCENT parameters, defaults to 7%)
-# * Tests using >1 GB: Mark as "GPUS 1 PERCENT 100" to reserve the entire GPU
+# * Tests using <=1 GB: Use default (7%)
+# * Tests using >1 GB: Add the test to `_cudf_full_gpu_tests` to reserve the entire GPU
 #
 # Marking large tests with PERCENT 100 prevents memory oversubscription and ensures only one large
 # test runs at a time, while smaller tests can still run in parallel.
@@ -164,8 +164,8 @@ endif()
 # * test options ----------------------------------------------------------------------------------
 
 # GPU reservation: these tests use more than 1 GB of GPU memory, so they reserve the whole GPU
-set(_cudf_full_gpu_tests COPYING_TEST JOIN_TEST LARGE_STRINGS_CSV_TEST LARGE_STRINGS_TEST ORC_TEST
-                         PARQUET_TEST RESHAPE_TEST
+set(_cudf_full_gpu_tests COPYING_TEST JOIN_TEST LARGE_STRINGS_CSV_TEST LARGE_STRINGS_TEST
+                         PARQUET_LARGE_INPUT_TEST RESHAPE_TEST
 )
 foreach(_cudf_gpu_test IN LISTS _cudf_full_gpu_tests)
   rapids_test_gpu_requirements(
@@ -191,7 +191,7 @@ if(TARGET DOCS_TEST)
   target_link_libraries(DOCS_TEST PRIVATE rtcx::rtcx)
 endif()
 target_link_libraries(INTEROP_TEST PRIVATE nanoarrow::nanoarrow)
-target_link_libraries(PARQUET_DELETION_VECTORS_TEST PRIVATE roaring roaring_definitions)
+target_link_libraries(PARQUET_READER_TEST PRIVATE roaring roaring_definitions)
 target_link_libraries(ROARING_BITMAP_TEST PRIVATE roaring roaring_definitions)
 target_link_libraries(STREAM_ROARING_BITMAP_TEST PRIVATE roaring roaring_definitions)
 

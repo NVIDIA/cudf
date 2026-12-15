@@ -13,6 +13,15 @@ if [[ ${RAPIDS_BUILD_TYPE:-} == pull-request ]]; then
     test_timeout=1800
 fi
 
+# The CI jobs use four pytest workers. Budget the Polars pools together so
+# each worker does not try to use all available CPUs.
+if [[ ! -v POLARS_MAX_THREADS ]]; then
+    available_cpus=$(nproc)
+    polars_threads=$((available_cpus / 4))
+    export POLARS_MAX_THREADS=$((polars_threads > 0 ? polars_threads : 1))
+fi
+printf 'Polars threads per pytest worker: %s\n' "$POLARS_MAX_THREADS"
+
 cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")"/../python/cudf_polars/
 
 python "${TIMEOUT_TOOL_PATH}" --enable-python "${test_timeout}" \

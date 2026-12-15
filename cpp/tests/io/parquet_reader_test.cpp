@@ -4138,6 +4138,43 @@ TEST_F(ParquetReaderTest, FilterWithColumnProjection)
   }
 }
 
+TEST_F(ParquetReaderTest, FilterOnPandasIndexColumn)
+{
+  column_wrapper<int32_t> idx{0, 1, 2, 1};
+  column_wrapper<int64_t> value{10, 11, 12, 13};
+  auto const table = table_view{{idx, value}};
+
+  cudf::io::table_input_metadata metadata(table);
+  metadata.column_metadata[0].set_name("idx");
+  metadata.column_metadata[1].set_name("value");
+
+  auto const filepath = temp_env->get_temp_filepath("FilterOnPandasIndexColumn.parquet");
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, table)
+      .metadata(metadata)
+      .key_value_metadata({{{"pandas", R"("index_columns": ["idx"])"}}})
+      .build());
+
+  // The filter column is also the pandas index column, so it is read once as the index column
+  auto one             = cudf::numeric_scalar<int32_t>{1};
+  auto const lit       = cudf::ast::literal{one};
+  auto const col_ref   = cudf::ast::column_name_reference{"idx"};
+  auto const read_expr = cudf::ast::operation(cudf::ast::ast_operator::EQUAL, col_ref, lit);
+  auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+                           .use_pandas_metadata(true)
+                           .column_names({"value"})
+                           .filter(read_expr)
+                           .build();
+  auto const result = cudf::io::read_parquet(read_opts);
+
+  column_wrapper<int32_t> expected_idx{1, 1};
+  column_wrapper<int64_t> expected_value{11, 13};
+  CUDF_TEST_EXPECT_TABLES_EQUAL(result.tbl->view(), table_view({expected_idx, expected_value}));
+  ASSERT_EQ(result.metadata.schema_info.size(), 2);
+  EXPECT_EQ(result.metadata.schema_info[0].name, "idx");
+  EXPECT_EQ(result.metadata.schema_info[1].name, "value");
+}
+
 TEST_F(ParquetReaderTest, FilterReferenceExpression)
 {
   auto [src, filepath] = create_parquet_with_stats("FilterReferenceExpression.parquet");

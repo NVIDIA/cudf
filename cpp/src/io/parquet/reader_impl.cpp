@@ -657,8 +657,11 @@ reader_impl::reader_impl(std::size_t chunk_read_limit,
   if (options.get_filter().has_value() and has_column_selection) {
     // list, struct, dictionary are not supported by AST filter yet.
     // extract columns not present in get_column_names() & keep count to remove at end.
-    filter_only_columns_names = get_column_names_in_expression(
-      options.get_filter(), *select_column_names, options, _metadata->get_schema_tree());
+    filter_only_columns_names =
+      get_column_names_in_expression(options.get_filter(),
+                                     get_filter_skip_names(options, *select_column_names),
+                                     options,
+                                     _metadata->get_schema_tree());
     _num_filter_only_columns = filter_only_columns_names->size();
   }
   std::tie(_input_columns, _output_buffers, _output_column_schemas) = _metadata->select_columns(
@@ -995,6 +998,17 @@ std::optional<reader_column_schema> reader_impl::output_column_schema(size_t ind
   return _reader_column_schema.has_value()
            ? std::make_optional<reader_column_schema>((*_reader_column_schema)[index])
            : std::nullopt;
+}
+
+std::vector<std::string> reader_impl::get_filter_skip_names(
+  parquet_reader_options const& options, std::vector<std::string> const& select_column_names) const
+{
+  auto skip_names = select_column_names;
+  // Pandas index columns are always selected, so a filter on one must not read it again
+  if (options.is_enabled_use_pandas_metadata()) {
+    std::ranges::move(_metadata->get_pandas_index_names(), std::back_inserter(skip_names));
+  }
+  return skip_names;
 }
 
 column_selection_options reader_impl::make_column_selection_options(

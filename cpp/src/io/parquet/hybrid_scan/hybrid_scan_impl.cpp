@@ -275,7 +275,10 @@ void hybrid_scan_reader_impl::select_columns(read_columns_mode columns_mode,
     std::optional<std::vector<std::string>> filter_only_columns_names;
     if (options.get_filter().has_value() and select_column_names.has_value()) {
       filter_only_columns_names = parquet::detail::get_column_names_in_expression(
-        options.get_filter(), *select_column_names, options, _extended_metadata->get_schema_tree());
+        options.get_filter(),
+        get_filter_skip_names(options, *select_column_names),
+        options,
+        _extended_metadata->get_schema_tree());
       _num_filter_only_columns = filter_only_columns_names->size();
     }
     std::tie(_input_columns, _output_buffers, _output_column_schemas) =

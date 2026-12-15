@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 
@@ -9,7 +9,7 @@ import pytest
 import cudf
 from cudf import concat
 from cudf.testing import assert_eq
-from cudf.testing._utils import assert_exceptions_equal
+from cudf.testing._utils import assert_exceptions_equal, ignore_inplace_warning
 
 
 @pytest.mark.parametrize("subset", ["a", ["a"], ["a", "B"]])
@@ -40,6 +40,7 @@ def test_drop_duplicates_with_duplicate_column_names():
     assert_eq(result1, expected1)
 
 
+@ignore_inplace_warning("DataFrame.drop_duplicates")
 def test_drop_duplicates():
     pdf = pd.DataFrame(
         {
@@ -53,8 +54,7 @@ def test_drop_duplicates():
     # single column
     result = gdf.copy()
     result.drop_duplicates("AAA", inplace=True)
-    expected = pdf.copy()
-    expected.drop_duplicates("AAA", inplace=True)
+    expected = pdf.drop_duplicates("AAA")
     assert_eq(result, expected)
 
     result = gdf.drop_duplicates("AAA", keep="last")
@@ -209,6 +209,7 @@ def test_drop_duplicates_tuple():
     assert_eq(result, expected)
 
 
+@ignore_inplace_warning("DataFrame.drop_duplicates")
 @pytest.mark.parametrize(
     "df",
     [
@@ -265,6 +266,7 @@ def test_dataframe_drop_duplicates_numeric_method():
     )
 
 
+@ignore_inplace_warning("DataFrame.drop_duplicates")
 def test_dataframe_drop_duplicates_method():
     pdf = pd.DataFrame(
         [(1, 2, "a"), (2, 3, "b"), (3, 4, "c"), (2, 3, "d"), (3, 5, "c")],
@@ -463,6 +465,7 @@ def test_drop_duplicates_NA_for_take_all():
     assert_eq(result, expected)
 
 
+@ignore_inplace_warning("DataFrame.drop_duplicates")
 def test_drop_duplicates_inplace():
     orig = pd.DataFrame(
         {

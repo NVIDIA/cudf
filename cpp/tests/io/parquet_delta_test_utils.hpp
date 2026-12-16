@@ -368,8 +368,12 @@ inline std::vector<std::string> delta_test_strings(int n,
     auto const length = 1 + static_cast<size_t>(delta_test_rand(seed) % max_length);
     std::string s;
     if (shared_prefixes && !prev.empty()) {
-      auto const keep = delta_test_rand(seed) % (std::min(prev.size(), length) + 1);
-      s               = prev.substr(0, keep);
+      auto keep = delta_test_rand(seed) % (std::min(prev.size(), length) + 1);
+      // Back up to a code point boundary so the prefix stays valid UTF-8.
+      while (keep > 0 && (static_cast<unsigned char>(prev[keep]) & 0xc0) == 0x80) {
+        --keep;
+      }
+      s = prev.substr(0, keep);
     }
     while (s.size() < length) {
       auto const r         = delta_test_rand(seed);

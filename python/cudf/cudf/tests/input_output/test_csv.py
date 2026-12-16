@@ -1624,7 +1624,10 @@ def test_csv_writer_rejects_ambiguous_unquoted_header(
 @pytest.mark.parametrize(
     "label, terminator", [("left<", "<>"), ("和日", "前日")]
 )
-def test_csv_writer_unquoted_header_with_partial_terminator(label, terminator):
+@pytest.mark.parametrize("compatible", [False, True])
+def test_csv_writer_unquoted_header_with_partial_terminator(
+    label, terminator, compatible
+):
     pdf = pd.DataFrame({label: ["value"]})
     kwargs = {
         "index": False,
@@ -1634,7 +1637,7 @@ def test_csv_writer_unquoted_header_with_partial_terminator(label, terminator):
     with pytest.raises(csv.Error, match="need to escape") as expected:
         pdf.to_csv(**kwargs)
     with (
-        cudf.option_context("mode.pandas_compatible", True),
+        cudf.option_context("mode.pandas_compatible", compatible),
         pytest.raises(csv.Error) as got,
     ):
         cudf.from_pandas(pdf).to_csv(**kwargs)
@@ -1719,16 +1722,26 @@ def test_csv_writer_terminator_sep(lineterminator, sep, cudf_mixed_dataframe):
     assert_eq(df, got)
 
 
-@pytest.mark.parametrize(
-    "quoting, header",
-    [(csv.QUOTE_MINIMAL, '"right>edge"'), (csv.QUOTE_NONE, "right>edge")],
-)
-def test_csv_writer_custom_terminator_header_quote_style(quoting, header):
+def test_csv_writer_custom_terminator_header_quote_style():
     frame = cudf.DataFrame({"right>edge": ["value"]})
     assert (
-        frame.to_csv(index=False, lineterminator="<>", quoting=quoting)
-        == f"{header}<>value<>"
+        frame.to_csv(index=False, lineterminator="<>")
+        == '"right>edge"<>value<>'
     )
+
+
+def test_csv_writer_uses_validated_index_name():
+    class Name:
+        def __init__(self):
+            self.calls = 0
+
+        def __str__(self):
+            self.calls += 1
+            return "id" if self.calls == 1 else "invalid,name"
+
+    frame = cudf.DataFrame({"a": [1]})
+    frame.index.name = Name()
+    assert frame.to_csv(quoting=csv.QUOTE_NONE) == "id,a\n0,1\n"
 
 
 @pytest.mark.parametrize("terminator", ["-", ":|", "日-"])
@@ -1750,17 +1763,6 @@ def test_csv_writer_timestamp_strings_custom_terminator(terminator, chunksize):
         "chunksize": chunksize,
     }
     assert cudf.from_pandas(pdf).to_csv(**options) == pdf.to_csv(**options)
-
-
-@pytest.mark.parametrize(
-    "label, terminator", [("left<", "<>"), ("和日", "前日")]
-)
-def test_csv_writer_raw_header_with_partial_terminator(label, terminator):
-    with cudf.option_context("mode.pandas_compatible", False):
-        result = cudf.DataFrame({label: ["value"]}).to_csv(
-            index=False, quoting=csv.QUOTE_NONE, lineterminator=terminator
-        )
-    assert result == f"{label}{terminator}value{terminator}"
 
 
 @pytest.mark.parametrize(

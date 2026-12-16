@@ -504,12 +504,11 @@ def to_csv(
                 "Dataframe doesn't have the labels provided in columns"
             )
 
+    col_names = _csv_column_names(df, index, na_rep) if header else []
     if header and quoting == csv.QUOTE_NONE:
-        col_names = _csv_column_names(df, index, na_rep)
         raw_header = sep.join(col_names)
         special = {sep, "\r", "\n"}
-        if get_option("mode.pandas_compatible"):
-            special.update(lineterminator or "")
+        special.update(lineterminator or "")
         if any(not special.isdisjoint(name) for name in col_names) or (
             lineterminator
             and (raw_header + lineterminator).find(lineterminator)
@@ -546,6 +545,7 @@ def to_csv(
             file_obj = ioutils.get_IOBase_writer(file_obj)
             _plc_write_csv(
                 df,
+                col_names,
                 path_or_buf=file_obj,
                 sep=sep,
                 na_rep=na_rep,
@@ -559,6 +559,7 @@ def to_csv(
     else:
         _plc_write_csv(
             df,
+            col_names,
             path_or_buf=path_or_buf,
             sep=sep,
             na_rep=na_rep,
@@ -577,6 +578,7 @@ def to_csv(
 
 def _plc_write_csv(
     table: DataFrame,
+    col_names: list[str],
     path_or_buf=None,
     sep: str = ",",
     na_rep: str = "",
@@ -603,7 +605,6 @@ def _plc_write_csv(
 
     with access_columns(*columns_list, mode="read", scope="internal"):
         columns = [col.plc_column for col in columns_list]
-        col_names = _csv_column_names(table, index, na_rep) if header else []
         try:
             # Map csv.QUOTE_* to QuoteStyle
             quote_style = (

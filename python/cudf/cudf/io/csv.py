@@ -503,6 +503,8 @@ def to_csv(
             )
 
     writer_na_rep = na_rep
+    # Native CSV uses libcudf's ISO timestamp format. Select the format
+    # once for all fields, including categorical data and index levels.
     format_datetimes = False
     if get_option("mode.pandas_compatible"):
         output_columns = [*(df.index._columns if index else ()), *df._columns]
@@ -542,20 +544,25 @@ def to_csv(
         or categorical_index
         or categorical_levels
     ):
+        categorical_values = partial(
+            _csv_categorical_values,
+            na_rep=na_rep,
+            format_datetimes=format_datetimes,
+        )
         df = df.copy(deep=False)
         for col_name, col in df._column_labels_and_values:
             if isinstance(col.dtype, CategoricalDtype):
-                df._data[col_name] = _csv_categorical_values(col, na_rep)
+                df._data[col_name] = categorical_values(col)
 
         if categorical_index:
             df.index = Index._from_column(
-                _csv_categorical_values(df.index._column, na_rep),
+                categorical_values(df.index._column),
                 name=df.index.name,
             )
         elif categorical_levels:
             df.index = df.index._from_columns_like_self(
                 [
-                    _csv_categorical_values(col, na_rep, is_level=True)
+                    categorical_values(col, is_level=True)
                     if isinstance(col, CategoricalColumn)
                     else col
                     for col in df.index._columns
@@ -625,13 +632,13 @@ def to_csv(
         return path_or_buf.read()
 
 
-def _csv_categorical_values(col, na_rep, *, is_level=False):
+def _csv_categorical_values(col, *, na_rep, format_datetimes, is_level=False):
     values = col.astype(col.categories.dtype)
     if (
-        not len(col)
+        not format_datetimes
+        or not len(col)
         or PANDAS_GE_31
         or not isinstance(values, DatetimeColumn)
-        or not get_option("mode.pandas_compatible")
     ):
         return values
 

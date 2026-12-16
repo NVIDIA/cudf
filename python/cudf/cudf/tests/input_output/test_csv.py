@@ -2445,6 +2445,23 @@ def test_csv_reader_category(dtype):
     assert_eq(expected, actual, check_dtype=True)
 
 
+@pytest.mark.parametrize("categorical", [True, False])
+@pytest.mark.parametrize("compatible", [True, False])
+def test_csv_datetime_format_and_nulls(categorical, compatible):
+    values = pd.Series(pd.to_datetime(["2024-01-03", None]).as_unit("s"))
+    if categorical:
+        values = values.astype("category")
+    frame = values.to_frame(name="when")
+    kwargs = {"index": False, "na_rep": "NA"}
+    expected = (
+        frame.to_csv(**kwargs)
+        if compatible
+        else "when\n2024-01-03T00:00:00Z\nNA\n"
+    )
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        assert cudf.from_pandas(frame).to_csv(**kwargs) == expected
+
+
 def test_csv_writer_datetime_sep():
     df = cudf.DataFrame(
         {"a": cudf.Series([22343, 2323423, 234324234], dtype="datetime64[ns]")}

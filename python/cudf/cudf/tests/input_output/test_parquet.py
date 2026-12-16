@@ -654,6 +654,29 @@ def test_parquet_named_ranges_across_files(
         assert result.shape == (0, 0)
 
 
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("skip_rows", [0, 1])
+@pytest.mark.parametrize("shorter", [False, True])
+def test_parquet_single_stale_range(tmp_path, low_memory, skip_rows, shorter):
+    frame = pd.DataFrame(
+        {"x": range(4)}, index=pd.RangeIndex(10, 18, 2, name="k")
+    )
+    if shorter:
+        # Concatenation keeps the shorter range of the first table.
+        table = pa.concat_tables(
+            [pa.Table.from_pandas(frame.iloc[i : i + 2]) for i in (0, 2)]
+        )
+    else:
+        # Slicing keeps the longer range of the original table.
+        table = pa.Table.from_pandas(frame).slice(0, 2)
+    path = tmp_path / "stale.parquet"
+    pq.write_table(table, path, row_group_size=1)
+    expected = frame.reset_index(drop=True).iloc[skip_rows : len(table)]
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(path, skip_rows=skip_rows)
+    assert_eq(expected, result)
+
+
 @pytest.mark.parametrize("nrows", [None, 3])
 def test_parquet_stale_ranges_across_files(tmp_path, nrows):
     frame = pd.DataFrame(

@@ -2786,6 +2786,10 @@ def _process_metadata(
                 idx = ranges[0][
                     skip_rows : skip_rows + nrows if nrows > -1 else None
                 ]
+                # Slicing or concatenating Arrow tables can leave stale
+                # range metadata. A zero-column table has no decoded length.
+                if names and len(idx) != len(df):
+                    idx = RangeIndex(skip_rows, skip_rows + len(df))
             else:
                 # The reader reports counts for the first chunk's selected
                 # rows. Partial reads need the full lengths from footers.

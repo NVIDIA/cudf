@@ -48,12 +48,12 @@ class _Resampler(GroupBy):
             func, *args, engine=engine, engine_kwargs=engine_kwargs, **kwargs
         )
         if len(self.grouping.bin_labels) != len(result):
-            index = cudf.Index(
-                self.grouping.bin_labels, name=self.grouping.names[0]
-            )
             return self._restore_freq(
                 result._align_to_index(
-                    index, how="right", sort=False, allow_non_unique=True
+                    self.grouping.bin_labels,
+                    how="right",
+                    sort=False,
+                    allow_non_unique=True,
                 )
             )
         else:
@@ -76,12 +76,12 @@ class _Resampler(GroupBy):
         # the freq.
         result = super().size()
         if len(self.grouping.bin_labels) != len(result):
-            index = cudf.Index(
-                self.grouping.bin_labels, name=self.grouping.names[0]
-            )
             result = (
                 result._align_to_index(
-                    index, how="right", sort=False, allow_non_unique=True
+                    self.grouping.bin_labels,
+                    how="right",
+                    sort=False,
+                    allow_non_unique=True,
                 )
                 .fillna(0)
                 .astype(result.dtype)
@@ -390,6 +390,10 @@ def _get_timestamp_range_edges(
             # might contain a DST transition (23H, 24H, or 25H).
             # So "pretend" the dates are naive when adjusting the endpoints
             first = first.tz_localize(None)
+            # Zoned days use calendar boundaries. For a right-closed bin,
+            # include the preceding midnight even if data starts mid-day.
+            if index_tz is not None and closed == "right":
+                first = first.normalize()
             last = last.tz_localize(None)
             if isinstance(origin, pd.Timestamp):
                 origin = origin.tz_localize(None)

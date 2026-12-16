@@ -424,3 +424,16 @@ def test_date_range_serializes_weekday(freq):
     result = cudf.DatetimeIndex.deserialize(header, frames)
     assert result.to_arrow().equals(index.to_arrow())
     assert result.freq == index.freq
+
+
+def test_date_range_repeated_hour_after_reading_local_time():
+    kwargs = {
+        "start": "2016-11-06",
+        "periods": 5,
+        "freq": "h",
+        "tz": "US/Eastern",
+    }
+    source = cudf.Series(cudf.date_range(**kwargs))
+    expected = pd.Series(pd.date_range(**kwargs))
+    assert_eq(source.dt.tz_localize(None), expected.dt.tz_localize(None))
+    assert_eq(source, expected)

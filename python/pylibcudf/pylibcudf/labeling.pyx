@@ -14,7 +14,7 @@ from rmm.pylibrmm.stream cimport Stream
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 
 from .column cimport Column
-from .utils cimport _get_stream, _get_memory_resource, _get_memory_resources
+from .utils cimport _get_stream, _get_memory_resource
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -75,7 +75,7 @@ cpdef Column label_bins(
             c_right_edges,
             right_inclusive,
             _cs,
-            _get_memory_resources(mr)
+            mr.get_mr()
         )
 
     return Column.from_libcudf(move(c_result), _stream, mr)

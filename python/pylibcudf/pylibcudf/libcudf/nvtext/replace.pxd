@@ -7,7 +7,7 @@ from pylibcudf.libcudf.column.column_view cimport column_view
 from pylibcudf.libcudf.scalar.scalar cimport string_scalar
 from pylibcudf.libcudf.types cimport size_type
 from cuda.bindings.cyruntime cimport cudaStream_t
-from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 
 cdef extern from "nvtext/replace.hpp" namespace "nvtext" nogil:
@@ -18,7 +18,7 @@ cdef extern from "nvtext/replace.hpp" namespace "nvtext" nogil:
         const column_view & replacements,
         const string_scalar & delimiter,
         cudaStream_t stream,
-        memory_resources mr
+        device_resource_ref mr
     ) except +libcudf_exception_handler
 
     cdef unique_ptr[column] filter_tokens(
@@ -27,5 +27,5 @@ cdef extern from "nvtext/replace.hpp" namespace "nvtext" nogil:
         const string_scalar & replacement,
         const string_scalar & delimiter,
         cudaStream_t stream,
-        memory_resources mr
+        device_resource_ref mr
     ) except +libcudf_exception_handler

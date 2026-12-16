@@ -6,7 +6,7 @@ from pylibcudf.libcudf.column.column cimport column
 from pylibcudf.libcudf.column.column_view cimport column_view
 
 from cuda.bindings.cyruntime cimport cudaStream_t
-from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 
 cdef extern from "cudf/strings/convert/convert_ipv4.hpp" namespace \
@@ -14,15 +14,15 @@ cdef extern from "cudf/strings/convert/convert_ipv4.hpp" namespace \
     cdef unique_ptr[column] ipv4_to_integers(
         column_view input,
         cudaStream_t stream,
-        memory_resources mr) except +libcudf_exception_handler
+        device_resource_ref mr) except +libcudf_exception_handler
 
     cdef unique_ptr[column] integers_to_ipv4(
         column_view integers,
         cudaStream_t stream,
-        memory_resources mr) except +libcudf_exception_handler
+        device_resource_ref mr) except +libcudf_exception_handler
 
     cdef unique_ptr[column] is_ipv4(
         column_view input,
         cudaStream_t stream,
-        memory_resources mr
+        device_resource_ref mr
     ) except +libcudf_exception_handler

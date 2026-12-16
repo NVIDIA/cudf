@@ -12,7 +12,7 @@ from libcpp.vector cimport vector
 from pylibcudf.exception_handler cimport libcudf_exception_handler
 from pylibcudf.libcudf.types cimport data_type, size_type
 from cuda.bindings.cyruntime cimport cudaStream_t
-from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 
 cdef extern from "cudf/io/orc.hpp" namespace "cudf::io" nogil:
@@ -81,7 +81,7 @@ cdef extern from "cudf/io/orc.hpp" namespace "cudf::io" nogil:
     cdef cudf_io_types.table_with_metadata read_orc(
         orc_reader_options opts,
         cudaStream_t stream,
-        memory_resources mr,
+        device_resource_ref mr,
     ) except +libcudf_exception_handler
 
     cdef cppclass orc_writer_options:

@@ -9,7 +9,7 @@ from pylibcudf.libcudf.column.column_view cimport column_view
 from pylibcudf.libcudf.scalar.scalar cimport string_scalar
 from pylibcudf.libcudf.types cimport size_type
 from cuda.bindings.cyruntime cimport cudaStream_t
-from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 
 cdef extern from "cudf/strings/replace.hpp" namespace "cudf::strings" nogil:
@@ -19,7 +19,7 @@ cdef extern from "cudf/strings/replace.hpp" namespace "cudf::strings" nogil:
         size_type start,
         size_type stop,
         cudaStream_t stream,
-        memory_resources mr) except +libcudf_exception_handler
+        device_resource_ref mr) except +libcudf_exception_handler
 
     cdef unique_ptr[column] replace(
         column_view source_strings,
@@ -27,11 +27,11 @@ cdef extern from "cudf/strings/replace.hpp" namespace "cudf::strings" nogil:
         string_scalar repl,
         int32_t maxrepl,
         cudaStream_t stream,
-        memory_resources mr) except +libcudf_exception_handler
+        device_resource_ref mr) except +libcudf_exception_handler
 
     cdef unique_ptr[column] replace_multiple(
         column_view source_strings,
         column_view target_strings,
         column_view repl_strings,
         cudaStream_t stream,
-        memory_resources mr) except +libcudf_exception_handler
+        device_resource_ref mr) except +libcudf_exception_handler

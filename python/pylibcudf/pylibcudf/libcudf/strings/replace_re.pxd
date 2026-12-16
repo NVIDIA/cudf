@@ -11,7 +11,7 @@ from pylibcudf.libcudf.strings.regex_program cimport regex_program
 from pylibcudf.libcudf.table.table cimport table
 from pylibcudf.libcudf.types cimport size_type
 from cuda.bindings.cyruntime cimport cudaStream_t
-from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 
 cdef extern from "cudf/strings/replace_re.hpp" namespace "cudf::strings" nogil:
@@ -22,11 +22,11 @@ cdef extern from "cudf/strings/replace_re.hpp" namespace "cudf::strings" nogil:
         string_scalar replacement,
         size_type max_replace_count,
         cudaStream_t stream,
-        memory_resources mr) except +libcudf_exception_handler
+        device_resource_ref mr) except +libcudf_exception_handler
 
     cdef unique_ptr[column] replace_with_backrefs(
         column_view input,
         regex_program prog,
         string replacement,
         cudaStream_t stream,
-        memory_resources mr) except +libcudf_exception_handler
+        device_resource_ref mr) except +libcudf_exception_handler

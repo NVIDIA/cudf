@@ -6,7 +6,7 @@ from libcpp.vector cimport vector
 from pylibcudf.exception_handler cimport libcudf_exception_handler
 from pylibcudf.libcudf.types cimport size_type
 from cuda.bindings.cyruntime cimport cudaStream_t
-from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 
 cdef extern from "cudf/io/avro.hpp" namespace "cudf::io" nogil:
@@ -50,5 +50,5 @@ cdef extern from "cudf/io/avro.hpp" namespace "cudf::io" nogil:
     cdef cudf_io_types.table_with_metadata read_avro(
         avro_reader_options &options,
         cudaStream_t stream,
-        memory_resources mr
+        device_resource_ref mr
     ) except +libcudf_exception_handler

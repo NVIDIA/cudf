@@ -6,7 +6,7 @@ from pylibcudf.libcudf.column.column cimport column
 from pylibcudf.libcudf.column.column_view cimport column_view
 from pylibcudf.libcudf.types cimport size_type
 from cuda.bindings.cyruntime cimport cudaStream_t
-from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 
 cdef extern from "nvtext/jaccard.hpp" namespace "nvtext" nogil:
@@ -16,5 +16,5 @@ cdef extern from "nvtext/jaccard.hpp" namespace "nvtext" nogil:
         const column_view &input2,
         size_type width,
         cudaStream_t stream,
-        memory_resources mr
+        device_resource_ref mr
     ) except +libcudf_exception_handler

@@ -7,7 +7,7 @@ from pylibcudf.libcudf.column.column_view cimport column_view
 from pylibcudf.libcudf.scalar.scalar cimport string_scalar
 from pylibcudf.libcudf.strings.char_types cimport string_character_types
 from cuda.bindings.cyruntime cimport cudaStream_t
-from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 
 cdef extern from "cudf/strings/capitalize.hpp" namespace "cudf::strings" nogil:
@@ -15,17 +15,17 @@ cdef extern from "cudf/strings/capitalize.hpp" namespace "cudf::strings" nogil:
         const column_view & strings,
         const string_scalar & delimiters,
         cudaStream_t stream,
-        memory_resources mr
+        device_resource_ref mr
         ) except +libcudf_exception_handler
 
     cdef unique_ptr[column] title(
         const column_view & strings,
         string_character_types sequence_type,
         cudaStream_t stream,
-        memory_resources mr
+        device_resource_ref mr
         ) except +libcudf_exception_handler
 
     cdef unique_ptr[column] is_title(
         const column_view & strings,
         cudaStream_t stream,
-        memory_resources mr) except +libcudf_exception_handler
+        device_resource_ref mr) except +libcudf_exception_handler

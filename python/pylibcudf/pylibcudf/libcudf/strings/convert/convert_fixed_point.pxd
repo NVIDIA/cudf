@@ -7,7 +7,7 @@ from pylibcudf.libcudf.column.column_view cimport column_view
 from pylibcudf.libcudf.types cimport data_type
 
 from cuda.bindings.cyruntime cimport cudaStream_t
-from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 
 cdef extern from "cudf/strings/convert/convert_fixed_point.hpp" namespace \
@@ -16,16 +16,16 @@ cdef extern from "cudf/strings/convert/convert_fixed_point.hpp" namespace \
         column_view input,
         data_type output_type,
         cudaStream_t stream,
-        memory_resources mr) except +libcudf_exception_handler
+        device_resource_ref mr) except +libcudf_exception_handler
 
     cdef unique_ptr[column] from_fixed_point(
         column_view input,
         cudaStream_t stream,
-        memory_resources mr) except +libcudf_exception_handler
+        device_resource_ref mr) except +libcudf_exception_handler
 
     cdef unique_ptr[column] is_fixed_point(
         column_view input,
         data_type decimal_type,
         cudaStream_t stream,
-        memory_resources mr
+        device_resource_ref mr
     ) except +libcudf_exception_handler

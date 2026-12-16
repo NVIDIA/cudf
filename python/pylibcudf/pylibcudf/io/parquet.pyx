@@ -52,7 +52,7 @@ from pylibcudf.libcudf.io.types cimport (
 from pylibcudf.libcudf.table.table_view cimport table_view
 from pylibcudf.libcudf.types cimport size_type, type_id
 from pylibcudf.table cimport Table
-from pylibcudf.utils cimport _get_stream, _get_memory_resource, _get_memory_resources
+from pylibcudf.utils cimport _get_stream, _get_memory_resource
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -861,7 +861,7 @@ cdef class ChunkedParquetReader:
                         pass_read_limit,
                         options.c_obj,
                         stream_view,
-                        _get_memory_resources(self.mr)
+                        self.mr.get_mr()
                     )
                 )
         else:
@@ -885,7 +885,7 @@ cdef class ChunkedParquetReader:
                         move(c_metadatas),
                         options.c_obj,
                         stream_view,
-                        _get_memory_resources(self.mr)
+                        self.mr.get_mr()
                     )
                 )
 
@@ -963,7 +963,7 @@ cpdef TableWithMetadata read_parquet(
     mr = _get_memory_resource(mr)
     if parquet_metadatas is None:
         with nogil:
-            c_result = move(cpp_read_parquet(options.c_obj, _cs, _get_memory_resources(mr)))
+            c_result = move(cpp_read_parquet(options.c_obj, _cs, mr.get_mr()))
     else:
         # Collect pointers under GIL; clone + read must share one nogil block so
         # Cython does not deep-copy vector[FileMetaData] while holding the GIL.
@@ -983,7 +983,7 @@ cpdef TableWithMetadata read_parquet(
                     move(c_metadatas),
                     options.c_obj,
                     _cs,
-                    _get_memory_resources(mr),
+                    mr.get_mr(),
                 )
             )
 

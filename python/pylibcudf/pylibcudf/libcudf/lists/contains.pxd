@@ -8,7 +8,7 @@ from pylibcudf.libcudf.column.column_view cimport column_view
 from pylibcudf.libcudf.lists.lists_column_view cimport lists_column_view
 from pylibcudf.libcudf.scalar.scalar cimport scalar
 from cuda.bindings.cyruntime cimport cudaStream_t
-from pylibcudf.libcudf.utilities.memory_resource cimport memory_resources
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 
 cdef extern from "cudf/lists/contains.hpp" namespace "cudf::lists" nogil:
@@ -21,20 +21,20 @@ cdef extern from "cudf/lists/contains.hpp" namespace "cudf::lists" nogil:
         const lists_column_view& lists,
         const scalar& search_key,
         cudaStream_t stream,
-        memory_resources mr
+        device_resource_ref mr
     ) except +libcudf_exception_handler
 
     cdef unique_ptr[column] contains(
         const lists_column_view& lists,
         const column_view& search_keys,
         cudaStream_t stream,
-        memory_resources mr
+        device_resource_ref mr
     ) except +libcudf_exception_handler
 
     cdef unique_ptr[column] contains_nulls(
         const lists_column_view& lists,
         cudaStream_t stream,
-        memory_resources mr
+        device_resource_ref mr
     ) except +libcudf_exception_handler
 
     cdef unique_ptr[column] index_of(
@@ -42,7 +42,7 @@ cdef extern from "cudf/lists/contains.hpp" namespace "cudf::lists" nogil:
         const scalar& search_key,
         duplicate_find_option find_option,
         cudaStream_t stream,
-        memory_resources mr
+        device_resource_ref mr
     ) except +libcudf_exception_handler
 
     cdef unique_ptr[column] index_of(
@@ -50,5 +50,5 @@ cdef extern from "cudf/lists/contains.hpp" namespace "cudf::lists" nogil:
         const column_view& search_keys,
         duplicate_find_option find_option,
         cudaStream_t stream,
-        memory_resources mr
+        device_resource_ref mr
     ) except +libcudf_exception_handler

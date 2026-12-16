@@ -10,7 +10,7 @@ from pylibcudf.libcudf.nvtext.jaccard cimport (
     jaccard_index as cpp_jaccard_index,
 )
 from pylibcudf.libcudf.types cimport size_type
-from pylibcudf.utils cimport _get_stream, _get_memory_resource, _get_memory_resources
+from pylibcudf.utils cimport _get_stream, _get_memory_resource
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -64,7 +64,7 @@ cpdef Column jaccard_index(
             c_input2,
             width,
             _cs,
-            _get_memory_resources(mr)
+            mr.get_mr()
         )
 
     return Column.from_libcudf(move(c_result), _stream, mr)

@@ -13,7 +13,7 @@ from pylibcudf.libcudf.types cimport size_type
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 from rmm.pylibrmm.stream cimport Stream
 
-from ..utils cimport _get_stream, _get_memory_resource, _get_memory_resources
+from ..utils cimport _get_stream, _get_memory_resource
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -91,7 +91,7 @@ cpdef Column slice_strings(
                 c_start,
                 c_stop,
                 _cs,
-                _get_memory_resources(mr)
+                mr.get_mr()
             )
 
     else:
@@ -117,7 +117,7 @@ cpdef Column slice_strings(
                 c_stop_scalar,
                 c_step_scalar,
                 _cs,
-                _get_memory_resources(mr)
+                mr.get_mr()
             )
 
     return Column.from_libcudf(move(c_result), _stream, mr)

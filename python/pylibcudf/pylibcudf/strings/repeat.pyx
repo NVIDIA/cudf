@@ -11,7 +11,7 @@ from pylibcudf.libcudf.types cimport size_type
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 from rmm.pylibrmm.stream cimport Stream
 
-from ..utils cimport _get_stream, _get_memory_resource, _get_memory_resources
+from ..utils cimport _get_stream, _get_memory_resource
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -64,7 +64,7 @@ cpdef Column repeat_strings(
                 c_input,
                 c_repeat_times,
                 _cs,
-                _get_memory_resources(mr)
+                mr.get_mr()
             )
     elif ColumnorSizeType is size_type:
         c_input = input.view()
@@ -73,7 +73,7 @@ cpdef Column repeat_strings(
                 c_input,
                 repeat_times,
                 _cs,
-                _get_memory_resources(mr)
+                mr.get_mr()
             )
     else:
         raise ValueError("repeat_times must be size_type or integer")

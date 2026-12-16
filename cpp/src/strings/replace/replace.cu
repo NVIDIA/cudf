@@ -10,9 +10,11 @@
 #include <cudf/detail/algorithms/copy_if.cuh>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/offsets_iterator_factory.cuh>
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
+#include <cudf/strings/detail/gather.cuh>
 #include <cudf/strings/detail/replace.hpp>
 #include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/strings/detail/strings_column_factories.cuh>
@@ -124,7 +126,7 @@ struct replace_parallel_chars_fn {
     auto const d_str     = get_string(idx);
     auto const d_str_end = d_str.data() + d_str.size_bytes();
     auto const base_ptr  = get_base_ptr();
-    auto max_n           = (maxrepl < 0) ? d_str.length() : maxrepl;
+    auto max_n           = (maxrepl < 0) ? d_str.size_bytes() : maxrepl;
 
     auto const target_offset = d_targets_offsets[idx];
     auto const targets_size  = static_cast<size_type>(d_targets_offsets[idx + 1] - target_offset);
@@ -174,7 +176,7 @@ struct replace_parallel_chars_fn {
     auto const d_str     = get_string(idx);
     auto const d_str_end = d_str.data() + d_str.size_bytes();
     auto const base_ptr  = get_base_ptr();
-    auto max_n           = (maxrepl < 0) ? d_str.length() : maxrepl;
+    auto max_n           = (maxrepl < 0) ? d_str.size_bytes() : maxrepl;
 
     auto const target_offset = d_targets_offsets[idx];
     auto const targets_size  = static_cast<size_type>(d_targets_offsets[idx + 1] - target_offset);
@@ -382,17 +384,22 @@ struct replace_fn {
   cudf::size_type maxrepl;
   bitmask_type const* d_valid_mask;
   cudf::size_type* d_sizes{};
+  bool* d_matched{};  // set in the sizing pass: true if any target was found in the row
   char* d_chars{};
   cudf::detail::input_offsetalator d_offsets;
 
   __device__ void operator()(size_type idx)
   {
+    // rows without a target were already copied to the output
+    if (d_chars && !d_matched[idx]) { return; }
+
     // A row is null when the pre-computed combined validity mask marks it invalid,
     // or (when no combined mask is provided) when the input row itself is null.
     // Null rows produce zero-size output so the column never has non-empty nulls.
     bool const is_null = d_valid_mask ? !bit_is_set(d_valid_mask, idx) : d_strings.is_null(idx);
     if (is_null) {
-      if (!d_chars) { d_sizes[idx] = 0; }
+      d_sizes[idx]   = 0;
+      d_matched[idx] = false;
       return;
     }
     auto const d_str   = d_strings.element<string_view>(idx);
@@ -403,32 +410,36 @@ struct replace_fn {
     // Empty target: copy input unchanged (no replacement).
     // This handles per-row empty targets gracefully for the column variant.
     if (d_tgt.empty()) {
-      if (!d_chars) {
-        d_sizes[idx] = d_str.size_bytes();
-      } else {
-        memcpy(d_chars + d_offsets[idx], in_ptr, d_str.size_bytes());
-      }
+      d_sizes[idx]   = d_str.size_bytes();
+      d_matched[idx] = false;
       return;
     }
 
     size_type bytes = d_str.size_bytes();
     size_type spos  = 0;
     size_type lpos  = 0;
+    bool matched    = false;
     char* out_ptr   = d_chars ? d_chars + d_offsets[idx] : nullptr;
-    auto max_n      = (maxrepl < 0) ? d_str.length() : maxrepl;
+    // the byte count bounds the number of matches and, unlike length(), needs no pass over the row
+    auto max_n = (maxrepl < 0) ? d_str.size_bytes() : maxrepl;
+
+    auto const tgt_bytes  = d_tgt.size_bytes();
+    auto const first_char = d_tgt.data()[0];
+    // the last position at which the target still fits
+    auto const last_pos = d_str.size_bytes() - tgt_bytes;
 
     // check each character against the target
-    while (spos < d_str.size_bytes() && (max_n > 0)) {
-      if ((d_tgt.size_bytes() <= (d_str.size_bytes() - spos)) &&    // check fit
-          (d_tgt.compare(in_ptr + spos, d_tgt.size_bytes()) == 0))  // and match
-      {
-        bytes += d_repl.size_bytes() - d_tgt.size_bytes();
+    while (spos <= last_pos && (max_n > 0)) {
+      // checking the first byte in a register skips the full compare at most positions
+      if ((in_ptr[spos] == first_char) && (d_tgt.compare(in_ptr + spos, tgt_bytes) == 0)) {
+        matched = true;
+        bytes += d_repl.size_bytes() - tgt_bytes;
         if (out_ptr) {
           out_ptr = copy_and_increment(out_ptr, in_ptr + lpos, spos - lpos);
           out_ptr = copy_string(out_ptr, d_repl);
-          lpos    = spos + d_tgt.size_bytes();
+          lpos    = spos + tgt_bytes;
         }
-        spos += d_tgt.size_bytes() - 1;
+        spos += tgt_bytes - 1;
         --max_n;
       }
       ++spos;
@@ -436,7 +447,8 @@ struct replace_fn {
     if (out_ptr) {  // copy remainder
       memcpy(out_ptr, in_ptr + lpos, d_str.size_bytes() - lpos);
     } else {
-      d_sizes[idx] = bytes;
+      d_sizes[idx]   = bytes;
+      d_matched[idx] = matched;
     }
   }
 };
@@ -461,13 +473,44 @@ std::unique_ptr<column> replace_string_parallel(strings_column_view const& input
                                                 cuda::stream_ref stream,
                                                 cudf::memory_resources mr)
 {
-  auto d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
+  auto d_strings           = column_device_view::create(input.parent(), stream, mr.as_temporary());
+  auto const strings_count = input.size();
 
-  auto [offsets_column, chars] = make_strings_children(
-    replace_fn<TargetIter, ReplIter>{*d_strings, target_iter, repl_iter, maxrepl, d_valid_mask},
-    input.size(),
-    stream,
-    mr);
+  auto fn =
+    replace_fn<TargetIter, ReplIter>{*d_strings, target_iter, repl_iter, maxrepl, d_valid_mask};
+
+  auto const launch = [strings_count, stream](auto const& fn) {
+    auto constexpr block_size = 256;
+    auto const grid           = cudf::detail::grid_1d{strings_count, block_size};
+    strings_children_kernel<<<grid.num_blocks, block_size, 0, stream.get()>>>(fn, strings_count);
+  };
+
+  // sizing pass: also records which rows contain a target
+  auto sizes =
+    cuda::device_buffer<size_type>(stream, mr.get_temporary_mr(), strings_count, cuda::no_init);
+  auto matched =
+    cuda::device_buffer<bool>(stream, mr.get_temporary_mr(), strings_count, cuda::no_init);
+  fn.d_sizes   = sizes.data();
+  fn.d_matched = matched.data();
+  launch(fn);
+
+  auto [offsets_column, char_bytes] =
+    cudf::strings::detail::make_offsets_child_column(sizes, stream, mr);
+  auto chars = cuda::device_buffer<char>(stream, mr.get_output_mr(), char_bytes, cuda::no_init);
+
+  if (char_bytes > 0) {
+    auto const d_out_offsets =
+      cudf::detail::offsetalator_factory::make_input_iterator(offsets_column->view());
+    // rows without a target are copied unchanged
+    copy_unchanged_rows(
+      input, matched.data(), chars.data(), d_out_offsets, char_bytes / strings_count, stream);
+
+    // write pass: only rows with a target do any work. It is still launched over every row
+    // so each warp handles neighboring rows.
+    fn.d_chars   = chars.data();
+    fn.d_offsets = d_out_offsets;
+    launch(fn);
+  }
 
   return make_strings_column(input.size(),
                              std::move(offsets_column),

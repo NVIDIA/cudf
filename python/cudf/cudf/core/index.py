@@ -2026,11 +2026,19 @@ class Index(SingleColumnFrame):
 
         if (
             PANDAS_GE_31
-            and cudf.get_option("mode.pandas_compatible")
             and isinstance(self, DatetimeIndex)
             and preprocess is self
         ):
-            return repr(self.to_pandas())
+            # DatetimeIndex.to_pandas may infer an equivalent frequency
+            # with a different spelling, e.g. D instead of 24h.
+            index = Index.to_pandas(self)
+            if self._freq is not None:
+                try:
+                    index.freq = self._freq
+                except ValueError:
+                    # Cached frequencies can be stale after deserialization.
+                    pass
+            return repr(index)
 
         # TODO: Change below usages accordingly to
         # utilize `Index.to_string` once it is implemented
@@ -2081,15 +2089,18 @@ class Index(SingleColumnFrame):
                 output = "\n".join(data_repr[:-1] + cats_repr[-1:])
 
             if "nan" in output:
-                # Only replace bare missing values. Category labels and index
-                # names are quoted Python strings and may themselves contain nan.
-                tokens = tokenize.generate_tokens(io.StringIO(output).readline)
-                output = tokenize.untokenize(
-                    token._replace(string=str(cudf.NA))
-                    if token.type == tokenize.NAME and token.string == "nan"
-                    else token
-                    for token in tokens
+                # Replace bare missing values only in the displayed data.
+                # Labels may contain "nan" and the name itself may be NaN.
+                tokens = list(
+                    tokenize.generate_tokens(io.StringIO(output).readline)
                 )
+                for i, token in enumerate(tokens):
+                    if token.type == tokenize.NAME:
+                        if token.string == "categories":
+                            break
+                        if token.string == "nan":
+                            tokens[i] = token._replace(string=str(cudf.NA))
+                output = tokenize.untokenize(tokens)
         elif preprocess._column.nullable:
             if is_dtype_obj_string(self.dtype):
                 output = repr(

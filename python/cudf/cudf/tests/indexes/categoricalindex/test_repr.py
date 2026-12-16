@@ -72,3 +72,13 @@ def test_interval_categories_with_null_repr(closed):
     assert str(source.categories[0]) in result
     assert "<NA>" in result
     assert "name='nan'" in result
+
+
+@pytest.mark.parametrize(
+    "name", [float("nan"), "nan", ("label", float("nan"))]
+)
+def test_categorical_repr_nan_name(name):
+    index = cudf.CategoricalIndex(["categories=", "nan", None], name=name)
+    text = repr(index)
+    assert "'categories=', 'nan', <NA>" in text
+    assert f"name={name!r}" in text

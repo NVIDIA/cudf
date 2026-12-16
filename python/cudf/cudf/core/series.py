@@ -28,7 +28,6 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils
-from cudf.core._compat import PANDAS_GE_31
 from cudf.core.accessors import (
     CategoricalAccessor,
     ListMethods,
@@ -1509,20 +1508,17 @@ class Series(SingleColumnFrame, IndexedFrame):
             lines = lines[:cat_start]
         if len(lines) > 1:
             if lines[-1].startswith("Name: "):
-                lines = lines[:-1]
-                display_name = str(self.name)
-                if (
-                    PANDAS_GE_31
-                    and isinstance(self.name, (float, np.floating))
-                    and not pd.isna(self.name)
+                # Keep the name formatted by pandas, including precision
+                # and punctuation. Only the preview length and dtype differ.
+                footer = lines[-1].rsplit(", dtype: ", 1)[0]
+                if len(self) > len(preprocess) and pd.get_option(
+                    "display.show_dimensions"
                 ):
-                    display_name = pd.io.formats.format.format_array(
-                        np.asarray([self.name]), None, leading_space=False
-                    )[0]
-                lines.append("Name: %s" % display_name)
-                if len(self) > len(preprocess):
-                    lines[-1] = lines[-1] + ", Length: %d" % len(self)
-                lines[-1] = lines[-1] + ", "
+                    footer = footer.removesuffix(
+                        f", Length: {len(preprocess)}"
+                    )
+                    footer += f", Length: {len(self)}"
+                lines[-1] = footer + ", "
             elif lines[-1].startswith("Length: "):
                 lines = lines[:-1]
                 lines.append("Length: %d" % len(self))

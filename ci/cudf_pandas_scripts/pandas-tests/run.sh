@@ -59,6 +59,11 @@ if [[ ${RAPIDS_BUILD_TYPE:-} == pull-request && -n ${NUM_SHARDS} ]]; then
     test_timeout=30m
 fi
 
+if [[ ${PANDAS_TESTS_BRANCH} == pr ]]; then
+    # Nightly tests exercise the default allocator for larger-than-memory workloads.
+    export CUDF_PANDAS_RMM_MODE=async
+fi
+
 timeout "${test_timeout}" bash python/cudf/cudf/pandas/scripts/run-pandas-tests.sh \
   --durations=50 \
   --durations-min=1 \

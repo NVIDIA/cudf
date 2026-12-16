@@ -128,18 +128,26 @@ def test_numeric_index_repr(length, numeric_types_as_str):
         ),
         (
             lambda: cudf.Index(np.array([None] * 10, dtype="datetime64[ms]")),
-            (
-                "DatetimeIndex([NaT, NaT, NaT, NaT, NaT, NaT, NaT, NaT, "
-                "NaT, NaT],\n      dtype='datetime64[ms]')"
-                if PANDAS_GE_31
-                else "DatetimeIndex([NaT, NaT, NaT, NaT, NaT, NaT, NaT, NaT, "
-                "NaT, NaT], dtype='datetime64[ms]')"
-            ),
+            "DatetimeIndex([NaT, NaT, NaT, NaT, NaT, NaT, NaT, NaT, "
+            "NaT, NaT], dtype='datetime64[ms]')",
         ),
     ],
 )
 def test_index_null(index, expected_repr):
     index = index()
+    if PANDAS_GE_31 and isinstance(index, cudf.DatetimeIndex):
+        expected_repr = repr(index.to_pandas())
     actual_repr = repr(index)
 
     assert expected_repr == actual_repr
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 datetime layout")
+@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("freq", ["24h", None])
+def test_datetime_repr_preserves_frequency(compatible, freq):
+    expected = pd.date_range("2020-01-01", periods=3, freq="24h")
+    expected.freq = freq
+    actual = cudf.from_pandas(expected)
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        assert repr(actual) == repr(expected)

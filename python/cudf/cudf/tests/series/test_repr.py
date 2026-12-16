@@ -327,3 +327,11 @@ def test_string_repr(data, item, request):
     expect = str(expect_out)
     got = str(got_out)
     assert expect == got
+
+
+@pytest.mark.parametrize("name", [("x", "y"), "x, dtype: y", 0.55555555])
+@pytest.mark.parametrize("length", [3, 15])
+def test_series_repr_formatted_name(name, length):
+    with pd.option_context("display.max_rows", 8, "display.precision", 3):
+        expected = pd.Series(range(length), name=name)
+        assert repr(cudf.from_pandas(expected)) == repr(expected)

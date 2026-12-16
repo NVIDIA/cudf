@@ -1216,17 +1216,11 @@ class DatetimeTZColumn(DatetimeColumn):
     @functools.cached_property
     def _local_time(self) -> DatetimeColumn:
         """Return the local time as naive timestamps."""
-        transition_times, offsets = _get_tz_data(str(self.tz))
-        base_dtype = _get_base_dtype(self.dtype)
-        indices = (
-            # Use the raw cast: transition tables contain sentinel
-            # entries beyond the finer units' bounds that intentionally
-            # wrap around.
-            transition_times.cast(base_dtype).searchsorted(
-                self._utc_time.astype(base_dtype), side="right"
-            )
-            - 1
-        )
+        transition_times, offsets = _get_localization_tz_data(str(self.tz))
+        # Search at transition resolution, as in tz_localize. Casting the
+        # transition table to nanoseconds can overflow and reorder it.
+        utc = self._utc_time.cast(np.dtype("datetime64[s]"))
+        indices = transition_times.searchsorted(utc, side="right") - 1
         offsets_from_utc = offsets.take(indices, nullify=True)
         # Perform the add on the tz-naive UTC view so the result is naive
         # (``self + offsets`` now preserves tz by default). The local-time

@@ -40,6 +40,7 @@ from pandas.tseries.holiday import (
 
 import cudf
 from cudf.core._compat import PANDAS_GE_31
+from cudf.core.series import _UnsupportedArrowLocalization
 
 from ... import testing as cudf_testing
 from ..annotation import nvtx
@@ -186,11 +187,14 @@ def _datetime_properties_tz_localize(self, *args, **kwargs):
         except pa.ArrowInvalid as error:
             # This is the Arrow diagnostic for the offending timestamp.
             # Returning it avoids transferring and retrying the entire Series.
-            return (str(error),)
+            return pa.ArrowInvalid, str(error)
+        except _UnsupportedArrowLocalization as error:
+            return NotImplementedError, str(error)
 
     result = _FunctionProxy(fast, localize)(self, *args, **kwargs)
     if isinstance(result, tuple):
-        raise pa.ArrowInvalid(result[0])
+        error_type, message = result
+        raise error_type(message)
     return result
 
 

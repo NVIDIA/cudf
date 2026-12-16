@@ -62,3 +62,19 @@ def test_arrow_series_localization_error_stays_on_gpu(wall, monkeypatch):
         series.dt.tz_localize(zone)
     assert str(actual.value) == str(reference.value)
     assert series._fsproxy_state is _State.FAST
+
+
+@pytest.mark.parametrize("policy", ["ambiguous", "nonexistent"])
+def test_arrow_localization_policy_error_stays_on_gpu(policy, monkeypatch):
+    import cudf
+
+    source = pd.Series([None], dtype=pd.ArrowDtype(pa.timestamp("us")))
+    series = xpd.Series._fsproxy_wrap(cudf.from_pandas(source), None)
+    options = {policy: "NaT"}
+    with pytest.raises(NotImplementedError) as reference:
+        source.dt.tz_localize("UTC", **options)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    with pytest.raises(NotImplementedError) as actual:
+        series.dt.tz_localize("UTC", **options)
+    assert str(actual.value) == str(reference.value)
+    assert series._fsproxy_state is _State.FAST

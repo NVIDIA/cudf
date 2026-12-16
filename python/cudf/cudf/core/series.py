@@ -4131,6 +4131,10 @@ def _expand_pyarrow_subsecond(date_format: str, subsecond_format: str) -> str:
     return "".join(out)
 
 
+class _UnsupportedArrowLocalization(NotImplementedError):
+    """Arrow policy errors that pandas also raises without reading the data."""
+
+
 class DatetimeProperties(BaseDatelikeProperties):
     """
     Accessor object for datetimelike properties of the Series values.
@@ -5260,13 +5264,17 @@ class DatetimeProperties(BaseDatelikeProperties):
         ) and pa.types.is_timestamp(self.series.dtype.pyarrow_dtype)
         if arrow_timestamp:
             if ambiguous is not no_default and ambiguous != "raise":
-                raise NotImplementedError(f"{ambiguous=} is not supported")
+                raise _UnsupportedArrowLocalization(
+                    f"{ambiguous=} is not supported"
+                )
             if nonexistent is not no_default and nonexistent not in {
                 "raise",
                 "shift_backward",
                 "shift_forward",
             }:
-                raise NotImplementedError(f"{nonexistent=} is not supported")
+                raise _UnsupportedArrowLocalization(
+                    f"{nonexistent=} is not supported"
+                )
         if ambiguous is no_default:
             ambiguous = "raise" if arrow_timestamp else "NaT"
         if nonexistent is no_default:

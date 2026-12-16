@@ -1240,3 +1240,20 @@ def test_arrow_localize_after_generated_transitions(policy):
     expected = source.dt.tz_localize(zone, nonexistent=policy)
     actual = cudf.from_pandas(source).dt.tz_localize(zone, nonexistent=policy)
     assert actual.to_arrow().equals(pa.array(expected))
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize("wall", ["1850-01-01T12:00", "1883-11-18T11:45"])
+def test_arrow_localized_wall_time_after_copy(unit, wall):
+    zone = "America/Phoenix"
+    source = pd.Series(
+        np.array([wall, None], dtype=f"datetime64[{unit}]"),
+        dtype=pd.ArrowDtype(pa.timestamp(unit)),
+    )
+    expected = source.dt.tz_localize(zone, nonexistent="shift_backward")
+    result = cudf.from_pandas(source).dt.tz_localize(
+        zone, nonexistent="shift_backward"
+    )
+    # Reconstruct local time from UTC without the cached wall times.
+    actual = result.dt.tz_convert(zone).dt.tz_localize(None)
+    assert actual.to_arrow().equals(pa.array(expected.dt.tz_localize(None)))

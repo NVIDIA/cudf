@@ -362,8 +362,15 @@ TEST_F(PinnedMemoryTest, AllocateSyncSynchronizesRecycledBlock)
     cudf::detail::cuda_memcpy(
       host_span<uint8_t>{observed}, cudf::device_span<uint8_t const>{d_buf}, stream);
 
+    // Queue a fresh copy into the pinned block so deallocate_sync must wait for it.
+    cudf::detail::cuda_memcpy_async(host_span<uint8_t>{static_cast<uint8_t*>(h2), size, true},
+                                    cudf::device_span<uint8_t const>{d_buf},
+                                    stream);
+    cuda::event const copy_done{stream};
     mr.deallocate_sync(h2, size, rmm::CUDA_ALLOCATION_ALIGNMENT);
     h2_guard.release();
+    ASSERT_TRUE(copy_done.is_done())
+      << "D2H copy still pending after deallocate_sync on iteration " << i;
 
     ASSERT_TRUE(std::ranges::all_of(observed, [old_byte](uint8_t b) { return b == old_byte; }))
       << "Corrupted H2D transfer on iteration " << i;

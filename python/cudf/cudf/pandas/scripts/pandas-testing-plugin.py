@@ -1993,7 +1993,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexing/test_na_indexing.py::test_series_mask_boolean[True-list-mask0-values0-object]": "TODO: Add a reason for failure",
     "tests/indexing/test_na_indexing.py::test_series_mask_boolean[True-list-mask1-values0-object]": "TODO: Add a reason for failure",
     "tests/indexing/test_na_indexing.py::test_series_mask_boolean[True-list-mask2-values0-object]": "TODO: Add a reason for failure",
-    "tests/indexing/test_partial.py::TestEmptyFrameSetitemExpansion::test_empty_frame_setitem_index_name_retained": "AssertionError: DataFrame.index are different",
     "tests/indexing/test_partial.py::TestEmptyFrameSetitemExpansion::test_partial_set_empty_frame": "Failed: DID NOT RAISE <class 'ValueError'>",
     "tests/indexing/test_partial.py::TestEmptyFrameSetitemExpansion::test_partial_set_empty_frame2": "TODO: Add a reason for failure",
     "tests/indexing/test_partial.py::TestEmptyFrameSetitemExpansion::test_partial_set_empty_frame5": "AssertionError: DataFrame.index are different",

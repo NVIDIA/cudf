@@ -617,7 +617,7 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
                 return dtype
         return None
 
-    def _uses_single_block(self, rows, cols, value=None):
+    def _uses_single_block(self, rows, cols, value=no_default):
         # Equal nullable dtypes still occupy separate pandas blocks. A
         # nontrivial MultiIndex selection also uses per-column assignment.
         if (
@@ -630,6 +630,18 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
             return False
         dtype = self._block_dtype(self._frame)
         if dtype is None:
+            return False
+        # pandas assigns missing scalars column by column when a numeric
+        # block cannot hold them directly. Float blocks already support NaN.
+        if dtype.kind in "iuf" and (
+            value is None
+            or value is NA
+            or (
+                dtype.kind in "iu"
+                and isinstance(value, (float, np.floating))
+                and np.isnan(value)
+            )
+        ):
             return False
         if isinstance(value, cudf.DataFrame):
             # Mixed replacements or casts that require validation must
@@ -717,7 +729,10 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
             and self._uses_single_block(rows, cols, value)
         )
         if paired and len(rows) not in (1, width):
-            _shape_mismatch_error((len(rows),), (width,))
+            raise IndexError(
+                "shape mismatch: indexing arrays could not be broadcast "
+                f"together with shapes ({len(rows)},) ({width},) "
+            )
         replacements = self._replacement_columns(
             rows, cols, value, width, paired
         )

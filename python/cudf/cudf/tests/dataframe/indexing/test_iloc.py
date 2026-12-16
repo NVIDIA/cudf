@@ -81,6 +81,22 @@ def test_iloc_split_assignment(kind, key):
     assert_eq(actual, expected)
 
 
+@pytest.mark.parametrize("nrows", [2, 3])
+@pytest.mark.parametrize("dtype", ["int64", "float64"])
+@pytest.mark.parametrize("value", [None, pd.NA, 100])
+def test_iloc_scalar_ranges(nrows, dtype, value):
+    expected = pd.DataFrame(np.arange(12).reshape(4, 3).astype(dtype))
+    actual = cudf.from_pandas(expected)
+    key = range(nrows), range(2)
+    for frame in (expected, actual):
+        if nrows != 2 and value is not None and value is not pd.NA:
+            with pytest.raises(IndexError, match="shape mismatch"):
+                frame.iloc[key] = value
+        else:
+            frame.iloc[key] = value
+    assert_eq(actual, expected)
+
+
 def test_iloc_reversed_assignment_preserves_prior_selection():
     expected = pd.DataFrame(np.arange(6).reshape(3, 2))
     actual = cudf.from_pandas(expected)

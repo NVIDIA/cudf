@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
 from cudf_polars.containers import DataType
 from cudf_polars.dsl.ir import DataFrameScan, Empty, HConcat, IRExecutionContext
@@ -42,6 +43,19 @@ def test_hconcat_strict_different_heights():
         q.collect(engine=pl.GPUEngine(executor="in-memory", raise_on_fail=True))
 
 
+@pytest.mark.parametrize("how", ["horizontal", "horizontal_extend"])
+def test_hconcat_zero_width(engine: pl.GPUEngine, how):
+    q = pl.concat([pl.LazyFrame(), pl.LazyFrame(height=2)], how=how).select(pl.len())
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_hconcat_strict_empty_frame_is_neutral(in_memory_engine: pl.GPUEngine):
+    q = pl.concat(
+        [pl.LazyFrame(), pl.LazyFrame({"a": [1, 2]})], how="horizontal", strict=True
+    )
+    assert_gpu_result_equal(q, engine=in_memory_engine)
+
+
 def test_hconcat_should_broadcast():
     # HConcat with should_broadcast=True is used by the streaming engine to
     # recombine decomposed expressions. Test it by constructing IR directly.
@@ -70,3 +84,18 @@ def test_empty_init():
     assert node.schema is schema
     assert node.children == ()
     assert node._non_child_args == (schema,)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pl.Int64(),
+        pl.String(),
+        pl.List(pl.Int64()),
+        pl.Struct({"a": pl.Int32(), "b": pl.String()}),
+    ],
+)
+def test_empty_evaluate(dtype):
+    schema = {"a": DataType(dtype)}
+    result = Empty(schema).evaluate(cache={}, context=IRExecutionContext())
+    assert_frame_equal(result.to_polars(), pl.DataFrame(schema={"a": dtype}))

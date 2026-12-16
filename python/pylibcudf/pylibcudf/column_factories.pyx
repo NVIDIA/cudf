@@ -1,9 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+from cython.operator cimport dereference
 from libcpp.memory cimport unique_ptr
 from libcpp.utility cimport move
 from pylibcudf.libcudf.column.column cimport column
 from pylibcudf.libcudf.column.column_factories cimport (
+    make_dictionary_from_scalar as cpp_make_dictionary_from_scalar,
     make_duration_column as cpp_make_duration_column,
     make_empty_column as cpp_make_empty_column,
     make_fixed_point_column as cpp_make_fixed_point_column,
@@ -16,6 +18,7 @@ from pylibcudf.libcudf.types cimport mask_state, size_type
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 from rmm.pylibrmm.stream cimport Stream
 
+from .scalar cimport Scalar
 from .types cimport DataType, type_id
 
 from .types import MaskState, TypeId
@@ -28,6 +31,7 @@ from cuda.bindings.cyruntime cimport cudaStream_t
 
 
 __all__ = [
+    "make_dictionary_from_scalar",
     "make_duration_column",
     "make_empty_column",
     "make_fixed_point_column",
@@ -291,5 +295,48 @@ cpdef Column make_empty_lists_column(
 
     with nogil:
         result = cpp_make_empty_lists_column(child_type.c_obj)
+
+    return Column.from_libcudf(move(result), _stream, mr)
+
+
+cpdef Column make_dictionary_from_scalar(
+    Scalar s,
+    size_type size,
+    object stream: CudaStreamLike | None = None,
+    DeviceMemoryResource mr=None,
+):
+    """Creates a dictionary column with ``size`` rows that all equal a scalar.
+
+    For details, see :cpp:func:`make_dictionary_from_scalar`.
+
+    Parameters
+    ----------
+    s : Scalar
+        The value of every row. If ``s`` is null, every row is null
+        and the keys child is empty.
+    size : int
+        The number of rows of the result.
+    stream : CudaStreamLike | None
+        CUDA stream on which to perform the operation.
+    mr : DeviceMemoryResource | None
+        Device memory resource used to allocate the returned column's device memory.
+
+    Returns
+    -------
+    Column
+        A dictionary Column with keys of type ``s.type()``.
+    """
+    cdef unique_ptr[column] result
+    cdef Stream _stream = _get_stream(stream)
+    cdef cudaStream_t _cs = _stream.view().get()
+    mr = _get_memory_resource(mr)
+
+    with nogil:
+        result = cpp_make_dictionary_from_scalar(
+            dereference(s.get()),
+            size,
+            _cs,
+            mr.get_mr()
+        )
 
     return Column.from_libcudf(move(result), _stream, mr)

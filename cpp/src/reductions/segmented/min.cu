@@ -15,7 +15,7 @@ std::unique_ptr<column> string_segmented_minmax(column_view const& col,
                                                 bool is_argmin,
                                                 null_policy null_handling,
                                                 cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr)
+                                                cudf::memory_resources mr)
 {
   auto device_col         = cudf::column_device_view::create(col, stream);
   auto it                 = cuda::counting_iterator<cudf::size_type>{0};
@@ -28,7 +28,7 @@ std::unique_ptr<column> string_segmented_minmax(column_view const& col,
   auto gather_map_it = gather_map->mutable_view().begin<size_type>();
 
   cudf::reduction::detail::segmented_reduce(
-    it, offsets.begin(), offsets.end(), gather_map_it, string_comparator, identity, stream);
+    it, offsets.begin(), offsets.end(), gather_map_it, string_comparator, identity, stream, mr);
 
   auto result = std::move(cudf::detail::gather(table_view{{col}},
                                                *gather_map,
@@ -54,11 +54,22 @@ std::unique_ptr<cudf::column> segmented_min(
   data_type const output_dtype,
   null_policy null_handling,
   std::optional<std::reference_wrapper<scalar const>> init,
+  nan_semantics semantics,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   CUDF_EXPECTS(col.type() == output_dtype,
                "segmented_min() operation requires matching output type");
+  // TOTALLY_ORDERED only changes floating-point results, so only float and double are instantiated
+  // with op::min_totally_ordered.
+  if (semantics == nan_semantics::TOTALLY_ORDERED &&
+      (col.type().id() == type_id::FLOAT32 || col.type().id() == type_id::FLOAT64)) {
+    using ordered_reducer = simple::detail::same_column_type_dispatcher<op::min_totally_ordered>;
+    return col.type().id() == type_id::FLOAT32 ? ordered_reducer{}.template operator()<float>(
+                                                   col, offsets, null_handling, init, stream, mr)
+                                               : ordered_reducer{}.template operator()<double>(
+                                                   col, offsets, null_handling, init, stream, mr);
+  }
   using reducer = simple::detail::same_column_type_dispatcher<op::min>;
   return cudf::type_dispatcher(
     col.type(), reducer{}, col, offsets, null_handling, init, stream, mr);

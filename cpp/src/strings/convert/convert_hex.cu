@@ -7,18 +7,18 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/strings/convert/convert_integers.hpp>
 #include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/strings/detail/utilities.cuh>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/strings/strings_column_view.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
-#include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
-#include <rmm/exec_policy.hpp>
-
+#include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/std/iterator>
 #include <cuda/stream>
@@ -83,14 +83,14 @@ struct hex_to_integer_fn {
  * The output_column is expected to be one of the integer types only.
  */
 struct dispatch_hex_to_integers_fn {
-  template <typename IntegerType>
+  template <cudf::concepts::integral_not_bool IntegerType>
   void operator()(column_device_view const& strings_column,
                   mutable_column_view& output_column,
-                  cuda::stream_ref stream) const
-    requires(cudf::is_integral_not_bool<IntegerType>())
+                  cuda::stream_ref stream,
+                  cudf::memory_resources mr) const
   {
     auto d_results = output_column.data<IntegerType>();
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       cuda::counting_iterator<size_type>{0},
                       cuda::counting_iterator<size_type>{strings_column.size()},
                       d_results,
@@ -99,7 +99,7 @@ struct dispatch_hex_to_integers_fn {
   // non-integer types throw an exception
   template <typename T, typename... Args>
   void operator()(Args&&...) const
-    requires(not cudf::is_integral_not_bool<T>())
+    requires(not cudf::concepts::integral_not_bool<T>)
   {
     CUDF_FAIL("Output for hex_to_integers must be an integer type.");
   }
@@ -164,27 +164,26 @@ struct integer_to_hex_fn {
 };
 
 struct dispatch_integers_to_hex_fn {
-  template <typename IntegerType>
+  template <cudf::concepts::integral_not_bool IntegerType>
   std::unique_ptr<column> operator()(column_view const& input,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr) const
-    requires(cudf::is_integral_not_bool<IntegerType>())
+                                     cudf::memory_resources mr) const
   {
-    auto const d_column = column_device_view::create(input, stream);
+    auto const d_column = column_device_view::create(input, stream, mr.as_temporary());
 
     auto [offsets_column, chars] =
       make_strings_children(integer_to_hex_fn<IntegerType>{*d_column}, input.size(), stream, mr);
 
     return make_strings_column(input.size(),
                                std::move(offsets_column),
-                               chars.release(),
+                               std::move(chars),
                                input.null_count(),
                                cudf::detail::copy_bitmask(input, stream, mr));
   }
   // non-integer types throw an exception
   template <typename T, typename... Args>
   std::unique_ptr<column> operator()(Args...) const
-    requires(not cudf::is_integral_not_bool<T>())
+    requires(not cudf::concepts::integral_not_bool<T>)
   {
     CUDF_FAIL("integers_to_hex only supports integer type columns");
   }
@@ -196,11 +195,11 @@ struct dispatch_integers_to_hex_fn {
 std::unique_ptr<column> hex_to_integers(strings_column_view const& strings,
                                         data_type output_type,
                                         cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cudf::memory_resources mr)
 {
   size_type strings_count = strings.size();
   if (strings_count == 0) return make_empty_column(output_type);
-  auto strings_column = column_device_view::create(strings.parent(), stream);
+  auto strings_column = column_device_view::create(strings.parent(), stream, mr.as_temporary());
   auto d_strings      = *strings_column;
   // create integer output column copying the strings null-mask
   auto results      = make_numeric_column(output_type,
@@ -211,16 +210,16 @@ std::unique_ptr<column> hex_to_integers(strings_column_view const& strings,
                                      mr);
   auto results_view = results->mutable_view();
   // fill output column with integers
-  type_dispatcher(output_type, dispatch_hex_to_integers_fn{}, d_strings, results_view, stream);
+  type_dispatcher(output_type, dispatch_hex_to_integers_fn{}, d_strings, results_view, stream, mr);
   results->set_null_count(strings.null_count());
   return results;
 }
 
 std::unique_ptr<column> is_hex(strings_column_view const& strings,
                                cuda::stream_ref stream,
-                               rmm::device_async_resource_ref mr)
+                               cudf::memory_resources mr)
 {
-  auto strings_column = column_device_view::create(strings.parent(), stream);
+  auto strings_column = column_device_view::create(strings.parent(), stream, mr.as_temporary());
   auto d_column       = *strings_column;
   // create output column
   auto results   = make_numeric_column(data_type{type_id::BOOL8},
@@ -230,7 +229,7 @@ std::unique_ptr<column> is_hex(strings_column_view const& strings,
                                      stream,
                                      mr);
   auto d_results = results->mutable_view().data<bool>();
-  thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     cuda::counting_iterator<size_type>{0},
                     cuda::counting_iterator<size_type>{strings.size()},
                     d_results,
@@ -256,7 +255,7 @@ std::unique_ptr<column> is_hex(strings_column_view const& strings,
 
 std::unique_ptr<column> integers_to_hex(column_view const& input,
                                         cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cudf::memory_resources mr)
 {
   if (input.is_empty()) { return cudf::make_empty_column(type_id::STRING); }
   return type_dispatcher(input.type(), dispatch_integers_to_hex_fn{}, input, stream, mr);
@@ -268,7 +267,7 @@ std::unique_ptr<column> integers_to_hex(column_view const& input,
 std::unique_ptr<column> hex_to_integers(strings_column_view const& strings,
                                         data_type output_type,
                                         cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::hex_to_integers(strings, output_type, stream, mr);
@@ -276,7 +275,7 @@ std::unique_ptr<column> hex_to_integers(strings_column_view const& strings,
 
 std::unique_ptr<column> is_hex(strings_column_view const& strings,
                                cuda::stream_ref stream,
-                               rmm::device_async_resource_ref mr)
+                               cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::is_hex(strings, stream, mr);
@@ -284,7 +283,7 @@ std::unique_ptr<column> is_hex(strings_column_view const& strings,
 
 std::unique_ptr<column> integers_to_hex(column_view const& input,
                                         cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::integers_to_hex(input, stream, mr);

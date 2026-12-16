@@ -15,6 +15,7 @@ from pylibcudf.libcudf.io.parquet_schema cimport FileMetaData
 from pylibcudf.libcudf.io.types cimport (
     compression_type,
     dictionary_policy,
+    overflow_policy,
     partition_info,
     sink_info,
     source_info,
@@ -25,7 +26,7 @@ from pylibcudf.libcudf.io.types cimport (
 from pylibcudf.libcudf.table.table_view cimport table_view
 from pylibcudf.libcudf.types cimport data_type, size_type, type_id
 from cuda.bindings.cyruntime cimport cudaStream_t
-from rmm.librmm.memory_resource cimport device_async_resource_ref
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 
 cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
@@ -37,6 +38,7 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
             except +libcudf_exception_handler
         data_type get_timestamp_type() except +libcudf_exception_handler
         type_id get_decimal_width() noexcept
+        overflow_policy get_timestamp_overflow_policy() noexcept
         bool is_enabled_use_pandas_metadata() except +libcudf_exception_handler
         bool is_enabled_arrow_schema() except +libcudf_exception_handler
         bool is_enabled_allow_mismatched_pq_schemas() except +libcudf_exception_handler
@@ -44,6 +46,7 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
         bool is_enabled_use_jit_filter() noexcept
         bool is_enabled_case_sensitive_names() noexcept
         bool is_enabled_prepend_source_index_column() noexcept
+        const optional[vector[string]]& get_dict32_encoded_columns() noexcept
         # setter
 
         void set_source(source_info src) except +libcudf_exception_handler
@@ -71,9 +74,15 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
         ) except +libcudf_exception_handler
         void enable_use_pandas_metadata(bool val) except +libcudf_exception_handler
         void set_timestamp_type(data_type type) except +libcudf_exception_handler
-        void set_decimal_width(type_id width) noexcept
+        void set_decimal_width(type_id width) except +libcudf_exception_handler
+        void set_timestamp_overflow_policy(
+            overflow_policy policy
+        ) noexcept
         void enable_case_sensitive_names(bool val) noexcept
         void enable_prepend_source_index_column(bool val) noexcept
+        void set_dict32_encoded_columns(
+            vector[string] col_names
+        ) except +libcudf_exception_handler
 
         @staticmethod
         parquet_reader_options_builder builder(
@@ -120,7 +129,10 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
         ) except +libcudf_exception_handler
         parquet_reader_options_builder& decimal_width(
             type_id width
-        ) noexcept
+        ) except +libcudf_exception_handler
+        parquet_reader_options_builder& timestamp_overflow_policy(
+            overflow_policy policy
+        ) except +libcudf_exception_handler
         parquet_reader_options_builder& filter(
             const expression & f
         ) except +libcudf_exception_handler
@@ -133,19 +145,22 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
         parquet_reader_options_builder& prepend_source_index_column(
             bool val
         ) noexcept
+        parquet_reader_options_builder& dict32_encoded_columns(
+            vector[string] col_names
+        ) except +libcudf_exception_handler
         parquet_reader_options build() except +libcudf_exception_handler
 
     cdef table_with_metadata read_parquet(
         parquet_reader_options args,
         cudaStream_t stream,
-        device_async_resource_ref mr
+        device_resource_ref mr
     ) except +libcudf_exception_handler
     cdef table_with_metadata read_parquet(
         vector[unique_ptr[datasource]] sources,
         vector[FileMetaData] parquet_metadatas,
         const parquet_reader_options& args,
         cudaStream_t stream,
-        device_async_resource_ref mr
+        device_resource_ref mr
     ) except +libcudf_exception_handler
 
     cdef cppclass parquet_writer_options_base:
@@ -324,7 +339,7 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
             size_t chunk_read_limit,
             const parquet_reader_options& options,
             cudaStream_t stream,
-            device_async_resource_ref mr
+            device_resource_ref mr
         ) except +libcudf_exception_handler
         chunked_parquet_reader(
             size_t chunk_read_limit,
@@ -332,14 +347,14 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
             vector[FileMetaData] parquet_metadatas,
             const parquet_reader_options& options,
             cudaStream_t stream,
-            device_async_resource_ref mr
+            device_resource_ref mr
         ) except +libcudf_exception_handler
         chunked_parquet_reader(
             size_t chunk_read_limit,
             size_t pass_read_limit,
             const parquet_reader_options& options,
             cudaStream_t stream,
-            device_async_resource_ref mr
+            device_resource_ref mr
         ) except +libcudf_exception_handler
         chunked_parquet_reader(
             size_t chunk_read_limit,
@@ -348,7 +363,7 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
             vector[FileMetaData] parquet_metadatas,
             const parquet_reader_options& options,
             cudaStream_t stream,
-            device_async_resource_ref mr
+            device_resource_ref mr
         ) except +libcudf_exception_handler
         bool has_next() except +libcudf_exception_handler
         table_with_metadata read_chunk() except +libcudf_exception_handler

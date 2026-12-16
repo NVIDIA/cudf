@@ -49,6 +49,7 @@ from pylibcudf.libcudf.io.types import (
     column_encoding as ColumnEncoding,  # no-cython-lint
     compression_type as CompressionType,  # no-cython-lint
     dictionary_policy as DictionaryPolicy,  # no-cython-lint
+    overflow_policy as OverflowPolicy,  # no-cython-lint
     quote_style as QuoteStyle,  # no-cython-lint
     statistics_freq as StatisticsFreq,  # no-cython-lint
 )
@@ -64,6 +65,7 @@ __all__ = [
     "DictionaryPolicy",
     "FilepathSource",
     "JSONRecoveryMode",
+    "OverflowPolicy",
     "PartitionInfo",
     "QuoteStyle",
     "SinkInfo",
@@ -164,6 +166,18 @@ cdef class ColumnInMetadata:
         ColumnInMetadata
         """
         dereference(self.c_obj).set_list_column_as_map()
+        return self
+
+    cpdef ColumnInMetadata set_struct_column_as_file(self):
+        """
+        Specify that this struct column should be encoded with the Parquet
+        FILE logical type in the written file.
+
+        Returns
+        -------
+        ColumnInMetadata
+        """
+        dereference(self.c_obj).set_struct_column_as_file()
         return self
 
     cpdef ColumnInMetadata set_int96_timestamps(self, bool req):
@@ -756,5 +770,6 @@ cdef class SinkInfo:
 ColumnEncoding.__str__ = ColumnEncoding.__repr__
 CompressionType.__str__ = CompressionType.__repr__
 DictionaryPolicy.__str__ = DictionaryPolicy.__repr__
+OverflowPolicy.__str__ = OverflowPolicy.__repr__
 QuoteStyle.__str__ = QuoteStyle.__repr__
 StatisticsFreq.__str__ = StatisticsFreq.__repr__

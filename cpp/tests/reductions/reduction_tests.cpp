@@ -21,9 +21,11 @@
 #include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/wrappers/timestamps.hpp>
 
 #include <cuda/iterator>
+#include <cuda/std/type_traits>
 
 #include <algorithm>
 #include <iterator>
@@ -37,7 +39,7 @@ using reduce_aggregation = cudf::reduce_aggregation;
 template <typename T>
 auto convert_int(int value)
 {
-  if (std::is_unsigned_v<T>) value = std::abs(value);
+  if (cuda::std::is_unsigned_v<T>) value = std::abs(value);
   if constexpr (cudf::is_timestamp_t<T>::value) {
     return T{typename T::duration(value)};
   } else {
@@ -80,7 +82,8 @@ std::vector<T> replace_nulls(std::vector<T> const& values,
 template <typename T>
 struct ReductionTest : public cudf::test::BaseFixture {
   // Sum/Prod/SumOfSquare never support non arithmetics
-  static constexpr bool ret_non_arithmetic = (std::is_arithmetic_v<T> || std::is_same_v<T, bool>);
+  static constexpr bool ret_non_arithmetic =
+    (cuda::std::is_arithmetic_v<T> || std::is_same_v<T, bool>);
 
   ReductionTest() {}
 
@@ -933,12 +936,12 @@ TEST_F(StableVarianceReductionTest, LargeOffsetAcrossTiles)
       auto const expected = static_cast<double>(m2 / (count - ddof));
       auto const [var, var_valid] =
         reduction_test<double>(col, *cudf::make_variance_aggregation<reduce_aggregation>(ddof));
-      auto const [std, std_valid] =
+      auto const [stddev, stddev_valid] =
         reduction_test<double>(col, *cudf::make_std_aggregation<reduce_aggregation>(ddof));
       EXPECT_TRUE(var_valid);
-      EXPECT_TRUE(std_valid);
+      EXPECT_TRUE(stddev_valid);
       EXPECT_NEAR(var, expected, 1e-4);
-      EXPECT_NEAR(std, std::sqrt(expected), 1e-4);
+      EXPECT_NEAR(stddev, std::sqrt(expected), 1e-4);
     }
   }
 }
@@ -975,6 +978,43 @@ TEST_F(StableVarianceReductionTest, InfinityPositionDoesNotChangeResult)
   EXPECT_EQ(std::isnan(first), std::isnan(middle));
   EXPECT_EQ(std::isinf(first), std::isinf(last));
   EXPECT_EQ(std::isinf(first), std::isinf(middle));
+}
+
+TEST_F(StableVarianceReductionTest, Float32Output)
+{
+  // A FLOAT32 output type selects the float merge path. Use enough rows that the top-level merges
+  // exceed 2^24 elements and also take the large-count fallback. The values repeat every 9 rows and
+  // the nulls every 33, so the size is a multiple of 99 and M2 has a closed form. Per 99 rows the
+  // values give a sum of 0 and a sum of squares of 660; the 3 null rows remove a sum of -3 and a
+  // sum of squares of 21, leaving 96 values.
+  constexpr cudf::size_type base_count_nullable     = 96;
+  constexpr cudf::size_type base_count_non_nullable = 99;
+  constexpr cudf::size_type periods                 = (1 << 24) / base_count_nullable + 1;
+  constexpr cudf::size_type size                    = base_count_non_nullable * periods;
+  auto const value_at     = [](cudf::size_type i) { return static_cast<float>(i % 9 - 4); };
+  auto const output_dtype = cudf::data_type{cudf::type_id::FLOAT32};
+  for (bool nullable : {false, true}) {
+    SCOPED_TRACE(nullable ? "nullable" : "non-nullable");
+    auto const valid_at   = [=](cudf::size_type i) { return !nullable || i % 33 != 0; };
+    auto const base_count = nullable ? base_count_nullable : base_count_non_nullable;
+    auto const count      = base_count * periods;
+    long double const m2  = periods * (nullable ? 639.0L - 9.0L / base_count_nullable : 660.0L);
+    auto values           = cudf::detail::make_counting_transform_iterator(0, value_at);
+    auto valids           = cudf::detail::make_counting_transform_iterator(0, valid_at);
+    cudf::test::fixed_width_column_wrapper<float> col(values, values + size, valids);
+    for (int ddof : {0, 1}) {
+      SCOPED_TRACE(ddof == 0 ? "ddof=0" : "ddof=1");
+      auto const expected         = static_cast<double>(m2 / (count - ddof));
+      auto const [var, var_valid] = reduction_test<float>(
+        col, *cudf::make_variance_aggregation<reduce_aggregation>(ddof), output_dtype);
+      auto const [stddev, stddev_valid] = reduction_test<float>(
+        col, *cudf::make_std_aggregation<reduce_aggregation>(ddof), output_dtype);
+      EXPECT_TRUE(var_valid);
+      EXPECT_TRUE(stddev_valid);
+      EXPECT_NEAR(var, expected, 1e-4 * expected);
+      EXPECT_NEAR(stddev, std::sqrt(expected), 1e-4 * std::sqrt(expected));
+    }
+  }
 }
 
 // ----------------------------------------------------------------------------
@@ -1685,7 +1725,7 @@ TYPED_TEST(ReductionTest, Median)
   cudf::test::fixed_width_column_wrapper<T> col(v.begin(), v.end());
   double expected_value = [] {
     if (std::is_same_v<T, bool>) return 1.0;
-    if (std::is_signed_v<T>) return 3.0;
+    if (cuda::std::is_signed_v<T>) return 3.0;
     return 13.5;
   }();
   EXPECT_EQ(this
@@ -1697,7 +1737,7 @@ TYPED_TEST(ReductionTest, Median)
   auto col_odd              = cudf::split(col, {1})[1];
   double expected_value_odd = [] {
     if (std::is_same_v<T, bool>) return 1.0;
-    if (std::is_signed_v<T>) return 0.0;
+    if (cuda::std::is_signed_v<T>) return 0.0;
     return 14.0;
   }();
   EXPECT_EQ(this
@@ -1710,7 +1750,7 @@ TYPED_TEST(ReductionTest, Median)
   cudf::test::fixed_width_column_wrapper<T> col_nulls = construct_null_column(v, host_bools);
   double expected_null_value                          = [] {
     if (std::is_same_v<T, bool>) return 1.0;
-    if (std::is_signed_v<T>) return 0.0;
+    if (cuda::std::is_signed_v<T>) return 0.0;
     return 13.0;
   }();
 
@@ -1723,7 +1763,7 @@ TYPED_TEST(ReductionTest, Median)
   auto col_nulls_odd             = cudf::split(col_nulls, {1})[1];
   double expected_null_value_odd = [] {
     if (std::is_same_v<T, bool>) return 1.0;
-    if (std::is_signed_v<T>) return -6.5;
+    if (cuda::std::is_signed_v<T>) return -6.5;
     return 13.5;
   }();
   EXPECT_EQ(this
@@ -1745,7 +1785,7 @@ TYPED_TEST(ReductionTest, Quantile)
 
   // test without nulls
   cudf::test::fixed_width_column_wrapper<T> col(v.begin(), v.end());
-  double expected_value0 = std::is_same_v<T, bool> || std::is_unsigned_v<T> ? v[4] : v[6];
+  double expected_value0 = std::is_same_v<T, bool> || cuda::std::is_unsigned_v<T> ? v[4] : v[6];
   EXPECT_EQ(
     this
       ->template reduction_test<double>(
@@ -3178,7 +3218,7 @@ TYPED_TEST(DictionaryReductionTest, Median)
               ->template reduction_test<double>(
                 col, *cudf::make_median_aggregation<reduce_aggregation>(), output_type)
               .first,
-            (std::is_signed_v<T>) ? 3.0 : 13.5);
+            (cuda::std::is_signed_v<T>) ? 3.0 : 13.5);
 
   // test with nulls
   std::vector<bool> validity({true, true, true, false, true, true, true, true});
@@ -3187,7 +3227,7 @@ TYPED_TEST(DictionaryReductionTest, Median)
               ->template reduction_test<double>(
                 col_nulls, *cudf::make_median_aggregation<reduce_aggregation>(), output_type)
               .first,
-            (std::is_signed_v<T>) ? 0.0 : 13.0);
+            (cuda::std::is_signed_v<T>) ? 0.0 : 13.0);
 }
 
 TYPED_TEST(DictionaryReductionTest, Quantile)
@@ -3200,7 +3240,7 @@ TYPED_TEST(DictionaryReductionTest, Quantile)
 
   // test without nulls
   cudf::test::dictionary_column_wrapper<T> col(v.begin(), v.end());
-  double expected_value = std::is_same_v<T, bool> || std::is_unsigned_v<T> ? 0.0 : -20.0;
+  double expected_value = std::is_same_v<T, bool> || cuda::std::is_unsigned_v<T> ? 0.0 : -20.0;
   EXPECT_EQ(
     this
       ->template reduction_test<double>(
@@ -3891,36 +3931,36 @@ struct ReduceOverflowTest : public cudf::test::BaseFixture {
   static constexpr numeric::scale_type scale{0};
 
   cudf::test::fixed_width_column_wrapper<T> make_col(std::initializer_list<Rep> values)
-    requires(!cudf::is_fixed_point<T>())
+    requires(not cudf::concepts::fixed_point<T>)
   {
     return cudf::test::fixed_width_column_wrapper<T>(values);
   }
   cudf::test::fixed_point_column_wrapper<Rep> make_col(std::initializer_list<Rep> values)
-    requires(cudf::is_fixed_point<T>())
+    requires(cudf::concepts::fixed_point<T>)
   {
     return cudf::test::fixed_point_column_wrapper<Rep>(values, scale);
   }
 
   cudf::test::fixed_width_column_wrapper<T> make_null_col(std::initializer_list<Rep> values,
                                                           std::initializer_list<bool> validity)
-    requires(!cudf::is_fixed_point<T>())
+    requires(not cudf::concepts::fixed_point<T>)
   {
     return cudf::test::fixed_width_column_wrapper<T>(values, std::cbegin(validity));
   }
   cudf::test::fixed_point_column_wrapper<Rep> make_null_col(std::initializer_list<Rep> values,
                                                             std::initializer_list<bool> validity)
-    requires(cudf::is_fixed_point<T>())
+    requires(cudf::concepts::fixed_point<T>)
   {
     return cudf::test::fixed_point_column_wrapper<Rep>(values, std::cbegin(validity), scale);
   }
 
   cudf::test::fixed_width_column_wrapper<T> make_col_from_vec(std::vector<Rep> const& values)
-    requires(!cudf::is_fixed_point<T>())
+    requires(not cudf::concepts::fixed_point<T>)
   {
     return cudf::test::fixed_width_column_wrapper<T>(values.begin(), values.end());
   }
   cudf::test::fixed_point_column_wrapper<Rep> make_col_from_vec(std::vector<Rep> const& values)
-    requires(cudf::is_fixed_point<T>())
+    requires(cudf::concepts::fixed_point<T>)
   {
     return cudf::test::fixed_point_column_wrapper<Rep>(values.begin(), values.end(), scale);
   }

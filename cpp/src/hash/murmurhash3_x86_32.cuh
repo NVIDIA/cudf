@@ -6,8 +6,7 @@
 #pragma once
 
 #include <cudf/types.hpp>
-
-#include <rmm/resource_ref.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/stream>
 
@@ -28,7 +27,7 @@ std::unique_ptr<column> murmurhash3_x86_32(
   size_type num_rows,
   uint32_t seed,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);
 
 }  // namespace hashing::detail
 }  // namespace cudf

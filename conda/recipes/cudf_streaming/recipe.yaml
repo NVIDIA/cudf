@@ -6,9 +6,9 @@ context:
   version: ${{ env.get("RAPIDS_PACKAGE_VERSION") }}
   minor_version: ${{ (version | split("."))[:2] | join(".") }}
   cuda_version: ${{ (env.get("RAPIDS_CUDA_VERSION") | split("."))[:2] | join(".") }}
-  cuda_major: '${{ (env.get("RAPIDS_CUDA_VERSION") | split("."))[0] }}'
-  datetime_string: '${{ env.get("RAPIDS_DATETIME_STRING") }}'
-  head_rev: '${{ git.head_rev(".")[:8] }}'
+  cuda_major: ${{ (env.get("RAPIDS_CUDA_VERSION") | split("."))[0] }}
+  datetime_string: ${{ env.get("RAPIDS_DATETIME_STRING") }}
+  head_rev: ${{ git.head_rev(".")[:8] }}
   py_abi_min: ${{ env.get("RAPIDS_PY_VERSION") }}
   py_buildstring: ${{ py_abi_min | version_to_buildstring }}
 
@@ -40,6 +40,12 @@ build:
       - AWS_SECRET_ACCESS_KEY
       - AWS_SESSION_TOKEN
       - SCCACHE_DIST_AUTH_TOKEN
+      # script.env values are included in the build hash. Use runtime passthrough
+      # so the random socket path does not invalidate the staging cache.
+      - SCCACHE_SERVER_UDS
+      # Share sources across recipes without hashing the cache directory.
+      - CPM_SOURCE_CACHE
+      - CUDF_CI_RAPIDS_CMAKE_SOURCE_DIR
     env:
       CMAKE_C_COMPILER_LAUNCHER: ${{ env.get("CMAKE_C_COMPILER_LAUNCHER") }}
       CMAKE_CUDA_COMPILER_LAUNCHER: ${{ env.get("CMAKE_CUDA_COMPILER_LAUNCHER") }}
@@ -68,7 +74,6 @@ build:
       SCCACHE_S3_USE_PREPROCESSOR_CACHE_MODE: ${{ env.get("SCCACHE_S3_USE_PREPROCESSOR_CACHE_MODE", default="true") }}
       SCCACHE_S3_USE_SSL: ${{ env.get("SCCACHE_S3_USE_SSL", default="true") }}
       SCCACHE_SERVER_LOG: ${{ env.get("SCCACHE_SERVER_LOG", default="sccache=debug") }}
-      SCCACHE_SERVER_PORT: ${{ env.get("SCCACHE_SERVER_PORT", default="4226") }}
 
 requirements:
   build:

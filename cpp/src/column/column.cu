@@ -19,14 +19,14 @@
 #include <cudf/structs/structs_column_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/bit.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
-#include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
-#include <rmm/device_buffer.hpp>
-
+#include <cuda/buffer>
 #include <cuda/iterator>
+#include <cuda/std/execution>
 #include <cuda/stream>
 
 #include <algorithm>
@@ -37,10 +37,13 @@
 namespace cudf {
 
 // Copy ctor w/ optional stream/mr
-column::column(column const& other, cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+column::column(column const& other, cuda::stream_ref stream, cudf::memory_resources mr)
   : _type{other._type},
     _size{other._size},
-    _data{other._data, stream, mr},
+    _data{stream,
+          mr.get_output_mr(),
+          other._data,
+          cuda::std::execution::prop{cuda::allocation_alignment, other._data.alignment()}},
     _null_mask{cudf::detail::copy_bitmask(other._null_mask.data(), 0, other.size(), stream, mr)},
     _null_count{other._null_count}
 {
@@ -71,7 +74,7 @@ column::contents column::release() noexcept
   _null_count = 0;
   _type       = data_type{type_id::EMPTY};
   return column::contents{
-    std::make_unique<rmm::device_buffer>(std::move(_data)),
+    std::make_unique<cuda::device_buffer<std::byte>>(std::move(_data)),
     std::make_unique<cuda::device_buffer<cudf::bitmask_type>>(std::move(_null_mask)),
     std::move(_children)};
 }
@@ -129,7 +132,8 @@ void column::set_null_mask(cuda::device_buffer<cudf::bitmask_type>&& new_null_ma
 
 void column::set_null_mask(cuda::device_buffer<cudf::bitmask_type> const& new_null_mask,
                            size_type new_null_count,
-                           cuda::stream_ref stream)
+                           cuda::stream_ref stream,
+                           cudf::memory_resources mr)
 {
   if (new_null_count > 0) {
     CUDF_EXPECTS(new_null_mask.size() * sizeof(bitmask_type) >=
@@ -137,8 +141,8 @@ void column::set_null_mask(cuda::device_buffer<cudf::bitmask_type> const& new_nu
                  "Column with null values must be nullable and the null mask \
                   buffer size should match the size of the column.");
   }
-  _null_mask = cuda::device_buffer<cudf::bitmask_type>{
-    stream, cudf::get_current_device_resource_ref(), new_null_mask};  // copy
+  _null_mask =
+    cuda::device_buffer<cudf::bitmask_type>{stream, mr.get_output_mr(), new_null_mask};  // copy
   _null_count = new_null_count;
 }
 
@@ -152,19 +156,17 @@ namespace {
 struct create_column_from_view {
   cudf::column_view view;
   cuda::stream_ref stream;
-  rmm::device_async_resource_ref mr;
+  cudf::memory_resources mr;
 
-  template <typename ColumnType>
+  template <cudf::concepts::string_view ColumnType>
   std::unique_ptr<column> operator()()
-    requires(std::is_same_v<ColumnType, cudf::string_view>)
   {
     cudf::strings_column_view sview(view);
     return cudf::strings::detail::copy_slice(sview, 0, view.size(), stream, mr);
   }
 
-  template <typename ColumnType>
+  template <cudf::concepts::dictionary ColumnType>
   std::unique_ptr<column> operator()()
-    requires(std::is_same_v<ColumnType, cudf::dictionary32>)
   {
     std::vector<std::unique_ptr<column>> children;
     if (view.num_children()) {
@@ -180,44 +182,39 @@ struct create_column_from_view {
     }
     return std::make_unique<column>(view.type(),
                                     view.size(),
-                                    rmm::device_buffer{0, stream, mr},
+                                    cuda::device_buffer<std::byte>{stream, mr.get_output_mr()},
                                     cudf::detail::copy_bitmask(view, stream, mr),
                                     view.null_count(),
                                     std::move(children));
   }
 
-  template <typename ColumnType>
+  template <cudf::concepts::fixed_width ColumnType>
   std::unique_ptr<column> operator()()
-    requires(cudf::is_fixed_width<ColumnType>())
   {
     auto op       = [&](auto const& child) { return std::make_unique<column>(child, stream, mr); };
     auto begin    = cuda::transform_iterator(view.child_begin(), op);
     auto children = std::vector<std::unique_ptr<column>>(begin, begin + view.num_children());
 
+    using storage_type = cudf::device_storage_type_t<ColumnType>;
     return std::make_unique<column>(
       view.type(),
       view.size(),
-      rmm::device_buffer{
-        static_cast<char const*>(view.head()) + (view.offset() * cudf::size_of(view.type())),
-        view.size() * cudf::size_of(view.type()),
-        stream,
-        mr},
+      cuda::device_buffer<storage_type>{
+        stream, mr.get_output_mr(), view.begin<storage_type>(), view.end<storage_type>()},
       cudf::detail::copy_bitmask(view, stream, mr),
       view.null_count(),
       std::move(children));
   }
 
-  template <typename ColumnType>
+  template <cudf::concepts::list_view ColumnType>
   std::unique_ptr<column> operator()()
-    requires(std::is_same_v<ColumnType, cudf::list_view>)
   {
     auto lists_view = lists_column_view(view);
     return cudf::lists::detail::copy_slice(lists_view, 0, view.size(), stream, mr);
   }
 
-  template <typename ColumnType>
+  template <cudf::concepts::struct_view ColumnType>
   std::unique_ptr<column> operator()()
-    requires(std::is_same_v<ColumnType, cudf::struct_view>)
   {
     if (view.is_empty()) { return cudf::empty_like(view); }
 
@@ -247,7 +244,7 @@ struct create_column_from_view {
 }  // anonymous namespace
 
 // Copy from a view
-column::column(column_view view, cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+column::column(column_view view, cuda::stream_ref stream, cudf::memory_resources mr)
   :  // Move is needed here because the dereference operator of unique_ptr returns
      // an lvalue reference, which would otherwise dispatch to the copy constructor
     column{std::move(*type_dispatcher(view.type(), create_column_from_view{view, stream, mr}))}

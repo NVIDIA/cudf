@@ -11,9 +11,8 @@
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 
-#include <rmm/resource_ref.hpp>
-
 #include <cuda/memory_resource>
+#include <cuda/std/concepts>
 #include <cuda/stream>
 
 #include <rapidsmpf/error.hpp>
@@ -102,7 +101,7 @@ template <typename T>
   return ret.release();
 }
 
-template <std::integral T = std::int64_t>
+template <cuda::std::integral T = std::int64_t>
 [[nodiscard]] inline std::vector<T> random_vector(std::int64_t seed,
                                                   std::size_t nelem,
                                                   T min = std::numeric_limits<T>::min(),
@@ -236,7 +235,7 @@ inline void validate_packed_data(rapidsmpf::PackedData&& packed_data,
  */
 class DelayedMemoryResource {
  public:
-  DelayedMemoryResource(rmm::device_async_resource_ref upstream, std::chrono::milliseconds delay)
+  DelayedMemoryResource(cuda::mr::device_resource_ref upstream, std::chrono::milliseconds delay)
     : upstream_{upstream}, delay_{delay}
   {
   }
@@ -285,7 +284,7 @@ class DelayedMemoryResource {
     delete delay;
   }
 
-  cuda::mr::any_resource<cuda::mr::device_accessible> upstream_;
+  cuda::mr::any_device_resource upstream_;
   std::chrono::milliseconds delay_;
 };
 

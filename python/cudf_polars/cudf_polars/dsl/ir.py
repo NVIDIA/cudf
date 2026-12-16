@@ -24,6 +24,7 @@ import random
 import reprlib
 import sys
 import uuid
+import warnings
 from collections.abc import Sized
 from dataclasses import dataclass, field
 from functools import cache
@@ -50,6 +51,9 @@ from cudf_polars.dsl.expressions.base import ExecutionContext
 from cudf_polars.dsl.nodebase import Node
 from cudf_polars.dsl.to_ast import _DECIMAL_IDS, to_ast, to_parquet_filter
 from cudf_polars.dsl.tracing import log_do_evaluate, nvtx_annotate_cudf_polars
+from cudf_polars.dsl.traversal import traversal
+from cudf_polars.dsl.utils.deletions import apply_deletions
+from cudf_polars.dsl.utils.lake import read_lake_files
 from cudf_polars.dsl.utils.naming import unique_names
 from cudf_polars.dsl.utils.per_path import PerPathValues
 from cudf_polars.dsl.utils.reshape import broadcast
@@ -57,7 +61,9 @@ from cudf_polars.dsl.utils.windows import (
     offsets_to_windows,
     range_window_bounds,
 )
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.utils import dtypes, sorting
+from cudf_polars.utils.config import RankLocalCPUComputeMode
 from cudf_polars.utils.cuda_stream import (
     get_cuda_stream,
     stream_ordered_after,
@@ -77,10 +83,14 @@ if TYPE_CHECKING:
 
     from polars import _plr as polars
 
+    from rapidsmpf.memory.reservation_events import ReservationContext
+    from rapidsmpf.statistics import Statistics
     from rmm.pylibrmm.stream import Stream
 
     from cudf_polars.containers.dataframe import NamedColumn
+    from cudf_polars.dsl.to_ast import JoinPredicate
     from cudf_polars.dsl.utils.io import CachedParquetInfo
+    from cudf_polars.dsl.utils.lake import LakehouseScanOptions
     from cudf_polars.quent._context import (
         ActorBoundQuentIRExecutionState,
         UnboundQuentIRExecutionState,
@@ -92,6 +102,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "IR",
+    "AsofJoin",
     "Cache",
     "CallbackSink",
     "ConditionalJoin",
@@ -143,6 +154,11 @@ class IRExecutionContext:
         Optional pre-actor Quent tracing context bound to a physical operator.
     tracer
         The actor tracer. Used to propagate statistics.
+    rank_local_cpu_compute
+        When the streaming executor evaluates IR nodes on the CPU with Polars.
+    statistics
+        The RapidsMPF statistics of the rank, which record the IR nodes
+        evaluated on the CPU.
     """
 
     py_executor: concurrent.futures.ThreadPoolExecutor | None = field(default=None)
@@ -151,6 +167,8 @@ class IRExecutionContext:
     actor_bound_quent_ir_execution_state: ActorBoundQuentIRExecutionState | None = None
     unbound_quent_ir_execution_state: UnboundQuentIRExecutionState | None = None
     tracer: ActorTracer | None = None
+    rank_local_cpu_compute: RankLocalCPUComputeMode = RankLocalCPUComputeMode.NEVER
+    statistics: Statistics | None = None
 
     async def to_thread[**P, T](
         self, func: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
@@ -219,6 +237,20 @@ class IRExecutionContext:
         ) as result_stream:
             yield result_stream
 
+    def maybe_reservation_context(
+        self, site: ReservationSite
+    ) -> ReservationContext | None:
+        """Return the stable reservation context for the actor and site, if traced."""
+        if (actor_state := self.actor_bound_quent_ir_execution_state) is not None:
+            return actor_state.query_worker_state.create_reservation_context(
+                actor_state.actor_id, site
+            )
+        return None
+
+    def channel_reservation_context(self) -> ReservationContext | None:
+        """Return the channel-buffer token for the current actor, if traced."""
+        return self.maybe_reservation_context(ReservationSite.CHANNEL_BUFFER)
+
 
 @dataclass(frozen=True)
 class _SortedAggRequest:
@@ -278,6 +310,9 @@ class IR(Node["IR"]):
     schema: Schema
     """Mapping from column names to their data types."""
 
+    drains_input_first: ClassVar[bool] = False
+    """Whether input data is always drained before output data is emitted."""
+
     is_io_node: bool = False
     """Whether the node is an IO node."""
 
@@ -331,6 +366,14 @@ class IR(Node["IR"]):
     NotImplementedError
         If evaluation fails. Ideally this should not occur, since the
         translation phase should fail earlier.
+
+    Notes
+    -----
+    Implementations must not modify the device data of the input
+    dataframes, and must not add, remove or rename their columns. The
+    only permitted change to an input is recording sortedness metadata
+    that is true of the data, as :meth:`Column.check_sorted` does. The
+    result may share device memory with the inputs.
     """
 
     def evaluate(self, *, cache: CSECache, context: IRExecutionContext) -> DataFrame:
@@ -679,6 +722,7 @@ class Scan(IR):
         "cloud_options",
         "hive_parts",
         "include_file_paths",
+        "lake_options",
         "n_rows",
         "parquet_options",
         "paths",
@@ -703,8 +747,9 @@ class Scan(IR):
         "predicate",
         "parquet_options",
         "hive_parts",
+        "lake_options",
     )
-    _n_non_child_args = 13
+    _n_non_child_args = 14
     typ: str
     """What type of file are we reading? Parquet, CSV, etc..."""
     reader_options: dict[str, Any]
@@ -731,6 +776,8 @@ class Scan(IR):
     """Hive partition values, one per path."""
     cached_parquet_info: list[CachedParquetInfo] | None
     """Cached parquet file metadata."""
+    lake_options: LakehouseScanOptions | None
+    """Iceberg and Delta Lake specific options, if this is a lake scan."""
 
     PARQUET_DEFAULT_CHUNK_SIZE: int = 0  # unlimited
     PARQUET_DEFAULT_PASS_LIMIT: int = 16 * 1024**3  # 16GiB
@@ -752,6 +799,7 @@ class Scan(IR):
         predicate: expr.NamedExpr | None,
         parquet_options: ParquetOptions,
         hive_parts: PerPathValues | None = None,
+        lake_options: LakehouseScanOptions | None = None,
         cached_parquet_info: list[CachedParquetInfo] | None = None,
     ):
         self.schema = schema
@@ -779,14 +827,22 @@ class Scan(IR):
             parquet_options,
             hive_parts,
             cached_parquet_info,
+            lake_options,
         )
         self.children = ()
         self.parquet_options = parquet_options
         self.hive_parts = hive_parts
         self.cached_parquet_info = cached_parquet_info
+        self.lake_options = lake_options
 
         Scan._validate_cached_parquet_info(self.paths, self.cached_parquet_info)
         Scan._validate_hive_parts_info(self.paths, self.hive_parts)
+        if (
+            self.lake_options is not None and include_file_paths is not None
+        ):  # pragma: no cover; polars lake scans never include file paths
+            raise NotImplementedError(
+                "Including file paths in an Iceberg or Delta scan"
+            )
 
         if self.typ not in ("csv", "parquet", "ndjson"):  # pragma: no cover
             # This line is unhittable ATM since IPC/Anonymous scan raise
@@ -798,12 +854,21 @@ class Scan(IR):
             # TODO: polars has this implemented for parquet,
             # maybe we can do this too?
             raise NotImplementedError("slice pushdown for negative slices")
-        if self.cloud_options is not None and any(
-            self.cloud_options.get(k) is not None for k in ("aws", "azure", "gcp")
-        ):
-            raise NotImplementedError(
-                "Read from cloud storage"
-            )  # pragma: no cover; no test yet
+        cloud_config = (
+            self.cloud_options.get("config") if self.cloud_options is not None else None
+        )
+        if cloud_config is not None:  # noqa: SIM102
+            # Polars serializes the user's ``storage_options`` (endpoint, credentials,
+            # ...) into ``cloud_options["config"]`` as a mapping from provider
+            # (e.g. ``Aws``, ``Azure``, ``Gcp``) to a list of ``(key, value)``
+            # pairs. Without any ``storage_options`` the config is still present
+            # but the lists are empty (e.g. ``{"Aws": []}``), which is fine.
+            # libcudf/KvikIO can't honor explicit options, so fall back to the
+            # CPU rather than reading with the wrong endpoint or credentials.
+            if any(len(options) > 0 for options in cloud_config.values()):
+                raise NotImplementedError(
+                    "Read from cloud storage with storage_options"
+                )
         if self.typ == "csv":
             if any(
                 plc.io.SourceInfo._is_remote_uri(p) for p in self.paths
@@ -822,6 +887,11 @@ class Scan(IR):
             if self.reader_options["skip_rows_after_header"] != 0:
                 raise NotImplementedError("Skipping rows after header in CSV reader")
             parse_options = self.reader_options["parse_options"]
+            if parse_options.get("encoding", "Utf8") != "Utf8":
+                # libcudf does not repair invalid UTF-8 (polars' "utf8-lossy")
+                raise NotImplementedError(
+                    f"CSV encoding {parse_options['encoding']!r} is not supported"
+                )
             if (
                 null_values := parse_options["null_values"]
             ) is not None and "Named" in null_values:
@@ -924,6 +994,7 @@ class Scan(IR):
             self.predicate,
             self.parquet_options,
             self.hive_parts,
+            self.lake_options,
         )
 
     def slice_hive_parts(self, start: int, stop: int) -> PerPathValues | None:
@@ -944,6 +1015,25 @@ class Scan(IR):
         if self.hive_parts is None:
             return None
         return self.hive_parts.slice(start, stop)
+
+    def slice_lake_options(self, start: int, stop: int) -> LakehouseScanOptions | None:
+        """
+        Iceberg and Delta options for ``self.paths[start:stop]``.
+
+        Parameters
+        ----------
+        start
+            Index of the first path in the range.
+        stop
+            Index one past the last path in the range.
+
+        Returns
+        -------
+        Options for that range of paths, or None if this is not a lake scan.
+        """
+        if self.lake_options is None:
+            return None
+        return self.lake_options.slice(start, stop)
 
     @staticmethod
     def add_file_paths(
@@ -1127,11 +1217,15 @@ class Scan(IR):
         parquet_options: ParquetOptions,
         hive_parts: PerPathValues | None,
         cached_parquet_info: list[CachedParquetInfo] | None,
+        lake_options: LakehouseScanOptions | None,
         *,
         context: IRExecutionContext,
     ) -> DataFrame:
         """Evaluate and return a dataframe."""
         stream = context.get_cuda_stream()
+        # The predicate to apply after files are read.
+        # e.g. scan_parquet vs scan_delta/iceberg can apply the
+        # predicate differently to the read.
         effective_predicate = predicate
         if typ == "csv":
 
@@ -1147,7 +1241,7 @@ class Scan(IR):
 
             parse_options = reader_options["parse_options"]
             sep = chr(parse_options["separator"])
-            quote = chr(parse_options["quote_char"])
+            quote_char = parse_options["quote_char"]
             eol = chr(parse_options["eol_char"])
             if reader_options["schema"] is not None:
                 # Reader schema provides names
@@ -1168,6 +1262,13 @@ class Scan(IR):
                 # file provides column names
                 column_names = None
             usecols = with_columns
+            if usecols is None and reader_options.get("extra_columns") == "ignore":
+                # Files may have columns beyond the schema (extra_columns="ignore");
+                # read only the schema's columns so the pieces concatenate.
+                generated = {include_file_paths}
+                if row_index is not None:
+                    generated.add(row_index[0])
+                usecols = [name for name in schema if name not in generated]
             has_header = reader_options["has_header"]
             header = 0 if has_header else -1
 
@@ -1192,24 +1293,30 @@ class Scan(IR):
             seen_paths = []
             read_partial = n_rows != -1
             for p in paths:
-                skiprows = reader_options["skip_rows"]
+                # skip_lines skips raw lines (ignoring quoting) before anything else
+                skiprows = reader_options["skip_rows"] + reader_options["skip_lines"]
                 path = Path(p)
                 with path.open(encoding="utf-8") as f:
+                    for _ in range(reader_options["skip_lines"]):
+                        f.readline()
                     while f.readline() == "\n":
                         skiprows += 1
-                options = (
+                csv_builder = (
                     plc.io.csv.CsvReaderOptions.builder(plc.io.SourceInfo([path]))
                     .nrows(n_rows)
                     .skiprows(skiprows + skip_rows)
                     .skip_blank_lines(skip_blank_lines=False)
                     .lineterminator(str(eol))
-                    .quotechar(str(quote))
                     .decimal(decimal)
                     .keep_default_na(keep_default_na=False)
                     .na_filter(na_filter=True)
                     .delimiter(str(sep))
-                    .build()
                 )
+                if quote_char is None:
+                    csv_builder = csv_builder.quoting(plc.io.types.QuoteStyle.NONE)
+                else:
+                    csv_builder = csv_builder.quotechar(chr(quote_char))
+                options = csv_builder.build()
                 if column_names is not None:
                     options.set_names([str(name) for name in column_names])
                 else:
@@ -1222,7 +1329,12 @@ class Scan(IR):
                     {name: dtype.plc_type for name, dtype in schema.items()}
                 )
                 if usecols is not None:
-                    options.set_use_cols_names([str(name) for name in usecols])
+                    if usecols:
+                        options.set_use_cols_names([str(name) for name in usecols])
+                    else:
+                        # An empty selection means "all columns" to libcudf, so
+                        # read one column and discard it below to get the row count.
+                        options.set_use_cols_indexes([0])
                 options.set_na_values(null_values)
                 if comment is not None:
                     options.set_comment(comment)
@@ -1241,8 +1353,14 @@ class Scan(IR):
                 ),
                 strict=True,
             )
+            if usecols == []:
+                # Only the number of rows is needed.
+                table = plc.Table([], num_rows=sum(t.num_rows() for t in tables))
+                colnames = []
+            else:
+                table = plc.concatenate.concatenate(list(tables), stream=stream)
             df = DataFrame.from_table(
-                plc.concatenate.concatenate(list(tables), stream=stream),
+                table,
                 colnames,
                 [schema[colname] for colname in colnames],
                 stream=stream,
@@ -1253,6 +1371,60 @@ class Scan(IR):
                     seen_paths,
                     df,
                     rows_per_path=[t.num_rows() for t in tables],
+                )
+        elif typ == "parquet" and lake_options is not None:
+            hive_names = (
+                frozenset(hive_parts.names) if hive_parts is not None else frozenset()
+            )
+            output_names = [
+                name for name in schema if row_index is None or name != row_index[0]
+            ]
+            file_schema = {
+                name: schema[name] for name in output_names if name not in hive_names
+            }
+            Scan._validate_cached_parquet_info(paths, cached_parquet_info)
+            # The predicate cannot filter the read when a later step needs the
+            # unfiltered rows. The row index numbers the rows before the
+            # predicate. Deletions are physical row positions within each data
+            # file. Polars applies the slice before the predicate, and the
+            # slice is taken after the files are concatenated.
+            push_predicate = (
+                predicate is not None
+                and row_index is None
+                and skip_rows == 0
+                and n_rows == -1
+                and not lake_options.has_deletions
+            )
+            per_path_parts = [hive_parts] if hive_parts is not None else []
+            rows_per_path: list[int] | None
+            df, rows_per_path, source_index, exact = read_lake_files(
+                paths,
+                lake_options,
+                file_schema,
+                with_columns,
+                cached_parquet_info,
+                predicate.value if push_predicate and predicate is not None else None,
+                with_source_index=any(not parts.is_uniform for parts in per_path_parts),
+                stream=stream,
+            )
+            if push_predicate and exact:
+                effective_predicate = None
+            for parts in per_path_parts:
+                if source_index is not None:
+                    per_path_columns = parts.gather(source_index, stream=stream)
+                elif parts.is_uniform:
+                    per_path_columns = parts.broadcast(df.num_rows, stream=stream)
+                else:
+                    per_path_columns = parts.repeat(rows_per_path, stream=stream)
+                df = df.with_columns(per_path_columns, stream=stream)
+            if lake_options.has_deletions:
+                df = apply_deletions(
+                    df, paths, rows_per_path, lake_options, stream=stream
+                )
+            df = df.select(output_names)
+            if skip_rows != 0 or n_rows != -1:
+                df = df.slice(
+                    (skip_rows, n_rows if n_rows != -1 else df.num_rows - skip_rows)
                 )
         elif typ == "parquet":
             if cached_parquet_info is not None:
@@ -1277,7 +1449,7 @@ class Scan(IR):
                 if with_columns is None or not hive_names
                 else [name for name in with_columns if name not in hive_names]
             )
-            rows_per_path: list[int] | None = None
+            rows_per_path = None
             if hive_parts is not None and file_columns == []:
                 rows_per_path = cls._parquet_rows_per_path(
                     paths, skip_rows, n_rows, cached_parquet_info
@@ -1436,8 +1608,25 @@ class Scan(IR):
             if filters is not None and effective_predicate is None:
                 return df
         elif typ == "ndjson":
+
+            def _json_dtype(name: str, dtype: DataType) -> plc.io.json.NameAndType:
+                # libcudf needs the names of nested children; lists use "element".
+                if dtype.id() == plc.TypeId.STRUCT:
+                    assert isinstance(dtype.polars_type, pl.Struct)
+                    children = [
+                        _json_dtype(f.name, c)
+                        for f, c in zip(
+                            dtype.polars_type.fields, dtype.children, strict=True
+                        )
+                    ]
+                elif dtype.id() == plc.TypeId.LIST:
+                    children = [_json_dtype("element", dtype.children[0])]
+                else:
+                    children = []
+                return (name, dtype.plc_type, children)
+
             json_schema: list[plc.io.json.NameAndType] = [
-                (name, typ.plc_type, []) for name, typ in schema.items()
+                _json_dtype(name, dtype) for name, dtype in schema.items()
             ]
             json_reader_options = (
                 plc.io.json.JsonReaderOptions.builder(plc.io.SourceInfo(paths))
@@ -1459,6 +1648,20 @@ class Scan(IR):
             col_order = list(schema.keys())
             if row_index is not None:
                 col_order.remove(row_index[0])
+            if missing := [name for name in col_order if name not in df.column_map]:
+                # The reader drops columns that are not in the data; polars
+                # fills the columns of a user-provided schema with nulls.
+                nulls = pl.DataFrame(
+                    {
+                        name: pl.Series(
+                            name, [None] * df.num_rows, dtype=schema[name].polars_type
+                        )
+                        for name in missing
+                    }
+                )
+                df = df.with_columns(
+                    DataFrame.from_polars(nulls, stream=stream).columns, stream=stream
+                )
             df = df.select(col_order)
         else:
             raise NotImplementedError(
@@ -2085,6 +2288,32 @@ class Select(IR):
         return all(e.all_pointwise() for e in self.exprs)
 
     @staticmethod
+    def _count_parquet_rows(
+        scan: Scan, parquet_options: ParquetOptions
+    ) -> int | None:  # pragma: no cover
+        """
+        Rows a parquet scan produces, or ``None`` if a read is needed.
+
+        Polars passes on deleted row counts for Iceberg and Delta scans.
+        """
+        lake_options = scan.lake_options
+        if lake_options is not None and lake_options.row_count is not None:
+            physical, deleted = lake_options.row_count
+            num_rows = physical - deleted - scan.skip_rows
+            if scan.n_rows != -1:
+                num_rows = min(num_rows, scan.n_rows)
+            return max(num_rows, 0)
+        if lake_options is not None and lake_options.has_deletions:
+            return None
+        return Scan._get_parquet_row_count_from_metadata(
+            scan.paths,
+            scan.skip_rows,
+            scan.n_rows,
+            parquet_options,
+            None,
+        )
+
+    @staticmethod
     def _is_len_expr(exprs: tuple[expr.NamedExpr, ...]) -> bool:  # pragma: no cover
         if len(exprs) == 1:
             expr0 = exprs[0].value
@@ -2143,16 +2372,16 @@ class Select(IR):
             and Select._is_len_expr(self.exprs)
             and self.children[0].typ == "parquet"
             and self.children[0].predicate is None
+            and (
+                (
+                    effective_rows := Select._count_parquet_rows(
+                        self.children[0], self.children[0].parquet_options
+                    )
+                )
+                is not None
+            )
         ):  # pragma: no cover
             stream = context.get_cuda_stream()
-            scan = self.children[0]
-            effective_rows = Scan._get_parquet_row_count_from_metadata(
-                scan.paths,
-                scan.skip_rows,
-                scan.n_rows,
-                scan.parquet_options,
-                None,
-            )
             dtype = DataType(pl.UInt32())
             col = Column(
                 plc.Column.from_scalar(
@@ -2593,14 +2822,20 @@ class GroupBy(IR):
                     (child,) = value.children
                 # libcudf will return int64 when summing integers
                 # but the schema may be a lower bit width
-                col = child.evaluate(df, context=ExecutionContext.GROUPBY).obj
+                child_col = child.evaluate(df, context=ExecutionContext.GROUPBY)
+                if child_col.size != keys[0].size:
+                    # e.g. an aggregation over a literal
+                    child_col = broadcast(
+                        child_col, target_length=keys[0].size, stream=df.stream
+                    )[0]
+                col = child_col.obj
                 should_cast = value.name == "sum" and plc.traits.is_integral_not_bool(
                     col.type()
                 )
             else:
                 # Anything else, we pre-evaluate
                 column = value.evaluate(df, context=ExecutionContext.GROUPBY)
-                if column.size != keys[0].size:
+                if column.size != keys[0].size:  # pragma: no cover; polars 2.0 only
                     column = broadcast(
                         column, target_length=keys[0].size, stream=df.stream
                     )[0]
@@ -2913,6 +3148,37 @@ def _collect_decimal_binop_casts(
     return left_casts, right_casts
 
 
+def _check_ast_operand_types(predicate: expr.Expr) -> None:
+    """
+    Check that libcudf's AST can evaluate a predicate.
+
+    The AST requires both operands of a binary operation to share a type id,
+    and it only fails once the join runs, so reject a predicate whose operands
+    differ in type (after the decimal and float casts) when translating.
+    """
+    left_casts, right_casts = _collect_decimal_binop_casts(predicate)
+
+    def type_id(node: expr.Expr) -> plc.TypeId:
+        if isinstance(node, expr.ColRef):
+            (col,) = node.children
+            assert isinstance(col, expr.Col)
+            casts = (
+                left_casts
+                if node.table_ref == plc_expr.TableReference.LEFT
+                else right_casts
+            )
+            if col.name in casts:
+                return casts[col.name].plc_type.id()
+        return node.dtype.plc_type.id()
+
+    for node in traversal([predicate]):
+        if (
+            isinstance(node, expr.BinOp)
+            and len({type_id(c) for c in node.children}) > 1
+        ):
+            raise NotImplementedError("Join predicate with operands of different types")
+
+
 def _apply_casts(df: DataFrame, casts: dict[str, DataType]) -> DataFrame:
     if not casts:
         return df
@@ -2940,6 +3206,7 @@ class ConditionalJoin(IR):
             self.predicate = predicate
             stream = get_cuda_stream()
             ast_result = to_ast(predicate, stream=stream)
+            # The AST's literal scalars are later read on other streams.
             stream.synchronize()
             if ast_result is None:
                 raise NotImplementedError(
@@ -3058,21 +3325,265 @@ class ConditionalJoin(IR):
         return result.slice(zlice)
 
 
+def _check_asof_sorted(key: Column, *, stream: Stream) -> bool:
+    """Validate ascending non-null keys. Return True only for nulls-first order."""
+    if key.null_count:
+        table = plc.Table([key.obj])
+        if plc.sorting.is_sorted(
+            table,
+            [plc.types.Order.ASCENDING],
+            [plc.types.NullOrder.BEFORE],
+            stream=stream,
+        ):
+            return True
+        if plc.sorting.is_sorted(
+            table,
+            [plc.types.Order.ASCENDING],
+            [plc.types.NullOrder.AFTER],
+            stream=stream,
+        ):
+            return False
+        non_null = plc.stream_compaction.drop_nulls(
+            table, [0], 1, stream=stream
+        ).columns()[0]
+        if plc.sorting.is_sorted(
+            plc.Table([non_null]),
+            [plc.types.Order.ASCENDING],
+            [plc.types.NullOrder.BEFORE],
+            stream=stream,
+        ):
+            return False
+    elif key.check_sorted(
+        order=plc.types.Order.ASCENDING,
+        null_order=plc.types.NullOrder.BEFORE,
+        stream=stream,
+    ):
+        return True
+    raise pl.exceptions.InvalidOperationError(
+        "argument in operation 'asof_join' is not sorted, "
+        "please sort the 'expr/series/column' first"
+    )
+
+
+class AsofJoin(IR):
+    """Join each left row to the last matching right row at or before its key."""
+
+    __slots__ = ("left_by", "left_on", "options", "right_by", "right_on")
+    _non_child = ("schema", "left_on", "right_on", "left_by", "right_by", "options")
+    _n_non_child_args = 5
+
+    def __init__(
+        self,
+        schema: Schema,
+        left_on: expr.NamedExpr,
+        right_on: expr.NamedExpr,
+        left_by: tuple[str, ...],
+        right_by: tuple[str, ...],
+        options: tuple[Zlice | None, str, bool, bool],
+        left: IR,
+        right: IR,
+    ) -> None:
+        self.schema = schema
+        self.left_on = left_on
+        self.right_on = right_on
+        self.left_by = left_by
+        self.right_by = right_by
+        self.options = options
+        self.children = (left, right)
+        self._non_child_args = (left_on, right_on, left_by, right_by, options)
+
+    @classmethod
+    @log_do_evaluate
+    @nvtx_annotate_cudf_polars(message="AsofJoin")
+    def do_evaluate(
+        cls,
+        left_on: expr.NamedExpr,
+        right_on: expr.NamedExpr,
+        left_by: tuple[str, ...],
+        right_by: tuple[str, ...],
+        options: tuple[Zlice | None, str, bool, bool],
+        left: DataFrame,
+        right: DataFrame,
+        *,
+        context: IRExecutionContext,
+    ) -> DataFrame:
+        """Sort the right keys, probe them, and gather the matching payload."""
+        zlice, suffix, coalesce, check_sortedness = options
+        discarded = set(right_by)
+        if coalesce and left_on.name == right_on.name:
+            discarded.add(right_on.name)
+        has_payload = bool(right.column_names_set - discarded)
+        left_on_col = broadcast(
+            left_on.value.evaluate(left),
+            target_length=left.num_rows,
+            stream=left.stream,
+        )[0]
+        right_on_col = broadcast(
+            right_on.value.evaluate(right),
+            target_length=right.num_rows,
+            stream=right.stream,
+        )[0]
+        if right_by and check_sortedness:
+            warnings.warn(
+                "Sortedness of columns cannot be checked when 'by' groups provided",
+                UserWarning,
+                stacklevel=2,
+            )
+        if not has_payload and (right_by or not check_sortedness):
+            return left.slice(zlice)
+        if check_sortedness and not right_by:
+            _check_asof_sorted(left_on_col, stream=left.stream)
+            sorted_nulls_first = _check_asof_sorted(right_on_col, stream=right.stream)
+        else:
+            sorted_nulls_first = (
+                not right_by
+                and right_on_col.is_sorted == plc.types.Sorted.YES
+                and right_on_col.order == plc.types.Order.ASCENDING
+                and (
+                    right_on_col.null_count == 0
+                    or right_on_col.null_order == plc.types.NullOrder.BEFORE
+                )
+            )
+            if sorted_nulls_first and right_on_col.null_count:
+                sorted_nulls_first = plc.sorting.is_sorted(
+                    plc.Table([right_on_col.obj]),
+                    [plc.types.Order.ASCENDING],
+                    [plc.types.NullOrder.BEFORE],
+                    stream=right.stream,
+                )
+        if not has_payload:
+            return left.slice(zlice)
+
+        joiner, right_payload = cls._prepare_right(
+            right,
+            right_on_col,
+            right_by,
+            discarded,
+            already_sorted=sorted_nulls_first,
+        )
+        return cls._probe_prepared(
+            left,
+            right_payload,
+            joiner,
+            left_on_col,
+            left_by,
+            suffix,
+            zlice=zlice,
+            context=context,
+        )
+
+    @staticmethod
+    def _prepare_right(
+        right: DataFrame,
+        right_on_col: Column,
+        right_by: tuple[str, ...],
+        discarded: set[str],
+        *,
+        already_sorted: bool,
+    ) -> tuple[plc.join.AsofJoin, DataFrame]:
+        """
+        Prepare a right window for repeated as-of probes.
+
+        ``right_on_col`` must be valid on ``right.stream``. Releasing the
+        returned native joiner synchronizes its construction stream.
+        """
+        if already_sorted:
+            joiner = plc.join.AsofJoin(
+                plc.Table([right.column_map[name].obj for name in right_by]),
+                right_on_col.obj,
+                stream=right.stream,
+            )
+        else:
+            # TODO: Recognize composite (by..., on) RowOrdering to skip this sort.
+            keys = plc.Table(
+                [right.column_map[name].obj for name in right_by] + [right_on_col.obj]
+            )
+            columns = plc.sorting.stable_sort_by_key(
+                plc.Table([*right.table.columns(), *keys.columns()]),
+                keys,
+                [plc.types.Order.ASCENDING] * (len(right_by) + 1),
+                [plc.types.NullOrder.BEFORE] * (len(right_by) + 1),
+                stream=right.stream,
+            ).columns()
+            right = DataFrame.from_table(
+                plc.Table(columns[: right.num_columns]),
+                right.column_names,
+                right.dtypes,
+                stream=right.stream,
+            )
+            joiner = plc.join.AsofJoin(
+                plc.Table(columns[right.num_columns : -1]),
+                columns[-1],
+                stream=right.stream,
+            )
+        return joiner, right.discard_columns(discarded)
+
+    @staticmethod
+    def _probe_prepared(
+        left: DataFrame,
+        right_payload: DataFrame,
+        joiner: plc.join.AsofJoin,
+        left_on_col: Column,
+        left_by: tuple[str, ...],
+        suffix: str,
+        *,
+        zlice: Zlice | None = None,
+        context: IRExecutionContext,
+    ) -> DataFrame:
+        """
+        Probe a prepared right side and assemble the left-owned output.
+
+        ``left_on_col`` must be valid on ``left.stream``. This helper orders
+        its input streams but does not explicitly synchronize with the host.
+        """
+        with context.stream_ordered_after(left, right_payload) as stream:
+            gather_map = joiner.join(
+                plc.Table([left.column_map[name].obj for name in left_by]),
+                left_on_col.obj,
+                stream=stream,
+            )
+            gathered = DataFrame.from_table(
+                plc.copying.gather(
+                    right_payload.table,
+                    gather_map,
+                    plc.copying.OutOfBoundsPolicy.NULLIFY,
+                    stream=stream,
+                ),
+                right_payload.column_names,
+                right_payload.dtypes,
+                stream=stream,
+            )
+            gathered = gathered.rename_columns(
+                {
+                    name: f"{name}{suffix}"
+                    for name in gathered.column_names
+                    if name in left.column_names_set
+                }
+            )
+            return left.with_columns(gathered.columns, stream=stream).slice(zlice)
+
+
 class Join(IR):
     """A join of two dataframes."""
 
-    __slots__ = ("left_on", "options", "right_on")
+    __slots__ = ("left_on", "options", "predicate", "right_on")
     _non_child: ClassVar[tuple[str, ...]] = (
         "schema",
         "left_on",
         "right_on",
         "options",
+        "predicate",
     )
-    _n_non_child_args = 3
+    _n_non_child_args = 4
     left_on: tuple[expr.NamedExpr, ...]
     """List of expressions used as keys in the left frame."""
     right_on: tuple[expr.NamedExpr, ...]
     """List of expressions used as keys in the right frame."""
+    predicate: JoinPredicate | None
+    """
+    Optional extra condition (inner joins only) that a pair of rows must
+    satisfy to match, evaluated while joining.
+    """
     options: tuple[
         Literal["Inner", "Left", "Right", "Full", "Semi", "Anti", "Cross"],
         bool,
@@ -3110,6 +3621,7 @@ class Join(IR):
         left_on: Sequence[expr.NamedExpr],
         right_on: Sequence[expr.NamedExpr],
         options: Any,
+        predicate: JoinPredicate | None,
         left: IR,
         right: IR,
     ):
@@ -3118,7 +3630,24 @@ class Join(IR):
         self.right_on = tuple(right_on)
         self.options = options
         self.children = (left, right)
-        self._non_child_args = (self.left_on, self.right_on, self.options)
+        predicate_args = None
+        if predicate is not None:
+            if options[0] != "Inner":
+                raise NotImplementedError(f"Join predicate with join type {options[0]}")
+            ast_predicate = _strip_predicate_casts(predicate.predicate)
+            _check_ast_operand_types(ast_predicate)
+            predicate_args = (
+                ConditionalJoin.Predicate(ast_predicate),
+                predicate.left_exprs,
+                predicate.right_exprs,
+            )
+        self.predicate = predicate
+        self._non_child_args = (
+            self.left_on,
+            self.right_on,
+            self.options,
+            predicate_args,
+        )
 
     @staticmethod
     @cache
@@ -3267,9 +3796,7 @@ class Join(IR):
         if empty:
             return [
                 Column(
-                    plc.column_factories.make_empty_column(
-                        col.dtype.plc_type, stream=stream
-                    ),
+                    dtypes.make_empty_column(col.dtype, stream),
                     col.dtype,
                     name=rename(col.name),
                 )
@@ -3304,6 +3831,12 @@ class Join(IR):
             bool,
             Literal["none", "left", "right", "left_right", "right_left"],
         ],
+        predicate_args: tuple[
+            ConditionalJoin.Predicate,
+            tuple[expr.NamedExpr, ...],
+            tuple[expr.NamedExpr, ...],
+        ]
+        | None,
         left: DataFrame,
         right: DataFrame,
         *,
@@ -3335,11 +3868,25 @@ class Join(IR):
                         zlice
                     )
                 else:
+                    # cross_join is left-major, so for a right-primary order
+                    # swap the inputs and move the columns back.
+                    swap = maintain_order.startswith("right")
+                    major, minor = (right, left) if swap else (left, right)
                     columns = plc.join.cross_join(
-                        left.table, right.table, stream=stream
+                        major.table, minor.table, stream=stream
                     ).columns()
+                    if swap:
+                        columns = (
+                            *columns[major.num_columns :],
+                            *columns[: major.num_columns],
+                        )
+                    # Swapped, each left column repeats once per right row, so
+                    # its sortedness does not carry over.
                     left_cols = Join._build_columns(
-                        columns[: left.num_columns], left.columns, stream=stream
+                        columns[: left.num_columns],
+                        left.columns,
+                        left=not swap,
+                        stream=stream,
                     )
                     right_cols = Join._build_columns(
                         columns[left.num_columns :],
@@ -3349,7 +3896,7 @@ class Join(IR):
                             if name not in left.column_names_set
                             else f"{name}{suffix}"
                         ),
-                        left=False,
+                        left=swap,
                         stream=stream,
                     )
                     return DataFrame(
@@ -3376,6 +3923,19 @@ class Join(IR):
                 ),
                 stream=right.stream,
             )
+            if predicate_args is not None:
+                predicate_wrapper, left_exprs, right_exprs = predicate_args
+                left_casts, right_casts = _collect_decimal_binop_casts(
+                    predicate_wrapper.predicate
+                )
+                left_conditional = _apply_casts(
+                    HStack.do_evaluate(left_exprs, True, left, context=context),  # noqa: FBT003
+                    left_casts,
+                )
+                right_conditional = _apply_casts(
+                    HStack.do_evaluate(right_exprs, True, right, context=context),  # noqa: FBT003
+                    right_casts,
+                )
             with context.stream_ordered_after(left, right) as stream:
                 null_equality = (
                     plc.types.NullEquality.EQUAL
@@ -3398,9 +3958,20 @@ class Join(IR):
                         left, right = right, left
                         left_on, right_on = right_on, left_on
                         maintain_order = Join.SWAPPED_ORDER[maintain_order]
-                    lg, rg = join_fn(
-                        left_on.table, right_on.table, null_equality, stream=stream
-                    )
+                    if predicate_args is None:
+                        lg, rg = join_fn(
+                            left_on.table, right_on.table, null_equality, stream=stream
+                        )
+                    else:
+                        lg, rg = plc.join.mixed_inner_join(
+                            left_on.table,
+                            right_on.table,
+                            left_conditional.table,
+                            right_conditional.table,
+                            predicate_wrapper.ast,
+                            null_equality,
+                            stream=stream,
+                        )
                     if (
                         how in ("Inner", "Left", "Right", "Full")
                         and maintain_order != "none"
@@ -3519,13 +4090,7 @@ class HStack(IR):
         """Evaluate and return a dataframe."""
         columns = [c.evaluate(df) for c in exprs]
         if should_broadcast:
-            columns = broadcast(
-                *columns,
-                target_length=(
-                    df.num_rows if df.num_columns != 0 or df.num_rows != 0 else None
-                ),
-                stream=df.stream,
-            )
+            columns = broadcast(*columns, target_length=df.num_rows, stream=df.stream)
         else:  # pragma: no cover; streaming rewrites HStack(False)
             # Polars ensures this is true, but let's make sure nothing
             # went wrong. In this case, the parent node is
@@ -3629,10 +4194,9 @@ class Distinct(IR):
                 plc.types.NanEquality.ALL_EQUAL,
                 df.stream,
             )
-        # TODO: Is this sortedness setting correct
         result = DataFrame(
             [
-                Column(new, name=old.name, dtype=old.dtype).sorted_like(old)
+                Column(new, name=old.name, dtype=old.dtype)
                 for new, old in zip(table.columns(), df.columns, strict=True)
             ],
             stream=df.stream,
@@ -3908,12 +4472,9 @@ class MapFunction(IR):
         if self.name == "explode":
             if len(self.options) == 1:
                 (to_explode,) = self.options
+                empty_as_null = keep_nulls = True
             else:
-                (to_explode, _, keep_nulls) = self.options
-                if not keep_nulls:
-                    raise NotImplementedError(
-                        "Explode an empty or null list/array"
-                    )  # pragma: no cover
+                to_explode, empty_as_null, keep_nulls = self.options
             if len(to_explode) > 1:
                 # TODO: straightforward, but need to error check
                 # polars requires that all to-explode columns have the
@@ -3923,7 +4484,7 @@ class MapFunction(IR):
                 isinstance(df.schema[name].polars_type, pl.Array) for name in to_explode
             ):
                 raise NotImplementedError("Explode on Array is not supported")
-            self.options = (tuple(to_explode),)
+            self.options = (tuple(to_explode), empty_as_null, keep_nulls)
         elif self.name == "unpivot":
             indices, pivotees, variable_name, value_name = self.options
             value_name = "value" if value_name is None else value_name
@@ -4020,9 +4581,35 @@ class MapFunction(IR):
             # Don't think this appears in a plan tree from python
             return df  # pragma: no cover
         elif name == "explode":
-            ((to_explode,),) = options
+            (to_explode,), empty_as_null, keep_nulls = options
             index = df.column_names.index(to_explode)
             subset = df.column_names_set - {to_explode}
+            # libcudf's outer explode emits one row for every empty or null
+            # list, and its explode drops null lists but keeps empty ones.
+            # Neither can drop empty lists and keep null lists, as Polars does
+            # by default, so filter the parent lists Polars wants to drop first.
+            # https://github.com/NVIDIA/cudf/issues/26036 asks for options in
+            # libcudf that would avoid this copy.
+            if not empty_as_null or not keep_nulls:
+                lists = df.column_map[to_explode].obj
+                bool_dtype = DataType(pl.Boolean())
+                if empty_as_null:
+                    keep = plc.unary.is_valid(lists, stream=df.stream)
+                else:
+                    lengths = plc.lists.count_elements(lists, stream=df.stream)
+                    op = (
+                        plc.binaryop.BinaryOperator.NULL_NOT_EQUALS
+                        if keep_nulls
+                        else plc.binaryop.BinaryOperator.NOT_EQUAL
+                    )
+                    keep = plc.binaryop.binary_operation(
+                        lengths,
+                        plc.Scalar.from_py(0, lengths.type(), stream=df.stream),
+                        op,
+                        bool_dtype.plc_type,
+                        stream=df.stream,
+                    )
+                df = df.filter(Column(keep, dtype=bool_dtype))
             return DataFrame.from_table(
                 plc.lists.explode_outer(df.table, index, stream=df.stream),
                 df.column_names,
@@ -4102,13 +4689,11 @@ class MapFunction(IR):
                 num_keys=len(column_names),
             )
             result = DataFrame([col.copy() for col in df.columns], stream=df.stream)
-            for column_name, order, null_order in zip(
-                column_names, orders, null_orders, strict=True
-            ):
-                result.column_map[column_name].set_sorted(
+            if column_names:
+                result.column_map[column_names[0]].set_sorted(
                     is_sorted=plc.types.Sorted.YES,
-                    order=order,
-                    null_order=null_order,
+                    order=orders[0],
+                    null_order=null_orders[0],
                 )
             return result
         else:
@@ -4174,7 +4759,11 @@ class HConcat(IR):
 
     @staticmethod
     def _extend_with_nulls(
-        table: plc.Table, *, nrows: int, stream: Stream
+        table: plc.Table,
+        column_dtypes: Sequence[DataType],
+        *,
+        nrows: int,
+        stream: Stream,
     ) -> plc.Table:
         """
         Extend a table with nulls.
@@ -4183,6 +4772,8 @@ class HConcat(IR):
         ----------
         table
             Table to extend
+        column_dtypes
+            DataTypes of the columns of ``table``
         nrows
             Number of additional rows
         stream
@@ -4197,8 +4788,8 @@ class HConcat(IR):
                 table,
                 plc.Table(
                     [
-                        plc.Column.all_null_like(column, nrows, stream=stream)
-                        for column in table.columns()
+                        dtypes.make_all_null_column(dtype, nrows, stream)
+                        for dtype in column_dtypes
                     ]
                 ),
             ],
@@ -4229,9 +4820,10 @@ class HConcat(IR):
                 ordered = [by_name[name] for name in schema]
                 result = DataFrame(ordered, stream=stream)
             else:
-                max_rows = max(df.num_rows for df in dfs)
-                if strict and any(df.num_rows != max_rows for df in dfs):
-                    heights = [df.num_rows for df in dfs]
+                # A frame with neither rows nor columns is neutral in a horizontal concat.
+                heights = [df.num_rows for df in dfs if df.num_columns or df.num_rows]
+                max_rows = max(heights, default=0)
+                if strict and any(height != max_rows for height in heights):
                     msg = (
                         f"cannot concat DataFrames horizontally"
                         f" with strict=True: height mismatch {heights}"
@@ -4247,6 +4839,7 @@ class HConcat(IR):
                             else DataFrame.from_table(
                                 cls._extend_with_nulls(
                                     df.table,
+                                    df.dtypes,
                                     nrows=max_rows - df.num_rows,
                                     stream=stream,
                                 ),
@@ -4255,9 +4848,11 @@ class HConcat(IR):
                                 stream=stream,
                             )
                             for df in dfs
+                            if df.num_columns
                         )
                     ),
                     stream=stream,
+                    num_rows=max_rows,
                 )
 
         return result
@@ -4278,17 +4873,13 @@ class Empty(IR):
     @classmethod
     @log_do_evaluate
     @nvtx_annotate_cudf_polars(message="Empty")
-    def do_evaluate(
-        cls, schema: Schema, *, context: IRExecutionContext
-    ) -> DataFrame:  # pragma: no cover
+    def do_evaluate(cls, schema: Schema, *, context: IRExecutionContext) -> DataFrame:
         """Evaluate and return a dataframe."""
         stream = context.get_cuda_stream()
         return DataFrame(
             [
                 Column(
-                    plc.column_factories.make_empty_column(
-                        dtype.plc_type, stream=stream
-                    ),
+                    dtypes.make_empty_column(dtype, stream),
                     dtype=dtype,
                     name=name,
                 )

@@ -26,7 +26,12 @@ from cudf_polars.dsl.ir import (
 )
 from cudf_polars.dsl.tracing import CUDF_POLARS_NVTX_DOMAIN
 from cudf_polars.dsl.translate import Translator
-from cudf_polars.testing.fallback import gpu_attempted, gpu_executed, record_fallback
+from cudf_polars.testing.fallback import (
+    gpu_attempted,
+    gpu_executed,
+    record_fallback,
+)
+from cudf_polars.testing.observation import bind_observation, record_signal
 from cudf_polars.utils.config import (
     MemoryResourceConfig,
     _env_get_int,
@@ -97,17 +102,20 @@ def default_memory_resource(
         if memory_resource_config is not None:
             mr = memory_resource_config.create_memory_resource()
         elif cuda_managed_memory and _is_concurrent_managed_access_supported():
-            # Allocating 80% of the available memory for the pool.
-            # Leaving a 20% headroom to avoid OOM errors.
-            free_memory, _ = rmm.mr.available_device_memory()
-            free_memory = int(round(float(free_memory) * 0.80 / 256) * 256)
-            pylibcudf.prefetch.enable()
-            mr = rmm.mr.PrefetchResourceAdaptor(
-                rmm.mr.PoolMemoryResource(
-                    rmm.mr.ManagedMemoryResource(),
-                    initial_pool_size=free_memory,
+            if gpu.runtimeGetVersion() >= 13000:
+                mr = rmm.mr.experimental.CudaAsyncManagedMemoryResource()
+            else:
+                # Allocating 80% of the available memory for the pool.
+                # Leaving a 20% headroom to avoid OOM errors.
+                free_memory, _ = rmm.mr.available_device_memory()
+                free_memory = int(round(float(free_memory) * 0.80 / 256) * 256)
+                mr = rmm.mr.PrefetchResourceAdaptor(
+                    rmm.mr.PoolMemoryResource(
+                        rmm.mr.ManagedMemoryResource(),
+                        initial_pool_size=free_memory,
+                    )
                 )
-            )
+            pylibcudf.prefetch.enable()
         else:
             mr = rmm.mr.CudaAsyncMemoryResource()
     except RuntimeError as e:  # pragma: no cover
@@ -263,13 +271,13 @@ def _callback(
         if config_options.executor.name == "in-memory":
             context = IRExecutionContext()
             df = ir.evaluate(cache={}, context=context).to_polars()
-            gpu_executed.set(True)
+            record_signal("gpu_executed", gpu_executed)
             return df
         elif config_options.executor.name == "streaming":
             from cudf_polars.streaming.parallel import evaluate_streaming
 
             df = evaluate_streaming(ir, config_options)
-            gpu_executed.set(True)
+            record_signal("gpu_executed", gpu_executed)
             return df
         assert_never(config_options.executor)
 
@@ -298,7 +306,7 @@ def execute_with_cudf(nt: NodeTraverser, *, config: GPUEngine) -> None:
     The NodeTraverser is mutated if the libcudf executor can handle the plan.
     """
     # Translation can decline a plan before the execution callback is installed.
-    gpu_attempted.set(True)
+    record_signal("gpu_attempted", gpu_attempted)
     memory_resource = config.memory_resource
 
     with nvtx.annotate(message="ConvertIR", domain=CUDF_POLARS_NVTX_DOMAIN):
@@ -315,10 +323,12 @@ def execute_with_cudf(nt: NodeTraverser, *, config: GPUEngine) -> None:
             record_fallback()
         else:
             nt.set_udf(
-                partial(
-                    _callback,
-                    ir,
-                    memory_resource=memory_resource,
-                    config_options=translator.config_options,
+                bind_observation(
+                    partial(
+                        _callback,
+                        ir,
+                        memory_resource=memory_resource,
+                        config_options=translator.config_options,
+                    )
                 )
             )

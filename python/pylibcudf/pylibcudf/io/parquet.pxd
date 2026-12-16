@@ -15,6 +15,7 @@ from pylibcudf.io.parquet_metadata cimport FileMetaData
 from pylibcudf.io.types cimport (
     compression_type,
     dictionary_policy,
+    overflow_policy,
     statistics_freq,
     SinkInfo,
     SourceInfo,
@@ -59,6 +60,11 @@ cdef class ParquetReaderOptions:
     cpdef void enable_case_sensitive_names(self, bool val)
     cpdef bool is_enabled_prepend_source_index_column(self)
     cpdef void enable_prepend_source_index_column(self, bool val)
+    cpdef void set_timestamp_type(self, DataType type_)
+    cpdef overflow_policy get_timestamp_overflow_policy(self)
+    cpdef void set_timestamp_overflow_policy(self, overflow_policy policy)
+    cpdef list get_dict32_encoded_columns(self)
+    cpdef void set_dict32_encoded_columns(self, list col_names)
 
 
 cdef class ParquetReaderOptionsBuilder:
@@ -79,7 +85,12 @@ cdef class ParquetReaderOptionsBuilder:
     cpdef ParquetReaderOptionsBuilder use_jit_filter(self, bool use_jit_filter)
     cpdef ParquetReaderOptionsBuilder case_sensitive_names(self, bool val)
     cpdef ParquetReaderOptionsBuilder prepend_source_index_column(self, bool val)
+    cpdef ParquetReaderOptionsBuilder dict32_encoded_columns(self, list col_names)
     cpdef ParquetReaderOptionsBuilder decimal_width(self, type_id width)
+    cpdef ParquetReaderOptionsBuilder timestamp_type(self, DataType type_)
+    cpdef ParquetReaderOptionsBuilder timestamp_overflow_policy(
+        self, overflow_policy policy
+    )
     cpdef ParquetReaderOptions build(self)
 
 
@@ -139,6 +150,8 @@ cdef class ChunkedParquetWriterOptionsBuilder:
     cpdef ChunkedParquetWriterOptionsBuilder max_page_size_rows(self, size_type val)
 
     cpdef ChunkedParquetWriterOptionsBuilder max_dictionary_size(self, size_t val)
+
+    cpdef ChunkedParquetWriterOptionsBuilder utc_timestamps(self, bool enabled)
 
     cpdef ChunkedParquetWriterOptionsBuilder write_arrow_schema(self, bool enabled)
 

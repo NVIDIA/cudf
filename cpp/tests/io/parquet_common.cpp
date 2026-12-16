@@ -7,16 +7,30 @@
 
 #include <cudf_test/iterator_utilities.hpp>
 
+#include <cudf/column/column_factories.hpp>
 #include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/detail/iterator.cuh>
+#include <cudf/filling.hpp>
+#include <cudf/io/experimental/parquet_footer.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/io/parquet_io_utils.hpp>
 #include <cudf/io/parquet_metadata.hpp>
+#include <cudf/null_mask.hpp>
+#include <cudf/scalar/scalar.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/error.hpp>
 
-#include <src/io/parquet/compact_protocol_reader.hpp>
+#include <cuda/std/type_traits>
 
+#include <src/io/parquet/compact_protocol_reader.hpp>
+#include <src/io/parquet/timestamp_utils.cuh>
+
+#include <cstdint>
+#include <cstring>
 #include <format>
+#include <limits>
+#include <memory>
 #include <numeric>
 #include <string>
 
@@ -204,6 +218,34 @@ template std::unique_ptr<cudf::column> make_parquet_list_list_col<int>(
 template std::unique_ptr<cudf::column> make_parquet_list_list_col<bool>(
   int skip_rows, int num_rows, int lists_per_row, int list_size, bool include_validity);
 
+template <cudf::concepts::integral_not_bool T>
+std::unique_ptr<cudf::column> make_wide_list_column(cudf::size_type num_rows,
+                                                    cudf::size_type list_length)
+{
+  // Compute in int64_t and validate before narrowing to cudf::size_type to avoid overflow
+  auto const total_values = static_cast<int64_t>(num_rows) * static_cast<int64_t>(list_length);
+  CUDF_EXPECTS(total_values <= std::numeric_limits<cudf::size_type>::max(),
+               "Total list values exceeds cudf::size_type");
+  auto const offsets =
+    cudf::detail::make_counting_transform_iterator(cudf::size_type{0}, [list_length](auto row) {
+      return static_cast<cudf::size_type>(static_cast<int64_t>(list_length) * row);
+    });
+  auto child = cudf::sequence(static_cast<cudf::size_type>(total_values),
+                              cudf::numeric_scalar<T>(0),
+                              cudf::numeric_scalar<T>(1));
+
+  return cudf::make_lists_column(
+    num_rows,
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>(offsets, offsets + num_rows + 1)
+      .release(),
+    std::move(child),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+}
+
+template std::unique_ptr<cudf::column> make_wide_list_column<int32_t>(cudf::size_type num_rows,
+                                                                      cudf::size_type list_length);
+
 template <typename T>
 std::vector<T> random_values(size_t size)
 {
@@ -248,6 +290,32 @@ void read_footer(std::unique_ptr<cudf::io::datasource> const& source,
   auto const footer_buffer = cudf::io::parquet::fetch_footer_to_host(*source);
   cudf::io::parquet::detail::decode_footer_bytes({footer_buffer->data(), footer_buffer->size()},
                                                  file_meta_data);
+}
+
+void edit_footer(std::vector<char>& buffer,
+                 std::function<void(cudf::io::parquet::FileMetaData&)> const& edit)
+{
+  namespace pq_experimental = cudf::io::parquet::experimental;
+
+  // parquet files end with 4-byte footer_length and 4-byte magic == "PAR1"
+  auto constexpr ender_size = 2 * sizeof(uint32_t);
+  CUDF_EXPECTS(buffer.size() >= ender_size, "Buffer is too small to be a Parquet file");
+  uint32_t footer_size{};
+  std::memcpy(&footer_size, buffer.data() + buffer.size() - ender_size, sizeof(footer_size));
+  CUDF_EXPECTS(buffer.size() >= ender_size + footer_size, "Invalid Parquet footer length");
+  auto const footer_begin = buffer.size() - ender_size - footer_size;
+
+  auto file_meta_data = pq_experimental::read_parquet_footer_bytes(
+    {reinterpret_cast<uint8_t const*>(buffer.data()) + footer_begin, footer_size});
+  edit(file_meta_data);
+  auto const footer = pq_experimental::write_parquet_footer_bytes(file_meta_data);
+
+  auto const new_footer_size = static_cast<uint32_t>(footer.size());
+  auto const size_bytes      = reinterpret_cast<char const*>(&new_footer_size);
+  buffer.resize(footer_begin);
+  buffer.insert(buffer.end(), footer.begin(), footer.end());
+  buffer.insert(buffer.end(), size_bytes, size_bytes + sizeof(new_footer_size));
+  buffer.insert(buffer.end(), {'P', 'A', 'R', '1'});
 }
 
 // returns the number of bits used for dictionary encoding data at the given page location.
@@ -308,6 +376,15 @@ cudf::io::parquet::Statistics const& get_statistics(cudf::io::parquet::ColumnChu
   return chunk.meta_data.statistics;
 }
 
+std::vector<uint8_t> to_int96_bytes(cuda::std::pair<int64_t, int32_t> int96)
+{
+  auto const [nanos, julian_days] = int96;
+  auto bytes                      = std::vector<uint8_t>(cudf::io::parquet::detail::int96_size);
+  std::memcpy(bytes.data(), &nanos, sizeof(nanos));
+  std::memcpy(bytes.data() + sizeof(nanos), &julian_days, sizeof(julian_days));
+  return bytes;
+}
+
 // read page header from datasource at location indicated by page_loc,
 // parse and return as a PageHeader struct.
 // throws cudf::logic_error if the page_loc data is invalid.
@@ -330,23 +407,19 @@ cudf::io::parquet::PageHeader read_page_header(std::unique_ptr<cudf::io::datasou
 namespace testdata {
 // ----- most numerics. scale by 100 so all values fit in a single byte
 
-template <typename T>
-std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, bool>,
-                 cudf::test::fixed_width_column_wrapper<T>>
-ascending()
+template <cudf::concepts::arithmetic_not_bool T>
+cudf::test::fixed_width_column_wrapper<T> ascending()
 {
-  int start = std::is_signed_v<T> ? -num_ordered_rows / 2 : 0;
+  int start = cuda::std::is_signed_v<T> ? -num_ordered_rows / 2 : 0;
   auto elements =
     cudf::detail::make_counting_transform_iterator(start, [](auto i) { return i / 100; });
   return cudf::test::fixed_width_column_wrapper<T>(elements, elements + num_ordered_rows);
 }
 
-template <typename T>
-std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, bool>,
-                 cudf::test::fixed_width_column_wrapper<T>>
-descending()
+template <cudf::concepts::arithmetic_not_bool T>
+cudf::test::fixed_width_column_wrapper<T> descending()
 {
-  if (std::is_signed_v<T>) {
+  if (cuda::std::is_signed_v<T>) {
     auto elements = cudf::detail::make_counting_transform_iterator(-num_ordered_rows / 2,
                                                                    [](auto i) { return -i / 100; });
     return cudf::test::fixed_width_column_wrapper<T>(elements, elements + num_ordered_rows);
@@ -357,12 +430,10 @@ descending()
   }
 }
 
-template <typename T>
-std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, bool>,
-                 cudf::test::fixed_width_column_wrapper<T>>
-unordered()
+template <cudf::concepts::arithmetic_not_bool T>
+cudf::test::fixed_width_column_wrapper<T> unordered()
 {
-  if (std::is_signed_v<T>) {
+  if (cuda::std::is_signed_v<T>) {
     auto elements = cudf::detail::make_counting_transform_iterator(
       -num_ordered_rows / 2, [](auto i) { return (i % 2 ? i : -i) / 100; });
     return cudf::test::fixed_width_column_wrapper<T>(elements, elements + num_ordered_rows);
@@ -375,24 +446,24 @@ unordered()
 
 // ----- bool
 
-template <typename T>
-std::enable_if_t<std::is_same_v<T, bool>, cudf::test::fixed_width_column_wrapper<bool>> ascending()
+template <cudf::concepts::boolean T>
+cudf::test::fixed_width_column_wrapper<bool> ascending()
 {
   auto elements = cudf::detail::make_counting_transform_iterator(
     0, [](auto i) { return i >= num_ordered_rows / 2; });
   return cudf::test::fixed_width_column_wrapper<bool>(elements, elements + num_ordered_rows);
 }
 
-template <typename T>
-std::enable_if_t<std::is_same_v<T, bool>, cudf::test::fixed_width_column_wrapper<bool>> descending()
+template <cudf::concepts::boolean T>
+cudf::test::fixed_width_column_wrapper<bool> descending()
 {
   auto elements = cudf::detail::make_counting_transform_iterator(
     0, [](auto i) { return i < num_ordered_rows / 2; });
   return cudf::test::fixed_width_column_wrapper<bool>(elements, elements + num_ordered_rows);
 }
 
-template <typename T>
-std::enable_if_t<std::is_same_v<T, bool>, cudf::test::fixed_width_column_wrapper<bool>> unordered()
+template <cudf::concepts::boolean T>
+cudf::test::fixed_width_column_wrapper<bool> unordered()
 {
   auto elements = cudf::detail::make_counting_transform_iterator(0, [](auto i) {
     switch (i / page_size_for_ordered_tests) {
@@ -407,24 +478,24 @@ std::enable_if_t<std::is_same_v<T, bool>, cudf::test::fixed_width_column_wrapper
 
 // ----- fixed point types
 
-template <typename T>
-std::enable_if_t<cudf::is_fixed_point<T>(), cudf::test::fixed_width_column_wrapper<T>> ascending()
+template <cudf::concepts::fixed_point T>
+cudf::test::fixed_width_column_wrapper<T> ascending()
 {
   auto elements = cudf::detail::make_counting_transform_iterator(
     -num_ordered_rows / 2, [](auto i) { return T(i, numeric::scale_type{0}); });
   return cudf::test::fixed_width_column_wrapper<T>(elements, elements + num_ordered_rows);
 }
 
-template <typename T>
-std::enable_if_t<cudf::is_fixed_point<T>(), cudf::test::fixed_width_column_wrapper<T>> descending()
+template <cudf::concepts::fixed_point T>
+cudf::test::fixed_width_column_wrapper<T> descending()
 {
   auto elements = cudf::detail::make_counting_transform_iterator(
     -num_ordered_rows / 2, [](auto i) { return T(-i, numeric::scale_type{0}); });
   return cudf::test::fixed_width_column_wrapper<T>(elements, elements + num_ordered_rows);
 }
 
-template <typename T>
-std::enable_if_t<cudf::is_fixed_point<T>(), cudf::test::fixed_width_column_wrapper<T>> unordered()
+template <cudf::concepts::fixed_point T>
+cudf::test::fixed_width_column_wrapper<T> unordered()
 {
   auto elements = cudf::detail::make_counting_transform_iterator(
     -num_ordered_rows / 2, [](auto i) { return T(i % 2 ? i : -i, numeric::scale_type{0}); });
@@ -434,24 +505,24 @@ std::enable_if_t<cudf::is_fixed_point<T>(), cudf::test::fixed_width_column_wrapp
 // ----- chrono types
 // ----- timstamp
 
-template <typename T>
-std::enable_if_t<cudf::is_timestamp<T>(), cudf::test::fixed_width_column_wrapper<T>> ascending()
+template <cudf::concepts::timestamp T>
+cudf::test::fixed_width_column_wrapper<T> ascending()
 {
   auto elements = cudf::detail::make_counting_transform_iterator(
     0, [](auto i) { return T(typename T::duration(i)); });
   return cudf::test::fixed_width_column_wrapper<T>(elements, elements + num_ordered_rows);
 }
 
-template <typename T>
-std::enable_if_t<cudf::is_timestamp<T>(), cudf::test::fixed_width_column_wrapper<T>> descending()
+template <cudf::concepts::timestamp T>
+cudf::test::fixed_width_column_wrapper<T> descending()
 {
   auto elements = cudf::detail::make_counting_transform_iterator(
     0, [](auto i) { return T(typename T::duration(num_ordered_rows - i)); });
   return cudf::test::fixed_width_column_wrapper<T>(elements, elements + num_ordered_rows);
 }
 
-template <typename T>
-std::enable_if_t<cudf::is_timestamp<T>(), cudf::test::fixed_width_column_wrapper<T>> unordered()
+template <cudf::concepts::timestamp T>
+cudf::test::fixed_width_column_wrapper<T> unordered()
 {
   auto elements = cudf::detail::make_counting_transform_iterator(
     0, [](auto i) { return T(typename T::duration(i % 2 ? i : num_ordered_rows - i)); });
@@ -460,23 +531,23 @@ std::enable_if_t<cudf::is_timestamp<T>(), cudf::test::fixed_width_column_wrapper
 
 // ----- duration
 
-template <typename T>
-std::enable_if_t<cudf::is_duration<T>(), cudf::test::fixed_width_column_wrapper<T>> ascending()
+template <cudf::concepts::duration T>
+cudf::test::fixed_width_column_wrapper<T> ascending()
 {
   auto elements = cudf::detail::make_counting_transform_iterator(0, [](auto i) { return T(i); });
   return cudf::test::fixed_width_column_wrapper<T>(elements, elements + num_ordered_rows);
 }
 
-template <typename T>
-std::enable_if_t<cudf::is_duration<T>(), cudf::test::fixed_width_column_wrapper<T>> descending()
+template <cudf::concepts::duration T>
+cudf::test::fixed_width_column_wrapper<T> descending()
 {
   auto elements = cudf::detail::make_counting_transform_iterator(
     0, [](auto i) { return T(num_ordered_rows - i); });
   return cudf::test::fixed_width_column_wrapper<T>(elements, elements + num_ordered_rows);
 }
 
-template <typename T>
-std::enable_if_t<cudf::is_duration<T>(), cudf::test::fixed_width_column_wrapper<T>> unordered()
+template <cudf::concepts::duration T>
+cudf::test::fixed_width_column_wrapper<T> unordered()
 {
   auto elements = cudf::detail::make_counting_transform_iterator(
     0, [](auto i) { return T(i % 2 ? i : num_ordered_rows - i); });
@@ -485,27 +556,24 @@ std::enable_if_t<cudf::is_duration<T>(), cudf::test::fixed_width_column_wrapper<
 
 // ----- string_view
 
-template <typename T>
-std::enable_if_t<std::is_same_v<T, cudf::string_view>, cudf::test::strings_column_wrapper>
-ascending()
+template <cudf::concepts::string_view T>
+cudf::test::strings_column_wrapper ascending()
 {
   auto elements = cudf::detail::make_counting_transform_iterator(
     0, [](auto i) { return std::format("{:09d}", i); });
   return cudf::test::strings_column_wrapper(elements, elements + num_ordered_rows);
 }
 
-template <typename T>
-std::enable_if_t<std::is_same_v<T, cudf::string_view>, cudf::test::strings_column_wrapper>
-descending()
+template <cudf::concepts::string_view T>
+cudf::test::strings_column_wrapper descending()
 {
   auto elements = cudf::detail::make_counting_transform_iterator(
     0, [](auto i) { return std::format("{:09d}", static_cast<short>(num_ordered_rows - i)); });
   return cudf::test::strings_column_wrapper(elements, elements + num_ordered_rows);
 }
 
-template <typename T>
-std::enable_if_t<std::is_same_v<T, cudf::string_view>, cudf::test::strings_column_wrapper>
-unordered()
+template <cudf::concepts::string_view T>
+cudf::test::strings_column_wrapper unordered()
 {
   auto elements = cudf::detail::make_counting_transform_iterator(
     0, [](auto i) { return std::format("{:09d}", (i % 2 == 0) ? i : (num_ordered_rows - i)); });
@@ -772,7 +840,7 @@ cudf::table_view get_row_group_slice(ordered_rg_source const& src, cudf::size_ty
   return cudf::slice(src.table->view(), {start, end}).front();
 }
 
-std::unique_ptr<cudf::table> build_expected_ordered_table(
+std::unique_ptr<cudf::table> create_expected_ordered_table(
   cudf::host_span<ordered_rg_source const* const> sources,
   cudf::host_span<std::vector<cudf::size_type> const> rg_selection)
 {

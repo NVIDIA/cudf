@@ -18,11 +18,13 @@
 #include <cudf/lists/lists_column_device_view.cuh>
 #include <cudf/structs/structs_column_device_view.cuh>
 #include <cudf/table/table_device_view.cuh>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda/iterator>
+#include <cuda/memory_resource>
 #include <cuda/std/limits>
 #include <cuda/std/type_traits>
 
@@ -85,7 +87,6 @@ class element_hasher {
   template <typename T>
   __device__ result_type operator()(column_device_view const& col,
                                     size_type row_index) const noexcept
-    requires(not column_device_view::has_element_accessor<T>())
   {
     CUDF_UNREACHABLE("Unsupported type in hash.");
   }
@@ -154,15 +155,13 @@ class device_row_hasher {
     template <typename T>
     __device__ result_type operator()(column_device_view const& col,
                                       size_type row_index) const noexcept
-      requires(not cudf::is_nested<T>() and not cudf::is_dictionary<T>())
     {
       return _element_hasher.template operator()<T>(col, row_index);
     }
 
-    template <typename T>
+    template <cudf::concepts::dictionary T>
     __device__ result_type operator()(column_device_view const& col,
                                       size_type row_index) const noexcept
-      requires(cudf::is_dictionary<T>())
     {
       if (_check_nulls && col.is_null(row_index)) { return NULL_HASH; }
 
@@ -174,10 +173,9 @@ class device_row_hasher {
         static_cast<size_type>(col.element<dictionary32>(row_index)));
     }
 
-    template <typename T>
+    template <cudf::concepts::nested T>
     __device__ result_type operator()(column_device_view const& col,
                                       size_type row_index) const noexcept
-      requires(cudf::is_nested<T>())
     {
       auto hash                   = result_type{0};
       column_device_view curr_col = col.slice(row_index, 1);
@@ -243,7 +241,7 @@ class row_hasher {
    * comparisons using this object.
    * @param temp_mr Device memory resource used for temporary allocations
    */
-  row_hasher(table_view const& t, cuda::stream_ref stream, rmm::device_async_resource_ref temp_mr)
+  row_hasher(table_view const& t, cuda::stream_ref stream, cuda::mr::device_resource_ref temp_mr)
     : d_t(preprocessed_table::create(t, stream, temp_mr))
   {
   }

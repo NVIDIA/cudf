@@ -1,6 +1,6 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2019, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
@@ -18,12 +18,34 @@ public class ParquetOptions extends ColumnFilterOptions {
 
   public static ParquetOptions DEFAULT = new ParquetOptions(new Builder());
 
+  /**
+   * What to do when a timestamp does not fit in the output timestamp type. This applies to INT64
+   * timestamps that are upscaled to a finer unit and to INT96 timestamps that are converted to the
+   * output unit (nanoseconds by default).
+   */
+  public enum OverflowPolicy {
+    /** Wrap around using two's complement arithmetic. This is the default. */
+    WRAP(0),
+    /** Clamp to the minimum or maximum value of the output type. */
+    SATURATE(1),
+    /** Fail the read with a CudfException. */
+    THROW(2);
+
+    final int nativeId;
+
+    OverflowPolicy(int nativeId) {
+      this.nativeId = nativeId;
+    }
+  }
+
   private final DType unit;
+  private final OverflowPolicy overflowPolicy;
   private final boolean[] readBinaryAsString;
 
   private ParquetOptions(Builder builder) {
     super(builder);
     unit = builder.unit;
+    overflowPolicy = builder.overflowPolicy;
     readBinaryAsString = new boolean[builder.binaryAsStringColumns.size()];
     for (int i = 0 ; i < builder.binaryAsStringColumns.size() ; i++) {
       readBinaryAsString[i] = builder.binaryAsStringColumns.get(i);
@@ -32,6 +54,10 @@ public class ParquetOptions extends ColumnFilterOptions {
 
   DType timeUnit() {
     return unit;
+  }
+
+  int timestampOverflowPolicy() {
+    return overflowPolicy.nativeId;
   }
 
   boolean[] getReadBinaryAsString() {
@@ -44,16 +70,39 @@ public class ParquetOptions extends ColumnFilterOptions {
 
   public static class Builder extends ColumnFilterOptions.Builder<Builder> {
     private DType unit = DType.EMPTY;
+    private OverflowPolicy overflowPolicy = OverflowPolicy.WRAP;
     final List<Boolean> binaryAsStringColumns = new ArrayList<>();
 
     /**
      * Specify the time unit to use when returning timestamps.
+     * TIMESTAMP_DAYS resolution is not supported; cast the returned column to get it.
      * @param unit default unit of time specified by the user
      * @return builder for chaining
+     * @throws IllegalArgumentException if {@code unit} is TIMESTAMP_DAYS or neither
+     *     DType.EMPTY nor a timestamp type
      */
     public Builder withTimeUnit(DType unit) {
-      assert unit.isTimestampType();
+      if (unit == null || (unit != DType.EMPTY && !unit.hasTimeResolution())) {
+        throw new IllegalArgumentException("Unsupported time unit: " + unit);
+      }
       this.unit = unit;
+      return this;
+    }
+
+    /**
+     * Specify what to do when a timestamp does not fit in the output timestamp type. This applies
+     * to INT64 timestamps that are upscaled to a finer unit and to INT96 timestamps that are
+     * converted to the output unit (nanoseconds by default). The default is
+     * {@link OverflowPolicy#WRAP}.
+     * @param policy the overflow policy
+     * @return builder for chaining
+     * @throws IllegalArgumentException if {@code policy} is null
+     */
+    public Builder withTimestampOverflowPolicy(OverflowPolicy policy) {
+      if (policy == null) {
+        throw new IllegalArgumentException("Overflow policy must not be null");
+      }
+      this.overflowPolicy = policy;
       return this;
     }
 

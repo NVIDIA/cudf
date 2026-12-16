@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from decimal import Decimal
+
 import pytest
 
 import polars as pl
@@ -10,6 +12,7 @@ from cudf_polars.testing.asserts import (
     assert_gpu_result_equal,
     assert_ir_translation_raises,
 )
+from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 
 
 @pytest.fixture
@@ -51,14 +54,28 @@ def test_scalar_subquery_is_broadcast(engine: pl.GPUEngine, frames):
     assert_gpu_result_equal(q, engine=engine)
 
 
+def test_union_all_with_null_string_key(engine: pl.GPUEngine):
+    t = pl.LazyFrame({"g": ["x", "x", "y"], "v": [1.0, 2.0, 3.0]})
+    q = sql(
+        {"t": t},
+        "SELECT g, AVG(v) AS m FROM t GROUP BY g "
+        "UNION ALL SELECT NULL AS g, AVG(v) AS m FROM t",
+    )
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+
+
 def test_left_join_on_constant_key(engine: pl.GPUEngine, frames):
     q = sql(frames, "SELECT g, k FROM t LEFT JOIN u ON w > 15 ORDER BY g, k")
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_left_join_with_hidden_predicate_raises(engine: pl.GPUEngine, frames):
-    q = sql(frames, "SELECT g, k FROM t LEFT JOIN u ON g = k AND v > 0")
-    assert_ir_translation_raises(q, engine, NotImplementedError)
+@pytest.mark.parametrize("rhs", ["0", "w"])
+def test_left_join_with_hidden_predicate(engine: pl.GPUEngine, frames, rhs):
+    q = sql(frames, f"SELECT g, k FROM t LEFT JOIN u ON g = k AND v > {rhs}")
+    if POLARS_VERSION_LT_22 or rhs == "w":
+        assert_ir_translation_raises(q, engine, NotImplementedError)
+    else:
+        assert_gpu_result_equal(q, engine=engine, check_row_order=False)
 
 
 def test_array_literal(engine: pl.GPUEngine, frames):
@@ -67,7 +84,7 @@ def test_array_literal(engine: pl.GPUEngine, frames):
 
 
 def test_null_list_literal_raises(engine: pl.GPUEngine):
-    q = pl.LazyFrame({"a": [1, 2]}).select(pl.lit([None]).alias("b"))
+    q = pl.LazyFrame({"a": [1, 2]}).with_columns(pl.lit([None]).alias("b"))
     assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
@@ -76,9 +93,26 @@ def test_string_slice_float_length_raises(engine: pl.GPUEngine, frames):
     assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
-@pytest.mark.parametrize("op", ["cum_min", "cum_max"])
-def test_over_fill_null_of_cumulative_raises(engine: pl.GPUEngine, op):
+def test_over_fill_null_of_cumulative_raises(engine: pl.GPUEngine):
     q = pl.LazyFrame({"g": [1, 1, 1], "o": [3, 1, 2], "v": [None, 5, 3]}).select(
-        getattr(pl.col("v"), op)().fill_null(strategy="forward").over("g", order_by="o")
+        pl.col("v").cum_min().fill_null(strategy="forward").over("g", order_by="o")
     )
     assert_ir_translation_raises(q, engine, NotImplementedError)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT price * (1 - discount) AS revenue FROM self",
+        "SELECT price * discount AS x, price * price * discount AS y FROM self",
+    ],
+)
+def test_decimal_mul(engine: pl.GPUEngine, query):
+    q = pl.LazyFrame(
+        {
+            "price": [Decimal("10.00"), Decimal("20.00"), None],
+            "discount": [Decimal("0.05"), Decimal("0.10"), Decimal("0.15")],
+        },
+        schema={"price": pl.Decimal(15, 2), "discount": pl.Decimal(15, 2)},
+    ).sql(query)
+    assert_gpu_result_equal(q, engine=engine)

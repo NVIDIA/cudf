@@ -975,8 +975,8 @@ def test_minhash_ngrams():
     params = cudf.Series([1, 2, 3], dtype=np.uint32)
     expected = cudf.Series(
         [
-            cudf.Series([416367548, 832735096, 1249102644], dtype=np.uint32),
-            cudf.Series([1408797893, 2817595786, 4226393679], dtype=np.uint32),
+            cudf.Series([964903257, 1929806514, 2346459688], dtype=np.uint32),
+            cudf.Series([1446542882, 2893085764, 44661350], dtype=np.uint32),
         ]
     )
     actual = strings.str.minhash(width=2, seed=0, a=params, b=params)
@@ -986,11 +986,15 @@ def test_minhash_ngrams():
     expected = cudf.Series(
         [
             cudf.Series(
-                [652146669912597278, 1304293339825194556, 1956440009737791826],
+                [
+                    1899445842167165909,
+                    1493048675120637867,
+                    1086651508074109825,
+                ],
                 dtype=np.uint64,
             ),
             cudf.Series(
-                [1776622609581023632, 1247402209948353305, 718181810315682986],
+                [187693964790096805, 375387929580193610, 563081894370290407],
                 dtype=np.uint64,
             ),
         ]
@@ -1119,6 +1123,13 @@ def test_byte_pair_encoding(separator, input, results):
     actual = encoder(strings, separator)
     assert type(expected) is type(actual)
     assert_eq(expected, actual)
+
+
+def test_byte_pair_encoding_duplicate_pairs():
+    # a duplicate pair keeps its lowest rank
+    encoder = BytePairEncoder(cudf.Series(["b c", "a b", "c d", "b c", "a b"]))
+    actual = encoder(cudf.Series(["abc", "abcd", "cab"]))
+    assert_eq(cudf.Series(["a bc", "a bc d", "c ab"]), actual)
 
 
 @pytest.fixture

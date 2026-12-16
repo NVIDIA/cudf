@@ -73,11 +73,13 @@ from typing import TYPE_CHECKING, Literal, TypedDict
 from cudf_polars.dsl import expr
 from cudf_polars.dsl.ir import (
     IR,
+    AsofJoin,
     ConditionalJoin,
     DataFrameScan,
     Distinct,
     Filter,
     GroupBy,
+    HConcat,
     HStack,
     Join,
     Projection,
@@ -360,10 +362,14 @@ def blocks_pushdown(node: IR, facts: PlanFacts) -> bool:
         #   groupby keys.
         # TODO: We can push through an unsliced Union, but need to
         # distribute the filter onto every child.
-        isinstance(node, (Distinct, Rolling, Slice, Union))
+        isinstance(node, (Distinct, HConcat, Rolling, Slice, Union))
         # Can't push through anything that is sliced.
         or (isinstance(node, (GroupBy, Sort)) and node.zlice is not None)
         or (isinstance(node, (ConditionalJoin, Join)) and node.options[2] is not None)
+        or (
+            isinstance(node, AsofJoin)
+            and (node.options[0] is not None or (node.options[3] and not node.right_by))
+        )
     )
 
 

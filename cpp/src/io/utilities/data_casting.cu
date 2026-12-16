@@ -25,8 +25,10 @@
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
 #include <cub/warp/warp_scan.cuh>
+#include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/std/functional>
 #include <cuda/std/iterator>
 #include <cuda/std/utility>
 #include <cuda/stream>
@@ -528,7 +530,7 @@ CUDF_KERNEL void parse_fn_string_parallel(str_tuple_it str_tuples,
     // 0-31, 32-63, ... i*32-n.
     // entire warp executes but with mask.
     for (thread_index_type char_index = lane;
-         char_index < cudf::util::round_up_safe(in_end - in_begin, static_cast<long>(BLOCK_SIZE));
+         char_index < cudf::detail::round_up_safe(in_end - in_begin, static_cast<long>(BLOCK_SIZE));
          char_index += BLOCK_SIZE) {
       bool const is_within_bounds = char_index < (in_end - in_begin);
       auto const c                = is_within_bounds ? in_begin[char_index] : '\0';
@@ -605,7 +607,7 @@ CUDF_KERNEL void parse_fn_string_parallel(str_tuple_it str_tuples,
         using ErrorReduce = cub::BlockReduce<bool, BLOCK_SIZE>;
         __shared__ typename ErrorReduce::TempStorage temp_storage_error;
         __shared__ bool error_reduced;
-        auto berr = ErrorReduce(temp_storage_error).Sum(error);  // TODO use cub::LogicalOR.
+        auto berr = ErrorReduce(temp_storage_error).Reduce(error, cuda::std::logical_or<>{});
         // only valid in thread0, so shared memory is used for broadcast.
         if (lane == 0) error_reduced = berr;
         __syncthreads();
@@ -797,7 +799,7 @@ static std::unique_ptr<column> parse_string(string_view_pair_it str_tuples,
                                             cudf::detail::device_scalar<size_type>& d_null_count,
                                             cudf::io::parse_options_view const& options,
                                             cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr)
+                                            cudf::memory_resources mr)
 {
   //  CUDF_FUNC_RANGE();
 
@@ -809,7 +811,8 @@ static std::unique_ptr<column> parse_string(string_view_pair_it str_tuples,
     size_type{0},
     cuda::maximum<size_type>{});
 
-  auto sizes           = rmm::device_uvector<size_type>(col_size, stream);
+  cuda::device_buffer<size_type> sizes(
+    stream, cudf::get_current_device_resource_ref(), col_size, cuda::no_init);
   auto d_sizes         = sizes.data();
   auto null_count_data = d_null_count.data();
 
@@ -822,7 +825,7 @@ static std::unique_ptr<column> parse_string(string_view_pair_it str_tuples,
 
   constexpr auto warps_per_block  = 8;
   constexpr int threads_per_block = cudf::detail::warp_size * warps_per_block;
-  auto num_blocks                 = cudf::util::div_rounding_up_safe(col_size, warps_per_block);
+  auto num_blocks                 = cudf::detail::div_rounding_up_safe(col_size, warps_per_block);
   auto str_counter =
     cudf::numeric_scalar(size_type{0}, true, stream, cudf::get_current_device_resource_ref());
 
@@ -861,7 +864,7 @@ static std::unique_ptr<column> parse_string(string_view_pair_it str_tuples,
   auto d_offsets        = cudf::detail::offsetalator_factory::make_input_iterator(offsets->view());
 
   // CHARS column
-  rmm::device_uvector<char> chars(bytes, stream, mr);
+  cuda::device_buffer<char> chars(stream, mr.get_output_mr(), bytes, cuda::no_init);
   auto d_chars = chars.data();
 
   single_thread_fn.d_chars   = d_chars;
@@ -905,7 +908,7 @@ static std::unique_ptr<column> parse_string(string_view_pair_it str_tuples,
 
   return make_strings_column(col_size,
                              std::move(offsets),
-                             chars.release(),
+                             std::move(chars),
                              d_null_count.value(stream),
                              std::move(null_mask));
 }
@@ -919,7 +922,7 @@ std::unique_ptr<column> parse_data(
   size_type null_count,
   cudf::io::parse_options_view const& options,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 

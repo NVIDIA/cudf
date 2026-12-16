@@ -158,13 +158,31 @@ jobs:
           if [[ "${INPUTS_PURE_PACKAGE}" == false ]]; then
             export CPM_SOURCE_CACHE="${CPM_CACHE_DIR}"
           fi
+          if [[ "${INPUTS_INCLUDE_NOARCH}" == true && "${MATRIX_ARCH}" == amd64 ]]; then
+            # Noarch artifacts are keyed by CUDA major; pick the newest minor per major.
+            newest_major_cuda=$(python -c 'import json, os; m = json.loads(os.environ["BUILD_MATRIX"])["include"]; major = os.environ["MATRIX_CUDA_VER"].split(".")[0]; print(max((e["CUDA_VER"] for e in m if e["ARCH"] == "amd64" and e["CUDA_VER"].split(".")[0] == major), key=lambda v: tuple(map(int, v.split(".")))))')
+            if [[ "${MATRIX_CUDA_VER}" == "${newest_major_cuda}" ]]; then
+              export INCLUDE_NOARCH=true
+            fi
+          fi
+          if [[ "${INPUTS_INCLUDE_QUENT}" == true && ("${INPUTS_PACKAGE_FORMAT}" == conda || "${MATRIX_ARCH}" == amd64) ]]; then
+            # Quent is CUDA-independent; run it on the newest CUDA entry where build slack is largest.
+            newest_cuda=$(python -c 'import json, os; m = json.loads(os.environ["BUILD_MATRIX"])["include"]; print(max((e["CUDA_VER"] for e in m), key=lambda v: tuple(map(int, v.split(".")))))')
+            if [[ "${MATRIX_CUDA_VER}" == "${newest_cuda}" ]]; then
+              export INCLUDE_QUENT=true
+            fi
+          fi
           source "${INPUTS_SCRIPT}"
         env:
+          BUILD_MATRIX: ${{ needs.compute-matrix.outputs.matrix }}
           CUDF_CI_RAPIDS_CMAKE_SOURCE_DIR: ${{ steps.rapids-cmake.outputs.source-dir }}
-          INCLUDE_NOARCH: ${{ inputs.include-noarch && matrix.ARCH == 'amd64' }}
-          INCLUDE_QUENT: ${{ inputs.include-quent && matrix.CUDA_VER == fromJSON(needs.compute-matrix.outputs.matrix).include[0].CUDA_VER && (inputs.package-format == 'conda' || matrix.ARCH == 'amd64') }}
+          INPUTS_INCLUDE_NOARCH: ${{ inputs.include-noarch }}
+          INPUTS_INCLUDE_QUENT: ${{ inputs.include-quent }}
+          INPUTS_PACKAGE_FORMAT: ${{ inputs.package-format }}
           INPUTS_PURE_PACKAGE: ${{ inputs.pure-package }}
           INPUTS_SCRIPT: ${{ inputs.script || format('ci/build_{0}{1}.sh', inputs.package-format, inputs.pure-package && '_noarch' || '') }}
+          MATRIX_ARCH: ${{ matrix.ARCH }}
+          MATRIX_CUDA_VER: ${{ matrix.CUDA_VER }}
           # Match the shared Conda jobs until sharded repodata is reliable in CI.
           CONDA_PLUGINS_USE_SHARDED_REPODATA: false
           MAMBA_USE_SHARDED_REPODATA: false
@@ -205,7 +223,7 @@ jobs:
           path: ${{ steps.build-packages.outputs.pylibcudf_output_dir }}
       - name: Upload Python Conda channel or cudf wheel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.package-format == 'conda' || inputs.pure-package || (inputs.include-noarch && matrix.ARCH == 'amd64')
+        if: inputs.package-format == 'conda' || inputs.pure-package || steps.build-packages.outputs.cudf_artifact_name != ''
         with:
           if-no-files-found: error
           compression-level: 0
@@ -213,7 +231,7 @@ jobs:
           path: ${{ steps.build-packages.outputs.cudf_output_dir }}
       - name: Upload noarch Python Conda channel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.package-format == 'conda' && inputs.include-noarch && matrix.ARCH == 'amd64'
+        if: inputs.package-format == 'conda' && steps.build-packages.outputs.cudf_noarch_artifact_name != ''
         with:
           if-no-files-found: error
           compression-level: 0
@@ -229,7 +247,7 @@ jobs:
           path: ${{ steps.build-packages.outputs.cudf_streaming_output_dir }}
       - name: Upload dask-cudf wheel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.package-format == 'wheel' && (inputs.pure-package || (inputs.include-noarch && matrix.ARCH == 'amd64'))
+        if: inputs.package-format == 'wheel' && (inputs.pure-package || steps.build-packages.outputs.dask_cudf_artifact_name != '')
         with:
           if-no-files-found: error
           compression-level: 0
@@ -237,7 +255,7 @@ jobs:
           path: ${{ steps.build-packages.outputs.dask_cudf_output_dir }}
       - name: Upload cudf-polars wheel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.package-format == 'wheel' && (inputs.pure-package || (inputs.include-noarch && matrix.ARCH == 'amd64'))
+        if: inputs.package-format == 'wheel' && (inputs.pure-package || steps.build-packages.outputs.cudf_polars_artifact_name != '')
         with:
           if-no-files-found: error
           compression-level: 0
@@ -245,7 +263,7 @@ jobs:
           path: ${{ steps.build-packages.outputs.cudf_polars_output_dir }}
       - name: Upload cudf-polars-quent Conda channel or wheel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.include-quent && matrix.CUDA_VER == fromJSON(needs.compute-matrix.outputs.matrix).include[0].CUDA_VER && (inputs.package-format == 'conda' || matrix.ARCH == 'amd64')
+        if: steps.build-packages.outputs.cudf_polars_quent_artifact_name != ''
         with:
           if-no-files-found: error
           compression-level: 0

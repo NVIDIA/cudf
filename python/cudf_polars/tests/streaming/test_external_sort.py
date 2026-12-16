@@ -12,8 +12,6 @@ import pytest
 
 import polars as pl
 
-from rapidsmpf.memory.buffer import MemoryType
-
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.streaming.actor_graph.collectives import external_sort as es
 from cudf_polars.testing.asserts import assert_gpu_result_equal
@@ -55,6 +53,10 @@ def engine_external(streaming_engine_factory):
 
 def _spill_files(spill: Path) -> list[Path]:
     return sorted(p for p in spill.rglob("*") if p.is_file())
+
+
+def _sort_run_dirs(root: Path) -> list[Path]:
+    return sorted(root.rglob("cudf-polars-sort-run-*"))
 
 
 # --------------------------------------------------------------------------- #
@@ -166,29 +168,54 @@ def _require_in_process(engine) -> None:
         pytest.skip("requires an in-process (SPMD) engine for monkeypatching")
 
 
+def _run_sort_recording_pages(engine) -> list[Path]:
+    """Run an external sort on ``engine`` and return the run pages it wrote."""
+    written: list[Path] = []
+    original = es._write_parquet_page
+
+    def spy(path, table, stream):
+        written.append(path)
+        original(path, table, stream)
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(es, "_write_parquet_page", spy)
+        df = pl.LazyFrame({"x": list(range(10_000, 0, -1)), "y": list(range(10_000))})
+        assert_gpu_result_equal(df.sort("x"), engine=engine)
+    assert written, "no run pages were written"
+    return written
+
+
 def test_external_sort_uses_and_cleans_disk_spill_dir(
     streaming_engine_factory, force_disk, tmp_path
 ) -> None:
+    """Without ``sort_run_dir``, run pages go under the rapidsmpf spill directory."""
     spill = tmp_path / "spill"
     spill.mkdir()
     engine = streaming_engine_factory(
         StreamingOptions(**BASE, disk_spill_dir=str(spill))
     )
     _require_in_process(engine)
-    seen: list[MemoryType] = []
-    original = es.RunWriter.__init__
-
-    def spy(self, context, page_bytes):
-        original(self, context, page_bytes)
-        seen.append(self._mem_type)
-
-    with pytest.MonkeyPatch.context() as m:
-        m.setattr(es.RunWriter, "__init__", spy)
-        df = pl.LazyFrame({"x": list(range(10_000, 0, -1)), "y": list(range(10_000))})
-        assert_gpu_result_equal(df.sort("x"), engine=engine)
-    assert seen, "no runs were written"
-    assert set(seen) == {MemoryType.DISK}
+    written = _run_sort_recording_pages(engine)
+    assert all(p.is_relative_to(spill) for p in written)
     assert _spill_files(spill) == []
+    assert _sort_run_dirs(spill) == []
+
+
+def test_external_sort_uses_and_cleans_sort_run_dir(
+    streaming_engine_factory, force_disk, tmp_path
+) -> None:
+    """``sort_run_dir`` takes precedence over the rapidsmpf spill directory."""
+    spill = tmp_path / "spill"
+    runs = tmp_path / "runs"
+    spill.mkdir()
+    engine = streaming_engine_factory(
+        StreamingOptions(**BASE, disk_spill_dir=str(spill), sort_run_dir=str(runs))
+    )
+    _require_in_process(engine)
+    written = _run_sort_recording_pages(engine)
+    assert all(p.is_relative_to(runs) for p in written)
+    assert _spill_files(spill) == []
+    assert list(runs.iterdir()) == []
 
 
 def test_external_sort_releases_run_pages_on_failure(
@@ -209,10 +236,11 @@ def test_external_sort_releases_run_pages_on_failure(
     with pytest.raises(BaseException) as excinfo:
         df.sort("x").collect(engine=engine)
     assert "injected merge failure" in _flatten_exception(excinfo.value)
-    # Run pages are released with the frames that reference them.
+    # Run directories are removed when the partition sort unwinds.
     del excinfo
     gc.collect()
     assert _spill_files(spill) == []
+    assert _sort_run_dirs(spill) == []
 
 
 def _flatten_exception(error: BaseException) -> str:

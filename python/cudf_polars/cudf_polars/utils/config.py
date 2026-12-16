@@ -1150,6 +1150,11 @@ class StreamingExecutor:
         shuffler and sorts each partition with an external merge sort whose
         runs live under rapidsmpf's ``disk_spill_dir`` (in host memory when no
         spill directory is configured).
+    sort_run_dir
+        Directory for the external sort's run pages (``sort_strategy="external"``),
+        written as parquet files. Defaults to rapidsmpf's ``disk_spill_dir``. Set it
+        to keep run pages apart from the shuffler's spill (e.g. on a different
+        filesystem). Env: ``CUDF_POLARS__EXECUTOR__SORT_RUN_DIR``. Default: ``None``.
     dynamic_planning
         Runtime planning configuration, as a dict or
         :class:`~cudf_polars.utils.config.DynamicPlanningOptions` instance.
@@ -1325,6 +1330,11 @@ class StreamingExecutor:
             default="in-memory",
         )
     )
+    sort_run_dir: str | None = dataclasses.field(
+        default_factory=_make_default_factory(
+            f"{_env_prefix}__SORT_RUN_DIR", str, default=None
+        )
+    )
     dynamic_planning: DynamicPlanningOptions = dataclasses.field(
         default_factory=DynamicPlanningOptions
     )
@@ -1391,6 +1401,8 @@ class StreamingExecutor:
         object.__setattr__(
             self, "sort_strategy", _sort_strategy_converter(self.sort_strategy)
         )
+        if self.sort_run_dir is not None and not isinstance(self.sort_run_dir, str):
+            raise TypeError("sort_run_dir must be a str or None")
         object.__setattr__(
             self, "fallback_mode", StreamingFallbackMode(self.fallback_mode)
         )

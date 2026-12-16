@@ -21,10 +21,14 @@ The partition is never resident as a whole. All device allocations go through
 When a partition fits the batch budget, the previous in-memory behaviour is
 used unchanged.
 
-Run pages are packed ``TableChunk`` copies in rapidsmpf ``DISK`` memory, i.e.
-files under the ``BufferResource``'s spill directory (``disk_spill_dir``) that
-are deleted when the page is released. Without a spill directory the pages
-fall back to ``HOST`` memory.
+Run pages are uncompressed parquet files, written with ``plc.io.parquet`` and
+deleted as soon as they are read back. Each run gets its own directory under the
+executor's ``sort_run_dir`` (``CUDF_POLARS__EXECUTOR__SORT_RUN_DIR``), else under
+rapidsmpf's spill directory, else under a temporary directory. The run directories
+of a partition are removed when its sort finishes, also when an exception unwinds.
+Run pages are only ever read by the rank that wrote them, so they do not need
+rapidsmpf's spillable buffers; keeping them out of the ``BufferResource`` also keeps
+the shuffle's spill statistics and spill directory free of sort I/O.
 
 This mirrors spark-rapids' ``GpuSortExec`` and the standalone
 ``rapidsmpf-disk-sort`` prototype that validated the approach at 1 TB.
@@ -34,9 +38,13 @@ from __future__ import annotations
 
 import enum
 import math
+import shutil
+import tempfile
+import uuid
 from collections import deque
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pylibcudf as plc
@@ -87,7 +95,6 @@ if TYPE_CHECKING:
 
     from cudf_streaming.channel_metadata import OrderKey
     from rapidsmpf.communicator.communicator import Communicator
-    from rapidsmpf.memory.buffer_resource import BufferResource
     from rapidsmpf.memory.packed_data import PackedData
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
@@ -142,28 +149,49 @@ def batch_bytes_for(target_partition_size: int) -> int:
     return max(1, budget)
 
 
-def run_memory_type(br: BufferResource) -> MemoryType:
-    """
-    Memory type that holds run pages.
-
-    ``DISK`` when the buffer resource has a spill directory (rapidsmpf's
-    ``disk_spill_dir``), so the pages share the shuffler's disk tier; otherwise
-    ``HOST``.
-    """
-    return MemoryType.DISK if br.spill_directory is not None else MemoryType.HOST
-
-
 def table_nbytes(table: plc.Table) -> int:
     """Device bytes held by ``table``."""
     return sum(column.device_buffer_size() for column in table.columns())
 
 
+def _run_directory(run_dir: str | None, spill_dir: Path | None) -> Path:
+    """A fresh directory for one run's parquet pages (see the module docstring)."""
+    base = run_dir or (str(spill_dir) if spill_dir is not None else None)
+    name = f"cudf-polars-sort-run-{uuid.uuid4().hex[:12]}"
+    if not base or base.strip().lower() == "false":
+        return Path(tempfile.mkdtemp(prefix=name + "-"))
+    path = Path(base) / name
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _write_parquet_page(path: Path, table: plc.Table, stream: Stream) -> None:
+    options = (
+        plc.io.parquet.ParquetWriterOptions.builder(
+            plc.io.types.SinkInfo([str(path)]), table
+        )
+        .compression(plc.io.types.CompressionType.NONE)
+        .build()
+    )
+    plc.io.parquet.write_parquet(options, stream=stream)
+
+
+def _read_parquet_page(path: Path, stream: Stream, mr: object) -> plc.Table:
+    options = plc.io.parquet.ParquetReaderOptions.builder(
+        plc.io.types.SourceInfo([str(path)])
+    ).build()
+    table = plc.io.parquet.read_parquet(options, stream=stream, mr=mr).tbl
+    path.unlink(missing_ok=True)
+    return table
+
+
 @dataclass
 class RunPage:
-    """One page of a sorted run, packed outside device memory."""
+    """One parquet file of a sorted run."""
 
-    chunk: TableChunk
+    path: Path
     num_rows: int
+    nbytes: int
 
 
 @dataclass
@@ -174,13 +202,23 @@ class Run:
 
 
 class RunWriter:
-    """Write sorted tables as pages of a run."""
+    """Write sorted tables as parquet pages of a run."""
 
-    def __init__(self, context: Context, page_bytes: int) -> None:
+    def __init__(
+        self,
+        context: Context,
+        page_bytes: int,
+        run_dir: str | None = None,
+        created_dirs: list[Path] | None = None,
+    ) -> None:
         self._context = context
-        self._mem_type = run_memory_type(context.br())
         self._page_bytes = page_bytes
+        self._run_dir = run_dir
+        # Directories this writer creates are appended here, for cleanup by the caller.
+        self._created_dirs = created_dirs
         self._run = Run()
+        self._dir: Path | None = None
+        self._counter = 0
 
     async def write(
         self, table: plc.Table, stream: Stream, ir_context: IRExecutionContext
@@ -189,27 +227,25 @@ class RunWriter:
         nrows = table.num_rows()
         if nrows == 0:
             return
-        br = self._context.br()
+        if self._dir is None:
+            self._dir = _run_directory(
+                self._run_dir, self._context.br().spill_directory
+            )
+            if self._created_dirs is not None:
+                self._created_dirs.append(self._dir)
+        nbytes = table_nbytes(table)
         # Size pages from the rows actually being written, so wide or narrow
         # batches both land near the byte target.
-        bytes_per_row = max(1, table_nbytes(table) // nrows)
+        bytes_per_row = max(1, nbytes // nrows)
         page_rows = max(_MIN_PAGE_ROWS, self._page_bytes // bytes_per_row)
         splits = list(range(page_rows, nrows, page_rows))
         pages = plc.copying.split(table, splits, stream=stream) if splits else [table]
         for page in pages:
-            chunk = TableChunk.from_pylibcudf_table(
-                page, stream, exclusive_view=False, br=br
-            )
-            nbytes = chunk.data_alloc_size(MemoryType.DEVICE)
-            # Copying out of device memory packs the page into a temporary
-            # device buffer first, which the copy itself does not reserve.
-            pack_reservation = await reserve_memory(
-                self._context, nbytes, net_memory_delta=0
-            )
-            reservation, _ = br.reserve(self._mem_type, nbytes, allow_overbooking=True)
-            with opaque_memory_usage(pack_reservation):
-                packed = await ir_context.to_thread(chunk.copy, reservation)
-            self._run.pages.append(RunPage(packed, page.num_rows()))
+            path = self._dir / f"page-{self._counter:08d}.parquet"
+            self._counter += 1
+            rows = page.num_rows()
+            await ir_context.to_thread(_write_parquet_page, path, page, stream)
+            self._run.pages.append(RunPage(path, rows, max(1, nbytes * rows // nrows)))
 
     def finish(self) -> Run:
         """Return the completed run."""
@@ -237,19 +273,20 @@ class RunCursor:
         key_indices: Sequence[int],
         stream: Stream,
     ) -> plc.Table:
-        """
-        Copy the next page into device memory (reserving it first).
-
-        The page's off-device copy is released (and its file deleted) once loaded.
-        """
-        packed = self._pages.popleft().chunk
-        nbytes = packed.make_available_cost()
-        reservation = await reserve_memory(context, nbytes, net_memory_delta=nbytes)
-        chunk = await ir_context.to_thread(packed.make_available, reservation)
-        del packed
-        join_cuda_streams(downstreams=[stream], upstreams=[chunk.stream])
-        # The view keeps ``chunk`` alive.
-        table = chunk.table_view()
+        """Read the next parquet page into device memory (reserving it first); the file is deleted."""
+        page = self._pages.popleft()
+        reservation = await reserve_memory(
+            context, page.nbytes, net_memory_delta=page.nbytes
+        )
+        with opaque_memory_usage(reservation):
+            table = await ir_context.to_thread(
+                _read_parquet_page, page.path, stream, context.br().device_mr
+            )
+        if not self._pages:  # last page of this run: drop the (now empty) run directory
+            try:
+                page.path.parent.rmdir()
+            except OSError:
+                pass
         nrows = table.num_rows()
         keys = plc.Table([table.columns()[i] for i in key_indices])
         # Owning copy: a slice view would keep the whole page alive.
@@ -439,6 +476,7 @@ async def sort_partition(
     *,
     batch_bytes: int,
     tracer: ActorTracer | None,
+    run_dir: str | None = None,
 ) -> _PartitionSort:
     """Sort one owned partition, given its packed ``pieces``, and send it on ``ch_out``."""
     ncols_out = len(output_schema)
@@ -469,91 +507,97 @@ async def sort_partition(
         await emit(table, stream)
         return _PartitionSort.IN_MEMORY
 
-    # Run pages live outside device memory (on disk with a spill directory)
-    # and are released with the runs, also when an exception unwinds.
-    fanin = DEFAULT_MERGE_FANIN
+    # Run pages are parquet files in per-run directories (see the module
+    # docstring); every directory created here is removed when this partition
+    # is done, also when an exception unwinds.
+    run_dirs: list[Path] = []
+    try:
+        fanin = DEFAULT_MERGE_FANIN
 
-    # Phase A: sorted runs.
-    runs: list[Run] = []
-    # A page is 1/(2*fanin) of the budget so that `fanin` pages plus the
-    # merge output fit within one batch budget.
-    page_bytes = max(1, batch_bytes // (2 * fanin))
-    batch: list[PackedData] = []
-    batch_nbytes = 0
+        # Phase A: sorted runs.
+        runs: list[Run] = []
+        # A page is 1/(2*fanin) of the budget so that `fanin` pages plus the
+        # merge output fit within one batch budget.
+        page_bytes = max(1, batch_bytes // (2 * fanin))
+        batch: list[PackedData] = []
+        batch_nbytes = 0
 
-    async def flush() -> None:
-        nonlocal batch, batch_nbytes
-        if not batch:
-            return
-        table = await _unpack_and_merge(context, batch, order_keys, stream)
-        writer = RunWriter(context, page_bytes)
-        await writer.write(table, stream, ir_context)
-        del table
-        runs.append(writer.finish())
-        batch, batch_nbytes = [], 0
+        async def flush() -> None:
+            nonlocal batch, batch_nbytes
+            if not batch:
+                return
+            table = await _unpack_and_merge(context, batch, order_keys, stream)
+            writer = RunWriter(context, page_bytes, run_dir, run_dirs)
+            await writer.write(table, stream, ir_context)
+            del table
+            runs.append(writer.finish())
+            batch, batch_nbytes = [], 0
 
-    for piece, size in zip(pieces, sizes, strict=True):
-        if batch and batch_nbytes + size > batch_bytes:
-            await flush()
-        batch.append(piece)
-        batch_nbytes += size
-    await flush()
-    del pieces
+        for piece, size in zip(pieces, sizes, strict=True):
+            if batch and batch_nbytes + size > batch_bytes:
+                await flush()
+            batch.append(piece)
+            batch_nbytes += size
+        await flush()
+        del pieces
 
-    # Phase B: merge passes until the runs fit one fan-in, then stream out.
-    while len(runs) > fanin:
-        next_runs: list[Run] = []
-        for start in range(0, len(runs), fanin):
-            writer = RunWriter(context, page_bytes)
+        # Phase B: merge passes until the runs fit one fan-in, then stream out.
+        while len(runs) > fanin:
+            next_runs: list[Run] = []
+            for start in range(0, len(runs), fanin):
+                writer = RunWriter(context, page_bytes, run_dir, run_dirs)
 
-            async def to_run(
-                table: plc.Table, s: Stream, w: RunWriter = writer
-            ) -> None:
-                await w.write(table, s, ir_context)
+                async def to_run(
+                    table: plc.Table, s: Stream, w: RunWriter = writer
+                ) -> None:
+                    await w.write(table, s, ir_context)
 
-            await merge_runs(
-                context,
-                ir_context,
-                runs[start : start + fanin],
-                order_keys,
-                to_run,
-                stream,
-            )
-            next_runs.append(writer.finish())
-        runs = next_runs
-    # Final pass: coalesce merged pages into sink-sized chunks before emitting.
-    coalesce_bytes = max(_MIN_COALESCE_BYTES, batch_bytes // 4)
-    pending_tables: list[plc.Table] = []
-    pending_bytes = 0
+                await merge_runs(
+                    context,
+                    ir_context,
+                    runs[start : start + fanin],
+                    order_keys,
+                    to_run,
+                    stream,
+                )
+                next_runs.append(writer.finish())
+            runs = next_runs
+        # Final pass: coalesce merged pages into sink-sized chunks before emitting.
+        coalesce_bytes = max(_MIN_COALESCE_BYTES, batch_bytes // 4)
+        pending_tables: list[plc.Table] = []
+        pending_bytes = 0
 
-    async def flush_coalesced(s: Stream) -> None:
-        nonlocal pending_tables, pending_bytes
-        if not pending_tables:
-            return
-        if len(pending_tables) == 1:
-            table = pending_tables[0]
-        else:
-            # The concatenated copy is transient: inputs are dropped right after.
-            reservation = await reserve_memory(
-                context, pending_bytes, net_memory_delta=0
-            )
-            with opaque_memory_usage(reservation):
-                table = plc.concatenate.concatenate(pending_tables, stream=s)
-        pending_tables, pending_bytes = [], 0
-        await emit(table, s)
+        async def flush_coalesced(s: Stream) -> None:
+            nonlocal pending_tables, pending_bytes
+            if not pending_tables:
+                return
+            if len(pending_tables) == 1:
+                table = pending_tables[0]
+            else:
+                # The concatenated copy is transient: inputs are dropped right after.
+                reservation = await reserve_memory(
+                    context, pending_bytes, net_memory_delta=0
+                )
+                with opaque_memory_usage(reservation):
+                    table = plc.concatenate.concatenate(pending_tables, stream=s)
+            pending_tables, pending_bytes = [], 0
+            await emit(table, s)
 
-    async def emit_coalesced(table: plc.Table, s: Stream) -> None:
-        nonlocal pending_bytes
-        if table.num_rows() == 0:
-            return
-        pending_tables.append(table)
-        pending_bytes += table_nbytes(table)
-        if pending_bytes >= coalesce_bytes:
-            await flush_coalesced(s)
+        async def emit_coalesced(table: plc.Table, s: Stream) -> None:
+            nonlocal pending_bytes
+            if table.num_rows() == 0:
+                return
+            pending_tables.append(table)
+            pending_bytes += table_nbytes(table)
+            if pending_bytes >= coalesce_bytes:
+                await flush_coalesced(s)
 
-    await merge_runs(context, ir_context, runs, order_keys, emit_coalesced, stream)
-    await flush_coalesced(stream)
-    return _PartitionSort.EXTERNAL
+        await merge_runs(context, ir_context, runs, order_keys, emit_coalesced, stream)
+        await flush_coalesced(stream)
+        return _PartitionSort.EXTERNAL
+    finally:
+        for d in run_dirs:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 # Number of leading chunks sampled per rank to derive range-partition boundaries
@@ -866,6 +910,7 @@ async def global_sort_external(
                 partition_id,
                 batch_bytes=batch_bytes,
                 tracer=tracer,
+                run_dir=executor.sort_run_dir,
             )
             any_external |= method is _PartitionSort.EXTERNAL
         if tracer is not None and any_external:

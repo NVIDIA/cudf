@@ -154,6 +154,8 @@ class NumericalColumn(NumericalBaseColumn):
             not nullable
             and not arrow_type
             and isinstance(dtype, np.dtype)
+            # The raw device buffer uses native byte order.
+            and dtype.isnative
             and dtype.kind in "iuf"
             and not self.nullable
         ):

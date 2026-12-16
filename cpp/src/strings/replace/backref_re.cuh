@@ -13,7 +13,6 @@
 #include <cudf/strings/string_view.cuh>
 
 #include <cuda/std/algorithm>
-#include <cuda/std/iterator>
 #include <cuda/std/limits>
 #include <cuda/std/utility>
 #include <cuda/stream>
@@ -66,16 +65,13 @@ struct backrefs_fn {
       if (!match) { break; }
 
       auto const [start_pos, end_pos] = match_positions_to_bytes(*match, d_str, itr);
-      auto const match_size           = end_pos - start_pos;
-      // each backref is at most match_size bytes so this bounds the size added by this match
-      auto const max_delta =
-        static_cast<int64_t>(d_repl.size_bytes()) +
-        static_cast<int64_t>(match_size) * (cuda::std::distance(backrefs_begin, backrefs_end) - 1);
-      if (max_delta > cuda::std::numeric_limits<size_type>::max() - nbytes) {
-        nbytes = -1;  // the output row may be too large
+      // compute the output size
+      auto const delta = d_repl.size_bytes() - (end_pos - start_pos);
+      if (delta > cuda::std::numeric_limits<size_type>::max() - nbytes) {
+        nbytes = -1;  // the output row is too large
         break;
       }
-      nbytes += d_repl.size_bytes() - match_size;  // compute the output size
+      nbytes += delta;
 
       // copy the string data before the matched section
       if (out_ptr) {
@@ -99,9 +95,14 @@ struct backrefs_fn {
             return;  // no value for this backref number; that is ok
           }
           auto const d_str_ex = string_from_match(*extracted, d_str, itr);
-          nbytes += d_str_ex.size_bytes();
+          auto const size     = d_str_ex.size_bytes();
+          if (nbytes >= 0) {
+            nbytes =
+              (size > cuda::std::numeric_limits<size_type>::max() - nbytes) ? -1 : nbytes + size;
+          }
           if (out_ptr) { out_ptr = copy_string(out_ptr, d_str_ex); }
         });
+      if (nbytes < 0) { break; }  // the output row is too large
 
       // copy remainder of template
       if (out_ptr && (lpos_template < d_repl.size_bytes())) {

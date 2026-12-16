@@ -278,7 +278,11 @@ void hybrid_scan_reader_impl::select_columns(read_columns_mode columns_mode,
     std::optional<std::vector<std::string>> filter_only_columns_names;
     if (options.get_filter().has_value() and select_column_names.has_value()) {
       filter_only_columns_names = parquet::detail::get_column_names_in_expression(
-        options.get_filter(), *select_column_names, options, _extended_metadata->get_schema_tree());
+        options.get_filter(),
+        *select_column_names,
+        options,
+        _extended_metadata->get_schema_tree(),
+        get_column_path_resolver(options.is_enabled_case_sensitive_names()));
       _num_filter_only_columns = filter_only_columns_names->size();
     }
     std::tie(_input_columns, _output_buffers, _output_column_schemas) =
@@ -288,7 +292,11 @@ void hybrid_scan_reader_impl::select_columns(read_columns_mode columns_mode,
     selection_options.ignore_missing_columns = false;
 
     _filter_columns_names = cudf::io::parquet::detail::get_column_names_in_expression(
-      options.get_filter(), {}, options, _extended_metadata->get_schema_tree());
+      options.get_filter(),
+      {},
+      options,
+      _extended_metadata->get_schema_tree(),
+      get_column_path_resolver(options.is_enabled_case_sensitive_names()));
     // Select only filter columns using the base `select_columns` method
     std::tie(_input_columns, _output_buffers, _output_column_schemas) =
       _extended_metadata->select_columns(_filter_columns_names, {}, selection_options);
@@ -296,7 +304,11 @@ void hybrid_scan_reader_impl::select_columns(read_columns_mode columns_mode,
     // Ensure filter columns are already selected to be excluded from payload columns
     if (not _filter_columns_names.has_value() and options.get_filter().has_value()) {
       _filter_columns_names = cudf::io::parquet::detail::get_column_names_in_expression(
-        options.get_filter(), {}, options, _extended_metadata->get_schema_tree());
+        options.get_filter(),
+        {},
+        options,
+        _extended_metadata->get_schema_tree(),
+        get_column_path_resolver(options.is_enabled_case_sensitive_names()));
     }
     auto select_column_names = get_column_projection(options);
     std::tie(_input_columns, _output_buffers, _output_column_schemas) =
@@ -353,8 +365,20 @@ void hybrid_scan_reader_impl::initialize_output_dict_column_indices(
     }
   }
 
-  _output_dict_column_indices =
-    resolve_output_dict_column_indices(*column_names, _output_buffers, true);
+  // Names output by the other pass were validated above
+  auto pass_names = *column_names;
+  if (not column_names->empty() and not ignore_missing_columns_policy(options)) {
+    std::erase_if(pass_names, [&](auto const& name) {
+      return std::ranges::none_of(_output_buffers, [&](auto const& buffer) {
+        return parquet::detail::are_column_paths_equal(
+          buffer.name, name, _options.case_sensitive_names);
+      });
+    });
+    // An empty request means all string columns, so return if no requested column is in this pass
+    if (pass_names.empty()) { return; }
+  }
+  _output_dict_column_indices = resolve_output_dict_column_indices(
+    pass_names, _output_buffers, ignore_missing_columns_policy(options));
 }
 
 std::vector<std::string> hybrid_scan_reader_impl::top_level_column_names() const
@@ -1086,11 +1110,12 @@ parquet_filter_normalizer hybrid_scan_reader_impl::build_normalized_expression(
 
   table_metadata metadata;
   populate_metadata(metadata);
-  auto expr_conv = parquet_filter_normalizer(options.get_filter(),
-                                             metadata,
-                                             _extended_metadata->get_schema_tree(),
-                                             options,
-                                             options.is_enabled_case_sensitive_names());
+  auto expr_conv =
+    parquet_filter_normalizer(options.get_filter(),
+                              metadata,
+                              _extended_metadata->get_schema_tree(),
+                              options,
+                              get_column_path_resolver(options.is_enabled_case_sensitive_names()));
   CUDF_EXPECTS(expr_conv.get_converted_expr().has_value(),
                "Columns names in filter expression must be convertible to index references");
   return expr_conv;

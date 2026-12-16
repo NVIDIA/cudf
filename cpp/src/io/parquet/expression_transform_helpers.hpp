@@ -133,12 +133,11 @@ template <operator_transform mode>
  */
 class names_from_expression : public ast::detail::expression_transformer {
  public:
-  names_from_expression() = default;
-
   names_from_expression(std::optional<std::reference_wrapper<ast::expression const>> expr,
                         std::vector<std::string> const& skip_names,
                         cudf::io::parquet_reader_options const& options,
-                        std::vector<SchemaElement> const& schema_tree);
+                        std::vector<SchemaElement> const& schema_tree,
+                        column_path_resolver const& resolver);
 
   /**
    * @copydoc ast::detail::expression_transformer::visit(ast::literal const& )
@@ -171,7 +170,8 @@ class names_from_expression : public ast::detail::expression_transformer {
  private:
   std::unordered_map<cudf::size_type, std::string> _column_indices_to_names;
   std::unordered_set<std::string> _column_names;
-  column_path_set _skip_names;
+  std::unordered_set<std::string> _skip_names;
+  column_path_resolver const& _resolver;
 };
 
 /**
@@ -184,7 +184,7 @@ class parquet_filter_normalizer : public ast::detail::expression_transformer {
 
   parquet_filter_normalizer(std::optional<std::reference_wrapper<ast::expression const>> expr,
                             table_metadata const& metadata,
-                            bool case_sensitive_names);
+                            column_path_resolver const& resolver);
 
   /**
    * @copydoc ast::detail::expression_transformer::visit(ast::literal const& )
@@ -245,7 +245,14 @@ class parquet_filter_normalizer : public ast::detail::expression_transformer {
   [[nodiscard]] std::reference_wrapper<ast::expression const> negate(
     ast::expression const& operand);
 
-  column_path_map<size_type> _column_name_to_index;
+  /**
+   * @brief Maps the names of the selected columns to their indices
+   */
+  void set_column_names(table_metadata const& metadata, column_path_resolver const& resolver);
+
+  std::unordered_map<std::string, size_type> _column_name_to_index;
+  // Only set while the expression is being converted
+  column_path_resolver const* _resolver = nullptr;
   std::optional<std::reference_wrapper<ast::expression const>> _converted_expr;
   // Using std::list or std::deque to avoid reference invalidation
   std::list<ast::column_reference> _col_ref;
@@ -502,17 +509,18 @@ class equality_literals_collector : public parquet_expression_simplifier {
 };
 
 /**
- * @brief Maps indices of (all or selected) columns to their names
+ * @brief Maps indices of (all or selected) columns to their names in the schema
  *
  * @param options Parquet reader options
  * @param schema_tree Parquet schema tree
+ * @param resolver Resolves the selected column names to the column paths in the schema
  *
  * @return Map of column indices to their names
  */
 [[nodiscard]] std::unordered_map<cudf::size_type, std::string> map_column_indices_to_names(
   cudf::io::parquet_reader_options const& options,
   std::span<SchemaElement const> schema_tree,
-  bool case_sensitive_names);
+  column_path_resolver const& resolver);
 
 /**
  * @brief Get the column names in expression object
@@ -521,13 +529,15 @@ class equality_literals_collector : public parquet_expression_simplifier {
  * @param skip_names The names of column names to skip in returned column names
  * @param options Reader options
  * @param schema_tree The schema tree describing the file structure
+ * @param resolver Resolves the column names to the column paths in the schema
  * @return The column names present in expression object except the skip_names
  */
 [[nodiscard]] std::vector<std::string> get_column_names_in_expression(
   std::optional<std::reference_wrapper<ast::expression const>> expr,
   std::vector<std::string> const& skip_names,
   cudf::io::parquet_reader_options const& options,
-  std::vector<SchemaElement> const& schema_tree);
+  std::vector<SchemaElement> const& schema_tree,
+  column_path_resolver const& resolver);
 
 /**
  * @brief Filter table using the provided (StatsAST or BloomfilterAST) expression and

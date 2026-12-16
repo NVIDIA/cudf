@@ -898,7 +898,7 @@ class ParquetScanTask(ScanTask):
 def _(
     ir: Empty, rec: LowerIRTransformer
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
-    return ir, {ir: PartitionInfo(count=1)}  # pragma: no cover
+    return ir, {ir: PartitionInfo(count=1, compact=True)}  # pragma: no cover
 
 
 @lower_ir_node.register(PythonScan)

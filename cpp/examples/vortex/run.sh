@@ -17,13 +17,15 @@ usage() {
 Usage: $0 --ndsh [--compare]
        $0 --scan INPUT.vortex [INPUT.vortex ...] [--columns COLUMN ...]
        $0 --convert INPUT.parquet NEW_OUTPUT.vortex
+       $0 --roundtrip INPUT.{parquet,vortex}
        $0 --compare INPUT.parquet INPUT.vortex [--columns COLUMN ...]
 
-  --ndsh     Scan SF$scale_factor lineitem: all columns, then those used by Q1, Q5, Q6, Q9 and Q10.
-             This times reads, not full queries. Add --compare to time Parquet too.
-  --scan     Time GPU reads of one or more Vortex files, one result per file.
-  --convert  Write a GPU-readable Vortex file and verify it against the Parquet input.
-  --compare  Check that both files return the same data and compare read times.
+  --ndsh       Scan SF$scale_factor lineitem: all columns, then those used by Q1, Q5, Q6, Q9 and Q10.
+               This times reads, not full queries. Add --compare to time Parquet too.
+  --scan       Time GPU reads of one or more Vortex files, one result per file.
+  --convert    Write a new GPU-readable Vortex file from Parquet without reading it back.
+  --roundtrip  Write a temporary Vortex file, read it on the GPU and check it against the input.
+  --compare    Check that both files return the same data and compare read times.
 
 Add --ref REF to any command to use a tag, branch or full commit SHA instead of the latest release.
 
@@ -31,6 +33,8 @@ Examples from the cuDF root:
   ./cpp/examples/vortex/run.sh --ndsh --compare
   ./cpp/examples/vortex/run.sh --ndsh --ref develop
   ./cpp/examples/vortex/run.sh --convert orders.parquet orders.vortex
+  ./cpp/examples/vortex/run.sh --roundtrip orders.parquet
+  ./cpp/examples/vortex/run.sh --roundtrip orders.vortex
   ./cpp/examples/vortex/run.sh --scan orders.vortex
   ./cpp/examples/vortex/run.sh --scan data/*.vortex --columns price quantity
   ./cpp/examples/vortex/run.sh --compare orders.parquet orders.vortex
@@ -126,7 +130,7 @@ build_example() {
   with_pixi cmake --build build -- --quiet
 }
 
-# Cache the verified Vortex file and keep Parquet only when comparing reads.
+# Cache the Vortex file and keep Parquet only when comparing reads.
 prepare_lineitem() (
   local parquet=$lineitem_parquet work
   if [[ ! -f $parquet && ( ! -f $lineitem_file || $compare == true ) ]]; then
@@ -200,6 +204,7 @@ main() {
     fi
   elif ! [[ ( ${1:-} == --scan && $# -ge 2 ) ||
             ( ${1:-} == --convert && $# -eq 3 ) ||
+            ( ${1:-} == --roundtrip && $# -eq 2 ) ||
             ( ${1:-} == --compare && $# -ge 3 ) ]]; then
     usage >&2
     exit 1

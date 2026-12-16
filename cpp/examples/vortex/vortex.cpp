@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <format>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -34,6 +35,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -48,6 +50,14 @@ auto setup_gpu()
 {
   cudf::set_current_device_resource(rmm::mr::cuda_async_memory_resource{std::size_t{0}});
   return vortex_example::make_session();
+}
+
+// Enable parallel CPU encoding before Vortex starts its runtime.
+auto setup_writer()
+{
+  auto const cores = std::thread::hardware_concurrency();
+  if (cores > 1) { vx_runtime_set_worker_threads(std::min(cores - 1, 4u)); }
+  return setup_gpu();
 }
 
 // Format row and column counts for the timing reports.
@@ -77,6 +87,33 @@ std::vector<std::string> column_names(cudf::io::table_metadata const& metadata)
     names.push_back(column.name);
   }
   return names;
+}
+
+struct named_table {
+  std::unique_ptr<cudf::table> data;
+  std::vector<std::string> names;
+};
+
+// Keep the Parquet schema names alongside the table for the Vortex writer.
+named_table read_parquet_table(fs::path const& path)
+{
+  auto [data, metadata] = cudf::io::read_parquet(parquet_options(path));
+  return {std::move(data), column_names(metadata)};
+}
+
+// Copy each borrowed GPU batch before Vortex releases it.
+named_table read_vortex_table(vx_session const* session,
+                              fs::path const& path,
+                              std::span<vx_view const> columns = {})
+{
+  std::vector<cudf::table> batches;
+  auto keep  = [&](cudf::table_view batch) { batches.emplace_back(batch); };
+  auto names = vortex_example::scan(session, path, keep, columns);
+  if (batches.size() == 1) {
+    return {std::make_unique<cudf::table>(std::move(batches.front())), std::move(names)};
+  }
+  std::vector<cudf::table_view> const views(batches.begin(), batches.end());
+  return {cudf::concatenate(views), std::move(names)};
 }
 
 // Check that the Vortex file preserves column names, row order, values and nulls.
@@ -169,16 +206,7 @@ void time_scan(vx_session const* session,
   }
 
   // Include the cost of producing one owning table, as read_parquet does.
-  auto read_table = [&] {
-    std::vector<cudf::table> batches;
-    // Copy each batch before Vortex releases its buffers.
-    auto keep = [&](cudf::table_view batch) { batches.emplace_back(batch); };
-    vortex_example::scan(session, path, keep, columns);
-    if (batches.size() > 1) {
-      std::vector<cudf::table_view> const views(batches.begin(), batches.end());
-      auto const table = cudf::concatenate(views);
-    }
-  };
+  auto read_table = [&] { return read_vortex_table(session, path, columns); };
 
   auto const parquet_ms = mean_read_ms(read_parquet);
   auto const scan_ms    = mean_read_ms(scan_batches);
@@ -216,12 +244,12 @@ void scan_files(std::span<char const* const> args, std::optional<fs::path> parqu
   }
 }
 
-// Keep the output private until it passes verification.
+// Keep partial writes and round-trip files private.
 struct staged_file {
-  // Stage the file beside its destination so both paths support a hard link.
-  explicit staged_file(fs::path const& destination)
+  // Create a unique directory so the writer can safely truncate its file.
+  explicit staged_file(fs::path const& parent)
   {
-    auto dir = (destination.parent_path() / ".vortex-XXXXXX").string();
+    auto dir = (parent / ".vortex-XXXXXX").string();
     if (!mkdtemp(dir.data())) {
       throw std::system_error(errno, std::generic_category(), "Cannot create staging directory");
     }
@@ -239,25 +267,10 @@ struct staged_file {
   fs::path path;
 };
 
-// Convert Parquet to Vortex and verify the result on the GPU.
-//
-// Publish the verified file with an atomic hard link. If another writer
-// creates the destination first, the link fails without replacing it.
-void convert_parquet(fs::path const& input, fs::path const& output)
+// Time the Vortex write separately from reading the input or checking the output.
+double write_table(vx_session const* session, fs::path const& path, named_table const& input)
 {
-  auto const options = parquet_options(input);
-  if (output.extension() != ".vortex" || fs::exists(fs::symlink_status(output))) {
-    throw std::invalid_argument("Output must be a new .vortex file: " + output.string());
-  }
-  staged_file const staged{output};
-
-  // Without workers, Vortex encodes only on the calling thread.
-  auto const cores = std::thread::hardware_concurrency();
-  if (cores > 1) { vx_runtime_set_worker_threads(std::min(cores - 1, 4u)); }
-  auto session = setup_gpu();
-
-  auto const [data, metadata] = cudf::io::read_parquet(options);
-  auto const table            = data->view();
+  auto const table = input.data->view();
   if (table.num_rows() == 0 || table.num_columns() == 0) {
     throw std::invalid_argument("Expected a nonempty table");
   }
@@ -265,34 +278,67 @@ void convert_parquet(fs::path const& input, fs::path const& output)
     throw std::invalid_argument("Only flat columns are supported");
   }
 
-  auto const names = column_names(metadata);
   auto const start = clock_type::now();
-  vortex_example::write(session.get(), staged.path, table, names);
-  auto const written = clock_type::now();
-  verify(session.get(), staged.path, table, names);
-  auto const verified = clock_type::now();
-  fs::create_hard_link(staged.path, output);
+  vortex_example::write(session, path, table, input.names);
+  return milliseconds(clock_type::now() - start).count();
+}
 
+// Publish the completed file without overwriting an existing destination.
+//
+// Stage beside the destination so an atomic hard link can publish the file.
+void convert_parquet(fs::path const& input, fs::path const& output)
+{
+  if (output.extension() != ".vortex" || fs::exists(fs::symlink_status(output))) {
+    throw std::invalid_argument("Output must be a new .vortex file: " + output.string());
+  }
+  auto const session = setup_writer();
+  auto const table   = read_parquet_table(input);
+
+  staged_file const staged{output.parent_path()};
+  auto const write_ms = write_table(session.get(), staged.path, table);
+  fs::create_hard_link(staged.path, output);
+  std::cout << std::format("Wrote {} in {:.3f} ms\n", output.string(), write_ms);
+}
+
+// Write a temporary Vortex file and check it against the input on the GPU.
+void round_trip(fs::path const& input)
+{
+  bool const is_parquet = input.extension() == ".parquet";
+  if (!is_parquet && input.extension() != ".vortex") {
+    throw std::invalid_argument("Expected a .parquet or .vortex input file: " + input.string());
+  }
+  auto const session = setup_writer();
+  auto const table =
+    is_parquet ? read_parquet_table(input) : read_vortex_table(session.get(), input);
+
+  staged_file const staged{fs::temp_directory_path()};
+  auto const write_ms = write_table(session.get(), staged.path, table);
+  auto const start    = clock_type::now();
+  verify(session.get(), staged.path, table.data->view(), table.names);
+  auto const check_ms = milliseconds(clock_type::now() - start).count();
   std::cout << std::format("Verified {}. Write: {:.3f} ms; GPU scan + check: {:.3f} ms\n",
-                           table_shape(table.num_rows(), table.num_columns()),
-                           milliseconds(written - start).count(),
-                           milliseconds(verified - written).count());
+                           table_shape(table.data->num_rows(), table.data->num_columns()),
+                           write_ms,
+                           check_ms);
 }
 }  // namespace
 
-// Convert Parquet, scan Vortex or compare both readers.
+// Convert, round-trip, scan or compare files.
 int main(int argc, char** argv)
 {
   std::string_view const action = argc > 1 ? argv[1] : "";
   try {
     if (action == "--convert" && argc == 4) {
       convert_parquet(argv[2], argv[3]);
+    } else if (action == "--roundtrip" && argc == 3) {
+      round_trip(argv[2]);
     } else if (action == "--scan" && argc >= 3) {
       scan_files({argv + 2, argv + argc});
     } else if (action == "--compare" && argc >= 4) {
       scan_files({argv + 3, argv + argc}, argv[2]);
     } else {
       std::cerr << "Usage: vortex --convert INPUT.parquet NEW_OUTPUT.vortex\n"
+                   "       vortex --roundtrip INPUT.{parquet,vortex}\n"
                    "       vortex --scan INPUT.vortex [INPUT.vortex ...] [--columns COLUMN ...]\n"
                    "       vortex --compare INPUT.parquet INPUT.vortex [--columns COLUMN ...]\n";
       return action == "--help" || action == "-h" ? EXIT_SUCCESS : EXIT_FAILURE;

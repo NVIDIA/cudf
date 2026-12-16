@@ -41,17 +41,32 @@ separately. Use `--columns` to read the same columns from every file.
 
 ## Convert Parquet to Vortex
 
+`--convert` writes a new GPU-readable Vortex file without reading it back.
+It never overwrites an existing file. Use `--compare` to check that the two
+files contain the same data and compare read times.
+
 ```bash
 ./cpp/examples/vortex/run.sh --convert orders.parquet orders.vortex
 ./cpp/examples/vortex/run.sh --compare orders.parquet orders.vortex
 ```
 
-The table must be nonempty and have no list or struct columns. `--convert`
-verifies the output on the GPU and never overwrites an existing file.
-These commands use your own files without generating NDS-H data.
+## Check a round trip
 
-After building, you can also run the executable directly. For example, to
-read just the ship dates from the files saved by `--ndsh --compare`:
+`--roundtrip` writes Parquet or GPU-readable Vortex data to a temporary
+Vortex file. It reads the file back on the GPU, checks it against the input
+and deletes the temporary file.
+
+```bash
+./cpp/examples/vortex/run.sh --roundtrip orders.parquet
+./cpp/examples/vortex/run.sh --roundtrip orders.vortex
+```
+
+Both `--convert` and `--roundtrip` require a nonempty table without list or
+struct columns.
+
+## Run the executable directly
+
+To read just the ship dates from the files saved by `--ndsh --compare`:
 
 ```bash
 cd cpp/examples/vortex/build

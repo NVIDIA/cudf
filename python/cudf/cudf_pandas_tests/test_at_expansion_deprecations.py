@@ -153,3 +153,22 @@ def test_at_debug_warning_before_write(monkeypatch):
         obj.at[2] = 9
     assert len(caught) == 1
     assert _slow_arg(obj).tolist() == [1, 2, 9]
+
+
+def test_at_expansion_wide_unsigned_label_strict(monkeypatch):
+    from cudf.pandas.fast_slow_proxy import FallbackError
+
+    key = np.uint64(2**63)
+    obj = pd.Series([1], index=pd.Index([0], dtype="int8"))
+    with monkeypatch.context() as patch:
+        patch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        with pytest.raises(FallbackError):
+            obj.at[key] = 9
+    with disable_module_accelerator():
+        expected = pd.Series([1], index=pd.Index([0], dtype="int8"))
+        pd.testing.assert_series_equal(_slow_arg(obj), expected)
+        # Only pandas can represent the resulting mixed object index.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            expected.at[key] = 9
+        assert expected.index.dtype == np.dtype("object")

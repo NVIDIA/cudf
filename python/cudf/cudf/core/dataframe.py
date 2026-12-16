@@ -643,6 +643,9 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
             )
         ):
             return False
+        sequence = isinstance(value, (list, tuple))
+        if sequence:
+            value = np.asarray(value)
         if dtype.kind in "iuf" and is_column_like(value):
             # Object vectors and nullable vectors with missing values
             # require per-column assignment, even if some values fit.
@@ -655,12 +658,17 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
                 ):
                     return False
             if dtype.kind in "iu":
-                if source.kind == "f" or (
-                    dtype.kind == "u" and source.kind == "i"
+                # pandas checks individual floating or signed values only
+                # for arrays. Lists and tuples use their inferred dtype.
+                if not sequence and (
+                    source.kind == "f"
+                    or (dtype.kind == "u" and source.kind == "i")
                 ):
                     col = as_column(value)
                     return not col.has_nulls() and col.can_cast_safely(dtype)
-                return source.itemsize <= dtype.itemsize
+                return (
+                    source.kind in "iu" and source.itemsize <= dtype.itemsize
+                )
         if isinstance(value, cudf.DataFrame):
             # Mixed replacements or casts that require validation must
             # be assigned one column at a time.
@@ -676,8 +684,19 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
             return itertools.repeat(value, width)
 
         original = value
-        if not is_column_like(value) and not isinstance(
-            value, (cudf.DataFrame, pd.arrays.DatetimeArray)
+        # Keep the original scalars for per-column writes. Array inference
+        # can coerce unlike values or round large integers.
+        flat_sequence = (
+            width > 1
+            and isinstance(value, (list, tuple))
+            and all(is_scalar(item) for item in value)
+        )
+        if (
+            not flat_sequence
+            and not is_column_like(value)
+            and not isinstance(
+                value, (cudf.DataFrame, pd.arrays.DatetimeArray)
+            )
         ):
             value = cupy.asarray(value)
         if getattr(value, "ndim", 1) == 2:
@@ -721,6 +740,10 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
             _shape_mismatch_error((size,), (self._row_count(rows), width))
         if isinstance(value, (Series, pd.Series)):
             value = value.iloc
+        elif not paired and isinstance(original, cupy.ndarray):
+            # Extract one scalar per column in a single transfer. Indexing
+            # CuPy directly would yield 0-D arrays that cannot broadcast.
+            value = value.get()
         if size == 1:
             return itertools.repeat(value[0], width)
         return (value[i] for i in range(width))
@@ -772,6 +795,12 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
             zip(targets.names, replacements, strict=True)
         ):
             row_key = rows[0 if len(rows) == 1 else i] if paired else rows
+            if (
+                isinstance(replacement, (float, np.floating))
+                and np.isnan(replacement)
+                and staged._data[col].dtype.kind in "iu"
+            ):
+                replacement = NA
             staged[col].iloc[row_key] = replacement
         if width > 1:
             # Rebind the columns, keeping earlier selections independent.

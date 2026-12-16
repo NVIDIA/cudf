@@ -128,6 +128,22 @@ def test_iloc_ranges_with_series(values, dtype):
     assert_eq(actual, expected)
 
 
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+@pytest.mark.parametrize("box", [list, tuple, np.asarray, cp.asarray])
+@pytest.mark.parametrize(
+    "values", [[100, 101], [100.0, 101.0], [100.0, np.nan]]
+)
+def test_iloc_ranges_vector_dtype(dtype, box, values):
+    expected = pd.DataFrame(np.arange(12, dtype=dtype).reshape(4, 3))
+    actual = cudf.from_pandas(expected)
+    key = range(2), range(2)
+    expected.iloc[key] = (
+        np.asarray(values) if box is cp.asarray else box(values)
+    )
+    actual.iloc[key] = box(values)
+    assert_eq(actual, expected)
+
+
 def test_iloc_paired_ranges_reject_matrix():
     expected = pd.DataFrame(np.arange(12).reshape(4, 3))
     actual = cudf.from_pandas(expected)

@@ -17,7 +17,7 @@ import tempfile
 import warnings
 from collections import defaultdict
 from collections.abc import Hashable, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from functools import partial, reduce
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
@@ -1997,6 +1997,29 @@ def _parquet_index_table(
     return table
 
 
+_PARQUET_STAGE_PREFIX = ".cudf-parquet-"
+
+
+def _write_empty_parquet_fragment(table, path, filesystem, *args, **kwargs):
+    import pyarrow.parquet as pq
+    from pyarrow import fs
+
+    if not isinstance(filesystem, fs.FileSystem):
+        filesystem = fs.PyFileSystem(fs.FSSpecHandler(filesystem))
+    # Dataset discovery ignores hidden files, including a partial fragment
+    # left behind if the process exits before it can run cleanup.
+    staged = posixpath.join(
+        posixpath.dirname(path), _PARQUET_STAGE_PREFIX + uuid4().hex
+    )
+    try:
+        pq.write_table(table, staged, *args, filesystem=filesystem, **kwargs)
+        filesystem.move(staged, path)
+    except BaseException:
+        with suppress(OSError):
+            filesystem.delete_file(staged)
+        raise
+
+
 def _publish_local_parquet(staged, path):
     # Preserve access policy before the atomic rename. If the owner or ACL
     # cannot be reproduced, leave the destination untouched.
@@ -2231,10 +2254,18 @@ def to_parquet(
                 if single_file and directory:
                     # A previous attempt may have created the directory
                     # without writing its first empty fragment.
-                    single_file = not (
+                    entries = (
                         filesystem.get_file_info(fs.FileSelector(path))
                         if isinstance(filesystem, fs.FileSystem)
                         else filesystem.ls(path, detail=False)
+                    )
+                    single_file = all(
+                        posixpath.basename(
+                            entry.path
+                            if isinstance(entry, fs.FileInfo)
+                            else entry
+                        ).startswith(_PARQUET_STAGE_PREFIX)
+                        for entry in entries
                     )
                 if not single_file and not isinstance(path, str):
                     raise _UnsafeWriteError(
@@ -2291,7 +2322,18 @@ def to_parquet(
                         else:
                             filesystem.makedirs(path, exist_ok=True)
                         path = posixpath.join(path, basename)
-                    if file and isinstance(filesystem, fs.LocalFileSystem):
+                        if isinstance(
+                            filesystem, fs.PyFileSystem
+                        ) and isinstance(filesystem.handler, fs.FSSpecHandler):
+                            # Honor a transaction on the wrapped filesystem.
+                            filesystem = filesystem.handler.fs
+                    if new_dataset and not getattr(
+                        filesystem, "_intrans", False
+                    ):
+                        _write_empty_parquet_fragment(
+                            pa_table, path, filesystem, *args, **kwargs
+                        )
+                    elif file and isinstance(filesystem, fs.LocalFileSystem):
                         # Stage beside the actual target, preserving symlinks.
                         path = os.path.realpath(path, strict=True)
                         with tempfile.TemporaryDirectory(
@@ -2300,7 +2342,7 @@ def to_parquet(
                             staged = os.path.join(folder, "part.parquet")
                             pq.write_table(pa_table, staged, *args, **kwargs)
                             _publish_local_parquet(staged, path)
-                    elif file:
+                    elif file or new_dataset:
                         # A caller-supplied filesystem owns its transaction,
                         # even when it ultimately writes to a local path.
                         sink = pa.BufferOutputStream()

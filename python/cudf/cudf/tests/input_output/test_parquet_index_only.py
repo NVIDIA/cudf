@@ -822,6 +822,61 @@ def test_index_only_empty_basename_template(tmp_path, retry, template):
     assert pq.read_table(path).to_pandas().index.tolist() == [3]
 
 
+@pytest.mark.parametrize("use_fsspec", [False, True])
+def test_index_only_interrupted_empty_dataset(
+    tmp_path, monkeypatch, use_fsspec
+):
+    import fsspec
+
+    path = tmp_path / "out"
+    frame = cudf.DataFrame(index=cudf.Index([], dtype="int64", name="row"))
+    metadata = []
+    options = {
+        "engine": "pyarrow",
+        "filesystem": fsspec.filesystem("file") if use_fsspec else None,
+        "metadata_collector": metadata,
+        "basename_template": "part-{i}.parquet",
+    }
+
+    def interrupt(table, where, **kwargs):
+        with open(where, "wb") as f:
+            f.write(b"PAR1")
+        raise OSError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pq, "write_table", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            frame.to_parquet(path, **options)
+    assert not list(path.iterdir())
+    assert metadata == []
+
+    # A process killed before cleanup can leave a hidden staging file.
+    (path / ".cudf-parquet-abandoned").write_bytes(b"PAR1")
+    frame.to_parquet(path, **options)
+    assert pq.read_table(path).to_pandas().index.name == "row"
+    assert metadata[0].row_group(0).column(0).file_path == "part-0.parquet"
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_index_only_empty_dataset_transaction(tmp_path, wrapped):
+    import fsspec
+    import pyarrow.fs as pafs
+
+    fs = fsspec.filesystem("file", skip_instance_cache=True)
+    destination = pafs.PyFileSystem(pafs.FSSpecHandler(fs)) if wrapped else fs
+    path = tmp_path / "out"
+    frame = cudf.DataFrame(index=cudf.Index([], dtype="int64", name="row"))
+    with pytest.raises(RuntimeError, match="abort"):
+        with fs.transaction:
+            frame.to_parquet(path, engine="pyarrow", filesystem=destination)
+            raise RuntimeError("abort")
+    assert not list(path.iterdir())
+    with fs.transaction:
+        frame.to_parquet(path, engine="pyarrow", filesystem=destination)
+        assert not list(path.iterdir())
+    assert pq.read_table(path).to_pandas().index.name == "row"
+
+
 def test_index_only_empty_directory_retry_with_fsspec(tmp_path):
     import fsspec
 

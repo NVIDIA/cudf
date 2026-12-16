@@ -206,3 +206,15 @@ def test_from_arrow_rejects_both_keywords(monkeypatch):
     monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
     with pytest.raises(TypeError):
         xpd.DataFrame.from_arrow(data=table, table=table)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
+@pytest.mark.parametrize("keyword", ["data", "table"])
+def test_from_arrow_nullable_boolean_keyword(keyword, monkeypatch):
+    table = pa.table({"a": [True, None]})
+    with disable_module_accelerator():
+        expected = pd.DataFrame.from_arrow(table)
+    monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+    actual = xpd.DataFrame.from_arrow(**{keyword: table})
+    with disable_module_accelerator():
+        pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)

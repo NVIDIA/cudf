@@ -3482,8 +3482,10 @@ class DatetimeIndex(Index):
         Make a copy of input.
     freq : str, optional
         Frequency of the DatetimeIndex
-    tz : pytz.timezone or dateutil.tz.tzfile
-        This is not yet supported
+    tz : None, optional
+        Omit this argument to preserve the timezone of the input or
+        ``dtype``. Explicit ``tz=None`` requires timezone-naive input and
+        dtype. Specifying a timezone here is not yet supported.
     ambiguous : 'infer', bool-ndarray, 'NaT', default 'raise'
         This is not yet supported
     name : object

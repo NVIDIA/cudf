@@ -30,8 +30,6 @@
 #include <cudf/utilities/traits.hpp>
 
 #include <rmm/cuda_stream.hpp>
-#include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
 
 #include <cub/device/device_copy.cuh>
 #include <cub/device/device_merge.cuh>
@@ -541,7 +539,7 @@ class merge {
  public:
   struct match_ranges {
     std::unique_ptr<cuda::device_buffer<size_type>> starts;
-    std::unique_ptr<rmm::device_uvector<size_type>> counts;
+    std::unique_ptr<cuda::device_buffer<size_type>> counts;
   };
 
   /// Whether every right row is its own key run, so each left row matches at most one row.
@@ -571,19 +569,19 @@ class merge {
       smaller, larger, column_order, null_precedence, stream, mr);
   }
 
-  std::unique_ptr<rmm::device_uvector<size_type>> matches_per_row(cuda::stream_ref stream,
+  std::unique_ptr<cuda::device_buffer<size_type>> matches_per_row(cuda::stream_ref stream,
                                                                   cudf::memory_resources mr);
 
   match_ranges find_match_ranges(compute_match_starts compute_starts,
                                  cuda::stream_ref stream,
                                  cudf::memory_resources mr);
 
-  std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-            std::unique_ptr<rmm::device_uvector<size_type>>>
+  std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+            std::unique_ptr<cuda::device_buffer<size_type>>>
   inner(cuda::stream_ref stream, cudf::memory_resources mr);
 
-  std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-            std::unique_ptr<rmm::device_uvector<size_type>>>
+  std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+            std::unique_ptr<cuda::device_buffer<size_type>>>
   left(cuda::stream_ref stream, cudf::memory_resources mr);
 };
 
@@ -600,8 +598,12 @@ typename merge<SmallerIterator>::match_ranges merge<SmallerIterator>::find_match
                             stream, output_mr, larger_numrows, cuda::no_init)
                                    : nullptr;
   auto const match_starts_data = match_starts == nullptr ? nullptr : match_starts->data();
-  auto match_counts            = cudf::detail::make_zeroed_device_uvector_async<size_type>(
-    static_cast<std::size_t>(larger_numrows) + 1, stream, output_mr);
+  // Only the offset scan needs a trailing zero. TODO(https://github.com/NVIDIA/cccl/issues/12051):
+  // Revisit the padding when device_buffer supports resizing.
+  auto match_counts = cudf::detail::make_zeroed_device_buffer_async<size_type>(
+    static_cast<std::size_t>(larger_numrows) + (compute_starts == compute_match_starts::YES),
+    stream,
+    output_mr);
 
   if (typed_smaller_run_keys.keys != nullptr && !has_nulls &&
       smaller.column(0).type() == larger.column(0).type()) {
@@ -613,7 +615,7 @@ typename merge<SmallerIterator>::match_ranges merge<SmallerIterator>::find_match
                             stream,
                             mr);
     return {std::move(match_starts),
-            std::make_unique<rmm::device_uvector<size_type>>(std::move(match_counts))};
+            std::make_unique<cuda::device_buffer<size_type>>(std::move(match_counts))};
   }
 
   auto const unique_smaller_it = cuda::transform_iterator(
@@ -648,19 +650,19 @@ typename merge<SmallerIterator>::match_ranges merge<SmallerIterator>::find_match
   }
 
   return {std::move(match_starts),
-          std::make_unique<rmm::device_uvector<size_type>>(std::move(match_counts))};
+          std::make_unique<cuda::device_buffer<size_type>>(std::move(match_counts))};
 }
 
 template <typename SmallerIterator>
-std::unique_ptr<rmm::device_uvector<size_type>> merge<SmallerIterator>::matches_per_row(
+std::unique_ptr<cuda::device_buffer<size_type>> merge<SmallerIterator>::matches_per_row(
   cuda::stream_ref stream, cudf::memory_resources mr)
 {
   return find_match_ranges(compute_match_starts::NO, stream, mr).counts;
 }
 
 template <typename SmallerIterator>
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 merge<SmallerIterator>::inner(cuda::stream_ref stream, cudf::memory_resources mr)
 {
   auto const larger_numrows = larger.num_rows();
@@ -672,8 +674,9 @@ merge<SmallerIterator>::inner(cuda::stream_ref stream, cudf::memory_resources mr
     auto const policy = cudf::detail::exec_policy_nosync(stream, mr);
     auto const counts = match_counts->begin();
     auto const total  = thrust::count_if(policy, counts, counts + larger_numrows, is_matched{});
-    rmm::device_uvector<size_type> larger_indices(total, stream, mr.get_output_mr());
-    rmm::device_uvector<size_type> smaller_indices(total, stream, mr.get_output_mr());
+    cuda::device_buffer<size_type> larger_indices(stream, mr.get_output_mr(), total, cuda::no_init);
+    cuda::device_buffer<size_type> smaller_indices(
+      stream, mr.get_output_mr(), total, cuda::no_init);
     cudf::detail::copy_if_async(cuda::counting_iterator<size_type>{0},
                                 cuda::counting_iterator<size_type>{larger_numrows},
                                 counts,
@@ -687,8 +690,8 @@ merge<SmallerIterator>::inner(cuda::stream_ref stream, cudf::memory_resources mr
                       smaller_indices.begin(),
                       distinct_match_index<SmallerIterator>{
                         match_starts->data(), nullptr, sorted_smaller_order_begin});
-    return {std::make_unique<rmm::device_uvector<size_type>>(std::move(smaller_indices)),
-            std::make_unique<rmm::device_uvector<size_type>>(std::move(larger_indices))};
+    return {std::make_unique<cuda::device_buffer<size_type>>(std::move(smaller_indices)),
+            std::make_unique<cuda::device_buffer<size_type>>(std::move(larger_indices))};
   }
 
   // Use 64-bit prefix sums to handle large output sizes (> INT32_MAX rows)
@@ -706,8 +709,10 @@ merge<SmallerIterator>::inner(cuda::stream_ref stream, cudf::memory_resources mr
                          int64_t{0});
   auto const total_matches = static_cast<std::size_t>(last_element.value(stream));
 
-  rmm::device_uvector<size_type> larger_indices(total_matches, stream, mr.get_output_mr());
-  rmm::device_uvector<size_type> smaller_indices(total_matches, stream, mr.get_output_mr());
+  cuda::device_buffer<size_type> larger_indices(
+    stream, mr.get_output_mr(), total_matches, cuda::no_init);
+  cuda::device_buffer<size_type> smaller_indices(
+    stream, mr.get_output_mr(), total_matches, cuda::no_init);
 
   auto const row_indices     = cuda::counting_iterator<size_type>{0};
   auto const input_iterators = cuda::transform_iterator(
@@ -723,8 +728,8 @@ merge<SmallerIterator>::inner(cuda::stream_ref stream, cudf::memory_resources mr
                stream,
                mr.as_temporary());
 
-  return {std::make_unique<rmm::device_uvector<size_type>>(std::move(smaller_indices)),
-          std::make_unique<rmm::device_uvector<size_type>>(std::move(larger_indices))};
+  return {std::make_unique<cuda::device_buffer<size_type>>(std::move(smaller_indices)),
+          std::make_unique<cuda::device_buffer<size_type>>(std::move(larger_indices))};
 }
 
 /**
@@ -736,11 +741,11 @@ merge<SmallerIterator>::inner(cuda::stream_ref stream, cudf::memory_resources mr
  *
  * @param stream CUDA stream used for device operations
  * @param mr Device memory resource for allocations
- * @return Pair of device vectors containing (smaller_indices, larger_indices)
+ * @return Pair of device buffers containing (smaller_indices, larger_indices)
  */
 template <typename SmallerIterator>
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 merge<SmallerIterator>::left(cuda::stream_ref stream, cudf::memory_resources mr)
 {
   auto const larger_numrows = larger.num_rows();
@@ -750,8 +755,10 @@ merge<SmallerIterator>::left(cuda::stream_ref stream, cudf::memory_resources mr)
 
   if (has_distinct_right_keys()) {
     auto const policy = cudf::detail::exec_policy_nosync(stream, mr);
-    rmm::device_uvector<size_type> larger_indices(larger_numrows, stream, mr.get_output_mr());
-    rmm::device_uvector<size_type> smaller_indices(larger_numrows, stream, mr.get_output_mr());
+    cuda::device_buffer<size_type> larger_indices(
+      stream, mr.get_output_mr(), larger_numrows, cuda::no_init);
+    cuda::device_buffer<size_type> smaller_indices(
+      stream, mr.get_output_mr(), larger_numrows, cuda::no_init);
     thrust::sequence(policy, larger_indices.begin(), larger_indices.end(), 0);
     thrust::transform(policy,
                       cuda::counting_iterator<size_type>{0},
@@ -759,8 +766,8 @@ merge<SmallerIterator>::left(cuda::stream_ref stream, cudf::memory_resources mr)
                       smaller_indices.begin(),
                       distinct_match_index<SmallerIterator>{
                         match_starts->data(), match_counts->data(), sorted_smaller_order_begin});
-    return {std::make_unique<rmm::device_uvector<size_type>>(std::move(smaller_indices)),
-            std::make_unique<rmm::device_uvector<size_type>>(std::move(larger_indices))};
+    return {std::make_unique<cuda::device_buffer<size_type>>(std::move(smaller_indices)),
+            std::make_unique<cuda::device_buffer<size_type>>(std::move(larger_indices))};
   }
 
   cudf::detail::device_scalar<int64_t> total_matches(stream, mr.get_temporary_mr());
@@ -780,8 +787,10 @@ merge<SmallerIterator>::left(cuda::stream_ref stream, cudf::memory_resources mr)
                          output_itr,
                          int64_t{0});
   auto const total_output_size = total_matches.value(stream);
-  rmm::device_uvector<size_type> larger_indices(total_output_size, stream, mr.get_output_mr());
-  rmm::device_uvector<size_type> smaller_indices(total_output_size, stream, mr.get_output_mr());
+  cuda::device_buffer<size_type> larger_indices(
+    stream, mr.get_output_mr(), total_output_size, cuda::no_init);
+  cuda::device_buffer<size_type> smaller_indices(
+    stream, mr.get_output_mr(), total_output_size, cuda::no_init);
 
   auto const row_indices     = cuda::counting_iterator<size_type>{0};
   auto const input_iterators = cuda::transform_iterator(
@@ -794,8 +803,8 @@ merge<SmallerIterator>::left(cuda::stream_ref stream, cudf::memory_resources mr)
   batched_copy(
     input_iterators, output_iterators, output_sizes, larger_numrows, stream, mr.as_temporary());
 
-  return {std::make_unique<rmm::device_uvector<size_type>>(std::move(smaller_indices)),
-          std::make_unique<rmm::device_uvector<size_type>>(std::move(larger_indices))};
+  return {std::make_unique<cuda::device_buffer<size_type>>(std::move(smaller_indices)),
+          std::make_unique<cuda::device_buffer<size_type>>(std::move(larger_indices))};
 }
 
 }  // anonymous namespace
@@ -1028,8 +1037,8 @@ auto sort_merge_join::invoke_merge(table_view right_view,
   return op(obj);
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 sort_merge_join::inner_join(table_view const& left,
                             cuda::stream_ref stream,
                             cudf::memory_resources mr) const
@@ -1060,8 +1069,8 @@ sort_merge_join::inner_join(table_view const& left,
     mr);
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 sort_merge_join::left_join(table_view const& left,
                            cuda::stream_ref stream,
                            cudf::memory_resources mr) const
@@ -1115,10 +1124,10 @@ sort_merge_join::left_join(table_view const& left,
                                   stream,
                                   mr.as_temporary());
 
-      rmm::device_uvector<size_type> left_result_indices(
-        total_output_size, stream, mr.get_output_mr());
-      rmm::device_uvector<size_type> right_result_indices(
-        total_output_size, stream, mr.get_output_mr());
+      cuda::device_buffer<size_type> left_result_indices(
+        stream, mr.get_output_mr(), total_output_size, cuda::no_init);
+      cuda::device_buffer<size_type> right_result_indices(
+        stream, mr.get_output_mr(), total_output_size, cuda::no_init);
       CUDF_CUDA_TRY(
         cub::DeviceMerge::MergePairs(preprocessed_left_indices->begin(),
                                      preprocessed_right_indices->begin(),
@@ -1132,8 +1141,8 @@ sort_merge_join::left_join(table_view const& left,
                                      cudf::detail::make_env(stream, mr)));
 
       return std::pair{
-        std::make_unique<rmm::device_uvector<size_type>>(std::move(left_result_indices)),
-        std::make_unique<rmm::device_uvector<size_type>>(std::move(right_result_indices))};
+        std::make_unique<cuda::device_buffer<size_type>>(std::move(left_result_indices)),
+        std::make_unique<cuda::device_buffer<size_type>>(std::move(right_result_indices))};
     },
     stream,
     mr);
@@ -1160,21 +1169,19 @@ std::unique_ptr<cudf::join_match_context> sort_merge_join::inner_join_match_cont
     preprocessed_left._null_processed_table_view,
     [this, &preprocessed_left, stream, mr](auto& obj) {
       auto matches_per_row = obj.matches_per_row(stream, mr);
-      matches_per_row->resize(matches_per_row->size() - 1, stream);
       if (compare_nulls == null_equality::UNEQUAL &&
           has_nested_nulls(preprocessed_left._table_view)) {
         // Now we need to post-process the matches i.e. insert zero counts for all the null
         // positions
-        auto unprocessed_matches_per_row =
-          cudf::detail::make_zeroed_device_uvector_async<size_type>(
-            preprocessed_left._table_view.num_rows(), stream, mr.get_output_mr());
+        auto unprocessed_matches_per_row = cudf::detail::make_zeroed_device_buffer_async<size_type>(
+          preprocessed_left._table_view.num_rows(), stream, mr.get_output_mr());
         auto mapping = preprocessed_left.map_table_to_unprocessed(stream, mr.as_temporary());
         thrust::scatter(cudf::detail::exec_policy_nosync(stream, mr),
                         matches_per_row->begin(),
                         matches_per_row->end(),
                         mapping.begin(),
                         unprocessed_matches_per_row.begin());
-        return std::make_unique<rmm::device_uvector<size_type>>(
+        return std::make_unique<cuda::device_buffer<size_type>>(
           std::move(unprocessed_matches_per_row));
       }
       return matches_per_row;
@@ -1188,8 +1195,8 @@ std::unique_ptr<cudf::join_match_context> sort_merge_join::inner_join_match_cont
 }
 
 // left_partition_end exclusive
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 sort_merge_join::partitioned_inner_join(cudf::join_partition_context const& context,
                                         cuda::stream_ref stream,
                                         cudf::memory_resources mr) const
@@ -1262,8 +1269,8 @@ sort_merge_join::sort_merge_join(table_view const& right,
 {
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 sort_merge_join::inner_join(table_view const& left,
                             cuda::stream_ref stream,
                             cudf::memory_resources mr) const
@@ -1271,8 +1278,8 @@ sort_merge_join::inner_join(table_view const& left,
   return _impl->inner_join(left, stream, mr);
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 sort_merge_join::left_join(table_view const& left,
                            cuda::stream_ref stream,
                            cudf::memory_resources mr) const
@@ -1286,8 +1293,8 @@ std::unique_ptr<join_match_context> sort_merge_join::inner_join_match_context(
   return _impl->inner_join_match_context(left, stream, mr);
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 sort_merge_join::partitioned_inner_join(cudf::join_partition_context const& context,
                                         cuda::stream_ref stream,
                                         cudf::memory_resources mr) const

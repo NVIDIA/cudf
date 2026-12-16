@@ -46,7 +46,9 @@ bool is_sorted(cudf::table_view const& in,
                       cuda::counting_iterator<size_type>{in.num_rows()},
                       d_results.begin(),
                       [device_comparator] __device__(auto idx) -> bool {
-                        return (idx == 0) || device_comparator(idx - 1, idx);
+                        // equal adjacent rows are in order: only a row less than its
+                        // predecessor breaks the ordering
+                        return (idx == 0) || !device_comparator(idx, idx - 1);
                       });
 
     return thrust::count(cudf::detail::exec_policy_nosync(stream, mr),

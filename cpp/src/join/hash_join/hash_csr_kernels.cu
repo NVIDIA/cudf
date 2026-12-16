@@ -136,8 +136,8 @@ std::pair<cuda::device_buffer<cuda::std::int64_t>, std::size_t> hash_csr_match_o
   return {std::move(offsets), static_cast<std::size_t>(output_size)};
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 hash_csr_retrieve(bool is_outer,
                   std::size_t output_size,
                   device_span<cuda::std::int64_t const> offsets,
@@ -150,14 +150,17 @@ hash_csr_retrieve(bool is_outer,
 {
   CUDF_EXPECTS(offsets.size() == probe_groups.size() + 1,
                "Need one offset per probe row plus the end offset");
-  auto left_indices = std::make_unique<rmm::device_uvector<size_type>>(
-    output_size + extra_capacity, stream, mr.get_output_mr());
-  auto right_indices = std::make_unique<rmm::device_uvector<size_type>>(
-    output_size + extra_capacity, stream, mr.get_output_mr());
-  left_indices->resize(output_size, stream);
-  right_indices->resize(output_size, stream);
-  cudf::prefetch::detail::prefetch(*left_indices, stream);
-  cudf::prefetch::detail::prefetch(*right_indices, stream);
+  auto left_indices = std::make_unique<cuda::device_buffer<size_type>>(
+    stream, mr.get_output_mr(), output_size + extra_capacity, cuda::no_init);
+  auto right_indices = std::make_unique<cuda::device_buffer<size_type>>(
+    stream, mr.get_output_mr(), output_size + extra_capacity, cuda::no_init);
+  // TODO(https://github.com/NVIDIA/cccl/issues/12051): Revisit resizing to the emitted prefix
+  // when device_buffer supports keeping the tail as spare capacity.
+  if (output_size != 0) {
+    auto const bytes = output_size * sizeof(size_type);
+    cudf::prefetch::detail::prefetch(left_indices->data(), bytes, stream);
+    cudf::prefetch::detail::prefetch(right_indices->data(), bytes, stream);
+  }
 
   dispatch_bool(is_outer, [&](auto outer) {
     launch_hash_csr_retrieve_kernel<decltype(outer)::value>(

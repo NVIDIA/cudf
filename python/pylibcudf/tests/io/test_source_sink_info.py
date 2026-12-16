@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import gc
 import io
 import sys
 
@@ -160,7 +159,6 @@ def test_source_info_keeps_host_buffers_alive(make_source):
     assert sys.getrefcount(source) > refcount
 
     del source
-    gc.collect()
     overwrite = [b"\xff" * nbytes for _ in range(16)]  # noqa: F841
 
     read_opts = plc.io.parquet.ParquetReaderOptions.builder(

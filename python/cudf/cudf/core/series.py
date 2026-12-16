@@ -1511,7 +1511,7 @@ class Series(SingleColumnFrame, IndexedFrame):
                 # Keep the name formatted by pandas, including precision
                 # and punctuation. Only the preview length and dtype differ.
                 footer = lines[-1].rsplit(", dtype: ", 1)[0]
-                if len(self) > len(preprocess) and pd.get_option(
+                if len(self) != len(preprocess) and pd.get_option(
                     "display.show_dimensions"
                 ):
                     footer = footer.removesuffix(

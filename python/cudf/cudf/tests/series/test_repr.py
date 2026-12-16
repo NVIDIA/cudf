@@ -330,8 +330,16 @@ def test_string_repr(data, item, request):
 
 
 @pytest.mark.parametrize("name", [("x", "y"), "x, dtype: y", 0.55555555])
-@pytest.mark.parametrize("length", [3, 15])
-def test_series_repr_formatted_name(name, length):
-    with pd.option_context("display.max_rows", 8, "display.precision", 3):
+@pytest.mark.parametrize("length", [3, 9, 15])
+@pytest.mark.parametrize("show_dimensions", [False, True, "truncate"])
+def test_series_repr_formatted_name(name, length, show_dimensions):
+    with pd.option_context(
+        "display.max_rows",
+        8,
+        "display.precision",
+        3,
+        "display.show_dimensions",
+        show_dimensions,
+    ):
         expected = pd.Series(range(length), name=name)
         assert repr(cudf.from_pandas(expected)) == repr(expected)

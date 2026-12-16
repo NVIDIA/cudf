@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import concurrent.futures
+import json
+import os
+from collections import defaultdict
+from pathlib import Path
+from time import perf_counter, time
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -19,6 +24,11 @@ from cudf_polars.testing.engine_utils import (
     create_streaming_options,
     merge_streaming_options,
 )
+
+_ENGINE_STATS_DIR = os.environ.get("CUDF_POLARS_ENGINE_STATS")
+_ENGINE_REUSE = os.environ.get("CUDF_POLARS_ENGINE_REUSE", "1") == "1"
+_ENGINE_STATS: defaultdict[tuple[str, str, str], float] = defaultdict(float)
+
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -147,6 +157,7 @@ def _unconfigured_engine(
                 f"{_engine_param.engine_name} engine cannot be constructed "
                 "inside an rrun cluster"
             )
+        start = perf_counter()
         match _engine_param.engine_name:
             case "spmd":
                 from cudf_polars.engine.spmd import SPMDEngine
@@ -173,6 +184,14 @@ def _unconfigured_engine(
                     f"Unknown streaming engine: {_engine_param.engine_name!r}"
                 )
         with engine:
+            backend = _engine_param.engine_name
+            if _ENGINE_STATS_DIR:
+                _ENGINE_STATS["startup_count", backend, "all"] += 1
+                _ENGINE_STATS["startup_seconds", backend, "all"] += (
+                    perf_counter() - start
+                )
+                if backend == "ray":
+                    _ENGINE_STATS["rank_actors", backend, "all"] += ray_num_ranks
             yield engine, create_streaming_options(_engine_param.blocksize_mode)
 
 
@@ -288,37 +307,153 @@ def streaming_engine(
     return configure_streaming_engine(engine, options)
 
 
+_TESTS = Path(__file__).parent
+_EXPRESSION_TESTS = _TESTS / "expressions"
+# These tests evaluate queries with the default engine options. Tests of
+# configuration, data sources, and engine lifecycle keep independent setup.
+_QUERY_TEST_FILES = frozenset(
+    {
+        "test_categorical.py",
+        "test_distinct.py",
+        "test_drop_nulls.py",
+        "test_filter.py",
+        "test_groupby.py",
+        "test_groupby_dynamic.py",
+        "test_hconcat.py",
+        "test_hstack.py",
+        "test_join.py",
+        "test_join_fused_predicate.py",
+        "test_join_nested_loop.py",
+        "test_mapfunction.py",
+        "test_merge_sorted.py",
+        "test_rolling.py",
+        "test_select.py",
+        "test_slice.py",
+        "test_sort.py",
+        "test_sql.py",
+        "test_union.py",
+        "test_window_functions.py",
+    }
+)
+_SHARED_ENGINE: pytest.StashKey[tuple[StreamingEngine, StreamingOptions] | None] = (
+    pytest.StashKey()
+)
+_TEST_ISOLATION_FIXTURES = frozenset(
+    {
+        "monkeypatch",
+        "streaming_engine",
+        "streaming_engine_factory",
+        "spmd_engine",
+        "spmd_engine_factory",
+        "dask_engine",
+        "ray_engine",
+    }
+)
+
+
+def _can_reuse_engine(item: object) -> bool:
+    if not isinstance(item, pytest.Function):
+        return False
+    if item.path.parent == _EXPRESSION_TESTS:
+        query_test = True
+    else:
+        query_test = item.path.parent == _TESTS and item.path.name in _QUERY_TEST_FILES
+    return (
+        query_test
+        and "engine" in item.fixturenames
+        and _TEST_ISOLATION_FIXTURES.isdisjoint(item.fixturenames)
+    )
+
+
 @pytest.fixture
 def engine(
+    request: pytest.FixtureRequest,
     _unconfigured_engine: tuple[pl.GPUEngine, StreamingOptions | None],
 ) -> pl.GPUEngine:
-    """
-    Return a :class:`polars.GPUEngine` for each engine variant under test.
+    """Keep the engine configured across read-only queries with the same options.
 
-    Every variant is configured with ``raise_on_fail=True``, so an unsupported
-    GPU path raises instead of silently falling back to the CPU engine.
-
-    Parameters
-    ----------
-    _unconfigured_engine
-        Session-scoped engine selected by pytest parametrization.
-
-    Returns
-    -------
-    Engine instance matching the parametrized variant.
-
-    Notes
-    -----
-    For tests that require a :class:`StreamingEngine` only, use the
-    :func:`streaming_engine` fixture instead.
+    Tests that change engine options use the streaming engine factory.
     """
     engine, options = _unconfigured_engine
     if options is None:
         return engine
+
     from cudf_polars.engine.core import StreamingEngine
 
     assert isinstance(engine, StreamingEngine)
-    return configure_streaming_engine(engine, options)
+    stash = request.config.stash
+    eligible = _ENGINE_REUSE and _can_reuse_engine(request.node)
+    cached = stash.get(_SHARED_ENGINE, None)
+    reuse = (
+        eligible and cached is not None and cached[0] is engine and cached[1] is options
+    )
+    if not reuse:
+        start = perf_counter()
+        configure_streaming_engine(engine, options)
+        if _ENGINE_REUSE:
+            stash[_SHARED_ENGINE] = (engine, options) if eligible else None
+        if _ENGINE_STATS_DIR:
+            backend, group = _engine_stats_group(request.node)
+            _ENGINE_STATS["reset_count", backend, group] += 1
+            _ENGINE_STATS["reset_seconds", backend, group] += perf_counter() - start
+    elif _ENGINE_STATS_DIR:
+        backend, group = _engine_stats_group(request.node)
+        _ENGINE_STATS["reuse_count", backend, group] += 1
+    return engine
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_protocol(
+    item: pytest.Item, nextitem: pytest.Item | None
+) -> Generator[None, bool | None, bool | None]:
+    try:
+        return (yield)
+    finally:
+        if _ENGINE_REUSE and not _can_reuse_engine(nextitem):
+            item.config.stash[_SHARED_ENGINE] = None
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(
+    item: pytest.Item,
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    report = yield
+    if _ENGINE_STATS_DIR:
+        backend, group = _engine_stats_group(item)
+        _ENGINE_STATS[f"{report.when}_seconds", backend, group] += report.duration
+        if report.when == "call" or not report.passed:
+            _ENGINE_STATS[f"{report.when}_{report.outcome}", backend, group] += 1
+    if _ENGINE_REUSE and not report.passed:
+        item.config.stash[_SHARED_ENGINE] = None
+    return report
+
+
+def _engine_stats_group(item: pytest.Item) -> tuple[str, str]:
+    params = getattr(item, "callspec", None)
+    backend = (
+        params.params.get("_engine_param", "unparameterized")
+        if params
+        else "unparameterized"
+    )
+    group = item.path.parent.relative_to(_TESTS).as_posix()
+    return backend.removesuffix("-small"), group
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    if _ENGINE_STATS_DIR and (worker := os.environ.get("PYTEST_XDIST_WORKER")):
+        path = Path(_ENGINE_STATS_DIR) / f"{worker}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "worker": worker,
+                    "finished": time(),
+                    "exit": exitstatus,
+                    "stats": [
+                        [*key, value] for key, value in sorted(_ENGINE_STATS.items())
+                    ],
+                }
+            )
+        )
 
 
 @pytest.fixture

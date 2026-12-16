@@ -30,14 +30,63 @@ rapids-logger "Check GPU usage"
 nvidia-smi
 rapids-print-env
 
-rapids-logger "pytest cudf-polars"
-./ci/run_cudf_polars_pytests.sh \
-  --junitxml="${RAPIDS_TESTS_DIR}/junit-cudf-polars.xml" \
-  --numprocesses=4 \
-  --dist=worksteal \
-  --cov-config=./pyproject.toml \
-  --cov=cudf_polars \
-  --cov-fail-under=100 \
-  --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-polars-coverage.xml" \
-  --cov-report=term-missing:skip-covered \
-  --durations=50 --durations-min=1
+run_suite() {
+    local suffix="$1"
+    ./ci/run_cudf_polars_pytests.sh \
+      --junitxml="${RAPIDS_TESTS_DIR}/junit-cudf-polars${suffix}.xml" \
+      --numprocesses=4 \
+      --dist=worksteal \
+      --cov-config=./pyproject.toml \
+      --cov=cudf_polars \
+      --cov-fail-under=100 \
+      --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-polars-coverage${suffix}.xml" \
+      --cov-report=term-missing:skip-covered \
+      --durations=50 --durations-min=1
+}
+
+if [[ ${CUDF_POLARS_ENGINE_AB:-0} != 1 ]]; then
+    run_suite ""
+    exit
+fi
+
+unset POLARS_MAX_THREADS
+lscpu
+python - <<'PYTHON'
+import os
+from pathlib import Path
+
+import polars as pl
+
+print(f"CPU affinity: {sorted(os.sched_getaffinity(0))}")
+print(f"Polars {pl.__version__} automatic threads: {pl.thread_pool_size()}")
+for name in ("cpu.max", "cpu/cpu.cfs_quota_us", "cpu/cpu.cfs_period_us"):
+    path = Path("/sys/fs/cgroup", name)
+    if path.exists():
+        print(f"{name}: {path.read_text().strip()}")
+PYTHON
+
+status=0
+run=0
+# Reverse the order in the second pair to account for warmup and drift.
+for reuse in 0 1 1 0; do
+    run=$((run + 1))
+    export CUDF_POLARS_ENGINE_REUSE="$reuse"
+    CUDF_POLARS_ENGINE_STATS=$(mktemp -d)
+    export CUDF_POLARS_ENGINE_STATS
+    echo "Engine A/B begin: run=${run} reuse=${reuse}"
+    start=$SECONDS
+    result=0
+    run_suite "-engine-ab-${run}" || result=$?
+    echo "Engine A/B end: run=${run} reuse=${reuse} wall_seconds=$((SECONDS - start)) exit=${result}"
+    python - "${CUDF_POLARS_ENGINE_STATS}" <<'PYTHON'
+from pathlib import Path
+import sys
+
+for path in sorted(Path(sys.argv[1]).glob("gw*.json")):
+    print("Engine A/B worker:", path.read_text(), flush=True)
+PYTHON
+    if ((result != 0)); then
+        status=$result
+    fi
+done
+exit "$status"

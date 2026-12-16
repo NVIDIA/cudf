@@ -648,7 +648,7 @@ TYPED_TEST(StreamingGroupbyFloatingPointTest, TotallyOrderedMinGrowMergeAndSelfM
   auto constexpr nan     = std::numeric_limits<T>::quiet_NaN();
   auto constexpr ordered = cudf::nan_semantics::TOTALLY_ORDERED;
 
-  // Group 3 is all NaN; the other groups mix NaNs, nulls, and numbers
+  // Group 2 is all null and group 3 is all NaN; the other groups mix NaNs, nulls, and numbers
   constexpr cudf::size_type num_rows = 65536;
   std::vector<int32_t> key_data(num_rows);
   std::vector<T> value_data(num_rows);
@@ -656,7 +656,7 @@ TYPED_TEST(StreamingGroupbyFloatingPointTest, TotallyOrderedMinGrowMergeAndSelfM
   for (cudf::size_type i = 0; i < num_rows; ++i) {
     key_data[i]   = i % 4;
     value_data[i] = (i % 4 == 3 || i % 7 == 0) ? nan : static_cast<T>((i / 4) % 16 - 8);
-    validity[i]   = i % 13 != 0;
+    validity[i]   = i % 4 != 2 && i % 13 != 0;
   }
   cudf::test::fixed_width_column_wrapper<int32_t> input_keys(key_data.begin(), key_data.end());
   cudf::test::fixed_width_column_wrapper<T> input_values(
@@ -734,6 +734,31 @@ TYPED_TEST(StreamingGroupbyFloatingPointTest, MergeRejectsDifferentNanSemantics)
   auto unordered = make_groupby(cudf::nan_semantics::UNORDERED);
   auto ordered   = make_groupby(cudf::nan_semantics::TOTALLY_ORDERED);
   EXPECT_THROW(unordered->merge(*ordered), std::invalid_argument);
+}
+
+TYPED_TEST(StreamingGroupbyFloatingPointTest, MergeAfterFailedFirstBatch)
+{
+  using T = TypeParam;
+  cudf::test::fixed_width_column_wrapper<int32_t> input_keys{0, 1};
+  cudf::test::fixed_width_column_wrapper<T> input_values{T{1}, T{2}};
+  cudf::test::strings_column_wrapper string_values{"a", "b"};
+  cudf::table_view const batch{{input_keys, input_values}};
+  cudf::table_view const string_batch{{input_keys, string_values}};
+
+  std::vector<cudf::groupby::streaming_aggregation_request> requests;
+  requests.push_back(make_req(
+    1,
+    cudf::make_min_aggregation<cudf::groupby_aggregation>(cudf::nan_semantics::TOTALLY_ORDERED)));
+
+  // A first batch that fails initialization must not leave state that breaks the retry or merge
+  cudf::groupby::streaming_groupby retried(KEY_COL, requests, DEFAULT_MAX_DISTINCT_KEYS);
+  EXPECT_THROW(retried.aggregate(string_batch), std::invalid_argument);
+  retried.aggregate(batch);
+  cudf::groupby::streaming_groupby fresh(KEY_COL, requests, DEFAULT_MAX_DISTINCT_KEYS);
+  fresh.aggregate(batch);
+  EXPECT_NO_THROW(fresh.merge(retried));
+  auto [keys, results] = fresh.finalize();
+  verify_against_groupby(keys, results, {batch, batch}, KEY_COL, requests);
 }
 
 TEST_F(StreamingGroupbyTest, ProductTwoBatches)

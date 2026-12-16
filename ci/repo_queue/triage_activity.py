@@ -15,7 +15,7 @@ from report import parse_time
 IDENTIFIER = re.compile(
     r"\b(?:[A-Z][a-z]+[A-Z]\w*|[a-z]+[A-Z]\w*|[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+)\b"
 )
-# Package names and ubiquitous container types identify the component, not expertise.
+# Package and container names are too broad to establish topic expertise.
 GENERIC = {
     "cudf",
     "cudf_polars",
@@ -23,6 +23,7 @@ GENERIC = {
     "cupy",
     "numpy",
     "pandas",
+    "pyarrow",
     "polars",
     "dataframe",
     "series",

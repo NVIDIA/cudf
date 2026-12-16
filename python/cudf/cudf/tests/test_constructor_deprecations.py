@@ -68,12 +68,7 @@ def test_from_dict_mapping_warning(orient, dict_type):
         lambda: cudf.DataFrame.from_dict(data, orient=orient)
     )
     assert actual_warnings == expected_warnings
-    # Native from_dict treats a general Mapping as column data, unlike
-    # pandas' deprecated non-dict input path.
-    if not (orient == "columns" and dict_type is UserDict):
-        assert_eq(actual, expected)
-    else:
-        assert_eq(actual, cudf.DataFrame(data))
+    assert_eq(actual, expected)
 
 
 def test_from_dict_mapping_series_index_warning():

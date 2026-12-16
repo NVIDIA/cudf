@@ -2830,6 +2830,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 raise ValueError(
                     "Cannot use columns parameter with orient='columns'"
                 )
+            if isinstance(data, Mapping) and not isinstance(data, dict):
+                # pandas treats non-dict mappings as iterables of keys.
+                data = list(data)
             return cls(data, columns=None, dtype=dtype)
         elif orient == "tight":
             if columns is not None:
@@ -4344,6 +4347,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         )
 
         return self._mimic_inplace(outdf, inplace=inplace)
+
+    @_performance_tracking
+    @docutils.copy_docstring(IndexedFrame.duplicated)
+    def duplicated(
+        self, subset=None, keep: Literal["first", "last", False] = "first"
+    ) -> Series:
+        if PANDAS_GE_31 and self.empty:
+            return Series._from_column(
+                as_column(False, length=len(self)),
+                index=self.index,
+                attrs=self.attrs,
+            )
+        return super().duplicated(subset=subset, keep=keep)
 
     @_performance_tracking
     def pop(self, item):

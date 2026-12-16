@@ -123,6 +123,7 @@ In practice:
 
 * Avoid rank-conditional `collect()` or `sink*()` calls.
 * Avoid branches that change the query graph.
+* Use matching execution options on every rank, including `fallback_mode`.
 * Keep the client script deterministic.
 
 ```python
@@ -147,14 +148,14 @@ with SPMDEngine() as engine:
 
 ## Collecting distributed results
 
-Unlike `RayEngine` / `DaskEngine`, where `.collect()` gathers every partition to the client,
-here each rank's `.collect()` returns *its own* fragment. If you want to keep processing the
-data rank-by-rank, just use that fragment directly. If you need a single concatenated view,
-use the helper below.
+Unlike `RayEngine` / `DaskEngine`, `.collect()` returns this rank's local result.
+It may be a fragment or a complete replicated result. Use `execute()` and
+`local_is_duplicated()` when that distinction matters, as described in
+[SPMD result ownership](execute.md#spmd-note).
 
-`collect()` returns a rank-local result. Use
+For partitioned results, use
 {func}`~cudf_polars.engine.spmd.allgather_polars_dataframe` to assemble
-the full dataset on every rank:
+the full dataset on every rank. Do not allgather replicated results:
 
 ```python
 from cudf_polars.streaming.actor_graph.collectives.common import reserve_op_id

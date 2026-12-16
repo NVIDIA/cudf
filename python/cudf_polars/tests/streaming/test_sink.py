@@ -12,7 +12,7 @@ import pytest
 
 import polars as pl
 
-from cudf_polars.dsl.ir import CallbackSink
+from cudf_polars.dsl.ir import CallbackSink, DataFrameScan
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.testing.asserts import assert_sink_result_equal
 from cudf_polars.testing.engine_utils import warns_on_spmd
@@ -402,12 +402,37 @@ def test_callback_error_on_all_ranks(
     result = pl.LazyFrame({"a": [1]}).select(pl.col("a").sum()).collect(engine=engine)
     assert result["a"].to_list() == [engine.nranks]
     matcher = pytest.RaisesGroup(
-        pytest.RaisesExc(Exception, match="(?i)callback.*failed"),
+        pytest.RaisesExc(Exception, match="(?i)callback.*failed|another rank"),
         flatten_subgroups=True,
         allow_unwrapped=True,
     )
     assert error is not None
     assert matcher.matches(error), matcher.fail_reason
+
+
+def test_callback_error_stops_reading(spmd_engine_factory, monkeypatch):
+    engine = spmd_engine_factory(StreamingOptions(max_rows_per_partition=1))
+    reads = 0
+    evaluate = DataFrameScan.do_evaluate
+
+    def read(cls, *args, **kwargs):
+        nonlocal reads
+        reads += 1
+        return evaluate(*args, **kwargs)
+
+    monkeypatch.setattr(DataFrameScan, "do_evaluate", classmethod(read))
+
+    def fail(batch):
+        raise ValueError("callback failed")
+
+    query = pl.LazyFrame({"a": range(512)}).sink_batches(fail, chunk_size=1, lazy=True)
+    with pytest.RaisesGroup(
+        pytest.RaisesExc(ValueError, match="callback failed"),
+        flatten_subgroups=True,
+    ):
+        query.collect(engine=engine)
+    # Allow reads already in flight, without draining the entire source.
+    assert 0 < reads < 512
 
 
 def test_callback_sink_pickle_metadata():

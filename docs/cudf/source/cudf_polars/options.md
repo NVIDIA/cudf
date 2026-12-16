@@ -147,6 +147,9 @@ warns on rank 0 after execution when gathering or concatenating an input produce
 a partition larger than `target_partition_size`. Callback sinks may also warn
 about serial execution. `"silent"` suppresses diagnostics.
 
+Lazy warnings do not undo callbacks or file writes. Use `"raise"` to reject
+missing streaming support before execution.
+
 ### Category: `engine`
 
 | Field                    | Description                                                                                                                   | Default                   |

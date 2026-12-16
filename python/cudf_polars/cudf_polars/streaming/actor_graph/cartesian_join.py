@@ -16,10 +16,6 @@ from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
     ir_context_for_node,
 )
-from cudf_polars.streaming.actor_graph.fallback import (
-    collective_error_scope,
-    warn_if_fallback,
-)
 from cudf_polars.streaming.actor_graph.nodes import default_node_multi
 from cudf_polars.streaming.actor_graph.repartition import concatenate_actor
 from cudf_polars.streaming.actor_graph.utils import (
@@ -58,6 +54,7 @@ async def cartesian_join_actor(
     collective_ids: tuple[int, ...],
     *,
     warning_message: str | None,
+    fallback_messages: set[str],
     target_partition_size: int,
     partitioning_callback: PartitioningCallback | None = None,
 ) -> None:
@@ -142,19 +139,6 @@ async def cartesian_join_actor(
             if build == 0
             else (input_channels[0], assembled)
         )
-        reservation_context = ir_context.maybe_reservation_context(
-            ReservationSite.ALLGATHER_REDUCE
-        )
-        evaluate = default_node_multi
-        if warning_message is not None:
-            # Sampling is complete, but build assembly may still be running.
-            evaluate = collective_error_scope(
-                context,
-                comm,
-                collective_ids[0],
-                "Cartesian join fallback evaluation",
-                reservation_context=reservation_context,
-            )(evaluate)
         async with shutdown_on_error(
             context,
             chs_aux=(*replay_channels, assembled),
@@ -173,7 +157,7 @@ async def cartesian_join_actor(
                     target_partition_size=target_partition_size,
                     repartition_events=repartition_events,
                 ),
-                evaluate(
+                default_node_multi(
                     context,
                     ir,
                     ir_context,
@@ -182,15 +166,8 @@ async def cartesian_join_actor(
                     partitioning_callback=partitioning_callback,
                 ),
             )
-        if warning_message is not None:
-            await warn_if_fallback(
-                context,
-                comm,
-                collective_ids[1],
-                warning_message,
-                ir.children[build] in repartition_events,
-                reservation_context=reservation_context,
-            )
+        if warning_message is not None and ir.children[build] in repartition_events:
+            fallback_messages.add(warning_message)
 
 
 @generate_ir_sub_network.register(ConditionalJoin)
@@ -224,6 +201,7 @@ def generate_cartesian_join_sub_network(
                 else None
             ),
             target_partition_size=executor.target_partition_size,
+            fallback_messages=rec.state["fallback_messages"],
             partitioning_callback=partitioning_callback,
         )
     ]

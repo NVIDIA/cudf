@@ -172,6 +172,7 @@ def generate_network(
     ir_context: IRExecutionContext,
     collective_id_map: dict[IR, list[int]],
     metadata_collector: list[ChannelMetadata] | None,
+    fallback_messages: set[str],
     quent_operator_map: dict[IR, uuid.UUID] | None = None,
     quent_query_worker_state: cudf_polars.quent._context.QuentQueryWorkerState
     | None = None,
@@ -201,6 +202,8 @@ def generate_network(
         The list to collect the final metadata.
         This list will be mutated when the network is executed.
         If None, metadata will not be collected.
+    fallback_messages
+        Lazy diagnostic messages to emit after the network completes.
     quent_operator_map
         Mapping from IR nodes to their Quent operators, or ``None`` when tracing
         is disabled.
@@ -228,6 +231,7 @@ def generate_network(
         "partition_info": partition_info,
         "fanout_nodes": fanout_nodes,
         "repartition_events": set(),
+        "fallback_messages": fallback_messages,
         "ir_context": ir_context,
         "max_concurrent_io_tasks": config_options.executor.max_concurrent_io_tasks,
         "stats": stats,

@@ -11,6 +11,7 @@ import os
 import socket
 import threading
 import uuid
+import warnings
 import weakref
 from typing import TYPE_CHECKING, Any, ClassVar, Self, TypeVar
 
@@ -639,6 +640,32 @@ def _find_memory_error(exc: BaseException) -> MemoryError | None:
     return None
 
 
+@contextlib.contextmanager
+def _collective_error_scope(
+    ctx: Context, comm: Communicator, messages: set[str]
+) -> Iterator[None]:
+    """Cross-rank error and diagnostic agreement. All ranks must participate."""
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = exc
+    outcomes = [(error is not None, sorted(messages))]
+    if comm.nranks > 1:
+        with reserve_op_id() as op_id:
+            outcomes = [
+                json.loads(data)
+                for data in all_gather_host_data(
+                    comm, ctx.br(), op_id, json.dumps(outcomes[0]).encode()
+                )
+            ]
+    if error is not None:
+        raise error
+    if any(failed for failed, _ in outcomes):
+        raise RuntimeError("Streaming execution failed on another rank")
+    messages.update(message for _, pending in outcomes for message in pending)
+
+
 def execute_ir_on_rank(
     ctx: Context,
     comm: Communicator,
@@ -692,6 +719,7 @@ def execute_ir_on_rank(
         Collected channel metadata.
     """
     metadata_collector: list[ChannelMetadata] = []
+    fallback_messages: set[str] = set()
 
     nodes, output = generate_network(
         ctx,
@@ -703,13 +731,21 @@ def execute_ir_on_rank(
         ir_context=ir_context,
         collective_id_map=collective_id_map,
         metadata_collector=metadata_collector,
+        fallback_messages=fallback_messages,
         quent_operator_map=quent_operator_map,
         quent_query_worker_state=quent_query_worker_state,
     )
 
     try:
-        run_actor_network(ctx, actors=nodes)
-    except (MemoryError, BaseExceptionGroup) as e:
+        with _collective_error_scope(ctx, comm, fallback_messages):
+            run_actor_network(ctx, actors=nodes)
+        if fallback_messages:
+            with _collective_error_scope(ctx, comm, set()):
+                if comm.rank == 0:
+                    for message in sorted(fallback_messages):
+                        warnings.warn(message, stacklevel=2)
+    except BaseException as e:
+        output.release()
         if (mem_error := _find_memory_error(e)) is not None:
             target_partition_size = config_options.executor.target_partition_size
             cpu_hint = (

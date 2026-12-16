@@ -21,6 +21,7 @@ from cudf_polars.dsl import expr
 from cudf_polars.dsl.ir import ConditionalJoin, HConcat, HStack, Projection, Select
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.engine.options import StreamingOptions
+from cudf_polars.streaming.actor_graph import repartition as repartition_actors
 from cudf_polars.streaming.actor_graph.core import evaluate_logical_plan
 from cudf_polars.streaming.base import StatsCollector
 from cudf_polars.streaming.fallback import Fallback
@@ -167,10 +168,10 @@ def test_lazy_fallback_single_chunk(spmd_engine_factory, duplicated):
 
 
 @pytest.mark.spmd
-@pytest.mark.parametrize("fail_evaluation", [False, True])
+@pytest.mark.parametrize("failure", ["warning", "evaluation", "assembly"])
 @pytest.mark.parametrize("operation", ["select", "conditional_join"])
 def test_lazy_fallback_error_on_all_ranks(
-    spmd_engine_factory, monkeypatch, fail_evaluation, operation
+    spmd_engine_factory, monkeypatch, failure, operation
 ):
     engine = spmd_engine_factory(
         StreamingOptions(
@@ -186,7 +187,16 @@ def test_lazy_fallback_error_on_all_ranks(
         else source.join_where(pl.LazyFrame({"b": range(4)}), pl.col("a") > pl.col("b"))
     )
     with monkeypatch.context() as patch, warnings.catch_warnings():
-        if fail_evaluation:
+        if failure == "assembly":
+            concatenate = repartition_actors.concat_batch
+
+            async def assemble(*args, **kwargs):
+                if engine.rank == 0:
+                    raise ValueError("fallback assembly failed")
+                return await concatenate(*args, **kwargs)
+
+            patch.setattr(repartition_actors, "concat_batch", assemble)
+        elif failure == "evaluation":
             operation_type = Select if operation == "select" else ConditionalJoin
             original = operation_type.do_evaluate
 
@@ -206,7 +216,9 @@ def test_lazy_fallback_error_on_all_ranks(
     assert_frame_equal(result, pl.DataFrame({"a": [engine.nranks]}))
     assert error is not None
     matcher = pytest.RaisesGroup(
-        pytest.RaisesExc(Exception, match="fill_null|ConditionalJoin|fallback"),
+        pytest.RaisesExc(
+            Exception, match="fill_null|ConditionalJoin|fallback|another rank"
+        ),
         flatten_subgroups=True,
         allow_unwrapped=True,
     )

@@ -33,10 +33,6 @@ from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
     ir_context_for_node,
 )
-from cudf_polars.streaming.actor_graph.fallback import (
-    collective_error_scope,
-    warn_if_fallback,
-)
 from cudf_polars.streaming.actor_graph.nodes import define_actor, shutdown_on_error
 from cudf_polars.streaming.actor_graph.scan_ordering import (
     parquet_metadata_ordering,
@@ -930,6 +926,7 @@ async def callback_sink_actor(
     collective_id: int,
     parallel: bool,  # noqa: FBT001
     warning_message: str | None,
+    fallback_messages: set[str],
 ) -> None:
     """Invoke a callback on input batches and emit an empty result."""
     async with shutdown_on_error(
@@ -980,6 +977,8 @@ async def callback_sink_actor(
                 chunk = TableChunk.from_message(msg, br=context.br())
                 if consumer is not None:
                     await consumer.consume(chunk)
+                    if exchange is None and consumer.error is not None:
+                        raise consumer.error
                 else:
                     chunk, extra = await make_table_chunks_available_or_wait(
                         context,
@@ -1002,40 +1001,18 @@ async def callback_sink_actor(
                                 )
                                 await consumer.consume(chunk)
 
-        async with (
-            collective_error_scope(
-                context,
-                comm,
-                collective_id,
-                "Callback finalization",
-                reservation_context=ir_context.maybe_reservation_context(
-                    ReservationSite.ALLGATHER_REDUCE
-                ),
-            )
-            if comm.nranks > 1 and not parallel
-            else nullcontext()
-        ):
-            if consumer is not None:
-                await consumer.finish()
+        if consumer is not None:
+            await consumer.finish()
 
-            empty_chunk = empty_table_chunk(ir, context, ir_context.get_cuda_stream())
-            await ch_out.send(
-                context,
-                Message(0, empty_chunk),
-                reservation_context=ir_context.channel_reservation_context(),
-            )
-            await ch_out.drain(context)
-        if warning_message is not None:
-            await warn_if_fallback(
-                context,
-                comm,
-                collective_id,
-                warning_message,
-                not metadata.duplicated,
-                reservation_context=ir_context.maybe_reservation_context(
-                    ReservationSite.ALLGATHER_REDUCE
-                ),
-            )
+        empty_chunk = empty_table_chunk(ir, context, ir_context.get_cuda_stream())
+        await ch_out.send(
+            context,
+            Message(0, empty_chunk),
+            reservation_context=ir_context.channel_reservation_context(),
+        )
+        await ch_out.drain(context)
+        if warning_message is not None and not metadata.duplicated:
+            fallback_messages.add(warning_message)
 
 
 @generate_ir_sub_network.register(CallbackSink)
@@ -1067,6 +1044,7 @@ def _(
             rec.state["collective_id_map"][ir][0],
             parallel,
             warning_message,
+            rec.state["fallback_messages"],
         )
     ]
     return nodes, channels

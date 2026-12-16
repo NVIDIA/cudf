@@ -1557,6 +1557,12 @@ class GroupBy(Serializable, Reducible, Scannable):
             # the output, regardless of ``as_index``.
             return self._mimic_pandas_order(result)
 
+        if has_empty_bins and self._selection is not None:
+            labels = self.grouping.bin_labels
+            result = result._align_to_index(
+                labels, how="right", sort=False, allow_non_unique=True
+            )
+            result.index = labels.copy(deep=False)
         return result
 
     def _reduce_numeric_only(self, op: str):
@@ -3958,8 +3964,14 @@ class DataFrameGroupBy(GroupBy, GetAttrGetItemMixin):
         return self[columns].agg(op)
 
     def __getitem__(self, key):
+        from cudf.core.resample import _ResampleGrouping
+
+        # A column selection is a GroupBy, but its bin labels still include
+        # empty groups not represented among the observed keys.
         new = self.obj[key].groupby(
-            by=self.grouping.keys,
+            by=self.grouping
+            if isinstance(self.grouping, _ResampleGrouping)
+            else self.grouping.keys,
             dropna=self._dropna,
             sort=self._sort,
             group_keys=self._group_keys,

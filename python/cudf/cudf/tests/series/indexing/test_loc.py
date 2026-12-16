@@ -533,3 +533,28 @@ def test_loc_date_string_uses_local_resolution(tz, start, periods, freq, key):
         assert result.index.freq == expected.index.freq
     with pytest.raises(KeyError):
         actual.loc["2025-01-01"]
+
+
+@pytest.mark.parametrize(
+    "key", ["20240101", "2024-01-01", "2024/01/01", "2024-01-01 00:00:00"]
+)
+def test_loc_day_spelling(key):
+    source = pd.Series(
+        range(2), index=pd.date_range("2024", periods=2, freq="h")
+    )
+    assert_eq(cudf.from_pandas(source).loc[key], source.loc[key])
+
+
+@pytest.mark.parametrize("series", [False, True])
+@pytest.mark.parametrize("stride", [1, 2])
+def test_loc_datetime_frequency_from_labels(series, stride):
+    source = pd.Series(
+        range(6), index=pd.date_range("2024", periods=6, freq="h")
+    )
+    if not series:
+        source = source.to_frame()
+    actual = cudf.from_pandas(source)
+    labels = source.index[::stride]
+    for key in (labels, list(labels), []):
+        assert actual.loc[key].index.freq == source.loc[key].index.freq
+    assert actual.index.freq == source.index.freq

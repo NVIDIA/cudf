@@ -321,24 +321,13 @@ def _groupby_fast_rejection(*args, **kwargs):
     return None
 
 
-def _slow_to_fast_dataframe(slow):
-    # An implicit conversion can lose the original frequency during alignment.
-    if (
-        isinstance(slow.index, pd.DatetimeIndex)
-        and slow.index.freq is not None
-    ):
-        raise NotImplementedError("Preserve frequency on pandas-backed frames")
-    return cudf.DataFrame(slow)
-
-
 DataFrame = make_final_proxy_type(
     "DataFrame",
     cudf.DataFrame,
     pd.DataFrame,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=_slow_to_fast_dataframe,
+    slow_to_fast=cudf.from_pandas,
     additional_attributes={
-        "as_gpu_object": as_gpu_object,
         "groupby": _FastSlowAttribute(
             "groupby", fast_rejection=_groupby_fast_rejection
         ),

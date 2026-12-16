@@ -517,3 +517,47 @@ def test_stride_datetime_index_frequency(periods, step, frame):
     assert got.index.to_arrow().to_pylist() == result.index.tolist()
     assert got.index.freq == result.index.freq
     assert original.index.freq == expected.index.freq
+
+
+@pytest.mark.parametrize("series", [True, False])
+@pytest.mark.parametrize("freq", ["h", "ME"])
+@pytest.mark.parametrize(
+    "key",
+    [
+        [0, 2, 4],
+        [4, 2, 0],
+        [-1, -3, -5],
+        [0, 1, 3],
+        [1, 1],
+        [],
+        [1],
+        [False, True, True, True, True],
+        [True, False, True, False, True],
+        [False, True, False, True, True],
+    ],
+)
+def test_datetime_frequency_after_positional_selection(series, freq, key):
+    source = pd.Series(
+        range(5), index=pd.date_range("2024", periods=5, freq=freq)
+    )
+    if not series:
+        source = source.to_frame()
+    actual = cudf.from_pandas(source)
+    result = actual.iloc[key]
+    expected = source.iloc[key]
+    assert_eq(result, expected)
+    assert result.index.freq == expected.index.freq
+    if key and isinstance(key[0], bool):
+        assert actual.loc[key].index.freq == source.loc[key].index.freq
+        assert actual[key].index.freq == source[key].index.freq
+
+
+@pytest.mark.parametrize("series", [False, True])
+def test_datetime_frequency_after_sort_index(series):
+    source = pd.Series(
+        range(5), index=pd.date_range("2024", periods=5, freq="h")
+    )
+    if not series:
+        source = source.to_frame()
+    actual = cudf.from_pandas(source).sort_index(ascending=False)
+    assert actual.index.freq == source.sort_index(ascending=False).index.freq

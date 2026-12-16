@@ -12,6 +12,7 @@ import pandas as pd
 import pylibcudf as plc
 
 import cudf
+from cudf.api.extensions import no_default
 from cudf.api.types import (
     _is_scalar_or_zero_d_array,
     is_integer,
@@ -45,6 +46,17 @@ class MapIndexer:
     """An indexer for a gather map."""
 
     key: GatherMap
+    label_freq: Any = no_default
+
+    def gather(self, frame):
+        result = frame._gather(self.key, keep_index=True)
+        if self.label_freq is not no_default and isinstance(
+            result.index, cudf.DatetimeIndex
+        ):
+            # A label list carries its own frequency, independent of
+            # whether the corresponding source positions are regular.
+            result.index._freq = self.label_freq
+        return result
 
 
 @dataclass
@@ -678,26 +690,23 @@ def parse_single_row_loc_key(
         If labels cannot be coerced to index dtype
     """
     n = len(index)
-    if (
-        isinstance(key, str)
-        and len(key) == 10
-        and key[4] == key[7] == "-"
-        and isinstance(index, cudf.DatetimeIndex)
-        and n
-    ):
-        # A date string selects the entire local day only if the values
-        # have sub-day resolution. Even a one-hour grid can contain just
-        # one midnight, and a daily grid can start at noon.
+    if isinstance(key, str) and isinstance(index, cudf.DatetimeIndex) and n:
+        # Parse the resolution independently of spelling (e.g. 20240101
+        # and 2024-01-01). A day or hour can denote a whole interval.
+        try:
+            resolution = getattr(pd.Period(key), "freqstr", None)
+        except ValueError:
+            resolution = None
+    else:
+        resolution = None
+    if isinstance(index, cudf.DatetimeIndex) and resolution in ("D", "h"):
         unit = index.unit
         local = index.tz_localize(None) if index.tz is not None else index
-        ticks_per_day = (
-            pd.Timedelta(days=1).value // unit_to_nanoseconds_conversion[unit]
-        )
-        if (
-            local._column.astype(np.dtype(np.int64)) % ticks_per_day != 0
-        ).any():
+        span = pd.Timedelta(1, resolution)
+        ticks = span.value // unit_to_nanoseconds_conversion[unit]
+        if (local._column.astype(np.dtype(np.int64)) % ticks != 0).any():
             start = pd.Timestamp(key)
-            stop = start + pd.Timedelta(days=1) - pd.Timedelta(1, unit)
+            stop = start + span - pd.Timedelta(1, unit)
             # The repeated hour at a DST transition can move local times
             # backwards even though the local dates are still ordered.
             if (
@@ -705,7 +714,7 @@ def parse_single_row_loc_key(
                 and not local.is_monotonic_increasing
                 and index.is_monotonic_increasing
             ):
-                local = local.floor("D")
+                local = local.floor(resolution)
             increasing = local.is_monotonic_increasing
             if not increasing:
                 if not local.is_monotonic_decreasing:
@@ -724,6 +733,11 @@ def parse_single_row_loc_key(
     if isinstance(key, slice):
         return find_label_range_or_mask(key, index)
     else:
+        label_freq = (
+            key.freq
+            if isinstance(key, (pd.DatetimeIndex, cudf.DatetimeIndex))
+            else None
+        )
         is_scalar = _is_scalar_or_zero_d_array(key)
         if is_scalar and isinstance(key, np.ndarray):
             key = as_column(key.item())
@@ -753,6 +767,11 @@ def parse_single_row_loc_key(
             # TODO: is this right?
             key = key._get_decategorized_column()
         if len(key) == 0:
+            if isinstance(index, cudf.DatetimeIndex):
+                return MapIndexer(
+                    GatherMap(np.empty(0, dtype=np.int32), n, nullify=False),
+                    label_freq,
+                )
             return EmptyIndexer()
         else:
             # TODO: promote to Index objects, so this can handle
@@ -780,7 +799,7 @@ def parse_single_row_loc_key(
             if is_scalar and len(gather_map.column) == 1:
                 return ScalarIndexer(gather_map)
             else:
-                return MapIndexer(gather_map)
+                return MapIndexer(gather_map, label_freq)
 
 
 def parse_row_loc_indexer(key: Any, index: Index) -> IndexingSpec:

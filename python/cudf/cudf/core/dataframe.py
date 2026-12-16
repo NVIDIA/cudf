@@ -1625,7 +1625,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         else:
             frame = self
         if isinstance(spec, indexing_utils.MapIndexer):
-            return frame._gather(spec.key, keep_index=True)
+            return spec.gather(frame)
         elif isinstance(spec, indexing_utils.MaskIndexer):
             return frame._apply_boolean_mask(spec.key, keep_index=True)
         elif isinstance(spec, indexing_utils.SliceIndexer):
@@ -2640,6 +2640,26 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 )
             new_lhs, new_rhs = _align_indices(self, other)
             index = new_lhs.index
+            if (
+                isinstance(index, DatetimeIndex)
+                and isinstance(other.index, DatetimeIndex)
+                and index.tz is not None
+                and other.index.tz is not None
+                and index.tz != other.index.tz
+            ):
+                # Equal instants in different timezones still need a UTC axis.
+                with index._column.access(mode="read", scope="internal"):
+                    utc = ColumnBase.create(
+                        index._column.plc_column,
+                        pd.DatetimeTZDtype(index.unit, "UTC"),
+                    )
+                index = DatetimeIndex._from_column(
+                    utc,
+                    name=index.name,
+                    freq=index.freq
+                    if isinstance(index.freq, pd.offsets.Tick)
+                    else None,
+                )
             lhs, rhs = new_lhs._data, new_rhs._data
             fill_requires_key = True
             # For DataFrame-DataFrame ops, always default to operating against
@@ -9665,6 +9685,28 @@ def _align_indices(lhs, rhs):
             suffixes=("_x", "_y"),
         )
         df = df.sort_index()
+        # A union of overlapping or adjacent ranges keeps their common offset.
+        if (
+            isinstance(df.index, DatetimeIndex)
+            and isinstance(lhs.index, DatetimeIndex)
+            and isinstance(rhs.index, DatetimeIndex)
+            and lhs.index.freq is not None
+            and lhs.index.freq == rhs.index.freq
+            and lhs.index.freq.n > 0
+            and lhs.index.tz == rhs.index.tz
+        ):
+            if not len(lhs) or not len(rhs) or len(df) < len(lhs) + len(rhs):
+                df.index._freq = lhs.index.freq
+            else:
+                # Compare only the boundary labels, respecting calendar offsets.
+                left, right = sorted(
+                    (lhs.index, rhs.index), key=lambda axis: axis[0]
+                )
+                if (
+                    pd.date_range(left[-1], periods=2, freq=left.freq)[-1]
+                    == right[0]
+                ):
+                    df.index._freq = left.freq
         lhs_out = DataFrame(index=df.index)
         rhs_out = DataFrame(index=df.index)
         common = set(lhs._column_names) & set(rhs._column_names)

@@ -112,3 +112,37 @@ def test_series_reduction_honors_transfer_block(monkeypatch):
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     with pytest.raises(FallbackError, match="transfer is blocked"):
         proxy.sum()
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+def test_daily_frame_reductions_and_alignment_stay_on_gpu(monkeypatch, axis):
+    index = pd.date_range("2024", periods=4, freq="D")
+    source = pd.DataFrame({"v": range(4)}, index=index)
+    frame = xpd.DataFrame._fsproxy_wrap(source, None)
+    other = xpd.DataFrame._fsproxy_wrap(source.iloc[:2], None)
+    with monkeypatch.context() as patch:
+        patch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        result = frame.sum(axis=axis)
+        assert frame._fsproxy_state is _State.FAST
+        assert frame._fsproxy_wrapped.index.freq == index.freq
+        aligned = frame + other
+        assert aligned._fsproxy_wrapped.index.freq == index.freq
+    assert_eq(result._fsproxy_slow, source.sum(axis=axis))
+    assert_eq(aligned._fsproxy_slow, source + source.iloc[:2])
+
+
+@pytest.mark.parametrize("start", [2, 3, 4])
+def test_monthly_frame_alignment_frequency(monkeypatch, start):
+    source = pd.DataFrame(
+        {"v": range(6)}, index=pd.date_range("2024", periods=6, freq="ME")
+    )
+    left, right = source.iloc[:3], source.iloc[start:]
+    with monkeypatch.context() as patch:
+        patch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        aligned = xpd.DataFrame._fsproxy_wrap(
+            right, None
+        ) + xpd.DataFrame._fsproxy_wrap(left, None)
+        assert aligned._fsproxy_state is _State.FAST
+    expected = right + left
+    assert aligned._fsproxy_wrapped.index.freq == expected.index.freq
+    assert_eq(aligned._fsproxy_slow, expected)

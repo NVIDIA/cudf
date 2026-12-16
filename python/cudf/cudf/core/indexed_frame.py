@@ -3164,7 +3164,7 @@ class IndexedFrame(Frame):
             if keep_index
             else self._columns
         )
-        return self._from_columns_like_self(
+        result = self._from_columns_like_self(
             [
                 ColumnBase.create(col, orig_col.dtype)
                 for col, orig_col in zip(
@@ -3180,6 +3180,32 @@ class IndexedFrame(Frame):
             self._column_names,
             index_names,
         )
+
+        if (
+            keep_index
+            and not gather_map.nullify
+            and isinstance(self.index, cudf.DatetimeIndex)
+            and self.index.freq is not None
+        ):
+            positions = gather_map.column.astype(SIZE_TYPE_DTYPE)
+            if len(positions) > 1:
+                # Normalize negative indices before comparing strides.
+                positions = positions % len(self)
+            result.index._freq = self._selection_frequency(positions)
+        return result
+
+    def _selection_frequency(self, positions, *, contiguous_only=False):
+        # Use source positions, not timestamp differences. Calendar offsets
+        # can span unequal numbers of hours or days.
+        if len(positions) < 2:
+            return self.index.freq
+        steps = positions.slice(1, len(positions)) - positions.slice(
+            0, len(positions) - 1
+        )
+        lo, hi = steps.minmax()
+        if lo == hi and lo != 0 and (not contiguous_only or lo == 1):
+            return self.index.freq * int(lo)
+        return None
 
     def _slice(self, arg: slice, keep_index: bool = True) -> Self:
         """Slice a frame.
@@ -3555,6 +3581,8 @@ class IndexedFrame(Frame):
         )
         result._data.label_dtype = self._data.label_dtype
         result._data.rangeindex = self._data.rangeindex
+        if keep_index and isinstance(self.index, cudf.DatetimeIndex):
+            result.index._freq = self.index.freq
         return result
 
     def _split(self, splits: list[int], keep_index: bool = True) -> list[Self]:
@@ -3922,6 +3950,13 @@ class IndexedFrame(Frame):
             ),
             keep_index=not ignore_index,
         )
+        if (
+            self.ndim == 1
+            and isinstance(out.index, cudf.DatetimeIndex)
+            and out.index.freq != self.index.freq
+        ):
+            # Series.sort_values indexes with a label array, unlike sort_index.
+            out.index._freq = None
         return out
 
     def _n_largest_or_smallest(
@@ -4767,6 +4802,12 @@ class IndexedFrame(Frame):
         original_dtypes = [col.dtype for col in columns]
         keys = self._positions_from_column_names(subset)
 
+        track_positions = (
+            isinstance(self.index, cudf.DatetimeIndex)
+            and self.index.freq is not None
+        )
+        if track_positions:
+            columns.append(ColumnBase.from_range(range(len(self))))
         result_columns = self._drop_nulls_columns(
             columns,
             keys=keys,
@@ -4777,7 +4818,9 @@ class IndexedFrame(Frame):
             # No labels changed. Reuse the original index metadata, including
             # any frequency that cannot be inferred from the selected rows.
             return self._propagate_metadata(self.copy(deep=False))
-        return self._from_columns_like_self(
+        if track_positions:
+            result_columns, positions = result_columns[:-1], result_columns[-1]
+        result = self._from_columns_like_self(
             [
                 ColumnBase.create(col, dtype)
                 for col, dtype in zip(
@@ -4787,6 +4830,13 @@ class IndexedFrame(Frame):
             self._column_names,
             self.index.names,
         )
+
+        if track_positions:
+            result.index._freq = self._selection_frequency(
+                ColumnBase.create(positions, np.dtype("int64")),
+                contiguous_only=isinstance(self, cudf.Series),
+            )
+        return result
 
     def _apply_boolean_mask(self, boolean_mask: BooleanMask, keep_index=True):
         """Apply boolean mask to each row of `self`.
@@ -4806,6 +4856,13 @@ class IndexedFrame(Frame):
             else list(self._columns)
         )
         original_dtypes = [col.dtype for col in columns]
+        track_positions = (
+            keep_index
+            and isinstance(self.index, cudf.DatetimeIndex)
+            and self.index.freq is not None
+        )
+        if track_positions:
+            columns.append(ColumnBase.from_range(range(len(self))))
         mask = boolean_mask.column
         with access_columns(*columns, mask, mode="read", scope="internal") as (
             *cols,
@@ -4821,15 +4878,25 @@ class IndexedFrame(Frame):
                 and plc_table.num_rows() == len(self)
             ):
                 return self._propagate_metadata(self.copy(deep=False))
+            result_columns = plc_table.columns()
+            if track_positions:
+                result_columns, positions = (
+                    result_columns[:-1],
+                    result_columns[-1],
+                )
             result = self._from_columns_like_self(
                 [
                     ColumnBase.create(col, dtype)
                     for col, dtype in zip(
-                        plc_table.columns(), original_dtypes, strict=True
+                        result_columns, original_dtypes, strict=True
                     )
                 ],
                 column_names=self._column_names,
                 index_names=self.index.names if keep_index else None,
+            )
+        if track_positions:
+            result.index._freq = self._selection_frequency(
+                ColumnBase.create(positions, np.dtype("int64"))
             )
         if (
             keep_index
@@ -4889,25 +4956,7 @@ class IndexedFrame(Frame):
         if self._get_axis_from_axis_arg(axis) != 0:
             raise NotImplementedError("Only axis=0 is supported.")
 
-        gather_map = GatherMap(indices, len(self), nullify=False)
-        result = self._gather(gather_map)
-        if (
-            isinstance(self.index, cudf.DatetimeIndex)
-            and self.index.freq is not None
-        ):
-            if len(result) < 2:
-                result.index._freq = self.index.freq
-            else:
-                positions = gather_map.column.astype(SIZE_TYPE_DTYPE) % len(
-                    self
-                )
-                steps = positions.slice(1, len(positions)) - positions.slice(
-                    0, len(positions) - 1
-                )
-                lo, hi = steps.minmax()
-                if lo == hi and lo != 0:
-                    result.index._freq = self.index.freq * int(lo)
-        return result
+        return self._gather(GatherMap(indices, len(self), nullify=False))
 
     def _reset_index(
         self,

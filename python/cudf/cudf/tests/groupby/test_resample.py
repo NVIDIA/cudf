@@ -320,3 +320,24 @@ def test_resample_size_matches_pandas_with_empty_buckets():
         check_dtype=False,
         check_index_type=False,
     )
+
+
+@pytest.mark.parametrize("method", ["ffill", "bfill"])
+def test_resample_preserves_existing_nulls(method):
+    index = pd.date_range("2024-01-01", periods=3, freq="2h")
+    source = pd.DataFrame({"v": [1.0, None, 3.0]}, index=index)
+    frame = cudf.from_pandas(source)
+    assert_eq(
+        getattr(frame.resample("h"), method)(),
+        getattr(source.resample("h"), method)(),
+    )
+
+
+def test_select_before_resample_aggregation_keeps_empty_bins():
+    source = pd.DataFrame(
+        {"v": [1.0, 3.0]}, index=pd.date_range("2024", periods=2, freq="2h")
+    )
+    frame = cudf.from_pandas(source)
+    result = frame.resample("h")["v"].mean()
+    assert_eq(result, source.resample("h")["v"].mean())
+    assert result.index.freq == pd.offsets.Hour()

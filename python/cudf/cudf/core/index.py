@@ -3724,12 +3724,25 @@ class DatetimeIndex(Index):
                 "Value based partial slicing on non-monotonic DatetimeIndexes "
                 "with non-existing keys is not allowed."
             )
-        new_slice = slice(
-            pd.to_datetime(loc.start) if loc.start is not None else None,
-            pd.to_datetime(loc.stop) if loc.stop is not None else None,
-            loc.step,
-        )
-        return super().find_label_range(new_slice)
+        start = pd.to_datetime(loc.start) if loc.start is not None else None
+        stop = pd.to_datetime(loc.stop) if loc.stop is not None else None
+        # Date strings include the whole boundary day, even when the
+        # source grid is offset from midnight.
+        if isinstance(loc.start, str) or isinstance(loc.stop, str):
+            end = (
+                loc.step is None or loc.step > 0
+            ) == self.is_monotonic_increasing
+            bound = loc.stop if end else loc.start
+            if (
+                isinstance(bound, str)
+                and getattr(pd.Period(bound), "freqstr", None) == "D"
+            ):
+                delta = pd.Timedelta(days=1) - pd.Timedelta(1, self.unit)
+                if end:
+                    stop += delta
+                else:
+                    start += delta
+        return super().find_label_range(slice(start, stop, loc.step))
 
     @_performance_tracking
     def copy(self, name=None, deep=False):
@@ -3950,23 +3963,6 @@ class DatetimeIndex(Index):
         else:
             return None
         return None
-
-    def _get_slice_frequency(self, slc=None):
-        if self._freq is None:
-            # match pandas: slicing an index without a cached freq
-            # produces a result with freq=None
-            return None
-        if slc.step in (1, None):
-            # no change in freq
-            return self._freq
-        if slc == slice(None, None, None):
-            return self._freq
-        else:
-            if slc:
-                # fastpath: dont introspect
-                return slc.step * self._freq
-            else:
-                return self.inferred_freq
 
     def _validate_freq_against_data(self, freq) -> None:
         if freq is None:

@@ -192,10 +192,13 @@ def test_dropna_dataframe_np_nan(data, axis):
 
 
 @pytest.mark.parametrize("series", [False, True])
-@pytest.mark.parametrize("missing", [False, True])
-def test_dropna_datetime_frequency(series, missing):
+@pytest.mark.parametrize(
+    "values",
+    [[1, 2, 3, 4], [None, 2, 3, 4], [1, None, 3, 4], [1, None, 3, None]],
+)
+def test_dropna_datetime_frequency(series, values):
     source = pd.DataFrame(
-        {"v": [1, None if missing else 2, 3, 4]},
+        {"v": values},
         index=pd.date_range("2024-01-01", periods=4, freq="h"),
     )
     if series:

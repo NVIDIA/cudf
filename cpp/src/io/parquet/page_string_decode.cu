@@ -447,8 +447,10 @@ __device__ cuda::std::pair<size_t, size_t> totalDeltaByteArraySize(uint8_t const
   // every `db->` access, so the suffix warp reads prefix state (and vice versa) while the other
   // warp writes it, which compute-sanitizer racecheck reports as a cross-warp hazard.
   auto const traverse = [&](delta_binary_decoder& db) {
-    // initialize with first value (which is stored in last_value)
-    if (lane_id == 0 && start_value == 0) { total_bytes = db.last_value; }
+    // initialize with first value (stored in last_value), only if the page has values in range
+    if (lane_id == 0 && start_value == 0 && start_value < end_value) {
+      total_bytes = db.last_value;
+    }
 
     uleb128_t lane_sum = 0;
     // The decode kernel copies every string before start_value into the temp buffer. The stream

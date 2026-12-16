@@ -3443,6 +3443,7 @@ def as_column(
             not isinstance(arbitrary, pa.Array)
             or len(arbitrary) > 64
             or not pa.types.is_floating(arbitrary.type)
+            or not arbitrary.is_cpu
             or pc.any(pc.is_nan(arbitrary)).as_py()
         ):
             column = column.nans_to_nulls()

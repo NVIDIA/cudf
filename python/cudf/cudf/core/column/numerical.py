@@ -12,6 +12,7 @@ import pandas as pd
 import pyarrow as pa
 
 import pylibcudf as plc
+import rmm
 
 import cudf
 from cudf.api.types import is_scalar
@@ -150,6 +151,37 @@ class NumericalColumn(NumericalBaseColumn):
             )
         else:
             return self.copy()
+
+    def to_pandas(
+        self, *, nullable: bool = False, arrow_type: bool = False
+    ) -> pd.Index:
+        dtype = self.dtype
+        if (
+            not nullable
+            and not arrow_type
+            and isinstance(dtype, np.dtype)
+            and dtype.kind in "iuf"
+            and not self.nullable
+        ):
+            # A column with no mask can use NumPy storage directly.
+            values = np.empty(len(self), dtype=dtype)
+            if values.size:
+                data = self.data
+                assert data is not None
+                stream = plc.utils._get_stream(None)
+                # Keep the pointer internal so this read does not expose the buffer
+                # to CuPy or alter its copy-on-write and spilling behavior.
+                with data.access(mode="read", scope="internal"):
+                    rmm.pylibrmm.device_buffer.copy_ptr_to_host(
+                        data.ptr + self.offset * dtype.itemsize,
+                        values.view(np.uint8),
+                        stream=stream,
+                    )
+                    # RMM waits for the copy on the default stream only.
+                    if not stream.is_default():
+                        stream.synchronize()
+            return pd.Index(values, dtype=dtype, copy=False)
+        return super().to_pandas(nullable=nullable, arrow_type=arrow_type)
 
     @property
     def values(self) -> cp.ndarray:

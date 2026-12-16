@@ -10,6 +10,7 @@ import os
 import pickle
 
 import pandas as pd
+import pyarrow as pa
 
 # cuGraph third party integration test, test_cugraph_from_pandas_adjacency,
 # fails without this pyarrow.dataset import
@@ -174,10 +175,30 @@ Timestamp = make_final_proxy_type(
     },
 )
 
+
+def _datetime_properties_tz_localize(self, *args, **kwargs):
+    def localize(accessor, *args, **kwargs):
+        return accessor.tz_localize(*args, **kwargs)
+
+    def fast(accessor, *args, **kwargs):
+        try:
+            return localize(accessor, *args, **kwargs)
+        except pa.ArrowInvalid as error:
+            # This is the Arrow diagnostic for the offending timestamp.
+            # Returning it avoids transferring and retrying the entire Series.
+            return (str(error),)
+
+    result = _FunctionProxy(fast, localize)(self, *args, **kwargs)
+    if isinstance(result, tuple):
+        raise pa.ArrowInvalid(result[0])
+    return result
+
+
 DatetimeProperties = make_intermediate_proxy_type(
     "DatetimeProperties",
     cudf.core.series.DatetimeProperties,
     pd.core.indexes.accessors.DatetimeProperties,
+    additional_attributes={"tz_localize": _datetime_properties_tz_localize},
 )
 
 TimedeltaProperties = make_intermediate_proxy_type(
@@ -190,6 +211,7 @@ CombinedDatetimelikeProperties = make_intermediate_proxy_type(
     "CombinedDatetimelikeProperties",
     cudf.core.series.DatetimeProperties,
     pd.core.indexes.accessors.CombinedDatetimelikeProperties,
+    additional_attributes={"tz_localize": _datetime_properties_tz_localize},
 )
 
 StringMethods = make_intermediate_proxy_type(

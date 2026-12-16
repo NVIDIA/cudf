@@ -116,8 +116,11 @@ def _get_tz_data(zone_name: str) -> tuple[ColumnBase, ColumnBase]:
 
 
 @functools.lru_cache(maxsize=20)
-def _get_arrow_tz_data(zone_name: str) -> tuple[ColumnBase, ColumnBase]:
+def _get_localization_tz_data(zone_name: str) -> tuple[ColumnBase, ColumnBase]:
     """Use the same chronological transitions for gap detection and shifting."""
+    # Validate the IANA key before handing it to the TZif reader. Arrow
+    # timestamp metadata alone does not validate its timezone string.
+    zone = zoneinfo.ZoneInfo(zone_name)
     times, offsets = _get_tz_data(zone_name)
     if len(times) == 1:
         return times, offsets
@@ -137,7 +140,6 @@ def _get_arrow_tz_data(zone_name: str) -> tuple[ColumnBase, ColumnBase]:
 
     # Row zero duplicates a standard offset. Recover the actual offset
     # before the first transition, which can itself introduce a gap.
-    zone = zoneinfo.ZoneInfo(zone_name)
     initial = datetime.datetime.min.replace(tzinfo=zone).utcoffset()
     assert initial is not None
     return (
@@ -990,17 +992,10 @@ class DatetimeColumn(TemporalBaseColumn):
         transitions occur in the time zone database for the given timezone.
         If no transitions occur, the tuple `(False, False)` is returned.
         """
-        if isinstance(self.dtype, pd.ArrowDtype):
-            transition_times, offsets = _get_arrow_tz_data(zone_name)
-            # Search at transition resolution. Future table entries can
-            # overflow when converted to nanoseconds.
-            wall = self.cast(np.dtype("datetime64[s]"))
-        else:
-            transition_times, offsets = _get_tz_data(zone_name)
-            offsets = offsets.astype(
-                np.dtype(f"timedelta64[{self.time_unit}]")
-            )
-            wall = self
+        transition_times, offsets = _get_localization_tz_data(zone_name)
+        # Search at transition resolution. Future table entries can
+        # overflow when converted to nanoseconds.
+        wall = self.cast(np.dtype("datetime64[s]"))
 
         if len(offsets) == 1:  # no transitions
             return False, False
@@ -1070,7 +1065,7 @@ class DatetimeColumn(TemporalBaseColumn):
 
         # Every time in a spring-forward gap maps to the transition instant
         # (forward) or the last representable tick before it (backward).
-        times, offsets = _get_arrow_tz_data(zone)
+        times, offsets = _get_localization_tz_data(zone)
         missing = self.apply_retention_mask(nonexistent)
         seconds = missing.cast(np.dtype("datetime64[s]"))
         ends = times + offsets
@@ -1091,10 +1086,16 @@ class DatetimeColumn(TemporalBaseColumn):
             "NaT", "raise", "shift_forward", "shift_backward"
         ] = "NaT",
     ) -> DatetimeColumn | DatetimeTZColumn:
-        if tz is None:
-            return self.copy()
         is_arrow = isinstance(self.dtype, pd.ArrowDtype)
         arrow_raise = is_arrow and ambiguous == "raise"
+        if arrow_raise and nonexistent not in {
+            "raise",
+            "shift_backward",
+            "shift_forward",
+        }:
+            raise NotImplementedError(f"{nonexistent=} is not supported")
+        if tz is None:
+            return self.copy()
         if not arrow_raise:
             _check_ambiguous_and_nonexistent(ambiguous, nonexistent)
         if is_arrow:
@@ -1120,16 +1121,9 @@ class DatetimeColumn(TemporalBaseColumn):
                 ),
             )
 
-        if is_arrow:
-            transition_times, offsets = _get_arrow_tz_data(tzname)
-            transition_times_local = transition_times + offsets
-            wall = localized.cast(np.dtype("datetime64[s]"))
-        else:
-            transition_times, offsets = _get_tz_data(tzname)
-            transition_times_local = (transition_times + offsets).cast(
-                localized.dtype
-            )
-            wall = localized
+        transition_times, offsets = _get_localization_tz_data(tzname)
+        transition_times_local = transition_times + offsets
+        wall = localized.cast(np.dtype("datetime64[s]"))
         indices = transition_times_local.searchsorted(wall, side="right") - 1
         offsets_to_utc = offsets.take(indices, nullify=True)
         gmt_data = localized - offsets_to_utc

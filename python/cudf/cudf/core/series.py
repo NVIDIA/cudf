@@ -5228,7 +5228,6 @@ class DatetimeProperties(BaseDatelikeProperties):
             )
         )
 
-    @copy_docstring(DatetimeIndex.tz_localize)
     def tz_localize(
         self,
         tz: str | None,
@@ -5236,6 +5235,26 @@ class DatetimeProperties(BaseDatelikeProperties):
         nonexistent: Literal["raise", "NaT", "shift_forward", "shift_backward"]
         | NoDefault = no_default,
     ) -> Series:
+        """
+        Localize the timestamps in a Series to a time zone.
+
+        Parameters
+        ----------
+        tz : str or None
+            Time zone to apply, or None to remove the time zone.
+        ambiguous : str, optional
+            For Arrow timestamps, only "raise" is supported. Other
+            timestamps use "NaT" for repeated local times.
+        nonexistent : str, optional
+            Arrow timestamps default to "raise" and also support
+            "shift_forward" and "shift_backward". Other timestamps
+            use "NaT" for skipped local times.
+
+        Returns
+        -------
+        Series
+            The localized timestamps with the original index.
+        """
         arrow_timestamp = isinstance(
             self.series.dtype, pd.ArrowDtype
         ) and pa.types.is_timestamp(self.series.dtype.pyarrow_dtype)

@@ -1581,6 +1581,33 @@ def test_csv_writer_buffer():
     assert_eq(result, gdf)
 
 
+@pytest.mark.parametrize("label", ['a"b', '"a', '"a"'])
+def test_csv_writer_unquoted_header_literal_quotes(label):
+    pdf = pd.DataFrame({label: [1]})
+    kwargs = {"index": False, "quoting": csv.QUOTE_NONE}
+    expected = pdf.to_csv(**kwargs)
+    assert cudf.from_pandas(pdf).to_csv(**kwargs) == expected
+
+
+def test_csv_writer_captures_columns_before_remote_open(tmp_path, monkeypatch):
+    import fsspec
+
+    frame = cudf.DataFrame({"a": [1], "b": [2]})
+    fs = fsspec.filesystem("memory")
+    path = str(tmp_path / "snapshot.csv")
+    original_open = fs.open
+
+    def open_and_reorder(*args, **kwargs):
+        frame["a"] = frame.pop("a")
+        return original_open(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fs, "open", open_and_reorder)
+        frame.to_csv(f"memory://{path}", index=False)
+    assert list(frame.columns) == ["b", "a"]
+    assert fs.cat(path) == b"a,b\n1,2\n"
+
+
 @pytest.mark.parametrize(
     "labels, terminator",
     [

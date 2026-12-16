@@ -35,6 +35,7 @@ from cudf.utils.performance_tracking import _performance_tracking
 
 if TYPE_CHECKING:
     from cudf._typing import DtypeObj
+    from cudf.core.column import ColumnBase
 
 
 _CSV_HEX_TYPE_MAP: dict[str, np.dtype] = {
@@ -548,11 +549,14 @@ def to_csv(
 
     rows_per_chunk = chunksize if chunksize else len(df)
 
+    # Keep the validated header and column order together if opening a
+    # remote sink calls user code that changes the frame.
+    columns_list = (*df.index._columns, *df._columns) if index else df._columns
     if ioutils.is_fsspec_open_file(path_or_buf):
         with path_or_buf as file_obj:
             file_obj = ioutils.get_IOBase_writer(file_obj)
             _plc_write_csv(
-                df,
+                columns_list,
                 col_names,
                 path_or_buf=file_obj,
                 sep=sep,
@@ -560,13 +564,12 @@ def to_csv(
                 header=header,
                 lineterminator=lineterminator,
                 rows_per_chunk=rows_per_chunk,
-                index=index,
                 quoting=quoting,
                 compression=compression,
             )
     else:
         _plc_write_csv(
-            df,
+            columns_list,
             col_names,
             path_or_buf=path_or_buf,
             sep=sep,
@@ -574,7 +577,6 @@ def to_csv(
             header=header,
             lineterminator=lineterminator,
             rows_per_chunk=rows_per_chunk,
-            index=index,
             quoting=quoting,
             compression=compression,
         )
@@ -585,7 +587,7 @@ def to_csv(
 
 
 def _plc_write_csv(
-    table: DataFrame,
+    columns_list: tuple[ColumnBase, ...],
     col_names: list[str],
     path_or_buf=None,
     sep: str = ",",
@@ -593,18 +595,9 @@ def _plc_write_csv(
     header: bool = True,
     lineterminator: str = "\n",
     rows_per_chunk: int = 8,
-    index: bool = True,
     quoting: int = csv.QUOTE_MINIMAL,
     compression: str | None = None,
 ) -> None:
-    iter_columns = (
-        itertools.chain(table.index._columns, table._columns)
-        if index
-        else table._columns
-    )
-    # Materialize iterator to avoid consuming it during access context setup
-    columns_list = list(iter_columns)
-
     plc_compression = (
         plc.io.types.CompressionType.ZSTD
         if compression == "zstd"

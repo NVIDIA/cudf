@@ -220,6 +220,12 @@ def concat(
     -------
     A new object of like type with rows from each object in ``objs``.
 
+    Notes
+    -----
+    With pandas 3.1 or later, concatenating timezone-aware Series and
+    all-null timezone-naive datetime Series preserves the shared timezone
+    in cuDF. pandas returns an object Series for these mixed inputs.
+
     Examples
     --------
     Combine two ``Series``.
@@ -754,13 +760,8 @@ def melt(
             else "variable"
         )
 
-        if (
-            not PANDAS_GE_31
-            and not cudf.get_option("mode.pandas_compatible")
-            and any(
-                _is_same_name(var_name, label)
-                for label in (*id_vars, value_name)
-            )
+        if not cudf.get_option("mode.pandas_compatible") and any(
+            _is_same_name(var_name, label) for label in (*id_vars, value_name)
         ):
             # Keep the original distinct variable column in native cuDF.
             var_name = "variable"

@@ -38,6 +38,7 @@ from cudf.core.accessors import (
 from cudf.core.column import (
     ColumnBase,
     as_column,
+    column_empty,
 )
 from cudf.core.column.column import _normalize_types_column, concat_columns
 from cudf.core.column_accessor import ColumnAccessor
@@ -1606,22 +1607,6 @@ class Series(SingleColumnFrame, IndexedFrame):
     @classmethod
     @_performance_tracking
     def _concat(cls, objs, axis: Axis = 0, index: bool = True) -> Self:
-        if (
-            PANDAS_GE_31
-            and cudf.get_option("mode.pandas_compatible")
-            and any(isinstance(obj.dtype, pd.DatetimeTZDtype) for obj in objs)
-            and any(
-                isinstance(obj.dtype, np.dtype)
-                and obj.dtype.kind == "M"
-                and len(obj) > 0
-                and obj._is_all_null
-                for obj in objs
-            )
-        ):
-            # pandas retains the naive NaT values in an object result.
-            raise NotImplementedError(
-                "Concatenating timezone-aware and all-null naive datetimes is not supported"
-            )
         # Concatenate index if not provided
         if index is True:
             if isinstance(objs[0].index, cudf.MultiIndex):
@@ -1640,6 +1625,28 @@ class Series(SingleColumnFrame, IndexedFrame):
             name = None
 
         if len(objs) > 1:
+            if PANDAS_GE_31 and objs[0].dtype.kind == "M":
+                # Naive NaT has no timezone to convert. Use the sole zoned
+                # dtype in either input order without building object data.
+                zoned = {
+                    obj.dtype
+                    for obj in objs
+                    if isinstance(obj.dtype, pd.DatetimeTZDtype)
+                }
+                if len(zoned) == 1 and all(
+                    obj.dtype in zoned
+                    or (obj.dtype.kind == "M" and obj._is_all_null)
+                    for obj in objs
+                ):
+                    (dtype,) = zoned
+                    objs = [
+                        obj
+                        if obj.dtype == dtype
+                        else cls._from_column(
+                            column_empty(len(obj), dtype=dtype)
+                        )
+                        for obj in objs
+                    ]
             dtype_mismatch = False
             for obj in objs[1:]:
                 if (

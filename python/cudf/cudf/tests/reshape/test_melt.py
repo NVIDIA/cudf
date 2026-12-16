@@ -219,11 +219,11 @@ def test_melt_preserved_index_rejects_duplicate_labels():
     )
 
 
-@pytest.mark.skipif(PANDAS_GE_31, reason="pandas 3.0 duplicate melt labels")
-def test_melt_named_value_axis_keeps_native_source_labels():
+@pytest.mark.parametrize("melt", [cudf.melt, cudf.DataFrame.melt])
+def test_melt_named_value_axis_keeps_native_source_labels(melt):
     pdf = pd.DataFrame({"a": [1], "b": [2]})
     pdf.columns.name = "value"
-    result = cudf.from_pandas(pdf).melt()
+    result = melt(cudf.from_pandas(pdf))
     assert_eq(result, pdf.melt(var_name="variable"))
 
 

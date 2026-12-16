@@ -27,20 +27,15 @@ def test_concat_aware_and_naive_nat(reverse, ignore_index):
         "2024-05-13 12:00:00", tz=zoneinfo.ZoneInfo("America/New_York")
     )
     expected_inputs = [pd.Series([timestamp]), pd.Series([pd.NaT])]
+    target_dtype = expected_inputs[0].dtype
     actual_inputs = [xpd.Series([timestamp]), xpd.Series([pd.NaT])]
     if reverse:
         expected_inputs.reverse()
         actual_inputs.reverse()
-    with pytest.raises(
-        NotImplementedError, match="timezone-aware and all-null naive"
-    ):
-        cudf.concat(
-            [obj._fsproxy_fast for obj in actual_inputs],
-            ignore_index=ignore_index,
-        )
     expected = pd.concat(expected_inputs, ignore_index=ignore_index)
     actual = xpd.concat(actual_inputs, ignore_index=ignore_index)
-    assert_eq(expected, actual._fsproxy_slow)
+    assert isinstance(actual._fsproxy_wrapped, cudf.Series)
+    assert_eq(expected.astype(target_dtype), actual._fsproxy_slow)
     assert actual.min() == expected.min() == timestamp
     assert actual.max() == expected.max() == timestamp
 

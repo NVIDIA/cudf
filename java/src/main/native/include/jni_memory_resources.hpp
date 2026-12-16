@@ -9,8 +9,7 @@
 
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cuda_runtime_api.h>
 
@@ -33,7 +32,7 @@ inline cuda::stream_ref get_stream(jlong stream_handle)
  */
 inline cudf::memory_resources get_memory_resources(jlong output_handle, jlong temporary_handle)
 {
-  auto const resource_or_current = [](jlong handle) -> rmm::device_async_resource_ref {
+  auto const resource_or_current = [](jlong handle) -> cuda::mr::device_resource_ref {
     if (handle == 0) { return cudf::get_current_device_resource_ref(); }
     return get_resource(handle);
   };

@@ -184,14 +184,13 @@ def test_from_arrow_keeps_rows_without_columns(offset, size, monkeypatch):
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
 @pytest.mark.parametrize("dtype", [object, str])
-@pytest.mark.parametrize("keyword", ["data", "table"])
-def test_from_arrow_unicode_column_axis(dtype, keyword, monkeypatch):
+def test_from_arrow_unicode_column_axis(dtype, monkeypatch):
     with disable_module_accelerator():
         source = pd.DataFrame([[1]], columns=pd.Index(["a"], dtype=dtype))
         table = pa.Table.from_pandas(source)
         expected = pd.DataFrame.from_arrow(data=table)
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-    actual = xpd.DataFrame.from_arrow(**{keyword: table})
+    actual = xpd.DataFrame.from_arrow(data=table)
     assert actual._fsproxy_state is _State.FAST
     with disable_module_accelerator():
         pd.testing.assert_index_equal(
@@ -201,21 +200,28 @@ def test_from_arrow_unicode_column_axis(dtype, keyword, monkeypatch):
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
-def test_from_arrow_rejects_both_keywords(monkeypatch):
-    table = pa.table({"a": [1]})
-    monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
-    with pytest.raises(TypeError):
-        xpd.DataFrame.from_arrow(data=table, table=table)
+@pytest.mark.parametrize("values", [[1], [True, None]])
+@pytest.mark.parametrize("strict", [False, True])
+def test_from_arrow_rejects_table_keyword(values, strict, monkeypatch):
+    table = pa.table({"a": values})
+    if strict:
+        monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    else:
+        monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+    for kwargs in ({"table": table}, {"data": table, "table": table}):
+        with disable_module_accelerator(), pytest.raises(TypeError):
+            pd.DataFrame.from_arrow(**kwargs)
+        with pytest.raises(TypeError, match="table"):
+            xpd.DataFrame.from_arrow(**kwargs)
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
-@pytest.mark.parametrize("keyword", ["data", "table"])
-def test_from_arrow_nullable_boolean_keyword(keyword, monkeypatch):
+def test_from_arrow_nullable_boolean_keyword(monkeypatch):
     table = pa.table({"a": [True, None]})
     with disable_module_accelerator():
         expected = pd.DataFrame.from_arrow(table)
     monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
-    actual = xpd.DataFrame.from_arrow(**{keyword: table})
+    actual = xpd.DataFrame.from_arrow(data=table)
     with disable_module_accelerator():
         pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
 

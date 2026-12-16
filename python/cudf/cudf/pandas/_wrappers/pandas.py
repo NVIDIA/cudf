@@ -40,7 +40,6 @@ from pandas.tseries.holiday import (
 )
 
 import cudf
-from cudf.api.extensions import no_default
 from cudf.core._compat import PANDAS_GE_31
 
 from ... import testing as cudf_testing
@@ -312,13 +311,8 @@ def _supports_arrow_index_metadata(data, metadata):
 
 
 class _FromArrowProxy(_FunctionProxy):
-    # Normalize both keywords on the proxy so saving and restoring the
-    # resolved method retains the original pandas classmethod.
-    def __call__(self, data=no_default, *, table=no_default):
-        if table is not no_default:
-            if data is not no_default:
-                raise TypeError("Specify only one of 'data' and 'table'")
-            data = table
+    # Check the pandas signature before dispatch, even in strict mode.
+    def __call__(self, data):
         return super().__call__(data)
 
 

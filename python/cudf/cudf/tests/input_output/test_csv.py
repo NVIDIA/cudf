@@ -2592,3 +2592,24 @@ def test_csv_writer_validates_effective_dialect_before_open(tmp_path, option):
             **{option: DialectString("!")},
         )
     assert fs.cat(path) == b"original"
+
+
+def test_csv_writer_checks_encoded_index_name_before_open(tmp_path):
+    import fsspec
+
+    class Header(str):
+        def encode(self):
+            return b"bad,name"
+
+    class IndexName:
+        def __str__(self):
+            return Header("name")
+
+    fs = fsspec.filesystem("memory")
+    path = str(tmp_path / "existing.csv")
+    fs.pipe(path, b"original")
+    frame = cudf.DataFrame({"a": [1]})
+    frame.index.name = IndexName()
+    with pytest.raises(csv.Error, match="need to escape"):
+        frame.to_csv(f"memory://{path}", quoting=csv.QUOTE_NONE)
+    assert fs.cat(path) == b"original"

@@ -392,6 +392,12 @@ def read_csv(
     return df
 
 
+def _csv_string(value):
+    # pylibcudf calls encode() on the string. Freeze its UTF-8 bytes before
+    # opening the sink, even if __str__ returns a str subclass.
+    return bytes.decode(str(value).encode())
+
+
 def _csv_column_names(table, index, na_rep):
     table_names = (
         na_rep if name is None or pd.isnull(name) else name
@@ -406,7 +412,7 @@ def _csv_column_names(table, index, na_rep):
     return [
         '""'
         if (name in (None, "") and len(all_names) == 1)
-        else (str(name) if name not in (None, "") else "")
+        else (_csv_string(name) if name not in (None, "") else "")
         for name in all_names
     ]
 
@@ -436,9 +442,8 @@ def to_csv(
 
     if not isinstance(sep, str):
         raise TypeError(f'"sep" must be string, not {type(sep).__name__}')
-    # Validate and write the same dialect, even for str subclasses.
-    sep = str(sep)
-    lineterminator = str(lineterminator)
+    sep = _csv_string(sep)
+    lineterminator = _csv_string(lineterminator)
     if len(sep) > 1:
         raise TypeError('"sep" must be a 1-character string')
 

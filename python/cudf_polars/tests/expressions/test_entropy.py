@@ -51,7 +51,7 @@ def test_entropy_default(engine, df):
     assert_gpu_result_equal(q, engine=engine, check_exact=False)
 
 
-@pytest.mark.parametrize("data", [[None], [], [None, None]])
+@pytest.mark.parametrize("data", [[None], [], [None, None], [0, 0], [-1, -2]])
 @pytest.mark.parametrize("normalize", [True, False])
 def test_entropy_edge_cases(engine, data, normalize):
     q = pl.LazyFrame({"a": pl.Series(data, dtype=pl.Float64)}).select(

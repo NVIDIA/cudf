@@ -23,9 +23,9 @@
 #include <rmm/aligned.hpp>
 #include <rmm/cuda_device.hpp>
 #include <rmm/device_uvector.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cuda/iterator>
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <algorithm>
@@ -275,13 +275,13 @@ TEST_F(PinnedMemoryTest, AllocateSyncSynchronizesRecycledBlock)
   // RAII guard returning a pinned allocation to the memory resource, either
   // through the synchronous or the stream-ordered deallocation path.
   struct allocation_guard {
-    rmm::host_device_async_resource_ref mr;
+    cuda::mr::host_device_resource_ref mr;
     cuda::stream_ref stream;
     void* ptr;
     std::size_t bytes;
     bool use_sync;
 
-    allocation_guard(rmm::host_device_async_resource_ref mr,
+    allocation_guard(cuda::mr::host_device_resource_ref mr,
                      cuda::stream_ref stream,
                      void* ptr,
                      std::size_t bytes,

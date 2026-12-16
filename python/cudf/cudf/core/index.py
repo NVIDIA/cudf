@@ -1831,7 +1831,7 @@ class Index(SingleColumnFrame):
         if (
             isinstance(self, DatetimeIndex)
             and isinstance(other, DatetimeIndex)
-            and self.dtype != other.dtype
+            and self.tz != other.tz
         ):
             return False
 
@@ -3761,12 +3761,7 @@ class DatetimeIndex(Index):
             else:
                 # Calendar frequencies depend on local dates across transitions.
                 values = result._column.to_pandas()
-                freq = (
-                    pd.tseries.frequencies.infer_freq_str(values)
-                    if PANDAS_GE_31
-                    else pd.infer_freq(values)
-                )
-                result._freq = pd.tseries.frequencies.to_offset(freq)
+                result._freq = pd.DatetimeIndex(values, freq="infer").freq
         return result
 
     def __getitem__(self, index):
@@ -3950,16 +3945,17 @@ class DatetimeIndex(Index):
         if self._freq is not None:
             return self._freq
 
-        plc_col = self._column.plc_column
-        shifted = plc.copying.shift(
-            plc_col, 1, plc.Scalar.from_py(None, dtype=plc_col.type())
-        )
-        diff = plc.binaryop.binary_operation(
-            plc_col,
-            shifted,
-            plc.binaryop.BinaryOperator.SUB,
-            self.timestamp_to_timedelta[plc_col.type()],
-        )
+        with self._column.access(mode="read", scope="internal"):
+            plc_col = self._column.plc_column
+            shifted = plc.copying.shift(
+                plc_col, 1, plc.Scalar.from_py(None, dtype=plc_col.type())
+            )
+            diff = plc.binaryop.binary_operation(
+                plc_col,
+                shifted,
+                plc.binaryop.BinaryOperator.SUB,
+                self.timestamp_to_timedelta[plc_col.type()],
+            )
         offset = plc.Column(
             diff.type(),
             diff.size() - 1,
@@ -4639,20 +4635,12 @@ class DatetimeIndex(Index):
     ) -> pd.DatetimeIndex:
         result = super().to_pandas(nullable=nullable, arrow_type=arrow_type)
         if not arrow_type and self._freq is not None:
-            # Prefer pandas's inferred_freq because the cached self._freq may
-            # not conform (e.g. after deserialization or external assignment)
-            # and pandas validates the assignment against the index values.
-            # Fall back to the cached freq when inference is impossible
-            # (empty / single-element indexes), so resample round-trips
-            # preserve `freq` to match pandas.
-            inferred = result.inferred_freq
-            if inferred is None:
-                try:
-                    result.freq = self._freq
-                except ValueError:
-                    pass
-            else:
-                result.freq = inferred
+            # Keep valid aliases such as 24h, which inference can turn into D.
+            try:
+                result.freq = self._freq
+            except (TypeError, ValueError):
+                if len(result) >= 3:
+                    result.freq = pd.DatetimeIndex(result, freq="infer").freq
         return result
 
     @_performance_tracking

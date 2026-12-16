@@ -311,6 +311,20 @@ def test_datetime_equals_requires_matching_timezone(zone):
         assert right.equals(left) == other.equals(source)
 
 
+@pytest.mark.parametrize("tz", [None, "UTC", "US/Eastern"])
+def test_datetime_equals_mixed_resolution(tz):
+    index = pd.date_range("2024", periods=3, tz=tz).take([0, 1, 1, 2])
+    left = pd.Series(range(4), index=index.as_unit("s"))
+    right = pd.Series(range(4), index=index.as_unit("ms"))
+    with cudf.option_context("mode.pandas_compatible", True):
+        lhs = cudf.Series(range(4), index=cudf.from_pandas(left.index))
+        rhs = cudf.Series(range(4), index=cudf.from_pandas(right.index))
+        assert lhs.index.equals(rhs.index)
+        assert rhs.index.equals(lhs.index)
+        # Equal duplicate axes align positionally, without a Cartesian join.
+        pd.testing.assert_series_equal((lhs + rhs).to_pandas(), left + right)
+
+
 def test_utc_dtype_identity_preserved_in_pandas_mode():
     source = pd.DatetimeIndex(["2020-01-01", None], tz="UTC")
     with cudf.option_context("mode.pandas_compatible", True):

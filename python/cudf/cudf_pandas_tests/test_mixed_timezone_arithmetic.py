@@ -19,6 +19,9 @@ pd = xpd._fsproxy_slow
 @pytest.mark.parametrize(
     "left_order,right_order",
     [
+        ([0], [1]),
+        ([0, 1], [0]),
+        ([0, 1], [1, 2]),
         ([0, 1, 1, 2], [0, 1, 1, 2]),
         ([0, 1, 1, 2], [2, 1, 3, 1]),
         ([], [2, 1, 1]),

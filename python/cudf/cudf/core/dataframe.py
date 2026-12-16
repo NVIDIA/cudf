@@ -53,6 +53,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils, reshape
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
@@ -4314,6 +4315,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         )
 
         return self._mimic_inplace(outdf, inplace=inplace)
+
+    @_performance_tracking
+    @docutils.copy_docstring(IndexedFrame.duplicated)
+    def duplicated(
+        self, subset=None, keep: Literal["first", "last", False] = "first"
+    ) -> Series:
+        if PANDAS_GE_31 and self.empty:
+            return Series._from_column(
+                as_column(False, length=len(self)),
+                index=self.index,
+                attrs=self.attrs,
+            )
+        return super().duplicated(subset=subset, keep=keep)
 
     @_performance_tracking
     def pop(self, item):
@@ -9602,24 +9616,10 @@ if merge_doc is not None:
     )
 
 
-def _align_duplicate_datetime_rows(lhs, rhs):
+def _align_datetime_rows(lhs, rhs, *, unique):
     # A repeated instant has one result per matching pair, in original
     # left-row then right-row order. Sorting only by timestamp loses ties.
     left_time, right_time = lhs.index._column, rhs.index._column
-    if left_time.dtype != right_time.dtype:
-        # An empty side contributes no ticks to the joined index resolution.
-        common = find_common_type(
-            [
-                np.dtype(f"M8[{col.time_unit}]")
-                for col in (left_time, right_time)
-                if len(col)
-            ]
-        )
-        dtype = pd.DatetimeTZDtype(np.datetime_data(common)[0], lhs.index.tz)
-        left_time, right_time = (
-            left_time.astype(dtype),
-            right_time.astype(dtype),
-        )
     left = DataFrame._from_data(
         {"time": left_time, "left": ColumnBase.from_range(range(len(lhs)))}
     )
@@ -9630,7 +9630,9 @@ def _align_duplicate_datetime_rows(lhs, rhs):
         ["time", "left", "right"],
         # A non-unique join sorts NaT first. An empty side instead sorts
         # the surviving index, which puts NaT last.
-        na_position="first" if len(lhs) and len(rhs) else "last",
+        na_position="first"
+        if not unique and len(lhs) and len(rhs)
+        else "last",
     )
     index = DatetimeIndex._from_column(
         pairs._data["time"],
@@ -9647,6 +9649,76 @@ def _align_duplicate_datetime_rows(lhs, rhs):
     return tuple(aligned)
 
 
+def _align_mixed_timezones(lhs, rhs):
+    # A mixed-zone outer join sorts UTC instants and matches repeated
+    # labels even when the two axes started in the same order.
+    # Even equal axes must use the finer resolution. An empty side
+    # contributes no ticks to the joined index.
+    unit = lhs.index.unit if len(lhs) or not len(rhs) else rhs.index.unit
+    if len(lhs) and len(rhs) and lhs.index.unit != rhs.index.unit:
+        common = find_common_type(
+            [np.dtype(f"M8[{frame.index.unit}]") for frame in (lhs, rhs)]
+        )
+        unit = np.datetime_data(common)[0]
+    dtype = pd.DatetimeTZDtype(unit, "UTC")
+
+    def in_utc(frame):
+        source = frame.index._column
+        column = source._with_timezone(
+            pd.DatetimeTZDtype(source.time_unit, "UTC")
+        )
+        freq = frame.index.freq
+        index = DatetimeIndex._from_column(
+            column.astype(dtype),
+            name=frame.index.name,
+            freq=freq if isinstance(freq, pd.offsets.Tick) else None,
+        )
+        return DataFrame._from_data(frame._data, index=index)
+
+    lhs, rhs = in_utc(lhs), in_utc(rhs)
+    if not lhs.index.is_unique or not rhs.index.is_unique:
+        return _align_datetime_rows(lhs, rhs, unique=False)
+    if lhs.index.equals(rhs.index):
+        if lhs.index.is_monotonic_increasing:
+            return lhs, rhs
+        aligned_left, aligned_right = lhs.sort_index(), rhs.sort_index()
+        # Reversing a regular sequence preserves its offset alias (e.g. 24h).
+        freq = lhs.index.freq
+        aligned_left.index._freq = -freq if freq is not None else None
+        aligned_right.index = aligned_left.index
+        return aligned_left, aligned_right
+    left, right = _align_datetime_rows(lhs, rhs, unique=True)
+    if not len(lhs) or not len(rhs):
+        surviving = lhs.index if len(lhs) else rhs.index
+        freq = surviving.freq
+        if freq is not None:
+            left.index._freq = (
+                freq if surviving.is_monotonic_increasing else -freq
+            )
+    elif (freq := lhs.index.freq) is not None and rhs.index.freq in (
+        freq,
+        -freq,
+    ):
+        # Adjacent or overlapping ranges keep the shared tick after sorting.
+        if freq.n < 0:
+            freq = -freq
+        if left.index[-1] - left.index[0] == freq * (len(left) - 1):
+            left.index._freq = freq
+    elif (
+        len(left) >= 3
+        and not (
+            lhs.index.is_monotonic_increasing
+            and rhs.index.is_monotonic_increasing
+        )
+        and cudf.get_option("mode.pandas_compatible")
+    ):
+        # An unordered union can infer calendar offsets, including anchored weeks.
+        raise NotImplementedError(
+            "Joining unordered mixed-timezone indexes requires pandas frequency inference"
+        )
+    return left, right
+
+
 def _align_indices(lhs, rhs):
     """
     Internal util to align the indices of two DataFrames. Returns a tuple of
@@ -9655,46 +9727,16 @@ def _align_indices(lhs, rhs):
     """
     if not isinstance(rhs, DataFrame):
         return lhs, rhs
-    mixed_zones = (
+    if (
         isinstance(lhs.index, DatetimeIndex)
         and isinstance(rhs.index, DatetimeIndex)
         and lhs.index.tz is not None
         and rhs.index.tz is not None
         and lhs.index.tz != rhs.index.tz
-    )
-    if mixed_zones:
-        # A mixed-zone outer join sorts UTC instants and matches repeated
-        # labels even when the two axes started in the same order.
-        def in_utc(frame):
-            source = frame.index._column
-            dtype = pd.DatetimeTZDtype(source.time_unit, "UTC")
-            index = DatetimeIndex._from_column(
-                source._with_timezone(dtype), name=frame.index.name
-            )
-            return DataFrame._from_data(frame._data, index=index)
-
-        lhs, rhs = in_utc(lhs), in_utc(rhs)
+    ):
+        return _align_mixed_timezones(lhs, rhs)
     lhs_out, rhs_out = lhs, rhs
-    same = lhs.index.equals(rhs.index)
-    if mixed_zones:
-        if not lhs.index.is_unique or not rhs.index.is_unique:
-            return _align_duplicate_datetime_rows(lhs, rhs)
-        if same:
-            if lhs.index.is_monotonic_increasing:
-                return lhs, rhs
-            aligned_left, aligned_right = lhs.sort_index(), rhs.sort_index()
-            # Reversing a regular sequence preserves its offset alias (e.g. 24h).
-            freq = lhs.index.freq
-            aligned_left.index._freq = -freq if freq is not None else None
-            aligned_right.index = aligned_left.index
-            return aligned_left, aligned_right
-        if cudf.get_option("mode.pandas_compatible"):
-            # Joining unequal unique axes may retain or infer calendar offsets,
-            # including anchored weeks and custom business calendars.
-            raise NotImplementedError(
-                "Joining unequal mixed-timezone indexes requires pandas frequency inference"
-            )
-    if not same:
+    if not lhs.index.equals(rhs.index):
         df = lhs.merge(
             rhs,
             sort=True,

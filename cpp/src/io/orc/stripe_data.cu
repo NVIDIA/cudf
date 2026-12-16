@@ -1980,7 +1980,7 @@ CUDF_KERNEL void __launch_bounds__(block_size)
             case LIST: {
               // The offsets column is `size_type`, so a longer list cannot be represented
               if (s->vals.u64[t + vals_skipped] > cuda::std::numeric_limits<size_type>::max()) {
-                set_error(error_status);
+                set_error(error_status, error_code::LIST_SIZE_OVERFLOW);
               }
               list_child_elements                   = s->vals.u64[t + vals_skipped];
               static_cast<uint32_t*>(data_out)[row] = list_child_elements;

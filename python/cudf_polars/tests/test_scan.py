@@ -26,6 +26,7 @@ from cudf_polars.testing.asserts import (
 )
 from cudf_polars.testing.io import make_partitioned_source
 from cudf_polars.utils.config import ConfigOptions, ParquetOptions
+from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -527,6 +528,39 @@ def test_scan_parquet_nested_null_raises(engine: pl.GPUEngine, tmp_path):
     assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
+@pytest.mark.parametrize("file_format", ["parquet", "ndjson"])
+@pytest.mark.parametrize("nested_in_list", [False, True])
+def test_scan_struct_field_projection(
+    engine: pl.GPUEngine,
+    tmp_path: Path,
+    file_format: str,
+    *,
+    nested_in_list: bool,
+) -> None:
+    struct = [{"a": 1, "b": "a"}, None, {"a": None, "b": "b"}]
+    values = [[struct[0]], None, [struct[2]]] if nested_in_list else struct
+    df = pl.DataFrame({"s": values, "id": [1, 2, 3]})
+    path = tmp_path / f"data.{file_format}"
+    if file_format == "parquet":
+        df.write_parquet(path)
+        scan = pl.scan_parquet(path)
+    else:
+        df.write_ndjson(path)
+        scan = pl.scan_ndjson(path, schema=df.schema)
+
+    column = pl.col("s")
+    projection = column.is_null() if nested_in_list else column.struct.field("a")
+    query = scan.select(projection)
+    if POLARS_VERSION_LT_22:
+        assert_gpu_result_equal(query, engine=engine)
+    else:
+        for projected in (query, scan.with_columns(s=projection)):
+            assert_ir_translation_raises(projected, engine, NotImplementedError)
+    assert_gpu_result_equal(scan.select("s"), engine=engine)
+    assert_gpu_result_equal(scan.select("id"), engine=engine)
+    assert_gpu_result_equal(scan.with_columns(next_id=pl.col("id") + 1), engine=engine)
+
+
 def test_scan_parquet_only_row_index_raises(engine: pl.GPUEngine, df, tmp_path):
     make_partitioned_source(df, tmp_path / "file", "parquet")
     q = pl.scan_parquet(tmp_path / "file", row_index_name="index").select("index")
@@ -600,10 +634,9 @@ def chunked_slice(request):
 
 @pytest.fixture(scope="module")
 def chunked_df(df, tmpdir_factory, chunked_slice):
-    # Many small row groups so that ``pass_read_limit`` (one pass per row
-    # group) and ``chunk_read_limit`` (one output chunk per page within a
-    # pass) can force the libcudf chunked reader to return multiple chunks.
-    df = pl.concat([df] * 100)
+    # Keep the short middle slice spanning multiple row groups so the tiny
+    # pass and chunk limits can still exercise repeated reads.
+    df = pl.concat([df] * 12)
     path = str(tmpdir_factory.mktemp("data") / "chunked.pq")
     make_partitioned_source(df, path, "parquet", row_group_size=10)
     n_rows = len(df)

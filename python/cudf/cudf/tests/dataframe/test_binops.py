@@ -774,3 +774,22 @@ def test_duplicate_mixed_zone_join_preserves_timestamp_resolution(
     with cudf.option_context("mode.pandas_compatible", True):
         result = cudf.from_pandas(left) + cudf.from_pandas(right)
     pd.testing.assert_frame_equal(result.to_pandas(), left + right)
+
+
+@pytest.mark.parametrize("freq", ["h", "24h", "D"])
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("split", [True, False])
+def test_mixed_zone_join_preserves_tick(freq, reverse, split):
+    index = pd.date_range("2024-03-09", periods=4, freq=freq, tz="US/Eastern")
+    if reverse:
+        index = index[::-1]
+    left = pd.DataFrame({"a": range(4)}, index=index.as_unit("s"))
+    right = pd.DataFrame(
+        {"a": range(4)}, index=index.as_unit("ms").tz_convert("Europe/Paris")
+    )
+    if split:
+        left, right = left.iloc[:2], right.iloc[2:]
+    result = cudf.from_pandas(left) + cudf.from_pandas(right)
+    expected = left + right
+    assert result.index.freq == expected.index.freq
+    pd.testing.assert_frame_equal(result.to_pandas(), expected)

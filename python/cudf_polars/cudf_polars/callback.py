@@ -102,17 +102,20 @@ def default_memory_resource(
         if memory_resource_config is not None:
             mr = memory_resource_config.create_memory_resource()
         elif cuda_managed_memory and _is_concurrent_managed_access_supported():
-            # Allocating 80% of the available memory for the pool.
-            # Leaving a 20% headroom to avoid OOM errors.
-            free_memory, _ = rmm.mr.available_device_memory()
-            free_memory = int(round(float(free_memory) * 0.80 / 256) * 256)
-            pylibcudf.prefetch.enable()
-            mr = rmm.mr.PrefetchResourceAdaptor(
-                rmm.mr.PoolMemoryResource(
-                    rmm.mr.ManagedMemoryResource(),
-                    initial_pool_size=free_memory,
+            if gpu.runtimeGetVersion() >= 13000:
+                mr = rmm.mr.experimental.CudaAsyncManagedMemoryResource()
+            else:
+                # Allocating 80% of the available memory for the pool.
+                # Leaving a 20% headroom to avoid OOM errors.
+                free_memory, _ = rmm.mr.available_device_memory()
+                free_memory = int(round(float(free_memory) * 0.80 / 256) * 256)
+                mr = rmm.mr.PrefetchResourceAdaptor(
+                    rmm.mr.PoolMemoryResource(
+                        rmm.mr.ManagedMemoryResource(),
+                        initial_pool_size=free_memory,
+                    )
                 )
-            )
+            pylibcudf.prefetch.enable()
         else:
             mr = rmm.mr.CudaAsyncMemoryResource()
     except RuntimeError as e:  # pragma: no cover

@@ -43,6 +43,8 @@ from cudf.utils.temporal import unit_to_nanoseconds_conversion
 from cudf.utils.utils import _EQUALITY_OPS, is_na_like
 
 if TYPE_CHECKING:
+    from typing import Literal
+
     from cudf._typing import (
         ColumnBinaryOperand,
         DatetimeLikeScalar,
@@ -53,6 +55,16 @@ if TYPE_CHECKING:
     from cudf.core.column.string import StringColumn
 
 
+def _integer_bounds(column: ColumnBase) -> tuple[int, int]:
+    with column.access(mode="read", scope="internal"):
+        low, high = plc.reduce.minmax(column.plc_column)
+        lo, hi = low.to_py(), high.to_py()
+    if lo is None:
+        return 0, 0
+    assert isinstance(lo, int) and isinstance(hi, int)
+    return lo, hi
+
+
 @functools.cache
 def get_np_td_unit_conversion(
     reso: str, dtype: np.dtype | None
@@ -61,6 +73,21 @@ def get_np_td_unit_conversion(
     if dtype is not None:
         return td.astype(dtype)
     return td
+
+
+@cp.fuse()
+def _total_seconds(ticks: cp.ndarray, pps: int) -> cp.ndarray:
+    seconds, residual = cp.divmod(ticks, pps)
+    floor = seconds.astype(cp.float64)
+    result = floor + residual / pps
+    # pandas keeps a fractional tick from rounding to either whole second.
+    adjust = (
+        (residual != 0)
+        & (cp.abs(seconds) < 2**52)
+        & ((result == floor) | (result == floor + 1))
+    )
+    direction = cp.where(result == floor, cp.inf, -cp.inf)
+    return cp.where(adjust, cp.nextafter(result, direction), result)
 
 
 class TimeDeltaColumn(TemporalBaseColumn):
@@ -128,12 +155,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
         limit = np.iinfo(np.int64).max
 
         def max_abs(column: ColumnBase) -> int:
-            with column.access(mode="read", scope="internal"):
-                low, high = plc.reduce.minmax(column.plc_column)
-                lo, hi = low.to_py(), high.to_py()
-            if lo is None:
-                return 0
-            assert isinstance(lo, int) and isinstance(hi, int)
+            lo, hi = _integer_bounds(column)
             if hi > limit:
                 # pandas converts unsigned factors to int64 before multiplying.
                 raise pd.errors.OutOfBoundsTimedelta(
@@ -314,39 +336,36 @@ class TimeDeltaColumn(TemporalBaseColumn):
 
     def total_seconds(self) -> ColumnBase:
         if PANDAS_GE_31:
-            ticks = self.astype(self._UNDERLYING_DTYPE)
             dtype = get_dtype_of_same_kind(self.dtype, np.dtype(np.float64))
-            if self.time_unit == "s":
-                return ticks.astype(dtype)
             pps = (
                 1_000_000_000 // unit_to_nanoseconds_conversion[self.time_unit]
             )
-            if isinstance(self.dtype, pd.ArrowDtype):
-                return (ticks / pps).astype(dtype)
-            ticks = ticks.fillna(0).values
-            seconds, residual = cp.divmod(ticks, pps)
-            floor = seconds.astype(cp.float64)
-            result = floor + residual / pps
-            fixable = (residual != 0) & (cp.abs(seconds) < 2**52)
-            result = cp.where(
-                fixable & (result == floor),
-                cp.nextafter(result, cp.inf),
-                cp.where(
-                    fixable & (result == floor + 1),
-                    cp.nextafter(result, -cp.inf),
-                    result,
-                ),
-            )
-            mask = self.mask
-            if mask is not None and self.offset:
-                with self.access(mode="read", scope="internal"):
+            with self.access(mode="read", scope="internal"):
+                if self.time_unit == "s" or not len(self):
+                    return self.astype(self._UNDERLYING_DTYPE).astype(dtype)
+                if isinstance(self.dtype, pd.ArrowDtype):
+                    ticks = self.astype(self._UNDERLYING_DTYPE)
+                    return (ticks / pps).astype(dtype)
+                # Read the ticks directly, then reapply the original null mask.
+                data = self.data
+                assert data is not None
+                memory = cp.cuda.UnownedMemory(data.ptr, data.size, data)
+                values = cp.ndarray(
+                    len(self),
+                    dtype=self._UNDERLYING_DTYPE,
+                    memptr=cp.cuda.MemoryPointer(
+                        memory, self.offset * self.dtype.itemsize
+                    ),
+                )
+                result = _total_seconds(values, pps)
+                mask = self.mask
+                if mask is not None and self.offset:
                     mask = as_buffer(
                         plc.null_mask.copy_bitmask(self.plc_column)
                     )
-            column = as_column(result, nan_as_null=False).set_mask(
-                mask, self.null_count
-            )
-            return column.astype(dtype)
+                return as_column(result, nan_as_null=False).set_mask(
+                    mask, self.null_count
+                )
         conversion = unit_to_nanoseconds_conversion[self.time_unit] / 1e9
         # Typecast to decimal128 to avoid floating point precision issues
         # https://github.com/NVIDIA/cudf/issues/17664
@@ -509,50 +528,108 @@ class TimeDeltaColumn(TemporalBaseColumn):
             return self
         return self.cast(dtype=dtype)  # type: ignore[return-value]
 
-    def sum(
-        self,
+    def _sum_ticks(self, unit: str, arrow: bool) -> int | float:
+        ticks = self.astype(self._UNDERLYING_DTYPE)
+        units = unit_to_nanoseconds_conversion
+        scale = units[self.time_unit] // units[unit]
+        if not arrow or scale != 1:
+            lo, hi = _integer_bounds(ticks)
+            bound = max(abs(lo), abs(hi))
+            limit = np.iinfo(np.int64).max
+            if scale != 1 and bound * scale > limit:
+                if arrow:
+                    raise pa.ArrowInvalid(
+                        f"Casting from duration[{self.time_unit}] to "
+                        f"duration[{unit}] would overflow"
+                    )
+                raise OverflowError(
+                    "Overflow when converting between datetime64 units"
+                )
+            if not arrow:
+                # Widen only when a partial sum might overflow. Pandas 3.0
+                # accumulated in float64, which rounds large values.
+                if PANDAS_GE_31 and bound * self.valid_count > limit:
+                    ticks = ticks.astype(Decimal128Dtype(38, 0))
+                elif (
+                    not PANDAS_GE_31
+                    and bound * self.valid_count * scale >= 2**53
+                ):
+                    ticks = ticks.astype(np.dtype(np.float64))
+
+        # libcudf skips nulls without compacting the column first.
+        with ticks.access(mode="read", scope="internal"):
+            data = ticks.plc_column
+            result = plc.reduce.reduce(
+                data, plc.aggregation.sum(), data.type()
+            ).to_py()
+        assert result is not None
+        return (result if isinstance(result, float) else int(result)) * scale
+
+    @staticmethod
+    def _sum_columns(
+        columns: tuple[TimeDeltaColumn, ...],
         skipna: bool = True,
         min_count: int = 0,
         *,
         _array_result: bool = False,
-        **kwargs: Any,
-    ) -> pd.Timedelta:
-        values = self.astype(self._UNDERLYING_DTYPE)
-        valid_count = len(self) - self.null_count
-        if (
-            not isinstance(self.dtype, pd.ArrowDtype)
-            and valid_count >= max(min_count, 1)
-            and (skipna or not self.has_nulls())
+    ) -> ScalarLike:
+        if not isinstance(skipna, bool):
+            raise ValueError(
+                f"For argument 'skipna' expected type bool, got {type(skipna).__name__}."
+            )
+        arrow = any(isinstance(col.dtype, pd.ArrowDtype) for col in columns)
+        unit = cast(
+            "Literal['s', 'ms', 'us', 'ns']",
+            min(
+                (col.time_unit for col in columns),
+                key=unit_to_nanoseconds_conversion.__getitem__,
+            ),
+        )
+        if (not skipna and any(col.has_nulls() for col in columns)) or (
+            sum(col.valid_count for col in columns) < min_count
         ):
-            lower, upper = np.iinfo(np.int64).min + 1, np.iinfo(np.int64).max
-            lo, hi = values.minmax()
-            minimum = int(lo) * valid_count
-            maximum = int(hi) * valid_count
-            if PANDAS_GE_31:
-                if minimum < lower or maximum > upper:
-                    # Opposite signs may cancel, so check the exact sum.
-                    total = values.astype(Decimal128Dtype(38, 0)).sum()
-                    if total < lower or total > upper:
-                        raise pd.errors.OutOfBoundsTimedelta(
-                            "overflow in timedelta operation"
-                        )
-            elif max(abs(float(minimum)), abs(float(maximum))) >= float(upper):
-                # pandas 3.0 casts the signed float64 reduction on the host.
-                # At the rounded int64 limit, that cast is platform-dependent.
-                total = np.float64(values.astype(np.dtype("float64")).sum())
-                if _array_result:
-                    # The array result is cast without the scalar overflow check.
-                    return pd.Timedelta(
-                        np.asarray(total).astype(self.dtype)[()]
-                    )
-                if abs(total) > float(upper):
-                    raise ValueError("overflow in timedelta operation")
-                if abs(total) == float(upper):
-                    return pd.Timedelta(np.int64(total).astype(self.dtype))
-        return self._PD_SCALAR(
-            values.sum(skipna=skipna, min_count=min_count, **kwargs),
-            unit=self.time_unit,
-        ).as_unit(self.time_unit)
+            return pd.NA if arrow else np.timedelta64("NaT", unit)
+
+        # Combine column totals without imposing libcudf's single-column
+        # size limit or rejecting intermediate sums that later cancel.
+        total = sum(
+            col._sum_ticks(unit, arrow) for col in columns if col.valid_count
+        )
+        if arrow:
+            # Arrow duration addition is modular, including for mixed frames.
+            ticks = (total + 2**63) % 2**64 - 2**63
+            arrow_value = pa.scalar(ticks, type=pa.duration(unit)).as_py()
+            return pd.Timedelta(arrow_value).as_unit(unit)
+
+        limit = np.iinfo(np.int64).max
+        if PANDAS_GE_31:
+            if abs(total) > limit:
+                raise pd.errors.OutOfBoundsTimedelta(
+                    "overflow in timedelta operation"
+                )
+        elif abs(total) >= 2**53:
+            # pandas 3.0 casts the float64 sum on the host. Only scalars
+            # raise on overflow, and the rounded limit depends on the host.
+            value = np.float64(total)
+            if _array_result:
+                return np.asarray(value).astype(f"m8[{unit}]")[()]
+            if abs(value) > float(limit):
+                raise ValueError("overflow in timedelta operation")
+            total = int(np.int64(value))
+        return np.timedelta64(int(total), unit)
+
+    def sum(
+        self,
+        skipna: bool = True,
+        min_count: int = 0,
+        **kwargs: Any,
+    ) -> ScalarLike:
+        result = self._sum_columns((self,), skipna, min_count, **kwargs)
+        return (
+            pd.Timedelta(result)
+            if isinstance(result, np.timedelta64)
+            else result
+        )
 
     @functools.cached_property
     def components(self) -> dict[str, NumericalColumn]:

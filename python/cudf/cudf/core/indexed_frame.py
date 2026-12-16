@@ -5178,6 +5178,37 @@ class IndexedFrame(Frame):
         )
         if operands is NotImplemented:
             return NotImplemented
+        if (
+            PANDAS_GE_31
+            and op == "__mul__"
+            and isinstance(other, IndexedFrame)
+            and self.ndim == other.ndim
+            and out_index is not None
+            and len(out_index) > min(len(self), len(other))
+        ):
+            # Only promote NumPy integer factors when alignment added rows.
+            # Pre-existing nulls in native cuDF must not round large integers.
+            def promote(factor, duration, source):
+                if (
+                    isinstance(duration, ColumnBase)
+                    and isinstance(duration.dtype, np.dtype)
+                    and duration.dtype.kind == "m"
+                    and isinstance(factor, ColumnBase)
+                    and isinstance(factor.dtype, np.dtype)
+                    and factor.dtype.kind in "iu"
+                    and len(factor) > len(source)
+                    and factor.null_count
+                ):
+                    return factor.astype(np.dtype(np.float64))
+                return factor
+
+            for name, (left, right, reflected, fill) in operands.items():
+                operands[name] = (
+                    promote(left, right, self),
+                    promote(right, left, other),
+                    reflected,
+                    fill,
+                )
         # Mirror pandas' `__finalize__(self).__finalize__(other)` for binary
         # ops: `other`'s attrs override `self`'s when non-empty, and
         # `allows_duplicate_labels` is the AND of both inputs.
@@ -5355,6 +5386,13 @@ class IndexedFrame(Frame):
         Returns
         -------
         DataFrame/Series
+
+        .. pandas-compat::
+            :meth:`pandas.Series.astype`, :meth:`pandas.DataFrame.astype`
+
+            Native cuDF parses duration strings directly into Arrow seconds.
+            For example, ``"106752 days 00:00:01"`` fits in seconds but exceeds
+            the nanosecond range used by pandas during parsing.
 
         Examples
         --------

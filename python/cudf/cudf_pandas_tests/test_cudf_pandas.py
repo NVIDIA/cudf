@@ -2203,6 +2203,24 @@ def test_as_proxy_object_doesnot_copy_series():
     tm.assert_series_equal(s, proxy_obj)
 
 
+@pytest.mark.parametrize("dtype", [{"x": "float32"}, "float32"])
+def test_partial_astype_copy_on_write(monkeypatch, dtype):
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    frame = xpd.DataFrame(
+        {"x": [1, 2], "y": np.array([3, 4], dtype="float32")}
+    )
+    with pytest.warns(pd.errors.Pandas4Warning):
+        result = frame.astype(dtype, copy=False)
+    assert result._fsproxy_state is _State.FAST
+    assert (
+        frame._fsproxy_fast._data["y"].data.owner
+        is result._fsproxy_fast._data["y"].data.owner
+    )
+    result.iloc[0, 1] = 5
+    assert frame.iloc[0, 1] == 3
+    assert result.iloc[0, 1] == 5
+
+
 def test_as_proxy_object_doesnot_copy_dataframe():
     df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
     proxy_obj = as_proxy_object(df)

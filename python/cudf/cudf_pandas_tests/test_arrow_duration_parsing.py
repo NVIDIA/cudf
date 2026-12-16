@@ -30,6 +30,8 @@ _FAST_INTEGERS = ("42", "-7", "+7", str(2**53 - 1), str(-(2**53 - 1)))
         str(2**63 - 1),
         str(-(2**63)),
         str(2**63),
+        str(2**64 + 1),
+        str(-(2**64) - 1),
     ],
 )
 def test_arrow_duration_parser_boundaries_match_pandas(unit, value):
@@ -132,6 +134,7 @@ def test_astype_ignore_preserves_copy_warning(valid, copy):
 @pytest.mark.parametrize(
     "value, state",
     [
+        ("1 days 1:02:03", _State.FAST),
         ("99999 days 23:59:59", _State.FAST),
         ("100000 days 00:00:00", _State.FAST),
         ("106751 days 23:47:16", _State.FAST),
@@ -173,19 +176,21 @@ def test_legacy_duration_clock_boundaries(
 @pytest.mark.parametrize(
     "source_dtype", [object, "string[python]", "string[pyarrow]"]
 )
-@pytest.mark.parametrize(
-    "value", ["1 days 00:00:00", "-1 days 23:59:59", "42"]
-)
-def test_arrow_duration_uses_source_dtype(monkeypatch, source_dtype, value):
+@pytest.mark.parametrize("value", ["1 days 1:02:03", "-1 days 23:59:59", "42"])
+@pytest.mark.parametrize("unit", ["s", "ns"])
+def test_arrow_duration_uses_source_dtype(
+    monkeypatch, source_dtype, value, unit
+):
     with disable_module_accelerator():
-        dtype = pd.ArrowDtype(pa.duration("s"))
-        expected = pd.Series([value], dtype=source_dtype).astype(
+        dtype = pd.ArrowDtype(pa.duration(unit))
+        expected = pd.Series([value, None], dtype=source_dtype).astype(
             dtype, errors="ignore"
         )
-    data = pd.Series([value], dtype=source_dtype)
-    fast = source_dtype == "string[pyarrow]" and (
-        value == "1 days 00:00:00" or (PANDAS_GE_31 and value == "42")
-    )
+    data = pd.Series([value, None], dtype=source_dtype)
+    fast = (
+        source_dtype == "string[pyarrow]"
+        or (source_dtype == "string[python]" and unit == "ns")
+    ) and (value == "1 days 1:02:03" or (PANDAS_GE_31 and value == "42"))
     with monkeypatch.context() as strict:
         if fast:
             strict.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")

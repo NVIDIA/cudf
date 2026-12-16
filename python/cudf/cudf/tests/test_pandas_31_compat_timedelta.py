@@ -37,15 +37,53 @@ def test_timedelta_frame_sum_overflow(axis):
             assert_eq(actual.sum(axis=axis), expected)
 
 
-def test_timedelta_frame_sum_large_values_cancel():
+@pytest.mark.parametrize("arrow", [False, True])
+def test_timedelta_frame_sum_large_values_cancel(arrow):
     frame = pd.DataFrame(
         {"a": [2**62, 2**62 + 2], "b": [-3, 0]}, dtype="m8[ns]"
     )
+    if arrow:
+        frame["b"] = pd.Series([-3, 0], dtype=pd.ArrowDtype(pa.duration("s")))
     with np.errstate(invalid="ignore"):
         expected = frame.sum(axis=None)
         result = cudf.from_pandas(frame).sum(axis=None)
+    if arrow:
+        assert result == expected
+    else:
+        assert result.dtype == expected.dtype
+        np.testing.assert_equal(result, expected)
+
+
+def test_timedelta_frame_sum_unit_overflow():
+    frame = cudf.DataFrame(
+        {
+            "a": np.array([10_000_000_000, 1], dtype="m8[s]"),
+            "b": np.array([0, 1], dtype="m8[ns]"),
+        }
+    )
+    with pytest.raises(OverflowError):
+        frame.sum(axis=None)
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"skipna": False}, {"min_count": 3}, {"min_count": 4}]
+)
+def test_timedelta_frame_sum_missing(kwargs):
+    frame = pd.DataFrame({"a": [1, None], "b": [3, 4]}, dtype="m8[ms]")
+    expected = frame.sum(axis=None, **kwargs)
+    result = cudf.from_pandas(frame).sum(axis=None, **kwargs)
     assert result.dtype == expected.dtype
     np.testing.assert_equal(result, expected)
+
+
+@pytest.mark.parametrize(
+    "kwargs, error", [({"skipna": 1}, ValueError), ({"unknown": 1}, TypeError)]
+)
+def test_timedelta_sum_invalid_arguments(kwargs, error):
+    series = pd.Series([-(2**62)] * 2, dtype="m8[ns]")
+    for obj in (series, cudf.from_pandas(series)):
+        with pytest.raises(error, match=next(iter(kwargs))):
+            obj.sum(**kwargs)
 
 
 def test_timedelta_sum_large_values_cancel():
@@ -129,7 +167,12 @@ def test_native_ignore_unsupported_arrow_duration_cast(as_frame):
 
 @pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
 def test_native_ignore_preserves_supported_duration_clock_cast(unit):
-    values = ["2 days 01:02:03", None, "99999 days 23:59:59"]
+    values = [
+        "1 days 1:02:03",
+        None,
+        "99999 days 23:59:59",
+        "106751 days 9:01:02",
+    ]
     dtype = pd.ArrowDtype(pa.duration(unit))
     with cudf.option_context("mode.pandas_compatible", True):
         actual = cudf.Series(values, dtype="string[pyarrow]").astype(
@@ -163,7 +206,21 @@ def test_native_arrow_fractional_duration_clock(unit, compatible):
     ]
 
 
+def test_large_arrow_duration_clock():
+    values = ["1 days 01:02:03"] * 65_536 + ["12345 days 22:33:44"]
+    dtype = pd.ArrowDtype(pa.duration("ns"))
+    expected = pd.Series(values, dtype="string[pyarrow]")
+    with cudf.option_context("mode.pandas_compatible", True):
+        source = cudf.from_pandas(expected)
+        assert_eq(expected.astype(dtype), source.astype(dtype))
+        # A malformed clock after the first batch must not parse as zero.
+        source.iloc[-1] = "12345 days 22:33:4x"
+        assert source.astype(dtype, errors="ignore") is source
+
+
 def test_native_arrow_seconds_beyond_nanosecond_limit():
+    # pandas parses through nanoseconds and raises OutOfBoundsDatetime
+    # (3.0) or OutOfBoundsTimedelta (3.1). Native seconds fit directly.
     with cudf.option_context("mode.pandas_compatible", False):
         result = cudf.Series(["106752 days 00:00:01"]).astype(
             pd.ArrowDtype(pa.duration("s"))

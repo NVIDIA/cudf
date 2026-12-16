@@ -91,3 +91,22 @@ def test_timedelta_multiply_unpaired_extrema():
         durations * factors,
         cudf.from_pandas(durations) * cudf.from_pandas(factors),
     )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="checked timedelta multiplication"
+)
+@pytest.mark.parametrize("dtype", ["uint64", "UInt64"])
+@pytest.mark.parametrize("data", [{1: 2**63 + 5}, {1: 2**63 + 5, 0: 1}])
+def test_timedelta_multiply_aligned_factors(dtype, data):
+    durations = pd.Series([1], dtype="m8[ns]")
+    factors = pd.Series(data, dtype=dtype)
+    left, right = cudf.from_pandas(durations), cudf.from_pandas(factors)
+    try:
+        expected = durations * factors
+    except pd.errors.OutOfBoundsTimedelta:
+        with pytest.raises(pd.errors.OutOfBoundsTimedelta):
+            left.mul(right)
+    else:
+        assert_eq(expected, left * right)
+        assert_eq(expected, right * left)

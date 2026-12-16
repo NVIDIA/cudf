@@ -225,10 +225,9 @@ _CategoricalAccessor = make_intermediate_proxy_type(
 
 
 def _fast_astype(frame, dtype, errors="raise"):
-    if not PANDAS_GE_31 or not len(frame):
-        # The older native parser accepts a restricted strptime format and
-        # can silently parse other Arrow duration strings as zero.
+    if not len(frame):
         mapping = cudf.api.types.is_dict_like(dtype)
+        # Empty columns bypass StringColumn.as_timedelta_column.
         targets = dtype.items() if mapping else ((None, dtype),)
         for name, target in targets:
             target = cudf.dtype(target)
@@ -236,22 +235,19 @@ def _fast_astype(frame, dtype, errors="raise"):
                 columns = (frame._data[name],) if mapping else frame._columns
                 if any(
                     isinstance(col, cudf.core.column.StringColumn)
-                    and (
-                        not col._supports_arrow_duration_source(target)
-                        or (
-                            len(col)
-                            and col._arrow_duration_format(target) is None
-                        )
-                    )
+                    and not col._supports_arrow_duration_source(target)
                     for col in columns
                 ):
                     raise NotImplementedError(
                         "Use the pandas Arrow duration parser"
                     )
+    if isinstance(frame, cudf.DataFrame):
+        # Share buffers for unchanged dtypes without sharing mutable columns.
+        frame = frame.copy(deep=False)
     # Let pandas apply "ignore" if the GPU cannot complete the cast. This
     # also lets pandas handle partially convertible DataFrame dtype mappings.
     return frame.astype(
-        dtype, errors="raise" if errors == "ignore" else errors
+        dtype, copy=False, errors="raise" if errors == "ignore" else errors
     )
 
 

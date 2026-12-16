@@ -24,7 +24,7 @@ from collections.abc import (
     Sequence,
 )
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, Literal, Self, assert_never
+from typing import TYPE_CHECKING, Any, Literal, Self, assert_never, cast
 
 import cupy
 import numpy as np
@@ -58,6 +58,7 @@ from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
     ColumnBase,
+    TimeDeltaColumn,
     access_columns,
     as_column,
     column_empty,
@@ -7265,18 +7266,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             and op == "sum"
             and source._num_columns
             and all(
-                isinstance(col.dtype, np.dtype) and col.dtype.kind == "m"
-                for col in source._columns
+                isinstance(col, TimeDeltaColumn) for col in source._columns
             )
         ):
-            # Partial sums can overflow before values in other columns cancel.
-            dtype = find_common_type([col.dtype for col in source._columns])
-            result = concat_columns(
-                [col.astype(dtype) for col in source._columns]
-            ).sum(**kwargs)
-            if result is pd.NaT:
-                return np.timedelta64("NaT").astype(dtype)
-            return result.to_timedelta64()
+            return TimeDeltaColumn._sum_columns(
+                cast("tuple[TimeDeltaColumn, ...]", source._columns), **kwargs
+            )
         if (
             reduction_axis == 2
             and op in {"kurtosis", "skew"}
@@ -7744,8 +7739,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 )
             result = as_column(result, dtype=result_dtype)
             if mask is not None:
-                mask_buff, null_count = mask._column.as_mask()
-                result = result.set_mask(mask_buff, null_count)
+                # Keep undefined durations null even for fully valid rows.
+                valid = mask._column
+                if result.dtype.kind == "m" and result.nullable:
+                    valid = valid & result._get_mask_as_column()
+                result = result.set_mask(*valid.as_mask())
             return Series._from_column(
                 result, index=self.index, attrs=self.attrs
             )

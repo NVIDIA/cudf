@@ -18,6 +18,11 @@ def test_timedelta_calendar_units_match_pandas(unit):
     values = np.array([1, 2, -1, 0, 12], dtype=f"m8[{unit}]")
     values[-1] = "NaT"
     assert_eq(pd.Series(values), cudf.Series(values))
+    with cudf.option_context("mode.pandas_compatible", False):
+        assert_eq(
+            cudf.Series(values).astype(object),
+            cudf.Series(values, dtype=object),
+        )
     assert_eq(
         pd.Series(values, dtype="category"),
         cudf.Series(values, dtype="category"),

@@ -418,18 +418,42 @@ class StringColumn(ColumnBase, Scannable):
         return isinstance(self.dtype, pd.ArrowDtype) or self.is_all_null
 
     def _arrow_duration_format(self, dtype: pd.ArrowDtype) -> str | None:
-        clock = r"[0-9]{1,6} days ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
-        if PANDAS_GE_31:
-            clock = "(" + clock + r"(\.[0-9]{1,9})?|NaT)"
-        if self.matches_re(clock + r"\Z", 0).all():
-            fmt = "%D days %H:%M:%S"
+        # libcudf's regex scratch scales with both program size and row
+        # count. Validate column views in batches to bound peak memory.
+        batch = 1 << 16
+        fmt = "%D days %H:%M:%S"
+        if len(self) > batch and not self.is_all_null:
+            # %2f checks for exactly two digits, while %H:%M:%S checks
+            # the ranges. Day counts with up to five digits always fit in ns.
+            width = len(" days HH:MM:SS")
+            suffix = self.slice_strings(-width, None)
+            if (
+                suffix.is_timestamp(" days %2f:%2f:%2f")
+                & suffix.is_timestamp(" days %H:%M:%S")
+            ).all():
+                days = self.slice_strings(0, -width)
+                if (
+                    days.is_all_integer(np.dtype(np.uint32))
+                    and not (
+                        (days.count_bytes() > 5) | days.str_contains("+")
+                    ).any()
+                ):
+                    return fmt
+
+        def matches(pattern: str) -> bool:
+            return all(
+                self.slice(i, min(i + batch, len(self)))
+                .matches_re(pattern + r"\Z", 0)
+                .all()
+                for i in range(0, len(self), batch)
+            )
+
+        clock = r"[0-9]{1,6} days ([01]?[0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
+        if matches("(" + clock + r"(\.[0-9]{1,9})?|NaT)"):
             magnitude = self
-        elif (
-            PANDAS_GE_31
-            and self.matches_re(r"(-?[0-9]{1,6} days|NaT)\Z", 0).all()
-        ):
+        elif PANDAS_GE_31 and matches(r"(-?[0-9]{1,6} days|NaT)"):
             fmt = "%D days"
-            magnitude = self.replace_with_backrefs(r"^-(.+)", r"\1")
+            magnitude = self.replace_str("-", "")
         else:
             return None
         # Only libcudf's seconds parser can bypass the nanosecond intermediate.
@@ -438,19 +462,29 @@ class StringColumn(ColumnBase, Scannable):
         ):
             six_digit_days = magnitude.slice_strings(6, 11) == " days"
             latest = "106751 days 23:47:16.854775807"
-            if (six_digit_days & (magnitude > latest)).any():
-                return None
+            too_late = six_digit_days & (magnitude > latest)
+            if too_late.any():
+                # A one-digit hour on the last day fits despite sorting
+                # lexicographically after the two-digit cutoff.
+                early_hour = (magnitude.slice_strings(0, 6) == "106751") & (
+                    magnitude.slice_strings(13, 14) == ":"
+                )
+                if (too_late & ~early_hour).any():
+                    return None
         return fmt
 
     def as_timedelta_column(self, dtype: np.dtype) -> TimeDeltaColumn:
-        if PANDAS_GE_31 and isinstance(dtype, pd.ArrowDtype):
-            if cudf.get_option(
-                "mode.pandas_compatible"
-            ) and not self._supports_arrow_duration_source(dtype):
+        compatible = cudf.get_option("mode.pandas_compatible")
+        if isinstance(dtype, pd.ArrowDtype) and (PANDAS_GE_31 or compatible):
+            if compatible and not self._supports_arrow_duration_source(dtype):
                 raise ValueError("Cannot specify a unit for this string dtype")
-            # Check spelling and width before parsing. Larger inputs can wrap
-            # in the int64 parser and must already use pandas' precision rules.
-            if not self.matches_re(r"[+-]?[0-9]{1,16}\Z", 0).all():
+            # Bound the width before conversion so long integers cannot
+            # wrap before the precision check below. Allow a leading sign.
+            if (
+                not PANDAS_GE_31
+                or not self.is_all_integer()
+                or (self.count_bytes() > 17).any()
+            ):
                 fmt = self._arrow_duration_format(dtype)
                 if fmt is not None:
                     return self.strptime(dtype, fmt)  # type: ignore[return-value]

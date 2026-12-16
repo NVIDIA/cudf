@@ -2137,6 +2137,14 @@ class Index(SingleColumnFrame):
     @property
     @_performance_tracking
     def hasnans(self) -> bool:
+        """
+        Return True if any values are missing.
+
+        With pandas 3.1 or later, Arrow floating-point values use the
+        validity mask to identify missing values. The same applies to
+        pandas nullable floats in pandas-compatible mode. In these cases,
+        a valid NaN does not count as missing.
+        """
         return self._column.has_nulls(include_nan=self._column._nan_is_null)
 
     @_performance_tracking

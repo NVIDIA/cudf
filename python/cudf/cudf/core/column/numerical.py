@@ -726,11 +726,8 @@ class NumericalColumn(NumericalBaseColumn):
                     rhs_all_zero = rhs_value == 0
                     if rhs_all_zero:
                         rhs_has_negative_zero = np.signbit(rhs_value)
-            if (
-                rhs_all_zero
-                and not res.dtype.kind == "b"
-                or res.null_count == 0
-            ):
+            # CuPy cannot view a masked result as a dense array.
+            if res.null_count == 0:
                 result_values = res.values
                 if result_values.size != 0:
                     result_is_inf = cp.isinf(result_values)

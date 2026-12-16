@@ -84,20 +84,21 @@ class DecimalColumn(NumericalBaseColumn):
                 f"Rounding to {decimals} digits will not fit in precision "
                 f"of {self.dtype.pyarrow_dtype}"
             )
-        rounded = super()._round(decimals, plc_how)
+        # The intermediate scale can be below -38, outside the range
+        # supported by Decimal128Dtype. Keep it in libcudf until rescaled.
+        with self.access(mode="read", scope="internal"):
+            original_type = self.plc_column.type()
+            rounded = plc.round.round(self.plc_column, decimals, plc_how)
         # Check the extrema before restoring the declared scale. Rescaling
         # first can overflow the underlying integer before we see the carry.
-        for value in rounded.minmax():
-            if (
-                isinstance(value, Decimal)
-                and value
-                and value.adjusted() >= self.precision - self.scale
-            ):
-                raise pa.ArrowInvalid(
-                    f"Rounded value {value} does not fit in precision "
-                    f"of {self.dtype.pyarrow_dtype}"
-                )
-        return cast("NumericalBaseColumn", rounded.astype(self.dtype))
+        for scalar in plc.reduce.minmax(rounded):
+            scalar.to_arrow().cast(self.dtype.pyarrow_dtype)
+        return cast(
+            "NumericalBaseColumn",
+            ColumnBase.create(
+                plc.unary.cast(rounded, original_type), self.dtype
+            ),
+        )
 
     def _adjust_reduce_result_dtype(
         self,

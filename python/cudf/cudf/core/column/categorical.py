@@ -243,20 +243,26 @@ class CategoricalColumn(ColumnBase):
             and is_pandas_nullable_extension_dtype(other.dtype)
         )
         arrow_left = nullable_left and isinstance(other.dtype, pd.ArrowDtype)
+        # NumPy conversion of an extension array with missing integers
+        # yields float64 or an object array containing pd.NA, depending on
+        # the pandas option. An Arrow left operand compares directly.
+        distinguish = pd.options.future.distinguish_nan_and_na
+        missing_categories = not arrow_left and self.has_nulls()
+        missing_numbers = (
+            categorical_left
+            and is_pandas_nullable_extension_dtype(other.dtype)
+            and other.has_nulls()
+        )
         if (
-            self.has_nulls()
+            missing_categories
             and (
                 categories_dtype.kind == "b"
                 or isinstance(categories_dtype, pd.StringDtype)
                 and categories_dtype.na_value is pd.NA
+                or distinguish
+                and categories_dtype.kind in "iuf"
             )
-            and not arrow_left
-        ) or (
-            categorical_left
-            and other.dtype.kind == "b"
-            and is_pandas_nullable_extension_dtype(other.dtype)
-            and other.has_nulls()
-        ):
+        ) or (missing_numbers and (other.dtype.kind == "b" or distinguish)):
             raise TypeError("boolean value of NA is ambiguous")
 
         if categories_dtype.kind not in "biuf" or (
@@ -272,6 +278,15 @@ class CategoricalColumn(ColumnBase):
                 )
         else:
             values = self._get_decategorized_column()
+            if (
+                missing_categories
+                and categories_dtype.kind in "iu"
+                or missing_numbers
+                and other.dtype.kind in "iu"
+            ):
+                values = values.astype(np.dtype("float64"))
+                if categorical_left:
+                    other = other.astype(np.dtype("float64"))
             result = other._binaryop(values, op)
         if nullable_left:
             return result.astype(

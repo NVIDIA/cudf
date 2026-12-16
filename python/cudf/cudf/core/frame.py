@@ -24,13 +24,14 @@ from cudf.api.types import (
     is_scalar,
     is_string_dtype,
 )
-from cudf.core._compat import uses_masked_float_validity
+from cudf.core._compat import uses_float_validity
 from cudf.core._internals import copying, sorting
 from cudf.core.abc import Serializable
 from cudf.core.column import (
     ColumnBase,
     access_columns,
     as_column,
+    column_empty,
     deserialize_columns,
     serialize_columns,
 )
@@ -66,6 +67,13 @@ if TYPE_CHECKING:
     from cudf.core.series import Series
 
 
+class _BroadcastFills(NamedTuple):
+    """Fill values converted to each operand's dtype before promotion."""
+
+    left: Any
+    right: Any
+
+
 class _BroadcastScalar(NamedTuple):
     """A typed scalar that expands only while its result column is computed."""
 
@@ -74,6 +82,8 @@ class _BroadcastScalar(NamedTuple):
     result_dtype: DtypeObj | None = None
 
     def to_column(self, size: int) -> ColumnBase:
+        if self.value is pd.NA or self.value is None:
+            return column_empty(size, dtype=self.dtype)
         if isinstance(self.value, pa.Scalar):
             scalar = self.value.cast(cudf_dtype_to_pa_type(self.dtype))
             return ColumnBase.create(
@@ -1814,6 +1824,10 @@ class Frame(BinaryOperand, Scannable, Serializable):
             right_is_column = isinstance(right_column, ColumnBase)
             if fill_value is not None:
                 if left_is_column and right_is_column:
+                    if isinstance(fill_value, _BroadcastFills):
+                        left_fill, right_fill = fill_value
+                    else:
+                        left_fill = right_fill = fill_value
                     # ``has_nulls(include_nan=True)`` covers both validity-mask
                     # nulls and NaN-as-null floats (the latter is how columns
                     # are represented in ``mode.pandas_compatible``).
@@ -1829,8 +1843,8 @@ class Frame(BinaryOperand, Scannable, Serializable):
                         output_mask, output_null_count = (
                             output_validity.as_mask()
                         )
-                        left_column = left_column.fillna(fill_value)
-                        right_column = right_column.fillna(fill_value)
+                        left_column = left_column.fillna(left_fill)
+                        right_column = right_column.fillna(right_fill)
                         # Arrow checks for zero divisors before the result
                         # mask is applied. Never divide at a shared null.
                         if fn == "__floordiv__" and output_null_count:
@@ -1843,9 +1857,9 @@ class Frame(BinaryOperand, Scannable, Serializable):
                                     output_mask, output_null_count
                                 )
                     elif left_has_nulls:
-                        left_column = left_column.fillna(fill_value)
+                        left_column = left_column.fillna(left_fill)
                     elif right_has_nulls:
-                        right_column = right_column.fillna(fill_value)
+                        right_column = right_column.fillna(right_fill)
                 elif left_is_column:
                     if left_column.has_nulls(include_nan=True):
                         left_column = left_column.fillna(fill_value)
@@ -1876,6 +1890,11 @@ class Frame(BinaryOperand, Scannable, Serializable):
                 )
 
             if output_mask is not None:
+                # Arithmetic itself can produce additional nulls (e.g. 0 / 0).
+                if outcol.has_nulls():
+                    output_mask, output_null_count = (
+                        output_validity & outcol.is_valid()
+                    ).as_mask()
                 outcol = outcol.set_mask(output_mask, output_null_count)
 
             if result_dtype is not None and outcol.dtype != result_dtype:
@@ -1956,7 +1975,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
                         out, dtype=target_dtype, nan_as_null=False
                     ).set_mask(mask_buff, null_count)
                     if (
-                        uses_masked_float_validity(target_dtype)
+                        uses_float_validity(target_dtype)
                         and not pd.options.future.distinguish_nan_and_na
                     ):
                         result = result.nans_to_nulls()

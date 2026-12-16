@@ -302,3 +302,20 @@ def test_nullable_float_hasnans_uses_current_bitmap_policy(dtype):
             missing = not compatible and dtype == "Float64"
             assert actual.hasnans is missing
             assert index.hasnans is missing
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow ufunc semantics"
+)
+@pytest.mark.parametrize("distinguish", [False, True])
+def test_arrow_ufunc_invalid_result(distinguish):
+    with (
+        pd.option_context("future.distinguish_nan_and_na", distinguish),
+        cudf.option_context("mode.pandas_compatible", True),
+        np.errstate(invalid="ignore"),
+    ):
+        source = pd.Series([-1.0, 4.0], dtype="double[pyarrow]")
+        expected = np.sqrt(source)
+        actual = np.sqrt(cudf.from_pandas(source))
+        assert_eq(actual.isna(), expected.isna())
+        assert_eq(actual, expected)

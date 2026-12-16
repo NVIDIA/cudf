@@ -387,3 +387,100 @@ def test_numeric_categorical_arithmetic_raises(dtype, op):
     with cudf.option_context("mode.pandas_compatible", True):
         with pytest.raises(TypeError):
             op(cudf.from_pandas(numbers), cudf.from_pandas(categories))
+
+
+@pytest.mark.parametrize("op", [operator.eq, operator.ne])
+@pytest.mark.parametrize("categorical_left", [False, True])
+@pytest.mark.parametrize(
+    "dtype,missing",
+    [
+        ("int64", None),
+        ("int64", "category"),
+        ("Int64", "category"),
+        ("Int64", "number"),
+        ("int64[pyarrow]", "category"),
+        ("int64[pyarrow]", "number"),
+    ],
+)
+@pytest.mark.parametrize("distinguish", [False, True])
+def test_numeric_categorical_comparison_missing(
+    op, categorical_left, dtype, missing, distinguish
+):
+    with (
+        pd.option_context("future.distinguish_nan_and_na", distinguish),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        categories = pd.Series(
+            pd.Categorical.from_codes(
+                [0, -1 if missing == "category" else 0],
+                categories=pd.Index([2**53 + 1], dtype="Int64"),
+            )
+        )
+        numbers = pd.Series(
+            [2**53, None if missing == "number" else 0], dtype=dtype
+        )
+        left, right = (
+            (categories, numbers)
+            if categorical_left
+            else (numbers, categories)
+        )
+        lhs, rhs = cudf.from_pandas(left), cudf.from_pandas(right)
+        try:
+            expected = op(left, right)
+        except TypeError:
+            with pytest.raises(
+                TypeError, match="boolean value of NA is ambiguous"
+            ):
+                op(lhs, rhs)
+        else:
+            assert_eq(op(lhs, rhs), expected)
+
+
+@pytest.mark.parametrize("dtype", ["Float64", "double[pyarrow]"])
+def test_categorical_compare_missing_float(dtype):
+    with pd.option_context("future.distinguish_nan_and_na", True):
+        left = pd.Series(
+            pd.Categorical.from_codes([0, 0], pd.Index([1], dtype="Int64"))
+        )
+        right = pd.Series([1.0, None], dtype=dtype)
+        for lhs, rhs in (
+            (left, right),
+            (cudf.from_pandas(left), cudf.from_pandas(right)),
+        ):
+            with pytest.raises(
+                TypeError, match="boolean value of NA is ambiguous"
+            ):
+                lhs == rhs
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical broadcasting"
+)
+@pytest.mark.parametrize(
+    "op", [operator.lt, operator.le, operator.gt, operator.ge]
+)
+@pytest.mark.parametrize("value", [1, None])
+def test_ordered_categorical_series_broadcast(op, value):
+    dtype = pd.CategoricalDtype([2, 1], ordered=True)
+    frame = pd.DataFrame({"a": [2, 1]}, dtype=dtype)
+    series = pd.Series([value], index=frame.columns, dtype=dtype)
+    with cudf.option_context("mode.pandas_compatible", True):
+        assert_eq(
+            op(cudf.from_pandas(frame), cudf.from_pandas(series)),
+            op(frame, series),
+        )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical broadcasting"
+)
+@pytest.mark.parametrize("ordered", [True, False])
+def test_numeric_ordered_categorical_series_broadcast_rejected(ordered):
+    dtype = pd.CategoricalDtype([2, 1], ordered=ordered)
+    frame = pd.DataFrame({"a": [2, 1]})
+    series = pd.Series([1], index=frame.columns, dtype=dtype)
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pytest.raises(TypeError):
+            frame < series
+        with pytest.raises(TypeError):
+            cudf.from_pandas(frame) < cudf.from_pandas(series)

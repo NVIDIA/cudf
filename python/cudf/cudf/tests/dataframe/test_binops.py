@@ -977,3 +977,126 @@ def test_arrow_broadcast_division_shared_nulls(op):
         cudf.from_pandas(series), fill_value=0
     )
     assert_eq(actual, expected)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+@pytest.mark.parametrize("missing_left", [False, True])
+@pytest.mark.parametrize("dtype", ["Float32", "float32[pyarrow]"])
+def test_broadcast_fill_rounds_before_promotion(missing_left, dtype):
+    value = -float(np.float32(0.1))
+    wide = "Float64" if dtype == "Float32" else "double[pyarrow]"
+    frame = pd.DataFrame(
+        {"a": [None if missing_left else value]},
+        dtype=dtype if missing_left else wide,
+    )
+    series = pd.Series(
+        [value if missing_left else None],
+        index=frame.columns,
+        dtype=wide if missing_left else dtype,
+    )
+    expected = frame.add(series, fill_value=0.1)
+    actual = cudf.from_pandas(frame).add(
+        cudf.from_pandas(series), fill_value=0.1
+    )
+    assert actual.iloc[0, 0] == expected.iloc[0, 0] == 0
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+def test_broadcast_fill_rounds_alignment_nulls():
+    frame = pd.DataFrame({"a": [-float(np.float32(0.1))]}, dtype="Float64")
+    series = pd.Series([2], dtype="Float32", index=["b"])
+    expected = frame.add(series, fill_value=0.1)
+    actual = cudf.from_pandas(frame).add(
+        cudf.from_pandas(series), fill_value=0.1
+    )
+    assert actual["a"].iloc[0] == expected["a"].iloc[0] == 0
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+@pytest.mark.parametrize("op", ["floordiv", "rfloordiv"])
+def test_arrow_broadcast_floordiv_filled_alignment_overflow(op):
+    value, dtype, other_dtype, fill = (
+        (-128, "int8[pyarrow]", "int16[pyarrow]", -1)
+        if op == "floordiv"
+        else (-1, "int16[pyarrow]", "int8[pyarrow]", -128)
+    )
+    frame = pd.DataFrame({"a": [value, None]}, dtype=dtype)
+    series = pd.Series([2], dtype=other_dtype, index=["b"])
+    for lhs, rhs in (
+        (frame, series),
+        (cudf.from_pandas(frame), cudf.from_pandas(series)),
+    ):
+        with pytest.raises(pa.ArrowInvalid):
+            getattr(lhs, op)(rhs, fill_value=fill)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+@pytest.mark.parametrize("op", ["floordiv", "rfloordiv"])
+@pytest.mark.parametrize(
+    "dividend,divisor,fill",
+    [
+        (-128, None, -1),
+        (None, -1, -128),
+        (-128, None, 1),
+        (None, 7, 2),
+        (None, None, -1),
+    ],
+)
+def test_arrow_broadcast_floordiv_filled(op, dividend, divisor, fill):
+    first = (dividend, "int8[pyarrow]")
+    second = (divisor, "int16[pyarrow]")
+    if op == "rfloordiv":
+        first, second = second, first
+    frame = pd.DataFrame({"a": [first[0]]}, dtype=first[1])
+    series = pd.Series([second[0]], index=frame.columns, dtype=second[1])
+    actual = cudf.from_pandas(frame)
+    other = cudf.from_pandas(series)
+    if dividend == -128 and fill == -1 or divisor == -1 and fill == -128:
+        for lhs, rhs in ((frame, series), (actual, other)):
+            with pytest.raises(pa.ArrowInvalid):
+                getattr(lhs, op)(rhs, fill_value=fill)
+    else:
+        assert_eq(
+            getattr(actual, op)(other, fill_value=fill),
+            getattr(frame, op)(series, fill_value=fill),
+        )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+@pytest.mark.parametrize("distinguish", [True, False])
+def test_broadcast_fill_preserves_arithmetic_nulls(distinguish):
+    with (
+        pd.option_context("future.distinguish_nan_and_na", distinguish),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        frame = pd.DataFrame({"a": [None, 0.0, 2.0]}, dtype="Float64")
+        series = pd.Series([None], index=frame.columns, dtype="Float64")
+        expected = frame.truediv(series, fill_value=0)
+        actual = cudf.from_pandas(frame).truediv(
+            cudf.from_pandas(series), fill_value=0
+        )
+        assert_eq(actual.isna(), expected.isna())
+        assert_eq(actual, expected)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+@pytest.mark.parametrize("op", [operator.and_, operator.or_, operator.xor])
+def test_numpy_frame_null_arrow_boolean_broadcast(op):
+    frame = pd.DataFrame({"a": [False, True]})
+    series = pd.Series([None], index=frame.columns, dtype="bool[pyarrow]")
+    assert_eq(
+        op(cudf.from_pandas(frame), cudf.from_pandas(series)),
+        op(frame, series),
+    )

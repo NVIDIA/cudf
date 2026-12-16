@@ -908,15 +908,18 @@ class GroupBy(Serializable, Reducible, Scannable):
             count_dtype = pd.Int64Dtype()
         if count_dtype is not None:
             if isinstance(result, Series):
+                col = result._column
+                with col.access(mode="read", scope="internal"):
+                    counts = ColumnBase.create(col.plc_column, count_dtype)
                 result = Series._from_column(
-                    ColumnBase.create(result._column.plc_column, count_dtype),
-                    name=result.name,
-                    index=result.index,
+                    counts, name=result.name, index=result.index
                 )
             elif "size" in result._column_names:
-                result._data["size"] = ColumnBase.create(
-                    result._data["size"].plc_column, count_dtype
-                )
+                col = result._data["size"]
+                with col.access(mode="read", scope="internal"):
+                    result._data["size"] = ColumnBase.create(
+                        col.plc_column, count_dtype
+                    )
         if not self._as_index:
             result = result.rename("size").reset_index()
         return result

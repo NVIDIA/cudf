@@ -164,3 +164,10 @@ def test_get_loc_skips_uniqueness(monkeypatch):
     monkeypatch.setattr(cudf.MultiIndex, "is_unique", property(unexpected))
     assert index.get_loc(("b", 2)) == 2
     assert index.get_loc(("a",)) == slice(0, 2)
+
+
+@pytest.mark.parametrize("data", [[(1,), (2,)], [(1,), (2,), (2,)]])
+@pytest.mark.parametrize("key", [1, (1,)])
+def test_get_loc_single_level_key_form(data, key):
+    source = pd.MultiIndex.from_tuples(data)
+    assert_eq(cudf.from_pandas(source).get_loc(key), source.get_loc(key))

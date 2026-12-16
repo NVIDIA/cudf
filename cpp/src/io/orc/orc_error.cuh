@@ -14,6 +14,7 @@ namespace cudf::io::orc::detail {
 enum class error_code : kernel_error::value_type {
   INVALID_DATA_STREAM  = 1 << 0,
   UNREPRESENTABLE_DATE = 1 << 1,
+  LIST_SIZE_OVERFLOW   = 1 << 2,
 };
 
 /**

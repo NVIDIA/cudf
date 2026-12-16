@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -121,8 +122,20 @@ def test_multiindex_isin_rejects_each_malformed_tuple(values):
 def test_isin_checks_scalar_entries_and_accepts_array_like_tuples():
     source = pd.MultiIndex.from_tuples([("a", 1), ("b", 2)])
     actual = cudf.from_pandas(source)
-    for bad in (None, "ab", 1):
+    for bad in (None, "ab", 1, np.array(7)):
         for axis in (source, actual):
             with pytest.raises(ValueError, match=r"a scalar .* at position 1"):
                 axis.isin([("b", 2), bad])
     assert_eq(actual.isin([["a", 1]]), source.isin([["a", 1]]))
+
+    with pytest.raises(
+        ValueError, match=r"a scalar \(str\) at position 1"
+    ) as exc:
+        actual.isin([("b", 2), "private label"])
+    assert "private label" not in str(exc.value)
+
+
+def test_multiindex_isin_accepts_series_entry():
+    source = pd.MultiIndex.from_tuples([(1, 2), (3, 4)])
+    values = [(3, 4), pd.Series([1, 2])]
+    assert_eq(cudf.from_pandas(source).isin(values), source.isin(values))

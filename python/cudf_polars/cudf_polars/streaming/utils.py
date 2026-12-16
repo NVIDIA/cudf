@@ -130,14 +130,13 @@ def _contains_over(exprs: Sequence[Expr]) -> bool:
 
 
 def _contains_unsupported_fill_strategy(exprs: Sequence[Expr]) -> bool:
-    for e in traversal(exprs):
-        if (
-            isinstance(e, UnaryFunction)
-            and e.name == "fill_null_with_strategy"
-            and e.options[0] not in ("zero", "one")
-        ):
-            return True
-    return False
+    """Return True if any expression contains a non-pointwise fill_null strategy."""
+    return any(
+        isinstance(e, UnaryFunction)
+        and e.name == "fill_null_with_strategy"
+        and not e.is_pointwise
+        for e in traversal(exprs)
+    )
 
 
 _INPUT_ORDER_WINDOW_OPS = frozenset(

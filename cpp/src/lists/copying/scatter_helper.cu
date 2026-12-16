@@ -6,6 +6,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/get_value.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/valid_if.cuh>
 #include <cudf/lists/detail/copying.hpp>
 #include <cudf/lists/detail/scatter_helper.cuh>
@@ -165,7 +166,7 @@ struct list_child_constructor {
                                                       mr);
 
     thrust::transform(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      cudf::detail::exec_policy_nosync(stream, mr),
       cuda::counting_iterator<cudf::size_type>{0},
       cuda::counting_iterator{child_column->size()},
       child_column->mutable_view().begin<T>(),
@@ -212,12 +213,12 @@ struct list_child_constructor {
     if (num_child_rows == 0) { return make_empty_column(type_id::STRING); }
 
     auto string_views = cuda::device_buffer<string_view>(
-      stream, cudf::get_current_device_resource_ref(), num_child_rows, cuda::no_init);
+      stream, mr.get_temporary_mr(), num_child_rows, cuda::no_init);
 
     auto const null_string_view = string_view{nullptr, 0};  // placeholder for factory function
 
     thrust::transform(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      cudf::detail::exec_policy_nosync(stream, mr),
       cuda::counting_iterator<size_type>{0},
       cuda::counting_iterator{static_cast<size_type>(string_views.size())},
       string_views.begin(),
@@ -235,9 +236,8 @@ struct list_child_constructor {
         auto row_index         = d_list_vector[list_index].row_index();
         auto actual_list_row = d_list_vector[list_index].bind_to_column(source_lists, target_lists);
         auto lists_column    = actual_list_row.get_column();
-        auto lists_offsets_ptr    = lists_column.offsets().template data<int32_t>();
         auto child_strings_column = lists_column.child();
-        auto strings_offset       = lists_offsets_ptr[row_index] + intra_index;
+        auto strings_offset       = lists_column.offset_at(row_index) + intra_index;
 
         if (child_strings_column.is_null(strings_offset)) { return null_string_view; }
         auto const d_str = child_strings_column.template element<string_view>(strings_offset);
@@ -278,13 +278,13 @@ struct list_child_constructor {
     }
 
     auto child_list_views = cuda::device_buffer<unbound_list_view>(
-      stream, cudf::get_current_device_resource_ref(), num_child_rows, cuda::no_init);
+      stream, mr.get_temporary_mr(), num_child_rows, cuda::no_init);
 
     // Convert from parent list_device_view instances to child list_device_views.
     // For instance, if a parent list_device_view has 3 elements, it should have 3 corresponding
     // child list_device_view instances.
     thrust::transform(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      cudf::detail::exec_policy_nosync(stream, mr),
       cuda::counting_iterator<size_type>{0},
       cuda::counting_iterator{static_cast<size_type>(child_list_views.size())},
       child_list_views.begin(),
@@ -303,11 +303,10 @@ struct list_child_constructor {
         auto actual_list_row = d_list_vector[list_index].bind_to_column(source_lists, target_lists);
         auto lists_column    = actual_list_row.get_column();
         auto child_lists_column = lists_column.child();
-        auto lists_offsets_ptr  = lists_column.offsets().template data<int32_t>();
         auto child_lists_offsets_ptr =
           child_lists_column.child(lists_column_view::offsets_column_index)
             .template data<int32_t>();
-        auto child_row_index = lists_offsets_ptr[row_index] + intra_index;
+        auto child_row_index = lists_column.offset_at(row_index) + intra_index;
         auto size =
           child_lists_offsets_ptr[child_row_index + 1] - child_lists_offsets_ptr[child_row_index];
         return unbound_list_view{label, child_row_index, size};
@@ -378,13 +377,14 @@ struct list_child_constructor {
                                           cudf::size_type const& structs_list_num_rows,
                                           column_view const& structs_list_offsets,
                                           bitmask_type const* structs_list_nullmask,
-                                          cudf::size_type const& structs_list_null_count) {
+                                          cudf::size_type const& structs_list_null_count,
+                                          cudf::size_type const& structs_list_offset) {
       return lists_column_view(column_view(data_type{type_id::LIST},
                                            structs_list_num_rows,
                                            nullptr,
                                            structs_list_nullmask,
                                            structs_list_null_count,
-                                           0,
+                                           structs_list_offset,
                                            {structs_list_offsets, structs_member}));
     };
 
@@ -394,7 +394,8 @@ struct list_child_constructor {
                                            source_lists_column_view.size(),
                                            source_lists_column_view.offsets(),
                                            source_lists_column_view.null_mask(),
-                                           source_lists_column_view.null_count());
+                                           source_lists_column_view.null_count(),
+                                           source_lists_column_view.offset());
       });
 
     auto const iter_target_member_as_list =
@@ -403,7 +404,8 @@ struct list_child_constructor {
                                            target_lists_column_view.size(),
                                            target_lists_column_view.offsets(),
                                            target_lists_column_view.null_mask(),
-                                           target_lists_column_view.null_count());
+                                           target_lists_column_view.null_count(),
+                                           target_lists_column_view.offset());
       });
 
     std::transform(iter_source_member_as_list,

@@ -448,7 +448,7 @@ TEST_F(TextBytePairEncoding, NonEmptyNulls)
                                                       cudf::test::iterators::null_at(1) + 3);
   auto with_nulls = cudf::make_strings_column(3,
                                               std::move(contents.children.front()),
-                                              std::move(*contents.data),
+                                              std::move(*contents.data).template as_type<char>(),
                                               1,
                                               std::move(null_mask.first));
 

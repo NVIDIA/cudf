@@ -14,8 +14,6 @@
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/resource_ref.hpp>
-
 #include <cuda/stream>
 
 #include <nanoarrow/nanoarrow.h>
@@ -43,7 +41,7 @@ std::unique_ptr<column> make_empty_column_from_schema(ArrowSchema const* schema,
     case type_id::EMPTY: {
       return std::make_unique<column>(data_type(type_id::EMPTY),
                                       0,
-                                      rmm::device_buffer{},
+                                      cuda::device_buffer<std::byte>{stream, mr.get_output_mr()},
                                       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
                                       0);
     }
@@ -131,10 +129,7 @@ std::unique_ptr<table> from_arrow_stream(ArrowArrayStream* input,
   if (chunks.size() == 1) { return std::move(chunks[0]); }
   auto chunk_views = std::vector<table_view>{};
   chunk_views.reserve(chunks.size());
-  std::transform(
-    chunks.begin(), chunks.end(), std::back_inserter(chunk_views), [](auto const& chunk) {
-      return chunk->view();
-    });
+  std::ranges::transform(chunks, std::back_inserter(chunk_views), &table::view);
   return cudf::detail::concatenate(chunk_views, stream, mr);
 }
 
@@ -180,10 +175,7 @@ std::unique_ptr<column> from_arrow_stream_column(ArrowArrayStream* input,
   if (chunks.size() == 1) { return std::move(chunks[0]); }
   auto chunk_views = std::vector<column_view>{};
   chunk_views.reserve(chunks.size());
-  std::transform(
-    chunks.begin(), chunks.end(), std::back_inserter(chunk_views), [](auto const& chunk) {
-      return chunk->view();
-    });
+  std::ranges::transform(chunks, std::back_inserter(chunk_views), &column::view);
   return cudf::detail::concatenate(chunk_views, stream, mr);
 }
 

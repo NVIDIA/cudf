@@ -180,3 +180,29 @@ def test_from_arrow_keeps_rows_without_columns(offset, size, monkeypatch):
     assert actual._fsproxy_state is _State.FAST
     with disable_module_accelerator():
         pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
+@pytest.mark.parametrize("dtype", [object, str])
+@pytest.mark.parametrize("keyword", ["data", "table"])
+def test_from_arrow_unicode_column_axis(dtype, keyword, monkeypatch):
+    with disable_module_accelerator():
+        source = pd.DataFrame([[1]], columns=pd.Index(["a"], dtype=dtype))
+        table = pa.Table.from_pandas(source)
+        expected = pd.DataFrame.from_arrow(data=table)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    actual = xpd.DataFrame.from_arrow(**{keyword: table})
+    assert actual._fsproxy_state is _State.FAST
+    with disable_module_accelerator():
+        pd.testing.assert_index_equal(
+            actual._fsproxy_slow.columns, expected.columns, exact=True
+        )
+        pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
+def test_from_arrow_rejects_both_keywords(monkeypatch):
+    table = pa.table({"a": [1]})
+    monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+    with pytest.raises(TypeError):
+        xpd.DataFrame.from_arrow(data=table, table=table)

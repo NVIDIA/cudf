@@ -40,6 +40,7 @@ from pandas.tseries.holiday import (
 )
 
 import cudf
+from cudf.api.extensions import no_default
 from cudf.core._compat import PANDAS_GE_31
 
 from ... import testing as cudf_testing
@@ -310,7 +311,12 @@ def _supports_arrow_index_metadata(data, metadata):
     return True
 
 
-def _dataframe_from_arrow(data):
+def _dataframe_from_arrow(data=no_default, *, table=no_default):
+    # Keep the existing cuDF keyword alongside pandas 3.1's data argument.
+    if table is not no_default:
+        if data is not no_default:
+            raise TypeError("Specify only one of 'data' and 'table'")
+        data = table
     if not isinstance(data, pa.Table) or (
         (metadata := data.schema.pandas_metadata) is not None
         and not _supports_arrow_index_metadata(data, metadata)

@@ -7833,66 +7833,83 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
             # pandas 3.1 matches dtype instances exactly. Use its public
             # matcher once per distinct dtype, leaving the data on device.
-            dtype_ids = {}
-            column_ids = []
-            native_ids = set()
-            for _, dtype in self._dtypes:
-                # Equal pandas dtypes can represent different cuDF types.
-                included = native_match(dtype, include_native)
-                if (
-                    isinstance(dtype, CategoricalDtype)
-                    and not exact_categories
-                ):
-                    dtype = pd.CategoricalDtype(ordered=dtype.ordered)
-                elif isinstance(dtype, (CategoricalDtype, IntervalDtype)):
-                    dtype = dtype.to_pandas()
-                elif isinstance(
-                    dtype,
-                    (
-                        Decimal32Dtype,
-                        Decimal64Dtype,
-                        Decimal128Dtype,
-                        ListDtype,
-                        StructDtype,
-                    ),
-                ):
-                    dtype = (
-                        np.dtype("object")
-                        if cudf.get_option("mode.pandas_compatible")
-                        else pd.ArrowDtype(cudf_dtype_to_pa_type(dtype))
-                    )
-                key = (dtype, included)
-                dtype_id = dtype_ids.setdefault(key, len(dtype_ids))
-                column_ids.append(dtype_id)
-                if included:
-                    native_ids.add(dtype_id)
-            meta_frame = pd.DataFrame(
-                {
-                    i: pd.Series([], dtype=dtype)
-                    for (dtype, _), i in dtype_ids.items()
-                }
-            )
             include = [pandas_spec(spec) for spec in include]
             exclude = [pandas_spec(spec) for spec in exclude]
-            if not include and include_native:
-                selected = set()
-            elif include or exclude or not exclude_native:
-                selected = set(
-                    meta_frame.select_dtypes(
-                        include=include, exclude=exclude
-                    ).columns
-                )
-            else:
-                selected = set(meta_frame.columns)
 
-            if include_native and exclude:
-                selected.update(
-                    meta_frame[list(native_ids)]
-                    .select_dtypes(exclude=exclude)
-                    .columns
+            def matched_columns(columns):
+                dtype_ids = {}
+                column_ids = []
+                native_ids = set()
+                for column in columns:
+                    dtype = column.dtype
+                    # Equal pandas dtypes can represent different cuDF types.
+                    included = native_match(dtype, include_native)
+                    if (
+                        isinstance(dtype, CategoricalDtype)
+                        and not exact_categories
+                    ):
+                        dtype = pd.CategoricalDtype(ordered=dtype.ordered)
+                    elif isinstance(dtype, (CategoricalDtype, IntervalDtype)):
+                        dtype = dtype.to_pandas()
+                    elif isinstance(
+                        dtype,
+                        (
+                            Decimal32Dtype,
+                            Decimal64Dtype,
+                            Decimal128Dtype,
+                            ListDtype,
+                            StructDtype,
+                        ),
+                    ):
+                        dtype = (
+                            np.dtype("object")
+                            if cudf.get_option("mode.pandas_compatible")
+                            else pd.ArrowDtype(cudf_dtype_to_pa_type(dtype))
+                        )
+                    key = (dtype, included)
+                    dtype_id = dtype_ids.setdefault(key, len(dtype_ids))
+                    column_ids.append(dtype_id)
+                    if included:
+                        native_ids.add(dtype_id)
+                meta_frame = pd.DataFrame(
+                    {
+                        i: pd.Series([], dtype=dtype)
+                        for (dtype, _), i in dtype_ids.items()
+                    }
                 )
-            else:
-                selected.update(native_ids)
+                if not include and include_native:
+                    selected = set()
+                elif include or exclude or not exclude_native:
+                    selected = set(
+                        meta_frame.select_dtypes(
+                            include=include, exclude=exclude
+                        ).columns
+                    )
+                else:
+                    selected = set(meta_frame.columns)
+
+                if include_native and exclude:
+                    selected.update(
+                        meta_frame[list(native_ids)]
+                        .select_dtypes(exclude=exclude)
+                        .columns
+                    )
+                else:
+                    selected.update(native_ids)
+                return column_ids, selected
+
+            columns = self._columns
+            column_ids, selected = matched_columns(columns)
+            if columns is not self._columns:
+                # A pandas warning hook can replace or resize the frame.
+                # Recompute against the new columns without warning twice.
+                with warnings.catch_warnings():
+                    warnings.filterwarnings(
+                        "ignore",
+                        message="For backward compatibility, 'str' dtypes",
+                        category=pd.errors.Pandas4Warning,
+                    )
+                    column_ids, selected = matched_columns(self._columns)
             positions = [
                 i
                 for i, (_, dt) in enumerate(self._dtypes)

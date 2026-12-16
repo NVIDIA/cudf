@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -425,3 +427,25 @@ def test_arrow_selector_string_and_instance(selector):
         frame.select_dtypes(include=selector),
         cudf.from_pandas(frame).select_dtypes(include=selector),
     )
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 dtype matching")
+@pytest.mark.parametrize("action", ["replace", "add", "drop"])
+def test_select_dtypes_warning_mutates_frame(action, monkeypatch):
+    def select(frame):
+        def mutate(*args, **kwargs):
+            if action == "replace":
+                frame["text"] = [7]
+            elif action == "add":
+                frame["extra"] = ["b"]
+            else:
+                del frame["text"]
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("always", pd.errors.Pandas4Warning)
+            monkeypatch.setattr(warnings, "showwarning", mutate)
+            return frame.select_dtypes(include="object")
+
+    source = pd.DataFrame({"text": ["a"]})
+    actual = select(cudf.from_pandas(source))
+    assert_eq(actual, select(source))

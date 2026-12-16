@@ -707,6 +707,16 @@ cdef class SinkInfo:
 
         The file is truncated when opened and remains open while the sink or
         any writer options referencing it are alive.
+
+        Parameters
+        ----------
+        path : str or os.PathLike
+            Local file to create or truncate.
+
+        Returns
+        -------
+        SinkInfo
+            A sink that appends successive writes to the open file.
         """
         # Match the path normalization and UTF-8 encoding in SinkInfo([path]).
         cdef str filename = (

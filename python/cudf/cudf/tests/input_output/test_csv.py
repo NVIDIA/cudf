@@ -1903,7 +1903,7 @@ def test_csv_datetime_chunk_failure_closes_local_file(tmp_path):
     )
 
 
-@pytest.mark.parametrize("chunksize", [-8, 0, 1])
+@pytest.mark.parametrize("chunksize", [-8, 0, 1, 2**31 - 1])
 def test_csv_datetime_chunk_size_before_open(tmp_path, chunksize):
     import fsspec
 
@@ -1923,15 +1923,25 @@ def test_csv_datetime_chunk_size_before_open(tmp_path, chunksize):
 
 
 @pytest.mark.parametrize("chunksize", [1, None])
-def test_csv_categorical_datetime_multiindex(chunksize):
-    times = pd.Categorical(pd.to_datetime(["2025-01-01", None, "2025-01-03"]))
+@pytest.mark.parametrize("tz", [None, "America/New_York"])
+@pytest.mark.parametrize("na_rep", ["NaT", "missing", "2024-01-01"])
+def test_csv_categorical_datetime_multiindex(chunksize, tz, na_rep):
+    times = pd.Categorical(
+        pd.DatetimeIndex(["2025-01-01", None, "2025-01-03"], tz=tz)
+    )
     frame = pd.DataFrame({"k": [3, 2, 1], "t": times, "v": range(3)})
     frame = frame.set_index(["k", "t"])
     with cudf.option_context("mode.pandas_compatible", True):
-        actual = cudf.from_pandas(frame).to_csv(
-            chunksize=chunksize, na_rep="NaT"
-        )
-    assert actual == frame.to_csv(chunksize=chunksize, na_rep="NaT")
+        actual = cudf.from_pandas(frame)
+        kwargs = {"chunksize": chunksize, "na_rep": na_rep}
+        try:
+            expected = frame.to_csv(**kwargs)
+        except TypeError as err:
+            with pytest.raises(TypeError) as got:
+                actual.to_csv(**kwargs)
+            assert str(got.value) == str(err)
+        else:
+            assert actual.to_csv(**kwargs) == expected
 
 
 @pytest.mark.parametrize("terminator", [":", ":|", "|"])
@@ -1946,8 +1956,9 @@ def test_csv_timestamp_terminator_minimal(terminator):
 
 @pytest.mark.parametrize("as_index", [False, True])
 @pytest.mark.parametrize("na_rep", ["NaT", "2024-01-01", "missing"])
-def test_csv_writer_timezone_categorical_replacement(as_index, na_rep):
-    times = pd.DatetimeIndex(["2024-11-03 08:00", None], tz="America/New_York")
+@pytest.mark.parametrize("tz", [None, "America/New_York"])
+def test_csv_writer_timezone_categorical_replacement(as_index, na_rep, tz):
+    times = pd.DatetimeIndex(["2024-11-03 08:00", None], tz=tz)
     source = pd.DataFrame({"when": pd.Categorical(times), "value": [1, 2]})
     if as_index:
         source = source.set_index("when")
@@ -2098,7 +2109,7 @@ def test_csv_writer_multichar_terminator(
     result = cudf_mixed_dataframe.to_csv(lineterminator=lineterminator)
     # The record terminator can require quoting a value even when the
     # default newline would not. Check the records against pandas directly.
-    header = cudf_mixed_dataframe.head(0).to_csv(lineterminator=lineterminator)
+    header = "," + ",".join(pd_mixed_dataframe.columns) + lineterminator
     records = pd_mixed_dataframe.to_csv(
         lineterminator=lineterminator, header=False
     )

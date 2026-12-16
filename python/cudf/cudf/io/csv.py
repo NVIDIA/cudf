@@ -556,7 +556,7 @@ def to_csv(
         elif categorical_levels:
             df.index = df.index._from_columns_like_self(
                 [
-                    _csv_categorical_values(col, na_rep)
+                    _csv_categorical_values(col, na_rep, is_level=True)
                     if isinstance(col, CategoricalColumn)
                     else col
                     for col in df.index._columns
@@ -627,21 +627,30 @@ def to_csv(
         return path_or_buf.read()
 
 
-def _csv_categorical_values(col, na_rep):
+def _csv_categorical_values(col, na_rep, *, is_level=False):
     values = col.astype(col.categories.dtype)
     if (
         na_rep
         and len(col)
         and not PANDAS_GE_31
-        and isinstance(values, DatetimeTZColumn)
+        and isinstance(values, DatetimeColumn)
         and get_option("mode.pandas_compatible")
     ):
         # pandas 3.0 takes categorical codes with the replacement as a
         # timestamp scalar. Validate that scalar without copying the column.
-        replacement = pd.array([], dtype=values.dtype).take(
-            [-1], allow_fill=True, fill_value=na_rep
-        )[0]
-        if not pd.isna(replacement):
+        try:
+            replacement = pd.array([], dtype=values.dtype).take(
+                [-1], allow_fill=True, fill_value=na_rep
+            )[0]
+        except TypeError:
+            if isinstance(values, DatetimeTZColumn):
+                raise
+            # For naive timestamps pandas 3.0 accepts literal text by
+            # formatting the non-missing values as individual scalars.
+            # Leave the codes intact so we can format one chunk at a time.
+            return col
+        # MultiIndex missing codes use the literal na_rep after formatting.
+        if not is_level and not pd.isna(replacement):
             values = values.fillna(replacement)
     return values
 
@@ -673,7 +682,9 @@ def _validate_unquoted_datetimes(
     timestamp_chars = special.intersection("0123456789- :.+")
     columns = [*(table.index._columns if index else ()), *table._columns]
     positions = [
-        i for i, col in enumerate(columns) if isinstance(col, DatetimeColumn)
+        i
+        for i, col in enumerate(columns)
+        if isinstance(col, (DatetimeColumn, CategoricalColumn))
     ]
     if special.intersection(na_rep) and any(
         columns[i].null_count for i in positions
@@ -725,7 +736,13 @@ def _csv_column_chunks(table, index, rows_per_chunk, format_datetimes):
                 if start == 0 and end == len(col)
                 else col.slice(start, end)
             )
-            if isinstance(current, DatetimeTZColumn):
+            if isinstance(current, CategoricalColumn):
+                # Only naive datetime categories with a literal replacement
+                # are still encoded here.
+                current = _csv_scalar_timestamp_strings(
+                    current.astype(current.categories.dtype)
+                )
+            elif isinstance(current, DatetimeTZColumn):
                 current = _csv_timezone_strings(current, level_formats.get(i))
             elif isinstance(current, DatetimeColumn):
                 if isinstance(current.dtype, pd.ArrowDtype):
@@ -834,7 +851,11 @@ def _plc_write_csv(
                 .names(col_names)
                 .na_rep(na_rep)
                 .include_header(header)
-                .rows_per_chunk(rows_per_chunk)
+                # libcudf rounds up to a multiple of eight in int32.
+                # Keep the Python formatting chunks independent of that limit.
+                .rows_per_chunk(
+                    min(rows_per_chunk, np.iinfo(np.int32).max - 7)
+                )
                 .line_terminator(str(lineterminator))
                 .inter_column_delimiter(str(sep))
                 .true_value("True")

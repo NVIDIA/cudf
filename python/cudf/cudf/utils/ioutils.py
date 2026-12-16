@@ -1383,10 +1383,15 @@ Notes
 - By default, timestamps include the clock time and a trailing ``Z``.
   With ``mode.pandas_compatible=True``, timezone-naive timestamps can be
   written as dates when every timestamp in the chunk falls at midnight.
-- The default behaviour is to write all rows of the dataframe at once.
-  This can lead to memory or overflow errors for large tables. If this
-  happens, consider setting the ``chunksize`` argument to some
-  reasonable fraction of the total rows in the dataframe.
+- An Arrow timestamp whose local time would overflow after applying
+  its timezone offset raises ``pandas.errors.OutOfBoundsDatetime``.
+  pandas 3.0 may wrap the timestamp instead.
+- By default, cuDF writes all rows at once. In pandas-compatible mode,
+  datetime output uses chunks of 100,000 divided by the number of data
+  columns, rounded down to at least one row. With no data columns the
+  chunk size is 100,000 rows. Chunk boundaries can affect the displayed
+  timestamp precision. Set ``chunksize`` to control these boundaries or
+  reduce memory use for large tables.
 
 Examples
 --------

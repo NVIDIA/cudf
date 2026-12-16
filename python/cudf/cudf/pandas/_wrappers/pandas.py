@@ -195,11 +195,11 @@ CombinedDatetimelikeProperties = make_intermediate_proxy_type(
 
 _string_contains = _FunctionProxy(
     cudf.core.accessors.string.StringMethods.contains,
-    pd.core.strings.accessor.StringMethods.contains,
+    pd.Series.str.contains,
 )
 
 
-@functools.wraps(pd.core.strings.accessor.StringMethods.contains)
+@functools.wraps(pd.Series.str.contains)
 def _StringMethods_contains(
     self, pat, case=True, flags=0, na=pd.api.extensions.no_default, regex=True
 ):
@@ -228,7 +228,7 @@ def _StringMethods_contains(
 StringMethods = make_intermediate_proxy_type(
     "StringMethods",
     cudf.core.accessors.string.StringMethods,
-    pd.core.strings.accessor.StringMethods,
+    pd.Series.str,
     additional_attributes={"contains": _StringMethods_contains},
 )
 

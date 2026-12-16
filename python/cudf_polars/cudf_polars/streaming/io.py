@@ -954,7 +954,9 @@ def _(
         nranks=rec.state["nranks"],
         parquet_options=parquet_options,
     )
-    return new_ir, {new_ir: PartitionInfo(count=count, io_plan=plan)}
+    # Each task emits one table.
+    compact = rec.state["nranks"] == 1 and len(new_ir.tasks) <= 1
+    return new_ir, {new_ir: PartitionInfo(count=count, compact=compact, io_plan=plan)}
 
 
 class StreamingScan(IR):

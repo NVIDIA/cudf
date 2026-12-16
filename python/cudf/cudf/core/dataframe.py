@@ -53,7 +53,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils, reshape
-from cudf.core._compat import PANDAS_GE_31
+from cudf.core._compat import PANDAS_GE_31, PANDAS_GE_304
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
@@ -1771,6 +1771,16 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 f"__getitem__ on type {type(arg)} is not supported"
             )
 
+    def _initialize_row_index(self, index):
+        # DataFrame assignment into an empty frame takes the RHS labels but
+        # preserves the destination's index name, when present.
+        index = ensure_index(index).copy(deep=False)
+        if self.index.name is not None:
+            index.name = self.index.name
+        if self._num_columns:
+            self._data = self.reindex(index=index)._data
+        self._index = index
+
     @_performance_tracking
     def __setitem__(self, arg, value):
         """Add/set column by *arg or DataFrame*"""
@@ -1814,9 +1824,16 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                                     "Columns must be same length as key"
                                 )
                             labels = group.to_pandas_index
-                            if not labels.equals(
+                            if not len(self) and len(value):
+                                self._initialize_row_index(value.index)
+                            if labels.equals(pd.Index([""])):
+                                # GH 62518: pandas 3.0.4 started replacing
+                                # this column positionally.
+                                if not PANDAS_GE_304:
+                                    return
+                            elif not labels.equals(
                                 value._data.to_pandas_index
-                            ) and not labels.equals(pd.Index([""])):
+                            ):
                                 value = value.reindex(columns=labels)
                         keys = [
                             (*prefix, *k) if group.multiindex else (*prefix, k)
@@ -1824,6 +1841,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         ]
                         if isinstance(value, DataFrame):
                             _setitem_with_dataframe(self, value, keys, None)
+                        elif getattr(value, "ndim", 1) == 2:
+                            if value.shape != (len(self), len(keys)):
+                                _shape_mismatch_error(
+                                    value.shape, (len(self), len(keys))
+                                )
+                            for i, col in enumerate(keys):
+                                self[col] = value[:, i]
                         else:
                             for col in keys:
                                 self[col] = value
@@ -1839,6 +1863,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 )
             else:
                 if arg in self._data:
+                    if (
+                        not len(self)
+                        and isinstance(value, (pd.Series, Series))
+                        and len(value)
+                    ):
+                        self._initialize_row_index(value.index)
                     if not is_scalar(value) and len(self) == 0:
                         value = as_column(value)
                         length = len(value)
@@ -1858,10 +1888,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         self._data = self._data._from_columns_like_self(
                             new_columns, verify=False
                         )
-                        if isinstance(value, (pd.Series, Series)):
-                            self._index = Index(value.index)
-                        elif len(value) > 0:
-                            self._index = RangeIndex(length)
+                        self._index = RangeIndex(length)
                         return
                     elif isinstance(value, (pd.Series, Series)):
                         value = Series(value)._align_to_index(
@@ -4025,6 +4052,21 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         self._propagate_metadata(out)
         return self._mimic_inplace(out, inplace=inplace)
 
+    def _normalize_temporal_padding(self, key):
+        if self._data.level_dtypes is None:
+            return key
+        return tuple(
+            pd.NaT
+            if i > 0
+            and isinstance(label, str)
+            and not label
+            and (dtype.kind in "Mm" or isinstance(dtype, pd.PeriodDtype))
+            else label
+            for i, (label, dtype) in enumerate(
+                zip(key, self._data.level_dtypes, strict=True)
+            )
+        )
+
     def _new_column_key(self, key: Hashable, *, assign: bool) -> Hashable:
         if not self._data.multiindex:
             return key
@@ -4036,8 +4078,6 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             return key
         if key in self._data._grouped_data:
             return key
-        if not PANDAS_GE_31:
-            return self._data._pad_key(key)
         hint = "Use a full-length tuple key instead."
         if assign:
             key = self._data._pad_key(key)
@@ -4047,7 +4087,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             "key that is not a full-length tuple is deprecated and will raise "
             f"in a future version. {hint}"
         )
-        return key
+        return self._normalize_temporal_padding(key) if assign else key
 
     @_external_only_api(
         "Use ._insert with ignore_index=True to avoid expensive index "
@@ -4176,25 +4216,17 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 and len(value) != len(self)
             ):
                 raise ValueError("All columns must be of equal length")
+            explicit = isinstance(name, tuple)
             name = self._data._pad_key(
                 self._new_column_key(name, assign=False)
             )
-            # Normalize temporal padding before resizing an empty frame.
-            if self._data.level_dtypes is not None:
-                name = tuple(
-                    pd.NaT
-                    if isinstance(label, str)
-                    and not label
-                    and (
-                        dtype.kind in "Mm" or isinstance(dtype, pd.PeriodDtype)
-                    )
-                    else label
-                    for label, dtype in zip(
-                        name, self._data.level_dtypes, strict=True
-                    )
-                )
-            if name in self._data:
+            # Temporal padding aliases NaT for duplicate detection. Preserve
+            # empty strings that the caller supplied in a full tuple.
+            normalized = self._normalize_temporal_padding(name)
+            if normalized in self._data or name in self._data:
                 raise ValueError(f"Cannot insert '{name}', already exists")
+            if not explicit:
+                name = normalized
 
         if len(self) == 0:
             if not num_cols and self._data.multiindex and len(value):
@@ -4204,7 +4236,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 )
             if isinstance(value, (pd.Series, Series)):
                 if not ignore_index:
-                    self.index = Index(value.index)
+                    self._initialize_row_index(value.index)
             elif (length := len(value)) > 0:
                 if num_cols != 0:
                     ca = self._data._from_columns_like_self(

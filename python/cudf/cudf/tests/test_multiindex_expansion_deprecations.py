@@ -3,6 +3,8 @@
 
 import warnings
 
+import cupy
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -186,3 +188,54 @@ def test_multiindex_warning_as_error_preserves_empty_frame():
         warnings.simplefilter("error", pd.errors.Pandas4Warning)
         frame["new"] = [2, 3]
     assert_eq(frame, expected)
+
+
+def test_multiindex_group_with_blank_label():
+    expected = pd.DataFrame(
+        [[1]], columns=pd.MultiIndex.from_tuples([("a", "")])
+    )
+    actual = cudf.from_pandas(expected)
+    rhs = pd.DataFrame({"v": [9]})
+    expected["a"] = rhs
+    actual["a"] = cudf.from_pandas(rhs)
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("key", ["a", ("a", "x")])
+@pytest.mark.parametrize("name", ["target", None])
+def test_multiindex_empty_frame_keeps_rhs_index(key, name):
+    columns = pd.MultiIndex.from_tuples([("a", "x"), ("a", "y"), ("b", "z")])
+    expected = pd.DataFrame(columns=columns, dtype="float64")
+    expected.index.name = name
+    actual = cudf.from_pandas(expected)
+    data = {"x": [1, 2]}
+    if key == "a":
+        data["y"] = [3, 4]
+    rhs = pd.DataFrame(data, index=pd.Index([200, 100], name="source"))
+    expected[key] = rhs
+    actual[key] = cudf.from_pandas(rhs)
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("module", [np, cupy])
+def test_multiindex_group_matrix(module):
+    columns = pd.MultiIndex.from_tuples([("a", "x"), ("a", "y")])
+    expected = pd.DataFrame([[1, 2], [3, 4]], columns=columns)
+    actual = cudf.from_pandas(expected)
+    values = np.array([[10, 20], [30, 40]])
+    expected["a"] = values
+    actual["a"] = module.asarray(values)
+    assert_eq(actual, expected)
+    with pytest.raises(ValueError, match="shape mismatch"):
+        actual["a"] = module.asarray(values[:, :1])
+    assert_eq(actual, expected)
+
+
+def test_multiindex_explicit_empty_temporal_label():
+    columns = pd.MultiIndex.from_tuples([("a", pd.Timestamp("2024-01-01"))])
+    actual = cudf.from_pandas(pd.DataFrame([[1]], columns=columns))
+    # Native cuDF keeps explicit tuple components. Only a generated
+    # placeholder should become NaT for a temporal level.
+    actual.insert(1, ("b", ""), [2])
+    assert actual.columns[1] == ("b", "")
+    assert actual[("b", "")].iloc[0] == 2

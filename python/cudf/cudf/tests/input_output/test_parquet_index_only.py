@@ -642,8 +642,11 @@ def test_index_only_unicode_partition_preserves_sibling(tmp_path, explicit):
         )
 
     write([7, 8])
-    sibling = next((tmp_path / "café=8").glob("*.parquet"))
+    # Discover the partition without assuming how the filesystem encodes
+    # the non-ASCII field name. Check that it holds the untouched row.
+    (sibling,) = tmp_path.glob("*=8/*.parquet")
     original = sibling.read_bytes()
+    assert pq.read_table(BytesIO(original)).to_pydict() == {"row": [8]}
     write([7])
     assert sibling.read_bytes() == original
 

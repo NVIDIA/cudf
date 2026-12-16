@@ -71,6 +71,18 @@ def test_scalar_iloc_ranges_keep_gpu_execution(monkeypatch, dtype, value):
     assert_eq(expected, actual._fsproxy_slow)
 
 
+@pytest.mark.parametrize("dtype", [object, "Int64"])
+def test_iloc_ranges_missing_vector_on_gpu(monkeypatch, dtype):
+    expected = pd.DataFrame(np.arange(12).reshape(4, 3))
+    actual = xpd.DataFrame(np.arange(12).reshape(4, 3))
+    replacement = pd.Series([None, 100], dtype=dtype)
+    expected.iloc[range(2), range(2)] = replacement
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual.iloc[range(2), range(2)] = replacement
+    assert_eq(actual._fsproxy_slow, expected)
+
+
 def test_scalar_iloc_with_no_columns_keeps_row_range_compact(monkeypatch):
     actual = xpd.DataFrame({"a": [1, 2]})
     with monkeypatch.context() as context:

@@ -97,6 +97,36 @@ def test_iloc_scalar_ranges(nrows, dtype, value):
     assert_eq(actual, expected)
 
 
+@pytest.mark.parametrize(
+    "values,dtype",
+    [
+        ([None, 100], object),
+        ([100, 101], object),
+        ([None, 100], "Int64"),
+        ([100, 101], "Int64"),
+        ([100, 101], "float64"),
+        ([100, 101], "Float64"),
+    ],
+)
+def test_iloc_ranges_with_series(values, dtype):
+    expected = pd.DataFrame(np.arange(12).reshape(4, 3))
+    actual = cudf.from_pandas(expected)
+    replacement = pd.Series(values, dtype=dtype)
+    for frame in (expected, actual):
+        frame.iloc[range(2), range(2)] = replacement
+    assert_eq(actual, expected)
+
+
+def test_iloc_paired_ranges_reject_matrix():
+    expected = pd.DataFrame(np.arange(12).reshape(4, 3))
+    actual = cudf.from_pandas(expected)
+    replacement = np.arange(100, 104).reshape(2, 2)
+    for frame in (expected, actual):
+        with pytest.raises(ValueError):
+            frame.iloc[range(2), range(2)] = replacement
+    assert_eq(actual, expected)
+
+
 def test_iloc_reversed_assignment_preserves_prior_selection():
     expected = pd.DataFrame(np.arange(6).reshape(3, 2))
     actual = cudf.from_pandas(expected)

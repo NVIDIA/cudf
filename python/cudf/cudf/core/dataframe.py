@@ -643,6 +643,24 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
             )
         ):
             return False
+        if dtype.kind in "iuf" and is_column_like(value):
+            # Object vectors and nullable vectors with missing values
+            # require per-column assignment, even if some values fit.
+            source = value.dtype
+            if source.kind not in "iuf":
+                return False
+            if not isinstance(source, np.dtype):
+                if value.hasnans or (
+                    source.kind == "f" and dtype.kind in "iu"
+                ):
+                    return False
+            if dtype.kind in "iu":
+                if source.kind == "f" or (
+                    dtype.kind == "u" and source.kind == "i"
+                ):
+                    col = as_column(value)
+                    return not col.has_nulls() and col.can_cast_safely(dtype)
+                return source.itemsize <= dtype.itemsize
         if isinstance(value, cudf.DataFrame):
             # Mixed replacements or casts that require validation must
             # be assigned one column at a time.

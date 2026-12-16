@@ -3438,14 +3438,7 @@ def as_column(
                 )
             arbitrary = pa.nulls(len(arbitrary))
         column = ColumnBase.from_arrow(arbitrary)
-        # A small host scan can avoid launching a GPU NaN-to-null conversion.
-        if nan_as_null is not False and (
-            not isinstance(arbitrary, pa.Array)
-            or len(arbitrary) > 64
-            or not pa.types.is_floating(arbitrary.type)
-            or not arbitrary.is_cpu
-            or pc.any(pc.is_nan(arbitrary)).as_py()
-        ):
+        if nan_as_null is not False:
             column = column.nans_to_nulls()
         if dtype is not None:
             column = column.astype(dtype)
@@ -3808,24 +3801,6 @@ def as_column(
             return result_column
         else:
             raise NotImplementedError(f"{arbitrary.dtype} not supported")
-    elif type(arbitrary) in (list, tuple):
-        # Homogeneous primitives can bypass Arrow type inference.
-        if (
-            dtype is None
-            and 0 < len(arbitrary) <= 64
-            and (nan_as_null is None or type(nan_as_null) is bool)
-        ):
-            kind = type(arbitrary[0])
-            # Let Arrow infer the dtype when the sequence contains NaNs.
-            if kind in (bool, int, float) and all(
-                type(value) is kind and value == value for value in arbitrary
-            ):
-                host = np.asarray(arbitrary, dtype=kind)
-                return as_column(
-                    host,
-                    nan_as_null=False,
-                    dtype=_maybe_convert_to_default_type(host.dtype),
-                )
     else:
         # Try to convert to memoryview
         try:

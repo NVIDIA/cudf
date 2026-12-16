@@ -512,9 +512,7 @@ std::unique_ptr<column> concatenate(std::span<column_view const> columns_to_conc
   // verify all types match and that we won't overflow size_type in output size
   bounds_and_type_check(views_as_host_span, stream);
 
-  if (std::all_of(columns_to_concat.begin(), columns_to_concat.end(), [](column_view const& c) {
-        return c.is_empty();
-      })) {
+  if (std::ranges::all_of(columns_to_concat, &column_view::is_empty)) {
     return empty_like(columns_to_concat.front());
   }
 

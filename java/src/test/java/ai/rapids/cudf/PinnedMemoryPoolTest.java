@@ -207,6 +207,82 @@ class PinnedMemoryPoolTest extends CudfTestBase {
     try (HostMemoryBuffer buffer = PinnedMemoryPool.tryAllocate(0)) {
       assertNotNull(buffer);
       assertEquals(0, buffer.getLength());
+      assertThrows(IllegalStateException.class, PinnedMemoryPool::shutdown);
+    }
+  }
+
+  @Test
+  void testShutdownWithLiveSlice() {
+    final long size = 4096;
+    assertNull(PinnedMemoryPool.tryAllocate(size));
+    PinnedMemoryPool.initialize(size);
+    HostMemoryBuffer slice;
+    try (HostMemoryBuffer buffer = PinnedMemoryPool.tryAllocate(size)) {
+      assertNotNull(buffer);
+      assertNull(PinnedMemoryPool.tryAllocate(size));
+      slice = buffer.slice(0, 1);
+    }
+    try (HostMemoryBuffer held = slice) {
+      assertThrows(IllegalStateException.class, PinnedMemoryPool::shutdown);
+      assertTrue(PinnedMemoryPool.isInitialized());
+      held.setByte(0, (byte) 42);
+      assertEquals(42, held.getByte(0));
+    }
+    PinnedMemoryPool.shutdown();
+    assertFalse(PinnedMemoryPool.isInitialized());
+    PinnedMemoryPool.initialize(size);
+    try (HostMemoryBuffer buffer = PinnedMemoryPool.tryAllocate(size)) {
+      assertNotNull(buffer);
+    }
+  }
+
+  @Test
+  void testShutdownWithFallbackAllocation() {
+    final long size = 4096;
+    assertThrows(IllegalStateException.class, () -> Rmm.allocFromFallbackPinnedPool(size));
+    PinnedMemoryPool.initialize(size);
+    assertTrue(PinnedMemoryPool.isInitialized());
+    for (long bytes : new long[]{size, 2 * size, 0}) {
+      long ptr = Rmm.allocFromFallbackPinnedPool(bytes);
+      try {
+        if (ptr != 0) {
+          assertThrows(IllegalStateException.class, PinnedMemoryPool::shutdown);
+          assertTrue(PinnedMemoryPool.isInitialized());
+        } else {
+          assertEquals(0, bytes);
+        }
+      } finally {
+        Rmm.freeFromFallbackPinnedPool(ptr, bytes);
+      }
+    }
+    PinnedMemoryPool.shutdown();
+    assertThrows(IllegalStateException.class, () -> Rmm.allocFromFallbackPinnedPool(size));
+    PinnedMemoryPool.initialize(size, 0, false);
+    assertTrue(PinnedMemoryPool.isInitialized());
+    assertThrows(IllegalStateException.class, () -> Rmm.allocFromFallbackPinnedPool(size));
+  }
+
+  @Test
+  void testOnlyOwnerCanUninstallSharedPool() {
+    final long size = 4096;
+    long owner = Rmm.newPinnedPoolMemoryResource(size, size);
+    try {
+      Rmm.setCudfPinnedPoolMemoryResource(owner);
+      // A failed install must clean up its own pool, leaving the shared pool in place.
+      PinnedMemoryPool.initialize(size);
+      assertFalse(PinnedMemoryPool.isInitialized());
+      PinnedMemoryPool.initialize(size, 0, false);
+      assertTrue(PinnedMemoryPool.isInitialized());
+      PinnedMemoryPool.shutdown();
+      long ptr = Rmm.allocFromFallbackPinnedPool(size);
+      try {
+        assertNotEquals(0, ptr);
+        assertEquals(-1, Rmm.allocFromPinnedPool(owner, size));
+      } finally {
+        Rmm.freeFromFallbackPinnedPool(ptr, size);
+      }
+    } finally {
+      Rmm.releasePinnedPoolMemoryResource(owner);
     }
   }
 

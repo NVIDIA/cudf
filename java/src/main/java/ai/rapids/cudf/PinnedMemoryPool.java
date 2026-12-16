@@ -11,10 +11,10 @@ package ai.rapids.cudf;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * This is the JNI interface to an RMM pool backed by pinned host memory.
@@ -28,8 +28,10 @@ public final class PinnedMemoryPool implements AutoCloseable {
   private static volatile Future<PinnedMemoryPool> initFuture = null;
   private volatile long poolHandle;
   private long poolSize;
+  // A negative count prevents a thread holding an old singleton from entering JNI.
+  private final AtomicInteger activeAllocations = new AtomicInteger();
 
-  private static final class PinnedHostBufferCleaner extends MemoryBuffer.MemoryBufferCleaner {
+  private final class PinnedHostBufferCleaner extends MemoryBuffer.MemoryBufferCleaner {
     private long address;
     private final long origLength;
 
@@ -45,7 +47,7 @@ public final class PinnedMemoryPool implements AutoCloseable {
       if (address != -1) {
         origAddress = address;
         try {
-          PinnedMemoryPool.freeInternal(address, origLength);
+          free(address, origLength);
         } finally {
           // Always mark the resource as freed even if an exception is thrown.
           // We cannot know how far it progressed before the exception, and
@@ -89,10 +91,6 @@ public final class PinnedMemoryPool implements AutoCloseable {
       }
     }
     return singleton_;
-  }
-
-  private static void freeInternal(long address, long origLength) {
-    Objects.requireNonNull(getSingleton()).free(address, origLength);
   }
 
   /**
@@ -168,14 +166,18 @@ public final class PinnedMemoryPool implements AutoCloseable {
   }
 
   /**
-   * Shut down the RMM pool_memory_resource, nulling out our reference. Any allocation
-   * or free that is in flight will fail after this.
+   * Shut down the pinned memory pool. Finish outstanding operations and close all
+   * buffers and their slices before shutting down. Callers must also ensure any
+   * native users of the shared pool, such as cuIO, have finished using it.
+   *
+   * @throws IllegalStateException if a Java pool allocation or free is in progress
+   *         or a pool buffer is still live. The pool remains initialized and shutdown
+   *         can be retried.
    */
   public static synchronized void shutdown() {
     PinnedMemoryPool pool = getSingleton();
     if (pool != null) {
       pool.close();
-      pool = null;
     }
     initFuture = null;
     singleton_ = null;
@@ -266,15 +268,34 @@ public final class PinnedMemoryPool implements AutoCloseable {
       this.poolHandle = Rmm.newParallelPinnedPoolMemoryResource(poolSize, initializationThreads);
     }
     if (setCudfPinnedPoolMemoryResource) {
-      Rmm.setCudfPinnedPoolMemoryResource(this.poolHandle);
+      try {
+        Rmm.setCudfPinnedPoolMemoryResource(poolHandle);
+      } catch (Throwable t) {
+        try {
+          Rmm.releasePinnedPoolMemoryResource(poolHandle);
+        } catch (Throwable cleanup) {
+          if (cleanup != t) {
+            t.addSuppressed(cleanup);
+          }
+        }
+        throw t;
+      }
     }
     this.poolSize = poolSize;
   }
 
   @Override
   public void close() {
-    Rmm.releasePinnedPoolMemoryResource(this.poolHandle);
-    this.poolHandle = -1;
+    if (!activeAllocations.compareAndSet(0, -1)) {
+      throw new IllegalStateException("Pinned memory pool still has outstanding allocations");
+    }
+    try {
+      Rmm.releasePinnedPoolMemoryResource(poolHandle);
+      poolHandle = -1;
+    } catch (Throwable t) {
+      activeAllocations.set(0);
+      throw t;
+    }
   }
 
   /**
@@ -283,17 +304,48 @@ public final class PinnedMemoryPool implements AutoCloseable {
    * synchronization errors) are thrown as exceptions instead of returning {@code null}.
    */
   private HostMemoryBuffer tryAllocateInternal(long bytes) {
-    long allocated = Rmm.allocFromPinnedPool(this.poolHandle, bytes);
-    if (allocated == -1) {
+    // Reserve the pool across the stream wait, rollback, and the buffer's lifetime.
+    if (activeAllocations.getAndUpdate(n -> n < 0 ? n : n + 1) < 0) {
       return null;
-    } else {
-      return new HostMemoryBuffer(allocated, bytes,
-              new PinnedHostBufferCleaner(allocated, bytes));
+    }
+    long allocated = -1;
+    PinnedHostBufferCleaner cleaner = null;
+    try {
+      allocated = Rmm.allocFromPinnedPool(poolHandle, bytes);
+      if (allocated == -1) {
+        return null;
+      }
+      cleaner = new PinnedHostBufferCleaner(allocated, bytes);
+      return new HostMemoryBuffer(allocated, bytes, cleaner);
+    } catch (Throwable t) {
+      if (allocated != -1) {
+        try {
+          if (cleaner == null) {
+            free(allocated, bytes);
+          } else {
+            // Constructor failure may have left this cleaner registered.
+            cleaner.clean(false);
+          }
+        } catch (Throwable cleanup) {
+          if (cleanup != t) {
+            t.addSuppressed(cleanup);
+          }
+        }
+      }
+      throw t;
+    } finally {
+      if (allocated == -1) {
+        activeAllocations.decrementAndGet();
+      }
     }
   }
 
   private void free(long address, long size) {
-    Rmm.freeFromPinnedPool(this.poolHandle, address, size);
+    try {
+      Rmm.freeFromPinnedPool(poolHandle, address, size);
+    } finally {
+      activeAllocations.decrementAndGet();
+    }
   }
 
   /**

@@ -293,11 +293,21 @@ class _FrameIndexer:
                 _warn_incompatible_expansion_dtype(*message)
             # A warning hook can mutate buffers or rename the index in
             # place. Revalidate against the live frame without warning twice.
-            loc = frame.loc
+            data = frame._data
+            row, labels = key if isinstance(key, tuple) else (key, slice(None))
+            if len(data) > 1 and not is_scalar(labels) and row in frame.index:
+                # The hook created this row. Stage multi-column overwrites
+                # so a failed later write cannot leak earlier assignments.
+                selected = data.select_by_label(labels)
+                data = data._from_columns_like_self(
+                    col.copy(deep=True) if name in selected else col
+                    for name, col in data.items()
+                )
+            candidate = frame._from_data(data, index=frame.index)
+            loc = candidate.loc
             loc._cast_warnings = []
             loc[key] = value
-        else:
-            frame._data, frame._index = candidate._data, candidate._index
+        frame._data, frame._index = candidate._data, candidate._index
         return True
 
     def _index_with_new_label(self, label):
@@ -327,8 +337,22 @@ class _FrameIndexer:
                     name=idx.name,
                 )
             idx = idx._as_int_index()
+        index_col = idx._column
+        if (
+            is_integer(label)
+            and isinstance(idx.dtype, np.dtype)
+            and idx.dtype.kind == "i"
+            and int(label) > np.iinfo(np.int64).max
+        ):
+            if cudf.get_option("mode.pandas_compatible"):
+                raise MixedTypeError(
+                    "Mixed signed and unsigned labels require object storage"
+                )
+            label = np.uint64(label)
+            if index_col.is_all_null or index_col.min() >= 0:
+                index_col = index_col.astype(np.dtype("uint64"))
         return cudf.Index._from_column(
-            _append_new_row(idx._column, label), name=idx.name
+            _append_new_row(index_col, label), name=idx.name
         )
 
     def append_new_row(self, key, value, columns_df=None):
@@ -391,8 +415,10 @@ class _FrameIndexer:
 
     @staticmethod
     def _promote_expanding_bool(col):
-        # Keep the device storage boolean. Dtype metadata follows copies and
-        # slices independently of the null count, unlike a validity mask.
+        # Native expansion keeps masked booleans. pandas represents a
+        # partially filled boolean column as object with NaN, even after
+        # the gaps are filled. Record that distinction without changing
+        # device storage or ordinary boolean columns.
         if col.dtype == np.dtype("bool") and cudf.get_option(
             "mode.pandas_compatible"
         ):

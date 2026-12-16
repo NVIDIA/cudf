@@ -361,6 +361,15 @@ class _SeriesLocIndexer(_FrameIndexer):
             arg = arg[0]
         if _is_scalar_or_zero_d_array(arg):
             index_dtype = self._frame.index.dtype
+            if (
+                is_integer(arg)
+                and not isinstance(self._frame.index, RangeIndex)
+                and isinstance(index_dtype, np.dtype)
+                and index_dtype.kind in "iu"
+            ):
+                limits = np.iinfo(index_dtype)
+                if not limits.min <= int(arg) <= limits.max:
+                    raise KeyError(arg)
             if isinstance(index_dtype, cudf.IntervalDtype) and not isinstance(
                 arg, pd.Interval
             ):

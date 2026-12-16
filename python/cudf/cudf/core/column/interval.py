@@ -197,9 +197,15 @@ class IntervalColumn(ColumnBase):
             # Float bounds can lose precision. pandas 3.1 added support
             # for nullable integer bounds in an IntervalIndex.
             if PANDAS_GE_31:
+                # The parent can be null even when both bounds are valid.
+                valid = self.notnull()
                 return pd.IntervalIndex.from_arrays(
-                    self.left.to_pandas(nullable=True),
-                    self.right.to_pandas(nullable=True),
+                    self.left.where(valid, None, inplace=False).to_pandas(
+                        nullable=True
+                    ),
+                    self.right.where(valid, None, inplace=False).to_pandas(
+                        nullable=True
+                    ),
                     closed=self.closed,
                 )
             return pd.Index(

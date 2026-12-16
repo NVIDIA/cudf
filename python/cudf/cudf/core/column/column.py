@@ -2794,9 +2794,11 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             frames.extend(dtype_frames)
             header["dtype-is-cudf-serialized"] = True
         except AttributeError:
+            # dtype.str drops metadata such as the logical object marker.
             header["dtype"] = (
                 col_to_serialize.dtype.str
                 if isinstance(col_to_serialize.dtype, np.dtype)
+                and not col_to_serialize.dtype.metadata
                 else pickle.dumps(col_to_serialize.dtype)
             )
             header["dtype-is-cudf-serialized"] = False

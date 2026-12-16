@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -220,3 +222,32 @@ def test_reindex_empty_columns_preserves_label_dtype():
         gdf.reindex(columns=[]).to_pandas().columns.dtype
         == pdf.reindex(columns=[]).columns.dtype
     )
+
+
+def test_select_dtypes_ignores_unrelated_native_columns():
+    frame = cudf.DataFrame(
+        {"number": [1], "values": [[2]], "mapping": [{"x": 3}]}
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        assert list(frame.select_dtypes(include="number").columns) == [
+            "number"
+        ]
+        assert list(frame.select_dtypes(include="object").columns) == [
+            "values",
+            "mapping",
+        ]
+        with pytest.raises(TypeError, match="ListDtype"):
+            _ = frame.dtypes
+
+
+def test_select_dtypes_rechecks_columns_after_warning(monkeypatch):
+    frame = cudf.DataFrame({"text": ["a"]})
+
+    def replace(*args, **kwargs):
+        frame["text"] = [7]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", replace)
+        assert not len(frame.select_dtypes(include="object").columns)
+    assert frame["text"].dtype == np.dtype("int64")

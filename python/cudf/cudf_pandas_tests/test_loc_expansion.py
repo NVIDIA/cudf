@@ -114,6 +114,13 @@ def test_loc_partial_boolean_expansion_keeps_object_nan(
         actual.loc[rows, "data"] = values
         assert isinstance(actual._fsproxy_wrapped, cudf.DataFrame)
         assert np.isnan(actual["data"].iloc[3])
+        assert actual["data"].dtypes == expected["data"].dtypes
+        for comparison in ("eq", "ne"):
+            result = getattr(actual["data"], comparison)(True)
+            assert_eq(
+                result._fsproxy_wrapped,
+                getattr(expected["data"], comparison)(True),
+            )
     assert actual["data"].dtype == expected["data"].dtype
     assert actual.dtypes.iloc[0] == expected.dtypes.iloc[0]
     result = actual._fsproxy_slow

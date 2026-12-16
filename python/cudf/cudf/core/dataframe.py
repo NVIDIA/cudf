@@ -477,9 +477,20 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                 and all(is_scalar(item) for item in value)
             ):
                 if not columns_df._num_columns:
-                    raise ValueError(
-                        "cannot set a frame with no defined columns"
-                    )
+                    try:
+                        self._row_positions(key[0])
+                    except KeyError:
+                        if not PANDAS_GE_31:
+                            raise ValueError(
+                                "cannot set a frame with no defined columns"
+                            ) from None
+                        self._frame.index = self._index_with_new_label(key[0])
+                    else:
+                        if value:
+                            raise ValueError(
+                                "Must have equal len keys and value when setting with an iterable"
+                            )
+                    return
                 if len(value) != columns_df._num_columns:
                     raise ValueError(
                         "cannot set a row with mismatched columns"
@@ -700,6 +711,9 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
             and _can_promote_expanding_integer(value_col, value)
         ):
             dtype = np.dtype("float64")
+            if not scatter:
+                # Arrow's scalar cast rejects even exact integers above 2**53.
+                value = float(value)
         elif (
             isinstance(value, pd.Interval)
             and isinstance(dtype, IntervalDtype)
@@ -1674,16 +1688,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         string                 str
         dtype: object
         """
-        return pd.Series(
-            self._reported_dtypes(),
-            index=self._data.to_pandas_index,
-            dtype="object",
-        )
-
-    def _reported_dtypes(self):
-        result_dict = {
-            key: col._pandas_dtype for key, col in self._data.items()
-        }
+        result_dict = self._reported_dtypes()
         if cudf.get_option("mode.pandas_compatible"):
             for key, value in result_dict.items():
                 if isinstance(
@@ -1700,7 +1705,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         f"Column '{key}' has {type(value).__name__}, which is not supported in pandas."
                     )
 
-        return result_dict
+        return pd.Series(
+            result_dict, index=self._data.to_pandas_index, dtype="object"
+        )
+
+    def _reported_dtypes(self):
+        return {key: col._pandas_dtype for key, col in self._data.items()}
 
     @property
     def ndim(self) -> int:
@@ -7985,6 +7995,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             ) or entry is float:
                 # np.dtype("float") coerces to np.float64 from Numpy 1.20
                 return (np.float64, np.float32)
+            elif entry in ("number", np.number):
+                return (np.number,)
             elif entry in ("bool", bool, np.bool_):
                 return (np.bool_,)
             elif entry in ("object", object, np.object_):
@@ -8012,6 +8024,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             )
 
         def dtype_predicate(dtype, dtypes_set):
+            if isinstance(dtype, (ListDtype, StructDtype)):
+                # Nested data exports to pandas as object columns.
+                return np.object_ in dtypes_set
             if _is_categorical_dtype(dtype):
                 # cudf's CategoricalDtype.type is the categories' scalar
                 # type, so it must not participate in the generic matching
@@ -8062,6 +8077,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 FutureWarning,
                 stacklevel=2,
             )
+
+            # User warning hooks can add, remove, or replace columns.
+            dtypes = self._reported_dtypes()
 
         to_select = [
             label

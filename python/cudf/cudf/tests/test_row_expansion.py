@@ -115,14 +115,21 @@ def test_wide_arrow_scalar_expansion_stays_exact(indexer, dtype, value):
 
 
 @pytest.mark.parametrize("indexer", ["at", "loc"])
-def test_native_partial_boolean_column_expansion(indexer):
+@pytest.mark.parametrize("compatible", [False, True])
+def test_partial_boolean_column_expansion(indexer, compatible):
     actual = cudf.DataFrame({"a": [1, 2]})
     with (
-        cudf.option_context("mode.pandas_compatible", False),
+        cudf.option_context("mode.pandas_compatible", compatible),
         warnings.catch_warnings(),
     ):
         warnings.simplefilter("ignore", pd.errors.Pandas4Warning)
         getattr(actual, indexer)[0, "flag"] = True
+        logical = np.dtype("object" if compatible else "bool")
+        assert actual.dtypes["flag"] == logical
+        restored = cudf.DataFrame.deserialize(*actual.serialize())
+        assert restored.dtypes["flag"] == logical
+        if compatible:
+            assert restored.to_pandas()["flag"].iloc[1] is np.nan
     assert actual["flag"].dtype == np.dtype("bool")
     assert actual["flag"].to_arrow().to_pylist() == [True, None]
 
@@ -373,6 +380,7 @@ def test_masked_boolean_without_expansion():
         assert series.iloc[1] is pd.NA
         assert series.to_pandas().iloc[1] is None
         assert series.to_frame().dtypes.iloc[0] == np.dtype("bool")
+        assert (series == True).to_arrow().to_pylist() == [True, None]  # noqa: E712
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
@@ -389,3 +397,51 @@ def test_loc_warning_hook_preserves_inplace_changes(monkeypatch):
         series.loc[1] = 1.5
     expected = pd.Series([7.0, 1.5], index=pd.RangeIndex(2, name="new"))
     assert_eq(series, expected)
+
+
+@pytest.mark.parametrize("row", [0, 1])
+@pytest.mark.parametrize("values", [[], (), [1]])
+def test_loc_zero_columns_list_assignment(row, values):
+    expected = pd.DataFrame(index=[0])
+    actual = cudf.from_pandas(expected)
+    try:
+        expected.loc[row] = values
+    except ValueError as error:
+        with pytest.raises(ValueError, match=str(error)):
+            actual.loc[row] = values
+    else:
+        actual.loc[row] = values
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("value", [10**18, 2**53 + 2, np.uint64(2**63)])
+def test_loc_new_column_exact_integer(value):
+    frame = cudf.DataFrame({"a": [1]}, index=["r"])
+    frame.loc["r", "new"] = value
+    assert int(frame.at["r", "new"]) == int(value)
+
+
+@pytest.mark.parametrize("label", [np.uint64(2**63), np.uint64(2**63 + 1)])
+def test_loc_wide_label_does_not_overwrite_narrow_index(label):
+    series = cudf.Series([1], index=cudf.Index([0], dtype="int8"))
+    series.loc[label] = 2
+    assert series.index.to_arrow().to_pylist() == [0, int(label)]
+    assert series.to_arrow().to_pylist() == [1, 2]
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+@pytest.mark.parametrize("value", [1.5, [1.5, 2.5]])
+def test_loc_warning_hook_creates_row_before_failed_overwrite(
+    monkeypatch, value
+):
+    frame = cudf.DataFrame({"a": [1.0], "b": [2]})
+
+    def insert_row(*args, **kwargs):
+        frame.loc[1] = [3.0, 4]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", insert_row)
+        with pytest.raises(TypeError, match="Invalid value"):
+            frame.loc[1] = value
+    assert_eq(frame, pd.DataFrame({"a": [1.0, 3.0], "b": [2, 4]}))

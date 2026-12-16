@@ -375,3 +375,15 @@ def test_nullable_categorical_numeric_comparison(reverse, op):
     assert_eq(
         op(cudf.from_pandas(left), cudf.from_pandas(right)), op(left, right)
     )
+
+
+@pytest.mark.parametrize("dtype", ["int64", "Int64"])
+@pytest.mark.parametrize("op", [operator.add, operator.mul])
+def test_numeric_categorical_arithmetic_raises(dtype, op):
+    numbers = pd.Series([1, 2], dtype=dtype)
+    categories = pd.Series([1, 2], dtype="category")
+    with pytest.raises(TypeError):
+        op(numbers, categories)
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pytest.raises(TypeError):
+            op(cudf.from_pandas(numbers), cudf.from_pandas(categories))

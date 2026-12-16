@@ -2630,8 +2630,23 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         other_pd_index.get_indexer(self_pd_columns) >= 0
                     ).all()
                 )
+
+                @functools.cache
+                def _native_integer_bitwise(dtype):
+                    # A boolean scalar acts as 0 or 1 on native integers.
+                    # Casting the integer to bool would discard its bits.
+                    return (
+                        complete_bool
+                        and dtype.kind in "iu"
+                        and not isinstance(dtype, pd.ArrowDtype)
+                        and isinstance(other.dtype, pd.BooleanDtype)
+                        and not cudf.get_option("mode.pandas_compatible")
+                    )
+
                 for col in lhs.columns:
                     if col.dtype.kind != "b" and other.dtype.kind != "b":
+                        continue
+                    if _native_integer_bitwise(col.dtype):
                         continue
                     if col.dtype == other.dtype and (
                         bitwise or fn in _EQUALITY_OPS
@@ -2737,7 +2752,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     return get_dtype_of_same_kind(source, dtype)
 
                 def _nullable_operand(col: ColumnBase) -> ColumnBase:
-                    if col.dtype.kind not in "biuf":
+                    if col.dtype.kind not in "biuf" or _native_integer_bitwise(
+                        col.dtype
+                    ):
                         return col
                     dtype = _nullable_dtype(col.dtype)
                     if (
@@ -2754,7 +2771,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
                 # A fill must fit the original extension array, even when
                 # the binary operation will promote it to a wider dtype.
-                if fill_value is not None:
+                if fill_value is not None and len(self):
                     for col in (*lhs.columns, other._column):
                         if (
                             is_pandas_nullable_extension_dtype(col.dtype)
@@ -2805,6 +2822,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     if name not in lhs:
                         return _BroadcastScalar(value, left_default.dtype)
                     dtype = lhs[name].dtype
+                    if _native_integer_bitwise(dtype):
+                        return value
                     if dtype.kind not in "biuf":
                         return _BroadcastScalar(value, other.dtype)
                     if (

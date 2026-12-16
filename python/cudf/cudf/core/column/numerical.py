@@ -394,8 +394,8 @@ class NumericalColumn(NumericalBaseColumn):
                 "__eq__",
                 "__ne__",
             }:
-                raise NotImplementedError(
-                    "Categorical operations require pandas dispatch"
+                raise TypeError(
+                    f"Cannot perform {op} with an operand of dtype category"
                 )
         out_dtype = None
         if op in {"__truediv__", "__rtruediv__"}:

@@ -896,10 +896,33 @@ def test_arrow_boolean_series_broadcast(op, value):
 def test_integer_frame_boolean_series_broadcast(op):
     frame = pd.DataFrame({"a": [1, 0, 2]})
     series = pd.Series([True], index=frame.columns, dtype="boolean")
-    assert_eq(
-        op(cudf.from_pandas(frame), cudf.from_pandas(series)),
-        op(frame, series),
+    with cudf.option_context("mode.pandas_compatible", True):
+        assert_eq(
+            op(cudf.from_pandas(frame), cudf.from_pandas(series)),
+            op(frame, series),
+        )
+
+
+@pytest.mark.parametrize("op", [operator.and_, operator.or_, operator.xor])
+@pytest.mark.parametrize("dtype", ["int64", "Int64", "UInt8"])
+def test_native_integer_frame_boolean_series_broadcast(op, dtype):
+    values = [2, 3, 0] if dtype == "int64" else [2, None, 0]
+    frame = pd.DataFrame({"a": values}, dtype=dtype)
+    series = pd.Series(True, index=frame.columns, dtype="boolean")
+    actual = op(cudf.from_pandas(frame), cudf.from_pandas(series))
+    assert_eq(actual, op(frame, 1))
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+def test_empty_broadcast_unused_fill():
+    frame = pd.DataFrame({"a": []}, dtype="Float64")
+    series = pd.Series([None], index=frame.columns, dtype="Int64")
+    actual = cudf.from_pandas(frame).add(
+        cudf.from_pandas(series), fill_value=0.5
     )
+    assert_eq(actual, frame.add(series, fill_value=0.5))
 
 
 @pytest.mark.skipif(

@@ -630,28 +630,36 @@ def to_csv(
 def _csv_categorical_values(col, na_rep, *, is_level=False):
     values = col.astype(col.categories.dtype)
     if (
-        na_rep
-        and len(col)
-        and not PANDAS_GE_31
-        and isinstance(values, DatetimeColumn)
-        and get_option("mode.pandas_compatible")
+        not len(col)
+        or PANDAS_GE_31
+        or not isinstance(values, DatetimeColumn)
+        or not get_option("mode.pandas_compatible")
     ):
-        # pandas 3.0 takes categorical codes with the replacement as a
-        # timestamp scalar. Validate that scalar without copying the column.
-        try:
-            replacement = pd.array([], dtype=values.dtype).take(
-                [-1], allow_fill=True, fill_value=na_rep
-            )[0]
-        except TypeError:
-            if isinstance(values, DatetimeTZColumn):
-                raise
-            # For naive timestamps pandas 3.0 accepts literal text by
-            # formatting the non-missing values as individual scalars.
-            # Leave the codes intact so we can format one chunk at a time.
-            return col
-        # MultiIndex missing codes use the literal na_rep after formatting.
-        if not is_level and not pd.isna(replacement):
-            values = values.fillna(replacement)
+        return values
+
+    # pandas 3.0 promotes NumPy-backed datetimes to nanoseconds before
+    # applying the replacement. Arrow validates only actual missing codes.
+    dtype = values.dtype
+    if isinstance(dtype, pd.ArrowDtype):
+        if is_level or not col.has_nulls():
+            return values
+    elif not na_rep:
+        return values
+    elif isinstance(dtype, np.dtype):
+        dtype = np.dtype("datetime64[ns]")
+    try:
+        replacement = pd.array([], dtype=dtype).take(
+            [-1], allow_fill=True, fill_value=na_rep
+        )[0]
+    except TypeError:
+        if not isinstance(dtype, np.dtype):
+            raise
+        # Literal text makes pandas format naive timestamps as scalars.
+        # Leave the codes intact so we can format one chunk at a time.
+        return col
+    # MultiIndex missing codes use the literal na_rep after formatting.
+    if not is_level and col.has_nulls() and not pd.isna(replacement):
+        values = values.astype(dtype).fillna(replacement)
     return values
 
 

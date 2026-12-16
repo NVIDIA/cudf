@@ -2107,13 +2107,7 @@ def test_csv_writer_multichar_terminator(
     lineterminator, cudf_mixed_dataframe, pd_mixed_dataframe
 ):
     result = cudf_mixed_dataframe.to_csv(lineterminator=lineterminator)
-    # The record terminator can require quoting a value even when the
-    # default newline would not. Check the records against pandas directly.
-    header = "," + ",".join(pd_mixed_dataframe.columns) + lineterminator
-    records = pd_mixed_dataframe.to_csv(
-        lineterminator=lineterminator, header=False
-    )
-    assert result == header + records
+    assert result == pd_mixed_dataframe.to_csv(lineterminator=lineterminator)
 
 
 @pytest.mark.parametrize(
@@ -2942,3 +2936,34 @@ def test_csv_writer_arrow_timestamps_use_scalar_precision(
     with cudf.option_context("mode.pandas_compatible", True):
         actual = cudf.from_pandas(frame).to_csv(**kwargs)
     assert actual == frame.to_csv(**kwargs)
+
+
+@pytest.mark.parametrize("placement", ["column", "index", "multiindex"])
+@pytest.mark.parametrize("dtype", ["datetime64[s]", "timestamp[ns][pyarrow]"])
+@pytest.mark.parametrize("missing", [True, False])
+@pytest.mark.parametrize("na_rep", ["2024-01-01 00:00:00.1", "missing", ""])
+def test_categorical_timestamp_fill_precision(
+    placement, dtype, missing, na_rep
+):
+    values = pd.array(
+        [
+            pd.Timestamp("2025-01-01"),
+            None if missing else pd.Timestamp("2025-01-02"),
+        ],
+        dtype=dtype,
+    )
+    pdf = pd.DataFrame({"k": [1, 2], "t": pd.Categorical(values), "v": [3, 4]})
+    if placement == "index":
+        pdf = pdf.set_index("t")
+    elif placement == "multiindex":
+        pdf = pdf.set_index(["k", "t"])
+    with cudf.option_context("mode.pandas_compatible", True):
+        gdf = cudf.from_pandas(pdf)
+        try:
+            expected = pdf.to_csv(na_rep=na_rep)
+        except TypeError as error:
+            with pytest.raises(TypeError) as actual:
+                gdf.to_csv(na_rep=na_rep)
+            assert str(actual.value) == str(error)
+        else:
+            assert gdf.to_csv(na_rep=na_rep) == expected

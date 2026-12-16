@@ -32,6 +32,7 @@
 #include <cudf/strings/detail/converters.hpp>
 #include <cudf/strings/detail/replace.hpp>
 #include <cudf/strings/detail/strings_children.cuh>
+#include <cudf/strings/detail/utf8.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/concepts.hpp>
@@ -57,6 +58,7 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace cudf {
@@ -416,6 +418,17 @@ void write_chunked_begin(data_sink* out_sink,
     auto const delimiter  = options.get_inter_column_delimiter();
     auto const terminator = options.get_line_terminator();
 
+    auto const contains_terminator_character = [&terminator](std::string const& field) {
+      std::string_view remaining{terminator};
+      while (!remaining.empty()) {
+        auto const width = std::max(1, strings::detail::bytes_in_utf8_byte(remaining.front()));
+        auto const ch    = remaining.substr(0, width);
+        if (field.find(ch) != std::string::npos) { return true; }
+        remaining.remove_prefix(ch.size());
+      }
+      return false;
+    };
+
     // process header names:
     // - if the header name includes the delimiter or terminator character,
     //   it must be double-quoted
@@ -425,7 +438,7 @@ void write_chunked_begin(data_sink* out_sink,
     std::transform(column_names.begin(),
                    column_names.end(),
                    std::ostream_iterator<std::string>(ss, std::string{delimiter}.c_str()),
-                   [delimiter, terminator](std::string name) {
+                   [delimiter, &contains_terminator_character](std::string name) {
                      char const quote = '\"';
                      if (name.empty() ||           // no header name
                          name.front() == quote) {  // header already quoted
@@ -440,9 +453,9 @@ void write_chunked_begin(data_sink* out_sink,
                      }
 
                      // check if overall quotes are required
-                     if (std::any_of(name.begin(), name.end(), [&](auto const chr) {
-                           return chr == quote || chr == delimiter || chr == terminator.front();
-                         })) {
+                     if (name.find(quote) != std::string::npos ||
+                         name.find(delimiter) != std::string::npos ||
+                         contains_terminator_character(name)) {
                        name.insert(name.begin(), quote);
                        name.insert(name.end(), quote);
                      }

@@ -5587,10 +5587,10 @@ TEST_F(ParquetReaderTest, DeltaSkipRowsWithNulls)
 
     CUDF_TEST_EXPECT_TABLES_EQUAL(result.tbl->view(), expected[0]);
 
-    // The delta writer needs representative input shapes: a full table, a single row, a slice
-    // just past a validity word, and a slice from multiple source pages.
+    // Keep round trips for the full table, a single row, a slice just past a validity word,
+    // a full delta block, a second block with one delta, and a slice from multiple source pages.
     if (p != std::pair{0, num_rows} && p != std::pair{0, 1} && p != std::pair{1, 33} &&
-        p != std::pair{3'000, 5'000}) {
+        p != std::pair{0, 129} && p != std::pair{0, 130} && p != std::pair{3'000, 5'000}) {
       continue;
     }
     std::vector<char> out_buffer;

@@ -21,7 +21,7 @@ from triage import (
     propose,
     review_report,
 )
-from triage_activity import RoutingEvidence, log_quota
+from triage_activity import RoutingEvidence, log_quota, topic_terms
 
 REPOSITORY = "NVIDIA/cudf"
 
@@ -120,7 +120,8 @@ class IssueEventTests(unittest.TestCase):
         _, message = post.call_args.args
         self.assertEqual(message["channel"], "U01PXPJ5741")
         self.assertIn("Proposed label: Python", message["text"])
-        self.assertIn("Suggested first contact: vyasr", message["text"])
+        self.assertIn("Suggested first contact: None", message["text"])
+        self.assertIn("Routing decision: vyasr to confirm", message["text"])
         self.assertIn(
             "Unable to read the codeowner team roster", message["text"]
         )
@@ -258,6 +259,36 @@ class ComponentEvidenceTests(unittest.TestCase):
             evidence["signal_source"], "problem or requested behavior"
         )
 
+    def test_standalone_libcudf_reproduction_disambiguates_binding_report(
+        self,
+    ):
+        owners = {"libcudf": "cpp", "pylibcudf": "python"}
+        issue = {
+            "labels": [],
+            "title": "Parquet reader silently returns incorrect strings",
+            "body": (
+                "## Describe the bug\n"
+                "With either codec, pylibcudf returns empty strings. "
+                "This reproduces in libcudf independently of Spark."
+            ),
+        }
+        components, evidence = classify(issue, owners)
+        self.assertEqual(components, ["libcudf"])
+        self.assertEqual(
+            evidence["signal_source"], "standalone libcudf reproduction"
+        )
+        self.assertEqual(
+            classify({**issue, "title": "pylibcudf API issue"}, owners)[0],
+            ["pylibcudf"],
+        )
+        ambiguous = {
+            **issue,
+            "body": "pylibcudf calls libcudf. This never reproduces in libcudf without the wrapper.",
+        }
+        self.assertEqual(
+            classify(ambiguous, owners)[0], ["libcudf", "pylibcudf"]
+        )
+
     def test_problem_heading_supplies_component_evidence(self):
         components, evidence = classify(
             {
@@ -288,6 +319,14 @@ class ComponentEvidenceTests(unittest.TestCase):
 
 
 class RoutingEvidenceTests(unittest.TestCase):
+    def test_reference_library_is_not_a_topic(self):
+        self.assertEqual(
+            topic_terms(
+                "Incorrect output from read_parquet", "PyArrow reads it."
+            ),
+            ["read_parquet"],
+        )
+
     def test_recent_expertise_requires_matching_work_before_the_issue(self):
         search = Mock()
         search.get.side_effect = [
@@ -459,21 +498,32 @@ class RoutingEvidenceTests(unittest.TestCase):
             "issue": 42,
             "title": "A | B",
             "first_contact": None,
-            "component": None,
-            "reason": "No strong component evidence",
+            "component": "Java",
+            "reason": "No topic-specific match found",
         }
-        config = {"primary_contact": "vyasr"}
-        duty = {"repository": ["reporter", "backup"]}
-        p = apply_triage_duty(issue, proposal, config, duty)
+        duty = {"Java": ["outsider"], "repository": ["reporter", "backup"]}
+        owners = {"Java": "org/java"}
+        team_members = Mock(
+            return_value=[
+                {"login": "reporter", "type": "User"},
+                {"login": "backup", "type": "User"},
+            ]
+        )
+        p = apply_triage_duty(issue, proposal, duty, owners, team_members)
         self.assertEqual(p["first_contact"], "backup")
         self.assertIn("Repository triage duty", p["reason"])
         assigned = apply_triage_duty(
             {**issue, "assignees": [{"login": "current"}]},
             {**proposal, "suppress_dm": True},
-            config,
             duty,
+            owners,
+            team_members,
         )
         self.assertIsNone(assigned["first_contact"])
+        unresolved = apply_triage_duty(
+            issue, {**proposal, "component": None}, duty, owners, team_members
+        )
+        self.assertIsNone(unresolved["first_contact"])
         report = review_report(REPOSITORY, [p, assigned])
         self.assertIn(
             "[#42](https://github.com/NVIDIA/cudf/issues/42)", report

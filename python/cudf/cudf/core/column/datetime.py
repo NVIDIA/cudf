@@ -744,8 +744,10 @@ class DatetimeColumn(TemporalBaseColumn):
             ]
         )
 
-    def strftime(self, format: str, dtype: DtypeObj) -> StringColumn:
-        if format is None and cudf.get_option("mode.pandas_compatible"):
+    def strftime(self, format: str | None, dtype: DtypeObj) -> StringColumn:
+        if format is None:
+            if isinstance(self.dtype, pd.ArrowDtype):
+                raise TypeError("Arrow datetimes require a string format")
             return self.as_string_column(dtype)
         return self._strftime_local(format, dtype, tz_aware=False)
 
@@ -1460,12 +1462,12 @@ class DatetimeTZColumn(DatetimeColumn):
         )
         return text.concatenate([suffix], "", None)
 
-    def strftime(self, format: str, dtype: DtypeObj) -> StringColumn:
+    def strftime(self, format: str | None, dtype: DtypeObj) -> StringColumn:
         if len(self) == 0:
             return super().strftime(format, dtype)
-        if format is None and cudf.get_option("mode.pandas_compatible"):
+        if format is None:
             raise NotImplementedError(
-                "Default timezone-aware formatting requires pandas"
+                "Timezone-aware datetimes require an explicit format"
             )
         if re.search(r"(?<!%)%[zZ]", format):
             if (

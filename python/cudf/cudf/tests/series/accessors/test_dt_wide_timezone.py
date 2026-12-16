@@ -211,3 +211,44 @@ def test_strftime_early_positive_year():
     with cudf.option_context("mode.pandas_compatible", True):
         actual = series.dt.strftime(fmt)
     assert actual.iloc[0] == pd.Series(values).dt.strftime(fmt).iloc[0]
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize("compatible", [False, True])
+def test_strftime_default(unit, compatible):
+    values = np.array(
+        ["2024-03-10", "2024-03-10T07:30:00.123456789", "NaT"],
+        dtype=f"M8[{unit}]",
+    )
+    expected = pd.DatetimeIndex(values)
+    actual = cudf.from_pandas(expected)
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        assert_eq(expected.strftime(None), actual.strftime(None))
+        assert_eq(
+            pd.Series(expected).dt.strftime(None),
+            cudf.Series(actual).dt.strftime(None),
+        )
+
+
+def test_strftime_default_native_early_year():
+    values = np.array(["0001-01-01", "NaT"], dtype="datetime64[s]")
+    result = cudf.Series(values).dt.strftime(None)
+    assert result.to_arrow().to_pylist() == ["0001-01-01 00:00:00", None]
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_strftime_default_arrow_requires_format(compatible):
+    dtype = pd.ArrowDtype(pa.timestamp("s"))
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        with pytest.raises(TypeError):
+            cudf.Series([0], dtype=dtype).dt.strftime(None)
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_strftime_default_timezone_requires_format(compatible):
+    series = cudf.from_pandas(
+        pd.Series(pd.date_range("2024-01-01", periods=2, tz="US/Eastern"))
+    )
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        with pytest.raises(NotImplementedError, match="explicit format"):
+            series.dt.strftime(None)

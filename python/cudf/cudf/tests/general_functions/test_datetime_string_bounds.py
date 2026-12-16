@@ -60,3 +60,9 @@ def test_fraction_before_date(values):
             cudf.to_datetime(values, **options)
     else:
         assert_eq(expected, cudf.to_datetime(values, **options))
+
+
+def test_explicit_microseconds_outside_nanosecond_range():
+    values = ["2300-01-01 00:00:00.000000000"]
+    actual = cudf.DatetimeIndex(values, dtype="datetime64[us]")
+    assert_eq(pd.DatetimeIndex(["2300-01-01"]), actual)

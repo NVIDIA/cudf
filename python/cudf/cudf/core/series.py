@@ -5139,7 +5139,7 @@ class DatetimeProperties(BaseDatelikeProperties):
         return self._return_result_like_self(self.series._column.round(freq))
 
     @_performance_tracking
-    def strftime(self, date_format: str, *args, **kwargs) -> Series:
+    def strftime(self, date_format: str | None, *args, **kwargs) -> Series:
         """
         Convert to Series using specified ``date_format``.
 
@@ -5150,8 +5150,11 @@ class DatetimeProperties(BaseDatelikeProperties):
 
         Parameters
         ----------
-        date_format : str
-            Date format string (e.g. "%Y-%m-%d").
+        date_format : str or None
+            Date format string (e.g. "%Y-%m-%d"). For timezone-naive
+            NumPy datetimes, ``None`` uses the same format as conversion
+            to strings. Arrow and timezone-aware datetimes require an
+            explicit format.
 
         Returns
         -------
@@ -5199,10 +5202,8 @@ class DatetimeProperties(BaseDatelikeProperties):
             ``0001-01-01`` with pandas 3.1. Native mode keeps four digits.
         """
 
-        if (
-            date_format is None
-            and cudf.get_option("mode.pandas_compatible")
-            and not isinstance(self.series.dtype, pd.ArrowDtype)
+        if date_format is None and not isinstance(
+            self.series.dtype, pd.ArrowDtype
         ):
             return self._return_result_like_self(
                 self.series._column.strftime(None, dtype=DEFAULT_STRING_DTYPE)

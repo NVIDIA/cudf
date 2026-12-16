@@ -3479,6 +3479,10 @@ class DatetimeIndex(Index):
     ----------
     data : array-like (1-dimensional), optional
         Optional datetime-like data to construct index with.
+        With no explicit dtype, strings with more than six fractional
+        digits use nanoseconds, including trailing zeros. Use
+        ``dtype="datetime64[us]"`` for dates outside the nanosecond range
+        when microsecond precision is sufficient.
     copy : bool
         Make a copy of input.
     freq : str, optional
@@ -3808,7 +3812,7 @@ class DatetimeIndex(Index):
     def std(self, *, skipna: bool = True, axis: int | None = 0, ddof: int = 1):
         return self._column.std(skipna=skipna, ddof=ddof)
 
-    def strftime(self, date_format: str) -> Index:
+    def strftime(self, date_format: str | None) -> Index:
         """
         Convert to Index using specified date_format.
 
@@ -3817,8 +3821,11 @@ class DatetimeIndex(Index):
 
         Parameters
         ----------
-        date_format : str
-            Date format string (e.g. "%Y-%m-%d").
+        date_format : str or None
+            Date format string (e.g. "%Y-%m-%d"). For timezone-naive
+            NumPy datetimes, ``None`` uses the same format as conversion
+            to strings. Arrow and timezone-aware datetimes require an
+            explicit format.
 
         .. pandas-compat::
             :meth:`pandas.DatetimeIndex.strftime`
@@ -4638,35 +4645,22 @@ class DatetimeIndex(Index):
     ) -> pd.DatetimeIndex:
         result = super().to_pandas(nullable=nullable, arrow_type=arrow_type)
         if not arrow_type and self._freq is not None:
-            # Prefer pandas's inferred_freq because the cached self._freq may
-            # not conform (e.g. after deserialization or external assignment)
-            # and pandas validates the assignment against the index values.
-            # Fall back to the cached freq when inference is impossible
-            # (empty / single-element indexes), so resample round-trips
-            # preserve `freq` to match pandas.
             if PANDAS_GE_31:
-                # The public property warns unless a global pandas option is
-                # set. Changing that option races with concurrent conversions.
-                inferred = (
-                    pd.tseries.frequencies.infer_freq_str(result)
-                    if len(result) >= 3
-                    else None
-                )
-            else:
-                inferred = result.inferred_freq
-            if PANDAS_GE_31:
+                # Preserve explicit aliases when valid. Infer a replacement
+                # only for stale metadata, using pandas' public constructor.
                 try:
                     result.freq = _validate_freq(self._freq)
                 except (TypeError, ValueError):
-                    if inferred is not None:
-                        result.freq = inferred
-            elif inferred is None:
-                try:
-                    result.freq = self._freq
-                except ValueError:
-                    pass
+                    result = pd.DatetimeIndex(result, freq="infer")
             else:
-                result.freq = inferred
+                inferred = result.inferred_freq
+                if inferred is None:
+                    try:
+                        result.freq = self._freq
+                    except ValueError:
+                        pass
+                else:
+                    result.freq = inferred
         return result
 
     @_performance_tracking

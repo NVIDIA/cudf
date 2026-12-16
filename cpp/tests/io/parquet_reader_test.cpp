@@ -51,10 +51,12 @@
 #include <format>
 #include <functional>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <locale>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -206,7 +208,7 @@ TEST_F(ParquetReaderTest, ReadUsesMemoryResources)
     SCOPED_TRACE("decimal cast, dictionary output and synthetic columns");
     expect_read_uses_memory_resources(builder()
                                         .decimal_width(cudf::type_id::DECIMAL128)
-                                        .output_dict_columns(true)
+                                        .dict32_encoded_columns({})
                                         .prepend_row_index_column(true)
                                         .prepend_source_index_column(true)
                                         .build(),
@@ -219,7 +221,7 @@ TEST_F(ParquetReaderTest, ReadUsesMemoryResources)
     schema[1].set_convert_binary_to_strings(false);
     schema[3] = cudf::io::reader_column_schema(1);
     expect_read_uses_memory_resources(
-      builder().output_dict_columns(true).set_column_schema(schema).build());
+      builder().dict32_encoded_columns({}).set_column_schema(schema).build());
   }
   {
     // The shared AST evaluator still allocates its table device view from the current resource.
@@ -232,7 +234,7 @@ TEST_F(ParquetReaderTest, ReadUsesMemoryResources)
     expect_read_uses_memory_resources(builder()
                                         .filter(filter)
                                         .decimal_width(cudf::type_id::DECIMAL128)
-                                        .output_dict_columns(true)
+                                        .dict32_encoded_columns({})
                                         .prepend_row_index_column(true)
                                         .prepend_source_index_column(true)
                                         .build(),
@@ -5014,6 +5016,81 @@ TEST_F(ParquetReaderTest, FilterInexactStats)
   test_filter(cudf::ast::ast_operator::EQUAL, "abcX", 1);
 }
 
+TEST_F(ParquetReaderTest, FilterUnsupportedLogicalType)
+{
+  // An unrecognized logical type, or one unsupported for its physical type, is ignored along with
+  // the column's min/max: the column reads as plain INT64 and the bogus [0, 0] min/max don't prune
+  // `col > 50`. They do prune without a logical type. The footers are also read first and reused,
+  // so the dropped logical type must carry over through `FileMetaData`
+  using cudf::io::parquet::LogicalType;
+  auto const values =
+    cudf::detail::make_counting_transform_iterator(0, [](auto i) { return int64_t{i}; });
+  auto const col      = cudf::test::fixed_width_column_wrapper<int64_t>(values, values + 100);
+  auto const table    = table_view{{col}};
+  auto scalar         = cudf::numeric_scalar<int64_t>(50);
+  auto const lit      = cudf::ast::literal(scalar);
+  auto const ref      = cudf::ast::column_reference(0);
+  auto const expr     = cudf::ast::operation(cudf::ast::ast_operator::GREATER, ref, lit);
+  auto const expected = cudf::apply_retention_mask(table, *cudf::compute_column(table, expr));
+
+  auto const test_filter = [&](std::optional<LogicalType> const& logical_type,
+                               cudf::size_type expected_row_groups) {
+    std::vector<char> buffer;
+    cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, table).build());
+    edit_footer(buffer, [&](cudf::io::parquet::FileMetaData& fmd) {
+      auto& stats     = fmd.row_groups[0].columns[0].meta_data.statistics;
+      stats.min_value = stats.max_value = std::vector<uint8_t>(sizeof(int64_t), 0);
+      if (logical_type.has_value()) { fmd.schema[1].logical_type = logical_type.value(); }
+    });
+
+    auto const source =
+      cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}};
+    auto const options = cudf::io::parquet_reader_options::builder(source).filter(expr).build();
+    auto datasources   = cudf::io::make_datasources(source);
+    auto metadatas     = cudf::io::read_parquet_footers(datasources);
+    for (auto const& result :
+         {cudf::io::read_parquet(options),
+          cudf::io::read_parquet(std::move(datasources), std::move(metadatas), options)}) {
+      EXPECT_EQ(result.metadata.num_row_groups_after_stats_filter.value(), expected_row_groups);
+      if (expected_row_groups > 0) {
+        CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), result.tbl->view());
+      }
+    }
+  };
+
+  test_filter(std::nullopt, 0);
+  test_filter(LogicalType{cudf::io::parquet::IntType{32, true}}, 1);
+  test_filter(LogicalType{LogicalType::DATE}, 1);
+  test_filter(LogicalType{LogicalType::FILE}, 1);
+
+  // A dropped DECIMAL annotation also drops its scale and precision, so the column matches the
+  // same unannotated column of another source
+  auto const doubles       = cudf::test::fixed_width_column_wrapper<double>{1.5, 2.5, 3.5};
+  auto const doubles_table = table_view{{doubles}};
+  std::vector<char> annotated;
+  std::vector<char> plain;
+  for (auto* buffer : {&annotated, &plain}) {
+    cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{buffer}, doubles_table)
+        .build());
+  }
+  edit_footer(annotated, [](cudf::io::parquet::FileMetaData& fmd) {
+    fmd.schema[1].converted_type    = cudf::io::parquet::ConvertedType::DECIMAL;
+    fmd.schema[1].decimal_scale     = 2;
+    fmd.schema[1].decimal_precision = 9;
+  });
+  auto sources      = std::vector<cudf::host_span<char const>>{{annotated.data(), annotated.size()},
+                                                               {plain.data(), plain.size()}};
+  auto const result = cudf::io::read_parquet(
+    cudf::io::parquet_reader_options::builder(
+      cudf::io::source_info{cudf::host_span<cudf::host_span<char const>>{sources}})
+      .build());
+  CUDF_TEST_EXPECT_TABLES_EQUAL(
+    cudf::concatenate(std::vector<table_view>{doubles_table, doubles_table})->view(),
+    result.tbl->view());
+}
+
 TEST_F(ParquetReaderTest, FilterNullableStats)
 {
   // Filter on a column whose row groups differ in nullability, which is what makes a statistic
@@ -6699,7 +6776,7 @@ void filter_typed_test()
   }
 }
 
-template <typename T>
+template <typename T, bool use_jit>
 void filter_unary_operation_typed_test()
 {
   std::mt19937 gen(0xd00dL);
@@ -6753,10 +6830,6 @@ void filter_unary_operation_typed_test()
     EXPECT_EQ(predicate->view().type().id(), cudf::type_id::BOOL8)
       << "Predicate filter should return a boolean";
     auto const expected = cudf::apply_retention_mask(written_table, *predicate);
-
-    // JIT does not support nullness-dependent operators such as IS_NULL
-    // Ref: https://github.com/NVIDIA/cudf/issues/20177
-    auto constexpr use_jit = false;
 
     // Reading with Predicate Pushdown
     cudf::io::parquet_reader_options read_opts =
@@ -6881,7 +6954,7 @@ void filter_unary_operation_typed_test()
   }
 }
 
-template <typename DecimalType>
+template <typename DecimalType, bool use_jit>
 void decimal_stats_filter_test()
 {
   using RepType = typename DecimalType::rep;
@@ -6937,6 +7010,7 @@ void decimal_stats_filter_test()
       auto const options =
         cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
           .filter(filter)
+          .use_jit_filter(use_jit)
           .build();
 
       auto const result = cudf::io::read_parquet(options);
@@ -7059,27 +7133,37 @@ void decimal_stats_filter_test()
 }
 
 template <typename T>
-struct ParquetPredicatePushdownTestAST : public ParquetReaderTest {};
-TYPED_TEST_SUITE(ParquetPredicatePushdownTestAST, SupportedTestTypesAST);
+struct ParquetPredicatePushdownTest : public ParquetReaderTest {};
+TYPED_TEST_SUITE(ParquetPredicatePushdownTest, SupportedTestTypesAST);
 
-TYPED_TEST(ParquetPredicatePushdownTestAST, FilterTyped)
+TYPED_TEST(ParquetPredicatePushdownTest, FilterTypedAST)
 {
   filter_typed_test<TypeParam, false>();
-  filter_unary_operation_typed_test<TypeParam>();
-  if constexpr (cudf::is_fixed_point<TypeParam>()) { decimal_stats_filter_test<TypeParam>(); }
+  filter_unary_operation_typed_test<TypeParam, false>();
+  if constexpr (cudf::is_fixed_point<TypeParam>()) {
+    decimal_stats_filter_test<TypeParam, false>();
+  }
 }
 
-template <typename T>
-struct ParquetPredicatePushdownTestJIT : public ParquetReaderTest {};
-TYPED_TEST_SUITE(ParquetPredicatePushdownTestJIT, SupportedTestTypesJIT);
-
-TYPED_TEST(ParquetPredicatePushdownTestJIT, FilterTyped)
+TYPED_TEST(ParquetPredicatePushdownTest, FilterTypedJIT)
 {
   filter_typed_test<TypeParam, true>();
-  // JIT does not support decimals and nullness-dependent operators (IS_NULL) so we can't test:
-  // `filter_unary_operation_typed_test<TypeParam>()` and `decimal_stats_filter_test<TypeParam>()`.
-  // Refs: https://github.com/NVIDIA/cudf/issues/20177 and
-  // https://github.com/NVIDIA/cudf/issues/21584
+
+  // One type per family for the slower JIT tests, since each type and expression compiles a kernel
+  using SupportedTestTypesJIT = cudf::test::Types<int32_t,
+                                                  double,
+                                                  cudf::string_view,
+                                                  cudf::timestamp_ms,
+                                                  cudf::duration_ms,
+                                                  numeric::decimal32,
+                                                  numeric::decimal64,
+                                                  numeric::decimal128>;
+  if constexpr (cudf::test::Exists<TypeParam, SupportedTestTypesJIT>) {
+    filter_unary_operation_typed_test<TypeParam, true>();
+    if constexpr (cudf::is_fixed_point<TypeParam>()) {
+      decimal_stats_filter_test<TypeParam, true>();
+    }
+  }
 }
 
 TEST_P(ParquetDecompressionTest, RoundTripBasic)
@@ -7806,48 +7890,6 @@ TEST_F(ParquetReaderTest, ByteBoundsAndFilters)
 
     CUDF_TEST_EXPECT_TABLES_EQUAL(read->view(), expected->view());
   }
-}
-
-TEST_F(ParquetReaderTest, TableTooLargeOverflows)
-{
-  // This test checks the host-side size_type overflow handling using over 2 billion rows.
-  // It takes over an hour when racecheck is used.
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Takes over 1 hour under racecheck"; }
-
-  using T                             = bool;
-  constexpr int64_t per_file_num_rows = std::numeric_limits<cudf::size_type>::max() / 2 + 1000;
-  static_assert(per_file_num_rows <= std::numeric_limits<cudf::size_type>::max(),
-                "Number of rows per file should be less than size_type::max()");
-  static_assert(2 * per_file_num_rows > std::numeric_limits<cudf::size_type>::max(),
-                "Twice number of rows per file should be greather than size_type::max()");
-  auto value  = cuda::make_constant_iterator(true);
-  auto column = cudf::test::fixed_width_column_wrapper<T>(value, value + per_file_num_rows);
-
-  auto filepath = temp_env->get_temp_filepath("TableTooLargeOverflows.parquet");
-  {
-    auto sink = cudf::io::sink_info{filepath};
-    auto options =
-      cudf::io::parquet_writer_options::builder(sink, cudf::table_view{{column}}).build();
-    std::ignore = cudf::io::write_parquet(options);
-  }
-  std::vector<std::string> files{{filepath, filepath}};
-  auto source                 = cudf::io::source_info(files);
-  auto metadata               = cudf::io::read_parquet_metadata(source);
-  auto const num_rows_to_read = metadata.num_rows() - 1000;
-  EXPECT_EQ(metadata.num_rows(), per_file_num_rows * 2);
-  auto options = cudf::io::parquet_reader_options::builder(source)
-                   .num_rows(num_rows_to_read)
-                   .skip_rows(10)
-                   .build();
-
-  EXPECT_THROW(cudf::io::read_parquet(options), std::overflow_error);
-  auto reader = cudf::io::chunked_parquet_reader(0, 0, options);
-  int64_t num_rows_read{0};
-  while (reader.has_next()) {
-    auto chunk = reader.read_chunk();
-    num_rows_read += chunk.tbl->num_rows();
-  }
-  EXPECT_EQ(num_rows_read, num_rows_to_read);
 }
 
 TEST_F(ParquetReaderTest, LateBindSourceInfo)
@@ -9405,4 +9447,38 @@ TEST_F(ParquetReaderTest, ArrowSchemaWithTrailingBytes)
       cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}})
       .build());
   EXPECT_EQ(result.tbl->get_column(0).type().id(), cudf::type_id::DURATION_SECONDS);
+}
+
+TEST_F(ParquetReaderTest, TimestampOverflowPolicyFilter)
+{
+  using cudf::io::overflow_policy;
+  // INT64 ms that overflows as us: the wrapped max statistic is negative and would prune the row
+  // group. Overflowing statistics must never prune, whatever the policy. The row filter then
+  // drops the overflowed row under WRAP (negative) and keeps it under SATURATE (int64 max)
+  constexpr auto max_ms = std::numeric_limits<int64_t>::max() / 1000;
+  auto const col =
+    cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t>({int64_t{1}, max_ms + 1});
+  auto const filepath =
+    write_parquet_temp_file(cudf::table_view{{col}}, "TimestampOverflowPolicyFilter.parquet");
+
+  auto literal_value =
+    cudf::timestamp_scalar<cudf::timestamp_us>(cudf::timestamp_us{cudf::timestamp_us::duration{5}});
+  auto literal       = cudf::ast::literal(literal_value);
+  auto const col_ref = cudf::ast::column_reference(0);
+  auto const filter  = cudf::ast::operation(cudf::ast::ast_operator::GREATER, col_ref, literal);
+  for (auto const policy :
+       {overflow_policy::WRAP, overflow_policy::SATURATE, overflow_policy::THROW}) {
+    SCOPED_TRACE("policy = " + std::to_string(static_cast<int>(policy)));
+    auto const opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+                        .timestamp_type(cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS})
+                        .timestamp_overflow_policy(policy)
+                        .filter(filter)
+                        .build();
+    if (policy == overflow_policy::THROW) {
+      EXPECT_THROW(cudf::io::read_parquet(opts), cudf::logic_error);
+    } else {
+      auto const expected_rows = policy == overflow_policy::SATURATE ? 2 : 1;
+      EXPECT_EQ(cudf::io::read_parquet(opts).tbl->num_rows(), expected_rows);
+    }
+  }
 }

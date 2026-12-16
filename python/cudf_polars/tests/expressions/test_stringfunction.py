@@ -941,6 +941,12 @@ def test_contains_any_empty(engine: pl.GPUEngine):
     assert_gpu_result_equal(q, engine=engine)
 
 
+def test_contains_any_computed_list_falls_back(in_memory_engine: pl.GPUEngine):
+    ldf = pl.LazyFrame({"text": ["apple", "cherry"], "p": [["a", "b"], ["c"]]})
+    query = ldf.select(pl.col("text").str.contains_any(pl.col("p").first()))
+    assert_ir_translation_raises(query, in_memory_engine, NotImplementedError)
+
+
 def test_count_matches(engine: pl.GPUEngine, ldf):
     q = ldf.select(pl.col("a").str.count_matches("a"))
     assert_gpu_result_equal(q, engine=engine)

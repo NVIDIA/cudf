@@ -19,6 +19,7 @@
 #include <cuda/std/cstring>
 #include <cuda/std/optional>
 #include <cuda/std/tuple>
+#include <cuda/std/type_traits>
 #include <cuda/std/utility>
 
 namespace cudf::jit {
@@ -123,7 +124,8 @@ __device__ State warp_combine(State local, Merge&& merge, bool active)
 
 template <int BlockSize, typename State, typename Merge>
   requires(BlockSize >= detail::warp_size && BlockSize <= 1024 &&
-           BlockSize % detail::warp_size == 0 && (BlockSize & (BlockSize - 1)) == 0)
+           BlockSize % detail::warp_size == 0 && (BlockSize & (BlockSize - 1)) == 0 &&
+           cuda::std::is_trivially_copyable_v<State>)
 __device__ State block_combine(State local, Merge&& merge)
 {
   constexpr int warps = BlockSize / detail::warp_size;

@@ -37,6 +37,10 @@ on:
         default: false
         required: false
         type: boolean
+      include-noarch:
+        default: false
+        required: false
+        type: boolean
       sha:
         required: false
         type: string
@@ -153,6 +157,7 @@ jobs:
           source "${INPUTS_SCRIPT}"
         env:
           CUDF_CI_RAPIDS_CMAKE_SOURCE_DIR: ${{ steps.rapids-cmake.outputs.source-dir }}
+          INCLUDE_NOARCH: ${{ inputs.include-noarch && matrix.ARCH == 'amd64' }}
           INPUTS_PURE_PACKAGE: ${{ inputs.pure-package }}
           INPUTS_SCRIPT: ${{ inputs.script || format('ci/build_{0}{1}.sh', inputs.package-format, inputs.pure-package && '_noarch' || '') }}
           # Match the shared Conda jobs until sharded repodata is reliable in CI.
@@ -195,12 +200,20 @@ jobs:
           path: ${{ steps.build-packages.outputs.pylibcudf_output_dir }}
       - name: Upload Python Conda channel or cudf wheel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.package-format == 'conda' || inputs.pure-package
+        if: inputs.package-format == 'conda' || inputs.pure-package || (inputs.include-noarch && matrix.ARCH == 'amd64')
         with:
           if-no-files-found: error
           compression-level: 0
           name: ${{ steps.build-packages.outputs.cudf_artifact_name }}
           path: ${{ steps.build-packages.outputs.cudf_output_dir }}
+      - name: Upload noarch Python Conda channel
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: inputs.package-format == 'conda' && inputs.include-noarch && matrix.ARCH == 'amd64'
+        with:
+          if-no-files-found: error
+          compression-level: 0
+          name: ${{ steps.build-packages.outputs.cudf_noarch_artifact_name }}
+          path: ${{ steps.build-packages.outputs.cudf_noarch_output_dir }}
       - name: Upload cudf-streaming wheel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: inputs.package-format == 'wheel' && inputs.pure-package == false
@@ -211,7 +224,7 @@ jobs:
           path: ${{ steps.build-packages.outputs.cudf_streaming_output_dir }}
       - name: Upload dask-cudf wheel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.package-format == 'wheel' && inputs.pure-package
+        if: inputs.package-format == 'wheel' && (inputs.pure-package || (inputs.include-noarch && matrix.ARCH == 'amd64'))
         with:
           if-no-files-found: error
           compression-level: 0
@@ -219,7 +232,7 @@ jobs:
           path: ${{ steps.build-packages.outputs.dask_cudf_output_dir }}
       - name: Upload cudf-polars wheel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.package-format == 'wheel' && inputs.pure-package
+        if: inputs.package-format == 'wheel' && (inputs.pure-package || (inputs.include-noarch && matrix.ARCH == 'amd64'))
         with:
           if-no-files-found: error
           compression-level: 0

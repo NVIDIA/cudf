@@ -127,6 +127,20 @@ build_cudf_streaming_wheel() {
     "$(rapids-artifact-name wheel_python cudf-streaming cudf --stable --cuda "${RAPIDS_CUDA_VERSION}")"
 }
 
+# Pure-Python wheels have no native build prerequisites, so run them alongside libcudf.
+noarch_builds=()
+if [[ "${INCLUDE_NOARCH:-false}" == "true" ]]; then
+  run_logged_build cudf-parallel-build.log \
+    build_noarch_wheel cudf cudf python/cudf 5M &
+  noarch_builds+=("$!" cudf-parallel-build.log)
+  run_logged_build dask-cudf-parallel-build.log \
+    build_noarch_wheel dask_cudf dask-cudf python/dask_cudf 1M &
+  noarch_builds+=("$!" dask-cudf-parallel-build.log)
+  run_logged_build cudf-polars-parallel-build.log \
+    build_noarch_wheel cudf_polars cudf-polars python/cudf_polars 2M &
+  noarch_builds+=("$!" cudf-polars-parallel-build.log)
+fi
+
 # Repair and validate libcudf before dependent builds resolve its local wheel.
 run_logged_build libcudf-serial-build.log build_libcudf_wheel &
 wait_for_builds "$!" libcudf-serial-build.log
@@ -151,4 +165,6 @@ wait_for_builds \
 
 run_logged_build cudf-streaming-parallel-build.log \
   build_cudf_streaming_wheel &
-wait_for_builds "$!" cudf-streaming-parallel-build.log
+wait_for_builds \
+  "$!" cudf-streaming-parallel-build.log \
+  "${noarch_builds[@]}"

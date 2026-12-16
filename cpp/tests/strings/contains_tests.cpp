@@ -9,12 +9,14 @@
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/table_utilities.hpp>
 
 #include <cudf/copying.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/strings/contains.hpp>
+#include <cudf/strings/extract.hpp>
 #include <cudf/strings/regex/regex_program.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -1024,6 +1026,28 @@ TEST_F(StringsContainsTests, CountASCII)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 }
 
+TEST_F(StringsContainsTests, SpaceASCII)
+{
+  // \s with ASCII matches only [\t\n\x0B\f\r ] and not other control or non-ASCII spaces
+  auto input = cudf::test::strings_column_wrapper(
+    {"\t\n\v\f\r ", "\x08\x0e\x1c\x1f", "a b", "", "é\u00a0\u3000"});
+  auto view = cudf::strings_column_view(input);
+
+  auto const ascii   = cudf::strings::regex_flags::ASCII;
+  auto expected_s    = cudf::test::fixed_width_column_wrapper<cudf::size_type>({6, 0, 1, 0, 0});
+  auto expected_nots = cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 4, 2, 0, 3});
+  for (auto ptn : {R"(\s)", R"([\s])", R"([^\S])"}) {
+    auto prog    = cudf::strings::regex_program::create(ptn, ascii);
+    auto results = cudf::strings::count_re(view, *prog);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected_s);
+  }
+  for (auto ptn : {R"(\S)", R"([\S])", R"([^\s])"}) {
+    auto prog    = cudf::strings::regex_program::create(ptn, ascii);
+    auto results = cudf::strings::count_re(view, *prog);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected_nots);
+  }
+}
+
 TEST_F(StringsContainsTests, WordBoundaryASCII)
 {
   auto input = cudf::test::strings_column_wrapper(
@@ -1393,6 +1417,50 @@ TEST_F(StringsContainsTests, InstructionCountBoundaries)
     EXPECT_THROW(cudf::strings::regex_program::create(make_pattern(instructions)),
                  cudf::logic_error);
   }
+  // nested counted quantifiers are rejected before expanding them
+  for (auto const pattern : {"(?:(?:a{999}){999}){999}",
+                             "(?:(?:a{0,999}){0,999}){999}",
+                             "(?:(?:a{200}){200}){200}",
+                             "((((a){99}){99}){99}){99}"}) {
+    SCOPED_TRACE(pattern);
+    EXPECT_THROW(cudf::strings::regex_program::create(pattern), cudf::logic_error);
+  }
+  // nested counted quantifiers within the limit are supported
+  EXPECT_EQ(cudf::strings::regex_program::create("(?:(?:a{180}){180})")->instructions_count(),
+            32401);
+  // a group repeated zero times is removed before its contents are expanded
+  EXPECT_EQ(cudf::strings::regex_program::create("(?:(?:a{200}){200}){0}b")->instructions_count(),
+            2);
+  // deeply nested non-capturing groups do not count toward the limit
+  std::string group;
+  for (int i = 0; i < 16; ++i) {
+    group += "(?:";
+  }
+  group += "a" + std::string(16, ')');
+  EXPECT_EQ(
+    cudf::strings::regex_program::create("(?:" + group + "{999}){32}")->instructions_count(),
+    31969);
+  // capture groups are included in the limit
+  std::string capture_group;
+  for (int i = 0; i < 16; ++i) {
+    capture_group += "(";
+  }
+  capture_group += "a" + std::string(16, ')');
+  EXPECT_THROW(cudf::strings::regex_program::create("(?:" + capture_group + "{999}){32}"),
+               cudf::logic_error);
+  // groups emptied by an inner zero repeat are not expanded
+  EXPECT_EQ(cudf::strings::regex_program::create("(?:(?:(?:(?:a){0}){999}){999}){999}b")
+              ->instructions_count(),
+            2);
+  // unless they contain capture groups, which are still copied
+  EXPECT_THROW(cudf::strings::regex_program::create("((((?:a){0}){999}){999}){999}b"),
+               cudf::logic_error);
+  auto const prog = cudf::strings::regex_program::create("((a{0})){2}(b)");
+  cudf::test::strings_column_wrapper input({"xb", "x"});
+  auto const results = cudf::strings::extract(cudf::strings_column_view(input), *prog);
+  cudf::test::strings_column_wrapper empty({"", ""}, {1, 0});
+  cudf::test::strings_column_wrapper last({"b", ""}, {1, 0});
+  CUDF_TEST_EXPECT_TABLES_EQUAL(results->view(), cudf::table_view({empty, empty, empty, last}));
 }
 
 TEST_F(StringsContainsTests, CrlfLineAnchorExtNewline)

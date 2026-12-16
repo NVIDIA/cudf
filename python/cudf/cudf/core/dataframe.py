@@ -336,13 +336,7 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                 "at https://github.com/NVIDIA/cudf/issues"
             )
 
-    @_performance_tracking
-    def __setitem__(self, key, value):
-        indexing_utils.check_dict_or_set_indexers(key)
-        row_only = not isinstance(key, tuple)
-        if row_only:
-            key = (key, slice(None))
-
+    def _check_setitem_axes(self):
         if (
             isinstance(self._frame.index, MultiIndex)
             or self._frame._data.multiindex
@@ -351,6 +345,15 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                 "Setting values using df.loc[] not supported on "
                 "DataFrames with a MultiIndex"
             )
+
+    @_performance_tracking
+    def __setitem__(self, key, value):
+        indexing_utils.check_dict_or_set_indexers(key)
+        row_only = not isinstance(key, tuple)
+        if row_only:
+            key = (key, slice(None))
+
+        self._check_setitem_axes()
 
         if isinstance(key[0], Iterator):
             # Validation and per-column assignment must reuse the same labels.
@@ -566,11 +569,11 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
         )
         return super().__getitem__(key)
 
-    def _is_expanding(self, key, value):
-        indexing_utils.validate_scalar_key(
-            key, "Invalid call for scalar access (getting)!"
-        )
-        if not isinstance(key, tuple):
+    def _set_existing(self, key, value):
+        if not isinstance(key, tuple) or any(
+            not is_scalar(label) and not isinstance(label, slice)
+            for label in key
+        ):
             raise indexing_utils.invalid_at_indexer(
                 f"You can only assign a scalar value not a {type(value)}"
             )
@@ -578,13 +581,24 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
             raise ValueError(
                 "Not enough indexers for scalar access (setting)!"
             )
-        return indexing_utils.is_at_expansion(self._frame, key)
+        # Unsupported axes must fall back through .at, which has stricter
+        # scalar validation than .loc for duplicate labels.
+        self._check_setitem_axes()
+        row, column = key
+        if not isinstance(column, slice) and column not in self._frame._data:
+            return False
+        if is_scalar(row) and is_scalar(column) and is_scalar(value):
+            return self._frame[column].at._set_existing(row, value)
+        if not isinstance(row, slice) and row not in self._frame.index:
+            return False
+        super().__setitem__(key, value)
+        return True
 
     @_performance_tracking
     def __setitem__(self, key, value):
-        if self._is_expanding(key, value):
+        if not self._set_existing(key, value):
             indexing_utils.warn_at_expansion(type(self._frame).__name__)
-        return super().__setitem__(key, value)
+            super().__setitem__(key, value)
 
 
 class _DataFrameIlocIndexer(_DataFrameIndexer):

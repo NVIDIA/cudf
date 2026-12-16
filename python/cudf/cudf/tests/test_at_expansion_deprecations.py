@@ -90,6 +90,8 @@ def test_at_expansion_preserves_write_from_warning_hook(monkeypatch, frame):
         (pd.to_timedelta([1], unit="D"), pd.Timedelta(days=1)),
         (pd.Index([0], dtype="uint8"), -1),
         (pd.Index([255], dtype="uint8"), -1),
+        (pd.Index([255], dtype="uint8"), (-1,)),
+        (pd.RangeIndex(1), slice(None)),
         (None, (slice(None), "a")),
         (None, (slice(None), "b")),
     ],
@@ -120,3 +122,67 @@ def test_at_expansion_warns_before_validation():
         with pytest.raises(pd.errors.Pandas4Warning, match="Setting a value"):
             obj.at["b"] = [2, 3]
     assert_eq(obj, pd.Series([1], index=["a"]))
+
+
+@pytest.mark.parametrize("indexer", ["at", "loc"])
+@pytest.mark.parametrize("frame", [False, True])
+def test_narrow_index_exact_labels(indexer, frame):
+    expected = pd.Series([1.0], index=pd.Index([0], dtype="int8"))
+    if frame:
+        expected = expected.to_frame("x")
+        expected["y"] = 2.0
+    actual = cudf.from_pandas(expected)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", pd.errors.Pandas4Warning)
+        for key in (2**53 + 1, 2**53 + 3, 2**53 + 4):
+            for obj in (expected, actual):
+                getattr(obj, indexer)[(key, "x") if frame else key] = 9
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("indexer", ["at", "loc"])
+def test_row_append_unselected_column(indexer):
+    expected = pd.DataFrame(
+        {"a": [1.0], "b": [2]}, index=pd.Index([255], dtype="uint8")
+    )
+    actual = cudf.from_pandas(expected)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", pd.errors.Pandas4Warning)
+        for obj in (expected, actual):
+            getattr(obj, indexer)[-1, "a"] = 9
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("indexer", ["at", "loc"])
+def test_rangeindex_update_outside_default_width(indexer):
+    with cudf.option_context("default_integer_bitwidth", 32):
+        obj = cudf.Series(
+            [1, 2], index=cudf.RangeIndex(2**31, 2**31 + 2), dtype="int64"
+        )
+        getattr(obj, indexer)[2**31] = 9
+    assert_eq(pd.Series([9, 2], index=pd.RangeIndex(2**31, 2**31 + 2)), obj)
+
+
+def test_at_append_to_empty_range():
+    expected = pd.Series([], dtype="int64")
+    actual = cudf.from_pandas(expected)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", pd.errors.Pandas4Warning)
+        expected.at[4] = 9
+        actual.at[4] = 9
+    assert_eq(expected, actual)
+
+
+def test_at_existing_label_single_lookup(monkeypatch):
+    obj = cudf.Series([1, 2], index=[4, 5])
+    original = type(obj.loc)._loc_to_iloc
+    calls = []
+
+    def lookup(self, key):
+        calls.append(key)
+        return original(self, key)
+
+    monkeypatch.setattr(type(obj.loc), "_loc_to_iloc", lookup)
+    obj.at[4] = 7
+    assert calls == [4]
+    assert obj.to_arrow().to_pylist() == [7, 2]

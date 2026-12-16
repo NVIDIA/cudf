@@ -1583,6 +1583,30 @@ def test_holidays_within_dates(holiday, start, expected):
     ) == [dt.tz_localize("UTC") for dt in expected]
 
 
+@pytest.mark.skipif(
+    os.getenv("CUDF_PANDAS_RMM_MODE", "managed_pool") != "managed_pool",
+    reason="Non-default RMM mode requested",
+)
+def test_default_managed_pool():
+    from cuda.bindings import runtime
+
+    import rmm
+    from rmm._cuda import gpu
+
+    mr = rmm.mr.get_current_device_resource()
+    if not gpu.getDeviceAttribute(
+        runtime.cudaDeviceAttr.cudaDevAttrConcurrentManagedAccess, 0
+    ):
+        assert isinstance(mr, rmm.mr.PoolMemoryResource)
+    elif gpu.runtimeGetVersion() >= 13000:
+        assert isinstance(
+            mr, rmm.mr.experimental.CudaAsyncManagedMemoryResource
+        )
+    else:
+        assert isinstance(mr, rmm.mr.PrefetchResourceAdaptor)
+        assert isinstance(mr.upstream_mr, rmm.mr.PoolMemoryResource)
+
+
 @pytest.mark.serial
 @pytest.mark.parametrize(
     "env_value",

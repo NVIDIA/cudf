@@ -11,7 +11,7 @@ import pandas as pd
 
 import pylibcudf as plc
 
-import cudf
+import cudf  # noqa: TC001 (used at runtime for cudf.DataFrame etc., not type-only)
 from cudf.api.types import (
     _is_scalar_or_zero_d_array,
     is_integer,
@@ -106,29 +106,8 @@ def invalid_at_indexer(legacy_error: object) -> pd.errors.InvalidIndexError:
     return pd.errors.InvalidIndexError(legacy_error)
 
 
-def is_at_expansion(frame: DataFrame | Series, key: Any) -> bool:
-    if not PANDAS_GE_31:
-        return False
-    if isinstance(frame, cudf.DataFrame):
-        row, column = key
-        if (
-            not isinstance(column, slice)
-            and column not in frame._data.to_pandas_index
-        ):
-            return True
-    else:
-        row = key[0] if isinstance(key, tuple) and len(key) == 1 else key
-    if isinstance(row, slice):
-        return False
-    if isinstance(frame.index, (MultiIndex, cudf.RangeIndex)):
-        return row not in frame.index
-    # Use the same label resolution as the write, including timedelta
-    # scalars and labels outside the index dtype's bounds.
-    try:
-        frame.index.to_series().loc._loc_to_iloc(row)
-    except KeyError:
-        return True
-    return False
+def at_series_key(key: Any) -> Any:
+    return key[0] if isinstance(key, tuple) and len(key) == 1 else key
 
 
 def warn_at_expansion(name: str) -> None:

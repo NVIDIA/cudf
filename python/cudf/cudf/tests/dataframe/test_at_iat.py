@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import pandas as pd
 import pytest
 
 import cudf
@@ -38,8 +39,12 @@ def test_dataframe_at_rejects_list_like(df_with_index, key):
 
 @pytest.mark.parametrize("key", [[["x"], "A"], ["x", ["A"]]])
 def test_dataframe_at_setitem_rejects_list_like(df_with_index, key):
-    with pytest.raises(ValueError, match="Invalid call for scalar access"):
+    expected = df_with_index.to_pandas()
+    with pytest.raises(pd.errors.InvalidIndexError) as exc:
+        expected.at[key[0], key[1]] = 10
+    with pytest.raises(pd.errors.InvalidIndexError) as actual:
         df_with_index.at[key[0], key[1]] = 10
+    assert str(actual.value) == str(exc.value)
 
 
 def test_dataframe_iat_scalar_getitem(df_without_index):

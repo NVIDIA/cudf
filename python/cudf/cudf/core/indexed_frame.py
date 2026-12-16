@@ -275,14 +275,18 @@ class _FrameIndexer:
     def __init__(self, frame):
         self._frame = frame
 
-    def append_new_row(self, key, value, columns_df=None, column=None):
+    def append_new_row(self, key, value, columns_df=None):
         idx = self._frame.index
 
         # Normalize key for tuple/list or int
         key_val = key[0] if isinstance(key, (tuple, list)) else key
 
         if isinstance(idx, RangeIndex):
-            if isinstance(key_val, int) and (key_val == idx[-1] + idx.step):
+            if (
+                len(idx)
+                and isinstance(key_val, int)
+                and (key_val == idx[-1] + idx.step)
+            ):
                 idx_copy = cudf.RangeIndex(
                     start=idx.start,
                     stop=idx.stop + idx.step,
@@ -302,33 +306,26 @@ class _FrameIndexer:
                 and idx.dtype.kind in "iu"
                 and idx.dtype.itemsize < 8
             ):
-                # Promote a narrow index using the scalar's range.
-                key_val = np.min_scalar_type(key_val).type(key_val)
+                # Combining uint64 and a signed index would round via float64.
+                dtype = np.min_scalar_type(key_val)
+                if idx.dtype.kind == "i" and dtype == np.dtype("uint64"):
+                    dtype = np.dtype("int64")
+                key_val = dtype.type(int(key_val))
             new_index_col = _append_new_row(idx._column, key_val)
             idx_copy = cudf.Index._from_column(new_index_col, name=idx.name)
 
-        # Append value(s) to column(s) without mutating the existing
-        # column object. Column objects can be shared between Series
-        # and DataFrame views, so in-place mutation would corrupt views.
-        # Bypass ColumnAccessor's length-validation by writing to the
-        # underlying mapping directly; both `nrows` and the cached
-        # `columns` tuple are invalidated so the frame's view of its
-        # columns reflects the new lengths.
-        old_ncols = len(self._frame._data)
-        if columns_df is not None:
-            for col in columns_df._column_names:
-                self._frame._data._data[col] = _append_new_row(
-                    self._frame._data[col], value
-                )
-        elif column is not None:
-            new_col = _append_new_row(self._frame._column, value)
-            self._frame._data._data[self._frame.name] = new_col
-
-        try:
-            del self._frame._data.nrows
-        except AttributeError:
-            pass
-        self._frame._data._clear_cache(old_ncols, len(self._frame._data))
+        # Build a complete row before replacing any columns. Unselected
+        # columns also need a null for the new label.
+        columns = (
+            _append_new_row(
+                col,
+                value
+                if columns_df is None or name in columns_df._data
+                else None,
+            )
+            for name, col in self._frame._data.items()
+        )
+        self._frame._data = self._frame._data._from_columns_like_self(columns)
         self._frame._index = idx_copy
 
 

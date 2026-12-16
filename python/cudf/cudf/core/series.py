@@ -344,10 +344,13 @@ class _SeriesLocIndexer(_FrameIndexer):
                 and not isinstance(self._frame.index, cudf.MultiIndex)
                 and is_scalar(value)
             ):
-                self.append_new_row(key, value, column=True)
+                self.append_new_row(key, value)
                 return
             else:
                 raise e
+        self._set_by_position(key, value)
+
+    def _set_by_position(self, key, value):
         if isinstance(value, (pd.Series, cudf.Series)):
             value = cudf.Series(value)
             value = value._align_to_index(self._frame.index, how="right")
@@ -362,6 +365,7 @@ class _SeriesLocIndexer(_FrameIndexer):
             index_dtype = self._frame.index.dtype
             if (
                 is_integer(arg)
+                and not isinstance(self._frame.index, RangeIndex)
                 and isinstance(index_dtype, np.dtype)
                 and index_dtype.kind in "iu"
             ):
@@ -448,17 +452,30 @@ class _SeriesAtIndexer(_SeriesLocIndexer):
         )
         return super().__getitem__(key)
 
-    def _is_expanding(self, key, value):
+    def _set_existing(self, key, value):
+        key = indexing_utils.at_series_key(key)
         labels = key if isinstance(key, tuple) else (key,)
-        if any(not is_scalar(label) for label in labels):
+        if not isinstance(key, slice) and any(
+            not is_scalar(label) for label in labels
+        ):
             raise indexing_utils.invalid_at_indexer(key)
-        return indexing_utils.is_at_expansion(self._frame, key)
+        if isinstance(self._frame.index, cudf.MultiIndex):
+            if not isinstance(key, slice) and key not in self._frame.index:
+                return False
+            super().__setitem__(key, value)
+        else:
+            try:
+                position = self._loc_to_iloc(key)
+            except KeyError:
+                return False
+            self._set_by_position(position, value)
+        return True
 
     @_performance_tracking
     def __setitem__(self, key, value):
-        if self._is_expanding(key, value):
+        if not self._set_existing(key, value):
             indexing_utils.warn_at_expansion(type(self._frame).__name__)
-        return super().__setitem__(key, value)
+            super().__setitem__(indexing_utils.at_series_key(key), value)
 
 
 class Series(SingleColumnFrame, IndexedFrame):

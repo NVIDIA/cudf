@@ -11,9 +11,18 @@ from cudf.pandas.fast_slow_proxy import _slow_arg, _State
 from cudf.pandas.module_accelerator import disable_module_accelerator
 
 
-@pytest.mark.parametrize("kind", ["series", "multiindex", "dataframe"])
+@pytest.mark.parametrize(
+    "kind", ["series", "multiindex", "dataframe", "duplicate"]
+)
 def test_at_expansion_warns_once_before_fallback(kind):
     def make_frame():
+        if kind == "duplicate":
+            index = pd.MultiIndex.from_tuples([("x", 0), ("x", 0)])
+            return (
+                pd.DataFrame({"a": [1, 2]}, index=index),
+                (slice(None), "b"),
+                9,
+            )
         if kind == "dataframe":
             return pd.DataFrame({"a": [1, 2]}), (2, "a"), "x"
         if kind == "multiindex":
@@ -47,7 +56,7 @@ def test_at_expansion_warns_once_before_fallback(kind):
         for warning in expected_warnings
     ]
     with disable_module_accelerator():
-        if kind == "dataframe":
+        if kind in {"dataframe", "duplicate"}:
             pd.testing.assert_frame_equal(_slow_arg(actual), expected)
         else:
             pd.testing.assert_series_equal(_slow_arg(actual), expected)
@@ -110,3 +119,13 @@ def test_at_expansion_strict_fallback_error(monkeypatch):
         with pytest.raises(FallbackError) as err:
             obj.at[0] = "x"
     assert isinstance(err.value.__cause__, TypeError)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+def test_at_debug_warning_before_write(monkeypatch):
+    obj = pd.Series([1, 2])
+    monkeypatch.setenv("CUDF_PANDAS_DEBUGGING", "1")
+    with pytest.warns(pd.errors.Pandas4Warning) as caught:
+        obj.at[2] = 9
+    assert len(caught) == 1
+    assert _slow_arg(obj).tolist() == [1, 2, 9]

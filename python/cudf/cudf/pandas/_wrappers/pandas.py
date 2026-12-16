@@ -40,7 +40,7 @@ from pandas.tseries.holiday import (
 
 import cudf
 from cudf.core._compat import PANDAS_GE_31
-from cudf.core.indexing_utils import warn_at_expansion
+from cudf.core.indexing_utils import at_series_key, warn_at_expansion
 
 from ... import testing as cudf_testing
 from ..annotation import nvtx
@@ -395,22 +395,24 @@ def _slow_to_fast_series(slow):
 
 
 def _at_setitem(self, key, value):
-    def set_or_defer(assign, indexer, key, value):
-        if isinstance(indexer, pd.core.indexing._AtIndexer):
-            assign(indexer, key, value)
-        elif indexer._is_expanding(key, value):
-            return type(indexer._frame).__name__
-        else:
-            indexer._frame.loc[key] = value
-        return None
+    deferred = None
 
-    # Emit once outside the retry boundary. A hook can raise or change
-    # the parent's backing object, so dispatch the write on the live parent.
-    name, _ = _fast_slow_function_call(
-        set_or_defer, operator.setitem, self, key, value
-    )
-    if name is not None:
-        warn_at_expansion(name)
+    def set_or_defer(assign, indexer, key, value):
+        nonlocal deferred
+        if isinstance(indexer, pd.core.indexing._AtIndexer):
+            # Debug mode also calls this on the live pandas object. Do not
+            # commit a deferred write before its warning has run.
+            if deferred is None:
+                assign(indexer, key, value)
+        elif not indexer._set_existing(key, value):
+            deferred = type(indexer._frame).__name__
+
+    # A warning hook can raise or change the parent's backing object.
+    _fast_slow_function_call(set_or_defer, operator.setitem, self, key, value)
+    if deferred is not None:
+        warn_at_expansion(deferred)
+        if deferred == "Series":
+            key = at_series_key(key)
         self._fsproxy_parents[0].loc[key] = value
 
 

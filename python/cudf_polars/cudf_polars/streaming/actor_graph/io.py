@@ -1012,7 +1012,7 @@ async def callback_sink_actor(
                     ReservationSite.ALLGATHER_REDUCE
                 ),
             )
-            if warning_message is not None
+            if comm.nranks > 1 and not parallel
             else nullcontext()
         ):
             if consumer is not None:

@@ -371,10 +371,13 @@ def test_callback_sink_duplicated_input(
 
 
 @pytest.mark.spmd
+@pytest.mark.parametrize("fallback_mode", ["silent", "warn", "warn-lazy"])
 @pytest.mark.parametrize("chunk_size", [1, 100])
 @pytest.mark.parametrize("empty_rank_zero", [False, True])
-def test_callback_error_on_all_ranks(spmd_engine_factory, chunk_size, empty_rank_zero):
-    engine = spmd_engine_factory(StreamingOptions(fallback_mode="warn-lazy"))
+def test_callback_error_on_all_ranks(
+    spmd_engine_factory, fallback_mode, chunk_size, empty_rank_zero
+):
+    engine = spmd_engine_factory(StreamingOptions(fallback_mode=fallback_mode))
 
     def fail(batch):
         raise ValueError("callback failed")
@@ -387,7 +390,13 @@ def test_callback_error_on_all_ranks(spmd_engine_factory, chunk_size, empty_rank
     )
     error = None
     try:
-        query.collect(engine=engine)
+        with warns_on_spmd(
+            engine,
+            UserWarning,
+            match="sink_batches callbacks are executed on rank 0",
+            when=engine.nranks > 1 and fallback_mode == "warn",
+        ):
+            query.collect(engine=engine)
     except Exception as exc:
         error = exc
     result = pl.LazyFrame({"a": [1]}).select(pl.col("a").sum()).collect(engine=engine)

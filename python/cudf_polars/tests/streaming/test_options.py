@@ -12,6 +12,7 @@ import pytest
 
 import polars as pl
 
+import cudf_polars.engine.options as options_module
 from cudf_polars.engine.hardware_binding import HardwareBindingPolicy
 from cudf_polars.engine.options import (
     UNSPECIFIED,
@@ -25,6 +26,12 @@ from cudf_polars.utils.config import (
     MemoryResourceConfig,
     StreamingExecutor,
 )
+
+
+@pytest.fixture(autouse=True)
+def _clean_rapidsmpf_env(clean_rapidsmpf_env: pytest.MonkeyPatch) -> None:
+    """Keep ``RAPIDSMPF_*`` variables from the calling shell out of these tests."""
+
 
 # ---------------------------------------------------------------------------
 # Sentinel
@@ -42,6 +49,11 @@ def test_unspecified_repr() -> None:
 # ---------------------------------------------------------------------------
 # Default construction
 # ---------------------------------------------------------------------------
+
+
+def test_fields_are_keyword_only() -> None:
+    with pytest.raises(TypeError, match="positional argument"):
+        StreamingOptions(4)  # type: ignore[call-arg]
 
 
 def test_all_fields_unspecified_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -177,6 +189,7 @@ def test_rapidsmpf_options_serialized() -> None:
         log="DEBUG",
         pinned_max_pool_size="4GiB",
         experimental_unbounded_file_read_cache="host",
+        max_reservation_events=123,
     )
     strings = opts.to_rapidsmpf_options().get_strings()
     assert strings["statistics"] == "True"
@@ -186,6 +199,7 @@ def test_rapidsmpf_options_serialized() -> None:
     assert strings["log"] == "DEBUG"
     assert strings["pinned_max_pool_size"] == "4GiB"
     assert strings["experimental_unbounded_file_read_cache"] == "host"
+    assert strings["max_reservation_events"] == "123"
 
 
 def test_rapidsmpf_options_unspecified_fields_absent() -> None:
@@ -214,6 +228,27 @@ def test_rapidsmpf_options_explicit_overrides_env_var(
 def test_rapidsmpf_options_env_var_absent(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("RAPIDSMPF_LOG", raising=False)
     assert "log" not in StreamingOptions().to_rapidsmpf_options().get_strings()
+
+
+def test_max_reservation_events_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RAPIDSMPF_MAX_RESERVATION_EVENTS", "456")
+    options = StreamingOptions()
+
+    assert options.max_reservation_events == 456
+    assert (
+        options.to_rapidsmpf_options().get_strings()["max_reservation_events"] == "456"
+    )
+
+
+def test_max_reservation_events_cli() -> None:
+    parser = argparse.ArgumentParser()
+    StreamingOptions._add_cli_args(parser)
+
+    options = StreamingOptions._from_argparse(
+        parser.parse_args(["--max-reservation-events", "789"])
+    )
+
+    assert options.max_reservation_events == 789
 
 
 def test_ucxx_progress_mode_picks_up_env_var(
@@ -552,6 +587,261 @@ def test_rapidsmpf_options_spill_host_limit_cli() -> None:
         parser.parse_args(["--spill-host-limit", "64GiB"])
     )
     assert opts.spill_host_limit == "64GiB"
+
+
+# ---------------------------------------------------------------------------
+# RAPIDSMPF_* environment variables without a field
+# ---------------------------------------------------------------------------
+
+UNKNOWN_VAR = "RAPIDSMPF_NOT_A_REAL_OPTION"
+KNOWN_VAR = "RAPIDSMPF_KNOWN_WITHOUT_FIELD"
+
+
+@pytest.fixture(autouse=True)
+def _known_option_without_field(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Add an option to rapidsmpf's ``DEFAULTS`` that has no field."""
+    monkeypatch.setattr(
+        options_module,
+        "_RAPIDSMPF_DEFAULTS",
+        {**options_module._RAPIDSMPF_DEFAULTS, "known_without_field": "0"},
+    )
+
+
+def test_rapidsmpf_env_without_field_is_forwarded(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    clean_rapidsmpf_env.setenv(KNOWN_VAR, "42")
+    strings = StreamingOptions().to_rapidsmpf_options().get_strings()
+    assert strings == {"known_without_field": "42"}
+
+
+def test_rapidsmpf_env_field_name_is_case_insensitive(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    clean_rapidsmpf_env.setenv("RAPIDSMPF_log", "TRACE")
+    opts = StreamingOptions()
+    assert opts.log == "TRACE"
+    assert opts.to_rapidsmpf_options().get_strings() == {"log": "TRACE"}
+
+
+@pytest.mark.parametrize(
+    "var", ["RAPIDSMPF_NUM_STREAMING_THREADS", "RAPIDSMPF_num_streaming_threads"]
+)
+def test_rapidsmpf_env_explicit_unspecified_field_is_omitted(
+    clean_rapidsmpf_env: pytest.MonkeyPatch, var: str
+) -> None:
+    clean_rapidsmpf_env.setenv(var, "8")
+    opts = StreamingOptions.from_dict({"num_streaming_threads": None})
+    assert isinstance(opts.num_streaming_threads, Unspecified)
+    assert opts.to_rapidsmpf_options().get_strings() == {}
+
+
+def test_rapidsmpf_env_duplicate_names_raise(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    clean_rapidsmpf_env.setenv("RAPIDSMPF_LOG", "TRACE")
+    clean_rapidsmpf_env.setenv("RAPIDSMPF_log", "DEBUG")
+    with pytest.raises(ValueError, match="both set the rapidsmpf option 'log'"):
+        StreamingOptions()
+
+
+def test_extra_rapidsmpf_options_read_at_construction(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    opts = StreamingOptions()
+    clean_rapidsmpf_env.setenv(KNOWN_VAR, "42")
+    assert isinstance(opts.extra_rapidsmpf_options, Unspecified)
+    assert opts.to_rapidsmpf_options().get_strings() == {}
+
+
+def test_extra_rapidsmpf_options_in_dict_and_eq(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    without_env = StreamingOptions(fallback_mode="silent")
+    clean_rapidsmpf_env.setenv(KNOWN_VAR, "42")
+    with_env = StreamingOptions(fallback_mode="silent")
+    assert with_env.extra_rapidsmpf_options == {"known_without_field": "42"}
+    assert with_env != without_env
+    assert with_env.to_dict() == {
+        "fallback_mode": "silent",
+        "extra_rapidsmpf_options": {"known_without_field": "42"},
+    }
+    assert StreamingOptions.from_dict(with_env.to_dict()) == with_env
+
+
+def test_extra_rapidsmpf_options_explicit() -> None:
+    opts = StreamingOptions(
+        extra_rapidsmpf_options={"Known_Without_Field": "42", "log": "DEBUG"},
+        log="TRACE",
+    )
+    assert opts.to_rapidsmpf_options().get_strings() == {
+        "known_without_field": "42",
+        "log": "TRACE",
+    }
+    opts = StreamingOptions(extra_rapidsmpf_options={"not_a_real_option": "x"})
+    with pytest.raises(ValueError, match=UNKNOWN_VAR):
+        opts.to_rapidsmpf_options()
+
+
+@pytest.mark.parametrize(
+    "mode,source",
+    [
+        ("raise", "default"),
+        ("raise", "explicit"),
+        ("warn", "explicit"),
+        ("forward", "explicit"),
+        ("drop", "explicit"),
+        ("drop", "env"),
+    ],
+)
+def test_unknown_rapidsmpf_env_mode(
+    clean_rapidsmpf_env: pytest.MonkeyPatch, mode: str, source: str
+) -> None:
+    clean_rapidsmpf_env.setenv(UNKNOWN_VAR, "x")
+    clean_rapidsmpf_env.setenv(KNOWN_VAR, "42")
+    if source == "explicit":
+        opts = StreamingOptions(unknown_rapidsmpf_env_mode=mode)  # type: ignore[arg-type]
+    else:
+        if source == "env":
+            clean_rapidsmpf_env.setenv("CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE", mode)
+        opts = StreamingOptions()
+    if mode == "raise":
+        with pytest.raises(ValueError, match=UNKNOWN_VAR):
+            opts.to_rapidsmpf_options()
+    elif mode == "drop":
+        strings = opts.to_rapidsmpf_options().get_strings()
+        assert strings == {"known_without_field": "42"}
+    elif mode == "forward":
+        # No warning: pytest turns warnings into errors.
+        strings = opts.to_rapidsmpf_options().get_strings()
+        assert strings == {"known_without_field": "42", "not_a_real_option": "x"}
+    else:
+        with pytest.warns(UserWarning, match=UNKNOWN_VAR):
+            strings = opts.to_rapidsmpf_options().get_strings()
+        assert strings == {"known_without_field": "42", "not_a_real_option": "x"}
+
+
+def test_to_rapidsmpf_options_mode_override(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    clean_rapidsmpf_env.setenv(UNKNOWN_VAR, "x")
+    opts = StreamingOptions(unknown_rapidsmpf_env_mode="raise")
+    strings = opts.to_rapidsmpf_options(
+        unknown_rapidsmpf_env_mode="forward"
+    ).get_strings()
+    assert strings == {"not_a_real_option": "x"}
+    with pytest.raises(ValueError, match=UNKNOWN_VAR):
+        opts.to_rapidsmpf_options()
+
+
+def test_unknown_rapidsmpf_env_mode_invalid(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValueError, match="unknown_rapidsmpf_env_mode"):
+        StreamingOptions(unknown_rapidsmpf_env_mode="bogus").to_rapidsmpf_options()  # type: ignore[arg-type]
+
+
+def test_unknown_rapidsmpf_env_mode_cli(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    parser = argparse.ArgumentParser()
+    StreamingOptions._add_cli_args(parser)
+    opts = StreamingOptions._from_argparse(
+        parser.parse_args(["--unknown-rapidsmpf-env-mode", "drop"])
+    )
+    assert opts.unknown_rapidsmpf_env_mode == "drop"
+    assert opts.to_rapidsmpf_options().get_strings() == {}
+
+
+def test_resolve_rapidsmpf_options_does_not_modify_input() -> None:
+    from rapidsmpf.config import Options
+
+    from cudf_polars.engine.core import resolve_rapidsmpf_options
+
+    options = Options({"log": "WARN"})
+    resolved = resolve_rapidsmpf_options(options).get_strings()
+    assert resolved["log"] == "WARN"
+    assert "num_streaming_threads" in resolved
+    assert options.get_strings() == {"log": "WARN"}
+
+
+def test_rapidsmpf_env_prefixed_name_of_non_rapidsmpf_field_is_forwarded(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    # The field reads CUDF_POLARS__EXPERIMENTAL_UNBOUNDED_FILE_READ_CACHE, so the
+    # RAPIDSMPF_ variable with the same option name goes through the policy.
+    clean_rapidsmpf_env.setenv(
+        "RAPIDSMPF_EXPERIMENTAL_UNBOUNDED_FILE_READ_CACHE", "host"
+    )
+    opts = StreamingOptions(unknown_rapidsmpf_env_mode="forward")
+    strings = opts.to_rapidsmpf_options().get_strings()
+    assert strings == {"experimental_unbounded_file_read_cache": "host"}
+
+
+def test_resolve_rapidsmpf_options_none_raises(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    from cudf_polars.engine.core import resolve_rapidsmpf_options
+
+    clean_rapidsmpf_env.setenv(UNKNOWN_VAR, "x")
+    with pytest.raises(ValueError, match=UNKNOWN_VAR):
+        resolve_rapidsmpf_options(None)
+
+
+def test_resolve_rapidsmpf_options_none_reads_mode_from_env(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    from cudf_polars.engine.core import resolve_rapidsmpf_options
+
+    clean_rapidsmpf_env.setenv(UNKNOWN_VAR, "x")
+    clean_rapidsmpf_env.setenv(KNOWN_VAR, "42")
+    clean_rapidsmpf_env.setenv("CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE", "warn")
+    with pytest.warns(UserWarning, match=UNKNOWN_VAR):
+        strings = resolve_rapidsmpf_options(None).get_strings()
+    assert strings["not_a_real_option"] == "x"
+    assert strings["known_without_field"] == "42"
+
+
+def test_rapidsmpf_options_memory_reserve_spill_on_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT", raising=False)
+    opts = StreamingOptions(memory_reserve_spill_on_timeout=True)
+    strings = opts.to_rapidsmpf_options().get_strings()
+    assert strings["memory_reserve_spill_on_timeout"] == "True"
+    assert (
+        "memory_reserve_spill_on_timeout"
+        not in StreamingOptions().to_rapidsmpf_options().get_strings()
+    )
+
+
+@pytest.mark.parametrize(
+    "value,expected", [("true", True), ("1", True), ("false", False)]
+)
+def test_rapidsmpf_options_memory_reserve_spill_on_timeout_env(
+    monkeypatch: pytest.MonkeyPatch, value: str, *, expected: bool
+) -> None:
+    monkeypatch.setenv("RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT", value)
+    opts = StreamingOptions()
+    assert opts.memory_reserve_spill_on_timeout is expected
+    strings = opts.to_rapidsmpf_options().get_strings()
+    assert strings["memory_reserve_spill_on_timeout"] == str(expected)
+
+
+@pytest.mark.parametrize(
+    "flag,expected",
+    [
+        ("--memory-reserve-spill-on-timeout", True),
+        ("--no-memory-reserve-spill-on-timeout", False),
+    ],
+)
+def test_rapidsmpf_options_memory_reserve_spill_on_timeout_cli(
+    flag: str, *, expected: bool
+) -> None:
+    parser = argparse.ArgumentParser()
+    StreamingOptions._add_cli_args(parser)
+    opts = StreamingOptions._from_argparse(parser.parse_args([flag]))
+    assert opts.memory_reserve_spill_on_timeout is expected
 
 
 @pytest.mark.parametrize("value", ["0", "false", "1", "true", "unused"])

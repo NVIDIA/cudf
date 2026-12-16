@@ -11,6 +11,7 @@
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/strings/convert/convert_datetime.hpp>
 #include <cudf/strings/detail/converters.hpp>
@@ -65,6 +66,22 @@ struct timestamp_components {
   int32_t tz_minutes;
 };
 
+/**
+ * @brief Check if the 2 characters are "AM" or "PM" in any case
+ *
+ * @param str Pointer to at least 2 characters
+ * @param is_pm Set to true if the characters are "PM"
+ * @return true if the characters are "AM" or "PM"
+ */
+__device__ inline bool parse_am_pm(char const* str, bool& is_pm)
+{
+  auto const first  = static_cast<char>(str[0] | 0x20);  // ASCII lower-case
+  auto const second = static_cast<char>(str[1] | 0x20);
+  if (second != 'm' || (first != 'a' && first != 'p')) { return false; }
+  is_pm = (first == 'p');
+  return true;
+}
+
 enum class format_char_type : int8_t {
   literal,   ///< literal char type passed through
   specifier  ///< timestamp format specifier
@@ -114,8 +131,9 @@ struct format_compiler {
 
   format_compiler(std::string_view fmt,
                   cuda::stream_ref stream,
+                  cudf::memory_resources mr,
                   specifier_map extra_specifiers = {})
-    : format(fmt), d_items(stream, cudf::get_current_device_resource_ref(), 0, cuda::no_init)
+    : format(fmt), d_items(stream, mr.get_temporary_mr())
   {
     specifiers.insert(extra_specifiers.begin(), extra_specifiers.end());
     auto items  = cudf::detail::make_empty_host_vector<format_item>(format.length(), stream);
@@ -158,8 +176,7 @@ struct format_compiler {
     }
 
     // copy format_items to device memory
-    d_items =
-      cudf::detail::make_device_buffer(items, stream, cudf::get_current_device_resource_ref());
+    d_items = cudf::detail::make_device_buffer(items, stream, mr.as_temporary());
   }
 
   device_span<format_item const> format_items() { return device_span<format_item const>(d_items); }
@@ -226,14 +243,22 @@ struct parse_datetime {
     return thrust::find_if(thrust::seq,
                            d_format_items.begin(),
                            d_format_items.end(),
-                           [specifier](auto const item) { return item.value == specifier; }) !=
-           d_format_items.end();
+                           [specifier](auto const item) {
+                             return item.item_type == format_char_type::specifier &&
+                                    item.value == specifier;
+                           }) != d_format_items.end();
   }
 
   // Walk the format_items to parse the string into date/time components
   [[nodiscard]] __device__ timestamp_components parse_into_parts(string_view const& d_string) const
   {
     timestamp_components timeparts = {1970, 1, 1, 0};  // init to epoch time
+
+    // The %p specifier is applied after all the specifiers are parsed.
+    // This makes it independent of the order of %I and %p in the format
+    // like POSIX strptime, std::chrono::parse, and Python strptime.
+    bool is_12_hour = false;  // true if the last hour specifier was %I
+    bool is_pm      = false;
 
     auto ptr    = d_string.data();
     auto length = d_string.size_bytes();
@@ -287,6 +312,7 @@ struct parse_datetime {
         case 'I': {
           auto const [hour, left] = parse_int(ptr, item.length);
           timeparts.hour          = static_cast<int8_t>(hour);
+          is_12_hour              = (item.value == 'I');
           bytes_read -= left;
           break;
         }
@@ -312,13 +338,7 @@ struct parse_datetime {
           break;
         }
         case 'p': {
-          string_view am_pm(ptr, 2);
-          auto hour = timeparts.hour;
-          if ((am_pm.compare("AM", 2) == 0) || (am_pm.compare("am", 2) == 0)) {
-            if (hour == 12) hour = 0;
-          } else if (hour < 12)
-            hour += 12;
-          timeparts.hour = hour;
+          if (item.length == 2) { parse_am_pm(ptr, is_pm); }
           break;
         }
         case 'U': [[fallthrough]];  // week of year: Sunday based
@@ -354,6 +374,11 @@ struct parse_datetime {
       ptr += bytes_read;
       length -= bytes_read;
     }
+    // 12-hour clock: 12AM is hour 0 and 12PM is hour 12.
+    // An %I hour without %p is treated as AM; %p has no effect on an %H hour.
+    if (is_12_hour) {
+      timeparts.hour = static_cast<int8_t>((timeparts.hour % 12) + (is_pm ? 12 : 0));
+    }
     return timeparts;
   }
 
@@ -361,6 +386,16 @@ struct parse_datetime {
   {
     // Reference: https://howardhinnant.github.io/date/date.html#Reference
     auto const days = [timeparts, this] {
+      // day of the year prioritizes over week/weekday and month/day
+      if (timeparts.day_of_year > 0) {
+        auto const jan1 = cuda::std::chrono::sys_days{
+          cuda::std::chrono::year_month_day{cuda::std::chrono::year{timeparts.year},
+                                            cuda::std::chrono::month{1},
+                                            cuda::std::chrono::day{1}}};
+        return (jan1 + cuda::std::chrono::days{timeparts.day_of_year - 1})
+          .time_since_epoch()
+          .count();
+      }
       // week and weekday prioritize over month/day
       if ((timeparts.week > 0) && (timeparts.weekday > 0)) {
         auto const y         = cuda::std::chrono::year{timeparts.year};
@@ -423,11 +458,12 @@ struct dispatch_to_timestamps_fn {
   void operator()(column_device_view const& d_strings,
                   std::string_view format,
                   mutable_column_view& results_view,
-                  cuda::stream_ref stream) const
+                  cuda::stream_ref stream,
+                  cudf::memory_resources mr) const
   {
-    format_compiler compiler(format, stream);
+    format_compiler compiler(format, stream, mr);
     parse_datetime<T> pfn{d_strings, compiler.format_items(), compiler.subsecond_precision()};
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       cuda::counting_iterator<size_type>{0},
                       cuda::counting_iterator<size_type>{results_view.size()},
                       results_view.data<T>(),
@@ -437,7 +473,8 @@ struct dispatch_to_timestamps_fn {
   void operator()(column_device_view const&,
                   std::string_view,
                   mutable_column_view&,
-                  cuda::stream_ref) const
+                  cuda::stream_ref,
+                  cudf::memory_resources) const
   {
     CUDF_FAIL("Only timestamps type are expected", std::invalid_argument);
   }
@@ -456,7 +493,7 @@ std::unique_ptr<cudf::column> to_timestamps(strings_column_view const& input,
 
   CUDF_EXPECTS(!format.empty(), "Format parameter must not be empty.", std::invalid_argument);
 
-  auto d_strings = column_device_view::create(input.parent(), stream);
+  auto d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
 
   auto results = make_timestamp_column(timestamp_type,
                                        input.size(),
@@ -467,7 +504,7 @@ std::unique_ptr<cudf::column> to_timestamps(strings_column_view const& input,
 
   auto results_view = results->mutable_view();
   cudf::type_dispatcher(
-    timestamp_type, dispatch_to_timestamps_fn(), *d_strings, format, results_view, stream);
+    timestamp_type, dispatch_to_timestamps_fn(), *d_strings, format, results_view, stream, mr);
 
   results->set_null_count(input.null_count());
   return results;
@@ -587,6 +624,9 @@ struct check_datetime_format {
         case 'j': {
           auto const cv = check_value(ptr, item.length, 1, 366);
           result        = cv.first;
+          if (result) {
+            dateparts.day_of_year = static_cast<int16_t>(parse_int(ptr, item.length).first);
+          }
           bytes_read -= cv.second;
           break;
         }
@@ -622,11 +662,8 @@ struct check_datetime_format {
           break;
         }
         case 'p': {
-          if (item.length == 2) {
-            string_view am_pm(ptr, 2);
-            result = (am_pm.compare("AM", 2) == 0) || (am_pm.compare("am", 2) == 0) ||
-                     (am_pm.compare("PM", 2) == 0) || (am_pm.compare("pm", 2) == 0);
-          }
+          bool is_pm = false;
+          result     = (item.length == 2) && parse_am_pm(ptr, is_pm);
           break;
         }
         case 'U': [[fallthrough]];
@@ -678,6 +715,10 @@ struct check_datetime_format {
     auto const year  = dateparts.value().year;
     auto const month = static_cast<uint32_t>(dateparts.value().month);
     auto const day   = static_cast<uint32_t>(dateparts.value().day);
+    // %j takes precedence over %m/%d so only their individual ranges are checked
+    if (dateparts.value().day_of_year > 0) {
+      return month >= 1 && month <= 12 && day >= 1 && day <= 31;
+    }
     return cuda::std::chrono::year_month_day(cuda::std::chrono::year{year},
                                              cuda::std::chrono::month{month},
                                              cuda::std::chrono::day{day})
@@ -695,7 +736,7 @@ std::unique_ptr<cudf::column> is_timestamp(strings_column_view const& input,
 
   CUDF_EXPECTS(!format.empty(), "Format parameter must not be empty.", std::invalid_argument);
 
-  auto d_strings = column_device_view::create(input.parent(), stream);
+  auto d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
 
   auto results   = make_numeric_column(data_type{type_id::BOOL8},
                                      strings_count,
@@ -705,8 +746,8 @@ std::unique_ptr<cudf::column> is_timestamp(strings_column_view const& input,
                                      mr);
   auto d_results = results->mutable_view().data<bool>();
 
-  format_compiler compiler(format, stream);
-  thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  format_compiler compiler(format, stream, mr);
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     cuda::counting_iterator<size_type>{0},
                     cuda::counting_iterator<size_type>{strings_count},
                     d_results,
@@ -1146,7 +1187,7 @@ struct datetime_formatter_fn {
 };
 
 //
-using strings_children = std::pair<std::unique_ptr<cudf::column>, rmm::device_uvector<char>>;
+using strings_children = std::pair<std::unique_ptr<cudf::column>, cuda::device_buffer<char>>;
 struct dispatch_from_timestamps_fn {
   template <cudf::concepts::timestamp T>
   strings_children operator()(column_device_view const& d_timestamps,
@@ -1186,15 +1227,15 @@ std::unique_ptr<column> from_timestamps(column_view const& timestamps,
                "Invalid size for format names.",
                std::invalid_argument);
 
-  auto const d_names = column_device_view::create(names.parent(), stream);
+  auto const d_names = column_device_view::create(names.parent(), stream, mr.as_temporary());
 
   // This API supports a few more specifiers than to_timestamps.
   // clang-format off
-  format_compiler compiler(format, stream,
+  format_compiler compiler(format, stream, mr,
     specifier_map{{'V', 2}, {'G', 4}, {'a', 3}, {'A', 3}, {'b', 3}, {'B', 3}});
   // clang-format on
   auto const d_format_items = compiler.format_items();
-  auto const d_timestamps   = column_device_view::create(timestamps, stream);
+  auto const d_timestamps   = column_device_view::create(timestamps, stream, mr.as_temporary());
 
   // dispatcher is called to handle the different timestamp types
   auto [offsets_column, chars] = cudf::type_dispatcher(timestamps.type(),
@@ -1207,7 +1248,7 @@ std::unique_ptr<column> from_timestamps(column_view const& timestamps,
 
   return make_strings_column(timestamps.size(),
                              std::move(offsets_column),
-                             chars.release(),
+                             std::move(chars),
                              timestamps.null_count(),
                              cudf::detail::copy_bitmask(timestamps, stream, mr));
 }

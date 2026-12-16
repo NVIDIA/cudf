@@ -80,8 +80,8 @@ size_type find_colchunk_iter_offset(RowGroup const& row_group,
       row_group.columns[cached_offset.value()].schema_idx == schema_idx) {
     return cached_offset.value();
   }
-  auto const& colchunk_iter = std::ranges::find_if(
-    row_group.columns, [schema_idx](auto const& col) { return col.schema_idx == schema_idx; });
+  auto const& colchunk_iter =
+    std::ranges::find(row_group.columns, schema_idx, &ColumnChunk::schema_idx);
   CUDF_EXPECTS(colchunk_iter != row_group.columns.end(),
                std::format("Column chunk with schema index {} not found in row group", schema_idx),
                std::invalid_argument);
@@ -662,7 +662,7 @@ metadata::metadata(FileMetaData&& other) : FileMetaData(std::move(other))
   // Since page index is set up for all or no row groups, just check if any column chunk has it set.
   // Update this check if this behavior changes in the future.
   is_page_index_setup_ = std::ranges::any_of(row_groups, [](auto const& row_group) {
-    return std::any_of(row_group.columns.cbegin(), row_group.columns.cend(), [](auto const& col) {
+    return std::ranges::any_of(row_group.columns, [](auto const& col) {
       return col.column_index.has_value() or col.offset_index.has_value();
     });
   });
@@ -768,63 +768,76 @@ void metadata::setup_page_index(std::span<uint8_t const> page_index_bytes, int64
       reader.init(page_index_bytes.data() + offset, col.column_index_length);
       col.column_index = ColumnIndex();
       reader.read(&col.column_index.value());
+      CUDF_EXPECTS(not reader.overread(), "Encountered a truncated Parquet column index");
     }
     if (col.offset_index_length > 0 && col.offset_index_offset > 0) {
       int64_t const offset = col.offset_index_offset - min_offset;
       reader.init(page_index_bytes.data() + offset, col.offset_index_length);
       col.offset_index = OffsetIndex();
       reader.read(&col.offset_index.value());
+      CUDF_EXPECTS(not reader.overread(), "Encountered a truncated Parquet offset index");
     }
   };
 
-  // Use parallel processing only if we have enough columns to justify the overhead
-  constexpr std::size_t parallel_threshold = 256;
-  auto const total_column_chunks           = all_column_chunks.size();
-  if (total_column_chunks >= parallel_threshold) {
-    // Dynamically calculate number of tasks based the number or row groups and columns
-    constexpr std::size_t min_tasks = 4;
-    constexpr std::size_t max_tasks = 32;
-    auto const ratio                = static_cast<double>(total_column_chunks) / parallel_threshold;
-    // Scale the number of tasks and task size evenly (e.g. quadrupling the number of elements
-    // doubles both the number of tasks and the task size)
-    auto const multiplier = std::size_t(1) << (static_cast<size_t>(std::log2(ratio)) / 2);
+  // If parsing fails partway, reset the page index of all column chunks so that none of them
+  // keeps a partially parsed index, and rethrow. Worker tasks are joined by `tasks_guard`
+  // before the catch block runs.
+  try {
+    // Use parallel processing only if we have enough columns to justify the overhead
+    constexpr std::size_t parallel_threshold = 256;
+    auto const total_column_chunks           = all_column_chunks.size();
+    if (total_column_chunks >= parallel_threshold) {
+      // Dynamically calculate number of tasks based on the number or row groups and columns
+      constexpr std::size_t min_tasks = 4;
+      constexpr std::size_t max_tasks = 32;
+      auto const ratio = static_cast<double>(total_column_chunks) / parallel_threshold;
+      // Scale the number of tasks and task size evenly (e.g. quadrupling the number of elements
+      // doubles both the number of tasks and the task size)
+      auto const multiplier = std::size_t(1) << (static_cast<size_t>(std::log2(ratio)) / 2);
 
-    auto const num_tasks              = std::clamp(min_tasks * multiplier, min_tasks, max_tasks);
-    auto const column_chunks_per_task = total_column_chunks / num_tasks;
-    auto const remainder              = total_column_chunks % num_tasks;
+      auto const num_tasks              = std::clamp(min_tasks * multiplier, min_tasks, max_tasks);
+      auto const column_chunks_per_task = total_column_chunks / num_tasks;
+      auto const remainder              = total_column_chunks % num_tasks;
 
-    std::vector<std::future<void>> tasks;
-    cudf::detail::futures_wait_guard tasks_guard{tasks};
-    tasks.reserve(num_tasks);
+      std::vector<std::future<void>> tasks;
+      cudf::detail::futures_wait_guard tasks_guard{tasks};
+      tasks.reserve(num_tasks);
 
-    std::size_t start_idx = 0;
-    for (std::size_t task_id = 0; task_id < num_tasks; ++task_id) {
-      auto const task_size = column_chunks_per_task + (task_id < remainder ? 1 : 0);
-      auto const end_idx   = start_idx + task_size;
+      std::size_t start_idx = 0;
+      for (std::size_t task_id = 0; task_id < num_tasks; ++task_id) {
+        auto const task_size = column_chunks_per_task + (task_id < remainder ? 1 : 0);
+        auto const end_idx   = start_idx + task_size;
 
-      if (start_idx >= total_column_chunks) break;
+        if (start_idx >= total_column_chunks) break;
 
-      tasks.emplace_back(cudf::detail::host_worker_pool().submit_task(
-        [&all_column_chunks, &read_column_indexes, start_idx, end_idx]() {
-          CompactProtocolReader local_cp;
+        tasks.emplace_back(cudf::detail::host_worker_pool().submit_task(
+          [&all_column_chunks, &read_column_indexes, start_idx, end_idx]() {
+            CompactProtocolReader local_cp;
 
-          for (size_t i = start_idx; i < end_idx && i < all_column_chunks.size(); ++i) {
-            read_column_indexes(local_cp, all_column_chunks[i].get());
-          }
-        }));
+            for (size_t i = start_idx; i < end_idx && i < all_column_chunks.size(); ++i) {
+              read_column_indexes(local_cp, all_column_chunks[i].get());
+            }
+          }));
 
-      start_idx = end_idx;
+        start_idx = end_idx;
+      }
+
+      for (auto& task : tasks) {
+        task.get();
+      }
+    } else {
+      CompactProtocolReader cp(page_index_bytes.data(), page_index_bytes.size());
+      // For small numbers of columns, use sequential processing to avoid overhead
+      for (auto& col_ref : all_column_chunks) {
+        read_column_indexes(cp, col_ref.get());
+      }
     }
-
-    for (auto& task : tasks) {
-      task.get();
-    }
-  } else {
-    CompactProtocolReader cp(page_index_bytes.data(), page_index_bytes.size());
-    // For small numbers of columns, use sequential processing to avoid overhead
+  } catch (...) {
     for (auto& col_ref : all_column_chunks) {
-      read_column_indexes(cp, col_ref.get());
+      col_ref.get().column_index.reset();
+      col_ref.get().offset_index.reset();
     }
+    throw;
   }
 
   is_page_index_setup_ = true;
@@ -859,10 +872,9 @@ aggregate_reader_metadata::collect_keyval_metadata() const
   std::vector<std::unordered_map<std::string, std::string>> kv_maps;
   std::ranges::transform(per_file_metadata, std::back_inserter(kv_maps), [](auto const& pfm) {
     std::unordered_map<std::string, std::string> kv_map;
-    std::transform(pfm->key_value_metadata.cbegin(),
-                   pfm->key_value_metadata.cend(),
-                   std::inserter(kv_map, kv_map.end()),
-                   [](auto const& kv) { return std::pair{kv.key, kv.value.value_or("")}; });
+    std::ranges::transform(pfm->key_value_metadata,
+                           std::inserter(kv_map, kv_map.end()),
+                           [](auto const& kv) { return std::pair{kv.key, kv.value.value_or("")}; });
     return kv_map;
   });
 
@@ -1603,15 +1615,12 @@ aggregate_reader_metadata::get_rowgroup_metadata() const
   std::vector<std::unordered_map<std::string, int64_t>> rg_metadata;
 
   std::ranges::for_each(per_file_metadata, [&rg_metadata](auto const& pfm) {
-    std::transform(pfm->row_groups.cbegin(),
-                   pfm->row_groups.cend(),
-                   std::back_inserter(rg_metadata),
-                   [](auto const& rg) {
-                     std::unordered_map<std::string, int64_t> rg_meta_map;
-                     rg_meta_map["num_rows"]        = rg.num_rows;
-                     rg_meta_map["total_byte_size"] = rg.total_byte_size;
-                     return rg_meta_map;
-                   });
+    std::ranges::transform(pfm->row_groups, std::back_inserter(rg_metadata), [](auto const& rg) {
+      std::unordered_map<std::string, int64_t> rg_meta_map;
+      rg_meta_map["num_rows"]        = rg.num_rows;
+      rg_meta_map["total_byte_size"] = rg.total_byte_size;
+      return rg_meta_map;
+    });
   });
   return rg_metadata;
 }
@@ -1898,36 +1907,32 @@ aggregate_reader_metadata::apply_row_bounds_filter(
       if (std::cmp_greater_equal(current_row_index, rows_to_skip + rows_to_read)) { return; }
 
       // For each row group in this data source
-      std::for_each(
-        input_row_group_indices[src_idx].begin(),
-        input_row_group_indices[src_idx].end(),
-        [&](auto const& rg_idx) {
-          // Return early if we have reached the maximum number of rows to read
-          if (std::cmp_greater_equal(current_row_index, rows_to_skip + rows_to_read)) { return; }
+      std::ranges::for_each(input_row_group_indices[src_idx], [&](auto const& rg_idx) {
+        // Return early if we have reached the maximum number of rows to read
+        if (std::cmp_greater_equal(current_row_index, rows_to_skip + rows_to_read)) { return; }
 
-          auto const& rg             = file_metadata.row_groups[rg_idx];
-          auto const chunk_start_row = current_row_index;
-          current_row_index += rg.num_rows;
-          row_group_row_offsets[src_idx][rg_idx] = chunk_start_row;
-          if (std::cmp_greater(current_row_index, rows_to_skip) or current_row_index == 0) {
-            // Check if this is the first surviving row group
-            if (std::cmp_less_equal(chunk_start_row, rows_to_skip)) {
-              // Set the relative number of rows to skip relative to this row group's
-              // offset
-              first_row_group_relative_rows_to_skip = rows_to_skip - chunk_start_row;
-              row_group_row_counts[src_idx][rg_idx] = current_row_index - rows_to_skip;
-            } else {
-              row_group_row_counts[src_idx][rg_idx] = rg.num_rows;
-            }
+        auto const& rg             = file_metadata.row_groups[rg_idx];
+        auto const chunk_start_row = current_row_index;
+        current_row_index += rg.num_rows;
+        row_group_row_offsets[src_idx][rg_idx] = chunk_start_row;
+        if (std::cmp_greater(current_row_index, rows_to_skip) or current_row_index == 0) {
+          // Check if this is the first surviving row group
+          if (std::cmp_less_equal(chunk_start_row, rows_to_skip)) {
+            // Set the relative number of rows to skip relative to this row group's
+            // offset
+            first_row_group_relative_rows_to_skip = rows_to_skip - chunk_start_row;
+            row_group_row_counts[src_idx][rg_idx] = current_row_index - rows_to_skip;
+          } else {
+            row_group_row_counts[src_idx][rg_idx] = rg.num_rows;
+          }
 
-            filtered_row_group_indices[src_idx].emplace_back(rg_idx);
-          }
-          // Adjust the number of rows for the last source file.
-          if (std::cmp_greater_equal(current_row_index, rows_to_skip + rows_to_read)) {
-            row_group_row_counts[src_idx][rg_idx] -=
-              current_row_index - rows_to_skip - rows_to_read;
-          }
-        });
+          filtered_row_group_indices[src_idx].emplace_back(rg_idx);
+        }
+        // Adjust the number of rows for the last source file.
+        if (std::cmp_greater_equal(current_row_index, rows_to_skip + rows_to_read)) {
+          row_group_row_counts[src_idx][rg_idx] -= current_row_index - rows_to_skip - rows_to_read;
+        }
+      });
     });
 
   return std::tuple{first_row_group_relative_rows_to_skip,
@@ -1948,38 +1953,33 @@ std::vector<std::vector<size_type>> aggregate_reader_metadata::apply_byte_bounds
   auto filtered_row_group_indices =
     std::vector<std::vector<size_type>>(input_row_group_indices.size());
 
-  std::for_each(input_row_group_indices.front().begin(),
-                input_row_group_indices.front().end(),
-                [&](auto const& rg_idx) {
-                  // Get the file offset of this row group
-                  auto const row_group_file_offset = [&]() {
-                    auto const& rg = per_file_metadata.front()->row_groups[rg_idx];
-                    if (rg.file_offset.has_value()) {
-                      return rg.file_offset.value();
-                    } else if (rg.columns.front().file_offset != 0) {
-                      return rg.columns.front().file_offset;
-                    } else {
-                      auto const& col_meta = rg.columns.front().meta_data;
-                      return col_meta.dictionary_page_offset != 0
-                               ? std::min(col_meta.dictionary_page_offset,
-                                          col_meta.data_page_offset)
-                               : col_meta.data_page_offset;
-                    }
-                  }();
+  std::ranges::for_each(input_row_group_indices.front(), [&](auto const& rg_idx) {
+    // Get the file offset of this row group
+    auto const row_group_file_offset = [&]() {
+      auto const& rg = per_file_metadata.front()->row_groups[rg_idx];
+      if (rg.file_offset.has_value()) {
+        return rg.file_offset.value();
+      } else if (rg.columns.front().file_offset != 0) {
+        return rg.columns.front().file_offset;
+      } else {
+        auto const& col_meta = rg.columns.front().meta_data;
+        return col_meta.dictionary_page_offset != 0
+                 ? std::min(col_meta.dictionary_page_offset, col_meta.data_page_offset)
+                 : col_meta.data_page_offset;
+      }
+    }();
 
-                  // Check if the row group starts within the byte range: row group file offset is
-                  // >= bytes_to_skip AND (bytes_to_read is not specified OR the max byte offset
-                  // overflows size_t OR row group file offset is < bytes_to_skip + bytes_to_read)
-                  auto const is_within_byte_range =
-                    std::cmp_greater_equal(row_group_file_offset, bytes_to_skip) and
-                    (not bytes_to_read.has_value() or
-                     cuda::add_overflow<size_t>(bytes_to_skip, bytes_to_read.value()).overflow or
-                     std::cmp_less(row_group_file_offset, bytes_to_skip + bytes_to_read.value()));
+    // Check if the row group starts within the byte range: row group file offset is
+    // >= bytes_to_skip AND (bytes_to_read is not specified OR the max byte offset
+    // overflows size_t OR row group file offset is < bytes_to_skip + bytes_to_read)
+    auto const is_within_byte_range =
+      std::cmp_greater_equal(row_group_file_offset, bytes_to_skip) and
+      (not bytes_to_read.has_value() or
+       cuda::add_overflow<size_t>(bytes_to_skip, bytes_to_read.value()).overflow or
+       std::cmp_less(row_group_file_offset, bytes_to_skip + bytes_to_read.value()));
 
-                  if (is_within_byte_range) {
-                    filtered_row_group_indices.front().emplace_back(rg_idx);
-                  }
-                });
+    if (is_within_byte_range) { filtered_row_group_indices.front().emplace_back(rg_idx); }
+  });
 
   return filtered_row_group_indices;
 }
@@ -2181,51 +2181,48 @@ aggregate_reader_metadata::select_row_groups(
         compute_source_row_group_offsets(static_cast<size_type>(src_idx));
 
       // For each row group in this data source
-      std::for_each(
-        current_row_group_indices[src_idx].begin(),
-        current_row_group_indices[src_idx].end(),
-        [&](auto const& rg_idx) {
-          // Validate the row group index
-          CUDF_EXPECTS(rg_idx >= 0 and std::cmp_less(rg_idx, file_metadata.row_groups.size()),
-                       "Invalid row group index",
-                       std::invalid_argument);
+      std::ranges::for_each(current_row_group_indices[src_idx], [&](auto const& rg_idx) {
+        // Validate the row group index
+        CUDF_EXPECTS(rg_idx >= 0 and std::cmp_less(rg_idx, file_metadata.row_groups.size()),
+                     "Invalid row group index",
+                     std::invalid_argument);
 
-          // Get the row group
-          auto const& rg = file_metadata.row_groups[rg_idx];
+        // Get the row group
+        auto const& rg = file_metadata.row_groups[rg_idx];
 
-          // Use the effective start index of this row group if row bounds filter was
-          // applied, else use the unadjusted start index
-          auto const row_group_start_row = current_row_index;
+        // Use the effective start index of this row group if row bounds filter was
+        // applied, else use the unadjusted start index
+        auto const row_group_start_row = current_row_index;
 
-          // Update the starting row index of the next row group
-          current_row_index += rg.num_rows;
+        // Update the starting row index of the next row group
+        current_row_index += rg.num_rows;
 
-          // Get the number of rows in this row group
-          auto const num_rows_this_row_group =
-            is_row_bounded_row_groups ? row_group_row_counts[src_idx][rg_idx] : rg.num_rows;
+        // Get the number of rows in this row group
+        auto const num_rows_this_row_group =
+          is_row_bounded_row_groups ? row_group_row_counts[src_idx][rg_idx] : rg.num_rows;
 
-          // Update the total number of rows selected
-          total_selected_rows += num_rows_this_row_group;
+        // Update the total number of rows selected
+        total_selected_rows += num_rows_this_row_group;
 
-          // Update the number of rows read from this data source
-          num_rows_per_source[src_idx] += num_rows_this_row_group;
+        // Update the number of rows read from this data source
+        num_rows_per_source[src_idx] += num_rows_this_row_group;
 
-          // We need the unadjusted start index of this row group to correctly
-          // initialize ColumnChunkDesc for this row group in
-          // create_global_chunk_info() and calculate the row offset for the first
-          // pass in compute_input_passes().
-          selection.emplace_back(
-            row_group_info{.index               = rg_idx,
-                           .start_row           = row_group_start_row,
-                           .source_start_row    = source_row_offsets[rg_idx],
-                           .unadjusted_num_rows = static_cast<size_t>(rg.num_rows),
-                           .source_index        = static_cast<cudf::size_type>(src_idx)});
+        // We need the unadjusted start index of this row group to correctly
+        // initialize ColumnChunkDesc for this row group in
+        // create_global_chunk_info() and calculate the row offset for the first
+        // pass in compute_input_passes().
+        selection.emplace_back(
+          row_group_info{.index               = rg_idx,
+                         .start_row           = row_group_start_row,
+                         .source_start_row    = source_row_offsets[rg_idx],
+                         .unadjusted_num_rows = static_cast<size_t>(rg.num_rows),
+                         .source_index        = static_cast<cudf::size_type>(src_idx)});
 
-          // If page-level indexes are present, then collect extra chunk and page
-          // info. The page indexes rely on absolute row numbers - not adjusted for
-          // skip_rows.
-          column_info_for_row_group(selection.back(), row_group_start_row);
-        });
+        // If page-level indexes are present, then collect extra chunk and page
+        // info. The page indexes rely on absolute row numbers - not adjusted for
+        // skip_rows.
+        column_info_for_row_group(selection.back(), row_group_start_row);
+      });
     });
 
   // Set rows_to_read to the total number of rows selected and rows_to_skip to the number of rows
@@ -2676,9 +2673,8 @@ aggregate_reader_metadata::select_columns(
       auto array_to_find_in = &selected_columns;
       for (auto const& name_to_find : path) {
         // Check if the path exists in our selected_columns and if not, add it.
-        auto found_col = std::ranges::find_if(
-          *array_to_find_in,
-          [&name_to_find](column_name_info const& col) { return col.name == name_to_find; });
+        auto found_col =
+          std::ranges::find(*array_to_find_in, name_to_find, &column_name_info::name);
         if (found_col == array_to_find_in->end()) {
           auto& col        = array_to_find_in->emplace_back(name_to_find);
           array_to_find_in = &col.children;

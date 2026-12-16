@@ -36,6 +36,7 @@
 
 #include <cuda/buffer>
 #include <cuda/iterator>
+#include <cuda/memory_resource>
 #include <cuda/stream>
 #include <thrust/for_each.h>
 #include <thrust/tabulate.h>
@@ -175,6 +176,10 @@ void validate_requests(host_span<streaming_aggregation_request const> requests)
                  "Unsupported aggregation kind for streaming groupby. "
                  "ARGMIN/ARGMAX are not supported because row indices are batch-local.",
                  std::invalid_argument);
+    CUDF_EXPECTS(
+      cudf::detail::get_nan_semantics(*req.aggregation) != nan_semantics::TOTALLY_ORDERED,
+      "Streaming groupby does not yet support nan_semantics::TOTALLY_ORDERED.",
+      std::invalid_argument);
   }
 }
 
@@ -210,7 +215,7 @@ streaming_groupby::impl::impl(host_span<size_type const> key_indices,
                               host_span<streaming_aggregation_request const> requests,
                               size_type max_distinct_keys,
                               null_policy null_handling,
-                              cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+                              cuda::mr::any_device_resource mr)
   : _max_distinct_keys{max_distinct_keys}, _null_handling{null_handling}, _mr{std::move(mr)}
 {
   CUDF_EXPECTS(max_distinct_keys > 0, "max_distinct_keys must be positive.", std::invalid_argument);
@@ -631,7 +636,7 @@ streaming_groupby::streaming_groupby(host_span<size_type const> key_indices,
                                      host_span<streaming_aggregation_request const> requests,
                                      size_type max_distinct_keys,
                                      null_policy null_handling,
-                                     cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+                                     cuda::mr::any_device_resource mr)
   : _impl{std::make_unique<impl>(
       key_indices, requests, max_distinct_keys, null_handling, std::move(mr))}
 {

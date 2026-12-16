@@ -59,6 +59,7 @@ from ..fast_slow_proxy import (
     _setattr_fsproxy_no_mirror,
     _State,
     _Unusable,
+    as_proxy_object,
     is_proxy_object,
     make_final_proxy_type as _make_final_proxy_type,
     make_intermediate_proxy_type as _make_intermediate_proxy_type,
@@ -554,12 +555,15 @@ class _IndexRename(_MethodProxy):
         inplace = bool(inplace)
         # A slow Index can be shared with a Categorical or another pandas owner.
         # Mutating a GPU copy would leave that original owner's name unchanged.
-        if inplace and is_proxy_object(index):
+        if is_proxy_object(index):
             wrapped = index._fsproxy_wrapped
             if isinstance(wrapped, pd.Index):
-                return _FunctionProxy(_Unusable(), wrapped.rename)(
-                    name, inplace=inplace
-                )
+                if inplace:
+                    return _FunctionProxy(_Unusable(), wrapped.rename)(
+                        name, inplace=True
+                    )
+                # Convert a temporary proxy so the original keeps its owner.
+                index = as_proxy_object(wrapped)
         return super().__call__(index, name, inplace=inplace)
 
 

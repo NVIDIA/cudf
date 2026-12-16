@@ -37,7 +37,10 @@ def test_categorical_categories_rename_updates_cpu_owner(kind, inplace):
     expected = pd.Categorical.from_codes([0, 1], categories=_index(kind))
     actual = xpd.Categorical.from_codes([0, 1], categories=_index(kind))
     expected_result = expected.categories.rename(None, inplace=inplace)
-    result = actual.categories.rename(None, inplace=inplace)
+    categories = actual.categories
+    renamed = categories.rename("copy")
+    assert renamed.name == "copy"
+    result = categories.rename(None, inplace=inplace)
     assert actual._fsproxy_wrapped.categories.name == expected.categories.name
     pd.testing.assert_series_equal(
         pd.Series(expected), pd.Series(actual._fsproxy_slow)
@@ -106,6 +109,7 @@ def test_strict_rename_preserves_shared_owner(monkeypatch):
     cat = xpd.Categorical.from_codes([0, 1], categories=_index("base"))
     index = cat.categories
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    assert index.rename("copy").name == "copy"
     with pytest.raises(NotImplementedFallbackError, match="rename"):
         index.rename("after", inplace=True)
     assert cat._fsproxy_wrapped.categories.name == "before"

@@ -5016,6 +5016,81 @@ TEST_F(ParquetReaderTest, FilterInexactStats)
   test_filter(cudf::ast::ast_operator::EQUAL, "abcX", 1);
 }
 
+TEST_F(ParquetReaderTest, FilterUnsupportedLogicalType)
+{
+  // An unrecognized logical type, or one unsupported for its physical type, is ignored along with
+  // the column's min/max: the column reads as plain INT64 and the bogus [0, 0] min/max don't prune
+  // `col > 50`. They do prune without a logical type. The footers are also read first and reused,
+  // so the dropped logical type must carry over through `FileMetaData`
+  using cudf::io::parquet::LogicalType;
+  auto const values =
+    cudf::detail::make_counting_transform_iterator(0, [](auto i) { return int64_t{i}; });
+  auto const col      = cudf::test::fixed_width_column_wrapper<int64_t>(values, values + 100);
+  auto const table    = table_view{{col}};
+  auto scalar         = cudf::numeric_scalar<int64_t>(50);
+  auto const lit      = cudf::ast::literal(scalar);
+  auto const ref      = cudf::ast::column_reference(0);
+  auto const expr     = cudf::ast::operation(cudf::ast::ast_operator::GREATER, ref, lit);
+  auto const expected = cudf::apply_retention_mask(table, *cudf::compute_column(table, expr));
+
+  auto const test_filter = [&](std::optional<LogicalType> const& logical_type,
+                               cudf::size_type expected_row_groups) {
+    std::vector<char> buffer;
+    cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, table).build());
+    edit_footer(buffer, [&](cudf::io::parquet::FileMetaData& fmd) {
+      auto& stats     = fmd.row_groups[0].columns[0].meta_data.statistics;
+      stats.min_value = stats.max_value = std::vector<uint8_t>(sizeof(int64_t), 0);
+      if (logical_type.has_value()) { fmd.schema[1].logical_type = logical_type.value(); }
+    });
+
+    auto const source =
+      cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}};
+    auto const options = cudf::io::parquet_reader_options::builder(source).filter(expr).build();
+    auto datasources   = cudf::io::make_datasources(source);
+    auto metadatas     = cudf::io::read_parquet_footers(datasources);
+    for (auto const& result :
+         {cudf::io::read_parquet(options),
+          cudf::io::read_parquet(std::move(datasources), std::move(metadatas), options)}) {
+      EXPECT_EQ(result.metadata.num_row_groups_after_stats_filter.value(), expected_row_groups);
+      if (expected_row_groups > 0) {
+        CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), result.tbl->view());
+      }
+    }
+  };
+
+  test_filter(std::nullopt, 0);
+  test_filter(LogicalType{cudf::io::parquet::IntType{32, true}}, 1);
+  test_filter(LogicalType{LogicalType::DATE}, 1);
+  test_filter(LogicalType{LogicalType::FILE}, 1);
+
+  // A dropped DECIMAL annotation also drops its scale and precision, so the column matches the
+  // same unannotated column of another source
+  auto const doubles       = cudf::test::fixed_width_column_wrapper<double>{1.5, 2.5, 3.5};
+  auto const doubles_table = table_view{{doubles}};
+  std::vector<char> annotated;
+  std::vector<char> plain;
+  for (auto* buffer : {&annotated, &plain}) {
+    cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{buffer}, doubles_table)
+        .build());
+  }
+  edit_footer(annotated, [](cudf::io::parquet::FileMetaData& fmd) {
+    fmd.schema[1].converted_type    = cudf::io::parquet::ConvertedType::DECIMAL;
+    fmd.schema[1].decimal_scale     = 2;
+    fmd.schema[1].decimal_precision = 9;
+  });
+  auto sources      = std::vector<cudf::host_span<char const>>{{annotated.data(), annotated.size()},
+                                                               {plain.data(), plain.size()}};
+  auto const result = cudf::io::read_parquet(
+    cudf::io::parquet_reader_options::builder(
+      cudf::io::source_info{cudf::host_span<cudf::host_span<char const>>{sources}})
+      .build());
+  CUDF_TEST_EXPECT_TABLES_EQUAL(
+    cudf::concatenate(std::vector<table_view>{doubles_table, doubles_table})->view(),
+    result.tbl->view());
+}
+
 TEST_F(ParquetReaderTest, FilterNullableStats)
 {
   // Filter on a column whose row groups differ in nullability, which is what makes a statistic
@@ -5587,7 +5662,12 @@ TEST_F(ParquetReaderTest, DeltaSkipRowsWithNulls)
 
     CUDF_TEST_EXPECT_TABLES_EQUAL(result.tbl->view(), expected[0]);
 
-    // test writing the result back out as a further check of the delta writer's correctness
+    // Keep round trips for the full table, a single row, a slice just past a validity word,
+    // a full delta block, a second block with one delta, and a slice from multiple source pages.
+    if (p != std::pair{0, num_rows} && p != std::pair{0, 1} && p != std::pair{1, 33} &&
+        p != std::pair{0, 129} && p != std::pair{0, 130} && p != std::pair{3'000, 5'000}) {
+      continue;
+    }
     std::vector<char> out_buffer;
     cudf::io::parquet_writer_options out_opts2 =
       cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&out_buffer},

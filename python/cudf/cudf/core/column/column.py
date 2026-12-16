@@ -3522,19 +3522,6 @@ def as_column(
             if dtype is None:
                 dtype = arbitrary.dtype
             pa_array = pa.array(arbitrary, from_pandas=True)
-            if (
-                cudf.get_option("mode.pandas_compatible")
-                and isinstance(dtype, pd.ArrowDtype)
-                and pa.types.is_timestamp(pa_array.type)
-                and pa_array.type.tz is not None
-                and pa_array.null_count != len(pa_array)
-            ):
-                # Populated pandas Arrow timestamps require Arrow-specific
-                # formatting and reductions that cuDF does not yet provide.
-                raise NotImplementedError(
-                    "Importing populated timezone-aware pandas Arrow timestamps "
-                    "in pandas-compatible mode is not supported."
-                )
             return as_column(
                 pa_array,
                 nan_as_null=nan_as_null,

@@ -82,3 +82,33 @@ def test_populated_timezone_cast_to_arrow_checks_bounds():
     dtype = pd.ArrowDtype(pa.timestamp("ns", "UTC"))
     with pytest.raises(pd.errors.OutOfBoundsDatetime):
         cudf.from_pandas(source).astype(dtype)
+
+
+@pytest.mark.parametrize("dtype", [pa.date32(), pa.date64()])
+def test_arrow_date_cast_does_not_assume_timestamp(dtype):
+    source = cudf.Series(["2025-01-01"], dtype="datetime64[ms]")
+    with pytest.raises(NotImplementedError, match="does not yet support"):
+        source.astype(pd.ArrowDtype(dtype))
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize("zone", ["UTC", "US/Eastern", "Asia/Kathmandu"])
+def test_arrow_timezone_strings_and_reductions(unit, zone):
+    dtype = pd.ArrowDtype(pa.timestamp(unit, zone))
+    times = pd.to_datetime(
+        [
+            "2020-01-01",
+            None,
+            "2020-07-02 00:00:00.123456789",
+            "2020-02-01 00:00:00.123",
+        ],
+        format="mixed",
+        utc=True,
+    ).as_unit(unit)
+    source = pd.Series(times.tz_convert(zone), dtype=dtype)
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.from_pandas(source)
+        assert_eq(result, source)
+        assert_eq(result.astype(str), source.astype(str))
+        for method in ("min", "max", "mean", "median"):
+            assert getattr(result, method)() == getattr(source, method)()

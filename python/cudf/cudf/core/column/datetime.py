@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     )
     from cudf.core.column.numerical import NumericalColumn
     from cudf.core.column.string import StringColumn
+    from cudf.core.column.timedelta import TimeDeltaColumn
 
 # nanoseconds per time_unit
 _dtype_to_format_conversion = {
@@ -650,6 +651,10 @@ class DatetimeColumn(TemporalBaseColumn):
                 "Cannot use .astype to convert from timezone-naive dtype to timezone-aware dtype. "
                 "Use tz_localize instead."
             )
+        if isinstance(dtype, pd.ArrowDtype) and pa.types.is_date(
+            dtype.pyarrow_dtype
+        ):
+            raise NotImplementedError(f"cuDF does not yet support {dtype}")
         target_unit = (
             np.datetime_data(dtype)[0]
             if isinstance(dtype, np.dtype)
@@ -1393,11 +1398,7 @@ class DatetimeTZColumn(DatetimeColumn):
             ),
         )
 
-    @functools.cached_property
-    def _local_time(self) -> DatetimeColumn:
-        """Return the local time as naive timestamps."""
-        if str(self.tz) == "UTC":
-            return self._utc_time
+    def _utc_offsets(self) -> TimeDeltaColumn:
         table = _get_tz_data(str(self.tz))
         transition_times, offsets = table.times, table.offsets
         indices = (
@@ -1406,7 +1407,18 @@ class DatetimeTZColumn(DatetimeColumn):
             )
             - 1
         ).clip(0, None)
-        offsets_from_utc = offsets.take(indices, nullify=True)
+        return cast("TimeDeltaColumn", offsets.take(indices, nullify=True))
+
+    @functools.cached_property
+    def _local_time(self) -> DatetimeColumn:
+        """Return the local time as naive timestamps."""
+        if str(self.tz) == "UTC":
+            return self._utc_time
+        return self._local_time_from_offsets(self._utc_offsets())
+
+    def _local_time_from_offsets(
+        self, offsets_from_utc: TimeDeltaColumn
+    ) -> DatetimeColumn:
         # Perform the add on the tz-naive UTC view so the result is naive
         # (``self + offsets`` now preserves tz by default). The local-time
         # column must be tz-naive to represent the wall-clock values.
@@ -1428,7 +1440,25 @@ class DatetimeTZColumn(DatetimeColumn):
         return local
 
     def as_string_column(self, dtype: DtypeObj) -> StringColumn:
-        return self._local_time.as_string_column(dtype)
+        if not isinstance(self.dtype, pd.ArrowDtype):
+            return self._local_time.as_string_column(dtype)
+
+        offsets = self._utc_offsets()
+        local = self._local_time_from_offsets(offsets)
+        # Arrow uses scalar precision per row, including the UTC offset.
+        fmt = "%Y-%m-%d %H:%M:%S"
+        if self.time_unit != "s":
+            fmt += ".%9f" if self.time_unit == "ns" else ".%6f"
+        text = local._strftime_native(fmt, dtype)
+        if self.time_unit == "ns":
+            text = text.replace_with_backrefs(r"(\.[0-9]{6})000$", r"\1")
+        if self.time_unit != "s":
+            text = text.replace_re(r"\.000000$", "")
+        suffix = offsets.strftime("%H:%M:%S", dtype)
+        suffix = suffix.replace_re(":00$", "").replace_with_backrefs(
+            "^([0-9])", r"+\1"
+        )
+        return text.concatenate([suffix], "", None)
 
     def strftime(self, format: str, dtype: DtypeObj) -> StringColumn:
         if len(self) == 0:

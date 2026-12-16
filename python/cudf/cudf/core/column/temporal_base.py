@@ -464,15 +464,23 @@ class TemporalBaseColumn(ColumnBase, Scannable):
         else:
             return False
 
+    def _box_reduction(self, value: ScalarLike) -> pd.Timestamp | pd.Timedelta:
+        result = self._PD_SCALAR(value, unit=self.time_unit).as_unit(
+            self.time_unit
+        )
+        # Timestamp reductions use UTC ticks. Restore the original timezone.
+        if (tz := getattr(self, "tz", None)) is not None:
+            return result.tz_localize("UTC").tz_convert(tz)
+        return result
+
     def mean(
         self, skipna: bool = True, min_count: int = 0, **kwargs: Any
     ) -> pd.Timestamp | pd.Timedelta:
-        return self._PD_SCALAR(
+        return self._box_reduction(
             self.astype(self._UNDERLYING_DTYPE).mean(
                 skipna=skipna, min_count=min_count, **kwargs
-            ),
-            unit=self.time_unit,
-        ).as_unit(self.time_unit)
+            )
+        )
 
     def std(
         self, skipna: bool = True, min_count: int = 0, **kwargs: Any
@@ -489,12 +497,11 @@ class TemporalBaseColumn(ColumnBase, Scannable):
     def median(
         self, skipna: bool = True, min_count: int = 0, **kwargs: Any
     ) -> pd.Timestamp | pd.Timedelta:
-        return self._PD_SCALAR(
+        return self._box_reduction(
             self.astype(self._UNDERLYING_DTYPE).median(
                 skipna=skipna, min_count=min_count, **kwargs
-            ),
-            unit=self.time_unit,
-        ).as_unit(self.time_unit)
+            )
+        )
 
     def cov(self, other: Self) -> float:
         if not isinstance(other, type(self)):
@@ -528,12 +535,5 @@ class TemporalBaseColumn(ColumnBase, Scannable):
             return_scalar=return_scalar,
         )
         if return_scalar:
-            ts = self._PD_SCALAR(result, unit=self.time_unit).as_unit(
-                self.time_unit
-            )
-            # For tz-aware datetimes the underlying int64 stores UTC; the
-            # scalar above is tz-naive, so re-attach the original tz.
-            if (tz := getattr(self, "tz", None)) is not None:
-                ts = ts.tz_localize("UTC").tz_convert(tz)
-            return ts
+            return self._box_reduction(result)
         return result.astype(self.dtype)

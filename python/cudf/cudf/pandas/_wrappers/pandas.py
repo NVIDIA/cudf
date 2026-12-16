@@ -257,32 +257,6 @@ def _fast_reindex(obj, *args, **kwargs):
     return result
 
 
-def _astype(self, *args, **kwargs):
-    def astype(obj, *args, **kwargs):
-        result = obj.astype(*args, **kwargs)
-        if isinstance(
-            result, (cudf.Series, cudf.DataFrame, cudf.DatetimeIndex)
-        ):
-            # Keep populated Arrow timezone arrays in pandas until GPU
-            # formatting and reductions support their Arrow semantics.
-            for column in result._columns:
-                if (
-                    isinstance(column.dtype, pd.ArrowDtype)
-                    and getattr(column.dtype.pyarrow_dtype, "tz", None)
-                    is not None
-                    and column.null_count != len(column)
-                ):
-                    raise NotImplementedError(
-                        "Populated pandas Arrow timezone arrays require "
-                        "Arrow-specific formatting and reductions"
-                    )
-        return result
-
-    return _fast_slow_function_call(
-        operator.call, astype, self, *args, **kwargs
-    )[0]
-
-
 def _DataFrame__dir__(self):
     # Column names that are string identifiers are added to the dir of the
     # DataFrame
@@ -377,7 +351,6 @@ DataFrame = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=cudf.from_pandas,
     additional_attributes={
-        "astype": _astype,
         "reindex": _FastSlowAttribute("reindex", fast=_fast_reindex),
         "groupby": _FastSlowAttribute(
             "groupby", fast_rejection=_groupby_fast_rejection
@@ -476,7 +449,6 @@ Series = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=_slow_to_fast_series,
     additional_attributes={
-        "astype": _astype,
         "reindex": _FastSlowAttribute("reindex", fast=_fast_reindex),
         "groupby": _FastSlowAttribute(
             "groupby", fast_rejection=_groupby_fast_rejection
@@ -587,7 +559,6 @@ Index = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=cudf.from_pandas,
     additional_attributes={
-        "astype": _astype,
         "__array__": array_method,
         "__array_function__": array_function_method,
         "__arrow_array__": arrow_array_method,
@@ -802,7 +773,6 @@ DatetimeIndex = make_final_proxy_type(
     slow_to_fast=cudf.from_pandas,
     bases=(Index,),
     additional_attributes={
-        "astype": _astype,
         "inferred_freq": cached_property(_inferred_freq)
         if PANDAS_GE_31
         else _FastSlowAttribute("inferred_freq"),

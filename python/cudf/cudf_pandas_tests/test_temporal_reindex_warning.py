@@ -93,7 +93,10 @@ def test_reindex_delivers_unrelated_warning_during_fast_call(monkeypatch):
 
 
 @pytest.mark.parametrize("unit", ["us", "ns"])
-def test_populated_arrow_timezone_series_preserves_dtype_and_offsets(unit):
+def test_populated_arrow_timezone_series_preserves_dtype_and_offsets(
+    unit, monkeypatch
+):
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     dtype = pd.ArrowDtype(pa.timestamp(unit, "US/Eastern"))
     values = [pd.Timestamp("2020-01-01", tz="US/Eastern"), None]
     expected = pd.Series(values, dtype=dtype)
@@ -106,25 +109,26 @@ def test_populated_arrow_timezone_series_preserves_dtype_and_offsets(unit):
 
 
 @pytest.mark.parametrize("box", ["series", "frame", "index"])
-@pytest.mark.parametrize("populated", [False, True])
-def test_explicit_arrow_timezone_cast_preserves_offsets(box, populated):
+@pytest.mark.parametrize("populated", [[False], [True], [True, False]])
+def test_explicit_arrow_timezone_cast_preserves_offsets(
+    box, populated, monkeypatch
+):
     zone = "Europe/Berlin"
     dtype = pd.ArrowDtype(pa.timestamp("ms", zone))
-    timestamp = (
-        pd.Timestamp("2020-10-25 01:00", tz=zone) if populated else None
-    )
+    timestamp = pd.Timestamp("2020-10-25 01:00", tz=zone)
+    values = [timestamp if valid else None for valid in populated]
     source_dtype = pd.DatetimeTZDtype("us", zone)
     output = []
     for module in (pd, xpd):
         constructor = module.Index if box == "index" else module.Series
-        source = constructor([timestamp], dtype=source_dtype)
+        source = constructor(values, dtype=source_dtype)
         if box == "frame":
             source = source.to_frame()
+        if module is xpd:
+            monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
         result = source.astype(dtype)
         if module is xpd:
-            # Populated Arrow timestamps delegate for offset-aware formatting.
-            expected_state = _State.SLOW if populated else _State.FAST
-            assert result._fsproxy_state is expected_state
+            assert result._fsproxy_state is _State.FAST
         output.append(result.astype(str))
     assert_eq(output[0], output[1]._fsproxy_slow)
 

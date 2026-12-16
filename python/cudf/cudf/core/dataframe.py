@@ -9735,7 +9735,7 @@ def _get_non_null_cols_and_dtypes(col_idxs, list_of_columns):
             # non-null Column with the same name is found.
             if idx not in dtypes:
                 dtypes[idx] = cols[idx].dtype
-            elif get_option("mode.pandas_compatible"):
+            else:
                 # Empty and all-null columns still take part in pandas dtype
                 # inference. Mixing a timezone with another timezone or a
                 # non-timezone dtype requires an object result.

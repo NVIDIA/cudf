@@ -4179,7 +4179,7 @@ class IndexedFrame(Frame):
                         for _, dtype in df._dtypes:
                             if (
                                 isinstance(dtype, pd.ArrowDtype)
-                                and dtype.kind == "M"
+                                and pa.types.is_timestamp(dtype.pyarrow_dtype)
                                 and (fill_value.tzinfo is None)
                                 != (dtype.pyarrow_dtype.tz is None)
                             ):

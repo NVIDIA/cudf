@@ -1816,7 +1816,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                             self._data[arg] = value
                             return
                         # Set membership also matches NaN keys by identity.
-                        target = {self._data._resolve_nan_key(arg)}
+                        target = {
+                            self._data._resolve_nan_key(arg, for_update=True)
+                        }
                         new_columns = (
                             value
                             if key in target
@@ -4519,9 +4521,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 def rename_label(_):
                     label = next(stored)
                     new = (
-                        columns(label)
-                        if callable(columns)
-                        else columns.get(label, label)
+                        columns.get(label, label)
+                        if isinstance(columns, Mapping)
+                        else columns(label)
                     )
                     mapped.append(new)
                     return new
@@ -9717,7 +9719,7 @@ def _setitem_with_dataframe(
         replace_df = replace_df.reindex(input_df.index)
 
     for col_1, col_2 in zip(input_cols, replace_df._column_names, strict=True):
-        if col_1 in input_df._column_names:
+        if col_1 in input_df._data:
             if mask is not None:
                 input_df._data[col_1][mask] = as_column(replace_df[col_2])
             else:

@@ -24,6 +24,37 @@ def test_dataframe_setitem_bool_mask_scalar(arg, value):
     assert_eq(df, gdf)
 
 
+@pytest.mark.parametrize("key", [float("nan"), [float("nan")]])
+def test_setitem_nan_column_from_dataframe(key):
+    expected = pd.DataFrame({np.nan: [1], 2.0: [2]})
+    frame = cudf.from_pandas(expected)
+    replacement = pd.DataFrame({"x": [9]})
+    frame[key] = cudf.from_pandas(replacement)
+    expected[key] = replacement
+    assert_eq(frame, expected)
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_ambiguous_nan_column_mutation(empty):
+    first, second = float("nan"), float("nan")
+    frame = cudf.DataFrame(
+        {first: [] if empty else [1], second: [] if empty else [2]}
+    )
+    with pytest.raises(ValueError, match="ambiguous"):
+        frame[float("nan")] = [9]
+    with pytest.raises(ValueError, match="ambiguous"):
+        del frame[float("nan")]
+    assert frame.shape == (0 if empty else 1, 2)
+    frame[second] = [7]
+    assert frame[second].iloc[0] == 7
+    if empty:
+        assert frame[first].isna().all()
+    else:
+        assert frame[first].iloc[0] == 1
+    del frame[first]
+    assert frame[float("nan")].iloc[0] == 7
+
+
 def test_dataframe_setitem_scalar_bool():
     df = pd.DataFrame({"a": [1, 2, 3]})
     df[[True, False, True]] = pd.DataFrame({"a": [-1, -2]})

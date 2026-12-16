@@ -205,6 +205,17 @@ def test_rename_nullable_column_to_missing():
     assert result[result.columns[0]].iloc[0] == 7
 
 
+def test_rename_callable_mapping():
+    class Mapper(dict):
+        def __call__(self, label):
+            return "called"
+
+    mapper = Mapper(a="mapped")
+    expected = pd.DataFrame({"a": [1], "b": [2]})
+    result = cudf.from_pandas(expected).rename(columns=mapper)
+    assert_eq(result, expected.rename(columns=mapper))
+
+
 def test_rename_calls_column_mapper_once_per_label():
     source = pd.DataFrame(
         [[1, 2]], columns=pd.Index([1.0, 2.0], dtype="Float64")

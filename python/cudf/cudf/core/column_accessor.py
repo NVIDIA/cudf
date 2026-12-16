@@ -220,20 +220,31 @@ class ColumnAccessor(MutableMapping):
     def __iter__(self) -> Iterator:
         return iter(self._data)
 
-    def _resolve_nan_key(self, key: Hashable) -> Hashable:
+    def _resolve_nan_key(
+        self, key: Hashable, *, for_update: bool = False
+    ) -> Hashable:
         # Iterating a pandas Index creates fresh NaNs. Resolve the stored
         # key before lookup or mutation, including NaNs inside tuple keys.
+        resolved = key
         if _label_contains_nan(key) and key not in self._data:
             canon = _canonicalize_nan_label(key)
             for existing in self._data:
                 candidate = _canonicalize_nan_label(existing)
                 try:
-                    if candidate is canon or candidate == canon:
-                        return existing
+                    match = candidate is canon or bool(candidate == canon)
                 except TypeError:
                     # pd.NA has ambiguous truth value and is distinct from NaN.
                     continue
-        return key
+                if match:
+                    if not for_update:
+                        return existing
+                    # Distinct NaN objects can both be keys in a mapping.
+                    if resolved is not key:
+                        raise ValueError(
+                            f"Cannot modify ambiguous column label {key!r}"
+                        )
+                    resolved = existing
+        return resolved
 
     def __getitem__(self, key: Hashable) -> ColumnBase:
         try:
@@ -249,7 +260,7 @@ class ColumnAccessor(MutableMapping):
 
     def __delitem__(self, key: Hashable) -> None:
         old_ncols = len(self)
-        del self._data[self._resolve_nan_key(key)]
+        del self._data[self._resolve_nan_key(key, for_update=True)]
         new_ncols = len(self)
         self._clear_cache(old_ncols, new_ncols)
 
@@ -705,7 +716,7 @@ class ColumnAccessor(MutableMapping):
             raise ValueError("All columns must be of equal length")
 
         old_ncols = len(self)
-        self._data[self._resolve_nan_key(key)] = value
+        self._data[self._resolve_nan_key(key, for_update=True)] = value
         new_ncols = len(self)
         self._clear_cache(old_ncols, new_ncols)
 

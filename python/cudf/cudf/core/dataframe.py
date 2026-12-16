@@ -6459,10 +6459,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         out = out.set_index(idx)
                 else:
                     out = out.set_index(index_col)
-            if (
-                len(out.index.names) == 1
-                and out.index.names[0] == "__index_level_0__"
-            ):
+            if index_col == ["__index_level_0__"]:
                 for col_meta in pd_meta["columns"]:
                     if col_meta["field_name"] == "__index_level_0__":
                         out.index.name = col_meta["name"]

@@ -118,6 +118,32 @@ def test_from_arrow_index_metadata(index, unit, monkeypatch):
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
 @pytest.mark.parametrize(
+    "name",
+    ["__index_level_0__", "__index_level_1__", "__index_level_x__", "rows"],
+)
+@pytest.mark.parametrize("as_range", [False, True])
+def test_from_arrow_generated_index_name(name, as_range, monkeypatch):
+    with disable_module_accelerator():
+        index = (
+            pd.RangeIndex(5, 9, 2, name=name)
+            if as_range
+            else pd.Index([9, 3], name=name)
+        )
+        table = pa.Table.from_pandas(pd.DataFrame({"a": [1, 2]}, index=index))
+        expected = pd.DataFrame.from_arrow(table)
+        expected_reset = expected.reset_index()
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    actual = xpd.DataFrame.from_arrow(table)
+    assert actual._fsproxy_state is _State.FAST
+    reset = actual.reset_index()
+    assert reset._fsproxy_state is _State.FAST
+    with disable_module_accelerator():
+        pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
+        pd.testing.assert_frame_equal(reset._fsproxy_slow, expected_reset)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
+@pytest.mark.parametrize(
     "source",
     [
         pd.DataFrame({"a": pd.array([1, None], dtype="Int64")}),

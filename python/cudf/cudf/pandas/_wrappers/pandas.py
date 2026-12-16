@@ -8,6 +8,7 @@ import functools
 import inspect
 import os
 import pickle
+import re
 
 import numpy as np
 import pandas as pd
@@ -346,6 +347,14 @@ def _from_arrow_fast(data):
             "Arrow conversion requires pandas dtype handling"
         )
     result = cudf.DataFrame.from_arrow(data)
+    # Arrow clears generated names only for physical index fields.
+    # A RangeIndex described solely by metadata retains its name.
+    if metadata and (index := metadata.get("index_columns")):
+        field = index[0]
+        if isinstance(field, str) and re.match(
+            r"^__index_level_\d+__$", field
+        ):
+            result.index.name = None
     # pandas promotes plain Arrow integer columns containing nulls to float.
     for name, col in zip(data.column_names, data.columns, strict=True):
         if pa.types.is_integer(col.type) and col.null_count:

@@ -240,3 +240,11 @@ def test_from_arrow_zero_column_projection(offset, size):
     for exported in (result.to_arrow(), pa.table(result)):
         assert exported.shape == (size, 0)
         assert_eq(cudf.DataFrame.from_arrow(exported), result)
+
+
+def test_from_arrow_metadata_only_range_name():
+    frame = pd.DataFrame(
+        {"a": [1, 2]}, index=pd.RangeIndex(5, 9, 2, name="__index_level_0__")
+    )
+    table = pa.Table.from_pandas(frame)
+    assert_eq(cudf.DataFrame.from_arrow(table), frame)

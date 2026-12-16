@@ -3538,7 +3538,7 @@ class DatetimeIndex(Index):
                    '1970-01-01 00:00:00.000000002',
                    '1970-01-01 00:00:00.000000003',
                    '1970-01-01 00:00:00.000000004'],
-                  dtype='datetime64[ns]', name='a')
+                  dtype='datetime64[ns]', name='a'...)
     """
 
     timestamp_to_timedelta = {
@@ -4626,7 +4626,7 @@ class DatetimeIndex(Index):
         ...     "1999-12-31 18:40:30",
         ... ])
         >>> gIndex.ceil("min")
-        DatetimeIndex(['2020-05-31 08:06:00', '1999-12-31 18:41:00'], dtype='datetime64[us]')
+        DatetimeIndex(['2020-05-31 08:06:00', '1999-12-31 18:41:00'], dtype='datetime64[us]'...)
         """
         return type(self)._from_column(self._column.ceil(freq), name=self.name)
 
@@ -4657,7 +4657,7 @@ class DatetimeIndex(Index):
         ...     "1999-12-31 18:44:59",
         ... ])
         >>> gIndex.floor("min")
-        DatetimeIndex(['2020-05-31 08:59:00', '1999-12-31 18:44:00'], dtype='datetime64[us]')
+        DatetimeIndex(['2020-05-31 08:59:00', '1999-12-31 18:44:00'], dtype='datetime64[us]'...)
         """
         return type(self)._from_column(
             self._column.floor(freq), name=self.name
@@ -4693,11 +4693,11 @@ class DatetimeIndex(Index):
         >>> dt_idx
         DatetimeIndex(['2001-01-01 00:04:45', '2001-01-01 00:04:58',
                        '2001-01-01 00:05:04'],
-                      dtype='datetime64[ns]')
+                      dtype='datetime64[ns]'...)
         >>> dt_idx.round('h')
-        DatetimeIndex(['2001-01-01', '2001-01-01', '2001-01-01'], dtype='datetime64[ns]')
+        DatetimeIndex(['2001-01-01', '2001-01-01', '2001-01-01'], dtype='datetime64[ns]'...)
         >>> dt_idx.round('min')
-        DatetimeIndex(['2001-01-01 00:05:00', '2001-01-01 00:05:00', '2001-01-01 00:05:00'], dtype='datetime64[ns]')
+        DatetimeIndex(['2001-01-01 00:05:00', '2001-01-01 00:05:00', '2001-01-01 00:05:00'], dtype='datetime64[ns]'...)
         """
         return type(self)._from_column(
             self._column.round(freq), name=self.name
@@ -4785,7 +4785,7 @@ class DatetimeIndex(Index):
         DatetimeIndex(['2018-03-01 14:00:00+00:00',
                        '2018-03-02 14:00:00+00:00',
                        '2018-03-03 14:00:00+00:00'],
-                      dtype='datetime64[us, Europe/London]')
+                      dtype='datetime64[us, Europe/London]'...)
         """
         result_col = self._column.tz_convert(tz)
         return DatetimeIndex._from_column(result_col, name=self.name)

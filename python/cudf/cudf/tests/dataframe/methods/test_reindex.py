@@ -256,7 +256,8 @@ def test_reindex_preserves_nullable_column_level_dtypes(rows):
 
 
 @pytest.mark.parametrize("codes", [[[], []], [[1], [0]]])
-def test_multiindex_reindex_preserves_explicit_unused_levels(codes):
+@pytest.mark.parametrize("rows", [None, [0, 1], ["new"]])
+def test_multiindex_reindex_preserves_unused_levels(codes, rows):
     columns = pd.MultiIndex.from_tuples([("a", 1), ("b", 2)])
     frame = pd.DataFrame([[1, 2]], columns=columns)
     target = pd.MultiIndex(
@@ -264,10 +265,19 @@ def test_multiindex_reindex_preserves_explicit_unused_levels(codes):
         codes=codes,
         names=["key", "field"],
     )
-    expected = frame.reindex(columns=target).columns
-    actual = cudf.from_pandas(frame).reindex(columns=target).columns
+    if rows is None:
+        expected = frame.reindex(columns=target).columns
+        actual = cudf.from_pandas(frame).reindex(columns=target).columns
+    else:
+        source = cudf.from_pandas(frame.reindex(columns=target))
+        expected = target
+        actual = source.reindex(index=rows, copy=True).columns
     for a, e in zip(actual.levels, expected.levels, strict=True):
         pd.testing.assert_index_equal(a, e)
     assert [code.tolist() for code in actual.codes] == [
         code.tolist() for code in expected.codes
     ]
+    actual.names = ["changed", "field"]
+    assert target.names == ["key", "field"]
+    if rows is not None:
+        assert source.columns.names == ["key", "field"]

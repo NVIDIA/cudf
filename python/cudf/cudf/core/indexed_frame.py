@@ -36,6 +36,7 @@ from cudf.api.types import (
     is_scalar,
     is_string_dtype,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import copying
 from cudf.core.column import (
     CategoricalColumn,
@@ -2943,7 +2944,9 @@ class IndexedFrame(Frame):
             elif (ascending and idx.is_monotonic_increasing) or (
                 not ascending and idx.is_monotonic_decreasing
             ):
-                out = self.copy()
+                out = self.copy(deep=not PANDAS_GE_31)
+                if PANDAS_GE_31:
+                    out.attrs = copy.deepcopy(self.attrs)
             else:
                 inds = idx.argsort(
                     ascending=ascending, na_position=na_position
@@ -4166,6 +4169,8 @@ class IndexedFrame(Frame):
             level_names = self._data.level_names
             level_dtypes = self._data.level_dtypes
             multiindex = self._data.multiindex
+            if multiindex:
+                source_columns = self._data.to_pandas_index.copy()
             rangeindex = self._data.rangeindex
             label_dtype = self._data.label_dtype
         elif isinstance(column_names, (pd.Index, cudf.Index)):
@@ -4174,7 +4179,7 @@ class IndexedFrame(Frame):
                 if isinstance(column_names, cudf.MultiIndex):
                     source_columns = column_names.to_pandas()
                 else:
-                    source_columns = column_names
+                    source_columns = column_names.copy()
                 names = list(source_columns)
                 level_dtypes = tuple(
                     level.dtype for level in source_columns.levels

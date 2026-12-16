@@ -192,6 +192,16 @@ def test_rename_extension_columns_matches_pandas(dtype, mapper, inplace):
         result = actual
     pd.testing.assert_index_equal(expected.columns, result.columns, exact=True)
     assert_eq(expected, result)
+    assert result[result.columns[0]].iloc[0] == 1
+
+
+def test_rename_nullable_column_to_missing():
+    source = pd.DataFrame([[7]], columns=pd.Index([1.0], dtype="Float64"))
+    result = cudf.from_pandas(source).rename(columns={1.0: None})
+    pd.testing.assert_index_equal(
+        result.columns, source.rename(columns={1.0: None}).columns, exact=True
+    )
+    assert result[result.columns[0]].iloc[0] == 7
 
 
 def test_rename_calls_column_mapper_once_per_label():

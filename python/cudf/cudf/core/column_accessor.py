@@ -739,7 +739,8 @@ class ColumnAccessor(MutableMapping):
         )
 
     def _select_by_label_grouped(self, key: Hashable) -> Self:
-        result = self._grouped_data[key]
+        # Flat labels use the same NaN-aware lookup as scalar access.
+        result = self._grouped_data[key] if self.multiindex else self[key]
         if isinstance(result, column.ColumnBase):
             # self._grouped_data[key] = self._data[key] so skip validation
             return type(self)(

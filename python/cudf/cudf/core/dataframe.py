@@ -4316,6 +4316,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         return self._mimic_inplace(outdf, inplace=inplace)
 
     @_performance_tracking
+    @docutils.copy_docstring(IndexedFrame.duplicated)
+    def duplicated(
+        self, subset=None, keep: Literal["first", "last", False] = "first"
+    ) -> Series:
+        if PANDAS_GE_31 and self.empty:
+            return Series._from_column(
+                as_column(False, length=len(self)),
+                index=self.index,
+                attrs=self.attrs,
+            )
+        return super().duplicated(subset=subset, keep=keep)
+
+    @_performance_tracking
     def pop(self, item):
         """Return a column and drop it from the DataFrame."""
         popped = self[item]
@@ -4486,24 +4499,21 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             result.index = out_index
 
         if columns:
-            new_ca = result._data.rename_levels(mapper=columns, level=level)
-            if new_ca.multiindex:
-                new_ca._level_dtypes = None
-            elif PANDAS_GE_31:
-                # pandas 3.1 preserves a label array's dtype when the renamed
-                # values fit. Resolve this using only the CPU column metadata;
-                # the original mapper has already run, so do not call it again.
-                renamed_labels = iter(new_ca.names)
-                new_ca.label_dtype = (
-                    pd.DataFrame(columns=self._data.to_pandas_index)
-                    .rename(columns=lambda _: next(renamed_labels))
-                    .columns.dtype
+            if result._data.multiindex:
+                new_ca = result._data.rename_levels(
+                    mapper=columns, level=level
                 )
+                new_ca._level_dtypes = None
+                result._data = new_ca
             else:
-                new_ca.label_dtype = pd.Index(
-                    new_ca.names, tupleize_cols=False
-                ).dtype
-            result._data = new_ca
+                # Use the row axis of a zero-column frame to rename just
+                # the host labels. Assign the normalized labels as lookup
+                # keys too, including any missing values.
+                result.columns = (
+                    pd.DataFrame(index=self._data.to_pandas_index)
+                    .rename(index=columns, level=level)
+                    .index
+                )
 
         return result
 

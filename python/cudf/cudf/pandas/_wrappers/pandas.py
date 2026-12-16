@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import abc
-import ast
 import contextlib
 import copyreg
 import datetime
@@ -9,7 +8,6 @@ import functools
 import inspect
 import os
 import pickle
-import warnings
 
 import pandas as pd
 
@@ -21,7 +19,6 @@ import pyarrow.dataset as ds  # noqa: F401
 from pandas._libs.tslibs import offsets as liboffsets
 from pandas._testing import at, getitem, iat, iloc, loc, setitem
 from pandas.compat._optional import import_optional_dependency
-from pandas.core.computation.ops import LOCAL_TAG
 from pandas.io.excel._openpyxl import OpenpyxlWriter as pd_OpenpyxlWriter
 from pandas.io.excel._xlsxwriter import XlsxWriter as pd_XlsxWriter
 from pandas.tseries.holiday import (
@@ -44,7 +41,6 @@ import cudf
 from cudf.core._compat import PANDAS_GE_31
 
 from ... import testing as cudf_testing
-from ...options import _env_get_bool
 from ..annotation import nvtx
 from ..fast_slow_proxy import (
     _CUDF_PANDAS_NVTX_COLORS,
@@ -1683,66 +1679,8 @@ register_proxy_func(setitem)(setitem)
 register_proxy_func(getitem)(getitem)
 
 
-@functools.lru_cache(maxsize=128)
-def _simple_eval_names(expression):
-    try:
-        # Let pandas emit parser warnings once, when it evaluates the expression.
-        with warnings.catch_warnings(action="ignore", category=SyntaxWarning):
-            tree = ast.parse(expression, mode="eval")
-    except (SyntaxError, ValueError, RecursionError):
-        return None
-    names = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name):
-            # pandas strips its local tag before looking up a name.
-            if LOCAL_TAG in node.id:
-                return None
-            names.add(node.id)
-        elif not isinstance(
-            node,
-            (
-                ast.Expression,
-                ast.Constant,
-                ast.BinOp,
-                ast.UnaryOp,
-                ast.BoolOp,
-                ast.Compare,
-                ast.expr_context,
-                ast.operator,
-                ast.unaryop,
-                ast.boolop,
-                ast.cmpop,
-            ),
-        ):
-            # Keep full scope for syntax with calls, attributes, or subscripts.
-            return None
-    return tuple(sorted(names))
-
-
-def _get_eval_locals_and_globals(
-    level, local_dict=None, global_dict=None, *, names=None
-):
+def _get_eval_locals_and_globals(level, local_dict=None, global_dict=None):
     frame = _find_user_frame(level=level)
-    if names is not None and type(frame.f_globals) is dict:
-        locals_view = frame.f_locals
-        # Custom mappings can resolve names that the snapshot below omits.
-        if (
-            type(locals_view) is dict
-            or frame.f_code.co_flags & inspect.CO_OPTIMIZED
-        ):
-            globals_view = frame.f_globals
-            return (
-                {
-                    name: locals_view[name]
-                    for name in names
-                    if name in locals_view
-                },
-                {
-                    name: globals_view[name]
-                    for name in names
-                    if name in globals_view
-                },
-            )
     local_dict = dict(frame.f_locals) if local_dict is None else local_dict
     global_dict = dict(frame.f_globals) if global_dict is None else global_dict
     return local_dict, global_dict
@@ -1765,21 +1703,8 @@ def _eval(
     # Custom implementation of to pre-process globals and
     # locals before calling pd.eval.
     level = kwargs.get("level", 0)
-    # For simple expressions, avoid copying and unwrapping unrelated names.
-    names = None
-    if (
-        len(args) == 1
-        and type(args[0]) is str
-        and len(args[0]) <= 512
-        and local_dict is None
-        and global_dict is None
-        and not kwargs
-        and not _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False)
-        and not _env_get_bool("LOG_FAST_FALLBACK", False)
-    ):
-        names = _simple_eval_names(args[0])
     local_dict, global_dict = _get_eval_locals_and_globals(
-        level, local_dict, global_dict, names=names
+        level, local_dict, global_dict
     )
     return _eval_func(
         *args,

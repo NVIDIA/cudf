@@ -9,7 +9,9 @@ Vortex files and read selected columns on the GPU.
 ## Compare Parquet and Vortex reads on NDS-H data
 
 You need Linux and an NVIDIA GPU with a CUDA 13-compatible driver.
-Run this from the cuDF root:
+
+To compare Parquet and Vortex read times for the NDS-H `lineitem` table,
+run this command from the cuDF root:
 
 ```bash
 ./cpp/examples/vortex/run.sh --ndsh --compare

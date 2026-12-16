@@ -84,9 +84,12 @@ std::string to_lower_utf8(std::string_view input)
   }();
   auto const& ctype = std::use_facet<std::ctype<wchar_t>>(locale);
 
-  // UTF-8 <-> UTF-32 converter available in every locale
-  auto const& utf8 =
-    std::use_facet<std::codecvt<char32_t, char8_t, std::mbstate_t>>(std::locale::classic());
+  // UTF-8 <-> UTF-32 converter. Owned rather than looked up with std::use_facet: with gcc-toolset
+  // on RHEL 8 the facet comes from libstdc++_nonshared.a, and the classic locale built by the
+  // system libstdc++ doesn't register it, so the lookup throws std::bad_cast. The facet's
+  // destructor is protected, hence the subclass.
+  struct utf8_codecvt : std::codecvt<char32_t, char8_t, std::mbstate_t> {};
+  static utf8_codecvt const utf8;
 
   auto const* in_begin = reinterpret_cast<char8_t const*>(input.data());
   auto const* in_end   = in_begin + input.size();

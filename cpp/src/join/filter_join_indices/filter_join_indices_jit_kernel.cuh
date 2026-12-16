@@ -12,8 +12,7 @@
 #include <cudf/udf.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_uvector.hpp>
-
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <cstdint>
@@ -48,8 +47,8 @@ namespace detail {
  *
  * @return Pair of filtered left and right index vectors
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 filter_join_indices_jit(cudf::table_view const& left,
                         cudf::table_view const& right,
                         cudf::device_span<size_type const> left_indices,
@@ -68,8 +67,8 @@ filter_join_indices_jit(cudf::table_view const& left,
  *   device_span<size_type const>, device_span<size_type const>,
  *   ast::expression const&, join_kind, lto_fragments, cuda::stream_ref, memory_resources)
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 filter_join_indices_jit(cudf::table_view const& left,
                         cudf::table_view const& right,
                         cudf::device_span<size_type const> left_indices,

@@ -4,16 +4,23 @@
  */
 
 #include <cudf_test/base_fixture.hpp>
+#include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/default_stream.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/testing_main.hpp>
 #include <cudf_test/type_list_utilities.hpp>
 #include <cudf_test/type_lists.hpp>
 
+#include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/concepts.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/std/type_traits>
 
@@ -474,6 +481,153 @@ TYPED_TEST(IsSortedTest, NullOrderArgsTooMany)
   std::vector<cudf::null_order> null_precedence{cudf::null_order::BEFORE, cudf::null_order::BEFORE};
 
   EXPECT_THROW(cudf::is_sorted(in, order, null_precedence), cudf::logic_error);
+}
+
+struct IsSortedNestedTest : public cudf::test::BaseFixture {};
+
+TEST_F(IsSortedNestedTest, ListOfStructsExplicitMemoryResources)
+{
+  auto values  = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2, 1, 3};
+  auto offsets = cudf::test::fixed_width_column_wrapper<cudf::size_type>{0, 2, 4};
+  auto structs = cudf::test::structs_column_wrapper{{values}};
+  auto const lists =
+    cudf::make_lists_column(2,
+                            offsets.release(),
+                            structs.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  auto const input = cudf::table_view{{lists->view()}};
+  auto harness     = cudf::test::memory_resource_test_harness{};
+  cudf::test::expect_api_uses_memory_resources(
+    harness,
+    [&](cudf::memory_resources mr) {
+      return cudf::is_sorted(input, {}, {}, cudf::test::get_default_stream(), mr);
+    },
+    [](auto) { return 0; },
+    [](auto result) { EXPECT_TRUE(result); },
+    {cudf::test::output_allocation_expectation::EXACT,
+     cudf::test::temporary_allocation_expectation::SOME});
+}
+
+TEST_F(IsSortedNestedTest, EqualAdjacentRows)
+{
+  // https://github.com/NVIDIA/cudf/issues/25964
+  using int32s  = cudf::test::fixed_width_column_wrapper<int32_t>;
+  using lcw     = cudf::test::lists_column_wrapper<int32_t>;
+  auto const AS = std::vector<cudf::order>{cudf::order::ASCENDING};
+  auto const DS = std::vector<cudf::order>{cudf::order::DESCENDING};
+  auto const NB = std::vector<cudf::null_order>{cudf::null_order::BEFORE};
+
+  {
+    auto child   = int32s{1, 1, 2};
+    auto structs = cudf::test::structs_column_wrapper{{child}};
+    EXPECT_TRUE(cudf::is_sorted(cudf::table_view{{structs}}, AS, NB));
+  }
+  {
+    auto child   = int32s{2, 1, 1};
+    auto structs = cudf::test::structs_column_wrapper{{child}};
+    EXPECT_TRUE(cudf::is_sorted(cudf::table_view{{structs}}, DS, NB));
+    EXPECT_FALSE(cudf::is_sorted(cudf::table_view{{structs}}, AS, NB));
+  }
+  {
+    // [null, null, {1}]
+    auto child   = int32s{0, 0, 1};
+    auto structs = cudf::test::structs_column_wrapper{{child}, {false, false, true}};
+    EXPECT_TRUE(cudf::is_sorted(cudf::table_view{{structs}}, AS, NB));
+  }
+  {
+    auto lists = lcw{{1}, {1}, {2}};
+    EXPECT_TRUE(cudf::is_sorted(cudf::table_view{{lists}}, AS, NB));
+  }
+  {
+    auto lists = lcw{{2}, {1}, {1}};
+    EXPECT_TRUE(cudf::is_sorted(cudf::table_view{{lists}}, DS, NB));
+    EXPECT_FALSE(cudf::is_sorted(cudf::table_view{{lists}}, AS, NB));
+  }
+  {
+    // tie across the whole row with one nested column
+    auto col0     = int32s{1, 1, 2};
+    auto child    = int32s{3, 3, 1};
+    auto structs  = cudf::test::structs_column_wrapper{{child}};
+    auto const in = cudf::table_view{{col0, structs}};
+    EXPECT_TRUE(cudf::is_sorted(in, {cudf::order::ASCENDING, cudf::order::ASCENDING}, {}));
+  }
+  {
+    // output of sort with duplicates must pass is_sorted
+    auto lists        = lcw{{2}, {1}, {2}, {1}, {}};
+    auto const in     = cudf::table_view{{lists}};
+    auto const sorted = cudf::sort(in, AS, NB);
+    EXPECT_TRUE(cudf::is_sorted(sorted->view(), AS, NB));
+  }
+}
+
+TEST_F(IsSortedNestedTest, SlicedListsOfStructsWithNulls)
+{
+  // https://github.com/NVIDIA/cudf/issues/25965
+  using int32s              = cudf::test::fixed_width_column_wrapper<int32_t>;
+  auto const AS             = std::vector<cudf::order>{cudf::order::ASCENDING};
+  auto const NB             = std::vector<cudf::null_order>{cudf::null_order::BEFORE};
+  auto const expected_order = cudf::test::fixed_width_column_wrapper<cudf::size_type>{0, 1};
+
+  // [ [{1}], null, [{0}] ]
+  auto const make_lists_of_structs = [] {
+    auto child                   = int32s{1, 0};
+    auto structs                 = cudf::test::structs_column_wrapper{{child}};
+    auto valids                  = std::vector<bool>{true, false, true};
+    auto [null_mask, null_count] = cudf::test::detail::make_null_mask(valids.begin(), valids.end());
+    return cudf::make_lists_column(
+      3, int32s{0, 1, 1, 2}.release(), structs.release(), null_count, std::move(null_mask));
+  };
+  {
+    auto const full  = make_lists_of_structs();
+    auto const view  = cudf::slice(full->view(), {1, 3}).front();  // [null, [{0}]]
+    auto const input = cudf::table_view{{view}};
+    EXPECT_TRUE(cudf::is_sorted(input, AS, NB));
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::sorted_order(input, AS, NB), expected_order);
+  }
+  {
+    // [ [[{1}]], null, [[{0}]] ]
+    auto valids                  = std::vector<bool>{true, false, true};
+    auto [null_mask, null_count] = cudf::test::detail::make_null_mask(valids.begin(), valids.end());
+    auto inner                   = [] {
+      auto child   = int32s{1, 0};
+      auto structs = cudf::test::structs_column_wrapper{{child}};
+      return cudf::make_lists_column(2,
+                                     int32s{0, 1, 2}.release(),
+                                     structs.release(),
+                                     0,
+                                     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+    }();
+    auto const full = cudf::make_lists_column(
+      3, int32s{0, 1, 1, 2}.release(), std::move(inner), null_count, std::move(null_mask));
+    auto const view  = cudf::slice(full->view(), {1, 3}).front();  // [null, [[{0}]]]
+    auto const input = cudf::table_view{{view}};
+    EXPECT_TRUE(cudf::is_sorted(input, AS, NB));
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::sorted_order(input, AS, NB), expected_order);
+  }
+}
+
+TEST_F(IsSortedNestedTest, EmptySliceOfListsOfStructs)
+{
+  // https://github.com/NVIDIA/cudf/issues/25966
+  using int32s  = cudf::test::fixed_width_column_wrapper<int32_t>;
+  auto const AS = std::vector<cudf::order>{cudf::order::ASCENDING};
+  auto const NB = std::vector<cudf::null_order>{cudf::null_order::BEFORE};
+
+  // [ [], [null] ]
+  auto child   = int32s{{0}, {false}};
+  auto structs = cudf::test::structs_column_wrapper{{child}, {false}};
+  auto const full =
+    cudf::make_lists_column(2,
+                            int32s{0, 0, 1}.release(),
+                            structs.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  auto const view  = cudf::slice(full->view(), {0, 1}).front();  // [ [] ]
+  auto const input = cudf::table_view{{view}};
+  EXPECT_TRUE(cudf::is_sorted(input, AS, NB));
+  auto const expected_order = cudf::test::fixed_width_column_wrapper<cudf::size_type>{0};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::sorted_order(input, AS, NB), expected_order);
 }
 
 template <typename T>

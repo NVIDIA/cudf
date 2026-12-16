@@ -7,8 +7,11 @@
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/type_lists.hpp>
 
+#include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/search.hpp>
@@ -195,6 +198,28 @@ TYPED_TEST(TypedListsContainsTestScalarNeedle, SlicedInputHavingNulls)
   EXPECT_TRUE(cudf::contains(haystack, needle1));
   EXPECT_FALSE(cudf::contains(haystack, needle2));
   EXPECT_FALSE(cudf::contains(haystack, needle3));
+}
+
+struct ListsContainsTestScalarNeedle : public cudf::test::BaseFixture {};
+
+TEST_F(ListsContainsTestScalarNeedle, ExplicitMemoryResources)
+{
+  using lists_col     = cudf::test::lists_column_wrapper<int32_t>;
+  auto const haystack = lists_col{{{1, 2}, {} /*NULL*/, {3}}, null_at(1)};
+  auto const needle   = [] {
+    auto child = int32s_col{3};
+    return cudf::list_scalar(child);
+  }();
+  auto harness = cudf::test::memory_resource_test_harness{};
+  cudf::test::expect_api_uses_memory_resources(
+    harness,
+    [&](cudf::memory_resources mr) {
+      return cudf::contains(haystack, needle, cudf::test::get_default_stream(), mr);
+    },
+    [](auto) { return 0; },
+    [](auto result) { EXPECT_EQ(result, true); },
+    {cudf::test::output_allocation_expectation::EXACT,
+     cudf::test::temporary_allocation_expectation::SOME});
 }
 
 template <typename T>
@@ -698,6 +723,59 @@ TEST_F(ListBinarySearch, CrazyListTest)
 
   auto const expected_lower_bound = int32s_col{2, 0, 5, 0, 5};
   auto const expected_upper_bound = int32s_col{2, 1, 5, 1, 5};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_lower_bound, *result_lower_bound, verbosity);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_upper_bound, *result_upper_bound, verbosity);
+}
+
+TEST_F(ListBinarySearch, SlicedStructsOfListsOfStructsWithoutRows)
+{
+  // NULL, [ {1} ], [ {2} ] as the child of a structs column.
+  auto const haystack = [] {
+    auto data                    = int32s_col{1, 2};
+    auto const validity          = null_at(0);
+    auto [null_mask, null_count] = cudf::test::detail::make_null_mask(validity, validity + 3);
+    std::vector<std::unique_ptr<cudf::column>> children;
+    children.emplace_back(cudf::make_lists_column(3,
+                                                  int32s_col{0, 0, 1, 2}.release(),
+                                                  structs_col{{data}}.release(),
+                                                  null_count,
+                                                  std::move(null_mask)));
+    return cudf::make_structs_column(
+      3, std::move(children), 0, cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  }();
+  // The needles have no rows but a non-zero offset.
+  auto const needles = cudf::slice(*haystack, {1, 1})[0];
+
+  auto const [result_lower_bound, result_upper_bound] = search_bounds(
+    cudf::table_view{{*haystack}}, cudf::table_view{{needles}}, {cudf::order::ASCENDING});
+  auto const expected = int32s_col{};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *result_lower_bound, verbosity);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *result_upper_bound, verbosity);
+}
+
+TEST_F(ListBinarySearch, SlicedStructsOfListsOfStructsWithNulls)
+{
+  // NULL, [ {1} ], [ {2} ] as the child of a structs column.
+  auto const haystack = [] {
+    auto data                    = int32s_col{1, 2};
+    auto const validity          = null_at(0);
+    auto [null_mask, null_count] = cudf::test::detail::make_null_mask(validity, validity + 3);
+    std::vector<std::unique_ptr<cudf::column>> children;
+    children.emplace_back(cudf::make_lists_column(3,
+                                                  int32s_col{0, 0, 1, 2}.release(),
+                                                  structs_col{{data}}.release(),
+                                                  null_count,
+                                                  std::move(null_mask)));
+    return cudf::make_structs_column(
+      3, std::move(children), 0, cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  }();
+  // The needles are the last two rows of the haystack.
+  auto const needles = cudf::slice(*haystack, {1, 3})[0];
+
+  auto const [result_lower_bound, result_upper_bound] = search_bounds(
+    cudf::table_view{{*haystack}}, cudf::table_view{{needles}}, {cudf::order::ASCENDING});
+  auto const expected_lower_bound = int32s_col{1, 2};
+  auto const expected_upper_bound = int32s_col{2, 3};
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_lower_bound, *result_lower_bound, verbosity);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_upper_bound, *result_upper_bound, verbosity);
 }

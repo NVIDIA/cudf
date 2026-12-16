@@ -24,6 +24,11 @@ NUM_SHARDS=${3:-}
 SHARD_ARGS=()
 if [[ -n "${NUM_SHARDS}" ]]; then
     SHARD_ARGS=(--shard-id "${SHARD_ID}" --num-shards "${NUM_SHARDS}")
+    if [[ ${PANDAS_TESTS_BRANCH} == pr ]]; then
+        # Keep the timings path out of pytest's rootdir discovery.
+        shard_timings=$(realpath "$(dirname "$0")/shard-file-timings.json")
+        SHARD_ARGS+=("--shard-file-timings=${shard_timings}")
+    fi
 fi
 RAPIDS_FULL_VERSION=$(<./VERSION)
 rapids-logger "Running Pandas tests using $PANDAS_TESTS_BRANCH branch and rapids-version $RAPIDS_FULL_VERSION"
@@ -52,6 +57,11 @@ mkdir -p "${RAPIDS_TESTS_DIR}"
 test_timeout=90m
 if [[ ${RAPIDS_BUILD_TYPE:-} == pull-request && -n ${NUM_SHARDS} ]]; then
     test_timeout=30m
+fi
+
+if [[ ${PANDAS_TESTS_BRANCH} == pr ]]; then
+    # Nightly tests exercise the default allocator for larger-than-memory workloads.
+    export CUDF_PANDAS_RMM_MODE=async
 fi
 
 timeout "${test_timeout}" bash python/cudf/cudf/pandas/scripts/run-pandas-tests.sh \

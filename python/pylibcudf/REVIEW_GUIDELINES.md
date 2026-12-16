@@ -1,10 +1,8 @@
 # pylibcudf Review Guidelines
 
-These guidelines apply only to `python/pylibcudf`. They complement
-`python/REVIEW_GUIDELINES.md` as library specific guidelines.
+These guidelines apply only to `python/pylibcudf`.
 
-Use the severity labels from `python/REVIEW_GUIDELINES.md` when you comment.
-Code examples are simplified mock code. Always report violations in this guide.
+Code examples are simplified mock code.
 
 ## Object Lifetime and Ownership
 
@@ -107,7 +105,17 @@ Use the `patch_cupy_stream` fixture instead of bare `cp.asarray(...)`.
 ### Run long-running libcudf calls inside `with nogil:`
 
 Run long-running libcudf calls inside `with nogil:`, after all Python object
-conversion and validation is complete.
+conversion and validation is complete. Holding the GIL during the call blocks
+all Python threads.
+
+```cython
+# Bad
+result = cpp_function(args)
+
+# Good
+with nogil:
+    result = cpp_function(args)
+```
 
 ### Keep Python locks out of `with nogil:`
 

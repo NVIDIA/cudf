@@ -508,7 +508,7 @@ std::pair<std::unique_ptr<column>, std::vector<column_name_info>> device_json_co
       // Since some rows in child column may need to be nullified due to mixed types, we cannot
       // skip the purge_nonempty_nulls call.
       if (auto const output_cv = ret_col->view();
-          cudf::detail::has_nonempty_nulls(output_cv, stream)) {
+          cudf::detail::has_nonempty_nulls(output_cv, stream, mr.as_temporary())) {
         ret_col = cudf::detail::purge_nonempty_nulls(output_cv, stream, mr);
       }
       return {std::move(ret_col), std::move(column_names)};
@@ -742,10 +742,8 @@ table_with_metadata device_parse_nested_json_impl(
     mismatched_rows_out->clear();
     mismatched_rows_out->reserve(root_column.rows_with_schema_mismatch.size());
     for (auto const& column : out_column_names) {
-      auto row_it =
-        std::find_if(root_column.rows_with_schema_mismatch.begin(),
-                     root_column.rows_with_schema_mismatch.end(),
-                     [&column](auto const& rows) { return rows.column_name == column.name; });
+      auto row_it = std::ranges::find(
+        root_column.rows_with_schema_mismatch, column.name, &schema_mismatch_rows::column_name);
       if (row_it != root_column.rows_with_schema_mismatch.end()) {
         mismatched_rows_out->push_back(std::move(*row_it));
       }

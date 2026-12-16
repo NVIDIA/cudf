@@ -60,11 +60,10 @@ struct get_element_functor {
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr)
   {
-    auto device_col = column_device_view::create(input, stream);
+    auto device_col = column_device_view::create(input, stream, mr.as_temporary());
 
-    auto const temp_mr = cudf::get_current_device_resource_ref();
-    cudf::detail::device_scalar<string_view> temp_data(stream, temp_mr);
-    cudf::detail::device_scalar<bool> temp_valid(stream, temp_mr);
+    cudf::detail::device_scalar<string_view> temp_data(stream, mr.get_temporary_mr());
+    cudf::detail::device_scalar<bool> temp_valid(stream, mr.get_temporary_mr());
 
     device_single_thread(
       [buffer   = temp_data.data(),
@@ -88,10 +87,9 @@ struct get_element_functor {
   {
     auto dict_view    = dictionary_column_view(input);
     auto indices_iter = detail::indexalator_factory::make_input_iterator(dict_view.indices());
-    numeric_scalar<size_type> key_index_scalar{
-      index, true, stream, cudf::get_current_device_resource_ref()};
+    numeric_scalar<size_type> key_index_scalar{index, true, stream, mr.as_temporary()};
     auto d_key_index = get_scalar_device_view(key_index_scalar);
-    auto d_col       = column_device_view::create(input, stream);
+    auto d_col       = column_device_view::create(input, stream, mr.as_temporary());
 
     // retrieve the indices value at index
     device_single_thread(

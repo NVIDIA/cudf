@@ -1927,8 +1927,8 @@ class lists_column_wrapper : public detail::column_wrapper {
     int32_t const expected_depth   = hierarchy_and_depth.second;
 
     // preprocess columns so that every column_view in 'cols' is an equivalent hierarchy
-    auto [cols, stubs] = preprocess_columns(
-      elements, expected_hierarchy, expected_depth, stream, mr.get_temporary_mr());
+    auto [cols, stubs] =
+      preprocess_columns(elements, expected_hierarchy, expected_depth, stream, mr.as_temporary());
 
     // generate offsets
     size_type count = 0;
@@ -2045,14 +2045,14 @@ class lists_column_wrapper : public detail::column_wrapper {
    * @param col Input column to be normalized
    * @param expected_hierarchy Input column which represents the expected hierarchy
    * @param stream CUDA stream used for device memory operations
-   * @param temp_mr Device memory resource used for temporary normalized copies
+   * @param temp_mr Memory resources used for temporary normalized copies
    *
    * @return A new column representing a normalized copy of col
    */
   std::unique_ptr<column> normalize_column(column_view const& col,
                                            column_view const& expected_hierarchy,
                                            cuda::stream_ref stream,
-                                           rmm::device_async_resource_ref temp_mr)
+                                           cudf::memory_resources temp_mr)
   {
     // if are at the bottom of the short column, it must be empty
     if (col.type().id() != type_id::LIST) {
@@ -2079,7 +2079,7 @@ class lists_column_wrapper : public detail::column_wrapper {
     column_view& expected_hierarchy,
     int expected_depth,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref temp_mr)
+    cudf::memory_resources temp_mr)
   {
     std::vector<std::unique_ptr<column>> stubs;
     std::vector<column_view> cols;
@@ -2087,11 +2087,8 @@ class lists_column_wrapper : public detail::column_wrapper {
     // preprocess the incoming lists.
     // - unwrap any "root" lists
     // - handle incomplete hierarchies
-    std::transform(
-      elements.begin(),
-      elements.end(),
-      std::back_inserter(cols),
-      [&](lists_column_wrapper const& l) -> column_view {
+    std::ranges::transform(
+      elements, std::back_inserter(cols), [&](lists_column_wrapper const& l) -> column_view {
         // depth mismatch.  attempt to normalize the short column.
         // this function will also catch if this is a legitimately broken
         // set of input
@@ -2223,13 +2220,10 @@ class structs_column_wrapper : public detail::column_wrapper {
   {
     std::vector<std::unique_ptr<cudf::column>> child_columns;
     child_columns.reserve(child_column_wrappers.size());
-    std::transform(child_column_wrappers.begin(),
-                   child_column_wrappers.end(),
-                   std::back_inserter(child_columns),
-                   [&](auto const& column_wrapper) {
-                     return std::make_unique<cudf::column>(
-                       column_wrapper.get(), stream, mr.get_output_mr());
-                   });
+    std::ranges::transform(
+      child_column_wrappers, std::back_inserter(child_columns), [&](auto const& column_wrapper) {
+        return std::make_unique<cudf::column>(column_wrapper.get(), stream, mr.get_output_mr());
+      });
     init(std::move(child_columns), validity, stream, mr);
   }
 
@@ -2265,13 +2259,10 @@ class structs_column_wrapper : public detail::column_wrapper {
   {
     std::vector<std::unique_ptr<cudf::column>> child_columns;
     child_columns.reserve(child_column_wrappers.size());
-    std::transform(child_column_wrappers.begin(),
-                   child_column_wrappers.end(),
-                   std::back_inserter(child_columns),
-                   [&](auto const& column_wrapper) {
-                     return std::make_unique<cudf::column>(
-                       column_wrapper.get(), stream, mr.get_output_mr());
-                   });
+    std::ranges::transform(
+      child_column_wrappers, std::back_inserter(child_columns), [&](auto const& column_wrapper) {
+        return std::make_unique<cudf::column>(column_wrapper.get(), stream, mr.get_output_mr());
+      });
     init(std::move(child_columns), validity_iter, stream, mr);
   }
 
@@ -2283,10 +2274,10 @@ class structs_column_wrapper : public detail::column_wrapper {
   {
     size_type num_rows = child_columns.empty() ? 0 : child_columns[0]->size();
 
-    CUDF_EXPECTS(std::all_of(child_columns.begin(),
-                             child_columns.end(),
-                             [&](auto const& p_column) { return p_column->size() == num_rows; }),
-                 "All struct member columns must have the same row count.");
+    CUDF_EXPECTS(
+      std::ranges::all_of(child_columns,
+                          [&](auto const& p_column) { return p_column->size() == num_rows; }),
+      "All struct member columns must have the same row count.");
 
     CUDF_EXPECTS(validity.size() <= 0 || static_cast<size_type>(validity.size()) == num_rows,
                  "Validity buffer must have as many elements as rows in the struct column.");
@@ -2315,10 +2306,10 @@ class structs_column_wrapper : public detail::column_wrapper {
   {
     size_type const num_rows = child_columns.empty() ? 0 : child_columns[0]->size();
 
-    CUDF_EXPECTS(std::all_of(child_columns.begin(),
-                             child_columns.end(),
-                             [&](auto const& p_column) { return p_column->size() == num_rows; }),
-                 "All struct member columns must have the same row count.");
+    CUDF_EXPECTS(
+      std::ranges::all_of(child_columns,
+                          [&](auto const& p_column) { return p_column->size() == num_rows; }),
+      "All struct member columns must have the same row count.");
 
     std::vector<bool> validity(num_rows);
     std::copy(validity_iterator, validity_iterator + num_rows, validity.begin());

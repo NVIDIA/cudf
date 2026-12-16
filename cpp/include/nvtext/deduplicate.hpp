@@ -9,8 +9,7 @@
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
-
+#include <cuda/buffer>
 #include <cuda/stream>
 
 //! NVText APIs
@@ -35,10 +34,10 @@ namespace CUDF_EXPORT nvtext {
  * @param input Strings column to build suffix array for
  * @param min_width Minimum number of bytes that must match to identify a duplicate
  * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Memory resources used for temporary allocations and the returned column
- * @return Sorted suffix array and corresponding sizes
+ * @param mr Memory resources used for temporary allocations and the returned buffer
+ * @return Device buffer of suffix offsets in sorted order
  */
-std::unique_ptr<rmm::device_uvector<cudf::size_type>> build_suffix_array(
+std::unique_ptr<cuda::device_buffer<cudf::size_type>> build_suffix_array(
   cudf::strings_column_view const& input,
   cudf::size_type min_width,
   cuda::stream_ref stream   = cudf::get_default_stream(),

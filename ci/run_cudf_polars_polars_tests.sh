@@ -172,7 +172,6 @@ if [[ "${ENGINE}" == "both" || "${ENGINE}" == "in-memory" ]]; then
 fi
 
 # TODO(ResourceWarning): https://github.com/NVIDIA/cudf/issues/22181
-# Fail fast (-x) rather than trying to continue because failed tests pollute the state
 if [[ "${ENGINE}" == "both" || "${ENGINE}" == "spmd" ]]; then
     configure_fallback_report spmd
     echo "Run polars tests with injected SPMD GPU engine, ${BLOCKSIZE} blocksize"
@@ -182,7 +181,6 @@ if [[ "${ENGINE}" == "both" || "${ENGINE}" == "spmd" ]]; then
        python -m pytest \
            --import-mode=importlib \
            --cache-clear \
-           -x \
            -m "${PYTEST_MARK_EXPR}" \
            -p cudf_polars.testing.inject_gpu_engine \
            -W ignore::ResourceWarning \

@@ -46,7 +46,6 @@ dependencies:
 - libnvcomp-dev==6.1.0.15
 - libnvjitlink-dev
 - librapidsmpf==27.2.*,>=0.0.0a0
-- librdkafka<2.15.0a0
 - librmm==27.2.*,>=0.0.0a0
 - libucxx==0.54.*,>=0.0.0a0
 - make
@@ -68,7 +67,7 @@ dependencies:
 - openpyxl
 - packaging
 - pandas>=3.0.0,<3.1.0
-- polars>=2.0,<2.2
+- polars>=2.0,<2.3
 - pre-commit
 - psutil
 - pyarrow>=19.0.0
@@ -80,7 +79,6 @@ dependencies:
 - pytest-rerunfailures!=16.0.0
 - pytest-xdist
 - pytest<9.1.0
-- python-confluent-kafka
 - python-xxhash
 - python>=3.12
 - pytorch>=2.4.0
@@ -96,11 +94,11 @@ dependencies:
 - scikit-build-core>=0.11.0
 - scipy
 - sphinx-copybutton
+- sphinx-llm>=1.2.0
 - sphinx-remove-toctrees
 - sphinx>=8.1.0
 - sphinxcontrib-mermaid
 - sqlalchemy>=2.0.18
-- streamz
 - sysroot_linux-aarch64==2.28
 - ucxx==0.54.*,>=0.0.0a0
 - zlib>=1.2.13

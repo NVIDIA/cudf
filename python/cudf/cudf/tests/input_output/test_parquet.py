@@ -4359,6 +4359,41 @@ def test_parquet_range_step_overflow(tmp_path, low_memory):
     assert_eq(result, pd.DataFrame({"v": [1]}, index=[2**62]))
 
 
+@pytest.mark.parametrize("names", [("row", "row"), ("left", "right")])
+def test_parquet_range_empty_hive_partitions(tmp_path, names):
+    paths = [tmp_path / "p=a" / "0.parquet", tmp_path / "p=b" / "1.parquet"]
+    for path, name in zip(paths, names, strict=True):
+        path.parent.mkdir()
+        pd.DataFrame({"v": [1]}, index=pd.RangeIndex(1, name=name)).to_parquet(
+            path
+        )
+    result = cudf.read_parquet(paths, row_groups=[[], []])
+    assert result.empty
+    assert isinstance(result.index, cudf.RangeIndex)
+    assert result.index.name == (names[0] if names[0] == names[1] else None)
+
+
+@pytest.mark.parametrize("index", [None, True])
+def test_parquet_range_hive_fragment_metadata(tmp_path, index):
+    frame = cudf.DataFrame(
+        {"p": ["a", "b", "a", "b"], "v": [1, 2, 3, 4]},
+        index=cudf.RangeIndex(10, 14, name="row"),
+    )
+    frame.to_parquet(str(tmp_path), partition_cols=["p"], index=index)
+    paths = list(tmp_path.glob("p=*/*.parquet"))
+    assert len(paths) == 2
+    for path in paths:
+        part = pd.read_parquet(path)
+        if index:
+            assert part.index.name == "row"
+            assert part.index.tolist() == (part["v"] + 9).tolist()
+        else:
+            assert not pq.read_schema(path).pandas_metadata["index_columns"]
+            pd.testing.assert_index_equal(part.index, pd.RangeIndex(2))
+    if index is None:
+        assert_eq(cudf.read_parquet(tmp_path).index, pd.RangeIndex(4))
+
+
 def test_parquet_range_mixed_hive_partitions(tmp_path):
     first, last = tmp_path / "p=a", tmp_path / "p=b"
     first.mkdir()

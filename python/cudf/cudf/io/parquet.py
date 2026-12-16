@@ -1418,11 +1418,13 @@ def _parquet_to_frame(
         # Apply the same int64 step checks across partitions as across files.
         result = concat(dfs, ignore_index=True)
         parts = [idx._range for idx in indexes if len(idx)]
-        if parts:
-            names = {idx.name for idx in indexes}
-            result.index = _join_parquet_ranges(
-                parts, names.pop() if len(names) == 1 else None
-            )
+        names = {idx.name for idx in indexes}
+        name = names.pop() if len(names) == 1 else None
+        result.index = (
+            _join_parquet_ranges(parts, name)
+            if parts
+            else RangeIndex(0, name=name)
+        )
         return result
     return concat(dfs, ignore_index=not _compatible_partition_indexes(indexes))
 

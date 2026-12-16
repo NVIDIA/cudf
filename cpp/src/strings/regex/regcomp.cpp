@@ -15,6 +15,7 @@
 #include <cctype>
 #include <clocale>
 #include <cwctype>
+#include <limits>
 #include <numeric>
 #include <ranges>
 #include <stack>
@@ -74,9 +75,8 @@ std::array<char, 33> const escapable_chars{
 std::vector<char32_t> string_to_char32_vector(std::string_view pattern)
 {
   auto size             = static_cast<size_type>(pattern.size());
-  size_type const count = std::count_if(pattern.cbegin(), pattern.cend(), [](char ch) {
-    return is_begin_utf8_char(static_cast<uint8_t>(ch));
-  });
+  size_type const count = std::ranges::count_if(
+    pattern, [](char ch) { return is_begin_utf8_char(static_cast<uint8_t>(ch)); });
   std::vector<char32_t> result(count + 1);
   char32_t* output_ptr  = result.data();
   char const* input_ptr = pattern.data();
@@ -459,8 +459,8 @@ class regex_parser {
       }
     }
     // remove any duplicates
-    auto const duplicates = std::ranges::unique(std::views::reverse(ranges),
-                                                [](auto l, auto r) { return l.first == r.first; });
+    auto const duplicates =
+      std::ranges::unique(std::views::reverse(ranges), {}, &reclass_range::first);
     ranges.erase(ranges.begin(), ranges.begin() + std::ranges::distance(duplicates));
 
     _cclass_id = _prog.add_class(reclass{builtins, std::move(ranges)});
@@ -1204,6 +1204,12 @@ reprog reprog::create_from(std::string_view pattern,
   reprog rtn(flags);
   auto pattern32 = string_to_char32_vector(pattern);
   regex_compiler const compiler(pattern32.data(), flags, capture, rtn);
+  // The device executor (relist in regex.inl) stores instruction ids and
+  // active-state counts as int16_t to minimize per-thread working memory.
+  CUDF_EXPECTS(rtn.insts_count() <= std::numeric_limits<int16_t>::max(),
+               "regex pattern compiles to too many instructions (" +
+                 std::to_string(rtn.insts_count()) + "); maximum supported is " +
+                 std::to_string(std::numeric_limits<int16_t>::max()));
   // for debugging, it can be helpful to call rtn.print() here to dump
   // out the instructions that have been created from the given pattern
   return rtn;

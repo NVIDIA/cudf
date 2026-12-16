@@ -776,11 +776,9 @@ bool node::is_equivalent(node const& other) const
   }
   return hash_ == other.hash_ && op_ == other.op_ && target_scale_ == other.target_scale_ &&
          error_policy_ == other.error_policy_ && reference_ == other.reference_ &&
-         args_.size() == other.args_.size() &&
-         std::equal(
-           args_.begin(), args_.end(), other.args_.begin(), [](auto const& lhs, auto const& rhs) {
-             return lhs->is_equivalent(*rhs);
-           });
+         std::ranges::equal(args_, other.args_, [](auto const& lhs, auto const& rhs) {
+           return lhs->is_equivalent(*rhs);
+         });
 }
 
 std::string_view node::get_id() const { return id_; }
@@ -804,7 +802,7 @@ bool node::is_null_aware() const
   // nullable form of the generated code.
   if (op_ == opcode::UDF_CALL) {
     return udf_->is_null_aware == null_aware::YES || error_policy_ == cudf::error_policy::NULLIFY ||
-           std::ranges::any_of(args_, [](auto& a) { return a->is_null_aware(); });
+           std::ranges::any_of(args_, &node::is_null_aware);
   }
 
   // to emit nulls for always-nullable operators, we  need to mark them as null-aware
@@ -819,7 +817,7 @@ bool node::is_null_aware() const
                "have at least one argument.",
                std::runtime_error);
 
-  return std::ranges::any_of(args_, [](auto& a) { return a->is_null_aware(); });
+  return std::ranges::any_of(args_, &node::is_null_aware);
 }
 
 bool node::is_always_valid() const
@@ -831,7 +829,7 @@ bool node::is_always_valid() const
     if (udf_->is_null_aware == null_aware::YES || error_policy_ == cudf::error_policy::NULLIFY) {
       return false;
     }
-    return std::ranges::all_of(args_, [](auto& a) { return a->is_always_valid(); });
+    return std::ranges::all_of(args_, &node::is_always_valid);
   }
 
   auto null_policy = get_op_info(op_, error_policy_).null_policy;
@@ -852,7 +850,7 @@ bool node::is_always_valid() const
                "have at least one argument.",
                std::runtime_error);
 
-  return std::ranges::all_of(args_, [](auto& a) { return a->is_always_valid(); });
+  return std::ranges::all_of(args_, &node::is_always_valid);
 }
 
 std::string to_cuda_type(cudf::data_type type, bool nullable)
@@ -1172,8 +1170,7 @@ std::tuple<std::string, null_aware, std::vector<output_nullability>> ast_convert
     return std::visit([](auto& c) { return is_nullable(c); }, in);
   });
 
-  bool is_null_aware =
-    std::ranges::any_of(output_irs_, [](auto& ir) { return ir->is_null_aware(); });
+  bool is_null_aware = std::ranges::any_of(output_irs_, &node::is_null_aware);
 
   std::vector<output_nullability> null_policies;
   std::ranges::transform(output_irs_, std::back_inserter(null_policies), [&](auto& ir) {

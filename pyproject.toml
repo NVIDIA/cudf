@@ -10,7 +10,6 @@ mypy_path = "python/cudf_polars/quent/bridge:python/cudf_streaming"
 exclude = [
     "cudf/_lib/",
     "cudf/cudf/tests/",
-    "custreamz/custreamz/tests/",
     "dask_cudf/dask_cudf/tests/",
  ]
 

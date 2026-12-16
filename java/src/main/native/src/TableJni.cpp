@@ -50,7 +50,8 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/resource_ref.hpp>
+#include <cuda/buffer>
+#include <cuda/memory_resource>
 
 #include <arrow/api.h>
 #include <arrow/c/bridge.h>
@@ -58,6 +59,7 @@
 #include <arrow/ipc/api.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <span>
 
 namespace cudf {
@@ -628,20 +630,25 @@ std::vector<cudf::null_order> resolve_null_precedence(JNIEnv* env,
   return null_precedence;
 }
 
+static std::unique_ptr<cuda::device_buffer<std::byte>> to_bytes(
+  cuda::device_buffer<cudf::size_type>&& buffer)
+{
+  return std::make_unique<cuda::device_buffer<std::byte>>(std::move(buffer).as_bytes<std::byte>());
+}
+
 jlongArray gather_maps_to_java(
   JNIEnv* env,
-  std::pair<std::unique_ptr<rmm::device_uvector<cudf::size_type>>,
-            std::unique_ptr<rmm::device_uvector<cudf::size_type>>> maps)
+  std::pair<std::unique_ptr<cuda::device_buffer<cudf::size_type>>,
+            std::unique_ptr<cuda::device_buffer<cudf::size_type>>> maps)
 {
-  // release the underlying device buffer to Java
-  auto left_map_buffer  = std::make_unique<rmm::device_buffer>(maps.first->release());
-  auto right_map_buffer = std::make_unique<rmm::device_buffer>(maps.second->release());
+  auto left_bytes  = to_bytes(std::move(*maps.first));
+  auto right_bytes = to_bytes(std::move(*maps.second));
   cudf::jni::native_jlongArray result(env, 5);
-  result[0] = static_cast<jlong>(left_map_buffer->size());
-  result[1] = ptr_as_jlong(left_map_buffer->data());
-  result[2] = release_as_jlong(left_map_buffer);
-  result[3] = ptr_as_jlong(right_map_buffer->data());
-  result[4] = release_as_jlong(right_map_buffer);
+  result[0] = static_cast<jlong>(left_bytes->size());
+  result[1] = ptr_as_jlong(left_bytes->data());
+  result[2] = release_as_jlong(left_bytes);
+  result[3] = ptr_as_jlong(right_bytes->data());
+  result[4] = release_as_jlong(right_bytes);
   return result.get_jArray();
 }
 
@@ -782,16 +789,15 @@ bool valid_window_parameters(native_jintArray const& values,
 // The resulting Java long array contains the following at each index:
 //   0: Size of the gather map in bytes
 //   1: Device address of the gather map
-//   2: Host address of the rmm::device_buffer instance that owns the gather map data
+//   2: Host address of the cuda::device_buffer<std::byte> that owns the gather map data
 jlongArray gather_map_to_java(JNIEnv* env,
-                              std::unique_ptr<rmm::device_uvector<cudf::size_type>> map)
+                              std::unique_ptr<cuda::device_buffer<cudf::size_type>> map)
 {
-  // release the underlying device buffer to Java
+  auto bytes = to_bytes(std::move(*map));
   cudf::jni::native_jlongArray result(env, 3);
-  result[0]              = static_cast<jlong>(map->size() * sizeof(cudf::size_type));
-  auto gather_map_buffer = std::make_unique<rmm::device_buffer>(map->release());
-  result[1]              = ptr_as_jlong(gather_map_buffer->data());
-  result[2]              = release_as_jlong(gather_map_buffer);
+  result[0] = static_cast<jlong>(bytes->size());
+  result[1] = ptr_as_jlong(bytes->data());
+  result[2] = release_as_jlong(bytes);
   return result.get_jArray();
 }
 
@@ -2163,6 +2169,7 @@ Java_ai_rapids_cudf_Table_readParquetFromDataSource(JNIEnv* env,
                                                     jobjectArray filter_col_names,
                                                     jbooleanArray j_col_binary_read,
                                                     jint unit,
+                                                    jint overflow_policy,
                                                     jlong ds_handle)
 {
   JNI_NULL_CHECK(env, ds_handle, "no data source handle given", 0);
@@ -2186,6 +2193,7 @@ Java_ai_rapids_cudf_Table_readParquetFromDataSource(JNIEnv* env,
     cudf::io::parquet_reader_options opts =
       builder.convert_strings_to_categories(false)
         .timestamp_type(cudf::data_type(static_cast<cudf::type_id>(unit)))
+        .timestamp_overflow_policy(static_cast<cudf::io::overflow_policy>(overflow_policy))
         // Ignore any missing projected column(s) by default
         .ignore_missing_columns(true)
         .build();
@@ -2200,7 +2208,8 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_readParquet(JNIEnv* env,
                                                                    jbooleanArray j_col_binary_read,
                                                                    jstring inputfilepath,
                                                                    jlongArray addrs_and_sizes,
-                                                                   jint unit)
+                                                                   jint unit,
+                                                                   jint overflow_policy)
 {
   JNI_NULL_CHECK(env, j_col_binary_read, "null col_binary_read", 0);
   bool read_buffer = true;
@@ -2243,6 +2252,7 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_readParquet(JNIEnv* env,
     cudf::io::parquet_reader_options opts =
       builder.convert_strings_to_categories(false)
         .timestamp_type(cudf::data_type(static_cast<cudf::type_id>(unit)))
+        .timestamp_overflow_policy(static_cast<cudf::io::overflow_policy>(overflow_policy))
         // Ignore any missing projected column(s) by default
         .ignore_missing_columns(true)
         .build();
@@ -4635,12 +4645,15 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Table_makeChunkedPack(
     cudf::table_view* n_table = reinterpret_cast<cudf::table_view*>(input_table);
     // `temp_mr` is the memory resource that `cudf::chunked_pack` will use to create temporary
     // and scratch memory only.
-    rmm::device_async_resource_ref temp_mr =
+    cuda::mr::device_resource_ref temp_mr =
       memoryResourceHandle != 0
-        ? rmm::device_async_resource_ref{cudf::jni::get_resource(memoryResourceHandle)}
+        ? cuda::mr::device_resource_ref{cudf::jni::get_resource(memoryResourceHandle)}
         : cudf::get_current_device_resource_ref();
-    auto chunked_pack =
-      cudf::chunked_pack::create(*n_table, bounce_buffer_size, cudf::get_default_stream(), temp_mr);
+    // `chunked_pack` returns no device memory, so `temp_mr` is passed for both resources.
+    auto chunked_pack = cudf::chunked_pack::create(*n_table,
+                                                   bounce_buffer_size,
+                                                   cudf::get_default_stream(),
+                                                   cudf::memory_resources{temp_mr, temp_mr});
     return reinterpret_cast<jlong>(chunked_pack.release());
   }
   JNI_CATCH(env, 0);

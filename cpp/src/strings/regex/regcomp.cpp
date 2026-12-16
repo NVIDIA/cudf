@@ -268,13 +268,15 @@ class regex_parser {
     }
   }
 
-  // for \s and \S
+  // for \s and its complement \S: [\t\n\x0B\f\r ]
   void add_ascii_space_class(std::vector<reclass_range>& ranges, bool negated = false)
   {
     if (!negated) {
-      ranges.push_back({'\t', ' '});
+      ranges.push_back({'\t', '\r'});
+      ranges.push_back({' ', ' '});
     } else {
       ranges.push_back({0, '\t' - 1});
+      ranges.push_back({'\r' + 1, ' ' - 1});
       ranges.push_back({' ' + 1, MAX_REGEX_CHAR});
     }
   }
@@ -875,9 +877,55 @@ class regex_parser {
     std::stack<int> lbra_stack;
     auto repeat_start_index = -1;
 
-    for (auto const item : in) {
-      if (item.type != COUNTED && item.type != COUNTED_LAZY) {
+    // Nested counted quantifiers multiply the number of expanded items so the instruction
+    // limit is checked before expanding to avoid large host memory allocations.
+    // Every item other than a group bracket compiles to at least one instruction
+    // in the final program and each capture group compiles to two (LBRA and RBRA)
+    // so their count is a lower bound for the instruction count.
+    // Non-capturing group brackets are removed from the final program. They are bounded
+    // as well since a range with no other items is not repeated more than once.
+    constexpr int64_t max_insts = std::numeric_limits<int16_t>::max();
+    int64_t insts_count         = 0;  // lower bound of the instructions for the items in out
+    auto is_bracket = [](int32_t type) { return type == LBRA || type == LBRA_NC || type == RBRA; };
+    // instructions for an item: 2 for a capture group's LBRA to include its RBRA
+    auto item_insts = [is_bracket](int32_t type) -> int64_t {
+      return (type == LBRA) ? 2 : (is_bracket(type) ? 0 : 1);
+    };
+    auto is_counted = [](int32_t type) { return type == COUNTED || type == COUNTED_LAZY; };
+
+    // index of the matching RBRA for each group opening bracket in the input
+    std::vector<std::size_t> rbra_index(in.size(), in.size());
+    {
+      std::vector<std::size_t> open_groups;  // used as a stack
+      open_groups.reserve(in.size());
+      for (std::size_t idx = 0; idx < in.size(); ++idx) {
+        auto const type = in[idx].type;
+        if ((type == LBRA) || (type == LBRA_NC)) {
+          open_groups.push_back(idx);
+        } else if ((type == RBRA) && !open_groups.empty()) {
+          rbra_index[open_groups.back()] = idx;
+          open_groups.pop_back();
+        }
+      }
+    }
+
+    for (std::size_t idx = 0; idx < in.size(); ++idx) {
+      auto const item = in[idx];
+      // A group repeated zero times (e.g. `(...){0}`) is removed from the output,
+      // so it is skipped here instead of expanding any counted quantifiers inside it.
+      if ((item.type == LBRA) || (item.type == LBRA_NC)) {
+        auto const end_idx = rbra_index[idx];
+        if (((end_idx + 1) < in.size()) && is_counted(in[end_idx + 1].type) &&
+            (in[end_idx + 1].d.count.n == 0) && (in[end_idx + 1].d.count.m == 0)) {
+          // same state as expanding and then erasing the group
+          repeat_start_index = static_cast<int>(out.size());
+          idx                = end_idx + 1;
+          continue;
+        }
+      }
+      if (!is_counted(item.type)) {
         out.push_back(item);
+        insts_count += item_insts(item.type);
         if (item.type == LBRA || item.type == LBRA_NC) {
           lbra_stack.push(out.size() - 1);
           repeat_start_index = -1;
@@ -899,9 +947,41 @@ class regex_parser {
         auto const end   = out.end();
 
         // count range values
-        auto const n = item.d.count.n;  // minimum count
-        auto const m = item.d.count.m;  // maximum count
+        int n = item.d.count.n;  // minimum count
+        int m = item.d.count.m;  // maximum count
         assert(n >= 0 && "invalid repeat count value n");
+
+        // compute the size of the expansion before building it
+        int64_t const range_insts = std::transform_reduce(
+          begin, end, int64_t{0}, std::plus<>{}, [item_insts](auto const& itm) {
+            return item_insts(itm.type);
+          });
+        // A capture group repeated more than once has all but its last minimum copy
+        // changed to non-capturing (see below), so those copies have 2 fewer instructions.
+        bool const outer_converted = (n > 1) && ((*begin).type == LBRA);
+        // A range of only group brackets can be left after an inner `{0}` removes its
+        // contents (e.g. `(?:a{0}){999}`). It only matches an empty string so repeating it
+        // more than once has no effect: `{n,m}` is the same as `{1}` for n>0, or `{0,1}`.
+        // This also keeps the brackets from growing without increasing insts_count.
+        // It is not done if a copy would add a capture group, which changes the group count.
+        if (!((n == 0) && (m == 0)) &&
+            ((range_insts == 0) || (outer_converted && (range_insts == 2) && (m == n || m < 0)))) {
+          n = std::min(n, 1);
+          m = 1;
+        }
+        // number of optional repeats: each adds a copy along with a QUEST item
+        int64_t const optional = (m >= 0) ? std::max(m - n, 0) : 0;
+        // number of copies of the range replacing the current one
+        int64_t const copies = n + optional + ((m < 0) && (n == 0));
+        // the QUEST items or the single PLUS/STAR item
+        int64_t const extra_insts = (m >= 0) ? optional : 1;
+        // the first n-1 copies of a repeated capture group are non-capturing
+        int64_t const converted_insts = ((n > 1) && ((*begin).type == LBRA)) ? (2 * (n - 1)) : 0;
+        insts_count += ((copies - 1) * range_insts) + extra_insts - converted_insts;
+        CUDF_EXPECTS(insts_count <= max_insts,
+                     "regex pattern compiles to too many instructions; maximum supported is " +
+                       std::to_string(max_insts));
+
         std::vector<regex_parser::Item> repeat_copy(begin, end);
         // zero-repeat edge-case: need to erase the previous items
         if (n == 0) { out.erase(begin, end); }

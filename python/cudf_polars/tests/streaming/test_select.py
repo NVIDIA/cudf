@@ -111,7 +111,7 @@ def test_select_reduce_fallback(
 @pytest.mark.parametrize("operation", ["forward_fill", "drop_nulls"])
 @pytest.mark.parametrize("target_partition_size", [1, 1 << 20])
 def test_lazy_fallback_warning_timing(
-    spmd_engine_factory, rows_per_partition, operation, target_partition_size
+    spmd_engine_factory, rows_per_partition, operation, target_partition_size, recwarn
 ):
     engine = spmd_engine_factory(
         StreamingOptions(
@@ -128,18 +128,16 @@ def test_lazy_fallback_warning_timing(
     )
     query = source.select(selections)
     expected = pl.concat([source] * engine.nranks).select(selections).collect()
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        ir = Translator(query._ldf.visit(), engine).translate_ir()
-        lowering = lower_ir_graph(
-            ir, ConfigOptions.from_polars_engine(engine), StatsCollector()
-        )
-        lowering_warning_count = len(caught)
-        result = query.collect(engine=engine)
+    ir = Translator(query._ldf.visit(), engine).translate_ir()
+    lowering = lower_ir_graph(
+        ir, ConfigOptions.from_polars_engine(engine), StatsCollector()
+    )
+    lowering_warning_count = len(recwarn)
+    result = query.collect(engine=engine)
     assert lowering_warning_count == 0
     assert pickle.loads(pickle.dumps(lowering.lowered)) == lowering.lowered
     assert_frame_equal(result, expected)
-    assert len(caught) == (
+    assert len(recwarn) == (
         engine.rank == 0
         and target_partition_size == 1
         and (rows_per_partition == 2 or engine.nranks > 1)
@@ -156,12 +154,16 @@ def test_lazy_fallback_single_chunk(spmd_engine_factory, duplicated):
     if duplicated:
         source = engine.execute(source.select(pl.col("a").max())).lazy()
     query = source.select(pl.col("a").forward_fill())
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
+    with warns_on_spmd(
+        engine,
+        UserWarning,
+        match="fill_null",
+        when=not duplicated and engine.nranks > 1 and engine.rank == 0,
+    ) as caught:
         result = query.collect(engine=engine)
     expected = [engine.nranks - 1] if duplicated else list(range(engine.nranks))
     assert_frame_equal(result, pl.DataFrame({"a": expected}))
-    assert len(caught) == (not duplicated and engine.nranks > 1 and engine.rank == 0)
+    assert caught is None or len(caught) == 1
 
 
 @pytest.mark.spmd

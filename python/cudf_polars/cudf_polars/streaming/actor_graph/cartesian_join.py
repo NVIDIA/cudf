@@ -147,10 +147,11 @@ async def cartesian_join_actor(
         )
         evaluate = default_node_multi
         if warning_message is not None:
+            # Sampling is complete, but build assembly may still be running.
             evaluate = collective_error_scope(
                 context,
                 comm,
-                collective_ids[1],
+                collective_ids[0],
                 "Cartesian join fallback evaluation",
                 reservation_context=reservation_context,
             )(evaluate)

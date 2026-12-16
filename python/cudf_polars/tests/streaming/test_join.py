@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import warnings
 
 import pytest
 
@@ -540,8 +539,18 @@ def test_cartesian_join_build_size(
         wide = wide.filter(pl.col("y") < 0)
     left, right = (wide, narrow) if reverse else (narrow, wide)
     query = _cartesian_query(left, right, how)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
+    expected_warning = (
+        how == "conditional"
+        and not empty
+        and engine.rank == 0
+        and ((engine.nranks > 1 and source != "duplicated") or source == "shared")
+    )
+    with warns_on_spmd(
+        engine,
+        UserWarning,
+        match="ConditionalJoin not supported for multiple partitions.",
+        when=expected_warning,
+    ) as caught:
         result = query.collect(engine=engine)
     copies = 1 if source == "duplicated" else engine.nranks
     expected = pl.concat([query.collect()] * copies)
@@ -553,12 +562,7 @@ def test_cartesian_join_build_size(
     ):
         expected_build = narrow
     assert cartesian_builds == [tuple(expected_build.collect_schema().names())]
-    assert len(caught) == (
-        how == "conditional"
-        and not empty
-        and engine.rank == 0
-        and ((engine.nranks > 1 and source != "duplicated") or source == "shared")
-    )
+    assert caught is None or len(caught) == 1
 
 
 @pytest.mark.spmd

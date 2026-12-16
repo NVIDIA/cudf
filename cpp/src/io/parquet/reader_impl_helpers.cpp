@@ -224,9 +224,13 @@ namespace {
   }
   // ARROW:schema types must match if both sources have one
   if (compare_arrow_types and lhs.arrow_type != rhs.arrow_type) { return false; }
-  // If either element has a logical type, both must have one and they must match
-  if (lhs.logical_type.has_value() or rhs.logical_type.has_value()) {
-    return lhs.logical_type.has_value() and rhs.logical_type.has_value() and
+  // If either element has a logical type, both must have one and they must match. An UNDEFINED
+  // (unrecognized or unsupported) logical type is ignored, same as no logical type
+  auto const has_logical_type = [](SchemaElement const& elem) {
+    return elem.logical_type.has_value() and elem.logical_type->type != LogicalType::UNDEFINED;
+  };
+  if (has_logical_type(lhs) or has_logical_type(rhs)) {
+    return has_logical_type(lhs) and has_logical_type(rhs) and
            compare_logical_types(*lhs.logical_type, *rhs.logical_type);
   }
   // Fall back to the deprecated converted types
@@ -422,7 +426,8 @@ type_id to_type_id(SchemaElement const& schema,
   // check if have set the type through arrow schema?
   if (arrow_type.has_value()) {
     // is it duration type? i.e. phyical_type == INT64 and no logical/converted types
-    if (physical_type == Type::INT64 and not logical_type.has_value()) {
+    if (physical_type == Type::INT64 and
+        (not logical_type.has_value() or logical_type->type == LogicalType::UNDEFINED)) {
       return arrow_type.value();
     }
     // should warn but not fail.
@@ -538,6 +543,57 @@ type_id to_type_id(SchemaElement const& schema,
   return type_id::EMPTY;
 }
 
+namespace {
+
+/**
+ * @brief Checks whether a leaf column's logical type annotation is recognized and valid for its
+ * physical type, per the Parquet LogicalTypes spec
+ *
+ * Unrecognized logical types (parsed as `LogicalType::UNDEFINED`) and unrecognized logical/physical
+ * combinations (e.g. DECIMAL on BOOLEAN) are reported as unsupported.
+ */
+[[nodiscard]] bool is_supported_logical_physical_combination(SchemaElement const& elem)
+{
+  auto const& lt = elem.logical_type;
+  if (not lt.has_value()) { return true; }
+
+  auto const physical = elem.type;
+  auto const is_int   = physical == Type::INT32 or physical == Type::INT64;
+  switch (lt->type) {
+    case LogicalType::STRING:
+    case LogicalType::ENUM:
+    case LogicalType::JSON:
+    case LogicalType::BSON:
+    case LogicalType::GEOMETRY:
+    case LogicalType::GEOGRAPHY: return physical == Type::BYTE_ARRAY;
+    case LogicalType::UUID:
+      return physical == Type::FIXED_LEN_BYTE_ARRAY and elem.type_length == 16;
+    case LogicalType::FLOAT16:
+      return physical == Type::FIXED_LEN_BYTE_ARRAY and elem.type_length == 2;
+    case LogicalType::DATE: return physical == Type::INT32;
+    case LogicalType::TIME:
+      if (lt->is_time_millis()) { return physical == Type::INT32; }
+      return (lt->is_time_micros() or lt->is_time_nanos()) and physical == Type::INT64;
+    case LogicalType::TIMESTAMP:
+      return physical == Type::INT64 and
+             (lt->is_timestamp_millis() or lt->is_timestamp_micros() or lt->is_timestamp_nanos());
+    case LogicalType::INTEGER: {
+      auto const bw = lt->bit_width();
+      if (bw == 8 or bw == 16 or bw == 32) { return physical == Type::INT32; }
+      return bw == 64 and physical == Type::INT64;
+    }
+    case LogicalType::DECIMAL:
+      return is_int or physical == Type::FIXED_LEN_BYTE_ARRAY or physical == Type::BYTE_ARRAY;
+    // Null type may annotate any physical type
+    case LogicalType::UNKNOWN: return true;
+    // MAP, LIST, VARIANT and FILE annotate groups, so they are not valid on leaf columns. UNDEFINED
+    // is an unrecognized type
+    default: return false;
+  }
+}
+
+}  // namespace
+
 void metadata::sanitize_schema()
 {
   // Parquet isn't very strict about incoming metadata. Lots of things can and should be inferred.
@@ -621,6 +677,21 @@ void metadata::sanitize_schema()
     if (schema[schema_idx].converted_type.has_value() and
         not schema[schema_idx].logical_type.has_value()) {
       schema[schema_idx].logical_type = converted_to_logical_type(schema[schema_idx]);
+    }
+
+    // Unrecognized logical types and logical/physical combinations: ignore the annotation and the
+    // column statistics, and read the column using its physical type only. The annotation becomes
+    // UNDEFINED, which is also how an unrecognized logical type parses, so that the statistics stay
+    // ignored wherever this metadata is passed on to.
+    // https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#unsupported-logical-types
+    if (auto& elem = schema[schema_idx]; elem.type != Type::UNDEFINED and
+                                         elem.logical_type.has_value() and
+                                         not is_supported_logical_physical_combination(elem)) {
+      elem.logical_type         = LogicalType{LogicalType::UNDEFINED};
+      elem.converted_type       = std::nullopt;
+      elem.logical_type_payload = {};
+      elem.decimal_scale        = 0;
+      elem.decimal_precision    = 0;
     }
 
     // Recursive `process` may append to `schema`; index into it each iteration

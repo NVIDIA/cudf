@@ -955,6 +955,7 @@ dependencies:
           - numpydoc
           - sphinx>=8.1.0
           - sphinx-copybutton
+          - sphinx-llm>=1.2.0
           - sphinx-remove-toctrees
           - sphinxcontrib-mermaid
           - pip:

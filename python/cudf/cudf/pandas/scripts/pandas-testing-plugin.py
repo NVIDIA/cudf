@@ -1204,7 +1204,6 @@ NODEIDS_THAT_FAIL = {
     "tests/frame/methods/test_sample.py::TestSample::test_sample_random_state[Series-np.array-arg0]": "TODO: Add a reason for failure",
     "tests/frame/methods/test_set_axis.py::TestDataFrameSetAxis::test_set_axis_copy": "TODO: Add a reason for failure",
     "tests/frame/methods/test_set_axis.py::TestSeriesSetAxis::test_set_axis_copy": "TODO: Add a reason for failure",
-    "tests/frame/methods/test_set_index.py::TestSetIndex::test_set_index_dst": "ValueError: Inferred frequency None from passed values does not conform to passed frequency h",
     "tests/frame/methods/test_set_index.py::TestSetIndex::test_set_index_pass_single_array[False-False-None-<lambda>1]": "TODO: Add a reason for failure",
     "tests/frame/methods/test_set_index.py::TestSetIndex::test_set_index_pass_single_array[False-False-None-Index]": "TODO: Add a reason for failure",
     "tests/frame/methods/test_set_index.py::TestSetIndex::test_set_index_pass_single_array[True-False-None-<lambda>1]": "TODO: Add a reason for failure",

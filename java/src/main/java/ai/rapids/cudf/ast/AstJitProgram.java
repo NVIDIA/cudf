@@ -14,6 +14,8 @@ import org.slf4j.LoggerFactory;
 
 import java.util.Objects;
 
+import static ai.rapids.cudf.ast.References.reachabilityFence;
+
 /**
  * A reusable AST JIT program specialized to an input schema.
  * Construction lowers the expressions and retrieves their JIT kernel. Subsequent calls reuse that
@@ -106,8 +108,8 @@ public final class AstJitProgram implements AutoCloseable {
     try {
       return new AstJitProgram(create(expressionArgs.nativeHandles, tableHandle));
     } finally {
-      CompiledExpression.reachabilityFence(schemaTable);
-      CompiledExpression.reachabilityFence(expressionArgs.expressionRefs);
+      reachabilityFence(schemaTable);
+      reachabilityFence(expressionArgs.expressionRefs);
     }
   }
 
@@ -138,8 +140,8 @@ public final class AstJitProgram implements AutoCloseable {
     try {
       return new AstJitProgram(createOverViews(expressionArgs.nativeHandles, columnViewHandles));
     } finally {
-      CompiledExpression.reachabilityFence(schemaColumns);
-      CompiledExpression.reachabilityFence(expressionArgs.expressionRefs);
+      reachabilityFence(schemaColumns);
+      reachabilityFence(expressionArgs.expressionRefs);
     }
   }
 
@@ -168,8 +170,8 @@ public final class AstJitProgram implements AutoCloseable {
     try {
       return new Table(computeTableNative(programHandle, tableHandle));
     } finally {
-      CompiledExpression.reachabilityFence(this);
-      CompiledExpression.reachabilityFence(table);
+      reachabilityFence(this);
+      reachabilityFence(table);
     }
   }
 
@@ -196,8 +198,8 @@ public final class AstJitProgram implements AutoCloseable {
       }
       return new Table(computeTableOverViews(programHandle, columnViewHandles));
     } finally {
-      CompiledExpression.reachabilityFence(this);
-      CompiledExpression.reachabilityFence(columns);
+      reachabilityFence(this);
+      reachabilityFence(columns);
     }
   }
 

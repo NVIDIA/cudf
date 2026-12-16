@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 
+from report import parse_time
 from storage import save_json
 
 
@@ -24,7 +26,10 @@ def timestamp():
 
 
 class GitHub:
-    """Use gh's existing authentication and pagination without a shell."""
+    """Use gh for authentication and pagination without a shell."""
+
+    def __init__(self, *, token=None):
+        self.env = None if token is None else {**os.environ, "GH_TOKEN": token}
 
     def get(self, endpoint, *, paginate=False, key=None, timeout=180):
         command = ["gh", "api", "--method", "GET", endpoint]
@@ -33,6 +38,7 @@ class GitHub:
         result = subprocess.run(
             command,
             capture_output=True,
+            env=self.env,
             text=True,
             timeout=timeout,
             check=False,
@@ -49,6 +55,7 @@ class GitHub:
             ["gh", "api", "graphql", "--input", "-"],
             input=json.dumps({"query": query, "variables": variables or {}}),
             capture_output=True,
+            env=self.env,
             text=True,
             timeout=180,
             check=False,
@@ -112,23 +119,61 @@ def open_pull_requests(github, repository):
     )
 
 
-def collect_pr_trial(github, repository, previously_tracked):
+def pr_revision(pr):
+    return (
+        pr["node_id"],
+        pr["updated_at"],
+        pr["head"]["sha"],
+        pr["base"]["ref"],
+        pr["draft"],
+        pr["title"],
+        tuple(sorted(label["name"] for label in pr["labels"])),
+        tuple(sorted(user["login"] for user in pr["requested_reviewers"])),
+        tuple(sorted(team["slug"] for team in pr["requested_teams"])),
+    )
+
+
+def can_reuse_pr(item, listed_pr, now):
+    if not item or not listed_pr or listed_pr["draft"] or item.get("warnings"):
+        return False
+    observed = parse_time(item["observed_at"])
+    # Base commits and CI can change without updating the PR. Bound the reuse
+    # window and keep rechecking known or unresolved conflicts every run.
+    return (
+        timedelta(0) <= now - observed < timedelta(hours=24)
+        and item["pull_request"]["state"] == "open"
+        and item["pull_request"].get("mergeable") is True
+        and pr_revision(listed_pr)
+        == pr_revision(item["issue"])
+        == pr_revision(item["pull_request"])
+    )
+
+
+def collect_pr_trial(
+    github, repository, previously_tracked, *, previous=None, now=None
+):
     inventory = {
         pr["number"]: pr for pr in open_pull_requests(github, repository)
     }
     numbers = sorted(inventory.keys() | set(previously_tracked))
 
+    now = now or datetime.now(timezone.utc)
+    previous = previous or {}
+
     def collect(number):
+        old = previous.get(number)
+        listed_pr = inventory.get(number)
+        if can_reuse_pr(old, listed_pr, now):
+            return old
         return collect_item(
             github,
             repository,
             number,
-            listed_pr=inventory.get(number),
+            listed_pr=listed_pr,
             skip_inactive=True,
         )
 
-    # Every ready PR still needs timeline and review evidence. Limit concurrency
-    # so a full inventory cannot issue a burst of hundreds of requests.
+    # Bound request concurrency when there is no reusable evidence.
     with ThreadPoolExecutor(max_workers=4) as pool:
         return list(pool.map(collect, numbers))
 

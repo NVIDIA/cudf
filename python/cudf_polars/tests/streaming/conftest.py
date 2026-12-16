@@ -4,10 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import os
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from cudf_streaming.table_chunk import TableChunk
+
+from cudf_polars.containers import DataFrame
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.engine.spmd import SPMDEngine
 from cudf_polars.streaming.benchmarks.pdsds import PDSDSPolarsQueries
@@ -21,6 +25,22 @@ from cudf_polars.streaming.benchmarks.utils import (
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+
+
+@pytest.fixture
+def make_table_chunk(spmd_engine):
+    context = spmd_engine.context
+
+    def make(frame):
+        stream = context.br().stream_pool.get_stream()
+        df = DataFrame.from_polars(frame, stream)
+        chunk = TableChunk.from_pylibcudf_table(
+            df.table, stream, exclusive_view=True, br=context.br()
+        )
+        del df
+        return chunk
+
+    return make
 
 
 class PytestGroupAdapter:
@@ -75,6 +95,16 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
         range(1, num_queries + 1),
         ids=[f"q{i:02d}" for i in range(1, num_queries + 1)],
     )
+
+
+@pytest.fixture
+def clean_rapidsmpf_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    """Remove ``RAPIDSMPF_*`` variables and the unknown-variable policy."""
+    for key in list(os.environ):
+        if key.startswith("RAPIDSMPF_"):
+            monkeypatch.delenv(key)
+    monkeypatch.delenv("CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE", raising=False)
+    return monkeypatch
 
 
 @pytest.fixture(scope="session")

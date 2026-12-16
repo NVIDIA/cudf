@@ -19,6 +19,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/buffer>
+#include <cuda/memory_resource>
 #include <cuda/std/bit>
 #include <cuda/std/cstdint>
 #include <cuda/stream>
@@ -184,7 +185,7 @@ auto build_cross_comparators(
   using eq_t = cudf::detail::row::equality::device_row_comparator<
     has_nested_columns,
     cudf::nullate::DYNAMIC,
-    cudf::detail::row::equality::nan_equal_physical_equality_comparator>;
+    cudf::detail::row::equality::nan_equal_physical_equality_comparator<>>;
 
   auto const num_batches = static_cast<size_type>(preprocessed_batches.size());
 
@@ -221,7 +222,7 @@ struct streaming_groupby::impl {
   std::vector<streaming_aggregation_request> _requests_clone;
   size_type _max_distinct_keys;
   null_policy _null_handling;
-  cuda::mr::any_resource<cuda::mr::device_accessible> _mr;
+  cuda::mr::any_device_resource _mr;
 
   /*
    * Serializes host insertion, result-capacity changes, and completion bookkeeping.
@@ -299,9 +300,9 @@ struct streaming_groupby::impl {
        host_span<streaming_aggregation_request const> requests,
        size_type max_distinct_keys,
        null_policy null_handling,
-       cuda::mr::any_resource<cuda::mr::device_accessible> mr);
+       cuda::mr::any_device_resource mr);
 
-  void initialize(table_view const& data, cuda::stream_ref stream);
+  void initialize(table_view const& data, cuda::stream_ref stream, cudf::memory_resources temp_mr);
   void create_key_set(cuda::stream_ref stream);
   void ensure_aggregate_capacity(size_type required,
                                  cuda::stream_ref stream,
@@ -329,7 +330,8 @@ struct streaming_groupby::impl {
    * excluded rows. Without aggregations, the other rows keep their slot bits.
    */
   cuda::device_buffer<size_type> probe_and_insert(table_view const& batch_keys,
-                                                  cuda::stream_ref stream);
+                                                  cuda::stream_ref stream,
+                                                  cudf::memory_resources mr);
 
   /*
    * Template implementation of probe_and_insert, split by has_nested.
@@ -337,9 +339,10 @@ struct streaming_groupby::impl {
    */
   template <bool has_nested>
   cuda::device_buffer<size_type> probe_and_insert_impl(table_view const& batch_keys,
-                                                       cuda::stream_ref stream);
+                                                       cuda::stream_ref stream,
+                                                       cudf::memory_resources mr);
 
-  void do_aggregate(table_view const& data, cuda::stream_ref stream);
+  void do_aggregate(table_view const& data, cuda::stream_ref stream, cudf::memory_resources mr);
 
   [[nodiscard]] std::unique_ptr<table> gather_agg_results(cuda::stream_ref stream,
                                                           cudf::memory_resources mr) const;
@@ -356,7 +359,7 @@ struct streaming_groupby::impl {
   [[nodiscard]] std::pair<std::unique_ptr<table>, std::vector<aggregation_result>>
   do_finalize_and_release(cuda::stream_ref stream, cudf::memory_resources mr);
 
-  void do_merge(impl const& other, cuda::stream_ref stream);
+  void do_merge(impl const& other, cuda::stream_ref stream, cudf::memory_resources mr);
 };
 
 }  // namespace cudf::groupby

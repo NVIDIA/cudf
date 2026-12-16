@@ -86,6 +86,8 @@ class _BlockState(IntEnum):
 
     TO_SLOW = 0
     TO_FAST = 1
+    TO_FAST_ON_MIXED_TYPE_ERROR = 2
+    TO_FAST_DUE_TO_MIXED_TYPE_ERROR = 3
 
 
 class _Unusable:
@@ -254,7 +256,6 @@ def make_final_proxy_type(
             lambda cls, args, kwargs: setattr(
                 self, "_fsproxy_wrapped", cls(*args, **kwargs)
             ),
-            None,
             type(self),
             args,
             kwargs,
@@ -852,14 +853,26 @@ class _FastSlowProxy:
         type, replaces it with the corresponding "fast" object before
         returning it.
         """
-        # Check for transfer blocking before attempting conversion
+        transfer_block = self._fsproxy_transfer_block
         if (
-            self._fsproxy_transfer_block is _BlockState.TO_FAST
-            and self._fsproxy_state is _State.SLOW  # type: ignore[attr-defined]
+            transfer_block is not None and self._fsproxy_state is _State.SLOW  # type: ignore[attr-defined]
         ):
-            raise RuntimeError("Fast-to-slow transfer is blocked")
+            if transfer_block is _BlockState.TO_FAST:
+                raise RuntimeError("Slow-to-fast transfer is blocked")
+            if transfer_block is _BlockState.TO_FAST_DUE_TO_MIXED_TYPE_ERROR:
+                # Dispatch keeps results from mixed-type failures on pandas.
+                raise cudf.errors.MixedTypeError(
+                    "Slow-to-fast transfer is blocked due to mixed types"
+                )
 
-        self._fsproxy_wrapped = self._fsproxy_slow_to_fast()
+        try:
+            self._fsproxy_wrapped = self._fsproxy_slow_to_fast()
+        except cudf.errors.MixedTypeError:
+            if transfer_block is _BlockState.TO_FAST_ON_MIXED_TYPE_ERROR:
+                self.set_transfer_block_state(
+                    _BlockState.TO_FAST_DUE_TO_MIXED_TYPE_ERROR
+                )
+            raise
         return self._fsproxy_wrapped
 
     @property
@@ -885,10 +898,6 @@ class _FastSlowProxy:
             _BlockState.TO_SLOW: Block fast-to-slow transfers.
         """
         self._fsproxy_transfer_block = transfer_block
-
-    def get_transfer_blocking(self):
-        """Get current instance-level transfer blocking flag."""
-        return getattr(self, "_fsproxy_transfer_block", None)
 
     def force_state(self, state: _State):
         """Force the proxy to a specific state (FAST or SLOW) and block opposite transfers."""
@@ -1079,6 +1088,7 @@ class _IntermediateProxy(_FastSlowProxy):
     # (e.g. on a bare ``object.__new__`` instance before it is populated).
     _fsproxy_parents: Sequence[_FastSlowProxy] = ()
     _fsproxy_parent_ids: Sequence[int] = ()
+    _fast_rejection_reason: str | None = None
 
     @classmethod
     def _fsproxy_wrap(
@@ -1143,6 +1153,13 @@ class _IntermediateProxy(_FastSlowProxy):
         domain="cudf_pandas",
     )
     def _fsproxy_slow_to_fast(self) -> Any:
+        if (
+            self._fast_rejection_reason is not None
+            and not _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False)
+            and not _env_get_bool("LOG_FAST_FALLBACK", False)
+        ):
+            # Replay would encounter the same unsupported call.
+            raise NotImplementedError(self._fast_rejection_reason)
         func, args, kwargs = self._method_chain
         args, kwargs = _fast_arg(args), _fast_arg(kwargs)
         return func(*args, **kwargs)
@@ -1172,7 +1189,11 @@ class _IntermediateProxy(_FastSlowProxy):
         return (
             _PickleConstructor(type(self)),
             (),
-            (pickled_wrapped_obj, pickled_method_chain),
+            (
+                pickled_wrapped_obj,
+                pickled_method_chain,
+                self._fast_rejection_reason,
+            ),
         )
 
     def __setstate__(self, state):
@@ -1184,6 +1205,7 @@ class _IntermediateProxy(_FastSlowProxy):
         unpickled_method_chain = pickle.loads(state[1])
         self._fsproxy_wrapped = unpickled_wrapped_obj
         self._method_chain = unpickled_method_chain
+        self._fast_rejection_reason = state[2] if len(state) > 2 else None
         self._fsproxy_parents = _collect_parent_proxies(unpickled_method_chain)
         self._fsproxy_record_parent_ids()
 
@@ -1204,7 +1226,6 @@ class _CallableProxyMixin:
             # TODO: When Python 3.11 is the minimum supported Python version
             # this can use operator.call
             call_operator,
-            self.get_transfer_blocking(),  # type: ignore[attr-defined]
             self,
             args,
             kwargs,
@@ -1238,11 +1259,9 @@ class _FunctionProxy(_CallableProxyMixin):
         *,
         assigned=None,
         updated=None,
-        _fsproxy_transfer_block: _BlockState | None = None,
     ):
         self._fsproxy_fast = fast
         self._fsproxy_slow = slow
-        self._fsproxy_transfer_block = _fsproxy_transfer_block
         if assigned is None:
             assigned = functools.WRAPPER_ASSIGNMENTS
         if updated is None:
@@ -1282,10 +1301,6 @@ class _FunctionProxy(_CallableProxyMixin):
         self._fsproxy_fast = unpickled_fast
         self._fsproxy_slow = unpickled_slow
 
-    def get_transfer_blocking(self):
-        """Get current instance-level transfer blocking flag."""
-        return self._fsproxy_transfer_block
-
 
 def is_bound_method(obj):
     return inspect.ismethod(obj) and not inspect.isfunction(obj)
@@ -1302,9 +1317,16 @@ class _FastSlowAttribute:
 
     _attr: Any
 
-    def __init__(self, name: str, *, private: bool = False):
+    def __init__(
+        self,
+        name: str,
+        *,
+        private: bool = False,
+        fast_rejection: Callable[..., str | None] | None = None,
+    ):
         self._name = name
         self._private = private
+        self._fast_rejection = fast_rejection
         self._attr = None
         self._doc = None
         self._dir = None
@@ -1332,18 +1354,18 @@ class _FastSlowAttribute:
                     raise e
 
             if _is_function_or_method(slow_attr):
-                self._attr = _MethodProxy(
-                    fast_attr,
-                    slow_attr,
-                    _fsproxy_transfer_block=instance.get_transfer_blocking()
-                    if instance is not None
-                    else None,
-                )
+                # The method proxy is shared by all receivers. The receiver's
+                # own fast conversion enforces its current transfer block.
+                if self._fast_rejection is None:
+                    self._attr = _MethodProxy(fast_attr, slow_attr)
+                else:
+                    self._attr = _CheckedMethodProxy(
+                        fast_attr, slow_attr, self._fast_rejection
+                    )
             else:
                 # for anything else, use a fast-slow attribute:
                 self._attr, _ = _fast_slow_function_call(
                     getattr,
-                    None,
                     owner,
                     self._name,
                 )
@@ -1368,7 +1390,6 @@ class _FastSlowAttribute:
                     )
                 return _fast_slow_function_call(
                     getattr,
-                    None,
                     instance,
                     self._name,
                 )[0]
@@ -1396,7 +1417,7 @@ class _FastSlowAttribute:
 
 
 class _MethodProxy(_FunctionProxy):
-    def __init__(self, fast, slow, _fsproxy_transfer_block=None):
+    def __init__(self, fast, slow):
         super().__init__(
             fast,
             slow,
@@ -1404,7 +1425,6 @@ class _MethodProxy(_FunctionProxy):
             assigned=(
                 tuple(filter(lambda x: x != "__name__", _WRAPPER_ASSIGNMENTS))
             ),
-            _fsproxy_transfer_block=_fsproxy_transfer_block,
         )
 
     def __dir__(self):
@@ -1433,6 +1453,30 @@ class _MethodProxy(_FunctionProxy):
     @property
     def _customqualname(self):
         return self._fsproxy_slow.__qualname__
+
+
+class _CheckedMethodProxy(_MethodProxy):
+    """Check for a permanent GPU rejection using the original call arguments."""
+
+    def __init__(self, fast, slow, fast_rejection):
+        super().__init__(fast, slow)
+        self._fast_rejection = fast_rejection
+
+    def __call__(self, *args, **kwargs):
+        reason = self._fast_rejection(*args, **kwargs)
+        if reason is None:
+            return super().__call__(*args, **kwargs)
+        return _fast_slow_function_call(
+            call_operator, self, args, kwargs, _fast_rejection_reason=reason
+        )[0]
+
+    def __reduce__(self):
+        constructor, args, state = super().__reduce__()
+        return constructor, args, (*state, self._fast_rejection)
+
+    def __setstate__(self, state):
+        super().__setstate__(state[:2])
+        self._fast_rejection = state[2]
 
 
 def _assert_fast_slow_eq(left, right):
@@ -1502,9 +1546,9 @@ def _slow_function_call():
 
 def _fast_slow_function_call(
     func: Callable,
-    transfer_block: _BlockState | None = None,
     /,
     *args,
+    _fast_rejection_reason: str | None = None,
     **kwargs,
 ) -> Any:
     """
@@ -1519,9 +1563,24 @@ def _fast_slow_function_call(
 
     fast = False
     block_transfer_to_fast = False
+    skipped_fast = False
     try:
-        if transfer_block is _BlockState.TO_FAST:
-            raise Exception("Forcing slow path due to transfer blocking")
+        if _fast_rejection_reason is not None:
+            if _env_get_bool(
+                "CUDF_PANDAS_FAIL_ON_FALLBACK", False
+            ) or _env_get_bool("LOG_FAST_FALLBACK", False):
+                _fast_rejection_reason = None
+            else:
+                raise NotImplementedError(_fast_rejection_reason)
+        if (
+            func is call_operator
+            and type(args[0]._fsproxy_fast) is _Unusable
+            and not _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False)
+            and not _env_get_bool("LOG_FAST_FALLBACK", False)
+        ):
+            # Diagnostic modes still try conversion to report its original error.
+            skipped_fast = True
+            args[0]._fsproxy_fast()
         with nvtx.annotate(
             "EXECUTE_FAST",
             color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_FAST"],
@@ -1584,8 +1643,20 @@ def _fast_slow_function_call(
             with disable_module_accelerator():
                 result = func(*slow_args, **slow_kwargs)
     result = _maybe_wrap_result(result, func, *args, **kwargs)
-    if block_transfer_to_fast and isinstance(result, _FastSlowProxy):
-        result.force_state(_State.SLOW)
+    if _fast_rejection_reason is not None and isinstance(
+        result, _IntermediateProxy
+    ):
+        result._fast_rejection_reason = _fast_rejection_reason
+    if (block_transfer_to_fast or skipped_fast) and isinstance(
+        result, _FastSlowProxy
+    ):
+        if block_transfer_to_fast:
+            result.force_state(_State.SLOW)
+        else:
+            # Defer checking the result until a later operation needs it on GPU.
+            result.set_transfer_block_state(
+                _BlockState.TO_FAST_ON_MIXED_TYPE_ERROR
+            )
     return result, fast
 
 

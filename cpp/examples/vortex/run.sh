@@ -4,21 +4,28 @@
 
 # Build and run the Vortex read/write example with libcudf.
 #
-# 1. Set up libcudf, CUDA and Rust with Pixi.
+# 1. Ask before installing Pixi if needed, then use it to set up libcudf, CUDA and Rust.
 # 2. Select the latest stable Vortex release unless --ref is given.
 # 3. Build the C++ example and cache the Vortex CUDA library by commit.
-# 4. Convert and scan the sample file or compare NDS-H column scans.
+# 4. Scan the sample or NDS-H data. Add --compare to time both formats.
 
 set -euo pipefail
 
+readonly pixi_installer=https://pixi.sh/install.sh
 readonly vortex_url=https://github.com/vortex-data/vortex.git
 readonly scale_factor=10
 readonly lineitem_file="build/lineitem-sf$scale_factor.vortex"
+readonly lineitem_parquet="build/lineitem-sf$scale_factor.parquet"
+compare=false
 
 # Show how to select a demo and a Vortex revision.
 usage() {
   cat <<EOF
-Usage: $0 [--ndsh] [--ref REF]
+Usage: $0 [--ndsh] [--compare] [--ref REF]
+
+If Pixi is missing, the script asks before installing it with curl.
+To install Pixi yourself:
+  curl -fsSL $pixi_installer | sh
 
 From the cuDF repository root:
 
@@ -29,17 +36,44 @@ From the cuDF repository root:
   ./cpp/examples/vortex/run.sh --ndsh
   ./cpp/examples/vortex/build/vortex --scan cpp/examples/vortex/$lineitem_file l_shipdate
 
+  # Verify the same columns and compare Parquet and Vortex read times.
+  ./cpp/examples/vortex/run.sh --compare
+  ./cpp/examples/vortex/run.sh --ndsh --compare
+
   # Use a branch, tag or commit instead of the latest stable Vortex release.
   ./cpp/examples/vortex/run.sh --ref develop
   ./cpp/examples/vortex/run.sh --ndsh --ref 0.97.0
   ./cpp/examples/vortex/run.sh --ref 390302a43979701c9f59c015291237ea6e85da44
 
-To run the two steps separately after the sample demo:
+To run the commands separately after the sample demo:
 
   cd cpp/examples/vortex/build
   ./vortex --convert sample.parquet sample.vortex
   ./vortex --scan sample.vortex
+  ./vortex --compare sample.parquet sample.vortex
 EOF
+}
+
+# Use an existing Pixi installation or ask before installing it for the current user.
+ensure_pixi() {
+  if command -v pixi >/dev/null; then return; fi
+
+  local bin_dir=${PIXI_BIN_DIR:-${PIXI_HOME:-$HOME/.pixi}/bin}
+  export PATH="$PATH:$bin_dir"
+  if [[ -x $bin_dir/pixi ]]; then return; fi
+
+  local answer installer
+  if [[ -t 0 && -t 2 ]] && command -v curl >/dev/null; then
+    read -r -p "Run $pixi_installer to install Pixi in $bin_dir? [y/N] " answer
+    if [[ ${answer,,} == y || ${answer,,} == yes ]]; then
+      installer=$(curl -fsSL "$pixi_installer")
+      PIXI_NO_PATH_UPDATE=1 PIXI_NO_TELEMETRY=1 sh <<<"$installer"
+      return
+    fi
+  fi
+
+  echo 'Pixi is required. See https://pixi.sh/latest/installation/' >&2
+  return 1
 }
 
 # Run a command with libcudf and the toolchain from Vortex's vortex-cuda/pixi.toml.
@@ -106,6 +140,17 @@ build_example() {
   with_pixi cmake --build build -- --quiet
 }
 
+# Time the selected columns in Vortex alone or in both formats.
+scan_file() {
+  local parquet=$1 vortex=$2
+  shift 2
+  if [[ $compare == true ]]; then
+    build/vortex --compare "$parquet" "$vortex" "$@"
+  else
+    build/vortex --scan "$vortex" "$@"
+  fi
+}
+
 # Convert the sample and time a GPU scan separately from verification.
 run_sample() {
   local work=$1
@@ -114,27 +159,33 @@ run_sample() {
   fi
 
   build/vortex --convert build/sample.parquet "$work/sample.vortex"
-  build/vortex --scan "$work/sample.vortex"
+  scan_file build/sample.parquet "$work/sample.vortex"
 }
 
 # Label a timed lineitem scan, reading all columns if none are listed.
 scan_lineitem() {
-  printf '%-5s ' "$1"
+  printf '%-12s ' "$1 columns"
   shift
-  build/vortex --scan "$lineitem_file" "$@"
+  scan_file "$lineitem_parquet" "$lineitem_file" "$@"
 }
 
 # Generate lineitem once and compare a full scan with each query's column selection.
 run_ndsh() {
-  local work=$1
-  if [[ ! -f $lineitem_file ]]; then
-    echo "Generating lineitem at scale factor $scale_factor and verifying the conversion..."
+  local work=$1 parquet=$lineitem_parquet
+  if [[ ! -f $parquet && ( ! -f $lineitem_file || $compare == true ) ]]; then
+    echo "Generating lineitem at scale factor $scale_factor..."
     with_pixi uvx --quiet tpchgen-cli@4.0.0 parquet \
       --tables lineitem --scale-factor "$scale_factor" --output-dir "$work"
-    build/vortex --convert "$work/lineitem.parquet" "$lineitem_file"
+    parquet="$work/lineitem.parquet"
+  fi
+  if [[ ! -f $lineitem_file ]]; then
+    build/vortex --convert "$parquet" "$lineitem_file"
+  fi
+  if [[ $compare == true && $parquet != "$lineitem_parquet" ]]; then
+    mv -n "$parquet" "$lineitem_parquet"
   fi
 
-  echo "SF$scale_factor lineitem: all columns, then the columns used by each NDS-H query"
+  echo "NDS-H SF$scale_factor lineitem: read times, not query runtimes"
   scan_lineitem All
   scan_lineitem Q1  l_returnflag l_linestatus l_quantity l_extendedprice l_discount \
                     l_shipdate l_orderkey l_tax
@@ -150,6 +201,7 @@ main() (
   while (( $# )); do
     case $1 in
       --ndsh) ndsh=true ;;
+      --compare) compare=true ;;
       --ref)
         if [[ -z ${2:-} || $2 == -* ]]; then usage >&2; exit 1; fi
         ref=$2
@@ -161,11 +213,7 @@ main() (
     shift
   done
 
-  if ! command -v pixi >/dev/null; then
-    echo 'Install Pixi first: https://pixi.sh/latest/installation/' >&2
-    exit 1
-  fi
-
+  ensure_pixi
   cd "$(dirname "$0")"
   revision=$(resolve_revision "$ref")
   build_example "$revision"

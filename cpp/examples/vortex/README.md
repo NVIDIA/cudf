@@ -8,15 +8,24 @@ write GPU-readable Vortex files and read selected columns on the GPU.
 
 ## Run the example
 
-You need Linux, an NVIDIA GPU with a CUDA 13-compatible driver, and
-[Pixi](https://pixi.sh/latest/installation/). Run this from the cuDF root:
+You need Linux and an NVIDIA GPU with a CUDA 13-compatible driver.
+Run this from the cuDF root:
 
 ```bash
 ./cpp/examples/vortex/run.sh
 ```
 
-The script uses Pixi to build the example. It converts the sample Parquet
-file to Vortex, verifies the result on the GPU and times a scan.
+If [Pixi](https://pixi.sh/latest/installation/) is missing, type `y` at the
+prompt to install it with `curl` in `~/.pixi/bin`. The script leaves your
+shell settings unchanged. To install Pixi yourself instead:
+
+```bash
+curl -fsSL https://pixi.sh/install.sh | sh
+```
+
+Pixi provides libcudf, the CUDA toolkit and Rust. The script builds the
+example, converts the sample Parquet file to Vortex, verifies the result
+on the GPU and times a scan.
 
 The script uses the latest stable Vortex release. To use a branch, tag or
 full commit SHA instead, pass `--ref` to either demo:
@@ -27,20 +36,38 @@ full commit SHA instead, pass `--ref` to either demo:
 
 ## Convert Parquet to Vortex and scan it on the GPU
 
-The demo leaves `sample.parquet` next to the executable. To run the two
-steps separately, start from the cuDF root:
+The demo leaves `sample.parquet` next to the executable. From the cuDF root:
 
 ```bash
 cd cpp/examples/vortex/build
 ./vortex --convert sample.parquet sample.vortex
 ./vortex --scan sample.vortex
+./vortex --compare sample.parquet sample.vortex
 ```
 
 To use your own Parquet file, replace `sample.parquet` with its path.
 The table must be nonempty and have no list or struct columns. `--convert`
 verifies the output and never overwrites an existing file.
 
-## Compare GPU scans with NDS-H data
+## Compare Parquet and Vortex reads
+
+Add `--compare` to either demo to check that both formats return the same
+rows and columns before timing the reads. From the cuDF root:
+
+```bash
+./cpp/examples/vortex/run.sh --compare
+./cpp/examples/vortex/run.sh --ndsh --compare
+```
+
+The output shows the mean of five warm reads. A ratio of `2x` means the
+read took half as long as Parquet.
+
+- **Parquet** reads the selected columns into one cuDF table.
+- **Vortex scan** processes each GPU batch without keeping it.
+- **Vortex table** includes copying and combining the batches into one cuDF
+  table. Use this number if you need the whole result at once.
+
+## Scan NDS-H data
 
 From the cuDF root:
 
@@ -48,15 +75,21 @@ From the cuDF root:
 ./cpp/examples/vortex/run.sh --ndsh
 ```
 
-This generates the `lineitem` table at scale factor 10 for
-[cuDF's NDS-H benchmarks](../../benchmarks/ndsh/README.md). Compare the time
-to read all columns with the time to read only those each query needs.
-The demo doesn't run the queries themselves.
+The demo generates `lineitem` at scale factor 10. **All columns** reads the
+entire table as a baseline. The next five rows read only the columns used by
+[Q1, Q5, Q6, Q9 and Q10](../../benchmarks/ndsh/README.md), without running
+the queries.
 
-To read just the ship dates:
+The demo reuses the Vortex file even if you change `--ref`. With `--compare`,
+it also keeps the Parquet file.
+
+To read just the ship dates, pass the column name after the file paths.
+The second command needs the Parquet file from `--ndsh --compare`.
 
 ```bash
-./cpp/examples/vortex/build/vortex --scan cpp/examples/vortex/build/lineitem-sf10.vortex l_shipdate
+cd cpp/examples/vortex/build
+./vortex --scan lineitem-sf10.vortex l_shipdate
+./vortex --compare lineitem-sf10.parquet lineitem-sf10.vortex l_shipdate
 ```
 
 ## Read Vortex on the GPU in C++

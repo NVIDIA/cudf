@@ -640,8 +640,9 @@ class regex_parser {
           _chr = chr;
           return BOL;
         }
-        case 'Z': {
-          _chr = chr;
+        case 'Z':
+        case 'z': {
+          _chr = 'Z';  // \z is an alias of \Z
           return EOL;
         }
         default: {

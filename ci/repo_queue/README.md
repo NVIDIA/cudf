@@ -437,12 +437,17 @@ work merged within 180 days before issue creation. The preview cites the
 matching PR and terms. If no strong match is found or the lookup is
 unavailable, the script explains the stable rotation fallback.
 
-Expert suggestions must belong to a relevant codeowner team. Configure
+When the problem description mentions both pylibcudf and libcudf, an explicit
+standalone libcudf reproduction points to the native component. Existing
+component labels and title evidence still take precedence.
+
+Suggested contacts must belong to a relevant codeowner team. Configure
 volunteers under `triage_duty` in [policy.json](policy.json) as component-to-login
 lists (for example `{"Java": ["maintainer"], "repository": ["triager"]}`).
-The issue author is excluded. Without a configured roster the DM pilot keeps
-the codeowner rotation where available and uses the primary contact as the
-temporary fallback for unresolved cases. Existing assignees suppress a contact suggestion.
+The issue author is excluded. Duty contacts are eligible only if their
+membership in a relevant codeowner team can be verified. Otherwise the script
+uses codeowner rotation when available or leaves the suggestion blank for
+the DM recipient to confirm. Existing assignees suppress a contact suggestion.
 An existing component label together with an assignee suppresses the DM.
 
 Local previews use read-only GitHub calls and write the proposal to a private

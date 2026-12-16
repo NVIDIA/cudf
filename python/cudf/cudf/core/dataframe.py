@@ -606,9 +606,22 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
             return 0
         return len(spec.key.column)
 
-    def _has_uniform_dtype(self):
+    def _uses_single_block(self, rows, cols):
+        # Equal nullable dtypes still occupy separate pandas blocks. A
+        # nontrivial MultiIndex selection also uses per-column assignment.
+        if (
+            isinstance(self._frame.index, MultiIndex)
+            and not (isinstance(rows, slice) and rows == slice(None))
+        ) or (
+            self._frame._data.multiindex
+            and not (isinstance(cols, slice) and cols == slice(None))
+        ):
+            return False
         columns = self._frame._columns
-        return all(col.dtype == columns[0].dtype for col in columns)
+        dtype = columns[0].dtype
+        return isinstance(dtype, np.dtype) and all(
+            col.dtype == dtype for col in columns
+        )
 
     def _replacement_columns(self, rows, cols, value, width, paired):
         if is_scalar(value):
@@ -644,7 +657,7 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
                 not PANDAS_GE_31
                 and not isinstance(rows, range)
                 and not isinstance(cols, range)
-                and self._has_uniform_dtype()
+                and self._uses_single_block(rows, cols)
             ):
                 _shape_mismatch_error((size,), (nrows, 1))
             return (value,)
@@ -681,7 +694,7 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
             isinstance(rows, range)
             and isinstance(cols, range)
             and width > 1
-            and self._has_uniform_dtype()
+            and self._uses_single_block(rows, cols)
         )
         if paired and len(rows) not in (1, width):
             _shape_mismatch_error((len(rows),), (width,))
@@ -701,8 +714,9 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
             row_key = rows[0 if len(rows) == 1 else i] if paired else rows
             staged[col].iloc[row_key] = replacement
         if width > 1:
+            # Rebind the columns, keeping earlier selections independent.
             for col in targets.names:
-                targets[col]._mimic_inplace(staged._data[col], inplace=True)
+                self._frame._data[col] = staged._data[col]
 
 
 class _DataFrameiAtIndexer(_DataFrameIlocIndexer):

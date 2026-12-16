@@ -48,12 +48,13 @@ def test_datetimelike_iloc_ranges_match_pandas(dtype, shape):
     assert_eq(expected, actual._fsproxy_slow)
 
 
-def test_numeric_iloc_ranges_keep_gpu_execution(monkeypatch):
-    actual = xpd.DataFrame(np.arange(12).reshape(4, 3))
+@pytest.mark.parametrize("dtype", ["int64", "Int64"])
+def test_numeric_iloc_ranges_keep_gpu_execution(monkeypatch, dtype):
+    actual = xpd.DataFrame(np.arange(12).reshape(4, 3), dtype=dtype)
     with monkeypatch.context() as context:
         context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
         actual.iloc[range(2), range(2)] = np.array([100, 101])
-    expected = pd.DataFrame(np.arange(12).reshape(4, 3))
+    expected = pd.DataFrame(np.arange(12).reshape(4, 3), dtype=dtype)
     expected.iloc[range(2), range(2)] = np.array([100, 101])
     assert_eq(expected, actual._fsproxy_slow)
 
@@ -109,3 +110,13 @@ def test_iloc_datetime_array_precision():
     with pytest.raises(TypeError, match="Invalid value"):
         actual.iloc[[0, 1], [0, 1]] = replacement
     assert_eq(pd.DataFrame(values), actual._fsproxy_slow)
+
+
+def test_iloc_cannot_write_datetime_into_string_column():
+    for module in (pd, xpd):
+        frame = module.DataFrame({"a": ["before", "after"]})
+        with pytest.raises(TypeError, match="Invalid value"):
+            frame.iloc[:, [0]] = module.DataFrame(
+                {"a": module.to_datetime(["2024", "2025"])}
+            )
+        assert_eq(frame, pd.DataFrame({"a": ["before", "after"]}))

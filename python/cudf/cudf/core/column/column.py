@@ -1806,10 +1806,9 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         start, stop, step = key.indices(len(self))
         rng = range(start, stop, step)
         num_keys = len(rng)
+        self._check_scatter_key_length(num_keys, value)
         if num_keys == 0:
             return None
-
-        self._check_scatter_key_length(num_keys, value)
 
         if step == 1 and not isinstance(self.dtype, (StructDtype, ListDtype)):
             # NOTE: List & Struct dtypes aren't supported by both

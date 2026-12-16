@@ -295,6 +295,63 @@ TEST_F(HybridScanTest, PageIndexOverflowThrows)
   test_overflow(CorruptionType::OFFSET_INDEX);
 }
 
+TEST_F(HybridScanTest, CorruptPageIndexLeavesNoPageIndex)
+{
+  // 3 column chunks use the sequential parsing path and 300 column chunks use the parallel one
+  for (auto const num_columns : {3, 300}) {
+    SCOPED_TRACE(std::format("num_columns: {}", num_columns));
+
+    // Write a Parquet file with one row group and a page index
+    cudf::test::fixed_width_column_wrapper<int32_t> column{1, 2, 3, 4};
+    auto const table = cudf::table_view{std::vector<cudf::column_view>(num_columns, column)};
+    std::vector<char> parquet_buffer;
+    cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&parquet_buffer}, table)
+        .stats_level(cudf::io::statistics_freq::STATISTICS_COLUMN)
+        .build());
+
+    auto datasource          = cudf::io::datasource::create(cudf::host_span<std::byte const>{
+      reinterpret_cast<std::byte const*>(parquet_buffer.data()), parquet_buffer.size()});
+    auto const footer_buffer = cudf::io::parquet::fetch_footer_to_host(*datasource);
+    auto const options       = cudf::io::parquet_reader_options::builder().build();
+    auto const reader = std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(
+      *footer_buffer, options);
+
+    auto const page_index_byte_range = reader->page_index_byte_range();
+    ASSERT_FALSE(page_index_byte_range.is_empty());
+    auto const page_index_buffer =
+      cudf::io::parquet::fetch_page_index_to_host(*datasource, page_index_byte_range);
+
+    // Copy the page index and overwrite the offset index of the last column chunk with invalid
+    // bytes, so that parsing throws after all other column chunks are parsed
+    std::vector<uint8_t> corrupt_page_index(page_index_buffer->data(),
+                                            page_index_buffer->data() + page_index_buffer->size());
+    auto const& last_column_chunk = reader->parquet_metadata()->row_groups.back().columns.back();
+    auto const corrupt_begin = corrupt_page_index.begin() + (last_column_chunk.offset_index_offset -
+                                                             page_index_byte_range.offset());
+    std::fill(corrupt_begin, corrupt_begin + last_column_chunk.offset_index_length, uint8_t{0xFF});
+
+    EXPECT_THROW(reader->setup_page_index(corrupt_page_index), cudf::logic_error);
+
+    // No column chunk has a column index or an offset index after the failed call
+    for (auto const& row_group : reader->parquet_metadata()->row_groups) {
+      for (auto const& column_chunk : row_group.columns) {
+        EXPECT_FALSE(column_chunk.column_index.has_value());
+        EXPECT_FALSE(column_chunk.offset_index.has_value());
+      }
+    }
+
+    // The page index is not marked as set up, so a later call with valid bytes sets it up
+    reader->setup_page_index(*page_index_buffer);
+    for (auto const& row_group : reader->parquet_metadata()->row_groups) {
+      for (auto const& column_chunk : row_group.columns) {
+        EXPECT_TRUE(column_chunk.column_index.has_value());
+        EXPECT_TRUE(column_chunk.offset_index.has_value());
+      }
+    }
+  }
+}
+
 TEST_F(HybridScanTest, FilterRowGroupsOnlyAndScanSelectColumns)
 {
   srand(0xc0ffee);

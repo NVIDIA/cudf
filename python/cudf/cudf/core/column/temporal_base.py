@@ -163,20 +163,21 @@ class TemporalBaseColumn(ColumnBase, Scannable):
                     f"Invalid value '{value}' for dtype '{self.dtype}'"
                 )
         if (
-            isinstance(value, pd.arrays.DatetimeArray)
-            and self.dtype.kind == "M"
+            not is_scalar(value)
+            and getattr(getattr(value, "dtype", None), "kind", None)
+            == self.dtype.kind
         ):
-            # An unchecked cast to the target unit would silently truncate
-            # fractional timestamps before the scatter.
-            if value.dtype != self.dtype:
-                try:
-                    value = value.as_unit(self.time_unit, round_ok=False)
-                except (ValueError, OverflowError) as err:
-                    raise TypeError(
-                        f"Invalid value '{value}' for dtype '{self.dtype}'"
-                    ) from err
-            if value.dtype == self.dtype:
-                return as_column(value)
+            # Check exactness before scattering. A coarser unit can truncate
+            # fractional values and a finer unit can overflow.
+            original = as_column(value)
+            if original.dtype == self.dtype:
+                return original
+            converted = original.astype(self.dtype)
+            if not converted.astype(original.dtype).equals(original):
+                raise TypeError(
+                    f"Invalid value '{value}' for dtype '{self.dtype}'"
+                )
+            return converted
         return super()._cast_setitem_value(value)
 
     def _process_values_for_isin(

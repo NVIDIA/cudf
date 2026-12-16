@@ -59,6 +59,39 @@ def test_frame_iloc_reverse_columns_assignment(dtype, rows, columns):
     assert_eq(pd.DataFrame(expected), actual)
 
 
+@pytest.mark.parametrize(
+    "kind", ["Int64", "int64[pyarrow]", "rows", "columns"]
+)
+@pytest.mark.parametrize("key", [(range(2), range(2)), ([2, 0], [0])])
+def test_iloc_split_assignment(kind, key):
+    expected = pd.DataFrame(np.arange(6).reshape(3, 2))
+    if kind in {"rows", "columns"}:
+        labels = pd.MultiIndex.from_product(
+            [["a"], range(3 if kind == "rows" else 2)]
+        )
+        if kind == "rows":
+            expected.index = labels
+        else:
+            expected.columns = labels
+    else:
+        expected = expected.astype(kind)
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.iloc[key] = np.array([100, 101])
+    assert_eq(actual, expected)
+
+
+def test_iloc_reversed_assignment_preserves_prior_selection():
+    expected = pd.DataFrame(np.arange(6).reshape(3, 2))
+    actual = cudf.from_pandas(expected)
+    previous = actual[[0, 1]]
+    original = expected.copy()
+    for frame in (expected, actual):
+        frame.iloc[[2, 0], ::-1] = np.array([[10, 20], [30, 40]])
+    assert_eq(actual, expected)
+    assert_eq(previous, original)
+
+
 def test_iloc_numpy_integer_row_position():
     expected = pd.DataFrame({"a": [1]})
     actual = cudf.from_pandas(expected)

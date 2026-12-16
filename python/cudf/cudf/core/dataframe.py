@@ -1778,10 +1778,17 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if self.index.name is not None:
             index.name = self.index.name
         if self._num_columns:
-            # Reindex only the rows. Keep the original column level dtypes.
-            resized = self.reindex(index=index)
+            # Native cuDF represents missing rows with a mask. Reindex only
+            # in pandas mode, where introducing nulls can promote the dtype.
+            if get_option("mode.pandas_compatible"):
+                columns = self.reindex(index=index)._columns
+            else:
+                columns = tuple(
+                    column_empty(row_count=len(index), dtype=col.dtype)
+                    for col in self._columns
+                )
             self._data = self._data._from_columns_like_self(
-                resized._columns, verify=False
+                columns, verify=False
             )
         self._index = index
 

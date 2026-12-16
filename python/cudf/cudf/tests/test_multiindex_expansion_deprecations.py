@@ -278,3 +278,22 @@ def test_empty_frame_assignment_keeps_categorical_levels():
     actual[("a", "x")] = cudf.from_pandas(rhs)
     pd.testing.assert_index_equal(actual.columns, columns, exact=True)
     assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("multiindex", [False, True])
+def test_empty_frame_assignment_untouched_dtype(compatible, multiindex):
+    keys = [("a", "x"), ("b", "y")] if multiindex else ["a", "b"]
+    expected = pd.DataFrame({key: pd.Series(dtype="int16") for key in keys})
+    rhs = pd.Series([1, 2], index=[4, 5])
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        actual = cudf.from_pandas(expected)
+        expected[keys[0]] = rhs
+        actual[keys[0]] = cudf.from_pandas(rhs)
+        assert_eq(actual.index, expected.index)
+        assert_eq(actual[keys[0]], expected[keys[0]])
+        if compatible:
+            assert_eq(actual, expected)
+        else:
+            assert actual[keys[1]].dtype == np.dtype("int16")
+            assert actual[keys[1]].isna().all()

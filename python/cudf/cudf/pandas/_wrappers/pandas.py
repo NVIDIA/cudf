@@ -303,6 +303,13 @@ def _ExcelWriter__init__(self, *args, **kwargs):
     pass
 
 
+def _groupby_fast_rejection(*args, **kwargs):
+    # cuDF rejects literal observed=False before inspecting the data.
+    if kwargs.get("observed") is False:
+        return "observed parameter is not yet implemented"
+    return None
+
+
 DataFrame = make_final_proxy_type(
     "DataFrame",
     cudf.DataFrame,
@@ -310,6 +317,9 @@ DataFrame = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=cudf.from_pandas,
     additional_attributes={
+        "groupby": _FastSlowAttribute(
+            "groupby", fast_rejection=_groupby_fast_rejection
+        ),
         "__array__": array_method,
         "__dir__": _DataFrame__dir__,
         "__arrow_c_stream__": _FastSlowAttribute("__arrow_c_stream__"),
@@ -404,6 +414,9 @@ Series = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=_slow_to_fast_series,
     additional_attributes={
+        "groupby": _FastSlowAttribute(
+            "groupby", fast_rejection=_groupby_fast_rejection
+        ),
         "__array__": array_method,
         "__array_function__": array_function_method,
         "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),

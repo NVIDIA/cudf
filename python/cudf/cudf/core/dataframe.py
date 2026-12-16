@@ -4302,6 +4302,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         return self._mimic_inplace(outdf, inplace=inplace)
 
     @_performance_tracking
+    @docutils.copy_docstring(IndexedFrame.duplicated)
+    def duplicated(
+        self, subset=None, keep: Literal["first", "last", False] = "first"
+    ) -> Series:
+        if PANDAS_GE_31 and self.empty:
+            return Series._from_column(
+                as_column(False, length=len(self)),
+                index=self.index,
+                attrs=self.attrs,
+            )
+        return super().duplicated(subset=subset, keep=keep)
+
+    @_performance_tracking
     def pop(self, item):
         """Return a column and drop it from the DataFrame."""
         popped = self[item]
@@ -8241,25 +8254,24 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             # Legacy stack consumes one level at a time. Repeating a position
             # selects the next remaining level at that position.
             remaining = list(range(self._data.nlevels))
-            if all(lv in self._data.level_names for lv in level):
-                level_indices = []
-                names = list(self._data.level_names)
-                for lv in level:
-                    if lv in names:
-                        pos = names.index(lv)
-                    elif isinstance(lv, int):
-                        pos = lv
-                    else:
-                        raise KeyError(f"Level {lv} not found")
-                    level_indices.append(remaining.pop(pos))
-                    names.pop(pos)
-            else:
-                positions = list(level_indices)
-                level_indices = []
-                while positions:
-                    pos = positions.pop(0)
-                    level_indices.append(remaining.pop(pos))
-                    positions = [i - (i > pos) for i in positions]
+            names = list(self._data.level_names)
+            by_name = all(lv in names for lv in level)
+            pending = list(level if by_name else level_indices)
+            level_indices = []
+            while pending:
+                request = pending.pop(0)
+                # Each stack resolves even a normalized position as a name
+                # first, against the levels that are still present.
+                if request in names:
+                    pos = names.index(request)
+                elif isinstance(request, int):
+                    pos = request
+                else:
+                    raise KeyError(f"Level {request} not found")
+                level_indices.append(remaining.pop(pos))
+                names.pop(pos)
+                if not by_name:
+                    pending = [i - (i > request) for i in pending]
 
         unnamed_levels_indices = [
             i for i in range(self._data.nlevels) if i not in level_indices

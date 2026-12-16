@@ -848,6 +848,8 @@ STREAMING_ENGINE_TESTS_TO_SKIP: Mapping[str, str] = {
 
 STREAMING_ENGINE_TESTS_TO_SKIP_SMALL_BLOCKSIZE: Mapping[str, str] = {
     "tests/unit/streaming/test_streaming_window.py::test_window_scalar_order_key": "Too slow with --inject-gpu-engine-blocksize=small: the 20,000-row frame becomes ~5,000 4-row chunks and the window shuffle partitions each chunk into ~5,000 pieces (quadratic), exceeding the CI test timeout",
+    "tests/unit/io/test_parquet_dictionary_codes.py::test_dictionary_codes_group_by_mixed_sources_with_evictions": "Hangs with --inject-gpu-engine-blocksize=small: the 120,000 rows become ~30,000 4-row chunks and the group by shuffle partitions each chunk into thousands of pieces (quadratic)",
+    "tests/unit/io/test_parquet_dictionary_codes.py::test_dictionary_codes_group_by_two_keys_partly_cached": "Hangs with --inject-gpu-engine-blocksize=small: the 100,000 rows become ~25,000 4-row chunks and the group by shuffle partitions each chunk into thousands of pieces (quadratic)",
     "tests/benchmark/test_group_by.py::test_groupby_h2oai_q1": "Too slow with --inject-gpu-engine-blocksize=small",
     "tests/benchmark/test_group_by.py::test_groupby_h2oai_q2": "Too slow with --inject-gpu-engine-blocksize=small",
     "tests/benchmark/test_group_by.py::test_groupby_h2oai_q3": "Too slow with --inject-gpu-engine-blocksize=small",

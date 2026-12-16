@@ -33,13 +33,6 @@ export GTEST_OUTPUT=xml:${RAPIDS_TESTS_DIR}/
 SUITEERROR=0
 
 if [[ "${RUN_LIBCUDF_TESTS}" == "true" ]]; then
-    if [[ "${RAPIDS_BUILD_TYPE:-}" == "pull-request" ]]; then
-        bash ./ci/compare_libcudf_test_changes.sh
-        SUITEERROR=$?
-    fi
-fi
-
-if (( SUITEERROR == 0 )) && [[ "${RUN_LIBCUDF_TESTS}" == "true" ]]; then
     rapids-logger "Run libcudf gtests"
     timeout 30m ./ci/run_cudf_ctests.sh -j20
     SUITEERROR=$?

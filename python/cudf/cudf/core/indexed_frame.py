@@ -4109,11 +4109,6 @@ class IndexedFrame(Frame):
             )
 
             if not idx_dtype_match:
-                column_names = (
-                    column_names
-                    if column_names is not None
-                    else df._data.to_pandas_index
-                )
                 df = cudf.DataFrame()
             else:
                 rhs = cudf.DataFrame._from_data(
@@ -4165,7 +4160,8 @@ class IndexedFrame(Frame):
         level_dtypes = None
         source_columns = None
         if column_names is None:
-            names = list(df._column_names)
+            # The all-null path above drops the data, not the column keys.
+            names = self._column_names
             level_names = self._data.level_names
             level_dtypes = self._data.level_dtypes
             multiindex = self._data.multiindex

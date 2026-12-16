@@ -264,3 +264,28 @@ def test_rename_column_preserves_wide_integer_keys(wide):
     assert result[wide].iloc[0] == 2
     assert result[2**53].iloc[0] == 3
     assert int(result.columns[1]) == int(wide)
+
+
+def test_rename_uses_stored_wide_integer_label():
+    wide = 2**53 + 1
+    frame = cudf.DataFrame({0.5: [1], wide: [2]})
+    renamed = frame.rename(columns={wide: "exact", wide - 1: "rounded"})
+    assert renamed["exact"].iloc[0] == 2
+    assert frame.rename(columns={wide - 1: "rounded"})[wide].iloc[0] == 2
+
+
+def test_rename_empty_nan_column_replacement():
+    frame = cudf.DataFrame({np.nan: [], 2.0: []}).rename(columns={2.0: 3.0})
+    frame[float("nan")] = [9]
+    assert frame[float("nan")].iloc[0] == 9
+    assert frame[3.0].isna().all()
+
+
+@pytest.mark.parametrize("key", [float("nan"), (float("nan"),)])
+def test_empty_multiindex_duplicate_nan_insert(key):
+    columns = pd.MultiIndex.from_tuples([(np.nan, "")])
+    expected = pd.DataFrame(columns=columns)
+    frame = cudf.from_pandas(expected)
+    with pytest.raises(ValueError, match="already exists"):
+        frame.insert(0, key, [1])
+    assert_eq(frame, expected)

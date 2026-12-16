@@ -1815,9 +1815,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                             # only this column instead of rebuilding them.
                             self._data[arg] = value
                             return
+                        # Set membership also matches NaN keys by identity.
+                        target = {self._data._resolve_nan_key(arg)}
                         new_columns = (
                             value
-                            if key == arg
+                            if key in target
                             else column_empty(
                                 row_count=length, dtype=col.dtype
                             )
@@ -4094,6 +4096,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         if len(self) == 0:
             # Reject a duplicate before adopting the inserted values' index.
+            name = self._data._pad_key(name)
             if name in self._data:
                 raise ValueError(f"Cannot insert '{name}', already exists")
             if isinstance(value, (pd.Series, Series)):
@@ -4509,8 +4512,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 # Keep the mapper outputs as well as pandas' normalized
                 # labels, without calling user code twice.
                 mapped = []
+                # A pandas display Index can round wide integer keys to
+                # floats. Feed the mapper the stored keys in column order.
+                stored = iter(self._column_names)
 
-                def rename_label(label):
+                def rename_label(_):
+                    label = next(stored)
                     new = (
                         columns(label)
                         if callable(columns)

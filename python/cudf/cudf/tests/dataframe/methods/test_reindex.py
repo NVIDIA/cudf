@@ -281,3 +281,12 @@ def test_multiindex_reindex_preserves_unused_levels(codes, rows):
     assert target.names == ["key", "field"]
     if rows is not None:
         assert source.columns.names == ["key", "field"]
+
+
+def test_reindex_rows_keeps_distinct_wide_integer_columns():
+    wide = 2**53 + 1
+    frame = cudf.DataFrame({0.5: [1], wide: [2], wide - 1: [3]})
+    result = frame.reindex(index=["missing"])
+    assert result.shape == (1, 3)
+    assert result[wide].isna().all()
+    assert result[wide - 1].isna().all()

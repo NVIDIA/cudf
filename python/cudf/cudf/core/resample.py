@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import pandas as pd
 
 import cudf
+from cudf.api.types import is_bool
 from cudf.core._compat import PANDAS_GE_31
 from cudf.core.abc import Serializable
 from cudf.core.column.column import deserialize_columns
@@ -191,16 +192,14 @@ class DataFrameResampler(_Resampler, DataFrameGroupBy):
         ):
             key = _resampler_selection_key(key)
             self._validate_selection(key)
-            selected = self.obj[key]
-            if len(selected) != len(self.obj):
-                # pandas can treat boolean selectors as a row mask while
-                # retaining the original bins. Aggregation is pandas-specific.
-                raise NotImplementedError(
-                    "Boolean selection changes the resampler's row count"
-                )
+            grouping = self.grouping
+            if key and all(map(is_bool, key)) and not all(key):
+                selected, grouping = grouping._select_rows(self.obj, key)
+            else:
+                selected = self.obj[key]
             child = DataFrameGroupBy(
                 selected,
-                self.grouping,
+                grouping,
                 sort=self._sort,
                 dropna=self._dropna,
                 as_index=self._as_index,
@@ -221,6 +220,34 @@ class SeriesResampler(_Resampler, SeriesGroupBy):
 
 class _ResampleGrouping(_Grouping):
     bin_labels: Index
+    _last_bin_counts: tuple[int, int] | None = None
+
+    def _select_rows(self, obj, mask):
+        # pandas applies the mask in time order, then reduces the compacted
+        # values at the original bin offsets. Only the last bin can shrink.
+        times = (
+            obj._data[self._named_columns[0]]
+            if self._named_columns
+            else obj.index.get_level_values(self.names[0])._column
+        )
+        bins = self._key_columns[0]
+        if not times.is_monotonic_increasing:
+            order = times.argsort()
+            obj = obj.take(order)
+            bins = bins.take(order)
+        selected = obj[mask]
+        last_start = int(
+            bins.searchsorted(bins.slice(-1, len(bins))).element_indexing(0)
+        )
+        if last_start >= len(selected):
+            raise IndexError("Bin starts beyond the selected rows")
+        result = self.copy(deep=False)
+        result._key_columns = [bins.slice(0, len(selected))]
+        result._last_bin_counts = (
+            len(selected) - last_start,
+            len(bins) - last_start,
+        )
+        return selected, result
 
     _reduction_identities = {
         "SUM": 0,
@@ -275,6 +302,21 @@ class _ResampleGrouping(_Grouping):
                         col, kind, observed
                     )
         result.index = index
+        if self._last_bin_counts is not None:
+            # pandas uses the original bin size for the mean denominator.
+            kept, size = self._last_bin_counts
+            if func == "size":
+                result.iloc[-1] = size
+            elif not isinstance(func, str):
+                for col, kind in zip(result._columns, func, strict=True):
+                    if kind == "MEAN":
+                        col[-1:] = col.slice(-1, len(col)) * kept / size
+                    elif kind == "COUNT":
+                        if len(self._obj) != 1:
+                            raise ValueError(
+                                "Mask and grouping lengths differ"
+                            )
+                        col[-1:] = col.slice(-1, len(col)) * size
         return result
 
     def __init__(self, obj, by=None, level=None):
@@ -289,6 +331,7 @@ class _ResampleGrouping(_Grouping):
         result._key_columns = out._key_columns
         result.bin_labels = self.bin_labels.copy(deep=deep)
         result._freq = self._freq
+        result._last_bin_counts = self._last_bin_counts
         return result
 
     @property
@@ -306,6 +349,7 @@ class _ResampleGrouping(_Grouping):
         header["__bin_labels"] = labels_head
         header["__bin_labels_count"] = len(labels_frames)
         header["_freq"] = self._freq
+        header["_last_bin_counts"] = self._last_bin_counts
         frames.extend(labels_frames)
         return header, frames
 
@@ -323,6 +367,7 @@ class _ResampleGrouping(_Grouping):
             header["__bin_labels"], frames[-header["__bin_labels_count"] :]
         )
         out._freq = header["_freq"]
+        out._last_bin_counts = header.get("_last_bin_counts")
         return out
 
     def _handle_frequency_grouper(self, by):

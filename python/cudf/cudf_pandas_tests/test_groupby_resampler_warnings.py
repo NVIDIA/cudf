@@ -195,3 +195,55 @@ def test_resampler_literal_tuple_matches_pandas(components, monkeypatch):
         assert_eq(expected, actual._fsproxy_slow)
     else:
         assert expected == actual
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize("box", [list, tuple])
+@pytest.mark.parametrize(
+    "mask,op",
+    [
+        ([False, True], "sum"),
+        ([False, True], "count"),
+        ([False, True, True, True], "sum"),
+        ([False, True, True, True], "size"),
+        ([False, True, True, True], "mean"),
+    ],
+)
+def test_resampler_boolean_row_subset_keeps_bins(box, mask, op, monkeypatch):
+    dates = pd.date_range("2024-01-01", periods=len(mask)).to_numpy()
+    if len(mask) > 2:
+        dates = dates[::-1].copy()
+    data = {True: range(len(mask)), False: range(5, 5 + len(mask))}
+
+    def select(module):
+        source = module.DataFrame(data, index=dates)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", pd.errors.Pandas4Warning)
+            return getattr(source.resample("2D")[box(mask)], op)()
+
+    expected = select(pd)
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        result = select(xpd)
+    assert_eq(expected, result._fsproxy_slow)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+def test_resampler_tuple_prefix_validated_before_dispatch(monkeypatch):
+    columns = pd.MultiIndex.from_tuples([("a", "b", "x"), ("a", "b", "y")])
+    dates = pd.date_range("2024-01-01", periods=2).to_numpy()
+    errors = []
+    for module in (pd, xpd):
+        source = module.DataFrame(
+            [[1, 2], [3, 4]], columns=columns, index=dates
+        )
+        grouped = source.resample("2D")
+        with (
+            monkeypatch.context() as context,
+            pytest.warns(pd.errors.Pandas4Warning, match="tuple"),
+            pytest.raises(TypeError) as error,
+        ):
+            context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+            grouped[("a", "b")]
+        errors.append(str(error.value))
+    assert errors[0] == errors[1]

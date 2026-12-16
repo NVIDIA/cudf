@@ -4740,8 +4740,13 @@ class _Grouping(Serializable):
 
         This is mainly used in transform-like operations.
         """
-        value_columns = self._obj._data.select_by_label(
-            self._values_column_names
+        # Boolean column labels would be interpreted as a mask by
+        # select_by_label. Construct the positional mask explicitly.
+        value_columns = self._obj._data.select_by_index(
+            [
+                name not in self._named_columns
+                for name in self._obj._column_names
+            ]
         )
         return self._obj.__class__._from_data(value_columns)
 

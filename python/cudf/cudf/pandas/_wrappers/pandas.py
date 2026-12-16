@@ -1416,10 +1416,9 @@ def _DataFrameResampler_getitem(self, key):
         if (
             isinstance(source, cudf.core.resample.DataFrameResampler)
             and not self._fsproxy_parents_changed()
-            and key in source.obj._data
         ):
-            # Invalid components are a public input error. Raise it before
-            # a backend retry can log the literal label and exception.
+            # Validate the components even for a partial MultiIndex key
+            # before a backend retry can log the labels and exception.
             source._validate_selection(labels)
         key = labels
     return _resampler_getitem(self, key)

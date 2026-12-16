@@ -1043,7 +1043,10 @@ def test_rowwise_ops_datetime_dtypes_pdbug():
 @pytest.mark.parametrize("method", ["skew", "kurtosis"])
 @pytest.mark.parametrize("mixed", [True, False])
 @pytest.mark.parametrize("skipna", [True, False])
-def test_moments_axis_none_uses_original_values(method, mixed, skipna):
+@pytest.mark.parametrize("nan_as_null", [False, True])
+def test_moments_axis_none_uses_original_values(
+    method, mixed, skipna, nan_as_null
+):
     frame = pd.DataFrame(
         {
             "a": pd.Series(
@@ -1053,7 +1056,9 @@ def test_moments_axis_none_uses_original_values(method, mixed, skipna):
             "c": [2.0, 2.0, 2.0, 2.0],
         }
     )
-    actual = getattr(cudf.from_pandas(frame), method)(axis=None, skipna=skipna)
+    actual = getattr(cudf.from_pandas(frame, nan_as_null=nan_as_null), method)(
+        axis=None, skipna=skipna
+    )
     expected = getattr(frame, method)(axis=None, skipna=skipna)
     np.testing.assert_allclose(actual, expected)
 

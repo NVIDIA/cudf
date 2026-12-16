@@ -76,21 +76,24 @@ def test_fallback_on_concat_zlice(spmd_engine_factory) -> None:
         assert_gpu_result_equal(q, engine=streaming_engine)
 
 
+@pytest.mark.parametrize("nranks", [1, 2])
 @pytest.mark.parametrize(
-    "kind, expected_unbounded",
+    "kind, single_rank_unbounded, multi_rank_unbounded",
     [
-        ("drained", False),
-        ("undrained", True),
-        ("shuffle", True),
-        ("groupby", True),
-        ("groupby_after_drain", False),
-        ("groupby_undrained", True),
-        ("rejoin", True),
-        ("nested", True),
-        ("duplicate", True),
+        ("drained", False, False),
+        ("undrained", True, True),
+        ("shuffle", False, True),
+        ("groupby", False, True),
+        ("groupby_after_drain", False, False),
+        ("groupby_undrained", True, True),
+        ("rejoin", True, True),
+        ("nested", True, True),
+        ("duplicate", True, True),
     ],
 )
-def test_fanout_requires_independent_drains(kind, expected_unbounded):
+def test_fanout_requires_independent_drains(
+    kind, single_rank_unbounded, multi_rank_unbounded, nranks
+):
     source = Empty({})
     shared = Projection(source.schema, source)
     peer = Projection({}, shared)
@@ -114,14 +117,16 @@ def test_fanout_requires_independent_drains(kind, expected_unbounded):
     else:
         root = HConcat({}, *flags, left, peer)
 
-    fanout = determine_fanout_nodes(root)
+    fanout = determine_fanout_nodes(root, nranks=nranks)
+    expected_unbounded = single_rank_unbounded if nranks == 1 else multi_rank_unbounded
     assert fanout[shared].unbounded == expected_unbounded
     assert fanout[shared].num_consumers == 2
     assert source not in fanout
 
 
+@pytest.mark.parametrize("nranks", [1, 2])
 @pytest.mark.parametrize("sink_on_left", [False, True])
-def test_fanout_streaming_sink_drains_independently(sink_on_left):
+def test_fanout_streaming_sink_drains_independently(sink_on_left, nranks):
     shared = Projection({}, Empty({}))
     sink = Sink(
         {},
@@ -139,7 +144,7 @@ def test_fanout_streaming_sink_drains_independently(sink_on_left):
     flags = False, True, True
     root = HConcat({}, *flags, *children)
 
-    fanout = determine_fanout_nodes(root)
+    fanout = determine_fanout_nodes(root, nranks=nranks)
     assert not fanout[shared].unbounded
     assert fanout[shared].num_consumers == 2
 

@@ -143,12 +143,13 @@ def evaluate_logical_plan(
     return result, metadata_collector
 
 
-def determine_fanout_nodes(ir: IR) -> dict[IR, FanoutInfo]:
+def determine_fanout_nodes(ir: IR, *, nranks: int) -> dict[IR, FanoutInfo]:
     """
     Use bounded fanout only when every branch can drain independently.
 
-    Every downstream path must reach a reliable drainer through unary default
-    actors. Custom actors may wait for other ranks before draining their input.
+    Every downstream path must reach a reliable drainer through unary actors.
+    For multiple ranks, the intermediate operations must use default actors,
+    because custom actors may introduce inter-rank dependencies.
     """
     unbounded = {ir}
     default_handler = generate_ir_sub_network.dispatch(IR)
@@ -160,7 +161,10 @@ def determine_fanout_nodes(ir: IR) -> dict[IR, FanoutInfo]:
         if (
             node in unbounded
             or len(node.children) != 1
-            or generate_ir_sub_network.dispatch(type(node)) is not default_handler
+            or (
+                nranks > 1
+                and generate_ir_sub_network.dispatch(type(node)) is not default_handler
+            )
         ):
             unbounded.update(node.children)
     return {
@@ -222,7 +226,7 @@ def generate_network(
     The network nodes and output hook.
     """
     # Determine which nodes need fanout
-    fanout_nodes = determine_fanout_nodes(ir)
+    fanout_nodes = determine_fanout_nodes(ir, nranks=comm.nranks)
 
     # Collect partitioning requests any optimizations might consume them
     dynamic_planning = config_options.executor.dynamic_planning

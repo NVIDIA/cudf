@@ -143,6 +143,21 @@ def test_narrow_index_exact_labels(indexer, frame):
 
 
 @pytest.mark.parametrize("indexer", ["at", "loc"])
+@pytest.mark.parametrize(
+    "key", [np.int64(128), np.int32(128), np.int16(512), 512]
+)
+def test_narrow_index_integer_label_dtype(indexer, key):
+    expected = pd.Series([1], index=pd.Index([-1], dtype="int8"))
+    actual = cudf.from_pandas(expected)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", pd.errors.Pandas4Warning)
+        for obj in (expected, actual):
+            getattr(obj, indexer)[key] = 9
+    assert actual.index.dtype == expected.index.dtype
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("indexer", ["at", "loc"])
 def test_row_append_unselected_column(indexer):
     expected = pd.DataFrame(
         {"a": [1.0], "b": [2]}, index=pd.Index([255], dtype="uint8")

@@ -307,8 +307,15 @@ class _FrameIndexer:
                 and idx.dtype.kind in "iu"
                 and idx.dtype.itemsize < 8
             ):
+                if isinstance(key_val, np.integer):
+                    dtype = key_val.dtype
+                elif idx.dtype.kind == "i" and 0 <= key_val < 2**63:
+                    # min_scalar_type prefers unsigned integers. The bitwise
+                    # complement needs exactly the same signed width.
+                    dtype = np.min_scalar_type(~key_val)
+                else:
+                    dtype = np.min_scalar_type(key_val)
                 # Combining uint64 and a signed index would round via float64.
-                dtype = np.min_scalar_type(key_val)
                 if idx.dtype.kind == "i" and dtype == np.dtype("uint64"):
                     if int(key_val) <= np.iinfo(np.int64).max:
                         dtype = np.dtype("int64")

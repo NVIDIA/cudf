@@ -399,7 +399,13 @@ def _at_setitem(self, key, value):
 
     def set_or_defer(assign, indexer, key, value):
         nonlocal deferred
-        if isinstance(indexer, pd.core.indexing._AtIndexer):
+        if not isinstance(
+            indexer,
+            (
+                cudf.core.series._SeriesAtIndexer,
+                cudf.core.dataframe._DataFrameAtIndexer,
+            ),
+        ):
             # Debug mode also calls this on the live pandas object. Do not
             # commit a deferred write before its warning has run.
             if deferred is None:

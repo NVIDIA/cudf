@@ -3,6 +3,7 @@
 
 import warnings
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -12,10 +13,19 @@ from cudf.pandas.module_accelerator import disable_module_accelerator
 
 
 @pytest.mark.parametrize(
-    "kind", ["series", "multiindex", "dataframe", "duplicate"]
+    "kind",
+    ["series", "multiindex", "dataframe", "duplicate", "nested", "wide"],
 )
 def test_at_expansion_warns_once_before_fallback(kind):
     def make_frame():
+        if kind == "nested":
+            return pd.Series([1, 2], index=[0, 1]), ((0, 1),), 9
+        if kind == "wide":
+            return (
+                pd.Series([1], index=pd.Index([0], dtype="int8")),
+                np.uint64(2**63 + 1),
+                9,
+            )
         if kind == "duplicate":
             index = pd.MultiIndex.from_tuples([("x", 0), ("x", 0)])
             return (
@@ -33,7 +43,7 @@ def test_at_expansion_warns_once_before_fallback(kind):
     def insert(frame, key, value):
         try:
             frame.at[key] = value
-        except (TypeError, ValueError) as error:
+        except (pd.errors.IndexingError, TypeError, ValueError) as error:
             return type(error), str(error)
         return None
 

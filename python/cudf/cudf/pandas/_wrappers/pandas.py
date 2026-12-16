@@ -411,9 +411,12 @@ def _at_setitem(self, key, value):
     _fast_slow_function_call(set_or_defer, operator.setitem, self, key, value)
     if deferred is not None:
         warn_at_expansion(deferred)
+        parent = self._fsproxy_parents[0]
         if deferred == "Series":
-            key = at_series_key(key)
-        self._fsproxy_parents[0].loc[key] = value
+            key = at_series_key(
+                key, expanding_index=parent._fsproxy_wrapped.index
+            )
+        parent.loc[key] = value
 
 
 _SeriesAtIndexer = make_intermediate_proxy_type(

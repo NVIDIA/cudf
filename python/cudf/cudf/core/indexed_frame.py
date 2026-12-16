@@ -300,6 +300,7 @@ class _FrameIndexer:
                     new_index_col, name=int_idx.name
                 )
         else:
+            index_col = idx._column
             if (
                 is_integer(key_val)
                 and isinstance(idx.dtype, np.dtype)
@@ -309,9 +310,20 @@ class _FrameIndexer:
                 # Combining uint64 and a signed index would round via float64.
                 dtype = np.min_scalar_type(key_val)
                 if idx.dtype.kind == "i" and dtype == np.dtype("uint64"):
-                    dtype = np.dtype("int64")
+                    if int(key_val) <= np.iinfo(np.int64).max:
+                        dtype = np.dtype("int64")
+                    elif cudf.get_option("mode.pandas_compatible"):
+                        raise MixedTypeError(
+                            "Mixed signed and unsigned labels require object storage"
+                        )
+                    elif index_col.is_all_null or index_col.min() >= 0:
+                        index_col = index_col.astype(dtype)
+                    elif int(float(key_val)) != int(key_val):
+                        raise MixedTypeError(
+                            "Cannot represent both negative and unsigned labels exactly"
+                        )
                 key_val = dtype.type(int(key_val))
-            new_index_col = _append_new_row(idx._column, key_val)
+            new_index_col = _append_new_row(index_col, key_val)
             idx_copy = cudf.Index._from_column(new_index_col, name=idx.name)
 
         # Build a complete row before replacing any columns. Unselected

@@ -459,23 +459,28 @@ class _SeriesAtIndexer(_SeriesLocIndexer):
             not is_scalar(label) for label in labels
         ):
             raise indexing_utils.invalid_at_indexer(key)
-        if isinstance(self._frame.index, cudf.MultiIndex):
-            if not isinstance(key, slice) and key not in self._frame.index:
-                return False
-            super().__setitem__(key, value)
-        else:
-            try:
+        multiindex = isinstance(self._frame.index, cudf.MultiIndex)
+        if isinstance(key, tuple) and (not multiindex or not key):
+            # A tuple is a single missing label, never a sequence of rows.
+            return False
+        try:
+            if multiindex and not isinstance(key, slice):
+                position = self._frame.index.get_loc(key)
+            else:
                 position = self._loc_to_iloc(key)
-            except KeyError:
-                return False
-            self._set_by_position(position, value)
+        except KeyError:
+            return False
+        self._set_by_position(position, value)
         return True
 
     @_performance_tracking
     def __setitem__(self, key, value):
         if not self._set_existing(key, value):
             indexing_utils.warn_at_expansion(type(self._frame).__name__)
-            super().__setitem__(indexing_utils.at_series_key(key), value)
+            key = indexing_utils.at_series_key(
+                key, expanding_index=self._frame.index
+            )
+            super().__setitem__(key, value)
 
 
 class Series(SingleColumnFrame, IndexedFrame):

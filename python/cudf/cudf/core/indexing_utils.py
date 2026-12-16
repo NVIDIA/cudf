@@ -106,8 +106,21 @@ def invalid_at_indexer(legacy_error: object) -> pd.errors.InvalidIndexError:
     return pd.errors.InvalidIndexError(legacy_error)
 
 
-def at_series_key(key: Any) -> Any:
-    return key[0] if isinstance(key, tuple) and len(key) == 1 else key
+def at_series_key(key: Any, *, expanding_index=None) -> Any:
+    if isinstance(key, tuple) and len(key) == 1:
+        key = key[0]
+    if isinstance(key, tuple) and expanding_index is not None:
+        # pandas validates the remaining dimensions after warning on a miss.
+        if not key:
+            raise ValueError(
+                "Not enough indexers for scalar access (setting)!"
+            )
+        if isinstance(expanding_index, (MultiIndex, pd.MultiIndex)):
+            return key
+        if len(key) > 1:
+            raise pd.errors.IndexingError("Too many indexers")
+        return key[0]
+    return key
 
 
 def warn_at_expansion(name: str) -> None:

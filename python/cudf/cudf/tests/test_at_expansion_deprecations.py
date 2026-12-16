@@ -3,11 +3,13 @@
 
 import warnings
 
+import numpy as np
 import pandas as pd
 import pytest
 
 import cudf
 from cudf.core._compat import PANDAS_GE_31
+from cudf.errors import MixedTypeError
 from cudf.testing import assert_eq
 
 
@@ -186,3 +188,52 @@ def test_at_existing_label_single_lookup(monkeypatch):
     obj.at[4] = 7
     assert calls == [4]
     assert obj.to_arrow().to_pylist() == [7, 2]
+
+
+@pytest.mark.parametrize("key", [((0, 1),), (0, 1), ()])
+def test_at_tuple_on_flat_series_is_not_a_row_list(key):
+    expected = pd.Series([1, 2], index=[0, 1])
+    actual = cudf.from_pandas(expected)
+
+    def assign(series):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises((pd.errors.IndexingError, ValueError)) as exc:
+                series.at[key] = 9
+        return (
+            type(exc.value),
+            str(exc.value),
+            [(w.category, str(w.message)) for w in caught],
+        )
+
+    assert assign(actual) == assign(expected)
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("key", [((0, 1),), (0, 1)])
+def test_at_tuple_selects_one_multiindex_label(key):
+    index = pd.MultiIndex.from_tuples([(0, 1), (1, 0)])
+    expected = pd.Series([1, 2], index=index)
+    actual = cudf.from_pandas(expected)
+    expected.at[key] = 9
+    actual.at[key] = 9
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("indexer", ["at", "loc"])
+@pytest.mark.parametrize("start, key", [(0, 2**63 + 1), (-1, 2**63)])
+def test_narrow_index_unsigned_label(indexer, start, key):
+    obj = cudf.Series([1], index=cudf.Index([start], dtype="int8"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", pd.errors.Pandas4Warning)
+        getattr(obj, indexer)[np.uint64(key)] = 9
+    assert obj.index.to_arrow().to_pylist() == [start, key]
+    assert obj.to_arrow().to_pylist() == [1, 9]
+
+
+def test_narrow_index_rejects_inexact_unsigned_label():
+    expected = pd.Series([1], index=pd.Index([-1], dtype="int8"))
+    obj = cudf.from_pandas(expected)
+    with pytest.raises(MixedTypeError, match="negative and unsigned"):
+        obj.loc[np.uint64(2**63 + 1)] = 9
+    assert_eq(obj, expected)

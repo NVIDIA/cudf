@@ -2696,6 +2696,18 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     elif right.kind == "b":
                         dtype = left_numpy
                     elif isinstance(source, pd.ArrowDtype):
+                        if left.kind in "iu" and right.kind in "iu":
+                            if (
+                                fn == "__floordiv__"
+                                and left.kind == right.kind
+                            ):
+                                # Arrow floor division returns the dividend's
+                                # dtype. Don't widen it or narrow the divisor.
+                                return get_dtype_of_same_kind(
+                                    source, left_numpy
+                                )
+                            if fn == "__truediv__":
+                                return pd.ArrowDtype(pa.float64())
                         # Arrow promotes integer/float pairs to the float's
                         # width, including int64 combined with float32.
                         return pd.ArrowDtype(
@@ -2715,7 +2727,18 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 def _nullable_operand(col: ColumnBase) -> ColumnBase:
                     if col.dtype.kind not in "biuf":
                         return col
-                    return col.astype(_nullable_dtype(col.dtype))
+                    dtype = _nullable_dtype(col.dtype)
+                    if (
+                        isinstance(dtype, pd.ArrowDtype)
+                        and dtype.kind == "i"
+                        and col.dtype.kind == "u"
+                        and col.valid_count
+                        and not col.can_cast_safely(dtype)
+                    ):
+                        raise pa.ArrowInvalid(
+                            "Unsigned integer out of range for int64"
+                        )
+                    return col.astype(dtype)
 
                 lhs = lhs._from_columns_like_self(
                     _nullable_operand(col) for col in lhs.columns
@@ -2756,29 +2779,55 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     and other.dtype.kind == "f"
                     else other.to_pandas().array
                 )
-                rhs_values = (
-                    _BroadcastScalar(
-                        value,
-                        dtype=(
-                            pd.Float64Dtype()
-                            if (
-                                fn == "__floordiv__"
-                                and not reflect
-                                and other.dtype.kind == "b"
-                                and value is pd.NA
-                                and name in self._data
-                                and isinstance(
-                                    self._data[name].dtype, np.dtype
+
+                def _broadcast_scalar(name, value):
+                    if name not in lhs:
+                        return _BroadcastScalar(value, left_default.dtype)
+                    dtype = lhs[name].dtype
+                    if dtype.kind not in "biuf":
+                        return _BroadcastScalar(value, other.dtype)
+                    if (
+                        fn == "__floordiv__"
+                        and not reflect
+                        and other.dtype.kind == "b"
+                        and value is pd.NA
+                        and isinstance(self._data[name].dtype, np.dtype)
+                        and self._data[name].dtype.kind in "iu"
+                    ):
+                        return _BroadcastScalar(value, pd.Float64Dtype())
+                    result_dtype = None
+                    if (
+                        isinstance(dtype, pd.ArrowDtype)
+                        and other.dtype.kind in "iu"
+                    ):
+                        if value is not pd.NA:
+                            if dtype.kind == "f":
+                                value = float(value)
+                            elif (
+                                dtype.kind == "i"
+                                and value > np.iinfo(np.int64).max
+                            ):
+                                raise pa.ArrowInvalid(
+                                    "Unsigned integer out of range for int64"
                                 )
-                                and self._data[name].dtype.kind in "iu"
-                            )
-                            else lhs[name].dtype
-                            if name in lhs and lhs[name].dtype.kind in "biuf"
-                            else left_default.dtype
-                            if name not in lhs
-                            else other.dtype
-                        ),
-                    )
+                        if fn == "__floordiv__" and dtype.kind in "iu":
+                            left = self._data[name].dtype
+                            if left.kind == other.dtype.kind:
+                                dtype = get_dtype_of_same_kind(
+                                    dtype, other.dtype.numpy_dtype
+                                )
+                            else:
+                                # Mixed signs require a common signed input type.
+                                # Restore the dividend width after the division.
+                                dividend = other.dtype if reflect else left
+                                result_dtype = get_dtype_of_same_kind(
+                                    dtype,
+                                    getattr(dividend, "numpy_dtype", dividend),
+                                )
+                    return _BroadcastScalar(value, dtype, result_dtype)
+
+                rhs_values = (
+                    _broadcast_scalar(name, value)
                     for name, value in zip(other_pd_index, values, strict=True)
                 )
             else:
@@ -4560,6 +4609,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         )
 
         return self._mimic_inplace(outdf, inplace=inplace)
+
+    @_performance_tracking
+    @docutils.copy_docstring(IndexedFrame.duplicated)
+    def duplicated(
+        self, subset=None, keep: Literal["first", "last", False] = "first"
+    ) -> Series:
+        if PANDAS_GE_31 and self.empty:
+            return Series._from_column(
+                as_column(False, length=len(self)),
+                index=self.index,
+                attrs=self.attrs,
+            )
+        return super().duplicated(subset=subset, keep=keep)
 
     @_performance_tracking
     def pop(self, item):

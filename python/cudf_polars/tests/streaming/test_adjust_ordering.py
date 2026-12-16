@@ -775,6 +775,7 @@ def test_send_remote_partition_spilled_single_piece(
                 2,
                 1,
                 store,
+                reservation_context=None,
             )
         )
 

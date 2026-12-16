@@ -71,6 +71,7 @@ class _BroadcastScalar(NamedTuple):
 
     value: Any
     dtype: DtypeObj
+    result_dtype: DtypeObj | None = None
 
     def to_column(self, size: int) -> ColumnBase:
         if isinstance(self.value, pa.Scalar):
@@ -1803,7 +1804,9 @@ class Frame(BinaryOperand, Scannable, Serializable):
             col,
             (left_column, right_column, reflect, fill_value),
         ) in operands.items():
+            result_dtype = None
             if isinstance(right_column, _BroadcastScalar):
+                result_dtype = right_column.result_dtype
                 right_column = right_column.to_column(len(left_column))
             output_mask: Buffer | None = None
             output_null_count: int | None = None
@@ -1864,6 +1867,14 @@ class Frame(BinaryOperand, Scannable, Serializable):
             if output_mask is not None:
                 outcol = outcol.set_mask(output_mask, output_null_count)
 
+            if result_dtype is not None and outcol.dtype != result_dtype:
+                if outcol.valid_count and not outcol.can_cast_safely(
+                    result_dtype
+                ):
+                    raise pa.ArrowInvalid(
+                        f"Integer out of range for {result_dtype}"
+                    )
+                outcol = outcol.astype(result_dtype)
             output[col] = outcol
 
         return output

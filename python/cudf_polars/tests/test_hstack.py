@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
@@ -16,6 +16,11 @@ def test_hstack(engine: pl.GPUEngine):
     ).lazy()
 
     query = ldf.with_columns(pl.col("a") + pl.col("b"))
+    assert_gpu_result_equal(query, engine=engine)
+
+
+def test_hstack_empty_zero_width_frame(engine: pl.GPUEngine):
+    query = pl.LazyFrame().with_columns(a=pl.lit(1))
     assert_gpu_result_equal(query, engine=engine)
 
 

@@ -368,12 +368,15 @@ public final class Table implements AutoCloseable {
    * @param filePath           the path of the file to read, or null if no path should be read.
    * @param addrsAndSizes      the address and size pairs for every buffer or null for no buffers.
    * @param timeUnit           return type of TimeStamp in units
+   * @param overflowPolicy     native id of the policy for timestamps that overflow the output type
    */
   private static native long[] readParquet(String[] filterColumnNames, boolean[] binaryToString, String filePath,
-                                           long[] addrsAndSizes, int timeUnit) throws CudfException;
+                                           long[] addrsAndSizes, int timeUnit,
+                                           int overflowPolicy) throws CudfException;
 
   private static native long[] readParquetFromDataSource(String[] filterColumnNames,
                                                          boolean[] binaryToString, int timeUnit,
+                                                         int overflowPolicy,
                                                          long dataSourceHandle) throws CudfException;
 
   /**
@@ -1385,7 +1388,7 @@ public final class Table implements AutoCloseable {
    */
   public static Table readParquet(ParquetOptions opts, File path) {
     return fromRowCountAndColumns(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
-        path.getAbsolutePath(), null, opts.timeUnit().typeId.getNativeId()));
+        path.getAbsolutePath(), null, opts.timeUnit().typeId.getNativeId(), opts.timestampOverflowPolicy()));
   }
 
   /**
@@ -1461,7 +1464,8 @@ public final class Table implements AutoCloseable {
     long[] addrsSizes = new long[]{ buffer.getAddress() + offset, len };
     try {
       return fromRowCountAndColumns(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
-          null, addrsSizes, opts.timeUnit().typeId.getNativeId()));
+          null, addrsSizes, opts.timeUnit().typeId.getNativeId(),
+          opts.timestampOverflowPolicy()));
     } finally {
       reachabilityFence(buffer);
     }
@@ -1483,7 +1487,8 @@ public final class Table implements AutoCloseable {
     }
     try {
       return fromRowCountAndColumns(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
-          null, addrsSizes, opts.timeUnit().typeId.getNativeId()));
+          null, addrsSizes, opts.timeUnit().typeId.getNativeId(),
+          opts.timestampOverflowPolicy()));
     } finally {
       reachabilityFence(buffers);
     }
@@ -1500,7 +1505,7 @@ public final class Table implements AutoCloseable {
     try {
       return fromRowCountAndColumns(readParquetFromDataSource(opts.getIncludeColumnNames(),
               opts.getReadBinaryAsString(), opts.timeUnit().typeId.getNativeId(),
-              dataSourceHandle));
+              opts.timestampOverflowPolicy(), dataSourceHandle));
     } finally {
       DataSourceHelper.destroyWrapperDataSource(dataSourceHandle);
     }
@@ -3026,8 +3031,8 @@ public final class Table implements AutoCloseable {
     long rightAddr = gatherMapData[3];
     long rightHandle = gatherMapData[4];
     GatherMap[] maps = new GatherMap[2];
-    maps[0] = new GatherMap(DeviceMemoryBuffer.fromRmm(leftAddr, bufferSize, leftHandle));
-    maps[1] = new GatherMap(DeviceMemoryBuffer.fromRmm(rightAddr, bufferSize, rightHandle));
+    maps[0] = new GatherMap(DeviceMemoryBuffer.fromCuda(leftAddr, bufferSize, leftHandle));
+    maps[1] = new GatherMap(DeviceMemoryBuffer.fromCuda(rightAddr, bufferSize, rightHandle));
     return maps;
   }
 
@@ -4083,7 +4088,7 @@ public final class Table implements AutoCloseable {
     long bufferSize = gatherMapData[0];
     long leftAddr = gatherMapData[1];
     long leftHandle = gatherMapData[2];
-    return new GatherMap(DeviceMemoryBuffer.fromRmm(leftAddr, bufferSize, leftHandle));
+    return new GatherMap(DeviceMemoryBuffer.fromCuda(leftAddr, bufferSize, leftHandle));
   }
 
   /**

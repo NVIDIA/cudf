@@ -13,6 +13,7 @@ if TYPE_CHECKING:
         Callable,
         Generator,
         Hashable,
+        Iterator,
         Mapping,
         MutableMapping,
         Sequence,
@@ -33,6 +34,7 @@ __all__: list[str] = [
     "make_recursive",
     "post_traversal",
     "reuse_if_unchanged",
+    "reverse_post_traversal",
     "traversal",
 ]
 
@@ -69,6 +71,10 @@ def traversal(nodes: Sequence[NodeT]) -> Generator[NodeT, None, None]:
     ------
     Unique nodes in the expressions, parent before child, children
     in-order from left to right.
+
+    A shared child can be visited before some of its parents. Use
+    ``reverse_post_traversal`` when all consumers of a shared producer
+    must be processed before the producer.
     """
     seen: set[NodeT] = set()
     lifo: deque[NodeT] = deque()
@@ -119,6 +125,28 @@ def post_traversal(nodes: Sequence[NodeT]) -> Generator[NodeT, None, None]:
         else:
             yield node
             lifo.pop()
+
+
+def reverse_post_traversal(nodes: Sequence[NodeT]) -> Iterator[NodeT]:
+    """
+    Traverse nodes in reverse post-order.
+
+    Parameters
+    ----------
+    nodes
+        Roots of expressions to traverse.
+
+    Returns
+    -------
+    Iterator over unique nodes in reverse post-order. For a DAG reached
+    from one root, every parent precedes its children, including shared
+    children. This visits consumers before their producers.
+
+    Notes
+    -----
+    Materializes the post-order traversal before returning the iterator.
+    """
+    return reversed(list(post_traversal(nodes)))
 
 
 def reuse_if_unchanged(

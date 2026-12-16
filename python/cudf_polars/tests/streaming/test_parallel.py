@@ -81,8 +81,8 @@ def test_fallback_on_concat_zlice(spmd_engine_factory) -> None:
     [
         ("drained", False),
         ("undrained", True),
-        ("shuffle", False),
-        ("groupby", False),
+        ("shuffle", True),
+        ("groupby", True),
         ("groupby_undrained", True),
         ("rejoin", True),
         ("nested", True),

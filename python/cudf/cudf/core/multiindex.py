@@ -824,15 +824,24 @@ class MultiIndex(Index):
             # A partial string describes a whole interval in local time.
             period = pd.Period(label)
             stamp = period.start_time if side == "left" else period.end_time
+            tz = pd.Timestamp(label).tz
             label = stamp.as_unit(level.unit)
             if level.tz is not None:
-                label = label.tz_localize(level.tz)
+                # Compare instants in UTC, including bounds with an explicit
+                # offset different from the timezone of the level.
+                label = label.tz_localize(tz or level.tz).tz_convert(None)
+                level = level.tz_convert(None)
+            elif tz is not None:
+                raise ValueError(
+                    "The index must be timezone aware when indexing with "
+                    "a date string with a UTC offset"
+                )
         return level.get_slice_bound(label, side)
 
     def _masked_positions(self, index, row_tuple, max_length):
         levels = index.levels
-        codes = index._codes
-        assert codes is not None
+        assert index._codes is not None
+        codes = index._codes.copy()
 
         def lexsorted(depth):
             return sorting.is_sorted(
@@ -855,6 +864,7 @@ class MultiIndex(Index):
         # row count, even for large lists on several sparse levels.
         selected = None
         order_keys = []
+        unordered = False
         before_mask = True
         for i, key in enumerate(row_tuple):
             if self._is_row_mask(key):
@@ -883,14 +893,34 @@ class MultiIndex(Index):
                 )
                 if not len(values):
                     return ColumnBase.from_range(range(0))
-                labels = as_column(values)
-                wanted = as_column(levels[i].get_indexer(labels))
-                missing = wanted == -1
+                labels = as_column(values, nan_as_null=True)
+                if labels.null_count:
+                    # Imported levels can use the gather sentinel instead
+                    # of -1 for a missing value. Normalize only for lookup.
+                    codes[i] = codes[i].clip(-1, None)
+                if labels.null_count == len(labels):
+                    wanted = as_column(-1, length=len(labels))
+                else:
+                    wanted = as_column(levels[i].get_indexer(labels))
+                # A known label can still be unused in this index.
+                missing = ~wanted.isin(codes[i]) | (
+                    (wanted == -1) & labels.notnull()
+                )
                 if missing.any():
                     raise KeyError(values[missing.find_first_value(True)])
                 matches = codes[i].isin(wanted)
-                if before_mask and len(values) > 1:
-                    order_keys.append((i, wanted))
+                if len(values) > 1:
+                    # All lists can trigger reordering, even after a mask.
+                    nonmissing = (
+                        wanted.apply_retention_mask(labels.notnull())
+                        if labels.null_count
+                        else wanted
+                    )
+                    unordered = (
+                        unordered or not nonmissing.is_monotonic_increasing
+                    )
+                    if before_mask and len(nonmissing):
+                        order_keys.append((i, nonmissing))
             if selected is None:
                 selected = matches
             else:
@@ -909,22 +939,19 @@ class MultiIndex(Index):
         if (
             not order_keys
             or not len(positions)
-            or (
-                lexsorted(index.nlevels)
-                and all(key.is_monotonic_increasing for _, key in order_keys)
-            )
+            or (not unordered and lexsorted(index.nlevels))
         ):
             return positions
         # Only lists before the first mask affect the order. Stable sorting
         # by their ranks preserves source order within each selected group.
-        ranks = [
-            as_column(
-                Index._from_column(key.unique()).get_indexer(
-                    codes[i].take(positions)
-                )
-            )
-            for i, key in order_keys
-        ]
+        ranks = []
+        for i, key in order_keys:
+            # Like pandas, gather by level code so -1 uses the last rank.
+            size = len(levels[i])
+            rank = as_column(size, length=size, dtype=SIZE_TYPE_DTYPE)
+            unique = key.unique()
+            rank[unique] = ColumnBase.from_range(range(len(unique)))
+            ranks.append(rank.take(codes[i].take(positions)))
         order = sorting.order_by(
             ranks,
             ascending=[True] * len(ranks),
@@ -1060,9 +1087,11 @@ class MultiIndex(Index):
                     or lookup._columns[0].is_monotonic_increasing
                 )
             else:
-                lookup_monotonic = cudf.MultiIndex.from_frame(
-                    lookup
-                ).is_monotonic_increasing
+                lookup_monotonic = sorting.is_sorted(
+                    lookup._columns,
+                    ascending=[True] * lookup._num_columns,
+                    na_position=["first"] * lookup._num_columns,
+                )
             natural_order = lookup_monotonic and index.is_monotonic_increasing
             lookup_order = "_" + "_".join(map(str, lookup._column_names))
             lookup[lookup_order] = ColumnBase.from_range(range(len(lookup)))
@@ -1152,14 +1181,13 @@ class MultiIndex(Index):
         return self._compute_validity_mask(index, row_tuple, max_length)
 
     @_performance_tracking
-    def _index_and_downcast(self, result, index, index_key, per_level=False):
+    def _index_and_downcast(self, result, indices, index_key, per_level=False):
+        index = result.index
         if isinstance(index_key, (numbers.Number, slice)):
             index_key = (index_key,)
         # A bare slice or list-like of level-0 labels (not a per-level tuple)
-        # keeps every level; only set the index on a DataFrame result.
+        # keeps every level.
         if not isinstance(index_key, tuple):
-            if isinstance(result, cudf.DataFrame):
-                result.index = index
             return result
 
         nlevels = index.nlevels
@@ -1170,8 +1198,6 @@ class MultiIndex(Index):
             # On a 1-level MultiIndex, keep the result as-is (a DataFrame with
             # the MultiIndex preserved) rather than dropping the level or
             # downcasting to a Series.
-            if isinstance(result, cudf.DataFrame):
-                result.index = index
             return result
 
         if any(
@@ -1196,8 +1222,11 @@ class MultiIndex(Index):
             # Series.loc / DataFrame "Form A" (a single per-level tuple): drop
             # exactly the levels selected by a SCALAR, positionally; keep the
             # levels selected by a slice or a list-like.
-            sel = list(index_key) + [slice(None)] * (nlevels - len(index_key))
-            keep = [i for i, s in enumerate(sel) if not is_scalar(s)]
+            keep = [
+                i
+                for i in range(nlevels)
+                if i >= len(index_key) or not is_scalar(index_key[i])
+            ]
         else:
             # DataFrame two-axis ``loc[rowkey, colkey]``: an all-scalar partial
             # row tuple drops that many LEADING levels (pandas' all-or-nothing
@@ -1227,7 +1256,13 @@ class MultiIndex(Index):
                 )
             return result
 
-        if len(keep) == 1:
+        if len(keep) == nlevels:
+            # A gather retains the row data but can discard the original
+            # level dictionaries, including unused labels and their order.
+            if index._codes is None and self._codes is not None:
+                index._codes = [code.take(indices) for code in self._codes]
+                index._levels = self._levels
+        elif len(keep) == 1:
             result.index = cudf.Index._from_column(
                 cols[keep[0]], name=names[keep[0]]
             )
@@ -1293,7 +1328,7 @@ class MultiIndex(Index):
             indices = cudf.Series(valid_indices)
         result = df.take(indices)
         final = self._index_and_downcast(
-            result, result.index, row_tuple, per_level=per_level
+            result, indices._column, row_tuple, per_level=per_level
         )
         return final
 

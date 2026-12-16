@@ -208,6 +208,16 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                 # A genuine row-label miss must raise, not retry positionally.
                 raise KeyError(*e.args) from None
             except (TypeError, KeyError, IndexError, ValueError):
+                # Nested row tuples and column masks specify both axes.
+                if (
+                    isinstance(arg, tuple)
+                    and len(arg) == 2
+                    and (
+                        isinstance(arg[0], tuple)
+                        or MultiIndex._is_row_mask(arg[1])
+                    )
+                ):
+                    raise
                 # Retry treating ``arg`` as a row-only key that selects across
                 # the MultiIndex levels (e.g. ``df.loc[("a", "b")]`` matching
                 # the first two index levels), with all columns selected via

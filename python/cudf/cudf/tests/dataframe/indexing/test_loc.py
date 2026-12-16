@@ -1871,3 +1871,84 @@ def test_multiindex_nested_sparse_mask(pandas_compatible):
     with cudf.option_context("mode.pandas_compatible", pandas_compatible):
         actual = cudf.from_pandas(source).loc[key, :]
     assert_eq(actual, source.iloc[::-1])
+
+
+@pytest.mark.parametrize(
+    "tz, start, stop",
+    [
+        ("UTC", None, "2024-01-01T00:00:00-05:00"),
+        ("US/Eastern", "2024-01-01T06:00:00+01:00", None),
+        ("US/Eastern", None, "2023-12-31"),
+        (None, None, "2024-01-01T00:00:00-05:00"),
+    ],
+)
+def test_multiindex_zoned_slice_bounds(tz, start, stop):
+    times = pd.DatetimeIndex(
+        ["2024-01-01 00:00", "2024-01-01 05:00", "2024-01-01 07:00"],
+        tz="UTC",
+    )
+    index = pd.MultiIndex.from_product([times.tz_convert(tz), [1]])
+    source = pd.DataFrame({"v": range(len(index))}, index=index)
+    frame = cudf.from_pandas(source)
+    key = (slice(start, stop), slice(None))
+    if tz is None:
+        for obj in (source, frame):
+            with pytest.raises(ValueError, match="timezone aware"):
+                obj.loc[key, :]
+    else:
+        assert_eq(frame.loc[key, :], source.loc[key, :])
+
+
+@pytest.mark.parametrize("rows", [[None, "a"], ["a", None, "b"]])
+@pytest.mark.parametrize(
+    "label", [None, np.nan, pd.NA, pd.NaT, ["a", None], [None, "a"]]
+)
+def test_multiindex_mask_missing_label(rows, label):
+    index = pd.MultiIndex.from_arrays([rows, [1] * len(rows)])
+    source = pd.DataFrame({"v": range(len(index))}, index=index)
+    key = (label, [True] * len(index))
+    assert_eq(cudf.from_pandas(source).loc[key, :], source.loc[key, :])
+
+
+@pytest.mark.parametrize("labels", [["a", "unused"], None, "missing"])
+def test_multiindex_mask_unused_label(labels):
+    index = pd.MultiIndex(
+        levels=[["a", "unused"], [1, 2]], codes=[[0, 0], [0, 1]]
+    )
+    source = pd.DataFrame({"v": [1, 2]}, index=index)
+    for obj in (source, cudf.from_pandas(source)):
+        with pytest.raises(KeyError):
+            obj.loc[(labels, [True, True]), :]
+
+
+def test_multiindex_row_mask_keeps_unused_levels():
+    index = pd.MultiIndex(
+        levels=[["unused", "a", "b"], [2, 1]], codes=[[2, 1], [1, 0]]
+    )
+    source = pd.DataFrame({"v": [1, 2]}, index=index)
+    key = (["a", "b"], [True, False])
+    expected = source.loc[key, :].index
+    actual = cudf.from_pandas(source).loc[key, :].index.to_pandas()
+    for left, right in zip(actual.levels, expected.levels, strict=True):
+        pd.testing.assert_index_equal(left, right)
+    for left, right in zip(actual.codes, expected.codes, strict=True):
+        np.testing.assert_array_equal(left, right)
+
+
+@pytest.mark.parametrize("rows", [slice(None), "a", ("a", 1)])
+def test_multiindex_wrong_length_column_mask(rows):
+    index = pd.MultiIndex.from_product([["a", "b", "c"], [1]])
+    source = pd.DataFrame({"v": range(len(index))}, index=index)
+    for obj in (source, cudf.from_pandas(source)):
+        with pytest.raises(IndexError):
+            obj.loc[rows, [True, False, True]]
+
+
+@pytest.mark.parametrize("pad", [2, 3])
+def test_multiindex_trailing_slices_drop_scalar_level(pad):
+    index = pd.MultiIndex.from_product([["a", "b"], [1, 2]])
+    source = pd.DataFrame({"v": range(len(index))}, index=index)
+    frame = cudf.from_pandas(source)
+    key = ("a",) + (slice(None),) * pad
+    assert_eq(frame.loc[key], source.loc[key])
+    assert_eq(frame["v"].loc[key], source["v"].loc[key])

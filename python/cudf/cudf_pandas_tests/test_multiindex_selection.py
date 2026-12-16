@@ -31,3 +31,14 @@ def test_loc_namedtuple_multiindex_stays_on_gpu(ncols, monkeypatch):
         context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
         actual = actual.loc[rows, :]
     assert_eq(expected, actual._fsproxy_slow)
+
+
+def test_loc_unordered_list_after_mask_stays_on_gpu(monkeypatch):
+    index = pd.MultiIndex.from_product([["a", "b"], [1, 2], [0], ["x", "y"]])
+    expected = pd.DataFrame({"v": range(len(index))}, index=index)
+    actual = xpd.DataFrame(expected)
+    key = (slice(None), [1, 2], [True] * len(index), ["y", "x"])
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual = actual.loc[key, :]
+    assert_eq(expected.loc[key, :], actual._fsproxy_slow)

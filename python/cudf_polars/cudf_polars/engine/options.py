@@ -427,8 +427,9 @@ class StreamingOptions:
     fallback_mode
         Single-partition GPU fallback diagnostics. ``"warn"`` and ``"raise"``
         report missing streaming support during lowering regardless of input
-        size. ``"warn-lazy"`` warns on rank 0 after execution when inputs
-        needed consolidation. ``"silent"`` suppresses diagnostics.
+        size. ``"warn-lazy"`` warns on rank 0 after execution when gathering or
+        concatenating an input produced a partition larger than
+        ``target_partition_size``. ``"silent"`` suppresses diagnostics.
         Env: ``CUDF_POLARS__EXECUTOR__FALLBACK_MODE``.
         Default: ``"warn-lazy"``.
         Category: executor.

@@ -528,7 +528,8 @@ _pointwise_fns = frozenset({"abs", "round", "unique"})
 - `Fallback` identifies missing streaming support. Its canonical `Repartition`
   inputs share assembly. Keep runtime repartition events out of IR identity.
 - `warn` and `raise` report during lowering regardless of estimated counts.
-  `warn-lazy` reports actual consolidation on rank 0 after execution.
+  `warn-lazy` reports on rank 0 after execution when repartitioned inputs
+  exceeded `target_partition_size`.
 
 ```python
 # Bad: new field affects equality but not the hash

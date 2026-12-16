@@ -854,11 +854,22 @@ class _CallbackConsumer:
         self.context = context
         self.input_ir = input_ir
         self.stopped = False
+        self.error: Exception | None = None
         self.pending: list[pl.DataFrame] = []
         self.pending_rows = 0
 
     async def consume(self, chunk: TableChunk) -> None:
         """Convert a table chunk and invoke the callback on complete batches."""
+        try:
+            await self._consume(chunk)
+        except Exception as exc:
+            # Drain communication before reporting a local processing failure.
+            self.error = exc
+            self.stopped = True
+            self.pending.clear()
+            self.pending_rows = 0
+
+    async def _consume(self, chunk: TableChunk) -> None:
         if self.stopped:
             raise RuntimeError("Cannot consume data after the callback requested stop")
         chunk, _ = await make_table_chunks_available_or_wait(
@@ -897,6 +908,8 @@ class _CallbackConsumer:
 
     async def finish(self) -> None:
         """Invoke the callback on a final partial batch."""
+        if self.error is not None:
+            raise self.error
         if not self.stopped and self.pending_rows:
             batch = (
                 self.pending[0]

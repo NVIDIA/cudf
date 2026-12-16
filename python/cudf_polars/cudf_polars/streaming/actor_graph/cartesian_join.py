@@ -16,7 +16,10 @@ from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
     ir_context_for_node,
 )
-from cudf_polars.streaming.actor_graph.fallback import warn_if_fallback
+from cudf_polars.streaming.actor_graph.fallback import (
+    collective_error_scope,
+    warn_if_fallback,
+)
 from cudf_polars.streaming.actor_graph.nodes import default_node_multi
 from cudf_polars.streaming.actor_graph.repartition import concatenate_actor
 from cudf_polars.streaming.actor_graph.utils import (
@@ -55,6 +58,7 @@ async def cartesian_join_actor(
     collective_ids: tuple[int, ...],
     *,
     warning_message: str | None,
+    target_partition_size: int,
     partitioning_callback: PartitioningCallback | None = None,
 ) -> None:
     """
@@ -138,6 +142,18 @@ async def cartesian_join_actor(
             if build == 0
             else (input_channels[0], assembled)
         )
+        reservation_context = ir_context.maybe_reservation_context(
+            ReservationSite.ALLGATHER_REDUCE
+        )
+        evaluate = default_node_multi
+        if warning_message is not None:
+            evaluate = collective_error_scope(
+                context,
+                comm,
+                collective_ids[1],
+                "Cartesian join fallback evaluation",
+                reservation_context=reservation_context,
+            )(evaluate)
         async with shutdown_on_error(
             context,
             chs_aux=(*replay_channels, assembled),
@@ -153,9 +169,10 @@ async def cartesian_join_actor(
                     assembled,
                     input_channels[build],
                     collective_id=collective_ids[1],
+                    target_partition_size=target_partition_size,
                     repartition_events=repartition_events,
                 ),
-                default_node_multi(
+                evaluate(
                     context,
                     ir,
                     ir_context,
@@ -171,9 +188,7 @@ async def cartesian_join_actor(
                 collective_ids[1],
                 warning_message,
                 ir.children[build] in repartition_events,
-                reservation_context=ir_context.maybe_reservation_context(
-                    ReservationSite.ALLGATHER_REDUCE
-                ),
+                reservation_context=reservation_context,
             )
 
 
@@ -189,6 +204,7 @@ def generate_cartesian_join_sub_network(
         return generate_ir_sub_network.dispatch(IR)(ir, rec)
 
     actors, channels = process_children(ir, rec)
+    executor = rec.state["config_options"].executor
     channels[ir] = ChannelManager(rec.state["context"])
     actors[ir] = [
         cartesian_join_actor(
@@ -198,14 +214,15 @@ def generate_cartesian_join_sub_network(
             ir_context_for_node(rec, ir),
             channels[ir].reserve_input_slot(),
             tuple(channels[child].reserve_output_slot() for child in ir.children),
-            rec.state["config_options"].executor.dynamic_planning.sample_byte_count,
+            executor.dynamic_planning.sample_byte_count,
             tuple(rec.state["collective_id_map"][ir]),
             warning_message=(
                 CONDITIONAL_JOIN_FALLBACK_MSG
                 if isinstance(ir, ConditionalJoin)
-                and rec.state["config_options"].executor.fallback_mode == "warn-lazy"
+                and executor.fallback_mode == "warn-lazy"
                 else None
             ),
+            target_partition_size=executor.target_partition_size,
             partitioning_callback=partitioning_callback,
         )
     ]

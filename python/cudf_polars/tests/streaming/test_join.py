@@ -509,6 +509,7 @@ def test_cartesian_join_build_size(
         StreamingOptions(
             max_rows_per_partition=2,
             broadcast_limit=1,
+            target_partition_size=1,
             dynamic_planning={"sample_byte_count": 1},
             fallback_mode="raise" if how == "cross" else "warn-lazy",
         )
@@ -554,6 +555,7 @@ def test_cartesian_join_build_size(
     assert cartesian_builds == [tuple(expected_build.collect_schema().names())]
     assert len(caught) == (
         how == "conditional"
+        and not empty
         and engine.rank == 0
         and ((engine.nranks > 1 and source != "duplicated") or source == "shared")
     )

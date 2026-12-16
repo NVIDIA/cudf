@@ -210,7 +210,7 @@ class StreamingFallbackMode(enum.StrEnum):
     Upon encountering an unsupported operation, the streaming executor will fall
     back to using a single partition, which might use a large amount of memory.
 
-    * ``StreamingFallbackMode.WARN_LAZY`` : Warn after execution if inputs needed consolidation.
+    * ``StreamingFallbackMode.WARN_LAZY`` : Warn after execution if repartitioned inputs exceeded the target partition size.
     * ``StreamingFallbackMode.WARN`` : Warn during lowering about missing streaming support.
     * ``StreamingFallbackMode.SILENT``: Silently fall back to a single partition.
     * ``StreamingFallbackMode.RAISE`` : Reject missing streaming support during lowering.
@@ -1093,7 +1093,8 @@ class StreamingExecutor:
         Diagnostics for operations missing streaming support.
         ``StreamingFallbackMode.WARN_LAZY`` by default. ``WARN`` and ``RAISE``
         report during lowering regardless of input size. ``WARN_LAZY`` warns
-        on rank 0 after execution when inputs needed consolidation.
+        on rank 0 after execution when repartitioned inputs exceeded
+        ``target_partition_size``.
 
         This can be set using the ``CUDF_POLARS__EXECUTOR__FALLBACK_MODE``
         environment variable.

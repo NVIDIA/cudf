@@ -141,10 +141,10 @@ Environment variables follow these patterns:
 
 #### Notes on `fallback_mode`
 
-`"warn"` and `"raise"` report missing streaming support during lowering,
-regardless of input size. The default, `"warn-lazy"`, warns on rank 0 after
-execution when inputs actually needed consolidation. `"silent"` suppresses
-diagnostics. These modes concern single-partition GPU execution.
+For single-partition GPU fallback, `"warn"` and `"raise"` report missing streaming
+support during lowering, regardless of input size. The default, `"warn-lazy"`,
+warns on rank 0 after execution when gathering or concatenating an input produced
+a partition larger than `target_partition_size`. `"silent"` suppresses diagnostics.
 
 ### Category: `engine`
 

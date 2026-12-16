@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import warnings
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
 from rapidsmpf.streaming.core.actor import define_actor
@@ -118,11 +118,29 @@ async def fallback_actor(
         context, chs_in=chs_in, chs_out=(ch_out,), ir_context=ir_context
     ) as actor_scope:
         ir_context = actor_scope.require_ir_context()
-        await (
-            default_node_single(context, ir.operation, ir_context, ch_out, chs_in[0])
-            if len(chs_in) == 1
-            else default_node_multi(context, ir.operation, ir_context, ch_out, chs_in)
+        reservation_context = ir_context.maybe_reservation_context(
+            ReservationSite.ALLGATHER_REDUCE
         )
+        async with (
+            collective_error_scope(
+                context,
+                comm,
+                collective_id,
+                "Single-partition fallback evaluation",
+                reservation_context=reservation_context,
+            )
+            if ir.warning_message is not None
+            else nullcontext()
+        ):
+            await (
+                default_node_single(
+                    context, ir.operation, ir_context, ch_out, chs_in[0]
+                )
+                if len(chs_in) == 1
+                else default_node_multi(
+                    context, ir.operation, ir_context, ch_out, chs_in
+                )
+            )
         if ir.warning_message is not None:
             await warn_if_fallback(
                 context,
@@ -130,9 +148,7 @@ async def fallback_actor(
                 collective_id,
                 ir.warning_message,
                 any(child in repartition_events for child in ir.children),
-                reservation_context=ir_context.maybe_reservation_context(
-                    ReservationSite.ALLGATHER_REDUCE
-                ),
+                reservation_context=reservation_context,
             )
 
 

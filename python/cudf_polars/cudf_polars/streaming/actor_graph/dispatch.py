@@ -58,7 +58,7 @@ class GenState(TypedDict):
     fanout_nodes
         Dictionary mapping IR nodes to fanout information.
     repartition_events
-        Nodes that gathered across ranks or concatenated multiple input chunks.
+        Repartitioned inputs exceeding the target partition size.
     ir_context
         The execution context for the IR node.
     max_concurrent_io_tasks

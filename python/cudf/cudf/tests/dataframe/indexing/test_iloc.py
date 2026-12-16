@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+import cupy as cp
 import numpy as np
 import pandas as pd
 import pytest
@@ -32,6 +33,16 @@ def test_frame_iloc_single_column_vector_assignment(dtype, rows, box):
         with pytest.raises(ValueError):
             actual.iloc[rows, [1]] = box(replacement)
     assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("box", [np.asarray, cp.asarray])
+def test_frame_iloc_single_column_nan_vector(box):
+    expected = pd.DataFrame(np.arange(12).reshape(4, 3))
+    actual = cudf.from_pandas(expected)
+    replacement = np.array([100.0, np.nan])
+    expected.iloc[[2, 0], [1]] = replacement
+    actual.iloc[[2, 0], [1]] = box(replacement)
+    assert_eq(actual, expected)
 
 
 @pytest.mark.parametrize("rows", [np.array(0), np.array([[0], [1]])])

@@ -617,7 +617,7 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
                 return dtype
         return None
 
-    def _uses_single_block(self, rows, cols, value=no_default):
+    def _uses_single_block(self, rows, cols, value):
         # Equal nullable dtypes still occupy separate pandas blocks. A
         # nontrivial MultiIndex selection also uses per-column assignment.
         if (
@@ -675,6 +675,7 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
         if is_scalar(value):
             return itertools.repeat(value, width)
 
+        original = value
         if not is_column_like(value) and not isinstance(
             value, (cudf.DataFrame, pd.arrays.DatetimeArray)
         ):
@@ -700,12 +701,18 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
         if width == 1 and size != 1 and not _is_scalar_or_zero_d_array(rows):
             # pandas 3.1 added column-wise assignment for an (N, 1)
             # cross product on a homogeneous block (GH 68021).
+            # In 3.0, a float array with NaN can widen an integer column.
+            # Check the input dtype before any list-to-CuPy conversion.
+            dtype = getattr(original, "dtype", None)
+            float_array = isinstance(dtype, np.dtype) and dtype.kind == "f"
             nrows = self._row_count(rows)
             if size != nrows or (
                 not PANDAS_GE_31
                 and not isinstance(rows, range)
                 and not isinstance(cols, range)
-                and self._uses_single_block(rows, cols)
+                and self._uses_single_block(
+                    rows, cols, value if float_array else no_default
+                )
             ):
                 _shape_mismatch_error((size,), (nrows, 1))
             return (value,)

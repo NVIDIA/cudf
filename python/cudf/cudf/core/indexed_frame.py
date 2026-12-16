@@ -86,6 +86,7 @@ from cudf.utils.dtypes import (
     is_mixed_with_object_dtype,
     is_pandas_nullable_extension_dtype,
     is_pandas_nullable_numpy_dtype,
+    min_signed_type,
     np_dtypes_to_pandas_dtypes,
 )
 from cudf.utils.performance_tracking import _performance_tracking
@@ -309,10 +310,8 @@ class _FrameIndexer:
             ):
                 if isinstance(key_val, np.integer):
                     dtype = key_val.dtype
-                elif idx.dtype.kind == "i" and 0 <= key_val < 2**63:
-                    # min_scalar_type prefers unsigned integers. The bitwise
-                    # complement needs exactly the same signed width.
-                    dtype = np.min_scalar_type(~key_val)
+                elif idx.dtype.kind == "i" and key_val < 2**63:
+                    dtype = min_signed_type(key_val)
                 else:
                     dtype = np.min_scalar_type(key_val)
                 # Combining uint64 and a signed index would round via float64.

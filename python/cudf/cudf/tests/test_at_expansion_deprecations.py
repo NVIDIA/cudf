@@ -144,7 +144,8 @@ def test_narrow_index_exact_labels(indexer, frame):
 
 @pytest.mark.parametrize("indexer", ["at", "loc"])
 @pytest.mark.parametrize(
-    "key", [np.int64(128), np.int32(128), np.int16(512), 512]
+    "key",
+    [np.int64(128), np.int32(128), np.int16(512), 512, np.int64(-129), -512],
 )
 def test_narrow_index_integer_label_dtype(indexer, key):
     expected = pd.Series([1], index=pd.Index([-1], dtype="int8"))

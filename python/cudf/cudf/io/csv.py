@@ -513,18 +513,6 @@ def to_csv(
                 "Dataframe doesn't have the labels provided in columns"
             )
 
-    col_names = _csv_column_names(df, index, na_rep) if header else []
-    if header and quoting == csv.QUOTE_NONE:
-        raw_header = sep.join(col_names)
-        special = {sep, "\r", "\n"}
-        special.update(lineterminator or "")
-        if any(not special.isdisjoint(name) for name in col_names) or (
-            lineterminator
-            and (raw_header + lineterminator).find(lineterminator)
-            != len(raw_header)
-        ):
-            raise csv.Error("need to escape, but no escapechar set")
-
     for _, dtype in df._dtypes:
         if isinstance(dtype, (ListDtype, StructDtype)):
             raise NotImplementedError(
@@ -549,9 +537,21 @@ def to_csv(
 
     rows_per_chunk = chunksize if chunksize else len(df)
 
-    # Keep the validated header and column order together if opening a
-    # remote sink calls user code that changes the frame.
+    # Formatting a header or opening a remote sink can invoke user code
+    # that reorders the frame. Capture the columns before either callback.
     columns_list = (*df.index._columns, *df._columns) if index else df._columns
+    col_names = _csv_column_names(df, index, na_rep) if header else []
+    if header and quoting == csv.QUOTE_NONE:
+        raw_header = sep.join(col_names)
+        special = {sep, "\r", "\n"}
+        special.update(lineterminator or "")
+        if any(not special.isdisjoint(name) for name in col_names) or (
+            lineterminator
+            and (raw_header + lineterminator).find(lineterminator)
+            != len(raw_header)
+        ):
+            raise csv.Error("need to escape, but no escapechar set")
+
     if ioutils.is_fsspec_open_file(path_or_buf):
         with path_or_buf as file_obj:
             file_obj = ioutils.get_IOBase_writer(file_obj)

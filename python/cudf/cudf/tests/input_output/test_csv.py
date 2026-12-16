@@ -1589,6 +1589,19 @@ def test_csv_writer_unquoted_header_literal_quotes(label):
     assert cudf.from_pandas(pdf).to_csv(**kwargs) == expected
 
 
+def test_csv_writer_captures_columns_before_formatting_header():
+    frame = cudf.DataFrame({"a": [1], "b": [2]})
+
+    class ReorderingName:
+        def __str__(self):
+            frame["a"] = frame.pop("a")
+            return "id"
+
+    frame.index.name = ReorderingName()
+    assert frame.to_csv() == "id,a,b\n0,1,2\n"
+    assert list(frame.columns) == ["b", "a"]
+
+
 def test_csv_writer_captures_columns_before_remote_open(tmp_path, monkeypatch):
     import fsspec
 

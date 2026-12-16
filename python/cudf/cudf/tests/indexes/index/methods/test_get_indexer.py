@@ -39,6 +39,18 @@ def test_get_indexer_single_unique_numeric(data, method):
         assert_eq(expected, got, check_dtype=True)
 
 
+@pytest.mark.parametrize("closed", ["right", "both"])
+def test_get_indexer_categorical_intervals(closed):
+    index = pd.IntervalIndex.from_tuples([(0.5, 1), (1, 2.25), (3, 4)])
+    target = pd.CategoricalIndex(
+        pd.IntervalIndex.from_tuples([(0, 1), (1, 2), (3, 4)], closed=closed)
+    )
+    assert_eq(
+        index.get_indexer(target),
+        cudf.from_pandas(index).get_indexer(cudf.from_pandas(target)),
+    )
+
+
 @pytest.mark.parametrize("float_index", [cudf.Index, cudf.CategoricalIndex])
 def test_get_indexer_large_integer_categories(float_index):
     floats = float_index([float(2**53), 0.5])

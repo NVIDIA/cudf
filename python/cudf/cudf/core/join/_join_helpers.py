@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from cudf.api.types import is_dtype_equal
-from cudf.core.column import CategoricalColumn, as_column
+from cudf.core.column import CategoricalColumn, IntervalColumn, as_column
 from cudf.core.dtype.validators import (
     is_dtype_obj_numeric,
     is_dtype_obj_string,
@@ -19,6 +19,7 @@ from cudf.core.dtypes import (
     Decimal32Dtype,
     Decimal64Dtype,
     Decimal128Dtype,
+    IntervalDtype,
 )
 from cudf.utils.dtypes import (
     find_common_type,
@@ -26,6 +27,7 @@ from cudf.utils.dtypes import (
 )
 
 if TYPE_CHECKING:
+    from cudf._typing import DtypeObj
     from cudf.core.column import ColumnBase
     from cudf.core.dataframe import DataFrame
 
@@ -110,7 +112,7 @@ def _match_join_keys(
 ) -> tuple[ColumnBase, ColumnBase]:
     # Casts lcol and rcol to a common dtype for use as join keys. If no casting
     # is necessary, they are returned as is.
-    common_type = None
+    common_type: DtypeObj | None = None
 
     # cast the keys lcol and rcol to a common dtype
     ltype = lcol.dtype
@@ -137,7 +139,17 @@ def _match_join_keys(
                 promote = not (
                     floats.is_all_null or floats.can_cast_safely(categories)
                 )
-        if promote:
+        if isinstance(other, IntervalColumn) and isinstance(
+            cat.categories, IntervalColumn
+        ):
+            if cat.categories.closed != other.closed:
+                raise ValueError(
+                    "Cannot match intervals with different closures"
+                )
+            # Casting to integer endpoints could truncate a fractional bound.
+            subtype = find_common_type((cat.categories.subtype, other.subtype))
+            common_type = IntervalDtype(subtype, other.closed)
+        elif promote:
             common_type = find_common_type((categories, other.dtype))
         else:
             common_type = get_dtype_of_same_kind(other.dtype, categories)

@@ -550,13 +550,15 @@ def Index__setattr__(self, name, value):
 
 class _IndexRename(_MethodProxy):
     def __call__(self, index, name, *, inplace=False):
+        # pandas tests truthiness, while cudf.Index.rename checks identity.
+        inplace = bool(inplace)
         # A slow Index can be shared with a Categorical or another pandas owner.
         # Mutating a GPU copy would leave that original owner's name unchanged.
         if inplace and is_proxy_object(index):
             wrapped = index._fsproxy_wrapped
             if isinstance(wrapped, pd.Index):
                 return _FunctionProxy(_Unusable(), wrapped.rename)(
-                    name, inplace=True
+                    name, inplace=inplace
                 )
         return super().__call__(index, name, inplace=inplace)
 

@@ -32,7 +32,7 @@ def _index(kind):
 @pytest.mark.parametrize(
     "kind", ["base", "range", "datetime", "timedelta", "interval"]
 )
-@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("inplace", [False, True, 1])
 def test_categorical_categories_rename_updates_cpu_owner(kind, inplace):
     expected = pd.Categorical.from_codes([0, 1], categories=_index(kind))
     actual = xpd.Categorical.from_codes([0, 1], categories=_index(kind))
@@ -53,7 +53,7 @@ def test_categorical_categories_rename_updates_cpu_owner(kind, inplace):
     "kind",
     ["base", "range", "datetime", "timedelta", "categorical", "interval"],
 )
-@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("inplace", [False, True, 1])
 def test_index_rename_preserves_gpu_owner(kind, inplace):
     expected = pd.Series([1, 2], index=_index(kind))
     actual = xpd.Series([1, 2], index=xpd.Index(_index(kind)))

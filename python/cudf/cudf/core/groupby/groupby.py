@@ -1689,10 +1689,8 @@ class GroupBy(Serializable, Reducible, Scannable):
                 # ``as_index=False`` keeps the grouping keys as columns of
                 # ``result``; they must never be nulled out, so mask only the
                 # value columns.
-                key_names = set(self.grouping.names)
-                for name in result._column_names:
-                    if name in key_names:
-                        continue
+                nkeys = 0 if self._as_index else len(self.grouping.names)
+                for name in result._column_names[nkeys:]:
                     result[name] = result[name].where(
                         non_null_counts[name] == group_sizes, None
                     )
@@ -1703,13 +1701,13 @@ class GroupBy(Serializable, Reducible, Scannable):
             if self._as_index:
                 result = result.where(counts >= min_count, None)
             else:
-                # With as_index=False, counts also contains the group keys.
-                key_names = set(self.grouping.names)
-                for name in result._column_names:
-                    if name not in key_names:
-                        result[name] = result[name].where(
-                            counts[name] >= min_count, None
-                        )
+                # reset_index prepends the grouping keys and may rename
+                # unnamed levels, so identify the values by position.
+                nkeys = len(self.grouping.names)
+                for name in result._column_names[nkeys:]:
+                    result[name] = result[name].where(
+                        counts[name] >= min_count, None
+                    )
         return result
 
     def _scan(self, op: str, *args, **kwargs):
@@ -4058,7 +4056,8 @@ class DataFrameGroupBy(GroupBy, GetAttrGetItemMixin):
             name
             for name, dtype in self.obj._dtypes
             if (
-                is_dtype_obj_numeric(dtype) and name not in self.grouping.names
+                is_dtype_obj_numeric(dtype)
+                and name not in self.grouping._named_columns
             )
         )
         return self[columns]

@@ -1554,3 +1554,16 @@ def test_groupby_numeric_sum_min_count_preserves_keys(keys, min_count):
     expected = pdf.groupby("key", as_index=False).sum(**kwargs)
     actual = gdf.groupby("key", as_index=False, sort=True).sum(**kwargs)
     assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("numeric_only", [False, True])
+def test_min_count_with_unnamed_external_grouper_and_value(numeric_only):
+    keys = np.array([0, 0, 1])
+    pdf = pd.DataFrame({None: [2.0, 3.0, 1.0]})
+    actual = (
+        cudf.from_pandas(pdf)
+        .groupby(keys, as_index=False, sort=True)
+        .sum(min_count=2, numeric_only=numeric_only)
+    )
+    expected = pdf.groupby(keys, sort=True).sum(min_count=2).reset_index()
+    assert_eq(actual, expected)

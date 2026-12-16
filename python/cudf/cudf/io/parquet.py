@@ -1668,11 +1668,10 @@ def _pyarrow_destination(path, filesystem, storage_options):
     return _parquet_fsspec_path(path, storage_options)
 
 
-def _parquet_replacements(df, names, partitioning, delete, options):
-    """Return the directories or fixed basenames that Arrow will replace."""
+def _parquet_partition_sizes(df, names, partitioning):
+    """Count rows by Arrow's output directory and filename prefix."""
     import pyarrow.dataset as ds
 
-    template = options.get("basename_template")
     counts = {("", ""): len(df)}
     if partitioning:
         # Group the original columns. DataFrame.groupby converts valid NaNs
@@ -1717,16 +1716,7 @@ def _parquet_replacements(df, names, partitioning, delete, options):
                     "Cannot write an index level to a hidden partition"
                 )
             counts[directory, prefix] += number
-    if delete:
-        return {directory for directory, _ in counts}
-    if not template:
-        return set()
-    limit = options.get("max_rows_per_file") or len(df)
-    return {
-        posixpath.join(directory, prefix + template.replace("{i}", str(i)))
-        for (directory, prefix), number in counts.items()
-        for i in range(math.ceil(number / limit))
-    }
+    return counts
 
 
 def _existing_parquet_index_fields(
@@ -1740,13 +1730,32 @@ def _existing_parquet_index_fields(
         and options.get("create_dir", True)
     )
     names = metadata["index_columns"]
-    replaced = _parquet_replacements(df, names, partitioning, delete, options)
+    sizes = _parquet_partition_sizes(df, names, partitioning)
+    if (
+        partitioning
+        and not df._num_columns
+        and options.get("max_open_files") == 0
+    ):
+        # Arrow 26 can crash on an unlimited (zero) file limit. One open
+        # writer per partition avoids eviction without passing zero.
+        options["max_open_files"] = len(sizes)
+    replaced = {directory for directory, _ in sizes} if delete else set()
     if (
         path is None
         or (delete and "" in replaced)
         or options.get("existing_data_behavior") == "error"
     ):
         return None
+    template = options.get("basename_template")
+    if template:
+        before, _, after = template.partition("{i}")
+        numbered = re.compile(
+            rf"{re.escape(before)}(0|[1-9][0-9]*){re.escape(after)}\Z"
+        )
+        rows_per_file = options.get("max_rows_per_file") or len(df)
+        open_files = options.get("max_open_files")
+        if open_files is None:
+            open_files = 1024  # pyarrow.dataset.write_dataset default
     # Supplying a schema prevents discovery from reading an obsolete footer.
     dataset = ds.dataset(
         path, filesystem=filesystem, format="parquet", schema=pa.schema([])
@@ -1760,8 +1769,19 @@ def _existing_parquet_index_fields(
                 relative.startswith(directory + "/") for directory in replaced
             ):
                 continue
-        elif relative in replaced:
-            continue
+        elif template and (match := numbered.search(relative)):
+            key = posixpath.split(relative[: match.start()])
+            rows = sizes.get(key, 0)
+            number = int(match[1])
+            if number * rows_per_file < rows:
+                # Even without eviction Arrow must replace this fragment.
+                continue
+            if 0 < open_files < len(sizes) and number < rows:
+                # Reopening an evicted partition advances the file number
+                # even when the previous file did not reach its row limit.
+                raise _UnsafeWriteError(
+                    f"Reopening a partition may overwrite surviving fragment {relative!r}"
+                )
         schema = fragment.physical_schema
         stored = schema.pandas_metadata or {}
         fields = stored.get("index_columns", [])
@@ -1797,8 +1817,10 @@ def _index_only_parquet_table(df, index, partition_fields):
     # pandas supplies only the level metadata. The actual Arrow arrays
     # retain null masks and categorical, nested and timezone types.
     empty = df.head(0).to_pandas()
-    if index is not True:
-        return pa.Table.from_pandas(empty, preserve_index=index)
+    attrs = {b"PANDAS_ATTRS": json.dumps(df.attrs)} if df.attrs else {}
+    if index is False or (index is None and isinstance(df.index, RangeIndex)):
+        table = pa.Table.from_pandas(empty, preserve_index=index)
+        return table.replace_schema_metadata(table.schema.metadata | attrs)
     labels = df.index.names
     names = [str(n) if n is not None else None for n in labels]
     empty.index.names = names
@@ -1821,7 +1843,13 @@ def _index_only_parquet_table(df, index, partition_fields):
                 j += 1
             names[i] = f"__index_level_{j}__"
             reserved.add(names[i])
-    arrays = [col.to_arrow() for col in df.index._columns]
+    # Column.to_arrow() converts empty structs to null arrays.
+    arrays = [
+        pa.array([], type=col.dtype.to_arrow())
+        if not len(col) and isinstance(col.dtype, StructDtype)
+        else col.to_arrow()
+        for col in df.index._columns
+    ]
     metadata = pa.pandas_compat.construct_metadata(
         columns_to_convert=[],
         df=empty,
@@ -1840,7 +1868,7 @@ def _index_only_parquet_table(df, index, partition_fields):
     return pa.Table.from_arrays(
         arrays,
         names=names,
-        metadata={b"pandas": json.dumps(info, ensure_ascii=False)},
+        metadata={b"pandas": json.dumps(info, ensure_ascii=False), **attrs},
     )
 
 
@@ -1940,7 +1968,8 @@ def _parquet_index_table(
         table = table.rename_columns(
             [*data_fields, *names]
         ).replace_schema_metadata(
-            {b"pandas": json.dumps(metadata, ensure_ascii=False)}
+            table.schema.metadata
+            | {b"pandas": json.dumps(metadata, ensure_ascii=False)}
         )
     if surviving is not None:
         # Compare the encoded schema, including nested timestamp coercions.
@@ -2013,11 +2042,27 @@ def _write_empty_parquet_fragment(table, path, filesystem, *args, **kwargs):
     )
     try:
         pq.write_table(table, staged, *args, filesystem=filesystem, **kwargs)
-        filesystem.move(staged, path)
-    except BaseException:
-        with suppress(OSError):
-            filesystem.delete_file(staged)
-        raise
+        if filesystem.type_name == "s3":
+            # S3 move is copy followed by delete. Publication has already
+            # succeeded if only cleanup of the hidden object fails.
+            filesystem.copy_file(staged, path)
+        else:
+            if isinstance(filesystem, fs.LocalFileSystem):
+                # Catch an initializer that finished during staging. The
+                # caller still needs to serialize the check and rename.
+                if any(
+                    not name.startswith(_PARQUET_STAGE_PREFIX)
+                    for name in os.listdir(os.path.dirname(path) or ".")
+                ):
+                    raise _UnsafeWriteError(
+                        "Parquet dataset was initialized during staging"
+                    )
+            filesystem.move(staged, path)
+            staged = None
+    finally:
+        if staged is not None:
+            with suppress(OSError):
+                filesystem.delete_file(staged)
 
 
 def _publish_local_parquet(staged, path):
@@ -2290,6 +2335,15 @@ def to_parquet(
                     )
                 )
             if single_file:
+                # Resolve nested Arrow wrappers for native local staging.
+                # Keep caller-owned fsspec backends and their transactions.
+                while isinstance(path, str) and isinstance(
+                    filesystem, fs.SubTreeFileSystem
+                ):
+                    path = posixpath.join(
+                        filesystem.base_path, filesystem.normalize_path(path)
+                    )
+                    filesystem = filesystem.base_fs
                 kwargs["compression"] = compression
                 return_bytes = path is None
                 if return_bytes:

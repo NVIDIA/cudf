@@ -616,3 +616,40 @@ def test_filesystem_and_storage_options_are_exclusive(
 
     with pytest.raises(ValueError, match=match):
         cudf.from_pandas(pdf).to_csv(path, filesystem=fs, storage_options=s3so)
+
+
+def test_pyarrow_empty_s3_seed_cleanup_failure(s3_bucket_public, moto_server):
+    from urllib.parse import urlsplit
+
+    import pyarrow.fs as pa_fs
+    import pyarrow.parquet as pq
+
+    class DenyDelete(pa_fs.S3FileSystem):
+        def delete_file(self, path):
+            raise OSError("cannot delete staged object")
+
+        def move(self, src, dst):
+            # Native S3 move copies before attempting the deletion.
+            self.copy_file(src, dst)
+            self.delete_file(src)
+
+    fs = DenyDelete(
+        endpoint_override=urlsplit(moto_server).netloc,
+        scheme="http",
+        region="us-east-1",
+    )
+    root = f"{s3_bucket_public.name}/dataset"
+    frame = cudf.DataFrame(index=cudf.RangeIndex(0, name="row"))
+    metadata = []
+    frame.to_parquet(
+        root,
+        filesystem=fs,
+        engine="pyarrow",
+        metadata_collector=metadata,
+        basename_template="part-{i}.parquet",
+    )
+    assert metadata[0].row_group(0).column(0).file_path == "part-0.parquet"
+    assert pq.read_table(root, filesystem=fs).to_pandas().index.name == "row"
+    assert any(
+        ".cudf-parquet-" in obj.key for obj in s3_bucket_public.objects.all()
+    )

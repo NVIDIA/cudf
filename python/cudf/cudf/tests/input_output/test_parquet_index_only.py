@@ -16,6 +16,36 @@ import cudf
 
 
 @pytest.mark.parametrize("use_buffer", [False, True])
+def test_index_only_empty_struct_preserves_type(tmp_path, use_buffer):
+    dtype = cudf.StructDtype({"k": "int8"})
+    index = cudf.Index([], dtype=dtype)
+    destination = BytesIO() if use_buffer else tmp_path / "existing.parquet"
+    if not use_buffer:
+        destination.touch()
+    cudf.DataFrame(index=index).to_parquet(
+        destination, engine="pyarrow", index=None
+    )
+    assert pq.read_schema(destination).types == [dtype.to_arrow()]
+
+
+def test_index_only_buffer_preserves_attrs():
+    frame = cudf.DataFrame(index=cudf.Index([4, 5], name="row"))
+    frame.attrs = {"unit": "ms"}
+    destination = BytesIO()
+    frame.to_parquet(destination, engine="pyarrow", index=True)
+    assert pd.read_parquet(destination, engine="pyarrow").attrs == frame.attrs
+
+
+def test_index_only_empty_range_is_metadata_only():
+    destination = BytesIO()
+    frame = cudf.DataFrame(index=cudf.RangeIndex(0, name="row"))
+    frame.to_parquet(destination, engine="pyarrow", index=None)
+    schema = pq.read_schema(destination)
+    assert not schema.names
+    assert schema.pandas_metadata["index_columns"][0]["kind"] == "range"
+
+
+@pytest.mark.parametrize("use_buffer", [False, True])
 @pytest.mark.parametrize("row_count", [0, 2])
 def test_pyarrow_empty_column_multiindex_writes_parquet(
     tmp_path, use_buffer, row_count
@@ -750,8 +780,24 @@ def test_index_only_unicode_schema_projection(tmp_path):
     assert cudf.read_parquet(tmp_path, columns=[]).index.name == "café"
 
 
-def test_index_only_failed_replace_keeps_original(tmp_path, monkeypatch):
+@pytest.mark.parametrize("subtree", [None, "uri", "nested"])
+def test_index_only_failed_replace_keeps_original(
+    tmp_path, monkeypatch, subtree
+):
+    import pyarrow.fs as fs
+
     path = tmp_path / "existing.parquet"
+    filesystem = None
+    target = path
+    if subtree == "uri":
+        filesystem = tmp_path.as_uri()
+        target = path.name
+    elif subtree == "nested":
+        parent = fs.SubTreeFileSystem(
+            str(tmp_path.parent), fs.LocalFileSystem()
+        )
+        filesystem = fs.SubTreeFileSystem(tmp_path.name, parent)
+        target = "/" + path.name
     path.write_bytes(b"original")
 
     def fail(src, dst):
@@ -763,7 +809,10 @@ def test_index_only_failed_replace_keeps_original(tmp_path, monkeypatch):
     monkeypatch.setattr("os.replace", fail)
     with pytest.raises(OSError, match="replacement failed"):
         cudf.DataFrame(index=cudf.RangeIndex(2)).to_parquet(
-            path, engine="pyarrow", metadata_collector=metadata
+            target,
+            filesystem=filesystem,
+            engine="pyarrow",
+            metadata_collector=metadata,
         )
     assert metadata == []
     assert path.read_bytes() == b"original"
@@ -1001,3 +1050,72 @@ def test_index_only_file_policy_change(tmp_path, monkeypatch):
     assert not metadata
     assert path.read_bytes() == b"original"
     assert path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("flavor", ["hive", "filename"])
+@pytest.mark.parametrize("open_files", [0, 1, 2])
+def test_index_only_reopened_partition_preserves_survivor(
+    tmp_path, flavor, open_files
+):
+    def frame(parts, rows):
+        return cudf.DataFrame(
+            index=cudf.MultiIndex.from_arrays(
+                [parts, rows], names=["part", "row"]
+            )
+        )
+
+    options = {
+        "engine": "pyarrow",
+        "use_threads": False,
+        "partitioning": ds.partitioning(
+            pa.schema([("part", pa.int64())]), flavor=flavor
+        ),
+    }
+    frame([7], [-1]).to_parquet(
+        tmp_path, basename_template="part-{i}.parquet", **options
+    )
+    (old,) = tmp_path.rglob("*.parquet")
+    survivor = old.rename(old.with_name(old.name.replace("part-0", "part-1")))
+    before = survivor.read_bytes()
+
+    # When only one file can stay open, the middle batch evicts part 7.
+    n = 32768
+    data = frame([7] * n + [8] * n + [7] * n, range(3 * n))
+    options.update(
+        max_open_files=open_files, basename_template="part-{i}.parquet"
+    )
+    if open_files == 1:
+        with pytest.raises(ValueError, match="surviving fragment"):
+            data.to_parquet(tmp_path, **options)
+        assert list(tmp_path.rglob("*.parquet")) == [survivor]
+    else:
+        data.to_parquet(tmp_path, **options)
+        assert (
+            pq.read_table(
+                tmp_path, partitioning=options["partitioning"]
+            ).num_rows
+            == len(data) + 1
+        )
+    assert survivor.read_bytes() == before
+
+
+def test_index_only_empty_dataset_competing_initializer(tmp_path, monkeypatch):
+    frame = cudf.DataFrame(index=cudf.RangeIndex(0))
+    write_table = pq.write_table
+    other = tmp_path / "other.parquet"
+
+    def write_first(*args, **kwargs):
+        write_table(*args, **kwargs)
+        # A second writer initialized the directory during staging.
+        write_table(
+            pa.table({"different": pa.array([], type=pa.string())}), other
+        )
+
+    monkeypatch.setattr(pq, "write_table", write_first)
+    metadata = []
+    with pytest.raises(ValueError, match="initialized"):
+        frame.to_parquet(
+            tmp_path, engine="pyarrow", metadata_collector=metadata
+        )
+    assert metadata == []
+    assert list(tmp_path.iterdir()) == [other]

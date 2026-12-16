@@ -232,6 +232,25 @@ def test_timestamp_conversion_prevents_fallback(tmp_path, monkeypatch):
     assert old.read_bytes() == before
 
 
+@pytest.mark.parametrize("index", [True, None, False])
+def test_index_only_parquet_buffer_preserves_attrs(index):
+    import json
+    from io import BytesIO
+
+    import pyarrow.parquet as pq
+
+    from cudf.pandas.module_accelerator import disable_module_accelerator
+
+    frame = pd.DataFrame(index=pd.RangeIndex(2 if index else 0, name="row"))
+    frame.attrs = {"unit": "ms"}
+    data = frame.to_parquet(None, engine="pyarrow", index=index)
+    metadata = pq.read_schema(BytesIO(data)).metadata
+    assert json.loads(metadata[b"PANDAS_ATTRS"]) == frame.attrs
+    with disable_module_accelerator():
+        result = pd._fsproxy_slow.read_parquet(BytesIO(data), engine="pyarrow")
+    assert result.attrs == frame.attrs
+
+
 def test_index_only_parquet_bytes():
     import pyarrow as pa
     import pyarrow.parquet as pq

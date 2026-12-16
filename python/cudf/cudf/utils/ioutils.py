@@ -289,7 +289,10 @@ partition_cols : list, optional, default None
     With no data columns, PyArrow creates a dataset at a new path so
     subsequent writes append. An empty first batch at a new path or
     empty directory creates a readable fragment with a generated filename
-    or a supplied ``basename_template``.
+    or a supplied ``basename_template``. Use a single writer to initialize
+    the dataset. To append nonempty batches, the first batch must store
+    a compatible physical index. An empty batch written with ``index=False``
+    does not establish one.
     Partitioning and other dataset options use Arrow's dataset writer,
     which emits no fragment for empty input.
     Buffers and existing files use single-file writes. When replacing

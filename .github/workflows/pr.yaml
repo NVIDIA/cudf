@@ -667,6 +667,8 @@ jobs:
       container_image: "rapidsai/ci-conda:27.02-latest"
       script: "ci/test_notebooks.sh"
   docs-build-matrix:
+    needs: [changed-files]
+    if: fromJSON(needs.changed-files.outputs.changed_file_groups).build_docs || fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_all
     permissions:
       contents: read
     uses: rapidsai/shared-workflows/.github/workflows/compute-matrix.yaml@main

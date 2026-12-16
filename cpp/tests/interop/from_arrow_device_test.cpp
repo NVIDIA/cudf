@@ -1434,6 +1434,46 @@ TEST_F(FromArrowDeviceTest, DictionaryKeysUnknownNullCount)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected->view(), *result);
 }
 
+TEST_F(FromArrowDeviceTest, DictionaryNestedKeysUnknownNullCount)
+{
+  using LCW                 = cudf::test::lists_column_wrapper<int64_t>;
+  auto struct_child         = cudf::test::fixed_width_column_wrapper<int64_t>({10, 20, 30});
+  auto struct_keys          = cudf::test::structs_column_wrapper({struct_child}, {1, 0, 1});
+  auto list_keys            = LCW({{10}, {20}, {30}}, cudf::test::iterators::null_at(1));
+  auto struct_meta          = cudf::column_metadata{"keys"};
+  struct_meta.children_meta = {cudf::column_metadata{"x"}};
+
+  auto indices = cudf::test::fixed_width_column_wrapper<int32_t>({2, 0, 2, 0}, {1, 1, 0, 1});
+  auto const indices_view = cudf::column_view{indices};
+
+  auto const keys_and_meta = std::vector<std::pair<cudf::column_view, cudf::column_metadata>>{
+    {struct_keys, struct_meta}, {list_keys, cudf::column_metadata{"keys"}}};
+  for (auto const& [keys, keys_meta] : keys_and_meta) {
+    auto const dict = cudf::column_view(cudf::data_type{cudf::type_id::DICTIONARY32},
+                                        indices_view.size(),
+                                        nullptr,
+                                        indices_view.null_mask(),
+                                        indices_view.null_count(),
+                                        0,
+                                        {indices_view, keys});
+
+    auto metadata          = cudf::column_metadata{"a"};
+    metadata.children_meta = {keys_meta};
+    auto const schema =
+      cudf::to_arrow_schema(cudf::table_view({dict}), std::vector<cudf::column_metadata>{metadata});
+    auto input                          = cudf::to_arrow_device(dict);
+    input->array.null_count             = -1;
+    input->array.dictionary->null_count = -1;
+
+    auto const result      = cudf::from_arrow_device_column(schema->children[0], input.get());
+    auto const result_dict = cudf::dictionary_column_view(*result);
+    EXPECT_EQ(result_dict.keys().null_mask(), nullptr);
+    EXPECT_EQ(result_dict.keys().null_count(), 0);
+    EXPECT_EQ(result->null_count(), 1);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(result_dict.get_indices_annotated(), indices_view);
+  }
+}
+
 TEST_F(FromArrowDeviceTest, UnknownNullCountInvalidRange)
 {
   nanoarrow::UniqueSchema schema;

@@ -36,13 +36,19 @@ struct backrefs_fn {
   Iterator backrefs_begin;
   Iterator backrefs_end;
   size_type* d_sizes{};
+  bool* d_matched{};  ///< set by the sizing pass when a row has at least one match
   char* d_chars{};
   cudf::detail::input_offsetalator d_offsets;
 
   __device__ void operator()(size_type const idx, reprog_device const prog, int32_t const prog_idx)
   {
+    // the write pass skips rows without a match since they are copied separately
+    if (d_chars && !d_matched[idx]) { return; }
     if (d_strings.is_null(idx)) {
-      if (!d_chars) { d_sizes[idx] = 0; }
+      if (!d_chars) {
+        d_sizes[idx]   = 0;
+        d_matched[idx] = false;
+      }
       return;
     }
     auto const d_str  = d_strings.element<string_view>(idx);
@@ -107,6 +113,8 @@ struct backrefs_fn {
                      out_ptr);
     } else {
       d_sizes[idx] = nbytes;
+      // itr only advances past the beginning of the string if a match was found
+      d_matched[idx] = itr.position() > 0;
     }
   }
 };

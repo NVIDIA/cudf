@@ -13,8 +13,10 @@
 #include <cudf/detail/sizes_to_offsets_iterator.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/grid_1d.cuh>
+#include <cudf/strings/detail/gather.cuh>
 #include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/strings/detail/utilities.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/buffer>
@@ -193,6 +195,71 @@ auto make_strings_children(SizeAndExecuteFunction size_and_exec_fn,
     CUDF_CUDA_TRY(cudaGetLastError());
   }
 
+  return std::make_pair(std::move(offsets), std::move(chars));
+}
+
+/**
+ * @brief Creates child offsets and chars data by applying the given functor
+ * and copying the rows without a match directly from the input
+ *
+ * This is an alternative to make_strings_children for functors that leave rows without a
+ * match unchanged (e.g. replace). The regex is run once over every row to compute the output
+ * sizes. This pass also records which rows have at least one match. Rows without a match are copied
+ * unchanged from the input by a separate copy kernel. Only the matched rows run the regex again to
+ * write their output. The write pass is still launched over all rows (rather than a compacted list
+ * of the matched rows) so each warp processes neighboring rows; rows without a match return
+ * immediately.
+ *
+ * The only temporary memory added over make_strings_children is one flag per row.
+ *
+ * The functor must set `d_sizes[idx]` and `d_matched[idx]` for every row when `d_chars` is
+ * null and must return immediately for rows where `d_matched[idx]` is false when `d_chars`
+ * is set. Null rows must have a size of 0.
+ *
+ * @tparam SizeAndExecuteFunction Functor with `d_sizes`, `d_matched`, `d_chars` and
+ *         `d_offsets` members
+ * @tparam ProgDevice Regex program device type
+ *
+ * @param fn The functor which computes the size of each row and writes the matched rows
+ * @param d_prog The device regex program
+ * @param input The input strings column
+ * @param stream Stream used for allocating/copying device memory and launching kernels
+ * @param mr Memory resources used to allocate the returned column's device memory
+ * @return Offsets child column and chars data for a strings column
+ */
+template <typename SizeAndExecuteFunction, typename ProgDevice>
+auto make_strings_children_copy_unmatched(SizeAndExecuteFunction fn,
+                                          ProgDevice& d_prog,
+                                          strings_column_view const& input,
+                                          cuda::stream_ref stream,
+                                          cudf::memory_resources mr)
+{
+  auto const strings_count = input.size();
+
+  auto sizes =
+    cuda::device_buffer<size_type>(stream, mr.get_temporary_mr(), strings_count, cuda::no_init);
+  auto matched =
+    cuda::device_buffer<bool>(stream, mr.get_temporary_mr(), strings_count, cuda::no_init);
+  fn.d_sizes   = sizes.data();
+  fn.d_matched = matched.data();
+  launch_for_each_kernel(fn, d_prog, strings_count, stream, mr);
+
+  auto [offsets, char_bytes] =
+    cudf::strings::detail::make_offsets_child_column(sizes.begin(), sizes.end(), stream, mr);
+  auto chars = cuda::device_buffer<char>(stream, mr.get_output_mr(), char_bytes, cuda::no_init);
+  if (char_bytes == 0) { return std::make_pair(std::move(offsets), std::move(chars)); }
+
+  auto const d_out_offsets =
+    cudf::detail::offsetalator_factory::make_input_iterator(offsets->view());
+
+  // copy the rows without a match directly from the input
+  copy_unchanged_rows(
+    input, matched.data(), chars.data(), d_out_offsets, char_bytes / strings_count, stream);
+
+  // run the regex again on only the matched rows to write their output
+  fn.d_chars   = chars.data();
+  fn.d_offsets = d_out_offsets;
+  launch_for_each_kernel(fn, d_prog, strings_count, stream, mr);
   return std::make_pair(std::move(offsets), std::move(chars));
 }
 

@@ -923,8 +923,10 @@ CUDF_KERNEL void __launch_bounds__(encode_block_size)
 /**
  * @brief Mask table representing how many consecutive repeats are needed to code a repeat run
  *[nbits-1]
+ *
+ * `max_RLE_page_size` assumes these minimums. Shorter runs can make RLE larger than its bound.
  */
-static __device__ __constant__ uint32_t kRleRunMask[24] = {
+static __device__ __constant__ uint32_t rle_run_mask[24] = {
   0x00ff'ffff, 0x0fff, 0x00ff, 0x3f, 0x0f, 0x0f, 0x7, 0x7, 0x3, 0x3, 0x3, 0x3,
   0x1,         0x1,    0x1,    0x1,  0x1,  0x1,  0x1, 0x1, 0x1, 0x1, 0x1, 0x1};
 
@@ -1190,7 +1192,7 @@ static __device__ void RleEncode(
         uint32_t pos8        = (t * 8) % warp_size;
         uint32_t m0          = (idx8 < 4) ? s->rpt_map[idx8] : 0;
         uint32_t m1          = (idx8 < 3) ? s->rpt_map[idx8 + 1] : 0;
-        uint32_t needed_mask = kRleRunMask[nbits - 1];
+        uint32_t needed_mask = rle_run_mask[nbits - 1];
         mask                 = ballot((__funnelshift_r(m0, m1, pos8) & needed_mask) == needed_mask);
         if (!t) {
           uint32_t rle_run_start =

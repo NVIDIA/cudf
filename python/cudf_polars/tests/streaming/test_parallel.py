@@ -83,6 +83,7 @@ def test_fallback_on_concat_zlice(spmd_engine_factory) -> None:
         ("undrained", True),
         ("shuffle", True),
         ("groupby", True),
+        ("groupby_after_drain", False),
         ("groupby_undrained", True),
         ("rejoin", True),
         ("nested", True),
@@ -95,15 +96,17 @@ def test_fanout_requires_independent_drains(kind, expected_unbounded):
     peer = Projection({}, shared)
     left = Repartition({}, shared)
     flags = False, True, True
+    maintain_order = False
     if kind == "shuffle":
         peer = Shuffle({}, (), peer)
     if kind in {"groupby", "groupby_undrained"}:
-        maintain_order = False
         peer = GroupBy({}, (), (), maintain_order, None, peer)
     if kind == "nested":
         peer = HConcat({}, *flags, Repartition({}, peer), Shuffle({}, (), peer))
     if kind not in {"undrained", "groupby_undrained"}:
         peer = Repartition({}, peer)
+    if kind == "groupby_after_drain":
+        peer = GroupBy({}, (), (), maintain_order, None, peer)
     if kind == "rejoin":
         root = Repartition({}, HConcat({}, *flags, shared, peer))
     elif kind == "duplicate":

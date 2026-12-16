@@ -404,6 +404,36 @@ def _slow_to_fast_series(slow, *, explicit=False):
     return cudf.from_pandas(slow) if explicit else cudf.Series(slow)
 
 
+_SERIES_REDUCTIONS = (
+    "all",
+    "any",
+    "count",
+    "max",
+    "mean",
+    "median",
+    "min",
+    "prod",
+    "std",
+    "sum",
+    "var",
+)
+_series_apply = _MethodProxy(cudf.Series.apply, pd.Series.apply)
+
+
+@functools.wraps(pd.Series.apply)
+def _Series_apply(self, func, *args, **kwargs):
+    # apply("sum") and sum() must use the same reduction, including the
+    # floating-point reduction order, even on a pandas-backed Series.
+    if (
+        isinstance(func, str)
+        and func in _SERIES_REDUCTIONS
+        and not args
+        and not kwargs
+    ):
+        return getattr(self, func)()
+    return _series_apply(self, func, *args, **kwargs)
+
+
 class _SeriesReduction(_MethodProxy):
     def __get__(self, instance, owner):
         return self if instance is None else types.MethodType(self, instance)
@@ -458,23 +488,12 @@ Series = make_final_proxy_type(
     slow_to_fast=_slow_to_fast_series,
     additional_attributes={
         "as_gpu_object": as_gpu_object,
+        "apply": _Series_apply,
         **{
             name: _SeriesReduction(
                 getattr(cudf.Series, name), getattr(pd.Series, name)
             )
-            for name in (
-                "all",
-                "any",
-                "count",
-                "max",
-                "mean",
-                "median",
-                "min",
-                "prod",
-                "std",
-                "sum",
-                "var",
-            )
+            for name in _SERIES_REDUCTIONS
         },
         "groupby": _FastSlowAttribute(
             "groupby", fast_rejection=_groupby_fast_rejection

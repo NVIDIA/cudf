@@ -9685,28 +9685,10 @@ def _align_indices(lhs, rhs):
             suffixes=("_x", "_y"),
         )
         df = df.sort_index()
-        # A union of overlapping or adjacent ranges keeps their common offset.
-        if (
-            isinstance(df.index, DatetimeIndex)
-            and isinstance(lhs.index, DatetimeIndex)
-            and isinstance(rhs.index, DatetimeIndex)
-            and lhs.index.freq is not None
-            and lhs.index.freq == rhs.index.freq
-            and lhs.index.freq.n > 0
-            and lhs.index.tz == rhs.index.tz
+        if isinstance(df.index, DatetimeIndex) and isinstance(
+            lhs.index, DatetimeIndex
         ):
-            if not len(lhs) or not len(rhs) or len(df) < len(lhs) + len(rhs):
-                df.index._freq = lhs.index.freq
-            else:
-                # Compare only the boundary labels, respecting calendar offsets.
-                left, right = sorted(
-                    (lhs.index, rhs.index), key=lambda axis: axis[0]
-                )
-                if (
-                    pd.date_range(left[-1], periods=2, freq=left.freq)[-1]
-                    == right[0]
-                ):
-                    df.index._freq = left.freq
+            df.index._freq = lhs.index._union_frequency(rhs.index, len(df))
         lhs_out = DataFrame(index=df.index)
         rhs_out = DataFrame(index=df.index)
         common = set(lhs._column_names) & set(rhs._column_names)

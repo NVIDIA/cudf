@@ -3964,6 +3964,34 @@ class DatetimeIndex(Index):
             return None
         return None
 
+    def _union_frequency(self, other, size):
+        # An ordered union of overlapping or adjacent ranges retains their
+        # common offset. No frequency inference from the full data is needed.
+        if (
+            not isinstance(other, DatetimeIndex)
+            or self.freq is None
+            or self.freq != other.freq
+            or self.freq.n <= 0
+            or self.tz != other.tz
+        ):
+            return None
+        if not len(self) or not len(other) or size < len(self) + len(other):
+            return self.freq
+        left, right = sorted((self, other), key=lambda axis: axis[0])
+        if pd.date_range(left[-1], periods=2, freq=left.freq)[-1] == right[0]:
+            return self.freq
+        return None
+
+    def _union(self, other, sort=None):
+        result = super()._union(other, sort=sort)
+        if (
+            isinstance(result, DatetimeIndex)
+            and self.freq is not None
+            and (sort is not False or result.is_monotonic_increasing)
+        ):
+            result._freq = self._union_frequency(other, len(result))
+        return result
+
     def _validate_freq_against_data(self, freq) -> None:
         if freq is None:
             return

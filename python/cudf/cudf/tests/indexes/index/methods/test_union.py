@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import pandas as pd
@@ -71,3 +71,17 @@ def test_union_unsigned_vs_signed(
     with cudf.option_context("mode.pandas_compatible", True):
         with pytest.raises(cudf.errors.MixedTypeError):
             idx1.union(idx2)
+
+
+@pytest.mark.parametrize("start", [1, 3, 4])
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("sort", [None, False])
+def test_datetime_union_frequency(start, reverse, sort):
+    index = pd.date_range("2024-03-08", periods=7, freq="D", tz="US/Eastern")
+    left, right = index[:3], index[start:]
+    if reverse:
+        left, right = right, left
+    expected = left.union(right, sort=sort)
+    actual = cudf.from_pandas(left).union(cudf.from_pandas(right), sort=sort)
+    assert_eq(actual, expected)
+    assert actual.freq == expected.freq

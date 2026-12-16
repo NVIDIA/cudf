@@ -40,7 +40,9 @@ def test_frequency_bearing_series_reduction(monkeypatch, method):
     labels = pd.date_range("2024-01-01", periods=4)
     values = pd.Series(range(4), index=labels)
     series = xpd.Series._fsproxy_wrap(values, None)
-    assert_eq(getattr(series, method)(), getattr(values, method)())
+    result = getattr(series, method)()
+    assert_eq(result, getattr(values, method)())
+    assert series.apply(method) == result
     assert series._fsproxy_state is _State.SLOW
     assert series._fsproxy_wrapped.index.freq == labels.freq
 
@@ -146,3 +148,14 @@ def test_monthly_frame_alignment_frequency(monkeypatch, start):
     expected = right + left
     assert aligned._fsproxy_wrapped.index.freq == expected.index.freq
     assert_eq(aligned._fsproxy_slow, expected)
+
+
+@pytest.mark.parametrize("method", ["sum", "prod", "mean", "var"])
+def test_apply_reduction_matches_direct_method_exactly(monkeypatch, method):
+    values = pd.Series(
+        np.random.default_rng(1).standard_normal(30),
+        index=pd.date_range("2024", periods=30),
+    )
+    series = xpd.Series._fsproxy_wrap(values, None)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    assert series.apply(func=method) == getattr(series, method)()

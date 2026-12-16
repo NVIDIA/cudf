@@ -99,6 +99,37 @@ class pinned_pool_with_fallback_memory_resource {
   // Wrapped in shared_ptr so the outer class is copyable (required by any_resource)
   std::shared_ptr<fallback_state> fallback_{std::make_shared<fallback_state>()};
 
+  struct allocation {
+    void* ptr;
+    bool from_pool;
+  };
+
+  allocation allocate_impl(cuda::stream_ref stream, std::size_t bytes, std::size_t alignment)
+  {
+    if (max_pool_size_ == 0) { return {upstream_mr_.allocate(stream, bytes, alignment), false}; }
+
+    try {
+      return {pool_->allocate(stream, bytes, alignment), true};
+    } catch (std::bad_alloc const&) {
+      CUDF_LOG_INFO("Pinned pool exhausted, falling back to new pinned allocation for %zu bytes",
+                    bytes);
+      // fall back to upstream
+      auto* const ptr = upstream_mr_.allocate(stream, bytes, alignment);
+
+      if (ptr != nullptr) {
+        try {
+          std::unique_lock lock(fallback_->mutex);
+          fallback_->allocations.insert(ptr);
+        } catch (...) {
+          upstream_mr_.deallocate(stream, ptr, bytes, alignment);
+          throw;
+        }
+      }
+
+      return {ptr, false};
+    }
+  }
+
   // Returns true when a non-empty allocation was returned to the stream-ordered pool.
   bool deallocate_impl(cuda::stream_ref stream,
                        void* ptr,
@@ -161,9 +192,11 @@ class pinned_pool_with_fallback_memory_resource {
 
   void* allocate_sync(std::size_t bytes, std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
   {
-    auto const stream = cudf::get_default_stream();
-    auto* const ptr   = allocate(stream, bytes, alignment);
-    if (ptr != nullptr) {
+    auto const stream           = cudf::get_default_stream();
+    auto const [ptr, from_pool] = allocate_impl(stream, bytes, alignment);
+    // Only stream-ordered pool blocks can carry dependencies from their previous use.
+    // The upstream pinned resource returns fresh, immediately usable host memory.
+    if (from_pool && ptr != nullptr) {
       try {
         cudf::detail::sync_stream(stream);
       } catch (...) {
@@ -197,28 +230,7 @@ class pinned_pool_with_fallback_memory_resource {
                  std::size_t bytes,
                  std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
   {
-    if (max_pool_size_ == 0) { return upstream_mr_.allocate(stream, bytes, alignment); }
-
-    try {
-      return pool_->allocate(stream, bytes, alignment);
-    } catch (std::bad_alloc const&) {
-      CUDF_LOG_INFO("Pinned pool exhausted, falling back to new pinned allocation for %zu bytes",
-                    bytes);
-      // fall back to upstream
-      auto* const ptr = upstream_mr_.allocate(stream, bytes, alignment);
-
-      if (ptr != nullptr) {
-        try {
-          std::unique_lock lock(fallback_->mutex);
-          fallback_->allocations.insert(ptr);
-        } catch (...) {
-          upstream_mr_.deallocate(stream, ptr, bytes, alignment);
-          throw;
-        }
-      }
-
-      return ptr;
-    }
+    return allocate_impl(stream, bytes, alignment).ptr;
   }
 
   void deallocate(cuda::stream_ref stream,

@@ -21,6 +21,7 @@
 #include <cudf/utilities/span.hpp>
 
 #include <rmm/aligned.hpp>
+#include <rmm/cuda_device.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
@@ -235,24 +236,34 @@ TEST_F(PinnedMemoryTest, HostDeviceVectorMemoryResources)
 
 TEST_F(PinnedMemoryTest, AllocateSyncSynchronizesRecycledBlock)
 {
-  // make_default_pinned_mr bypasses the pool entirely when the computed
-  // max_size is zero; mirror that check so a disabled pool skips explicitly
-  // instead of silently passing without exercising block recycling. When
-  // LIBCUDF_PINNED_POOL_SIZE is unset, the configured or device-memory
-  // default initial size is nonzero in any environment that runs this test.
-  auto const pinned_pool_enabled = []() -> bool {
-    auto const initial_size = []() -> std::size_t {
-      if (auto const env_val = std::getenv("LIBCUDF_PINNED_POOL_SIZE"); env_val != nullptr) {
-        return std::atol(env_val);
-      }
-      return 1;
-    }();
-    if (auto const env_val = std::getenv("LIBCUDF_PINNED_POOL_MAX_SIZE"); env_val != nullptr) {
-      return std::atol(env_val) != 0;
+  constexpr std::size_t size     = 4 * 1024 * 1024;
+  constexpr int iterations       = 20;
+  constexpr std::size_t fence_sz = rmm::CUDA_ALLOCATION_ALIGNMENT;
+
+  // Mirror make_default_pinned_mr, including the default cap when only the initial
+  // size is configured. A zero initial size can still grow with an explicit cap.
+  auto const initial_size = []() -> std::size_t {
+    if (auto const value = std::getenv("LIBCUDF_PINNED_POOL_SIZE"); value != nullptr) {
+      return std::atol(value);
     }
-    return initial_size != 0;
+    return std::min(rmm::available_device_memory().second / 200, std::size_t{64} * 1024 * 1024);
   }();
-  if (!pinned_pool_enabled) { GTEST_SKIP() << "Pinned memory pool is disabled"; }
+  auto const max_size = [initial_size]() -> std::size_t {
+    if (auto const value = std::getenv("LIBCUDF_PINNED_POOL_MAX_SIZE"); value != nullptr) {
+      return std::atol(value);
+    }
+    return initial_size * 16;
+  }();
+
+  // The first fence can pin an undersized initial block (or the first growth block).
+  // Unless the working set fits up front, allow room for a separate contiguous block
+  // so the allocation under test does not silently fall back to upstream memory.
+  constexpr auto working_set  = size + 2 * fence_sz;
+  auto const initial_capacity = rmm::align_up(initial_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+  auto const max_capacity     = rmm::align_up(max_size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+  if (max_capacity < working_set || (initial_capacity < working_set && max_capacity < 2 * size)) {
+    GTEST_SKIP() << "Pinned memory pool is disabled or too small for the recycling test";
+  }
 
   auto mr           = cudf::get_pinned_memory_resource();
   auto const stream = cudf::get_default_stream();
@@ -298,10 +309,6 @@ TEST_F(PinnedMemoryTest, AllocateSyncSynchronizesRecycledBlock)
 
     void release() noexcept { ptr = nullptr; }
   };
-
-  constexpr std::size_t size     = 4 * 1024 * 1024;
-  constexpr int iterations       = 20;
-  constexpr std::size_t fence_sz = rmm::CUDA_ALLOCATION_ALIGNMENT;
 
   rmm::device_uvector<uint8_t> d_buf(size, stream);
   std::vector<uint8_t> observed(size);

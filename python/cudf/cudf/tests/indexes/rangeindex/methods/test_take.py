@@ -51,6 +51,8 @@ def test_rangeindex_take_singleton_preserves_step(bounds):
         expected.stop,
         expected.step,
     )
+    empty = cudf.RangeIndex(0, name=actual.name)
+    assert_eq(expected, cudf.concat([actual, empty]), exact=True)
 
 
 @pytest.mark.parametrize("indices", [[1], [0, 1], [1, 0]])

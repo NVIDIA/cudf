@@ -642,16 +642,21 @@ def test_parquet_named_ranges_across_files(tmp_path, kwargs, rows):
     assert_eq(expected.iloc[rows], cudf.read_parquet(paths, **kwargs))
 
 
-def test_parquet_bounded_read_stale_range(tmp_path):
+@pytest.mark.parametrize("nrows", [None, 3])
+def test_parquet_stale_ranges_across_files(tmp_path, nrows):
     frame = pd.DataFrame(
-        {"x": range(4)}, index=pd.RangeIndex(10, 14, name="k")
+        {"x": range(6)}, index=pd.RangeIndex(10, 16, name="k")
     )
-    table = pa.Table.from_pandas(frame)
     paths = [tmp_path / "a.parquet", tmp_path / "b.parquet"]
-    for i, path in enumerate(paths):
-        pq.write_table(table.slice(2 * i, 2), path)
-    expected = frame.iloc[:3].reset_index(drop=True)
-    assert_eq(expected, cudf.read_parquet(paths, nrows=3))
+    # Both files have stale metadata, but the total row count still matches.
+    first = pa.Table.from_pandas(frame.iloc[:4]).slice(0, 2)
+    second = pa.concat_tables(
+        [pa.Table.from_pandas(frame.iloc[i : i + 2]) for i in (2, 4)]
+    )
+    pq.write_table(first, paths[0])
+    pq.write_table(second, paths[1])
+    expected = frame.iloc[:nrows].reset_index(drop=True)
+    assert_eq(expected, cudf.read_parquet(paths, nrows=nrows))
 
 
 @pytest.mark.parametrize("reverse", [True, False])
@@ -671,6 +676,44 @@ def test_parquet_writer_inferred_range_dtype(reverse, name, index):
             writer.write_table(table)
     expected = pd.concat(chunks).set_index("k").rename_axis(name)
     assert_eq(expected, cudf.read_parquet(buffer))
+
+
+@pytest.mark.parametrize("inferred_first", [True, False])
+@pytest.mark.parametrize(
+    "name, index", [("k", None), (None, None), (None, True)]
+)
+def test_parquet_writer_mixed_ranges(inferred_first, name, index):
+    buffer = BytesIO()
+    with cudf.option_context("default_integer_bitwidth", 32):
+        explicit = cudf.DataFrame(
+            {"x": [1, 2, 3]}, index=cudf.RangeIndex(100, 103, name=name)
+        )
+        inferred = cudf.DataFrame(
+            {"k": np.array([200, 202, 204], dtype="int32"), "x": [4, 5, 6]}
+        ).set_index("k")
+        inferred.index.name = name
+        chunks = (
+            [inferred, explicit] if inferred_first else [explicit, inferred]
+        )
+        with ParquetWriter(buffer, index=index) as writer:
+            for chunk in chunks:
+                writer.write_table(chunk)
+    omit = index is None and name is None and not inferred_first
+    expected = pd.concat([c.to_pandas() for c in chunks], ignore_index=omit)
+    if inferred_first:
+        expected.index = expected.index.astype("int32")
+    assert_eq(expected, cudf.read_parquet(buffer))
+
+
+def test_parquet_writer_range_overflow():
+    buffer = BytesIO()
+    df = cudf.DataFrame({"k": np.array([1, 2], dtype="int32"), "x": [3, 4]})
+    large = cudf.RangeIndex(2**32, 2**32 + 2, name="k")
+    with pytest.raises(OverflowError, match="int32"):
+        with ParquetWriter(buffer) as writer:
+            writer.write_table(df.set_index("k"))
+            writer.write_table(cudf.DataFrame({"x": [5, 6]}, index=large))
+    assert_eq(df, cudf.read_parquet(buffer).reset_index())
 
 
 @pytest.mark.parametrize("starts", [(0, 2**32), (2**32, 0)])

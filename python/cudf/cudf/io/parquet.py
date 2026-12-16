@@ -1483,6 +1483,7 @@ def _read_parquet(
             column_names = tbl_w_meta.column_names(include_children=False)
             child_names = tbl_w_meta.child_names
             per_file_user_data = tbl_w_meta.per_file_user_data
+            rows_per_file = tbl_w_meta.num_rows_per_source
             concatenated_columns = tbl_w_meta.tbl.release()
 
             # save memory
@@ -1508,6 +1509,7 @@ def _read_parquet(
                 df,
                 column_names,
                 per_file_user_data,
+                rows_per_file,
                 row_groups,
                 filepaths_or_buffers,
                 allow_range_index,
@@ -1556,6 +1558,7 @@ def _read_parquet(
                 df,
                 tbl_w_meta.column_names(include_children=False),
                 tbl_w_meta.per_file_user_data,
+                tbl_w_meta.num_rows_per_source,
                 row_groups,
                 filepaths_or_buffers,
                 allow_range_index,
@@ -1877,10 +1880,12 @@ class ParquetWriter:
         to a list of file paths or buffers.
     index : bool or None, default None
         If ``True``, include a dataframe's index(es) in the file output.
-        If ``False``, they will not be written to the file. If ``None``,
-        named indexes, MultiIndexes and signed NumPy integer keys are
-        saved as columns, including ranges inferred by `set_index`.
-        Unnamed explicit RangeIndexes are omitted by default.
+        If ``False``, they will not be written to the file. With ``None``,
+        the first table determines whether to include the index for all
+        tables. Named indexes, MultiIndexes and signed NumPy integer keys
+        are included. An unnamed explicit RangeIndex is omitted.
+        Later signed integer labels must fit the first table's storage
+        dtype. Explicit ranges use int64 when they establish the schema.
     compression : {'snappy', 'ZSTD', 'LZ4', 'GZIP', None}, default 'snappy'
         Name of the compression to use. Use ``None`` for no compression.
     statistics : {'ROWGROUP', 'PAGE', 'COLUMN', 'NONE'}, default 'ROWGROUP'
@@ -1957,25 +1962,32 @@ class ParquetWriter:
 
     def write_table(self, table, partitions_info=None) -> None:
         """Writes a single table to the file"""
-        table = _restore_inferred_index(table, self.index)
-        columns = table._columns
         idx = table.index
-        if self.index is True or (
-            self.index is None
-            and (
-                idx.name is not None
-                or isinstance(idx, MultiIndex)
-                # Unnamed integer keys can be regular in only some chunks.
-                or (
-                    not isinstance(idx, RangeIndex)
-                    and isinstance(idx.dtype, np.dtype)
-                    and idx.dtype.kind == "i"
+        signed = isinstance(idx.dtype, np.dtype) and idx.dtype.kind == "i"
+        if not self.initialized:
+            explicit = isinstance(idx, RangeIndex) and not idx._is_inferred
+            self._write_index = self.index
+            if self.index is None:
+                self._write_index = (
+                    idx.name is not None
+                    or isinstance(idx, MultiIndex)
+                    or (signed and not explicit)
                 )
-            )
-        ):
-            if isinstance(idx, RangeIndex) and idx.dtype != np.dtype("int64"):
-                # Later ranges can exceed int32 even when the first fits.
-                idx = idx.astype("int64")
+            # A later explicit range may exceed the default integer width.
+            self._index_dtype = idx.dtype if signed else None
+            if explicit:
+                self._index_dtype = np.dtype("int64")
+
+        columns = table._columns
+        if self._write_index:
+            dtype = self._index_dtype
+            if signed and dtype is not None and idx._column.dtype != dtype:
+                # An incompatible write would leave the file without a footer.
+                if not idx._column.can_cast_safely(dtype):
+                    raise OverflowError(f"Index values do not fit in {dtype}")
+                idx = Index._from_column(
+                    idx._column.astype(dtype), name=idx.name
+                )
                 table = DataFrame._from_data(table._data, index=idx)
             columns = idx._columns + columns
         with access_columns(*columns, mode="read", scope="internal"):
@@ -2654,6 +2666,7 @@ def _process_metadata(
     df: DataFrame,
     names: Sequence[Hashable],
     per_file_user_data: list,
+    rows_per_file: list[int],
     row_groups,
     filepaths_or_buffers,
     allow_range_index: bool,
@@ -2769,32 +2782,40 @@ def _process_metadata(
                     skip_rows : skip_rows + nrows if nrows > -1 else None
                 ]
             else:
-                idx = RangeIndex(skip_rows, skip_rows + len(df))
-                if len(ranges) == len(per_file_user_data):
+                # The reader reports counts for the first chunk's selected
+                # rows. Partial reads need the full lengths from footers.
+                complete = len(ranges) == len(per_file_user_data)
+                if complete and (
+                    skip_rows or nrows >= 0 or sum(rows_per_file) != len(df)
+                ):
+                    rows_per_file = [
+                        f.num_rows
+                        for f in plc.io.parquet_metadata.read_parquet_footers(
+                            plc.io.SourceInfo(filepaths_or_buffers)
+                        )
+                    ]
+
+                # Stale lengths in separate fragments can cancel out.
+                if (
+                    complete
+                    and list(map(len, ranges.values())) == rows_per_file
+                ):
                     # Slice before concatenating to avoid materializing labels
                     # for rows outside the requested window.
                     parts = []
                     start = skip_rows
-                    window_end = skip_rows + nrows if nrows >= 0 else None
+                    stop = start + len(df)
                     for labels in ranges.values():
-                        part = labels[start:window_end]
+                        part = labels[start:stop]
                         if len(part):
                             parts.append(part)
+                        stop -= len(labels)
+                        if stop <= 0:
+                            break
                         start = max(0, start - len(labels))
-                        if window_end is not None:
-                            window_end -= len(labels)
-                            if window_end <= 0:
-                                break
-
-                    # A fragment may inherit a larger table's metadata. The
-                    # returned length alone cannot validate a truncated read.
-                    if sum(map(len, parts)) == len(df) and (
-                        nrows <= 0
-                        or len(df) < nrows
-                        or sum(map(len, ranges.values()))
-                        == _num_rows(filepaths_or_buffers, None, 0, -1)
-                    ):
-                        idx = concat(parts) if parts else ranges[0][:0]
+                    idx = concat(parts) if parts else ranges[0][:0]
+                else:
+                    idx = RangeIndex(skip_rows, skip_rows + len(df))
 
             df.index = idx
         elif set(index_col).issubset(names):

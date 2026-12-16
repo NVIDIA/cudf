@@ -286,6 +286,11 @@ class _FrameIndexer:
             and len(idx) > 0
             and key_val == idx[-1] + idx.step
         ):
+            limits = np.iinfo(np.int64)
+            if not limits.min <= key_val <= limits.max:
+                raise OverflowError(
+                    "RangeIndex cannot be represented as int64"
+                )
             idx_copy = cudf.RangeIndex(
                 start=idx.start,
                 stop=idx.stop + idx.step,

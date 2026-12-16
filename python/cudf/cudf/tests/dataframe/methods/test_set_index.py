@@ -298,6 +298,19 @@ def test_set_index_extend_range(start, step, dtype):
     assert_eq(df.index, pd.RangeIndex(start, start + 3 * step, step, name="k"))
 
 
+@pytest.mark.parametrize("limit, step", [(2**63 - 1, 1), (-(2**63), -1)])
+def test_set_index_extend_range_overflow(limit, step):
+    keys = [limit - 2 * step, limit - step]
+    df = cudf.DataFrame({"k": keys, "v": [0, 1]}).set_index("k")
+    df.loc[limit] = 2
+    before = df.copy()
+    with pytest.raises(
+        OverflowError, match="RangeIndex cannot be represented as int64"
+    ):
+        df.loc[limit + step] = 3
+    assert_eq(df, before)
+
+
 def test_set_index_range_notnull():
     df = cudf.DataFrame({"key": [1, 3, 5], "v": [4, 5, 6]}).set_index("key")
     assert_eq(df[df.index.notnull()], df)

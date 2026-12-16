@@ -6159,8 +6159,10 @@ def _concat_range_index(indexes: list[RangeIndex]) -> RangeIndex | None:
         if step is not None:
             next_ = obj[-1] + step
 
-    stop = non_empty_indexes[-1].stop if next_ is None else next_
-    return RangeIndex(start, stop, step)
+    if next_ is None:
+        # A lone singleton has no second label to infer the step from.
+        return non_empty_indexes[0].copy()
+    return RangeIndex(start, next_, step)
 
 
 @_performance_tracking

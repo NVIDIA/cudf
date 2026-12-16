@@ -17,7 +17,7 @@ __all__ = ["MemoryResources"]
 cdef class MemoryResources(DeviceMemoryResource):
     """Separate device memory resources for output and temporary allocations.
 
-    Pass an instance as the ``mr`` argument of ``apply_retention_mask``. Memory
+    Pass an instance as the ``mr`` argument of any pylibcudf function. Memory
     that is returned to the caller is allocated from ``output`` and scratch
     memory freed before the function returns is allocated from ``temporary``.
     A plain ``DeviceMemoryResource`` passed as ``mr`` is used for output

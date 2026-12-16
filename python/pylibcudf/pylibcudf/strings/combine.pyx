@@ -83,7 +83,7 @@ cpdef Column concatenate(
 
     if narep is None:
         narep = Scalar.from_libcudf(
-            cpp_make_string_scalar("".encode(), _stream.view().get(), mr.get_mr())
+            cpp_make_string_scalar("".encode(), _stream.view().get(), _get_memory_resources(mr))
         )
     cdef const string_scalar* c_narep = <const string_scalar*>(
         narep.c_obj.get()
@@ -92,7 +92,7 @@ cpdef Column concatenate(
     if ColumnOrScalar is Column:
         if col_narep is None:
             col_narep = Scalar.from_libcudf(
-                cpp_make_string_scalar("".encode(), _stream.view().get(), mr.get_mr())
+                cpp_make_string_scalar("".encode(), _stream.view().get(), _get_memory_resources(mr))
             )
         c_col_narep = <const string_scalar*>(
             col_narep.c_obj.get()

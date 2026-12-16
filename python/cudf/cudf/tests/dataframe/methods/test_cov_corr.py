@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import numpy as np
@@ -15,6 +15,12 @@ def test_df_corr(corr_method):
     got = gdf.corr(corr_method)
     expected = pdf.corr(corr_method)
     assert_eq(got, expected)
+
+
+def test_corr_constant_column():
+    pdf = pd.DataFrame({"a": [0.3] * 7})
+
+    assert_eq(cudf.from_pandas(pdf).corr(), pdf.corr())
 
 
 def test_cov():

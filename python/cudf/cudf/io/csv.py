@@ -443,7 +443,9 @@ def to_csv(
 
     if not isinstance(sep, str):
         raise TypeError(f'"sep" must be string, not {type(sep).__name__}')
-    sep = _csv_string(sep)
+    # pylibcudf uses ord(sep). Keep the character returned by str(sep)
+    # as a plain str without calling a subclass's encode().
+    sep = str.__str__(str(sep))
     lineterminator = _csv_string(lineterminator)
     if len(sep) > 1:
         raise TypeError('"sep" must be a 1-character string')

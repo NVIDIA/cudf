@@ -2634,6 +2634,21 @@ def test_csv_writer_validates_effective_dialect_before_open(tmp_path, option):
     assert fs.cat(path) == b"original"
 
 
+def test_csv_writer_uses_separator_character():
+    class Separator(str):
+        def __str__(self):
+            return self
+
+        def encode(self):
+            return b"|"
+
+    sep = Separator(";")
+    frame = cudf.DataFrame({"a;b": [1], "c": [2]})
+    assert frame.to_csv(index=False, sep=sep) == '"a;b";c\n1;2\n'
+    with pytest.raises(csv.Error, match="need to escape"):
+        frame.to_csv(index=False, sep=sep, quoting=csv.QUOTE_NONE)
+
+
 def test_csv_writer_checks_encoded_index_name_before_open(tmp_path):
     import fsspec
 

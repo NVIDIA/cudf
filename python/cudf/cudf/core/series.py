@@ -5191,8 +5191,12 @@ class DatetimeProperties(BaseDatelikeProperties):
             The following date format identifiers are not yet
             supported: ``%c``, ``%x``, ``%X``.
 
-            Timezone-aware datetimes will always be represented as UTC
-            even if ``%z`` is not specified.
+            Timezone-aware values use local wall time.
+
+            For timezone-naive NumPy datetimes, pandas-compatible mode
+            follows pandas when formatting early years with ``%Y-%m-%d``.
+            January 1 of year 1 appears as ``1-01-01`` with pandas 3.0 and
+            ``0001-01-01`` with pandas 3.1. Native mode keeps four digits.
         """
 
         if (

@@ -3,6 +3,7 @@
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import cudf
@@ -110,3 +111,12 @@ def test_empty_intersection_retains_empty_frequency(empty_first):
         )
     assert_eq(left.intersection(right), result)
     assert result.freq == empty.freq
+
+
+def test_datetimeindex_explicit_timezone_none_arrow():
+    dtype = pd.ArrowDtype(pa.timestamp("s", tz="UTC"))
+    source = cudf.from_pandas(pd.Series([0, 1], dtype=dtype))
+    with pytest.raises(ValueError, match="incompatible with 'tz=None'"):
+        cudf.DatetimeIndex(source, tz=None)
+    with pytest.raises(ValueError, match="timezone-aware dtype and tz=None"):
+        cudf.DatetimeIndex([], tz=None, dtype=dtype)

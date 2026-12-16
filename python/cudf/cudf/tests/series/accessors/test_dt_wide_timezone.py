@@ -201,3 +201,13 @@ def test_strftime_far_future_twelve_hour_clock(unit, fmt, expected):
                 NotImplementedError, match="strftime not yet supported"
             ):
                 source.strftime(fmt)
+
+
+def test_strftime_early_positive_year():
+    values = np.array(["0001-01-01"], dtype="datetime64[s]")
+    series = cudf.Series(values)
+    fmt = "%Y-%m-%d"
+    assert series.dt.strftime(fmt).iloc[0] == "0001-01-01"
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = series.dt.strftime(fmt)
+    assert actual.iloc[0] == pd.Series(values).dt.strftime(fmt).iloc[0]

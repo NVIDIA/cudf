@@ -54,6 +54,7 @@ from cudf.core.column.column import (
 from cudf.core.column_accessor import ColumnAccessor
 from cudf.core.copy_types import GatherMap
 from cudf.core.dtype.validators import (
+    is_dtype_obj_datetime_tz,
     is_dtype_obj_numeric,
     is_dtype_obj_string,
 )
@@ -3621,13 +3622,13 @@ class DatetimeIndex(Index):
             raise ValueError(
                 "Boolean data cannot be converted to a DatetimeIndex"
             )
-        if tz is None and isinstance(data.dtype, pd.DatetimeTZDtype):
+        if tz is None and is_dtype_obj_datetime_tz(data.dtype):
             raise ValueError(
                 "Passed data is timezone-aware, incompatible with 'tz=None'"
             )
         if dtype is not None:
             dtype = cudf.dtype(dtype)
-            if tz is None and isinstance(dtype, pd.DatetimeTZDtype):
+            if tz is None and is_dtype_obj_datetime_tz(dtype):
                 raise ValueError(
                     "Cannot pass both a timezone-aware dtype and tz=None"
                 )
@@ -3818,6 +3819,14 @@ class DatetimeIndex(Index):
         ----------
         date_format : str
             Date format string (e.g. "%Y-%m-%d").
+
+        .. pandas-compat::
+            :meth:`pandas.DatetimeIndex.strftime`
+
+            For timezone-naive NumPy datetimes, pandas-compatible mode
+            follows pandas when formatting early years with ``%Y-%m-%d``.
+            January 1 of year 1 appears as ``1-01-01`` with pandas 3.0 and
+            ``0001-01-01`` with pandas 3.1. Native mode keeps four digits.
         """
         return Index._from_column(
             self._column.strftime(

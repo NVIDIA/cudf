@@ -65,7 +65,7 @@ def _stored_events(root: Path) -> list[dict[str, Any]]:
     events = []
     for path in root.glob("*/*/*.ndjson"):
         entity_name = path.parent.name
-        for seq, line in enumerate(path.read_text().splitlines()):
+        for seq, line in enumerate(path.read_text(encoding="utf-8").splitlines()):
             event = json.loads(line)
             event["data"] = {entity_name: event["data"]}
             event["sequence"] = seq

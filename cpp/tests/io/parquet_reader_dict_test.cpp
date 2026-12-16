@@ -816,7 +816,6 @@ TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsNonStringNamesThrow)
     auto const read_opts =
       cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
         .dict32_encoded_columns({non_string_name})
-        .ignore_missing_columns(false)
         .build();
     EXPECT_THROW(std::ignore = cudf::io::read_parquet(read_opts), cudf::data_type_error);
   }
@@ -912,8 +911,8 @@ TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsCaseMatching)
 
 TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsCaseMatchingMixedTypes)
 {
-  // An INT32 `a` and a STRING `A`: "A" matches the only string column `A`, and is ignored if only
-  // `a` is selected
+  // An INT32 `a` and a STRING `A`: "A" matches the only string column `A`, and throws if only `a`
+  // is selected
   auto lower = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2, 3, 4};
   auto upper = cudf::test::strings_column_wrapper{"P", "Q", "P", "Q"};
 
@@ -939,11 +938,10 @@ TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsCaseMatchingMixedTypes)
     {
       auto options = make_options(case_sensitive);
       options.set_column_names({"A"});
-      auto const tbl = cudf::io::read_parquet(options).tbl;
       if (case_sensitive) {
-        expect_dictionary_of(upper, tbl->view().column(0));
+        expect_dictionary_of(upper, cudf::io::read_parquet(options).tbl->view().column(0));
       } else {
-        CUDF_TEST_EXPECT_COLUMNS_EQUAL(lower, tbl->view().column(0));
+        EXPECT_THROW(std::ignore = cudf::io::read_parquet(options), cudf::data_type_error);
       }
     }
   }

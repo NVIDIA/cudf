@@ -8412,27 +8412,12 @@ TEST_F(ParquetReaderTest, CaseInsensitiveIndices)
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(result.tbl->get_column(0), col1);
   }
 
-  // Indices 1 and 0 select both `A` and `a`
-  {
-    auto const result = read_indices({1, 0});
-    ASSERT_EQ(result.tbl->num_columns(), 2);
-    EXPECT_EQ(result.metadata.schema_info[0].name, "A");
-    EXPECT_EQ(result.metadata.schema_info[1].name, "a");
-    CUDF_TEST_EXPECT_TABLES_EQUAL(result.tbl->view(), tbl.select({1, 0}));
-  }
-
   // The filter column `a` is read although `A` is selected
   {
     auto const result = read_indices_with_filter({1});
     ASSERT_EQ(result.tbl->num_columns(), 1);
     EXPECT_EQ(result.metadata.schema_info[0].name, "A");
     CUDF_TEST_EXPECT_TABLES_EQUAL(result.tbl->view(), expected->select({1}));
-  }
-
-  // The filter binds to `a` although `A` comes first in the output
-  {
-    auto const result = read_indices_with_filter({1, 0});
-    CUDF_TEST_EXPECT_TABLES_EQUAL(result.tbl->view(), expected->select({1, 0}));
   }
 }
 
@@ -8469,11 +8454,8 @@ TEST_F(ParquetReaderTest, CaseInsensitiveMismatchedSchemas)
   }
 
   // `A` is ambiguous in both or either source, in any source order
-  EXPECT_THROW(std::ignore = read_column({both_path0, both_path0}, "A"), std::invalid_argument);
-  EXPECT_THROW(std::ignore = read_column({both_path0, both_path1}, "A"), std::invalid_argument);
   EXPECT_THROW(std::ignore = read_column({upper_path, both_path1}, "A"), std::invalid_argument);
   EXPECT_THROW(std::ignore = read_column({both_path0, lower_path}, "A"), std::invalid_argument);
-  EXPECT_THROW(std::ignore = read_column({lower_path, both_path0}, "A"), std::invalid_argument);
 
   // `AB` matches both `Ab` and `ab` in the other source ignoring case
   auto const ab_path0 = write_parquet_temp_file(

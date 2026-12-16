@@ -726,10 +726,13 @@ parquet_filter_normalizer::parquet_filter_normalizer(
 
   _column_indices_to_names =
     cudf::io::parquet::detail::map_column_indices_to_names(options, schema_tree, resolver);
-  set_column_names(metadata, resolver);
+  // Selected column names are the names in the schema
+  for (cudf::size_type index = 0; auto const& sch : metadata.schema_info) {
+    _column_name_to_index.try_emplace(sch.name, index++);
+  }
+  _resolver = &resolver;
 
   expr.value().get().accept(*this);
-  _resolver = nullptr;
 }
 
 std::reference_wrapper<ast::expression const> parquet_filter_normalizer::visit(

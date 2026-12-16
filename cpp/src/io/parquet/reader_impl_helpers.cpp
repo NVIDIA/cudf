@@ -305,21 +305,6 @@ struct schema_child_lookup {
   }
 
   /**
-   * @brief Returns `name` if the first source has a child with the exact name, otherwise the name
-   * of its first child matching `name` ignoring case, or `name` if no child matches
-   */
-  [[nodiscard]] std::string resolve_schema_child_name(int const schema_idx, std::string_view name)
-  {
-    if (case_sensitive_names or find_schema_child_by_name(schema_idx, name) != -1) {
-      return std::string{name};
-    }
-    auto const& matches   = get_case_insensitive_matches(schema_idx);
-    auto const child_iter = matches.find(name);
-    return child_iter != matches.end() ? schema_fn(child_iter->second.first, 0).name
-                                       : std::string{name};
-  }
-
-  /**
    * @brief Find matching child schema index in the target source by field ID or name
    */
   [[nodiscard]] size_type find_target_schema_child(int const src_schema_idx,
@@ -341,21 +326,17 @@ struct schema_child_lookup {
       return find_schema_child_by_field_id(dst_schema_idx, src_child.field_id.value(), src_idx);
     }
 
-    if (case_sensitive_names) { return find_schema_child_by_name(dst_schema_idx, name, src_idx); }
-
-    // Match the child ignoring case if the match is unambiguous in both sources
-    auto const& dst_matches = get_case_insensitive_matches(dst_schema_idx, src_idx);
-    auto const dst_iter     = dst_matches.find(name);
-    if (dst_iter == dst_matches.end()) { return -1; }
-    auto const& src_matches = get_case_insensitive_matches(src_schema_idx);
-    auto const src_iter     = src_matches.find(name);
-    CUDF_EXPECTS(dst_iter->second.second == 1 and
-                   (src_iter == src_matches.end() or src_iter->second.second == 1),
+    // The name must not match multiple children in either source
+    auto const [dst_child_idx, num_dst_matches] =
+      find_schema_child(dst_schema_idx, name, case_sensitive_names, src_idx);
+    auto const [src_child_idx, num_src_matches] =
+      find_schema_child(src_schema_idx, name, case_sensitive_names);
+    CUDF_EXPECTS(num_dst_matches <= 1 and num_src_matches <= 1,
                  std::format("Encountered ambiguous case-insensitive match for column '{}' across "
                              "Parquet sources",
                              name),
                  std::invalid_argument);
-    return dst_iter->second.first;
+    return dst_child_idx;
   }
 
  private:
@@ -384,25 +365,34 @@ struct schema_child_lookup {
   }
 
   /**
-   * @brief Get or build the case-insensitive child matches of the specified schema element
+   * @brief Returns the first child matching `name` and the number of matching children
    */
-  [[nodiscard]] column_path_map<std::pair<size_type, size_type>> const&
-  get_case_insensitive_matches(int const schema_idx, int const src_idx = 0)
+  [[nodiscard]] std::pair<size_type, size_type> find_schema_child(int const schema_idx,
+                                                                  std::string_view name,
+                                                                  bool const case_sensitive,
+                                                                  int const src_idx = 0)
   {
+    if (case_sensitive) {
+      auto const child_idx = find_schema_child_by_name(schema_idx, name, src_idx);
+      return {child_idx, child_idx != -1 ? 1 : 0};
+    }
     auto& matches = get_schema_idx_cache(schema_idx, src_idx).case_insensitive_matches;
+    // Build the matches of all children on first use
     if (not matches.has_value()) {
       auto const& children_idx = schema_fn(schema_idx, src_idx).children_idx;
       matches.emplace(
         make_column_path_map<std::pair<size_type, size_type>>(false, children_idx.size()));
       for (auto const child_schema_idx : children_idx) {
-        ++matches
-            ->try_emplace(schema_fn(child_schema_idx, src_idx).name,
-                          static_cast<size_type>(child_schema_idx),
-                          0)
-            .first->second.second;
+        auto const& child_name = schema_fn(child_schema_idx, src_idx).name;
+        // Keep the first matching child, and count every match
+        auto& [first_child_idx, num_matches] =
+          matches->try_emplace(child_name, static_cast<size_type>(child_schema_idx), 0)
+            .first->second;
+        ++num_matches;
       }
     }
-    return *matches;
+    auto const iter = matches->find(name);
+    return iter != matches->end() ? iter->second : std::pair<size_type, size_type>{-1, 0};
   }
 
   get_schema_fn schema_fn;
@@ -2762,10 +2752,9 @@ aggregate_reader_metadata::select_columns(
     std::vector<column_name_info> selected_columns;
     if (include_index) {
       std::vector<std::string> const index_names = get_pandas_index_names();
-      // Resolve the index names to the column names in the schema
       std::ranges::transform(
-        index_names, std::back_inserter(selected_columns), [&](std::string_view name) {
-          return column_name_info{.name = schema_lookup.resolve_schema_child_name(root_idx, name)};
+        index_names, std::back_inserter(selected_columns), [](std::string const& name) {
+          return column_name_info{.name = name};
         });
     }
     // Merge the vector use_names into a set of hierarchical column_name_info objects

@@ -2208,13 +2208,9 @@ def test_read_parquet_dict32_encoded_columns_missing_raises(
 def test_read_parquet_dict32_encoded_columns_non_string_raises(
     dictionary32_source,
 ) -> None:
-    options = (
-        plc.io.parquet.ParquetReaderOptions.builder(
-            plc.io.SourceInfo([dictionary32_source])
-        )
-        .ignore_missing_columns(False)
-        .build()
-    )
+    options = plc.io.parquet.ParquetReaderOptions.builder(
+        plc.io.SourceInfo([dictionary32_source])
+    ).build()
     with pytest.raises(TypeError, match="must be strings"):
         options.set_dict32_encoded_columns([1])
     options.set_dict32_encoded_columns(["key"])
@@ -2228,7 +2224,7 @@ def test_read_parquet_dict32_encoded_columns_non_string_raises(
     [
         (["s.a"], ["a"], True, None),
         (None, ["s.a"], False, ValueError),
-        (None, ["s"], False, TypeError),
+        (None, ["s"], True, TypeError),
     ],
 )
 def test_read_parquet_dict32_encoded_columns_nested(

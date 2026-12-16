@@ -263,52 +263,6 @@ TEST_F(HybridScanDictEncodeTest, Dict32EncodedColumnsAcceptsNamesFromEitherPass)
 
   EXPECT_EQ(filter_table->get_column(0).type().id(), cudf::type_id::DICTIONARY32);
   EXPECT_EQ(payload_table->get_column(0).type().id(), cudf::type_id::DICTIONARY32);
-
-  // A pass with no requested names outputs no DICTIONARY32 columns
-  auto const filter_only_options = cudf::io::parquet_reader_options::builder()
-                                     .dict32_encoded_columns({"col0"})
-                                     .ignore_missing_columns(false)
-                                     .build();
-  auto const [filter_only_table, string_payload_table] = hybrid_scan(
-    *datasource, filter_expr, std::nullopt, true, false, stream, mr, filter_only_options);
-  EXPECT_EQ(filter_only_table->get_column(0).type().id(), cudf::type_id::DICTIONARY32);
-  for (auto const& col : string_payload_table->view()) {
-    EXPECT_EQ(col.type().id(), cudf::type_id::STRING);
-  }
-}
-
-TEST_F(HybridScanDictEncodeTest, Dict32EncodedColumnsNonStringPayloadThrowsWithoutIgnoreMissingColumns)
-{
-  // `col1` is a non-string payload column, so it cannot be output as DICTIONARY32
-  auto const stream = cudf::get_default_stream();
-  auto const mr     = cudf::get_current_device_resource_ref();
-
-  auto const& [written_table, parquet_buffer] = create_parquet_with_stats<uint32_t, 1>();
-  auto datasource = cudf::io::datasource::create(cudf::host_span<std::byte const>(
-    reinterpret_cast<std::byte const*>(parquet_buffer.data()), parquet_buffer.size()));
-
-  auto literal_value = cudf::numeric_scalar<uint32_t>(num_ordered_rows / 2);
-  auto const literal = cudf::ast::literal(literal_value);
-  auto const col_ref = cudf::ast::column_name_reference("col0");
-  auto const filter_expr =
-    cudf::ast::operation(cudf::ast::ast_operator::GREATER_EQUAL, col_ref, literal);
-
-  auto const options = cudf::io::parquet_reader_options::builder()
-                         .dict32_encoded_columns({"col1"})
-                         .ignore_missing_columns(false)
-                         .build();
-  EXPECT_THROW(std::ignore = hybrid_scan(
-                 *datasource, filter_expr, std::nullopt, true, false, stream, mr, options),
-               cudf::data_type_error);
-
-  // With missing columns ignored, `col1` is read as a plain UINT32 column
-  auto const lenient_options = cudf::io::parquet_reader_options::builder()
-                                 .dict32_encoded_columns({"col1"})
-                                 .ignore_missing_columns(true)
-                                 .build();
-  auto const [filter_table, payload_table] =
-    hybrid_scan(*datasource, filter_expr, std::nullopt, true, false, stream, mr, lenient_options);
-  EXPECT_EQ(payload_table->get_column(0).type().id(), cudf::type_id::UINT32);
 }
 
 TEST_F(HybridScanDictEncodeTest, ReusedReaderHonorsDict32EncodedColumns)

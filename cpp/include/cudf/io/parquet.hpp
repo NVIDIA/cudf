@@ -719,7 +719,8 @@ class parquet_reader_options {
    * Specified column names are matched against the selected column names and output as
    * DICTIONARY32-encoded iff there is exactly one eligible (flat string column) match. Names are
    * matched case-sensitively or not according to `is_enabled_case_sensitive_names()`. Names with no
-   * matches follow the `is_enabled_ignore_missing_columns` option and multiple matches throw.
+   * matches follow the `is_enabled_ignore_missing_columns` option, and names with multiple matches
+   * or only non-string matches throw.
    * Specifying an empty vector input simply outputs all eligible columns as DICTIONARY32-encoded.
    *
    * @param col_names A vector of top-level string column names to output as DICTIONARY32 columns

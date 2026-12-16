@@ -365,20 +365,8 @@ void hybrid_scan_reader_impl::initialize_output_dict_column_indices(
     }
   }
 
-  // Names output by the other pass were validated above
-  auto pass_names = *column_names;
-  if (not column_names->empty() and not ignore_missing_columns_policy(options)) {
-    std::erase_if(pass_names, [&](auto const& name) {
-      return std::ranges::none_of(_output_buffers, [&](auto const& buffer) {
-        return parquet::detail::are_column_paths_equal(
-          buffer.name, name, _options.case_sensitive_names);
-      });
-    });
-    // An empty request means all string columns, so return if no requested column is in this pass
-    if (pass_names.empty()) { return; }
-  }
-  _output_dict_column_indices = resolve_output_dict_column_indices(
-    pass_names, _output_buffers, ignore_missing_columns_policy(options));
+  _output_dict_column_indices =
+    resolve_output_dict_column_indices(*column_names, _output_buffers, true);
 }
 
 std::vector<std::string> hybrid_scan_reader_impl::top_level_column_names() const

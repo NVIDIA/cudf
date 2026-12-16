@@ -394,7 +394,8 @@ cdef class ParquetReaderOptions:
         and read as DICTIONARY32-encoded iff there is exactly one eligible
         (flat string column) match. Names are matched case-sensitively or not
         according to ``case_sensitive_names``. Names with no matches follow the
-        ``ignore_missing_columns`` option and multiple matches raise.
+        ``ignore_missing_columns`` option, and names with multiple matches or
+        only non-string matches raise.
         Specifying an empty list simply reads all eligible columns as
         DICTIONARY32-encoded.
 
@@ -725,7 +726,8 @@ cdef class ParquetReaderOptionsBuilder:
         and read as DICTIONARY32-encoded iff there is exactly one eligible
         (flat string column) match. Names are matched case-sensitively or not
         according to ``case_sensitive_names``. Names with no matches follow the
-        ``ignore_missing_columns`` option and multiple matches raise.
+        ``ignore_missing_columns`` option, and names with multiple matches or
+        only non-string matches raise.
         Specifying an empty list simply reads all eligible columns as
         DICTIONARY32-encoded.
 

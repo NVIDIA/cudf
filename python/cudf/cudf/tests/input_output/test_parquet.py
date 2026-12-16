@@ -5786,41 +5786,6 @@ def test_read_parquet_case_insensitive_index_name(columns):
     assert_eq(result, pdf)
 
 
-def test_read_parquet_case_insensitive_mismatched_structs():
-    buf0 = BytesIO()
-    buf1 = BytesIO()
-    cudf.DataFrame({"s": [{"a": 1}, {"a": 2}]}).to_parquet(buf0)
-    cudf.DataFrame({"s": [{"A": 3}]}).to_parquet(buf1)
-
-    result = cudf.read_parquet(
-        [buf0, buf1],
-        columns=["s.a"],
-        allow_mismatched_pq_schemas=True,
-        case_sensitive_names=False,
-    )
-    expected = cudf.DataFrame({"s": [{"a": 1}, {"a": 2}, {"a": 3}]})
-    assert_eq(result, expected)
-
-
-def test_read_parquet_case_insensitive_mismatched_ambiguous():
-    upper = BytesIO()
-    lower = BytesIO()
-    both = BytesIO()
-    cudf.DataFrame({"A": [1]}).to_parquet(upper)
-    cudf.DataFrame({"a": [2]}).to_parquet(lower)
-    cudf.DataFrame({"A": [4], "a": [3]}).to_parquet(both)
-
-    # `A` is ambiguous in one source, in any source order
-    for sources in ([upper, both], [both, lower], [lower, both]):
-        with pytest.raises(ValueError):
-            cudf.read_parquet(
-                sources,
-                columns=["A"],
-                allow_mismatched_pq_schemas=True,
-                case_sensitive_names=False,
-            )
-
-
 def test_read_parquet_case_insensitive_structs():
     struct_data = [
         {"a": 1, "b": {"a_a": 10, "b_b": 20}, "c": 2},

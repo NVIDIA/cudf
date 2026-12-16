@@ -245,13 +245,8 @@ class parquet_filter_normalizer : public ast::detail::expression_transformer {
   [[nodiscard]] std::reference_wrapper<ast::expression const> negate(
     ast::expression const& operand);
 
-  /**
-   * @brief Maps the names of the selected columns to their indices
-   */
-  void set_column_names(table_metadata const& metadata, column_path_resolver const& resolver);
-
   std::unordered_map<std::string, size_type> _column_name_to_index;
-  // Only set while the expression is being converted
+  // Resolves the column names in the expression while it is being converted
   column_path_resolver const* _resolver = nullptr;
   std::optional<std::reference_wrapper<ast::expression const>> _converted_expr;
   // Using std::list or std::deque to avoid reference invalidation

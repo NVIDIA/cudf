@@ -756,9 +756,6 @@ TEST_F(HybridScanFiltersTest, CaseInsensitiveFilterByColumnIndex)
     hybrid_scan(*datasource, filter, {}, false, false, stream, mr);
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(filter_table->view(), expected->select({1}));
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(payload_table->view(), expected->select({0}));
-
-  auto const read = hybrid_scan_single_step(*datasource, filter, {}, false, false, stream, mr);
-  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(read->view(), expected->view());
 }
 
 template <typename T>

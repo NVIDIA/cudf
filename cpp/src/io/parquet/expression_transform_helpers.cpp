@@ -186,19 +186,12 @@ parquet_filter_normalizer::parquet_filter_normalizer(
   column_path_resolver const& resolver)
 {
   if (!expr.has_value()) { return; }
-  set_column_names(metadata, resolver);
-  expr.value().get().accept(*this);
-  _resolver = nullptr;
-}
-
-void parquet_filter_normalizer::set_column_names(table_metadata const& metadata,
-                                                 column_path_resolver const& resolver)
-{
   // Selected column names are the names in the schema
   for (size_type index = 0; auto const& sch : metadata.schema_info) {
     _column_name_to_index.try_emplace(sch.name, index++);
   }
   _resolver = &resolver;
+  expr.value().get().accept(*this);
 }
 
 std::reference_wrapper<ast::expression const> parquet_filter_normalizer::visit(

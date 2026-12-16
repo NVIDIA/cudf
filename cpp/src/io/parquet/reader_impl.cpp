@@ -1030,12 +1030,11 @@ std::unordered_set<std::size_t> reader_impl::resolve_output_dict_column_indices(
                  std::format("Encountered ambiguous DICTIONARY32 column '{}'", name),
                  std::invalid_argument);
     CUDF_EXPECTS(
-      ignore_missing_columns or
-        std::ranges::none_of(output_buffers,
-                             [&](auto const& buffer) {
-                               return are_column_paths_equal(
-                                 buffer.name, name, _options.case_sensitive_names);
-                             }),
+      std::ranges::none_of(output_buffers,
+                           [&](auto const& buffer) {
+                             return are_column_paths_equal(
+                               buffer.name, name, _options.case_sensitive_names);
+                           }),
       std::format("Encountered DICTIONARY32 column '{}' that is not a flat STRING column", name),
       cudf::data_type_error);
     CUDF_EXPECTS(ignore_missing_columns,

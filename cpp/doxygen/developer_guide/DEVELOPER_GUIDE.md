@@ -151,6 +151,12 @@ recommend watching Sean Parent's [C++ Seasoning talk](https://www.youtube.com/wa
 and we try to follow his rules: "No raw loops. No raw pointers. No raw synchronization primitives."
 
  * Prefer algorithms from STL and Thrust to raw loops.
+ * Prefer `std::ranges` algorithms over iterator-pair forms in host code, e.g.
+   `std::ranges::sort(v)` over `std::sort(v.begin(), v.end())`.
+ * Prefer passing a pointer to member over a lambda that only accesses a member, either as a
+   projection, `std::ranges::find(columns, idx, &ColumnChunk::schema_idx)`, or as the callable,
+   `std::ranges::any_of(cols, &column_view::nullable)`. Do not take the address of a standard
+   library member function, such as `&std::string::size`, as it may compile but is not portable.
  * Prefer libcudf and RMM [owning data structures and views](#libcudf-data-structures) to raw
    pointers and raw memory allocation.
  * libcudf doesn't have a lot of CPU-thread concurrency, but there is some. And currently libcudf
@@ -260,10 +266,13 @@ Detail APIs do not default resource parameters.
 
 Memory resources are passed via resource ref parameters. A resource ref is a memory resource wrapper
 that enables consumers to specify properties of resources that they expect. These are defined
-in the `cuda::mr` namespace of libcu++.
-
-libcudf uses `cuda::mr::device_resource_ref`, a non-owning reference to a memory resource that
-provides stream-ordered allocation of device-accessible memory.
+in the `cuda::mr` namespace of libcu++ and provided by `<cuda/memory_resource>`.
+ - `cuda::mr::device_resource_ref` accepts a memory resource that provides stream-ordered allocation
+    of device-accessible memory.
+ - `cuda::mr::host_resource_ref` accepts a memory resource that provides stream-ordered allocation
+    of host-accessible memory.
+ - `cuda::mr::host_device_resource_ref` accepts a memory resource that provides stream-ordered
+    allocation of host- and device-accessible memory.
 
 See the libcu++ [docs on `resource_ref`](https://nvidia.github.io/cccl/libcudacxx/extended_api/memory_resource/resource_ref.html)
 for more information.

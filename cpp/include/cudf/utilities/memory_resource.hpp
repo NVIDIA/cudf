@@ -31,7 +31,7 @@ namespace cudf {
  *
  * @return The current device memory resource reference.
  */
-inline rmm::device_async_resource_ref get_current_device_resource_ref()
+inline cuda::mr::device_resource_ref get_current_device_resource_ref()
 {
   return rmm::mr::get_current_device_resource_ref();
 }
@@ -127,8 +127,7 @@ class memory_resources {
  * @param mr The new device memory resource.
  * @return An owning any_resource holding the previous resource.
  */
-inline cuda::mr::any_resource<cuda::mr::device_accessible> set_current_device_resource(
-  cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+inline cuda::mr::any_device_resource set_current_device_resource(cuda::mr::any_device_resource mr)
 {
   return rmm::mr::set_current_device_resource(std::move(mr));
 }
@@ -145,10 +144,10 @@ inline cuda::mr::any_resource<cuda::mr::device_accessible> set_current_device_re
  * @return An owning any_resource holding the previous resource.
  */
 [[deprecated("Use set_current_device_resource instead.")]]  //
-inline cuda::mr::any_resource<cuda::mr::device_accessible>
-set_current_device_resource_ref(rmm::device_async_resource_ref mr)
+inline cuda::mr::any_device_resource
+set_current_device_resource_ref(cuda::mr::device_resource_ref mr)
 {
-  return set_current_device_resource(cuda::mr::any_resource<cuda::mr::device_accessible>{mr});
+  return set_current_device_resource(cuda::mr::any_device_resource{mr});
 }
 
 /**
@@ -156,7 +155,7 @@ set_current_device_resource_ref(rmm::device_async_resource_ref mr)
  *
  * @return An owning any_resource holding the previous resource.
  */
-inline cuda::mr::any_resource<cuda::mr::device_accessible> reset_current_device_resource()
+inline cuda::mr::any_device_resource reset_current_device_resource()
 {
   return rmm::mr::reset_current_device_resource();
 }
@@ -169,7 +168,7 @@ inline cuda::mr::any_resource<cuda::mr::device_accessible> reset_current_device_
  * @return An owning any_resource holding the previous resource.
  */
 [[deprecated("Use reset_current_device_resource instead.")]]  //
-inline cuda::mr::any_resource<cuda::mr::device_accessible>
+inline cuda::mr::any_device_resource
 reset_current_device_resource_ref()
 {
   return reset_current_device_resource();

@@ -6521,8 +6521,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             else:
                 if isinstance(index, MultiIndex):
                     index_levels = index.levels
+                    # Duplicate level names leave the stored keys intact.
+                    # Partition selectors must keep addressing those keys.
+                    names = index._column_names
+                else:
+                    names = index.names
                 fields = []
-                names = index.names
                 for level, (label, col) in enumerate(
                     zip(names, index._columns, strict=True)
                 ):

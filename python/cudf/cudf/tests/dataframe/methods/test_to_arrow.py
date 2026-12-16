@@ -313,6 +313,35 @@ def test_parquet_partition_by_named_index_level(tmp_path):
     assert {p.name for p in tmp_path.iterdir()} == {f"{key}=100", f"{key}=200"}
 
 
+@pytest.mark.parametrize("key", ["right", "__index_level_0__"])
+def test_parquet_append_renamed_index_levels(tmp_path, key):
+    import pyarrow.parquet as pq
+
+    index = cudf.MultiIndex.from_arrays(
+        [[1, 2], [100, 200]], names=["left", key]
+    )
+    frame = cudf.DataFrame({"value": [42, 43]}, index=index)
+    frame.to_parquet(tmp_path, engine="pyarrow", partition_cols=[key])
+
+    # Renaming to duplicate logical names keeps the stored level keys.
+    frame.index.names = [key, key]
+    assert cudf.DataFrame.from_arrow(frame.to_arrow()).index.names == [
+        key,
+        key,
+    ]
+    frame["value"] = [44, 45]
+    frame.to_parquet(tmp_path, engine="pyarrow", partition_cols=[key])
+
+    values = {}
+    for file in tmp_path.glob(f"{key}=*/*.parquet"):
+        column = pq.ParquetFile(file).read(columns=["value"])["value"]
+        values.setdefault(file.parent.name, []).extend(column.to_pylist())
+    assert {k: sorted(v) for k, v in values.items()} == {
+        f"{key}=100": [42, 44],
+        f"{key}=200": [43, 45],
+    }
+
+
 @pytest.mark.parametrize("spec", ["columns", "arrow", "tuple"])
 @pytest.mark.parametrize("data_key", [False, True])
 @pytest.mark.parametrize("all_fields", [False, True])

@@ -1380,6 +1380,9 @@ Notes
 -----
 - Supports ``csv.QUOTE_MINIMAL`` and ``csv.QUOTE_NONE`` quoting styles,
   consistent with pandas. Other quoting styles raise ``NotImplementedError``.
+  With ``QUOTE_NONE``, a header containing any character of
+  ``lineterminator`` requires escaping and raises ``csv.Error``. The
+  lower-level libcudf writer checks for the complete terminator.
 - The default behaviour is to write all rows of the dataframe at once.
   This can lead to memory or overflow errors for large tables. If this
   happens, consider setting the ``chunksize`` argument to some

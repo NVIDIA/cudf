@@ -1622,7 +1622,7 @@ def test_csv_writer_rejects_ambiguous_unquoted_header(
 
 
 @pytest.mark.parametrize(
-    "label, terminator", [("left<", "<>"), ("和日", "前日")]
+    "label, terminator", [("left<", "<>"), ("right>", "<>"), ("和日", "前日")]
 )
 @pytest.mark.parametrize("compatible", [False, True])
 def test_csv_writer_unquoted_header_with_partial_terminator(

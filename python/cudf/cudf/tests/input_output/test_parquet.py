@@ -758,33 +758,80 @@ def test_parquet_writer_incompatible_index(keys):
     assert_eq(first, cudf.read_parquet(buffer), check_index_type=False)
 
 
-@pytest.mark.parametrize("max_file_size", [None, 6000])
-def test_dataset_writer_index_width_per_partition(tmp_path, max_file_size):
-    def frame(parts, values, dtype):
+@pytest.mark.parametrize("dataset", [True, False])
+@pytest.mark.parametrize(
+    "dtype, other_dtype, labels",
+    [
+        ("int64", "Int64", [3, None]),
+        ("int64", "int32", [3, 4]),
+        ("int32", "int64[pyarrow]", [3, None]),
+        ("int32", "Int64", [None, None]),
+        ("Int32", "int64", [3, 4]),
+    ],
+)
+def test_parquet_writer_signed_index_cast(
+    tmp_path, dataset, dtype, other_dtype, labels
+):
+    path = tmp_path / "data"
+    writer = (
+        ParquetDatasetWriter(str(path), partition_cols=["p"], index=True)
+        if dataset
+        else ParquetWriter(str(path))
+    )
+    with cudf.option_context("mode.pandas_compatible", True), writer:
+        for keys, typ in (([1, 2], dtype), (labels, other_dtype)):
+            index = pd.Index(keys, dtype=typ, name="k")
+            frame = pd.DataFrame({"p": [0, 0], "x": [1, 2]}, index=index)
+            writer.write_table(cudf.from_pandas(frame))
+
+    if dataset:
+        (path,) = path.rglob("*.parquet")
+    keys = pq.ParquetFile(path).read()["k"]
+    assert keys.type == pa.from_numpy_dtype(dtype.lower())
+    assert keys.to_pylist() == [1, 2, *labels]
+
+
+@pytest.mark.parametrize("rotate", [True, False])
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+def test_dataset_writer_index_width(tmp_path, dtype, rotate):
+    def frame(parts, values, index_dtype):
         return cudf.DataFrame(
-            {"p": parts, "x": values}, index=np.array(values, dtype=dtype)
+            {"p": parts, "x": values},
+            index=np.array(values, dtype=index_dtype),
         )
 
-    large = 2**32
-    with ParquetDatasetWriter(
+    writer = ParquetDatasetWriter(
         str(tmp_path),
         partition_cols=["p"],
         index=True,
         file_name_prefix="part",
-        max_file_size=max_file_size,
-    ) as writer:
-        writer.write_table(frame([0], [10], "int64"))
-        writer.write_table(frame([1], [20], "int32"))
-        # Reject the batch before either partition appends any rows.
+        max_file_size=3000 if rotate else None,
+    )
+    writer.write_table(frame([0], [10], dtype))
+    # A new partition or a replacement file must inherit the first width.
+    other_dtype = "int64" if dtype == "int32" else "int32"
+    writer.write_table(frame([0 if rotate else 1], [20], other_dtype))
+    last = 2**32
+    if dtype == "int32":
+        # Reject the entire batch before any rows are appended or files rotated.
         with pytest.raises(OverflowError, match="int32"):
-            writer.write_table(frame([0, 1], [30, large], "int64"))
-        writer.write_table(frame([0, 1], [large, 40], "int64"))
-
-    for part, values in enumerate(([10, large], [20, 40])):
-        (path,) = (tmp_path / f"p={part}").iterdir()
-        result = pq.ParquetFile(path).read().to_pandas()
-        assert result.index.tolist() == values
-        assert result.x.tolist() == values
+            writer.write_table(frame([0, 1], [30, last], "int64"))
+        last = 40
+    writer.write_table(frame([0, 1], [30, last], "int64"))
+    metadata = pq.ParquetFile(BytesIO(writer.close(return_metadata=True)))
+    assert metadata.metadata.num_rows == 4
+    assert metadata.schema_arrow.field(0).type == pa.from_numpy_dtype(dtype)
+    paths = list(tmp_path.rglob("part*"))
+    assert len(paths) == (4 if rotate else 2)
+    for path in paths:
+        assert pq.read_schema(path).field(0).type == pa.from_numpy_dtype(dtype)
+    # Open the files together, without Hive partition discovery resetting
+    # their unnamed indexes during concatenation.
+    result = cudf.read_parquet(
+        tmp_path, dataset_kwargs={"partitioning": None}
+    ).sort_values("x")
+    assert result.index.to_pandas().tolist() == [10, 20, 30, last]
+    assert result.x.to_pandas().tolist() == [10, 20, 30, last]
 
 
 def test_parquet_writer_range_overflow():

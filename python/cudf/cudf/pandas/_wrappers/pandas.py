@@ -563,7 +563,11 @@ class _IndexRename(_MethodProxy):
                         name, inplace=True
                     )
                 # Convert a temporary proxy so the original keeps its owner.
-                index = as_proxy_object(wrapped)
+                temporary = as_proxy_object(wrapped)
+                temporary.set_transfer_block_state(
+                    index._fsproxy_transfer_block
+                )
+                index = temporary
         return super().__call__(index, name, inplace=inplace)
 
 

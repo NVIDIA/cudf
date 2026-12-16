@@ -52,10 +52,18 @@ def test_get_indexer_categorical_intervals(closed):
 
 
 @pytest.mark.parametrize("has_null", [False, True])
-def test_get_indexer_all_null_categorical_intervals(has_null):
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("both_categorical", [False, True])
+def test_get_indexer_all_null_categorical_intervals(
+    has_null, reverse, both_categorical
+):
     categories = pd.IntervalIndex.from_tuples([(0, 1)])
     index = categories.insert(1, None) if has_null else categories
+    if both_categorical:
+        index = pd.CategoricalIndex(index)
     target = pd.CategoricalIndex([None], categories=categories)
+    if reverse:
+        index, target = target, index
     assert_eq(
         index.get_indexer(target),
         cudf.from_pandas(index).get_indexer(cudf.from_pandas(target)),

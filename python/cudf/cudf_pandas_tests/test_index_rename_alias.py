@@ -6,7 +6,10 @@ import pytest
 
 import cudf
 from cudf.pandas import LOADED
-from cudf.pandas.fast_slow_proxy import NotImplementedFallbackError
+from cudf.pandas.fast_slow_proxy import (
+    FallbackError,
+    NotImplementedFallbackError,
+)
 from cudf.testing import assert_eq
 
 if not LOADED:
@@ -113,3 +116,17 @@ def test_strict_rename_preserves_shared_owner(monkeypatch):
     with pytest.raises(NotImplementedFallbackError, match="rename"):
         index.rename("after", inplace=True)
     assert cat._fsproxy_wrapped.categories.name == "before"
+
+
+def test_columns_rename_respects_transfer_block(monkeypatch):
+    columns = xpd.DataFrame({"a": [1]}).columns
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    with pytest.raises(
+        FallbackError, match="Slow-to-fast transfer is blocked"
+    ):
+        columns.rename("copy")
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "0")
+    renamed = columns.rename("copy")
+    assert isinstance(renamed._fsproxy_wrapped, pd.Index)
+    assert renamed.name == "copy"
+    assert columns.name is None

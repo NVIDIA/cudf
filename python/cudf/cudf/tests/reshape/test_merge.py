@@ -66,6 +66,19 @@ def test_merge_datetime_key_resolution(
     )
 
 
+@pytest.mark.parametrize("how", PANDAS_MERGE_HOWS)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_merge_empty_datetime_key_out_of_bounds(how, reverse):
+    left = pd.DataFrame({"k": np.array(["2500-01-01"], dtype="datetime64[s]")})
+    right = pd.DataFrame({"k": np.array([], dtype="datetime64[ns]"), "v": []})
+    if reverse:
+        left, right = right, left
+    assert_eq(
+        cudf.from_pandas(left).merge(cudf.from_pandas(right), on="k", how=how),
+        left.merge(right, on="k", how=how),
+    )
+
+
 @pytest.fixture(
     params=(
         "left",
@@ -1286,6 +1299,20 @@ def test_categorical_typecast_left():
         result = left.merge(right, on="key", how="left")
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_merge_integer_and_float_categories_precision(reverse):
+    integers = cudf.DataFrame(
+        {"k": pd.Categorical([2**53 + 1, 2**53, None]), "i": [0, 1, 2]}
+    )
+    floats = cudf.DataFrame(
+        {"k": pd.Categorical([float(2**53), None]), "j": [0, 1]}
+    )
+    left, right = (floats, integers) if reverse else (integers, floats)
+    result = left.merge(right, on="k", sort=True)
+    # Only the exactly representable integer and the missing key match.
+    assert_eq(result[["i", "j"]], pd.DataFrame({"i": [1, 2], "j": [0, 1]}))
+
+
 def test_categorical_typecast_outer():
     # Outer join casting rules for categoricals
 
@@ -1426,6 +1453,19 @@ def test_merge_sort_nat(temporal_types_as_str, kwargs):
         cudf.from_pandas(right), how="left", sort=True, **kwargs
     )
     assert_eq(result, expected)
+
+
+@pytest.mark.parametrize("how", PANDAS_MERGE_HOWS)
+def test_merge_sort_mixed_named_levels_and_columns(how):
+    left = pd.DataFrame({"a": [2, 1, 1, 3], "b": [0, 2, 1, 1]}).set_index("a")
+    right = pd.DataFrame({"x": [2, 1, 1, 0], "y": [0, 2, 1, 1]}).set_index("y")
+    kwargs = {"left_on": ["a", "b"], "right_on": ["x", "y"], "sort": True}
+    assert_eq(
+        cudf.from_pandas(left).merge(
+            cudf.from_pandas(right), how=how, **kwargs
+        ),
+        left.merge(right, how=how, **kwargs),
+    )
 
 
 def test_merge_left_on_right_index_sort():

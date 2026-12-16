@@ -61,7 +61,9 @@ from cudf.core.dtypes import (
 )
 from cudf.core.join._join_helpers import (
     _categorical_precision_keys,
+    _decode_categorical_key,
     _match_join_keys,
+    _value_dtype,
 )
 from cudf.core.single_column_frame import SingleColumnFrame
 from cudf.errors import MixedTypeError
@@ -103,12 +105,6 @@ def ensure_index(index_like: Any, nan_as_null=no_default) -> Index:
     if not isinstance(index_like, Index):
         return Index(index_like, nan_as_null=nan_as_null)
     return index_like
-
-
-def _value_dtype(dtype: DtypeObj) -> DtypeObj:
-    if isinstance(dtype, CategoricalDtype):
-        return dtype.categories.dtype
-    return dtype
 
 
 def _get_result_name(
@@ -1922,8 +1918,11 @@ class Index(SingleColumnFrame):
             return self._return_get_indexer_result(result.values)
 
         haystack = self._column
-        if isinstance(haystack.dtype, CategoricalDtype):
-            haystack = haystack._get_decategorized_column()
+        # Let _match_join_keys align interval endpoints before decoding.
+        if isinstance(haystack, CategoricalColumn) and not isinstance(
+            needle, IntervalColumn
+        ):
+            haystack = _decode_categorical_key(haystack)
         try:
             lcol, rcol = _match_join_keys(needle, haystack, "inner")
         except ValueError:
@@ -1931,12 +1930,7 @@ class Index(SingleColumnFrame):
 
         keys = [(lcol, rcol)]
         if lcol.dtype.kind == "f":
-            # Keep the original integer categories on either side, even
-            # when both operands are categorical.
-            if _value_dtype(needle.dtype).kind == "f":
-                extra = _categorical_precision_keys(lcol, self._column)
-            else:
-                extra = _categorical_precision_keys(needle, haystack)
+            extra = _categorical_precision_keys(needle, self._column)
             if extra is not None:
                 keys.append(extra)
         with access_columns(keys, mode="read", scope="internal"):

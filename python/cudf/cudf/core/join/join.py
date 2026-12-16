@@ -28,6 +28,7 @@ from cudf.core.join._join_helpers import (
     _IndexIndexer,
     _integer_float_rounding_mask,
     _match_join_keys,
+    _value_dtype,
 )
 from cudf.errors import MixedTypeError
 from cudf.options import get_option
@@ -459,7 +460,7 @@ class Merge:
                 if (
                     isinstance(lcol, CategoricalColumn)
                     and lcol.categories.dtype.kind in "iu"
-                    and rcol.dtype.kind == "f"
+                    and _value_dtype(rcol.dtype).kind == "f"
                     and self.how in {"left", "leftsemi", "leftanti"}
                 ):
                     output_lcol = lcol._get_decategorized_column()
@@ -616,7 +617,7 @@ class Merge:
                     else right_join_cols
                 )
             else:
-                by = self._sort_keys(result)
+                by = self._sort_keys(left_result, right_result, index)
             result = self._sort_result(
                 result, by, keep_index=index is not None
             )
@@ -952,47 +953,34 @@ class Merge:
             output.insert(name, column, loc=min(pos, len(output)))
         return output, index
 
-    def _sort_keys(self, result: DataFrame) -> list[ColumnBase]:
-        # Pandas sorts on the key columns in the
-        # same order as given in 'on'. If the indices are used as
-        # keys, the index will be sorted. If one index is specified,
-        # the key columns on the other side will be used to sort.
-        # In pandas-compatible mode, tie-breaking for multiple equal
-        # sort keys is to produce output in input dataframe order.
-        # This is taken care of by using a stable sort here, and (in
-        # pandas-compat mode) reordering the gather maps before
-        # producing the input result.
-        by: list[ColumnBase] = []
-        if self._using_left_index and self._using_right_index:
-            is_multiindex = isinstance(result.index, cudf.MultiIndex)
-            by.extend(
+    def _sort_keys(
+        self,
+        left_result: DataFrame,
+        right_result: DataFrame,
+        index: Index | None,
+    ) -> list[ColumnBase]:
+        if (
+            index is not None
+            and self._using_left_index
+            and self._using_right_index
+        ):
+            is_multiindex = isinstance(index, cudf.MultiIndex)
+            return [
                 _normalize_join_key(col, is_multiindex and col.has_nulls())
-                for col in result.index._columns
-            )
-        elif self.how in {"leftsemi", "leftanti"}:
-            # Only the left keys survive a semi or anti join.
-            by.extend(
-                _normalize_join_key(lkey.get(result), matches_missing)
-                for lkey, _, matches_missing in self._key_pairs()
-            )
-        else:
-            for lkey, rkey, matches_missing in self._key_pairs():
-                left = not self._using_left_index
-                key = lkey if left else rkey
-                col = result._data[self._output_name(key.name, left=left)]
-                # A differently named outer key has two output columns.
-                # Sort by the actual key, not the nulls from the gather.
-                if (
-                    self._left_unmatched
-                    and lkey.name != rkey.name
-                    and isinstance(lkey, _ColumnIndexer)
-                    and isinstance(rkey, _ColumnIndexer)
-                ):
-                    other = result._data[
-                        self._output_name(rkey.name, left=False)
-                    ]
-                    col = col.fillna(other, include_nan=False)
-                by.append(_normalize_join_key(col, matches_missing))
+                for col in index._columns
+            ]
+
+        # Read the gathered keys in "on" order. Named index levels need
+        # not survive in the result, and the default index has no key data.
+        by = []
+        for lkey, rkey, matches_missing in self._key_pairs():
+            col = lkey.get(left_result)
+            if self._left_unmatched and (
+                lkey.name != rkey.name or isinstance(lkey, _IndexIndexer)
+            ):
+                # Right-only rows in an outer join have no left key.
+                col = col.fillna(rkey.get(right_result), include_nan=False)
+            by.append(_normalize_join_key(col, matches_missing))
         return by
 
     def _sort_result(

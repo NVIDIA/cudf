@@ -76,6 +76,20 @@ class _IndexIndexer(_Indexer):
             obj.index._data.set_by_label(self.name, value)
 
 
+def _value_dtype(dtype: DtypeObj) -> DtypeObj:
+    if isinstance(dtype, CategoricalDtype):
+        return dtype.categories.dtype
+    return dtype
+
+
+def _decode_categorical_key(col: CategoricalColumn) -> ColumnBase:
+    # All-null categoricals otherwise decode to integer codes, losing the
+    # interval endpoints and closure needed for matching.
+    if col.is_all_null and isinstance(col.categories.dtype, IntervalDtype):
+        return column_empty(len(col), dtype=col.categories.dtype)
+    return col._get_decategorized_column()
+
+
 def _integer_float_rounding_mask(values: ColumnBase) -> ColumnBase:
     if values.null_count:
         values = values.fillna(0)
@@ -89,9 +103,15 @@ def _categorical_precision_keys(
     lcol: ColumnBase, rcol: ColumnBase
 ) -> tuple[ColumnBase, ColumnBase] | None:
     """Distinguish integer categories rounded by a float comparison."""
-    if isinstance(lcol, CategoricalColumn) and rcol.dtype.kind == "f":
+    if (
+        isinstance(lcol, CategoricalColumn)
+        and _value_dtype(rcol.dtype).kind == "f"
+    ):
         cat, other = lcol, rcol
-    elif isinstance(rcol, CategoricalColumn) and lcol.dtype.kind == "f":
+    elif (
+        isinstance(rcol, CategoricalColumn)
+        and _value_dtype(lcol.dtype).kind == "f"
+    ):
         cat, other = rcol, lcol
     else:
         return None
@@ -160,11 +180,7 @@ def _match_join_keys(
             common_type = get_dtype_of_same_kind(other.dtype, categories)
 
         # Decode first to retain the mask on nullable integer categories.
-        if isinstance(common_type, IntervalDtype) and cat.is_all_null:
-            # All-null categoricals decode to integer codes, not intervals.
-            decoded = column_empty(len(cat), dtype=common_type)
-        else:
-            decoded = cat._get_decategorized_column().astype(common_type)
+        decoded = _decode_categorical_key(cat).astype(common_type)
         other = other.astype(common_type)
         return (decoded, other) if left_is_categorical else (other, decoded)
 
@@ -197,6 +213,11 @@ def _match_join_keys(
     elif (ltype.kind == "M" and rtype.kind == "M") or (
         ltype.kind == "m" and rtype.kind == "m"
     ):
+        # An empty key can adopt the other unit without risking overflow.
+        if not len(rcol):
+            return lcol, rcol.astype(ltype)
+        if not len(lcol):
+            return lcol.astype(rtype), rcol
         # Compare at the finer resolution without filling NaT with an integer.
         common_type = max(ltype, rtype)
         return lcol.astype(common_type), rcol.astype(common_type)

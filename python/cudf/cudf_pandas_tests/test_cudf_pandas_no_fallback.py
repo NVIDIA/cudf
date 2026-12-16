@@ -230,3 +230,14 @@ def test_timestamp_conversion_prevents_fallback(tmp_path, monkeypatch):
     with pytest.raises(TypeError):
         frame.to_parquet(old, engine="pyarrow", invalid_writer_option=7)
     assert old.read_bytes() == before
+
+
+def test_index_only_parquet_bytes():
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    frame = pd.DataFrame(index=pd.Index([4, 5], name="row"))
+    data = frame.to_parquet(None, engine="pyarrow", index=True)
+    assert isinstance(data, bytes)
+    table = pq.read_table(pa.BufferReader(data))
+    assert table.column("row").to_pylist() == [4, 5]

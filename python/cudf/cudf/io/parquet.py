@@ -11,6 +11,7 @@ import math
 import operator
 import os
 import posixpath
+import re
 import shutil
 import tempfile
 import warnings
@@ -1630,6 +1631,10 @@ def _pyarrow_destination(path, filesystem, storage_options):
     if filesystem is not None and storage_options:
         raise ValueError("Cannot combine filesystem and storage_options")
     if not isinstance(path, str):
+        if storage_options:
+            raise _UnsafeWriteError(
+                "storage_options passed with buffer, or non-supported URL"
+            )
         return filesystem, path
     if (
         path.startswith(("s3://", "s3a://"))
@@ -1804,7 +1809,11 @@ def _index_only_parquet_table(df, index, partition_fields):
             or name in names[:i]
             or (
                 name not in partition_fields
-                and json.dumps(name, ensure_ascii=False)[1:-1] != name
+                and (
+                    # Arrow drops generated-looking names that match the field.
+                    re.fullmatch(r"__index_level_\d+__", name)
+                    or json.dumps(name, ensure_ascii=False)[1:-1] != name
+                )
             )
         ):
             j = i
@@ -1902,6 +1911,13 @@ def _parquet_index_table(
             if row_index.name is not None
             else "__index_level_0__"
         )
+        if (
+            not df._num_columns
+            and row_index.name is not None
+            and names[0] != alias
+        ):
+            # Retain the safe field selected for a generated or escaped name.
+            native = alias = names[0]
         requested = (
             schema.names[df._num_columns :] if schema is not None else []
         )
@@ -1979,6 +1995,25 @@ def _parquet_index_table(
                 "The supplied schema must preserve the data column types"
             )
     return table
+
+
+def _publish_local_parquet(staged, path):
+    # Preserve access policy before the atomic rename. If the owner or ACL
+    # cannot be reproduced, leave the destination untouched.
+    current, replacement = os.stat(path), os.stat(staged)
+    if (current.st_uid, current.st_gid) != (
+        replacement.st_uid,
+        replacement.st_gid,
+    ):
+        os.chown(staged, current.st_uid, current.st_gid)
+    shutil.copymode(path, staged)
+    if hasattr(os, "listxattr"):
+        acl = "system.posix_acl_access"
+        if acl in os.listxattr(path):
+            os.setxattr(staged, acl, os.getxattr(path, acl))
+        elif acl in os.listxattr(staged):
+            os.removexattr(staged, acl)
+    os.replace(staged, path)
 
 
 @ioutils.doc_to_parquet()
@@ -2180,6 +2215,8 @@ def to_parquet(
                     "file_options",
                     "schema",
                 }
+                if isinstance(path, str) and not file and not len(df):
+                    dataset_options.discard("basename_template")
                 single_file = (
                     partition_cols is None
                     and kwargs.keys().isdisjoint(dataset_options)
@@ -2208,28 +2245,48 @@ def to_parquet(
                 )
             if single_file:
                 kwargs["compression"] = compression
+                return_bytes = path is None
+                if return_bytes:
+                    path = io.BytesIO()
                 try:
+                    collector = kwargs.get("metadata_collector")
+                    if collector is not None:
+                        # Validate the collector before publishing the file.
+                        append_metadata = collector.append
+                        kwargs["metadata_collector"] = []
                     if new_dataset:
                         # Arrow's dataset writer skips empty tables. Seed a
                         # fragment so the next batch still appends.
+                        template = kwargs.pop("basename_template", None)
+                        if template is None:
+                            basename = _generate_filename()
+                        elif (
+                            not isinstance(template, str)
+                            or template.count("{i}") != 1
+                            or "/" in template
+                            or template.startswith((".", "_"))
+                        ):
+                            raise pa.ArrowInvalid(
+                                "Invalid basename_template for an empty dataset"
+                            )
+                        else:
+                            basename = template.replace("{i}", "0")
                         if isinstance(filesystem, fs.FileSystem):
                             filesystem.create_dir(path)
                         else:
                             filesystem.makedirs(path, exist_ok=True)
-                        path = posixpath.join(path, _generate_filename())
-                    if file and (
-                        isinstance(filesystem, fs.LocalFileSystem)
-                        or ioutils._is_local_filesystem(filesystem)
-                    ):
+                        path = posixpath.join(path, basename)
+                    if file and isinstance(filesystem, fs.LocalFileSystem):
                         # Encode beside the file before atomically publishing it.
                         with tempfile.TemporaryDirectory(
                             dir=os.path.dirname(path) or "."
                         ) as folder:
                             staged = os.path.join(folder, "part.parquet")
                             pq.write_table(pa_table, staged, *args, **kwargs)
-                            shutil.copymode(path, staged)
-                            os.replace(staged, path)
+                            _publish_local_parquet(staged, path)
                     elif file:
+                        # A caller-supplied filesystem owns its transaction,
+                        # even when it ultimately writes to a local path.
                         sink = pa.BufferOutputStream()
                         pq.write_table(pa_table, sink, *args, **kwargs)
                         with (
@@ -2243,12 +2300,15 @@ def to_parquet(
                     else:
                         kwargs["filesystem"] = filesystem
                         pq.write_table(pa_table, path, *args, **kwargs)
+                    if collector is not None:
+                        for metadata in kwargs["metadata_collector"]:
+                            append_metadata(metadata)
                 except Exception as err:
                     # A pandas retry opens the destination before validating
                     # writer options and can truncate a previously valid file.
                     err._cudf_no_fallback = True  # type: ignore[attr-defined]
                     raise
-                return None
+                return path.getvalue() if return_bytes else None
         else:
             pa_table = df.to_arrow(
                 preserve_index=True if index is None else index

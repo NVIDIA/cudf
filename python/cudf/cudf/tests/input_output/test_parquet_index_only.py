@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+import shutil
+import subprocess
 from io import BytesIO
 
 import pandas as pd
@@ -84,6 +87,7 @@ def test_pyarrow_empty_columns_shared_schema_writes_file(tmp_path):
     [
         ({"root_path": "unused"}, ValueError),
         ({"invalid_writer_option": 7}, TypeError),
+        ({"metadata_collector": ()}, AttributeError),
         ({"index": False}, ValueError),
         ({"compression": "not_a_codec"}, pa.ArrowException),
     ],
@@ -692,7 +696,9 @@ def test_index_only_metadata_names(tmp_path):
         index=cudf.MultiIndex.from_arrays([[1], [2]], names=names)
     )
     df.to_parquet(tmp_path / "multi", engine="pyarrow")
-    schema = pq.read_table(tmp_path / "multi").schema
+    table = pq.read_table(tmp_path / "multi")
+    assert table.to_pandas().index.names == names
+    schema = table.schema
     assert len(set(schema.names)) == 2
     assert schema.pandas_metadata["index_columns"] == schema.names
     assert [c["name"] for c in schema.pandas_metadata["columns"]] == names
@@ -749,10 +755,137 @@ def test_index_only_failed_replace_keeps_original(tmp_path, monkeypatch):
         assert pq.read_table(src).num_rows == 2
         raise OSError("replacement failed")
 
+    metadata = []
     monkeypatch.setattr("os.replace", fail)
     with pytest.raises(OSError, match="replacement failed"):
         cudf.DataFrame(index=cudf.RangeIndex(2)).to_parquet(
-            path, engine="pyarrow"
+            path, engine="pyarrow", metadata_collector=metadata
         )
+    assert metadata == []
     assert path.read_bytes() == b"original"
     assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("use_range", [True, False])
+@pytest.mark.parametrize("multi_columns", [False, True])
+def test_index_only_generated_label(use_range, multi_columns):
+    name = "__index_level_0__"
+    index = (
+        cudf.RangeIndex(2, name=name)
+        if use_range
+        else cudf.Index([4, 5], name=name)
+    )
+    frame = cudf.DataFrame(index=index)
+    if multi_columns:
+        frame.columns = pd.MultiIndex.from_tuples([], names=["a", "b"])
+    buffer = BytesIO()
+    assert frame.to_parquet(buffer, engine="pyarrow") is None
+    result = pq.read_table(buffer).to_pandas().index
+    assert result.name == name
+    assert result.tolist() == index.to_pandas().tolist()
+
+
+def test_index_only_storage_options_with_buffer():
+    frame = cudf.DataFrame(index=cudf.RangeIndex(2))
+    sink = pa.BufferOutputStream()
+    with pytest.raises(ValueError, match="storage_options"):
+        frame.to_parquet(
+            sink, engine="pyarrow", storage_options={"auto_mkdir": True}
+        )
+    assert sink.tell() == 0
+    frame.to_parquet(sink, engine="pyarrow", storage_options={})
+    assert pq.read_table(sink.getvalue()).num_rows == 2
+
+
+def test_index_only_empty_basename_template(tmp_path):
+    path = tmp_path / "out"
+    frame = cudf.DataFrame(index=cudf.Index([], dtype="int64", name="row"))
+    frame.to_parquet(
+        path, engine="pyarrow", basename_template="part-{i}.parquet"
+    )
+    assert (path / "part-0.parquet").is_file()
+    assert pq.read_table(path).to_pandas().index.name == "row"
+    cudf.DataFrame(index=cudf.Index([3], name="row")).to_parquet(
+        path, engine="pyarrow"
+    )
+    assert pq.read_table(path).to_pandas().index.tolist() == [3]
+
+
+@pytest.mark.parametrize(
+    "template", ["plain.parquet", "../bad-{i}", "a-{i}-{i}"]
+)
+def test_index_only_empty_invalid_basename(tmp_path, template):
+    frame = cudf.DataFrame(index=cudf.RangeIndex(0))
+    with pytest.raises(ValueError, match="basename_template"):
+        frame.to_parquet(
+            tmp_path / "out", engine="pyarrow", basename_template=template
+        )
+    assert not list(tmp_path.iterdir())
+
+
+def test_index_only_file_transaction(tmp_path):
+    import fsspec
+
+    fs = fsspec.filesystem("file", skip_instance_cache=True)
+    path = tmp_path / "data.parquet"
+    path.write_bytes(b"original")
+    frame = cudf.DataFrame(index=cudf.Index([4, 5], name="row"))
+    with pytest.raises(RuntimeError, match="abort"):
+        with fs.transaction:
+            frame.to_parquet(path, engine="pyarrow", filesystem=fs)
+            assert path.read_bytes() == b"original"
+            raise RuntimeError("abort")
+    assert path.read_bytes() == b"original"
+    with fs.transaction:
+        frame.to_parquet(path, engine="pyarrow", filesystem=fs)
+        assert path.read_bytes() == b"original"
+    assert pq.read_table(path).to_pandas().index.tolist() == [4, 5]
+
+
+def test_index_only_failed_remote_publication(tmp_path, monkeypatch):
+    import fsspec
+
+    fs = fsspec.filesystem("memory")
+    path = f"/{tmp_path.name}/out.parquet"
+    fs.pipe_file(path, b"original")
+    frame = cudf.DataFrame(index=cudf.RangeIndex(2))
+    metadata = []
+    options = dict(
+        engine="pyarrow", filesystem=fs, metadata_collector=metadata
+    )
+
+    def fail(*args, **kwargs):
+        raise OSError("open failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fs, "open", fail)
+        with pytest.raises(OSError, match="open failed"):
+            frame.to_parquet(path, **options)
+    assert metadata == []
+    assert fs.cat_file(path) == b"original"
+    frame.to_parquet(path, **options)
+    assert len(metadata) == 1
+    assert metadata[0].num_rows == 2
+
+
+@pytest.mark.skipif(
+    not shutil.which("setfacl"), reason="needs POSIX ACL support"
+)
+def test_index_only_file_access_policy(tmp_path):
+    path = tmp_path / "existing.parquet"
+    path.touch(mode=0o640)
+    status = subprocess.run(
+        ["setfacl", "-m", "u:65534:r--", path], capture_output=True
+    )
+    if status.returncode:
+        pytest.skip("filesystem does not support POSIX ACLs")
+    acl = "system.posix_acl_access"
+    before, access = path.stat(), os.getxattr(path, acl)
+    cudf.DataFrame(index=cudf.RangeIndex(2)).to_parquet(path, engine="pyarrow")
+    after = path.stat()
+    assert (before.st_uid, before.st_gid, before.st_mode) == (
+        after.st_uid,
+        after.st_gid,
+        after.st_mode,
+    )
+    assert os.getxattr(path, acl) == access

@@ -261,10 +261,12 @@ Write a DataFrame to the parquet format.
 
 Parameters
 ----------
-path : str or list of str
+path : str, list of str, file-like object or None
     File path or Root Directory path. Will be used as Root Directory path
     while writing a partitioned dataset. Use list of str with partition_offsets
     to write parts of the dataframe to different files.
+    For index-only frames, ``engine="pyarrow"`` accepts writable buffers
+    and returns Parquet bytes if ``path=None``.
 compression : {{'snappy', 'ZSTD', 'LZ4', 'GZIP', None}}, default 'snappy'
     Name of the compression to use; case insensitive.
     Use ``None`` for no compression.
@@ -285,7 +287,10 @@ partition_cols : list, optional, default None
     For remote filesystems, partition files are built in host memory and
     uploaded concurrently.
     With no data columns, PyArrow creates a dataset at a new path so
-    subsequent writes append, including after an empty first batch.
+    subsequent writes append. An empty first batch creates a readable
+    fragment with a generated filename or a supplied ``basename_template``.
+    Partitioning and other dataset options use Arrow's dataset writer,
+    which emits no fragment for empty input.
     Buffers and existing files use single-file writes. Dataset options
     such as ``basename_template`` require a directory path. At least one
     physical index field must remain outside the partition keys.

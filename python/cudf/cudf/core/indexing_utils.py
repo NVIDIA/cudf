@@ -18,7 +18,7 @@ from cudf.api.types import (
     is_list_like,
 )
 from cudf.core._compat import PANDAS_GE_31
-from cudf.core.column.column import as_column
+from cudf.core.column import access_columns, as_column
 from cudf.core.copy_types import BooleanMask, GatherMap
 from cudf.core.dtypes import CategoricalDtype, IntervalDtype
 from cudf.core.index import Index
@@ -573,11 +573,12 @@ def ordered_find(
     # had missing keys (can't check the length because the entries in
     # the needle might appear multiple times in the haystack).
 
-    left_rows, right_rows = plc.join.left_join(
-        plc.Table([needles.plc_column]),
-        plc.Table([haystack.plc_column]),
-        plc.types.NullEquality.EQUAL,
-    )
+    with access_columns(needles, haystack, mode="read", scope="internal"):
+        left_rows, right_rows = plc.join.left_join(
+            plc.Table([needles.plc_column]),
+            plc.Table([haystack.plc_column]),
+            plc.types.NullEquality.EQUAL,
+        )
     right_order = plc.copying.gather(
         plc.Table(
             [

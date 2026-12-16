@@ -817,14 +817,42 @@ class MultiIndex(Index):
         )
 
     @_performance_tracking
-    def _compute_validity_mask(self, index, row_tuple, max_length):
+    def _compute_validity_mask(
+        self, index, row_tuple, max_length, *, cartesian=False
+    ):
         """Computes the valid set of indices of values in the lookup"""
         if isinstance(row_tuple, tuple):
-            masks = {
-                i: as_column(key)
-                for i, key in enumerate(row_tuple)
-                if self._is_row_mask(key)
-            }
+            masks = {}
+            for i, key in enumerate(row_tuple):
+                if self._is_row_mask(key):
+                    masks[i] = as_column(key)
+                elif isinstance(key, slice) and key != slice(None):
+                    if key.step not in (None, 1):
+                        raise NotImplementedError(
+                            "MultiIndex label slicing with a step is not supported"
+                        )
+                    if key.start is None and key.stop is None:
+                        row_tuple = (
+                            *row_tuple[:i],
+                            slice(None),
+                            *row_tuple[i + 1 :],
+                        )
+                        continue
+                    prefix = self.__class__._from_data(
+                        data=index._data.select_by_index(slice(i + 1))
+                    )
+                    if not prefix.is_monotonic_increasing:
+                        raise pd.errors.UnsortedIndexError(
+                            f"MultiIndex must be lexsorted through level {i}"
+                        )
+                    column = index._columns[i]
+                    if key.start is None:
+                        mask = column <= key.stop
+                    else:
+                        mask = column >= key.start
+                        if key.stop is not None:
+                            mask = mask & (column <= key.stop)
+                    masks[i] = mask
             if masks:
                 if any(len(mask) != max_length for mask in masks.values()):
                     raise ValueError(
@@ -835,22 +863,32 @@ class MultiIndex(Index):
                     for i, key in enumerate(row_tuple)
                 )
                 indices = as_column(
-                    self._compute_validity_mask(index, remaining, max_length)
+                    self._compute_validity_mask(
+                        index, remaining, max_length, cartesian=True
+                    )
                 )
-                for mask in masks.values():
+                for i, mask in masks.items():
+                    if (
+                        not len(indices)
+                        and self._is_row_mask(row_tuple[i])
+                        and mask.any()
+                    ):
+                        raise KeyError(row_tuple)
                     indices = indices.apply_retention_mask(mask.take(indices))
                 first_mask = next(iter(masks))
-                if cudf.get_option("mode.pandas_compatible") and any(
+                if any(
                     not isinstance(key, slice)
                     for key in remaining[first_mask + 1 :]
                 ):
-                    # The first boolean level orders its matches by source
+                    # The first mask or slice orders its matches by source
                     # position within each group selected by earlier levels.
                     prefix = remaining[:first_mask] + (slice(None),) * (
                         len(remaining) - first_mask
                     )
                     order = as_column(
-                        self._compute_validity_mask(index, prefix, max_length)
+                        self._compute_validity_mask(
+                            index, prefix, max_length, cartesian=True
+                        )
                     )
                     indices = order.apply_retention_mask(order.isin(indices))
                 return indices
@@ -862,26 +900,52 @@ class MultiIndex(Index):
             isinstance(row, slice) and row == slice(None) for row in row_tuple
         ):
             return ColumnBase.from_range(range(max_length))
-        # The pandas-matching lookup semantics below (cartesian-product of the
-        # per-level keys, de-duplicated indexer labels, deterministic
-        # result ordering, and strict KeyError for missing labels/combinations)
-        # are intentionally gated on ``mode.pandas_compatible`` rather than
-        # applied unconditionally. Ungating is correctness-safe (the cuDF unit
-        # suite passes either way), but it would change and slow down the
-        # classic (non-compatible) fast path:
-        #   * The deterministic ``sort_values`` was already gated here before
-        #     this code (see the original "deterministic order" comment and the
-        #     ``# TODO: Remove this after merge/join obtain deterministic
-        #     ordering`` note) -- the merge is order-unstable, so the sort is a
-        #     pandas-compat-only cost that classic mode deliberately skips.
-        #   * The per-level membership checks add a GPU scan per level, and the
-        #     multi-level monotonic check needs a host round-trip
-        #     (``to_pandas().apply(tuple, ...)``), on every ``.loc`` call.
-        #   * Classic mode preserves its historical lenient behavior (positional
-        #     zip, no dedup, empty-result instead of KeyError on a missing
-        #     combination).
-        pandas_compatible = cudf.get_option("mode.pandas_compatible")
-        if pandas_compatible:
+        # A tuple containing a mask or a bounded slice selects each
+        # remaining level independently in both modes. Keep the legacy
+        # positional lookup for plain list tuples in default mode.
+        cartesian = cartesian or cudf.get_option("mode.pandas_compatible")
+        if type(row_tuple) is tuple and len(row_tuple) <= index.nlevels:
+            columns = index._columns[: len(row_tuple)]
+            if all(
+                not col.has_nulls()
+                and (
+                    (type(key) is str and is_dtype_obj_string(col.dtype))
+                    or (
+                        type(key) is int
+                        and isinstance(col.dtype, np.dtype)
+                        and col.dtype.kind == "i"
+                        and np.iinfo(col.dtype).min
+                        <= key
+                        <= np.iinfo(col.dtype).max
+                    )
+                )
+                for key, col in zip(row_tuple, columns, strict=True)
+            ):
+                # An exact or leading-prefix lookup needs neither a join nor
+                # ordering metadata. A mask preserves source order.
+                mask = None
+                for key, col in zip(row_tuple, columns, strict=True):
+                    matches = col == key
+                    mask = matches if mask is None else mask & matches
+                position_type = plc.DataType(plc.TypeId.INT32)
+                positions = ColumnBase.create(
+                    plc.filling.sequence(
+                        max_length,
+                        plc.Scalar.from_py(0, position_type),
+                        plc.Scalar.from_py(1, position_type),
+                    ),
+                    SIZE_TYPE_DTYPE,
+                )
+                indices = positions.apply_retention_mask(mask)
+                if len(indices):
+                    return indices
+                # Distinguish an absent label from an absent combination.
+                for key, level in zip(row_tuple, index.levels, strict=False):
+                    if key not in level._column:
+                        raise KeyError(key)
+                raise KeyError(row_tuple)
+
+        if cartesian:
             # Build the lookup as the cartesian product, in key order, of the
             # per-level key lists (pandas semantics). A positional zip of the
             # level lists would only match the diagonal combinations.
@@ -902,7 +966,6 @@ class MultiIndex(Index):
                 for j, pos in enumerate(positions)
             }
         else:
-            # TODO: A non-slice(None) will probably raise in as_column
             lookup_dict = {
                 i: as_column(row)
                 for i, row in enumerate(row_tuple)
@@ -928,12 +991,10 @@ class MultiIndex(Index):
             ],
             axis=1,
         )
-        # Sort indices in pandas compatible mode
-        # because we want the indices to be fetched
-        # in a deterministic order.
+        # Sort Cartesian selections deterministically.
         # TODO: Remove this after merge/join
         # obtain deterministic ordering.
-        if pandas_compatible:
+        if cartesian:
             # Drop duplicate lookup keys so that duplicate labels in the
             # indexer do not cause a cartesian explosion in the merge
             # (pandas GH#40978).
@@ -949,8 +1010,8 @@ class MultiIndex(Index):
                     or lookup._columns[0].is_monotonic_increasing
                 )
             else:
-                lookup_monotonic = pd.MultiIndex.from_frame(
-                    lookup.to_pandas()
+                lookup_monotonic = cudf.MultiIndex.from_frame(
+                    lookup
                 ).is_monotonic_increasing
             natural_order = lookup_monotonic and index.is_monotonic_increasing
             lookup_order = "_" + "_".join(map(str, lookup._column_names))
@@ -964,7 +1025,7 @@ class MultiIndex(Index):
         else:
             postprocess = lambda r: r  # noqa: E731
         result = postprocess(lookup.merge(data_table))["idx"]
-        if pandas_compatible:
+        if cartesian:
             # Every requested label (scalar or list element) must exist in its
             # level, and the requested combination must match at least one
             # row; otherwise pandas raises KeyError.
@@ -1064,7 +1125,10 @@ class MultiIndex(Index):
             return result
 
         if any(
-            is_list_like(key) or self._is_row_mask(key) for key in index_key
+            is_list_like(key)
+            or self._is_row_mask(key)
+            or (isinstance(key, slice) and key != slice(None))
+            for key in index_key
         ):
             # A nested selection keeps every level on pandas 3.0. Pandas
             # 3.1 drops scalar levels only for list selectors without a
@@ -1926,22 +1990,21 @@ class MultiIndex(Index):
     def to_pandas(
         self, *, nullable: bool = False, arrow_type: bool = False
     ) -> pd.MultiIndex:
-        # cudf uses np.iinfo(SIZE_TYPE_DTYPE).min as missing code
-        # pandas uses -1 as missing code
         self._maybe_materialize_codes_and_levels()
-        pd_codes = (
-            code.find_and_replace(
-                as_column(np.iinfo(SIZE_TYPE_DTYPE).min, length=1),
-                as_column(-1, length=1),
-            )
-            for code in self._codes  # type: ignore[union-attr]
-        )
+        pd_levels = [
+            level.to_pandas(nullable=nullable, arrow_type=arrow_type)
+            for level in self.levels
+        ]
+        # Translate the missing code in the host copy destined for pandas.
+        missing_code = np.iinfo(SIZE_TYPE_DTYPE).min
+        pd_codes = []
+        for code in self._codes:  # type: ignore[union-attr]
+            values = code.to_numpy()
+            np.putmask(values, values == missing_code, -1)
+            pd_codes.append(values)
         return pd.MultiIndex(
-            levels=[
-                level.to_pandas(nullable=nullable, arrow_type=arrow_type)
-                for level in self.levels
-            ],
-            codes=[col.to_numpy() for col in pd_codes],
+            levels=pd_levels,
+            codes=pd_codes,
             names=self.names,
         )
 

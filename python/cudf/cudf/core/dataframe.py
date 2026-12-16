@@ -302,6 +302,8 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                             and any(is_list_like(key) for key in row_arg)
                         ),
                     )
+                except pd.errors.UnsortedIndexError:
+                    raise
                 except KeyError as e:
                     # Tag a row-label miss so __getitem__ raises instead of
                     # retrying it as a positional/column lookup.

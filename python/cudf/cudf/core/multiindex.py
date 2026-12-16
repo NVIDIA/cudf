@@ -816,82 +816,132 @@ class MultiIndex(Index):
             and getattr(getattr(key, "dtype", None), "kind", None) == "b"
         )
 
-    @_performance_tracking
-    def _compute_validity_mask(
-        self, index, row_tuple, max_length, *, cartesian=False
-    ):
-        """Computes the valid set of indices of values in the lookup"""
-        if isinstance(row_tuple, tuple):
-            masks = {}
-            for i, key in enumerate(row_tuple):
-                if self._is_row_mask(key):
-                    masks[i] = as_column(key)
-                elif isinstance(key, slice) and key != slice(None):
-                    if key.step not in (None, 1):
-                        raise NotImplementedError(
-                            "MultiIndex label slicing with a step is not supported"
-                        )
-                    if key.start is None and key.stop is None:
-                        row_tuple = (
-                            *row_tuple[:i],
-                            slice(None),
-                            *row_tuple[i + 1 :],
-                        )
-                        continue
-                    prefix = self.__class__._from_data(
-                        data=index._data.select_by_index(slice(i + 1))
-                    )
-                    if not prefix.is_monotonic_increasing:
-                        raise pd.errors.UnsortedIndexError(
-                            f"MultiIndex must be lexsorted through level {i}"
-                        )
-                    column = index._columns[i]
-                    if key.start is None:
-                        mask = column <= key.stop
-                    else:
-                        mask = column >= key.start
-                        if key.stop is not None:
-                            mask = mask & (column <= key.stop)
-                    masks[i] = mask
-            if masks:
-                if any(len(mask) != max_length for mask in masks.values()):
+    @staticmethod
+    def _level_slice_bound(level, label, side):
+        if label is None:
+            return 0 if side == "left" else len(level)
+        if isinstance(level, cudf.DatetimeIndex) and isinstance(label, str):
+            # A partial string describes a whole interval in local time.
+            period = pd.Period(label)
+            stamp = period.start_time if side == "left" else period.end_time
+            label = stamp.as_unit(level.unit)
+            if level.tz is not None:
+                label = label.tz_localize(level.tz)
+        return level.get_slice_bound(label, side)
+
+    def _masked_positions(self, index, row_tuple, max_length):
+        levels = index.levels
+        codes = index._codes
+        assert codes is not None
+
+        def lexsorted(depth):
+            return sorting.is_sorted(
+                codes[:depth],
+                ascending=[True] * depth,
+                na_position=["first"] * depth,
+            )
+
+        bounded = [
+            i
+            for i, key in enumerate(row_tuple)
+            if isinstance(key, slice) and key != slice(None)
+        ]
+        if bounded and not lexsorted(bounded[-1] + 1):
+            raise pd.errors.UnsortedIndexError(
+                f"MultiIndex must be lexsorted through level {bounded[-1]}"
+            )
+
+        # Intersect one selector at a time. Each mask is bounded by the
+        # row count, even for large lists on several sparse levels.
+        selected = None
+        order_keys = []
+        before_mask = True
+        for i, key in enumerate(row_tuple):
+            if self._is_row_mask(key):
+                matches = as_column(key)
+                if len(matches) != max_length:
                     raise ValueError(
                         "cannot index with a boolean indexer that is not the same length as the index"
                     )
-                remaining = tuple(
-                    slice(None) if i in masks else key
-                    for i, key in enumerate(row_tuple)
-                )
-                indices = as_column(
-                    self._compute_validity_mask(
-                        index, remaining, max_length, cartesian=True
+                before_mask = False
+            elif isinstance(key, slice):
+                if key == slice(None):
+                    continue
+                if key.step not in (None, 1):
+                    raise NotImplementedError(
+                        "MultiIndex label slicing with a step is not supported"
                     )
+                start = self._level_slice_bound(levels[i], key.start, "left")
+                stop = self._level_slice_bound(levels[i], key.stop, "right")
+                matches = (codes[i] >= start) & (codes[i] < stop)
+                before_mask = False
+            else:
+                values = (
+                    key
+                    if is_list_like(key) and not isinstance(key, tuple)
+                    else [key]
                 )
-                for i, mask in masks.items():
-                    if (
-                        not len(indices)
-                        and self._is_row_mask(row_tuple[i])
-                        and mask.any()
-                    ):
-                        raise KeyError(row_tuple)
-                    indices = indices.apply_retention_mask(mask.take(indices))
-                first_mask = next(iter(masks))
-                if any(
+                if not len(values):
+                    return ColumnBase.from_range(range(0))
+                labels = as_column(values)
+                wanted = as_column(levels[i].get_indexer(labels))
+                missing = wanted == -1
+                if missing.any():
+                    raise KeyError(values[missing.find_first_value(True)])
+                matches = codes[i].isin(wanted)
+                if before_mask and len(values) > 1:
+                    order_keys.append((i, wanted))
+            if selected is None:
+                selected = matches
+            else:
+                selected = selected & matches
+                if (
                     not isinstance(key, slice)
-                    for key in remaining[first_mask + 1 :]
+                    and not selected.any()
+                    and matches.any()
                 ):
-                    # The first mask or slice orders its matches by source
-                    # position within each group selected by earlier levels.
-                    prefix = remaining[:first_mask] + (slice(None),) * (
-                        len(remaining) - first_mask
-                    )
-                    order = as_column(
-                        self._compute_validity_mask(
-                            index, prefix, max_length, cartesian=True
-                        )
-                    )
-                    indices = order.apply_retention_mask(order.isin(indices))
-                return indices
+                    raise KeyError(row_tuple)
+
+        positions = ColumnBase.from_range(range(max_length))
+        if selected is None:
+            return positions
+        positions = positions.apply_retention_mask(selected)
+        if (
+            not order_keys
+            or not len(positions)
+            or (
+                lexsorted(index.nlevels)
+                and all(key.is_monotonic_increasing for _, key in order_keys)
+            )
+        ):
+            return positions
+        # Only lists before the first mask affect the order. Stable sorting
+        # by their ranks preserves source order within each selected group.
+        ranks = [
+            as_column(
+                Index._from_column(key.unique()).get_indexer(
+                    codes[i].take(positions)
+                )
+            )
+            for i, key in order_keys
+        ]
+        order = sorting.order_by(
+            ranks,
+            ascending=[True] * len(ranks),
+            na_position=["first"] * len(ranks),
+            stable=True,
+        )
+        return positions.take(ColumnBase.create(order, SIZE_TYPE_DTYPE))
+
+    @_performance_tracking
+    def _compute_validity_mask(self, index, row_tuple, max_length):
+        """Computes the valid set of indices of values in the lookup"""
+        if isinstance(row_tuple, tuple) and any(
+            self._is_row_mask(key)
+            or (isinstance(key, slice) and key != slice(None))
+            for key in row_tuple
+        ):
+            return self._masked_positions(index, row_tuple, max_length)
         # An all-wildcard per-level key (every component ``slice(None)``, e.g.
         # ``df.loc[(slice(None), slice(None))]``) is an identity selection of
         # all rows. Handle it directly: skipping every component below would
@@ -903,7 +953,7 @@ class MultiIndex(Index):
         # A tuple containing a mask or a bounded slice selects each
         # remaining level independently in both modes. Keep the legacy
         # positional lookup for plain list tuples in default mode.
-        cartesian = cartesian or cudf.get_option("mode.pandas_compatible")
+        cartesian = cudf.get_option("mode.pandas_compatible")
         if type(row_tuple) is tuple and len(row_tuple) <= index.nlevels:
             columns = index._columns[: len(row_tuple)]
             if all(

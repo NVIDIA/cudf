@@ -1742,6 +1742,9 @@ def test_loc_one_level_multiindex_keeps_frame():
         ("a", [1], [True, False] * 4),
         ("a", [1], np.array([False, True] * 4)),
         (["a", "b"], [1, 2], [True] * 8),
+        ([], [True] * 8, slice(None)),
+        ([True] * 8, [], slice(None)),
+        ("a", [False] * 8, slice(None)),
         ("a", slice(1, 1), [True] * 8),
         ("a", slice(1, 1), slice(None)),
         (["b", "a"], slice(1, None), ["y", "x"]),
@@ -1813,3 +1816,58 @@ def test_loc_multiindex_scalar_level_with_list(rows, named, ncols):
     with cudf.option_context("mode.pandas_compatible", True):
         actual = cudf.from_pandas(expected)
         assert_eq(expected.loc[rows, :], actual.loc[rows, :])
+
+
+@pytest.mark.parametrize("sorted_codes", [True, False])
+def test_multiindex_nested_slice_uses_codes(sorted_codes):
+    index = pd.MultiIndex(
+        levels=[["b", "a"], [1, 2]],
+        codes=[[0, 0, 1, 1] if sorted_codes else [1, 1, 0, 0], [0, 1, 0, 1]],
+    )
+    source = pd.DataFrame({"v": range(len(index))}, index=index)
+    frame = cudf.from_pandas(source)
+    key = (slice("b", "a"), slice(None))
+    if sorted_codes:
+        assert_eq(frame.loc[key, :], source.loc[key, :])
+    else:
+        for obj in (source, frame):
+            with pytest.raises(pd.errors.UnsortedIndexError):
+                obj.loc[key, :]
+
+
+@pytest.mark.parametrize("start", [None, "2024-01", "2024-01-02"])
+def test_multiindex_nested_datetime_slice(start):
+    index = pd.MultiIndex.from_product(
+        [pd.DatetimeIndex(["2024-01-01", "2024-01-15", "2024-02-01"]), [1, 2]]
+    )
+    frame = pd.DataFrame({"v": range(len(index))}, index=index)
+    key = (slice(start, "2024-01"), slice(None))
+    assert_eq(cudf.from_pandas(frame).loc[key, :], frame.loc[key, :])
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        ("a", [False] * 4 + [True] * 4, slice(None)),
+        ([False] * 8, 1, slice(None)),
+    ],
+)
+def test_multiindex_nested_disjoint_mask(key):
+    index = pd.MultiIndex.from_product([["a", "b"], [1, 2], ["x", "y"]])
+    frame = pd.DataFrame({"v": range(len(index))}, index=index)
+    for obj in (frame, cudf.from_pandas(frame)):
+        with pytest.raises(KeyError):
+            obj.loc[key, :]
+
+
+@pytest.mark.parametrize("pandas_compatible", [False, True])
+def test_multiindex_nested_sparse_mask(pandas_compatible):
+    labels = list(range(10000))
+    source = pd.DataFrame(
+        {"v": labels},
+        index=pd.MultiIndex.from_arrays([labels, labels, [0] * len(labels)]),
+    )
+    key = (labels[::-1], labels, [True] * len(labels))
+    with cudf.option_context("mode.pandas_compatible", pandas_compatible):
+        actual = cudf.from_pandas(source).loc[key, :]
+    assert_eq(actual, source.iloc[::-1])

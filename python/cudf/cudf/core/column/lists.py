@@ -42,6 +42,49 @@ if TYPE_CHECKING:
     from cudf.core.column.string import StringColumn
 
 
+def _restore_null_children(array: pa.Array, dtype: pa.DataType) -> pa.Array:
+    """Undo the string placeholder used for Arrow null children on import."""
+    if array.type == dtype:
+        return array
+    if pa.types.is_null(dtype):
+        if array.null_count != len(array):
+            raise pa.ArrowInvalid(
+                "Cannot convert non-null values to the null type"
+            )
+        return pa.nulls(len(array))
+    physical: pa.DataType
+    if isinstance(array, pa.ListArray) and isinstance(
+        dtype, (pa.ListType, pa.LargeListType)
+    ):
+        child = _restore_null_children(array.values, dtype.value_type)
+        children = [child]
+        physical = pa.list_(dtype.value_field.with_type(child.type))
+    elif isinstance(array, pa.StructArray) and isinstance(
+        dtype, pa.StructType
+    ):
+        children = [
+            _restore_null_children(array.field(i), field.type)
+            for i, field in enumerate(dtype)
+        ]
+        physical = pa.struct(
+            [
+                field.with_type(child.type)
+                for field, child in zip(dtype, children, strict=True)
+            ]
+        )
+    else:
+        return array
+    # Retain the physical offset width until the final Arrow cast.
+    return pa.Array.from_buffers(
+        physical,
+        len(array),
+        array.buffers()[: array.type.num_buffers],
+        null_count=array.null_count,
+        offset=array.offset,
+        children=children,
+    )
+
+
 class ListColumn(ColumnBase):
     _VALID_BINARY_OPERATIONS = {"__add__", "__radd__", "__eq__", "__ne__"}
 
@@ -51,7 +94,8 @@ class ListColumn(ColumnBase):
                 array = self.plc_column.to_arrow(
                     metadata=_dtype_to_metadata(self.dtype)
                 )
-            return array.cast(self.dtype.pyarrow_dtype)
+            dtype = self.dtype.pyarrow_dtype
+            return _restore_null_children(array, dtype).cast(dtype)
         return super().to_arrow()
 
     def _plc_memory_usage(self, col: plc.Column) -> int:

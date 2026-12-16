@@ -51,6 +51,5 @@ def test_arrow_extract_mixed_groups_and_flags(pattern, flags):
     actual = xpd.Series(["A1", "b2", None, "c3"], dtype=dtype).str.extract(
         pattern, flags=flags
     )
-    if not flags:
-        assert actual._fsproxy_state is _State.FAST
+    assert actual._fsproxy_state is _State.FAST
     assert_eq(expected, actual._fsproxy_slow)

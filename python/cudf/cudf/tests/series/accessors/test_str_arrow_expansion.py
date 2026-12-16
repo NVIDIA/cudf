@@ -46,10 +46,13 @@ def test_extract_mixed_capture_group_labels(dtype, expand):
     reason="pandas 3.1 Arrow extraction accepts unnamed groups",
 )
 @pytest.mark.parametrize("pattern", [r"([ab])(\d)", r"(?P<letter>[ab])(\d)"])
-def test_arrow_case_insensitive_extract_defers_unsupported_backend(pattern):
-    source = cudf.Series(["A1", "b2", "c3"], dtype=pd.ArrowDtype(pa.string()))
-    with cudf.option_context("mode.pandas_compatible", True):
-        with pytest.raises(NotImplementedError, match="Case-insensitive"):
-            source.str.extract(pattern, flags=re.IGNORECASE)
-    result = source.str.extract(pattern, flags=re.IGNORECASE)
-    assert result.iloc[:, 0].to_arrow().to_pylist() == ["A", "b", None]
+@pytest.mark.parametrize("compatible", [False, True])
+def test_arrow_case_insensitive_extract(pattern, compatible):
+    source = pd.Series(
+        ["A1", "b2", "c3", None], dtype=pd.ArrowDtype(pa.string())
+    )
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        actual = cudf.from_pandas(source).str.extract(
+            pattern, flags=re.IGNORECASE
+        )
+    assert_eq(actual, source.str.extract(pattern, flags=re.IGNORECASE))

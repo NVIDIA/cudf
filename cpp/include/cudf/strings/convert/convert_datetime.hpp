@@ -42,7 +42,7 @@ namespace strings {
  * | \%f | 6-digit microsecond: 000000-999999 |
  * | \%z | UTC offset with format ±HHMM Example +0500 |
  * | \%j | Day of the year: 001-366 |
- * | \%p | Only 'AM', 'PM' or 'am', 'pm' are recognized |
+ * | \%p | 'AM' or 'PM' in any case, like 'am' or 'Pm' |
  * | \%W | Week of the year with Monday as the first day of the week: 00-53 |
  * | \%w | Day of week: 0-6 = Sunday-Saturday |
  * | \%U | Week of the year with Sunday as the first day of the week: 00-53 |
@@ -73,6 +73,12 @@ namespace strings {
  *
  * If "%W"/"%w" (or "%U/%u") and "%m"/"%d" are both specified, the "%W"/%U and "%w"/%u values
  * take precedent when computing the date part of the timestamp result.
+ * If "%j" is specified, it takes precedent over "%W"/"%w", "%U"/"%u" and "%m"/"%d".
+ *
+ * The "%p" value applies to the "%I" hour wherever it appears in the format.
+ * An "%I" hour without "%p" is read as AM, so "12" is hour 0.
+ * The "%p" value has no effect on an "%H" hour.
+ * This matches POSIX strptime and Python's datetime.strptime.
  *
  * @throw cudf::logic_error if timestamp_type is not a timestamp type.
  *
@@ -109,7 +115,7 @@ std::unique_ptr<column> to_timestamps(
  * | \%f | 6-digit microsecond: 000000-999999 |
  * | \%z | UTC offset with format ±HHMM Example +0500 |
  * | \%j | Day of the year: 001-366 |
- * | \%p | Only 'AM', 'PM' or 'am', 'pm' are recognized |
+ * | \%p | 'AM' or 'PM' in any case, like 'am' or 'Pm' |
  * | \%W | Week of the year with Monday as the first day of the week: 00-53 |
  * | \%w | Day of week: 0-6 = Sunday-Saturday |
  * | \%U | Week of the year with Sunday as the first day of the week: 00-53 |

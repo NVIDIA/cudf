@@ -119,7 +119,7 @@ void BM_hybrid_scan_multithreaded_read_common(nvbench::state& state,
 
   auto mem_stats_logger = cudf::memory_stats_logger();
 
-  nvtxRangePushA(("(read) " + label).c_str());
+  nvtx3::scoped_range const range{("(read) " + label).c_str()};
   state.exec(nvbench::exec_tag::sync | nvbench::exec_tag::timer,
              [&, num_files = num_files](nvbench::launch& launch, auto& timer) {
                drop_page_cache_if_enabled(filepaths);
@@ -134,14 +134,14 @@ void BM_hybrid_scan_multithreaded_read_common(nvbench::state& state,
                };
 
                threads.pause();
-               threads.detach_sequence(decltype(num_files){0}, num_files, read_func);
+               auto reads = threads.submit_sequence(decltype(num_files){0}, num_files, read_func);
                timer.start();
                threads.unpause();
                threads.wait();
                cudf::detail::join_streams(streams, cudf::get_default_stream());
                timer.stop();
+               reads.get();
              });
-  nvtxRangePop();
 
   auto const time = state.get_summary("nv/cold/time/gpu/mean").get_float64("value");
   state.add_element_count(num_iterations * static_cast<double>(data_size) / time,
@@ -171,9 +171,8 @@ void BM_hybrid_scan_multithreaded_read(nvbench::state& state)
     }
   }();
 
-  nvtxRangePushA(label.c_str());
+  nvtx3::scoped_range const range{label.c_str()};
   BM_hybrid_scan_multithreaded_read_common(state, dtypes, label);
-  nvtxRangePop();
 }
 
 // mixed data types: fixed width and strings

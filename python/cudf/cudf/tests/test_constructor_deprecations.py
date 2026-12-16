@@ -19,7 +19,7 @@ def _call_with_warnings(call):
     return result, [(type(w.message), str(w.message)) for w in caught]
 
 
-@pytest.mark.parametrize("row_type", [list, tuple, np.array])
+@pytest.mark.parametrize("row_type", [list, tuple, np.array, pd.Series])
 @pytest.mark.parametrize("ragged", [False, True])
 @pytest.mark.parametrize("as_iterator", [False, True])
 def test_ragged_constructor_warning(row_type, ragged, as_iterator):

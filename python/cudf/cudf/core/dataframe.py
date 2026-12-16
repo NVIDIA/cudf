@@ -852,6 +852,7 @@ def _listlike_to_column_accessor(
             index = cudf.RangeIndex(len(data))
         if (
             PANDAS_GE_31
+            and not isinstance(first_element, pd.Series)
             and all(isinstance(row, Sized) for row in data)
             and len({len(row) for row in data}) > 1
         ):

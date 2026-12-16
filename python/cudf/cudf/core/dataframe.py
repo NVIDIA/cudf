@@ -8755,6 +8755,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             )
 
         corr = cupy.corrcoef(values, rowvar=False)
+        if values.shape[0] and values.dtype.kind == "f":
+            # Centering rounded floating-point means can give an exactly
+            # constant column a nonzero variance.
+            constant = cupy.all(values == values[0], axis=0)
+            corr = cupy.where(
+                constant[:, None] | constant[None, :], cupy.nan, corr
+            )
         cols = self._data.to_pandas_index
         df = DataFrame(cupy.asfortranarray(corr), index=cols)
         df._set_columns_like(self._data)

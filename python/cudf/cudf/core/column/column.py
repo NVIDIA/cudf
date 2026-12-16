@@ -3186,6 +3186,16 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             "dataframe/series and other to same dtypes."
         )
 
+        if (
+            PANDAS_GE_31
+            and isinstance(other, Decimal)
+            and isinstance(self.dtype, pd.ArrowDtype)
+            and is_dtype_obj_decimal(self.dtype)
+        ):
+            # Arrow checks precision and permits rescaling trailing zeros.
+            scalar = pa.scalar(other, type=self.dtype.pyarrow_dtype)
+            return self, pa_scalar_to_plc_scalar(scalar)
+
         if inplace:
             other_col = as_column(other)
             if is_mixed_with_object_dtype(other_col, self):

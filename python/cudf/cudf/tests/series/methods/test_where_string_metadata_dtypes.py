@@ -139,12 +139,26 @@ def test_where_aligns_temporal_index_resolutions(kind, inplace):
 @pytest.mark.skipif(
     not PANDAS_GE_31, reason="pandas 3.1 Arrow decimal replacement"
 )
-@pytest.mark.parametrize("scale", [0, 2])
-def test_where_rejects_wider_arrow_decimal(scale):
+@pytest.mark.parametrize(
+    "scale,other",
+    [(1, "1.00"), (1, "99.90"), (1, "1.01"), (0, "1000"), (2, "1000")],
+)
+@pytest.mark.parametrize("inplace", [False, True])
+def test_where_arrow_decimal_rescale(scale, other, inplace):
     dtype = pd.ArrowDtype(pa.decimal128(3, scale))
-    source = cudf.Series([Decimal("1")], dtype=dtype)
-    with pytest.raises(NotImplementedError, match="wider precision"):
-        source.where([False], Decimal("1000"))
+    source = pd.Series([None, Decimal("1.0"), None], dtype=dtype)
+    actual = cudf.from_pandas(source)
+    mask = [False, True, True]
+    if other in {"1.01", "1000"}:
+        for series in (source, actual):
+            with pytest.raises(pa.ArrowInvalid):
+                series.where(mask, Decimal(other), inplace=inplace)
+    else:
+        expected = source.where(mask, Decimal(other), inplace=inplace)
+        result = actual.where(mask, Decimal(other), inplace=inplace)
+        assert_eq(
+            source if inplace else expected, actual if inplace else result
+        )
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 labeled replacements")

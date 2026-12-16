@@ -1831,7 +1831,7 @@ class Index(SingleColumnFrame):
         if (
             isinstance(self, DatetimeIndex)
             and isinstance(other, DatetimeIndex)
-            and self.tz != other.tz
+            and not self._same_timezone(other)
         ):
             return False
 
@@ -4108,6 +4108,15 @@ class DatetimeIndex(Index):
         """
         return self._column.tz
 
+    def _same_timezone(self, other: DatetimeIndex) -> bool:
+        # pandas treats UTC from datetime and zoneinfo as equivalent.
+        # Compare timezone semantics independently of timestamp resolution.
+        if self.tz is None or other.tz is None:
+            return self.tz is other.tz
+        return self.tz == other.tz or self.dtype == pd.DatetimeTZDtype(
+            unit=self.unit, tz=other.tz
+        )
+
     @property
     def tzinfo(self) -> tzinfo | None:
         """
@@ -4635,9 +4644,18 @@ class DatetimeIndex(Index):
     ) -> pd.DatetimeIndex:
         result = super().to_pandas(nullable=nullable, arrow_type=arrow_type)
         if not arrow_type and self._freq is not None:
-            # Keep valid aliases such as 24h, which inference can turn into D.
+            # Keep the declared frequency when pandas validates it. Several
+            # offsets can describe the same dates (e.g. 144h and 6D).
             try:
-                result.freq = self._freq
+                freq = _validate_freq(self._freq)
+                if (
+                    isinstance(freq, pd.offsets.Week)
+                    and freq.weekday is None
+                    and len(result)
+                ):
+                    # A relative week has no anchor until applied to dates.
+                    freq = pd.offsets.Week(freq.n, weekday=result[0].weekday())
+                result.freq = freq
             except (TypeError, ValueError):
                 if len(result) >= 3:
                     result.freq = pd.DatetimeIndex(result, freq="infer").freq

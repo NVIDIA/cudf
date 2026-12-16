@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import zoneinfo
+
 import numpy as np
 import pandas as pd
 import pandas._testing as tm
@@ -332,3 +334,13 @@ def test_utc_dtype_identity_preserved_in_pandas_mode():
         assert actual.dtype.tz is source.dtype.tz
         assert actual[0].tz is source[0].tz
         assert actual.mean() == source.mean()
+
+
+def test_datetime_equals_equivalent_utc():
+    source = pd.DatetimeIndex(["2020-01-01", None], tz="UTC")
+    other = source.tz_convert(zoneinfo.ZoneInfo("UTC"))
+    left, right = cudf.from_pandas(source), cudf.from_pandas(other)
+    assert left.tz is source.tz
+    assert right.tz is other.tz
+    assert left.equals(right) == source.equals(other)
+    assert right.equals(left) == other.equals(source)

@@ -1552,13 +1552,23 @@ class Series(SingleColumnFrame, IndexedFrame):
                 raise ValueError(
                     "Can only compare identically-labeled Series objects"
                 )
-            indices_differ = not self.index.equals(other.index)
-            lhs, other = _align_indices([self, other], allow_non_unique=True)
-            # When indices differ, pandas returns freq=None for the result
-            # (the aligned union index may be regular but pandas doesn't infer
-            # it in this case). Clear freq to match pandas behaviour.
-            if indices_differ and isinstance(lhs.index, DatetimeIndex):
-                lhs.index._freq = None
+            from cudf.core.dataframe import (
+                _align_mixed_timezones,
+                _has_mixed_timezones,
+            )
+
+            if _has_mixed_timezones(self, other):
+                lhs, other = _align_mixed_timezones(self, other)
+            else:
+                indices_differ = not self.index.equals(other.index)
+                lhs, other = _align_indices(
+                    [self, other], allow_non_unique=True
+                )
+                # When indices differ, pandas returns freq=None for the result
+                # (the aligned union index may be regular but pandas doesn't infer
+                # it in this case). Clear freq to match pandas behaviour.
+                if indices_differ and isinstance(lhs.index, DatetimeIndex):
+                    lhs.index._freq = None
         else:
             lhs = self
 

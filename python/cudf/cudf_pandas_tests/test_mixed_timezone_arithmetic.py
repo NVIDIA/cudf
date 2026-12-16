@@ -20,6 +20,7 @@ pd = xpd._fsproxy_slow
     "left_order,right_order",
     [
         ([0], [1]),
+        ([4, 0], [1]),
         ([0, 1], [0]),
         ([0, 1], [1, 2]),
         ([0, 1, 1, 2], [0, 1, 1, 2]),
@@ -31,8 +32,9 @@ pd = xpd._fsproxy_slow
         ([3, 2, 1, 0], [3, 2, 1, 0]),
     ],
 )
+@pytest.mark.parametrize("series", [False, True])
 def test_irregular_mixed_timezone_arithmetic(
-    left_order, right_order, monkeypatch
+    left_order, right_order, series, monkeypatch
 ):
     import cudf
 
@@ -54,11 +56,17 @@ def test_irregular_mixed_timezone_arithmetic(
         )
         # Isolate alignment from frequency inference on empty or reversed takes.
         left.index.freq = right.index.freq = None
+        if series:
+            left, right = left["a"], right["a"]
         expected = left + right
-    left_gpu = xpd.DataFrame._fsproxy_wrap(cudf.from_pandas(left), None)
-    right_gpu = xpd.DataFrame._fsproxy_wrap(cudf.from_pandas(right), None)
+    proxy = xpd.Series if series else xpd.DataFrame
+    left_gpu = proxy._fsproxy_wrap(cudf.from_pandas(left), None)
+    right_gpu = proxy._fsproxy_wrap(cudf.from_pandas(right), None)
     with monkeypatch.context() as patch:
         patch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
         result = left_gpu + right_gpu
     assert result._fsproxy_state is _State.FAST
-    pd.testing.assert_frame_equal(result._fsproxy_slow, expected)
+    if series:
+        pd.testing.assert_series_equal(result._fsproxy_slow, expected)
+    else:
+        pd.testing.assert_frame_equal(result._fsproxy_slow, expected)

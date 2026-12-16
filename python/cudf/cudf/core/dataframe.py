@@ -9617,6 +9617,8 @@ if merge_doc is not None:
 
 
 def _align_datetime_rows(lhs, rhs, *, unique):
+    from cudf.core.join.join import Merge
+
     # A repeated instant has one result per matching pair, in original
     # left-row then right-row order. Sorting only by timestamp loses ties.
     left_time, right_time = lhs.index._column, rhs.index._column
@@ -9644,6 +9646,11 @@ def _align_datetime_rows(lhs, rhs, *, unique):
             _gather_map_from_positions(pairs._data[name], len(frame)),
             keep_index=False,
         )
+        if pairs._data[name].has_nulls() and get_option(
+            "mode.pandas_compatible"
+        ):
+            for key, column in result._column_labels_and_values:
+                result._data[key] = Merge._promote_column_with_nulls(column)
         result.index = index
         aligned.append(result)
     return tuple(aligned)
@@ -9673,7 +9680,7 @@ def _align_mixed_timezones(lhs, rhs):
             name=frame.index.name,
             freq=freq if isinstance(freq, pd.offsets.Tick) else None,
         )
-        return DataFrame._from_data(frame._data, index=index)
+        return type(frame)._from_data(frame._data, index=index)
 
     lhs, rhs = in_utc(lhs), in_utc(rhs)
     if not lhs.index.is_unique or not rhs.index.is_unique:
@@ -9704,8 +9711,22 @@ def _align_mixed_timezones(lhs, rhs):
             freq = -freq
         if left.index[-1] - left.index[0] == freq * (len(left) - 1):
             left.index._freq = freq
+        elif len(left) >= 3 and not (
+            lhs.index.is_monotonic_increasing
+            and rhs.index.is_monotonic_increasing
+        ):
+            # Sorting two interleaved descending tick ranges can halve
+            # the step. Increasing joins skip frequency inference in pandas.
+            ticks = left.index._column.astype(np.dtype("int64"))
+            steps = ticks.slice(1, len(ticks)) - ticks.slice(0, len(ticks) - 1)
+            lo, hi = steps.minmax()
+            if lo == hi and lo > 0:
+                left.index._freq = pd.tseries.frequencies.to_offset(
+                    pd.Timedelta(int(lo), unit=left.index.unit)
+                )
     elif (
         len(left) >= 3
+        and not left.index.hasnans
         and not (
             lhs.index.is_monotonic_increasing
             and rhs.index.is_monotonic_increasing
@@ -9719,6 +9740,16 @@ def _align_mixed_timezones(lhs, rhs):
     return left, right
 
 
+def _has_mixed_timezones(lhs, rhs):
+    return (
+        isinstance(lhs.index, DatetimeIndex)
+        and isinstance(rhs.index, DatetimeIndex)
+        and lhs.index.tz is not None
+        and rhs.index.tz is not None
+        and not lhs.index._same_timezone(rhs.index)
+    )
+
+
 def _align_indices(lhs, rhs):
     """
     Internal util to align the indices of two DataFrames. Returns a tuple of
@@ -9727,13 +9758,7 @@ def _align_indices(lhs, rhs):
     """
     if not isinstance(rhs, DataFrame):
         return lhs, rhs
-    if (
-        isinstance(lhs.index, DatetimeIndex)
-        and isinstance(rhs.index, DatetimeIndex)
-        and lhs.index.tz is not None
-        and rhs.index.tz is not None
-        and lhs.index.tz != rhs.index.tz
-    ):
+    if _has_mixed_timezones(lhs, rhs):
         return _align_mixed_timezones(lhs, rhs)
     lhs_out, rhs_out = lhs, rhs
     if not lhs.index.equals(rhs.index):

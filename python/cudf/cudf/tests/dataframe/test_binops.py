@@ -793,3 +793,46 @@ def test_mixed_zone_join_preserves_tick(freq, reverse, split):
     expected = left + right
     assert result.index.freq == expected.index.freq
     pd.testing.assert_frame_equal(result.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("series", [False, True])
+@pytest.mark.parametrize("matched", [False, True])
+@pytest.mark.parametrize("pandas_compatible", [False, True])
+def test_mixed_zone_integer_alignment(series, matched, pandas_compatible):
+    index = pd.DatetimeIndex(["2024-01-01", "2024-01-01 01:00"], tz="UTC")
+    left = pd.DataFrame({"a": [120]}, index=index[:1], dtype="int8")
+    right = pd.DataFrame(
+        {"a": [120, 0]}, index=index.tz_convert("Europe/Paris"), dtype="int8"
+    )
+    if matched:
+        right = right.iloc[:1]
+    if series:
+        left, right = left["a"], right["a"]
+    lhs, rhs = cudf.from_pandas(left), cudf.from_pandas(right)
+    with cudf.option_context("mode.pandas_compatible", pandas_compatible):
+        result = lhs + rhs
+        if pandas_compatible or matched:
+            expected = left + right
+            assert_eq(result, expected)
+        else:
+            assert (result if series else result["a"]).dtype == np.dtype(
+                "int8"
+            )
+
+
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("series", [False, True])
+def test_mixed_zone_interleaved_ticks(descending, series):
+    index = pd.date_range("2024", periods=4, freq="h", tz="Europe/London")
+    if descending:
+        index = index[::-1]
+    left = pd.DataFrame({"a": [1, 2]}, index=index[::2])
+    right = pd.DataFrame(
+        {"a": [3, 4]}, index=index[1::2].tz_convert("Europe/Paris")
+    )
+    if series:
+        left, right = left["a"], right["a"]
+    result = cudf.from_pandas(left) + cudf.from_pandas(right)
+    expected = left + right
+    assert result.index.freq == expected.index.freq
+    assert_eq(result, expected, check_dtype=False)

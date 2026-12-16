@@ -8,12 +8,17 @@ import dataclasses
 import uuid
 from typing import TYPE_CHECKING, Any
 
+from cudf_polars.dsl.ir import IR
 from cudf_polars.dsl.traversal import (
     CachingVisitor,
     collect_refcount,
     reverse_post_traversal,
 )
-from cudf_polars.streaming.actor_graph.dispatch import FanoutInfo, ir_context_for_node
+from cudf_polars.streaming.actor_graph.dispatch import (
+    FanoutInfo,
+    generate_ir_sub_network,
+    ir_context_for_node,
+)
 from cudf_polars.streaming.actor_graph.nodes import (
     CollectedOutput,
     collect_node,
@@ -32,7 +37,7 @@ if TYPE_CHECKING:
     from rapidsmpf.streaming.core.context import Context
 
     import cudf_polars.quent._context
-    from cudf_polars.dsl.ir import IR, IRExecutionContext
+    from cudf_polars.dsl.ir import IRExecutionContext
     from cudf_polars.streaming.actor_graph.dispatch import (
         GenState,
         SubNetGenerator,
@@ -134,21 +139,29 @@ def evaluate_logical_plan(
     return result, metadata_collector
 
 
-def determine_fanout_nodes(ir: IR) -> dict[IR, FanoutInfo]:
+def determine_fanout_nodes(ir: IR, *, nranks: int) -> dict[IR, FanoutInfo]:
     """
     Use bounded fanout only when every branch can drain independently.
 
-    Every downstream path must reach a reliable drainer before a multi-input
-    actor or the root output. Unary actors propagate downstream requirements
-    without introducing a new requirement of their own.
+    Every downstream path must reach a reliable drainer through unary actors.
+    For multiple ranks, the intermediate operations must use default actors,
+    because custom actors may introduce inter-rank dependencies.
     """
     unbounded = {ir}
+    default_handler = generate_ir_sub_network.dispatch(IR)
     # Visit every consumer before its producer, including shared subgraphs.
     for node in reverse_post_traversal([ir]):
         if node.drains_input_first:
             # This actor drains input even while its output remains unread.
             continue
-        if node in unbounded or len(node.children) != 1:
+        if (
+            node in unbounded
+            or len(node.children) != 1
+            or (
+                nranks > 1
+                and generate_ir_sub_network.dispatch(type(node)) is not default_handler
+            )
+        ):
             unbounded.update(node.children)
     return {
         node: FanoutInfo(count, node in unbounded)
@@ -204,7 +217,7 @@ def generate_network(
     The network nodes and their output.
     """
     # Determine which nodes need fanout
-    fanout_nodes = determine_fanout_nodes(ir)
+    fanout_nodes = determine_fanout_nodes(ir, nranks=comm.nranks)
 
     # Collect partitioning requests any optimizations might consume them
     dynamic_planning = config_options.executor.dynamic_planning

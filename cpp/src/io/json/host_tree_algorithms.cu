@@ -549,7 +549,7 @@ void make_device_json_column(device_span<SymbolT const> input,
     }
   };
 
-  auto initialize_json_columns = [&](auto i, auto& col_ref, auto column_category) {
+  auto initialize_json_columns = [&](auto i, auto& col_ref, auto column_category, auto col_mr) {
     auto& col = col_ref.get();
     if (col.type != json_col_t::Unknown) { return; }
     if (column_category == NC_ERR || column_category == NC_FN) {
@@ -570,7 +570,7 @@ void make_device_json_column(device_span<SymbolT const> input,
       // The buffer is empty until this column is initialized.
       // TODO: use resize() once https://github.com/NVIDIA/cccl/issues/12051 is resolved
       col.child_offsets = cuda::device_buffer<int32_t>(
-        stream, col.child_offsets.memory_resource(), max_row_offsets[i] + 2, cuda::no_init);
+        stream, col_mr.get_output_mr(), max_row_offsets[i] + 2, cuda::no_init);
       thrust::uninitialized_fill(cudf::detail::exec_policy_nosync(stream, mr),
                                  col.child_offsets.begin(),
                                  col.child_offsets.end(),
@@ -578,7 +578,7 @@ void make_device_json_column(device_span<SymbolT const> input,
     }
     col.num_rows = max_row_offsets[i] + 1;
     col.validity =
-      cudf::detail::create_null_mask(col.num_rows, cudf::mask_state::ALL_NULL, stream, mr);
+      cudf::detail::create_null_mask(col.num_rows, cudf::mask_state::ALL_NULL, stream, col_mr);
     col.type = to_json_col_type(column_category);
   };
 
@@ -877,7 +877,9 @@ void make_device_json_column(device_span<SymbolT const> input,
     if (is_pruned[root]) return;
     auto expected_category =
       expected_types[root] == NUM_NODE_CLASSES ? column_categories[root] : expected_types[root];
-    initialize_json_columns(root, ref, expected_category);
+    // The document array and row containers are not part of the returned table.
+    auto const is_wrapper = root == named_level || column_parent_ids[root] == parent_node_sentinel;
+    initialize_json_columns(root, ref, expected_category, is_wrapper ? mr.as_temporary() : mr);
     auto child_ids = adj.count(root) ? adj[root] : std::vector<NodeIndexT>{};
     if (expected_category == NC_STRUCT) {
       // find field column ids, and its children and create columns.

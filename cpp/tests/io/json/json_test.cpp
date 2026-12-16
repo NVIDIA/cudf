@@ -296,6 +296,35 @@ TEST_P(JsonReaderParamTest, BasicJsonLines)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(result.tbl->get_column(1), float64_wrapper{{1.1, 2.2, 3.3}});
 }
 
+TEST_P(JsonReaderParamTest, SingleBatchMemoryResources)
+{
+  using cudf::test::iterators::null_at;
+  auto const rows          = is_row_orient_test(GetParam());
+  std::string const first  = rows ? "[[1,null]]" : R"({"a":[1,null]})";
+  std::string const second = rows ? "[null]" : R"({"a":null})";
+  auto const expected =
+    cudf::test::lists_column_wrapper<int64_t>{{{{1, 0}, null_at(1)}, {}}, null_at(1)};
+  for (bool const lines : {false, true}) {
+    auto const data = lines ? first + "\n" + second : "[" + first + "," + second + "]";
+    auto const source =
+      cudf::io::source_info{cudf::host_span<char const>{data.data(), data.size()}};
+    auto const opts = cudf::io::json_reader_options::builder(source)
+                        .compression(cudf::io::compression_type::NONE)
+                        .lines(lines)
+                        .build();
+    auto harness = cudf::test::memory_resource_test_harness{};
+    {
+      auto const result =
+        cudf::io::read_json(opts, cudf::test::get_default_stream(), harness.resources());
+      harness.expect_resource_usage(result.tbl->alloc_size(),
+                                    {cudf::test::output_allocation_expectation::EXACT,
+                                     cudf::test::temporary_allocation_expectation::SOME});
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(result.tbl->get_column(0), expected);
+    }
+    harness.expect_no_live_allocations();
+  }
+}
+
 TEST_P(JsonReaderParamTest, FloatingPoint)
 {
   auto const test_opt = GetParam();

@@ -576,7 +576,7 @@ table_with_metadata device_parse_nested_json_impl(
   // The buffer is empty here; allocate once instead of resizing.
   // TODO: use resize() once https://github.com/NVIDIA/cccl/issues/12051 is resolved
   root_column.child_offsets =
-    cuda::device_buffer<int32_t>(stream, mr.get_output_mr(), 2, cuda::no_init);
+    cuda::device_buffer<int32_t>(stream, mr.get_temporary_mr(), 2, cuda::no_init);
   thrust::fill(cudf::detail::exec_policy_nosync(stream, mr),
                root_column.child_offsets.begin(),
                root_column.child_offsets.end(),

@@ -1967,7 +1967,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexing/test_loc.py::TestLabelSlicing::test_loc_getitem_label_slice_period_timedelta[index0]": "TODO: Add a reason for failure",
     "tests/indexing/test_loc.py::TestLoc::test_loc_getitem_single_boolean_arg[obj1-False-exp1]": "TODO: Add a reason for failure",
     "tests/indexing/test_loc.py::TestLoc::test_loc_getitem_single_boolean_arg[obj2-False-exp2]": "TODO: Add a reason for failure",
-    "tests/indexing/test_loc.py::TestLocBaseIndependent::test_loc_setitem_empty_append_expands_rows_mixed_dtype": "TODO: Add a reason for failure",
     "tests/indexing/test_loc.py::TestLocBaseIndependent::test_loc_setitem_slice": "Failed: DID NOT RAISE <class 'TypeError'>",
     "tests/indexing/test_loc.py::TestLocBaseIndependent::test_loc_uint64_disallow_negative": "TODO: Add a reason for failure",
     "tests/indexing/test_loc.py::TestLocBooleanMask::test_loc_setitem_ndframe_values_alignment": "TODO: Add a reason for failure",

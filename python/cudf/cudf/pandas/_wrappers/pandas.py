@@ -1405,9 +1405,23 @@ _resampler_getitem = _FunctionProxy(
 
 
 def _DataFrameResampler_getitem(self, key):
-    if PANDAS_GE_31 and cudf.get_option("mode.pandas_compatible"):
-        # Normalize once so both backends see the same list when a call replays.
-        key = cudf.core.resample._resampler_selection_key(key)
+    if (
+        PANDAS_GE_31
+        and isinstance(key, tuple)
+        and cudf.get_option("mode.pandas_compatible")
+    ):
+        # Like pandas, select the components even if the tuple is a label.
+        labels = cudf.core.resample._resampler_selection_key(key)
+        source = self._fsproxy_wrapped
+        if (
+            isinstance(source, cudf.core.resample.DataFrameResampler)
+            and not self._fsproxy_parents_changed()
+            and key in source.obj._data
+        ):
+            # Invalid components are a public input error. Raise it before
+            # a backend retry can log the literal label and exception.
+            source._validate_selection(labels)
+        key = labels
     return _resampler_getitem(self, key)
 
 

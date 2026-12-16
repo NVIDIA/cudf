@@ -177,6 +177,12 @@ def _resampler_selection_key(key):
 
 
 class DataFrameResampler(_Resampler, DataFrameGroupBy):
+    def _validate_selection(self, key):
+        columns = self.obj._data.to_pandas_index
+        if len(columns.intersection(key)) != len(set(key)):
+            missing = list(set(key).difference(columns))
+            raise KeyError(f"Columns not found: {str(missing)[1:-1]}")
+
     def __getitem__(self, key):
         if (
             PANDAS_GE_31
@@ -184,10 +190,7 @@ class DataFrameResampler(_Resampler, DataFrameGroupBy):
             and isinstance(key, (tuple, list))
         ):
             key = _resampler_selection_key(key)
-            columns = self.obj._data.to_pandas_index
-            if len(columns.intersection(key)) != len(set(key)):
-                missing = list(set(key).difference(columns))
-                raise KeyError(f"Columns not found: {str(missing)[1:-1]}")
+            self._validate_selection(key)
             selected = self.obj[key]
             if len(selected) != len(self.obj):
                 # pandas can treat boolean selectors as a row mask while

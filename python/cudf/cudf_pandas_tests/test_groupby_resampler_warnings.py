@@ -156,3 +156,42 @@ def test_resampler_literal_tuple_with_compatibility_disabled(monkeypatch):
             warnings.simplefilter("error")
             result = source.resample("2D")[key].sum()
         assert_eq(result.as_gpu_object(), expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 tuple selection")
+@pytest.mark.parametrize("components", [False, True])
+def test_resampler_literal_tuple_matches_pandas(components, monkeypatch):
+    from cudf.pandas import _logger
+
+    key = ("a", "b")
+    columns = pd.Index(
+        ["a", "b", key] if components else [key], tupleize_cols=False
+    )
+    values = [[1, 2, 10], [3, 4, 20]] if components else [[10], [20]]
+    dates = pd.DatetimeIndex(["2024-01-01", "2024-01-02"])
+    logged = []
+    monkeypatch.setattr(
+        _logger, "log_fallback", lambda *args: logged.append(args)
+    )
+
+    def select(module):
+        source = module.DataFrame(values, columns=columns, index=dates)
+        grouped = source.resample("2D")
+        with (
+            monkeypatch.context() as context,
+            pytest.warns(pd.errors.Pandas4Warning, match="tuple"),
+        ):
+            context.setenv("LOG_FAST_FALLBACK", "1")
+            if not components:
+                with pytest.raises(KeyError) as err:
+                    grouped[key]
+                return str(err.value)
+            return grouped[key].sum()
+
+    expected = select(pd)
+    actual = select(xpd)
+    assert not logged
+    if components:
+        assert_eq(expected, actual._fsproxy_slow)
+    else:
+        assert expected == actual

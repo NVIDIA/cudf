@@ -7,10 +7,11 @@ import datetime
 import itertools
 import operator
 import warnings
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Hashable, MutableMapping
 from contextlib import contextmanager
-from functools import cache, cached_property
+from functools import cache, cached_property, wraps
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 import cupy
@@ -244,6 +245,21 @@ def _range_positions(target, first, last, step, origin, stride):
     valid = (target >= first) & (target <= last) & (offsets % step == 0)
     positions = origin + stride * (offsets // step).astype(cupy.int64)
     return cupy.where(valid, positions, -1)
+
+
+def _accept_legacy_range_indexer_args(func):
+    @wraps(func)
+    def wrapper(self, target, *args, **kwargs):
+        # RangeIndex used to accept limit before method. Disambiguate
+        # positional arguments before Python binds the keyword arguments.
+        if args and (args[0] is None or is_integer(args[0])):
+            if len(args) > 1 and isinstance(args[1], str):
+                args = (args[1], args[0], *args[2:])
+            elif len(args) == 1 and "method" in kwargs:
+                args = (kwargs.pop("method"), args[0])
+        return func(self, target, *args, **kwargs)
+
+    return wrapper
 
 
 def _normalize_range_index_target(target):
@@ -2986,6 +3002,7 @@ class RangeIndex(Index):
         )
 
     @_performance_tracking
+    @_accept_legacy_range_indexer_args
     def get_indexer(self, target, method=None, limit=None, tolerance=None):
         target = _normalize_range_index_target(target)
         target_col = as_column(target)
@@ -3396,24 +3413,29 @@ class RangeIndex(Index):
         )
         if side not in {"left", "right"}:
             raise ValueError("side must be 'left' or 'right'")
-        if not is_integer(value):
+        if na_position not in {"first", "last"}:
+            raise ValueError(f"invalid na_position: {na_position}")
+
+        ri = self._range if self.step > 0 else self._range[::-1]
+        left = (side == "left") == ascending
+        if is_integer(value):
+            offset = (int(value) - ri.start - int(left)) // ri.step + 1
+            offset = max(min(len(ri), offset), 0)
+        elif is_float(value):
+            # Compare in NumPy's common dtype so rounded labels tie as in pandas.
+            search = bisect_left if left else bisect_right
+            cast = np.promote_types(np.int64, type(value)).type
+            offset = (
+                len(ri) if np.isnan(value) else search(ri, value, key=cast)
+            )
+        else:
             return super().searchsorted(
                 _normalize_range_index_target(value),
                 side=side,
                 ascending=ascending,
                 na_position=na_position,
             )
-        ri = self._range
-        if flip := (ri.step < 0):
-            ri = ri[::-1]
-            shift = int(side == "right")
-        else:
-            shift = int(side == "left")
-
-        offset = (int(value) - ri.start - shift) // ri.step + 1
-        if flip:
-            offset = len(ri) - offset
-        return max(min(len(ri), offset), 0)
+        return offset if ascending else len(ri) - offset
 
     @_performance_tracking
     def _factorize(

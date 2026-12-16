@@ -101,8 +101,11 @@ def test_get_indexer_extreme_and_sparse_ranges(bounds, target, expected):
 @pytest.mark.parametrize("method", ["pad", "backfill", "nearest"])
 def test_get_indexer_positional_method(method):
     expected = pd.RangeIndex(0, 4, 2).get_indexer([1], method)
-    actual = cudf.RangeIndex(0, 4, 2).get_indexer([1], method)
-    assert_eq(expected, actual)
+    index = cudf.RangeIndex(0, 4, 2)
+    assert_eq(expected, index.get_indexer([1], method))
+    # RangeIndex used to take limit before method.
+    assert_eq(expected, index.get_indexer([1], None, method))
+    assert_eq(expected, index.get_indexer([1], 1, method=method))
 
 
 @pytest.mark.parametrize("dtype", ["int64", "Int64", "uint64", "UInt64"])

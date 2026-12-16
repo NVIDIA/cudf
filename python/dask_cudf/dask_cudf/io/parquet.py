@@ -292,7 +292,7 @@ class CudfReadParquetPyarrowFS(ReadParquetPyarrowFS):
         else:
             df = cudf.DataFrame.from_arrow(table)
             if index_name is not None:
-                df._set_index(index_name, infer_range=False, inplace=True)
+                df.index = df.pop(index_name)
         return df
 
     @staticmethod

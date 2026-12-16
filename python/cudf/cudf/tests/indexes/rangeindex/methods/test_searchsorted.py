@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -10,12 +10,32 @@ from cudf.testing import assert_eq
 
 
 @pytest.mark.parametrize("side", ["left", "right"])
-@pytest.mark.parametrize("values", [[-2, 0, 1, 3, 8], 1.5])
-def test_searchsorted(side, values):
+def test_searchsorted(side):
     index = pd.RangeIndex(1, 8, 2)
+    values = [-2, 0, 1, 3, 8]
     expected = index.searchsorted(values, side=side)
     actual = cudf.from_pandas(index).searchsorted(values, side=side)
     assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("ascending", [True, False])
+@pytest.mark.parametrize(
+    "start, value",
+    [(1, 1.5), (1, 3.0), (1, np.nan), (2**53 + 1, float(2**53))],
+)
+def test_searchsorted_float(side, ascending, start, value):
+    index = pd.RangeIndex(start, start + 4)
+    expected = index.searchsorted(value, side=side)
+    if not ascending:
+        index = index[::-1]
+        side = "right" if side == "left" else "left"
+        expected = len(index) - expected
+    actual = cudf.from_pandas(index)
+    position = actual.searchsorted(value, side=side, ascending=ascending)
+    assert isinstance(position, (int, np.integer))
+    assert position == expected
+    assert "_column" not in vars(actual)
 
 
 def test_searchsorted_preserves_large_labels():

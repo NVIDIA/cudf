@@ -9244,7 +9244,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             result = result.sort_values(
                 [cnt_col, seq_col], ascending=[ascending, True]
             )
-        result = result.set_index(columns)[cnt_col]
+        result._set_index(columns, infer_range=False, inplace=True)
+        result = result[cnt_col]
         if normalize:
             result = result / result._column.sum()
         # Pandas always returns MultiIndex even if only one column.

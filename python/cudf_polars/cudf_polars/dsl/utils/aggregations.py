@@ -18,6 +18,7 @@ from cudf_polars.containers import DataType
 from cudf_polars.dsl import expr, ir
 from cudf_polars.dsl.expressions.base import ExecutionContext
 from cudf_polars.dsl.traversal import CachingVisitor, reuse_if_unchanged, traversal
+from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
@@ -553,7 +554,11 @@ def decompose_single_agg(
             or ((is_median or is_quantile) and not is_group_quantile_supported)
         ) or (not plc.aggregation.is_valid_aggregation(child_dtype, req))
         if unsupported:
-            return [], named_expr.reconstruct(expr.Literal(child.dtype, None))
+            if POLARS_VERSION_LT_22:  # pragma: no cover; legacy Polars behavior
+                return [], named_expr.reconstruct(expr.Literal(child.dtype, None))
+            raise NotImplementedError(
+                f"Groupby aggregation {agg.name!r} does not support {child.dtype.polars_type}"
+            )
         if needs_masking:
             child = expr.UnaryFunction(child.dtype, "mask_nans", (), child)
             # The aggregation is just reconstructed with the new

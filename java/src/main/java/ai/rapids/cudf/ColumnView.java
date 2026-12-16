@@ -5590,6 +5590,19 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
       this.rows = rows;
       this.nullCount = nullCount;
     }
+
+    void transferToVector() {
+      hostData = null;
+      hostValid = null;
+      hostOffsets = null;
+      // Don't allocate an iterator while transferring ownership to the new vector.
+      for (int i = 0; i < children.size(); i++) {
+        PendingHostCopy child = children.get(i);
+        if (child != null) {
+          child.built = null;
+        }
+      }
+    }
   }
 
   /**
@@ -5823,14 +5836,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
     HostColumnVectorCore core = new HostColumnVectorCore(
         node.type, node.rows, Optional.of(node.nullCount),
         node.hostData, node.hostValid, node.hostOffsets, builtChildren);
-    node.hostData = null;
-    node.hostValid = null;
-    node.hostOffsets = null;
-    for (PendingHostCopy child : node.children) {
-      if (child != null) {
-        child.built = null;
-      }
-    }
+    node.transferToVector();
     node.built = core;
     return core;
   }
@@ -5857,14 +5863,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
     HostColumnVector result = new HostColumnVector(
         root.type, root.rows, Optional.of(root.nullCount),
         root.hostData, root.hostValid, root.hostOffsets, builtChildren);
-    root.hostData = null;
-    root.hostValid = null;
-    root.hostOffsets = null;
-    for (PendingHostCopy child : root.children) {
-      if (child != null) {
-        child.built = null;
-      }
-    }
+    root.transferToVector();
     return result;
   }
 

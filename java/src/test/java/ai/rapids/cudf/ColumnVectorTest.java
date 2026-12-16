@@ -8228,8 +8228,11 @@ void testGetJSONObjectWithInvalidQueries() {
           return buf;
         }
       };
-      RuntimeException ex = assertThrows(RuntimeException.class,
-          () -> cv.copyToHostAsync(Cuda.DEFAULT_STREAM, failingAllocator));
+      RuntimeException ex = assertThrows(RuntimeException.class, () -> {
+        HostColumnVector unexpected = cv.copyToHostAsync(Cuda.DEFAULT_STREAM, failingAllocator);
+        Cuda.DEFAULT_STREAM.sync();
+        unexpected.close();
+      });
       assertEquals("Injected allocation failure at call " + targetFailure, ex.getMessage());
       assertEquals(0, ex.getSuppressed().length,
           "Unexpected suppressed exceptions on failAt=" + targetFailure);

@@ -145,9 +145,7 @@ std::vector<text::byte_range_info> aggregate_reader_metadata::page_index_byte_ra
   std::vector<text::byte_range_info> page_index_byte_ranges;
   std::ranges::transform(per_file_metadata,
                          std::back_inserter(page_index_byte_ranges),
-                         [](auto const& file_metadata) -> text::byte_range_info {
-                           return file_metadata->page_index_byte_range();
-                         });
+                         &parquet::detail::metadata::page_index_byte_range);
 
   return page_index_byte_ranges;
 }
@@ -454,30 +452,26 @@ aggregate_reader_metadata::bloom_filters_byte_ranges(
   auto have_bloom_filters = false;
 
   // For all sources
-  std::for_each(
-    cuda::counting_iterator<std::size_t>{0},
-    cuda::counting_iterator{row_group_indices.size()},
-    [&](auto const src_index) {
-      // Get all row group indices in the data source
-      auto const& rg_indices = row_group_indices[src_index];
-      // For all row groups
-      std::for_each(rg_indices.cbegin(), rg_indices.cend(), [&](auto const rg_index) {
-        // For all column chunks
-        std::for_each(
-          bloom_filter_col_schemas.begin(),
-          bloom_filter_col_schemas.end(),
-          [&](auto const schema_idx) {
-            auto& col_meta = get_column_metadata(rg_index, src_index, schema_idx);
-            // Get bloom filter offsets and sizes
-            bloom_filter_bytes.emplace_back(col_meta.bloom_filter_offset.value_or(0),
-                                            col_meta.bloom_filter_length.value_or(0));
-            bloom_filter_source_map.emplace_back(static_cast<cudf::size_type>(src_index));
+  std::for_each(cuda::counting_iterator<std::size_t>{0},
+                cuda::counting_iterator{row_group_indices.size()},
+                [&](auto const src_index) {
+                  // Get all row group indices in the data source
+                  auto const& rg_indices = row_group_indices[src_index];
+                  // For all row groups
+                  std::ranges::for_each(rg_indices, [&](auto const rg_index) {
+                    // For all column chunks
+                    std::ranges::for_each(bloom_filter_col_schemas, [&](auto const schema_idx) {
+                      auto& col_meta = get_column_metadata(rg_index, src_index, schema_idx);
+                      // Get bloom filter offsets and sizes
+                      bloom_filter_bytes.emplace_back(col_meta.bloom_filter_offset.value_or(0),
+                                                      col_meta.bloom_filter_length.value_or(0));
+                      bloom_filter_source_map.emplace_back(static_cast<cudf::size_type>(src_index));
 
-            // Set `have_bloom_filters` if `bloom_filter_offset` is valid
-            if (col_meta.bloom_filter_offset.has_value()) { have_bloom_filters = true; }
-          });
-      });
-    });
+                      // Set `have_bloom_filters` if `bloom_filter_offset` is valid
+                      if (col_meta.bloom_filter_offset.has_value()) { have_bloom_filters = true; }
+                    });
+                  });
+                });
 
   if (not have_bloom_filters) { return {}; }
 
@@ -537,7 +531,7 @@ aggregate_reader_metadata::dictionary_pages_byte_ranges(
       // Get all row group indices in the data source
       auto const& rg_indices = row_group_indices[src_index];
       // For all row groups
-      std::for_each(rg_indices.cbegin(), rg_indices.cend(), [&](auto const rg_index) {
+      std::ranges::for_each(rg_indices, [&](auto const rg_index) {
         auto const& row_group = per_file_metadata[src_index]->row_groups[rg_index];
         // For all dictionary column chunks
         std::for_each(

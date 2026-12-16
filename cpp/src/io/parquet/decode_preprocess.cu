@@ -37,7 +37,7 @@ constexpr int level_decode_block_size = 128;
  * only use a small subset where the full load to shared memory in `setup_local_page_info` does not
  * pay for itself.
  */
-struct flat_nz_map_page_view {
+struct nz_map_page_view {
   // References rather than `page_decode_setup_state`, which holds copies of the page and chunk.
   struct {
     PageInfo const& page;
@@ -52,10 +52,15 @@ struct flat_nz_map_page_view {
  * @brief Computes the nz map for each page, one block per page.
  *
  * Walks the page's already-decoded definition levels once, writing
- *  - the output column's null mask for the rows this page contributes
+ *  - every nesting depth's null mask for the rows this page contributes
+ *  - for a struct page, every depth's null count to `page_nz_map::level_null_counts`
  *  - `nz_idx[rank] = input position of the rank-th valid value`
  *  - `nz_count`.
- * The matching decode kernel reads that map so it can skip walking levels.
+ * The matching decode kernel reads that map so it can skip walking levels. The column has no
+ * repetition levels, so each value is one row at every depth.
+ *
+ * @tparam map_kind `DELTA_FLAT` or `DELTA_STRUCT`. A separate flat instantiation keeps the flat
+ * kernel's register count, which the struct depth handling roughly doubles.
  *
  * @param[in,out] pages All pages to be processed
  * @param[in] chunks All chunks to be processed
@@ -63,13 +68,13 @@ struct flat_nz_map_page_view {
  * @param[in] min_row Minimum row index to read
  * @param[in] num_rows Number of rows to read starting from min_row
  */
-template <typename level_t>
+template <typename level_t, nz_map_kind map_kind>
 CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
-  precompute_flat_nz_map_kernel(PageInfo* pages,
-                                device_span<ColumnChunkDesc const> chunks,
-                                cudf::device_span<bool const> page_mask,
-                                size_t min_row,
-                                size_t num_rows)
+  precompute_nz_map_kernel(PageInfo* pages,
+                           device_span<ColumnChunkDesc const> chunks,
+                           cudf::device_span<bool const> page_mask,
+                           size_t min_row,
+                           size_t num_rows)
 {
   constexpr int num_warps = level_decode_block_size / cudf::detail::warp_size;
   // What thread 0 works out from the page for the whole block.
@@ -78,7 +83,8 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
     int value_limit;
     bitmask_type* valid_map;
     int valid_map_offset;
-    bool walk;  // whether the levels need walking; otherwise thread 0 has set `nz_count`
+    size_t output_word;  // the word of every depth's null mask holding the page's first row
+    bool walk;           // whether the levels need walking; otherwise thread 0 has set `nz_count`
   };
   __shared__ page_setup setup_g;
   __shared__ int warp_valid_counts[num_warps];
@@ -86,17 +92,29 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
   int const page_idx = blockIdx.x;
   int const t        = block.thread_rank();
   PageInfo* const pp = &pages[page_idx];
-  if (!pp->has_nz_map(nz_map_kind::DELTA_FLAT)) { return; }
+  if (!pp->has_nz_map(map_kind)) { return; }
   if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
 
+  constexpr bool is_struct            = map_kind == nz_map_kind::DELTA_STRUCT;
+  auto const& col                     = chunks[pp->chunk_idx];
+  int const num_depths                = col.max_nesting_depth;
+  [[maybe_unused]] auto* const counts = pp->nz_map->level_null_counts;
   if (t == 0) {
     setup_g.walk     = false;
     auto const& page = *pp;
-    auto const& col  = chunks[page.chunk_idx];
+    // The walk adds to these, and the decode kernels read them for a page with nulls even if it
+    // has no level buffer. A required page has none.
+    if constexpr (is_struct) {
+      if (counts != nullptr) {
+        for (int d = 0; d < num_depths; ++d) {
+          counts[d] = 0;
+        }
+      }
+    }
     // Pages outside the read keep `nz_count` unset, as the decode kernel skips them too.
     if ((page.flags & PAGEINFO_FLAGS_DICTIONARY) == 0 and
         page_has_rows_to_process(page, col.start_row, min_row, num_rows, false)) {
-      // The same row range `setup_local_page_info` computes for a flat column.
+      // The same row range `setup_local_page_info` computes for a column without lists.
       size_t const page_start_row = col.start_row + page.chunk_row;
       size_t const end_row        = min_row + num_rows;
       int const first_row         = page_start_row >= min_row ? 0 : min_row - page_start_row;
@@ -117,7 +135,7 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
       int const value_limit = cuda::std::min(decoded_value_limit, first_row + page_rows);
 
       // Parse the start of the level sections to see whether the page can have nulls.
-      flat_nz_map_page_view view{{page, col}};
+      nz_map_page_view view{{page, col}};
       bool has_nulls = false;
       if (is_nullable(&view) and page.num_input_values > 0) {
         uint8_t const* cur       = page.page_data;
@@ -137,14 +155,19 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
         pp->nz_map->nz_count = 0;
       } else {
         // The leaf's validity, offset to the page's first output row as `setup_local_page_info`
-        // does for a flat column.
+        // does for a column without lists.
         size_t const output_offset = page_start_row >= min_row ? page_start_row - min_row : 0;
         bitmask_type* valid_map    = nullptr;
         if (col.column_data_base != nullptr) {
           valid_map = col.valid_map_base[col.max_nesting_depth - 1];
           if (valid_map != nullptr) { valid_map += output_offset >> 5; }
         }
-        setup_g = {first_row, value_limit, valid_map, static_cast<int>(output_offset & 0x1f), true};
+        setup_g = {first_row,
+                   value_limit,
+                   valid_map,
+                   static_cast<int>(output_offset & 0x1f),
+                   output_offset >> 5,
+                   true};
       }
     }
   }
@@ -158,6 +181,11 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
   int const value_limit       = setup_g.value_limit;
   auto* const valid_map       = setup_g.valid_map;
   auto const valid_map_offset = setup_g.valid_map_offset;
+  // Only a struct page reads this.
+  [[maybe_unused]] auto const output_word = setup_g.output_word;
+  // A value reaches the leaf where its definition level is the column's maximum, which is 1 for a
+  // flat page that has nulls.
+  int const max_def = is_struct ? col.max_level[level_type::DEFINITION] : 1;
 
   auto* const nz_idx = pp->nz_map->nz_idx;
   int const lane     = t % cudf::detail::warp_size;
@@ -168,24 +196,46 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
   for (int value_base = 0; value_base < value_limit;
        value_base += cuda::std::min(int{level_decode_block_size}, value_limit - value_base)) {
     int const value_pos   = value_base + t;
-    int const is_valid    = value_pos < value_limit && def[value_pos] > 0;
+    bool const in_page    = value_pos < value_limit;
+    int const def_level   = in_page ? static_cast<int>(def[value_pos]) : -1;
+    bool const is_valid   = def_level >= max_def;
     auto const valid_mask = ballot(is_valid);
 
-    // Write the output column's null mask, which only requires the ballot. Queuing the write here
-    // allows us to submit the write operation before the synchronizations below.
+    // Write each depth's null mask, which only requires the ballots. Queuing the writes here
+    // allows us to submit the write operations before the synchronizations below.
     {
       bool const in_output   = value_pos >= first_row && value_pos < value_limit;
       auto const output_mask = ballot(in_output);
       // `countr_zero` is `warp_size` on an empty mask, which is what rejects a warp with no lane
       // in range.
       int const write_start = cuda::std::countr_zero(output_mask);
-      if (write_start < cudf::detail::warp_size && lane == 0 && valid_map != nullptr) {
-        int const write_end = cuda::std::bit_width(output_mask);
-        store_validity(valid_map_offset + value_base + (t - lane) + write_start - first_row,
-                       valid_map,
-                       valid_mask >> write_start,
-                       write_end - write_start);
+      int const write_end   = cuda::std::bit_width(output_mask);
+      auto const write_depth =
+        [&](int depth, bitmask_type* depth_valid_map, uint32_t depth_valid_mask) {
+          if (write_start == cudf::detail::warp_size || lane != 0) { return; }
+          if (depth_valid_map != nullptr) {
+            store_validity(valid_map_offset + (value_base + (t - lane) + write_start - first_row),
+                           depth_valid_map,
+                           depth_valid_mask >> write_start,
+                           write_end - write_start);
+          }
+          if constexpr (is_struct) {
+            // `atomicAdd` because lane 0 of every warp adds to the same count.
+            int const nulls = cuda::std::popcount(output_mask & ~depth_valid_mask);
+            if (nulls > 0) { atomicAdd(&counts[depth], nulls); }
+          }
+        };
+      // A struct's depths above the leaf.
+      if constexpr (is_struct) {
+        for (int d = 0; d < num_depths - 1; ++d) {
+          bitmask_type* depth_valid_map = nullptr;
+          if (col.column_data_base != nullptr and col.valid_map_base[d] != nullptr) {
+            depth_valid_map = col.valid_map_base[d] + output_word;
+          }
+          write_depth(d, depth_valid_map, ballot(def_level >= pp->nesting_decode[d].max_def_level));
+        }
       }
+      write_depth(num_depths - 1, valid_map, valid_mask);
     }
 
     // The ballot already carries every rank in the warp, so the block-wide exclusive sum is a
@@ -211,136 +261,6 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
 
   // The page's valid count.
   if (t == 0) { pp->nz_map->nz_count = valid_count; }
-}
-
-/**
- * @brief Computes the nz map for each page of a struct column, one block per page.
- *
- * Walks the page's already-decoded definition levels once, writing
- *  - every nesting depth's null mask for the rows this page contributes
- *  - every depth's null count to `page_nz_map::level_null_counts`
- *  - `nz_idx[rank] = input position of the rank-th value that reaches the leaf`
- *  - `nz_count`.
- * The column has no repetition levels, so each value is one row.
- *
- * @param[in,out] pages All pages to be processed
- * @param[in] chunks All chunks to be processed
- * @param[in] page_mask Boolean vector indicating which pages need to be processed
- * @param[in] min_row Minimum row index to read
- * @param[in] num_rows Number of rows to read starting from min_row
- */
-template <typename level_t>
-CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
-  precompute_struct_nz_map_kernel(PageInfo* pages,
-                                  device_span<ColumnChunkDesc const> chunks,
-                                  cudf::device_span<bool const> page_mask,
-                                  size_t min_row,
-                                  size_t num_rows)
-{
-  constexpr int num_warps = level_decode_block_size / cudf::detail::warp_size;
-  __shared__ __align__(16) full_page_decode_state state_g;
-  __shared__ int warp_valid_counts[num_warps];
-  auto const block   = cg::this_thread_block();
-  int const page_idx = blockIdx.x;
-  int const t        = block.thread_rank();
-  PageInfo* const pp = &pages[page_idx];
-  if (!pp->has_nz_map(nz_map_kind::DELTA_STRUCT)) { return; }
-  if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
-
-  auto* const s = &state_g;
-  if (!setup_local_page_info(
-        s, pp, chunks, min_row, num_rows, all_types_filter{}, page_processing_stage::DECODE)) {
-    return;
-  }
-
-  // The same value range as `precompute_flat_nz_map_kernel` walks.
-  int const decoded_value_limit =
-    pp->num_decoded_level_values > 0
-      ? min(s->setup.page.num_input_values, pp->num_decoded_level_values)
-      : s->setup.page.num_input_values;
-  int const first_row   = s->setup.first_row;
-  int const value_limit = min(decoded_value_limit, first_row + s->setup.num_rows);
-  int const num_depths  = s->setup.col.max_nesting_depth;
-  auto* const counts    = pp->nz_map->level_null_counts;
-
-  // The decode kernels skip `counts` on the same `should_process_nulls`, so leave them unwritten.
-  if (!should_process_nulls(s)) {
-    if (t == 0) { pp->nz_map->nz_count = value_limit; }
-    return;
-  }
-
-  // An optional page that contributes no rows to this read gets no level buffer.
-  auto const* def = reinterpret_cast<level_t const*>(pp->lvl_decode_buf[level_type::DEFINITION]);
-  if (def == nullptr) {
-    if (t == 0) {
-      pp->nz_map->nz_count = 0;
-      for (int d = 0; d < num_depths; ++d) {
-        counts[d] = 0;
-      }
-    }
-    return;
-  }
-
-  auto* const nesting_info = s->nesting.nesting_info;
-  auto* const nz_idx       = pp->nz_map->nz_idx;
-  int const lane           = t % cudf::detail::warp_size;
-  int const warp_id        = t / cudf::detail::warp_size;
-  int valid_count          = 0;
-
-  // Clamp the step at `value_limit` because a full step can overflow `value_base` near INT_MAX.
-  for (int value_base = 0; value_base < value_limit;
-       value_base += cuda::std::min(int{level_decode_block_size}, value_limit - value_base)) {
-    int const value_pos    = value_base + t;
-    bool const in_page     = value_pos < value_limit;
-    int const def_level    = in_page ? static_cast<int>(def[value_pos]) : -1;
-    auto const output_mask = ballot(in_page && value_pos >= first_row);
-    // `countr_zero` is `warp_size` on an empty mask, so warps with no lane in range write nothing.
-    int const write_start = cuda::std::countr_zero(output_mask);
-    int const write_end   = cuda::std::bit_width(output_mask);
-
-    uint32_t valid_mask = 0;
-    for (int d = 0; d < num_depths; ++d) {
-      auto& ni   = nesting_info[d];
-      valid_mask = ballot(def_level >= ni.max_def_level);
-      if (write_start < cudf::detail::warp_size && lane == 0) {
-        if (ni.valid_map != nullptr) {
-          store_validity(ni.valid_map_offset + (value_base + (t - lane) + write_start - first_row),
-                         ni.valid_map,
-                         valid_mask >> write_start,
-                         write_end - write_start);
-        }
-        // `atomicAdd` because lane 0 of every warp adds to the same count.
-        int const nulls = cuda::std::popcount(output_mask & ~valid_mask);
-        if (nulls > 0) { atomicAdd(&ni.null_count, nulls); }
-      }
-    }
-
-    // The rank map indexes the values valid at the last depth, the leaf.
-    auto const leaf_mask = valid_mask;
-    bool const is_valid  = (leaf_mask >> lane) & 1;
-    if (lane == 0) { warp_valid_counts[warp_id] = cuda::std::popcount(leaf_mask); }
-    block.sync();
-    int warp_prefix       = 0;
-    int block_valid_count = 0;
-    for (int w = 0; w < num_warps; ++w) {
-      if (w < warp_id) { warp_prefix += warp_valid_counts[w]; }
-      block_valid_count += warp_valid_counts[w];
-    }
-    int const thread_valid_count =
-      warp_prefix + cuda::std::popcount(leaf_mask & ((1u << lane) - 1));
-
-    if (is_valid) { nz_idx[valid_count + thread_valid_count] = value_pos; }
-    valid_count += block_valid_count;
-    block.sync();
-  }
-
-  // The loop's trailing barrier orders every warp's null-count atomics before this read.
-  if (t == 0) {
-    pp->nz_map->nz_count = valid_count;
-    for (int d = 0; d < num_depths; ++d) {
-      counts[d] = nesting_info[d].null_count;
-    }
-  }
 }
 
 using unused_state_buf = page_state_buffers_s<0, 0, 0>;
@@ -859,12 +779,13 @@ void precompute_nz_map(cudf::detail::hostdevice_span<PageInfo> pages,
   auto launch = [&](auto level_tag) {
     using level_t = decltype(level_tag);
     if (has_flat_map) {
-      precompute_flat_nz_map_kernel<level_t><<<grid, block, 0, stream.get()>>>(
+      precompute_nz_map_kernel<level_t, nz_map_kind::DELTA_FLAT><<<grid, block, 0, stream.get()>>>(
         pages.device_ptr(), chunks, page_mask, min_row, num_rows);
     }
     if (has_struct_map) {
-      precompute_struct_nz_map_kernel<level_t><<<grid, block, 0, stream.get()>>>(
-        pages.device_ptr(), chunks, page_mask, min_row, num_rows);
+      precompute_nz_map_kernel<level_t, nz_map_kind::DELTA_STRUCT>
+        <<<grid, block, 0, stream.get()>>>(
+          pages.device_ptr(), chunks, page_mask, min_row, num_rows);
     }
   };
   if (level_type_size == 1) {

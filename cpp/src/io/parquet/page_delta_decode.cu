@@ -624,7 +624,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_block_size)
 }
 
 // Sets the null counts the level decoder would set. A struct page copies every depth's count from
-// `precompute_struct_nz_map_kernel`; a flat page counts its leaf's nulls from the rank map. Called
+// `precompute_nz_map_kernel`; a flat page counts its leaf's nulls from the rank map. Called
 // by one thread, after `setup_local_page_info` zeroed the counts.
 __device__ void set_nz_map_null_counts(auto* s, page_nz_map const& map, bool process_nulls)
 {

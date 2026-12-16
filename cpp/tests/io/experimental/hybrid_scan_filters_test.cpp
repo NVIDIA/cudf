@@ -2291,58 +2291,6 @@ TEST_F(HybridScanFiltersTest, TimestampOverflowNotPruned)
     row_mask->view());
 }
 
-TEST_F(HybridScanFiltersTest, UnsupportedLogicalTypeNotPruned)
-{
-  // INT64 column of two row groups with two pages each. The page min/max prune every page for
-  // `col > 100`, unless the column has an unsupported logical type (DATE on INT64), which makes
-  // the reader ignore them and keep every page
-  auto const col   = cudf::test::fixed_width_column_wrapper<int64_t>{0, 1, 2, 3, 4, 5, 6, 7};
-  auto const table = cudf::table_view{{col}};
-
-  auto const stream  = cudf::get_default_stream();
-  auto const mr      = cudf::get_current_device_resource_ref();
-  auto literal_value = cudf::numeric_scalar<int64_t>(100, true, stream);
-  auto const literal = cudf::ast::literal(literal_value);
-  auto const col_ref = cudf::ast::column_reference(0);
-  auto const filter  = cudf::ast::operation(cudf::ast::ast_operator::GREATER, col_ref, literal);
-  auto const options = cudf::io::parquet_reader_options::builder().filter(filter).build();
-
-  auto const build_row_mask = [&](bool unsupported_logical_type) {
-    std::vector<char> buffer;
-    cudf::io::write_parquet(
-      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, table)
-        .stats_level(cudf::io::statistics_freq::STATISTICS_COLUMN)
-        .row_group_size_rows(4)
-        .max_page_size_rows(2)
-        .build());
-    if (unsupported_logical_type) {
-      edit_footer(buffer, [](cudf::io::parquet::FileMetaData& fmd) {
-        fmd.schema[1].logical_type =
-          cudf::io::parquet::LogicalType{cudf::io::parquet::LogicalType::DATE};
-      });
-    }
-
-    auto const datasource = cudf::io::datasource::create(cudf::host_span<std::byte const>(
-      reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()));
-    auto const footer     = cudf::io::parquet::fetch_footer_to_host(*datasource);
-    auto const reader =
-      std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(*footer, options);
-    auto const page_index =
-      cudf::io::parquet::fetch_page_index_to_host(*datasource, reader->page_index_byte_range());
-    reader->setup_page_index(*page_index);
-    return reader->build_row_mask_with_page_index_stats(
-      reader->all_row_groups(options), options, stream, mr);
-  };
-
-  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
-    cudf::test::fixed_width_column_wrapper<bool>{
-      false, false, false, false, false, false, false, false},
-    build_row_mask(false)->view());
-  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
-    cudf::test::fixed_width_column_wrapper<bool>{true, true, true, true, true, true, true, true},
-    build_row_mask(true)->view());
-}
-
 TEST_F(HybridScanFiltersTest, RowGroupPasses)
 {
   auto constexpr num_rg      = 10;

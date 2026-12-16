@@ -31,6 +31,9 @@ def test_set_index_signed_progression_matches_pandas(
     result = actual.set_index(actual_key)
     expected = expected.set_index(expected_key)
     assert isinstance(result._fsproxy_wrapped, cudf.DataFrame)
+    assert result.index.dtype == expected.index.dtype
+    assert result.index.to_numpy()._fsproxy_slow.dtype == expected.index.dtype
+    assert result.index.values._fsproxy_slow.dtype == expected.index.dtype
     assert_eq(expected, result._fsproxy_slow)
     pd.testing.assert_index_equal(
         expected.index, result._fsproxy_slow.index, exact=True

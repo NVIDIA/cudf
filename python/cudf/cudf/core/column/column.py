@@ -3402,6 +3402,8 @@ def as_column(
         raise ValueError(f"dtype must be None or a dtype object, got {dtype}")
 
     if isinstance(arbitrary, (range, pd.RangeIndex, cudf.RangeIndex)):
+        if dtype is None and isinstance(arbitrary, cudf.RangeIndex):
+            dtype = arbitrary.dtype
         if not isinstance(arbitrary, range):
             arbitrary = range(arbitrary.start, arbitrary.stop, arbitrary.step)
         column = ColumnBase.from_range(arbitrary)

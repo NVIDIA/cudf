@@ -1878,7 +1878,9 @@ class ParquetWriter:
     index : bool or None, default None
         If ``True``, include a dataframe's index(es) in the file output.
         If ``False``, they will not be written to the file. If ``None``,
-        index(es) other than RangeIndex will be saved as columns.
+        named indexes, MultiIndexes and signed NumPy integer keys are
+        saved as columns, including ranges inferred by `set_index`.
+        Unnamed explicit RangeIndexes are omitted by default.
     compression : {'snappy', 'ZSTD', 'LZ4', 'GZIP', None}, default 'snappy'
         Name of the compression to use. Use ``None`` for no compression.
     statistics : {'ROWGROUP', 'PAGE', 'COLUMN', 'NONE'}, default 'ROWGROUP'
@@ -1957,14 +1959,25 @@ class ParquetWriter:
         """Writes a single table to the file"""
         table = _restore_inferred_index(table, self.index)
         columns = table._columns
+        idx = table.index
         if self.index is True or (
             self.index is None
             and (
-                table.index.name is not None
-                or isinstance(table.index, MultiIndex)
+                idx.name is not None
+                or isinstance(idx, MultiIndex)
+                # Unnamed integer keys can be regular in only some chunks.
+                or (
+                    not isinstance(idx, RangeIndex)
+                    and isinstance(idx.dtype, np.dtype)
+                    and idx.dtype.kind == "i"
+                )
             )
         ):
-            columns = table.index._columns + columns
+            if isinstance(idx, RangeIndex) and idx.dtype != np.dtype("int64"):
+                # Later ranges can exceed int32 even when the first fits.
+                idx = idx.astype("int64")
+                table = DataFrame._from_data(table._data, index=idx)
+            columns = idx._columns + columns
         with access_columns(*columns, mode="read", scope="internal"):
             plc_table = plc.Table([col.plc_column for col in columns])
             if not self.initialized:
@@ -2751,21 +2764,37 @@ def _process_metadata(
                     idx = concat(filtered_idx)
                 else:
                     idx = Index._from_column(column_empty(0))
-            else:
-                if len(ranges) == len(per_file_user_data) == 1:
-                    idx = ranges[0]
-                elif (
-                    len(ranges) == len(per_file_user_data)
-                    and sum(map(len, ranges.values())) == len(df)
-                    and not skip_rows
-                ):
-                    idx = concat(list(ranges.values()))
-                else:
-                    idx = RangeIndex(skip_rows + len(df))
-                # skip_rows and nrows count rows, not index values
-                idx = idx[
+            elif len(ranges) == len(per_file_user_data) == 1:
+                idx = ranges[0][
                     skip_rows : skip_rows + nrows if nrows > -1 else None
                 ]
+            else:
+                idx = RangeIndex(skip_rows, skip_rows + len(df))
+                if len(ranges) == len(per_file_user_data):
+                    # Slice before concatenating to avoid materializing labels
+                    # for rows outside the requested window.
+                    parts = []
+                    start = skip_rows
+                    window_end = skip_rows + nrows if nrows >= 0 else None
+                    for labels in ranges.values():
+                        part = labels[start:window_end]
+                        if len(part):
+                            parts.append(part)
+                        start = max(0, start - len(labels))
+                        if window_end is not None:
+                            window_end -= len(labels)
+                            if window_end <= 0:
+                                break
+
+                    # A fragment may inherit a larger table's metadata. The
+                    # returned length alone cannot validate a truncated read.
+                    if sum(map(len, parts)) == len(df) and (
+                        nrows <= 0
+                        or len(df) < nrows
+                        or sum(map(len, ranges.values()))
+                        == _num_rows(filepaths_or_buffers, None, 0, -1)
+                    ):
+                        idx = concat(parts) if parts else ranges[0][:0]
 
             df.index = idx
         elif set(index_col).issubset(names):

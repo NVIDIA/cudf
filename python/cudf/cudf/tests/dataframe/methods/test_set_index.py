@@ -266,6 +266,38 @@ def test_set_index_range_preserves_width():
     assert result.sort_values("v").index.dtype == frame["key"].dtype
 
 
+@pytest.mark.parametrize("dtype", ["int8", "int32"])
+def test_set_index_range_arrays(dtype):
+    bounds = np.iinfo(dtype)
+    keys = np.array([bounds.min, bounds.max], dtype=dtype)
+    index = cudf.DataFrame({"k": keys}).set_index("k").index
+    np.testing.assert_array_equal(index.to_numpy(), keys, strict=True)
+    np.testing.assert_array_equal(index.to_cupy().get(), keys, strict=True)
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_set_index_range_level(append):
+    frame = cudf.DataFrame({"k": np.arange(3, dtype="int32"), "v": [2, 0, 1]})
+    indexed = frame.set_index("k")
+    if append:
+        result = indexed.set_index("v", append=True)
+    else:
+        result = frame.set_index([indexed.index, "v"])
+    assert result.index.get_level_values(0).dtype == frame["k"].dtype
+
+
+@pytest.mark.parametrize(
+    "start, step, dtype",
+    [(0, 1, "int32"), (2**31 - 2, 1, "int64"), (1 - 2**31, -1, "int64")],
+)
+def test_set_index_extend_range(start, step, dtype):
+    keys = np.array([start, start + step], dtype="int32")
+    df = cudf.DataFrame({"k": keys, "v": [0, 1]}).set_index("k")
+    df.loc[start + 2 * step] = 2
+    assert df.index.dtype == np.dtype(dtype)
+    assert_eq(df.index, pd.RangeIndex(start, start + 3 * step, step, name="k"))
+
+
 def test_set_index_range_notnull():
     df = cudf.DataFrame({"key": [1, 3, 5], "v": [4, 5, 6]}).set_index("key")
     assert_eq(df[df.index.notnull()], df)

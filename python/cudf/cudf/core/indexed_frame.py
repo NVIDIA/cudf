@@ -292,6 +292,14 @@ class _FrameIndexer:
                 step=idx.step,
                 name=idx.name,
             )
+            if idx._materialized_dtype is not None:
+                limits = np.iinfo(idx.dtype)
+                idx_copy._materialized_dtype = (
+                    idx.dtype
+                    if limits.min <= key_val <= limits.max
+                    else np.dtype(np.int64)
+                )
+                idx_copy._is_inferred = idx._is_inferred
         else:
             new_index_col = _append_new_row(idx._column, key_val)
             idx_copy = cudf.Index._from_column(new_index_col, name=idx.name)

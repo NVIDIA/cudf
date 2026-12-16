@@ -1839,6 +1839,11 @@ class Index(SingleColumnFrame):
         result = None
         if all(isinstance(obj, RangeIndex) for obj in objs):
             result = _concat_range_index(objs)
+            if result is not None and any(obj._is_inferred for obj in objs):
+                result._materialized_dtype = find_common_type(
+                    [obj.dtype for obj in objs]
+                )
+                result._is_inferred = True
         if result is None:
             columns = [o._column for o in objs]
             # Inferred ranges can be wider than the other integer keys.
@@ -2897,7 +2902,8 @@ class RangeIndex(Index):
 
         By default the dtype is 64 bit signed integer. This is configurable
         via `default_integer_bitwidth` as 32 bit in `cudf.options` when all
-        labels fit in 32 bits.
+        labels fit in 32 bits. Ranges inferred by `set_index` retain the
+        original signed integer dtype when materialized in cuDF.
         """
         if self._materialized_dtype is not None:
             return self._materialized_dtype
@@ -2918,7 +2924,10 @@ class RangeIndex(Index):
     @cached_property
     @_performance_tracking
     def values(self) -> cupy.ndarray:
-        return cupy.arange(self.start, self.stop, self.step)
+        # The step may be wider than the labels.
+        return cupy.arange(self.start, self.stop, self.step).astype(
+            self.dtype, copy=False
+        )
 
     @_performance_tracking
     def to_numpy(
@@ -2946,6 +2955,8 @@ class RangeIndex(Index):
         -------
         numpy.ndarray
         """
+        if dtype is None:
+            dtype = self.dtype
         return (
             self._to_numpy(dtype, na_value).copy()
             if copy
@@ -2968,13 +2979,8 @@ class RangeIndex(Index):
             # The cached column may predate a change in default_integer_bitwidth.
             index = self._as_int_index().astype(self.dtype, copy=False)
             return index.to_pandas(nullable=nullable, arrow_type=arrow_type)
-        return pd.RangeIndex(
-            start=self.start,
-            stop=self.stop,
-            step=self.step,
-            dtype=self.dtype,
-            name=self.name,
-        )
+        # Pandas uses int64 even for ranges inferred from narrower keys.
+        return pd.RangeIndex(self.start, self.stop, self.step, name=self.name)
 
     @_performance_tracking
     def to_arrow(self) -> pa.Array:

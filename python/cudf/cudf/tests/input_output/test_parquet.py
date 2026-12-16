@@ -599,19 +599,35 @@ def test_parquet_row_groups_inferred_range(tmp_path, low_memory, step):
     assert_eq(table.iloc[10_000:], result)
 
 
-def test_parquet_inferred_range_filters(tmp_path):
-    table = cudf.DataFrame({"k": [100, 102, 104], "x": [0, 1, 2]}).set_index(
-        "k"
-    )
+@pytest.mark.parametrize("operation", ["direct", "concat", "extend"])
+def test_parquet_inferred_range_filters(tmp_path, operation):
+    keys = np.array([100, 102, 104], dtype="int32")
+    table = cudf.DataFrame({"k": keys, "x": [0, 1, 2]}).set_index("k")
+    if operation == "concat":
+        table = cudf.concat([table.iloc[:2], table.iloc[2:]])
+    elif operation == "extend":
+        table = table.iloc[:2]
+        table.loc[104] = 2
+    assert table.index.dtype == keys.dtype
     path = tmp_path / "filtered.parquet"
     table.to_parquet(path)
     result = cudf.read_parquet(
         path, filters=[("x", ">", 0)], categorical_partitions=None
     )
-    assert_eq(table.iloc[1:], result)
+    expected = pd.DataFrame({"x": [1, 2]}, index=pd.Index(keys[1:], name="k"))
+    assert_eq(expected, result)
 
 
-def test_parquet_named_ranges_across_files(tmp_path):
+@pytest.mark.parametrize(
+    "kwargs, rows",
+    [
+        ({}, slice(None)),
+        ({"nrows": 3}, slice(3)),
+        ({"skip_rows": 1}, slice(1, None)),
+        ({"skip_rows": 1, "nrows": 2}, slice(1, 3)),
+    ],
+)
+def test_parquet_named_ranges_across_files(tmp_path, kwargs, rows):
     paths = []
     for start in (100, 200):
         path = tmp_path / f"{start}.parquet"
@@ -623,11 +639,24 @@ def test_parquet_named_ranges_across_files(tmp_path):
     expected = pd.DataFrame(
         {"x": [0, 1, 0, 1]}, index=pd.Index([100, 102, 200, 202], name="k")
     )
-    assert_eq(expected, cudf.read_parquet(paths))
+    assert_eq(expected.iloc[rows], cudf.read_parquet(paths, **kwargs))
+
+
+def test_parquet_bounded_read_stale_range(tmp_path):
+    frame = pd.DataFrame(
+        {"x": range(4)}, index=pd.RangeIndex(10, 14, name="k")
+    )
+    table = pa.Table.from_pandas(frame)
+    paths = [tmp_path / "a.parquet", tmp_path / "b.parquet"]
+    for i, path in enumerate(paths):
+        pq.write_table(table.slice(2 * i, 2), path)
+    expected = frame.iloc[:3].reset_index(drop=True)
+    assert_eq(expected, cudf.read_parquet(paths, nrows=3))
 
 
 @pytest.mark.parametrize("reverse", [True, False])
-def test_parquet_writer_inferred_range_dtype(reverse):
+@pytest.mark.parametrize("name, index", [("k", True), (None, None)])
+def test_parquet_writer_inferred_range_dtype(reverse, name, index):
     chunks = [
         pd.DataFrame({"k": np.array(keys, dtype="int32"), "x": [0, 1, 2]})
         for keys in ([100, 102, 104], [201, 202, 204])
@@ -635,10 +664,25 @@ def test_parquet_writer_inferred_range_dtype(reverse):
     if reverse:
         chunks.reverse()
     buffer = BytesIO()
-    with ParquetWriter(buffer, index=True) as writer:
+    with ParquetWriter(buffer, index=index) as writer:
         for chunk in chunks:
-            writer.write_table(cudf.from_pandas(chunk).set_index("k"))
-    assert_eq(pd.concat(chunks).set_index("k"), cudf.read_parquet(buffer))
+            table = cudf.from_pandas(chunk).set_index("k")
+            table.index.name = name
+            writer.write_table(table)
+    expected = pd.concat(chunks).set_index("k").rename_axis(name)
+    assert_eq(expected, cudf.read_parquet(buffer))
+
+
+@pytest.mark.parametrize("starts", [(0, 2**32), (2**32, 0)])
+def test_parquet_writer_range_width(starts):
+    buffer = BytesIO()
+    with cudf.option_context("default_integer_bitwidth", 32):
+        with ParquetWriter(buffer, index=True) as writer:
+            for start in starts:
+                idx = cudf.RangeIndex(start, start + 2)
+                writer.write_table(cudf.DataFrame({"x": [1, 2]}, index=idx))
+    expected = [value for start in starts for value in (start, start + 1)]
+    assert cudf.read_parquet(buffer).index.to_pandas().tolist() == expected
 
 
 @pytest.mark.parametrize("row_group_size", [1, 5])

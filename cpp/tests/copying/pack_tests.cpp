@@ -9,6 +9,7 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 
 #include <cudf/column/column_factories.hpp>
@@ -23,6 +24,7 @@
 
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <algorithm>
@@ -1645,7 +1647,7 @@ TEST_F(PackUnpackTest, EmptyBuffersPreserveStreamAndResource)
   CUDF_CUDA_TRY(cudaGetDevice(&device));
   cuda::stream stream{cuda::device_ref{device}};
   auto output_mr  = rmm::mr::statistics_resource_adaptor{cudf::get_current_device_resource_ref()};
-  auto output_ref = rmm::device_async_resource_ref{output_mr};
+  auto output_ref = cuda::mr::device_resource_ref{output_mr};
 
   auto const verify_buffer = [&](cudf::packed_columns const& packed) {
     EXPECT_EQ(packed.gpu_data->size(), 0);
@@ -1670,6 +1672,32 @@ TEST_F(PackUnpackTest, EmptyBuffersPreserveStreamAndResource)
       verify_buffer(partition.data);
     }
   }
+}
+
+TEST_F(PackUnpackTest, PackedSizeUsesTemporaryResource)
+{
+  auto harness = cudf::test::memory_resource_test_harness{};
+  auto stream  = cudf::test::get_default_stream();
+  auto setup   = cudf::memory_resources{harness.setup_mr(), harness.setup_mr()};
+  cudf::test::fixed_width_column_wrapper<int32_t> values{
+    {1, 2, 3, 4}, {true, false, true, true}, stream, setup};
+  cudf::test::strings_column_wrapper strings{
+    {"one", "two", "three", "four"}, {true, false, true, true}, stream, setup};
+  cudf::table_view input{{values, strings}};
+  auto const expected = cudf::pack(input, stream, setup).gpu_data->size();
+
+  std::size_t result{};
+  {
+    auto const scope = harness.fail_on_current_device_resource_use();
+    result           = cudf::packed_size(input, stream, harness.resources());
+    harness.synchronize(stream);
+  }
+
+  EXPECT_EQ(result, expected);
+  harness.expect_resource_usage(0,
+                                {cudf::test::output_allocation_expectation::EXACT,
+                                 cudf::test::temporary_allocation_expectation::SOME},
+                                stream);
 }
 
 TEST_F(PackUnpackTest, UnpackMetadataSpan)

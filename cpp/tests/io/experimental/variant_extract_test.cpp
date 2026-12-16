@@ -26,11 +26,13 @@
 #include <cstring>
 #include <format>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace avf = cudf::test::apache_variant_fixtures;
@@ -391,7 +393,9 @@ TEST_F(ExtractVariantFieldTest, ApacheObjectNested)
   check("$.observation.value.temperature", int8_t{123});
   check("$.species.name", "lava monster");
   check("$.species.population", int16_t{6789});
+  check("$.species.population", int64_t{6789});
   check("$.id", int8_t{1});
+  check("$.id", int32_t{1});
 }
 
 TEST_F(ExtractVariantFieldTest, ApacheObjectEmpty)
@@ -1858,6 +1862,45 @@ TYPED_TEST(CastVariantDecimalTest, WidthsAreInterchangeable)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*got, expected);
 }
 
+template <typename T>
+struct CastVariantIntegerTest : public cudf::test::BaseFixture {};
+using VariantIntegerTypes = cudf::test::Types<int8_t, int16_t, int32_t, int64_t>;
+TYPED_TEST_SUITE(CastVariantIntegerTest, VariantIntegerTypes);
+
+// Writers pick the narrowest width per value, so one column can mix all four, and every encoded
+// width decodes into whichever integer target was asked for while the value fits.
+TYPED_TEST(CastVariantIntegerTest, WidthsAreInterchangeable)
+{
+  using T            = TypeParam;
+  constexpr auto min = std::numeric_limits<T>::min();
+  constexpr auto max = std::numeric_limits<T>::max();
+  auto const stream  = cudf::test::get_default_stream();
+
+  std::vector<std::vector<uint8_t>> val_rows{
+    enc_int8(-5), enc_int16(-5), enc_int32(-5), enc_int64(-5), enc_int64(min), enc_int64(max)};
+  std::vector<T> expected_values{-5, -5, -5, -5, min, max};
+  std::vector<bool> expected_validity(val_rows.size(), true);
+  std::vector<uint8_t> expected_status(val_rows.size(), ST_SUCCESS);
+  if constexpr (!std::is_same_v<T, int64_t>) {
+    val_rows.insert(val_rows.end(), {enc_int64(int64_t{min} - 1), enc_int64(int64_t{max} + 1)});
+    expected_values.insert(expected_values.end(), {0, 0});
+    expected_validity.insert(expected_validity.end(), {false, false});
+    expected_status.insert(expected_status.end(), {ST_OVERFLOW, ST_OVERFLOW});
+  }
+  auto col = wrap_multi_row_variant(
+    std::vector<std::vector<uint8_t>>(val_rows.size(), build_metadata({})), val_rows);
+  auto const values = cudf::structs_column_view{col}.get_sliced_child(1, stream);
+
+  auto status = make_status_buffer(values.size());
+  auto got    = cudf::io::parquet::experimental::cast_variant(
+    values, cudf::data_type{cudf::type_to_id<T>()}, status->mutable_view(), stream, cmr());
+
+  cudf::test::fixed_width_column_wrapper<T> expected(
+    expected_values.begin(), expected_values.end(), expected_validity.begin());
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*got, expected);
+  expect_status_values(*status, expected_status);
+}
+
 TEST_F(CastVariantTest, Decimal16FullRange)
 {
   // Exercises the high half of a 16-byte payload, which every other decimal case here leaves
@@ -2115,9 +2158,8 @@ TEST_F(CastVariantTest, UnsupportedTypeThrows)
 TEST_F(CastVariantTest, CastSourceTargetMatrix)
 {
   // Exhaustively covers (source physical type) x (supported target) casts. Expected behaviour:
-  //   - integer targets: only a source whose physical type has the *exact* same width decodes;
-  //   every
-  //     other source (including narrower/wider ints and the decimals) yields null.
+  //   - integer targets: an integer source of any width decodes when its value fits the target;
+  //     every other source (including the decimals) yields null.
   //   - STRING target: short_string and long_string sources decode; every other source yields null.
   //   - decimal target: every decimal width decodes; every other source yields null.
   auto const stream = cudf::test::get_default_stream();
@@ -2147,16 +2189,19 @@ TEST_F(CastVariantTest, CastSourceTargetMatrix)
     return cudf::test::lists_column_wrapper<uint8_t>(b.begin(), b.end());
   };
 
-  // Integer targets: exactly one source label decodes to `match_value`; the rest are null.
-  auto check_int_target = [&]<typename T>(char const* match_label, T match_value) {
+  // Integer targets: each integer source decodes to its value when it fits; the rest are null.
+  std::map<std::string, int64_t> const int_source_values{
+    {"int8", 42}, {"int16", 1234}, {"int32", 123456}, {"int64", 1234567890123456789LL}};
+  auto check_int_target = [&]<typename T>() {
     auto const target = cudf::data_type{cudf::type_to_id<T>()};
     for (auto const& src : sources) {
-      SCOPED_TRACE(std::string{"int target "} + match_label + ", source " + src.label);
+      SCOPED_TRACE(std::format("int{} target, source {}", sizeof(T) * 8, src.label));
       auto values = values_of(src.bytes);
       auto got =
         cudf::io::parquet::experimental::cast_variant(values, target, std::nullopt, stream);
-      if (std::string_view{src.label} == match_label) {
-        cudf::test::fixed_width_column_wrapper<T> const expected{match_value};
+      auto const it = int_source_values.find(src.label);
+      if (it != int_source_values.end() && std::in_range<T>(it->second)) {
+        cudf::test::fixed_width_column_wrapper<T> const expected{static_cast<T>(it->second)};
         CUDF_TEST_EXPECT_COLUMNS_EQUAL(*got, expected);
       } else {
         ASSERT_EQ(got->size(), 1);
@@ -2164,10 +2209,10 @@ TEST_F(CastVariantTest, CastSourceTargetMatrix)
       }
     }
   };
-  check_int_target.template operator()<int8_t>("int8", int8_t{42});
-  check_int_target.template operator()<int16_t>("int16", int16_t{1234});
-  check_int_target.template operator()<int32_t>("int32", int32_t{123456});
-  check_int_target.template operator()<int64_t>("int64", int64_t{1234567890123456789LL});
+  check_int_target.template operator()<int8_t>();
+  check_int_target.template operator()<int16_t>();
+  check_int_target.template operator()<int32_t>();
+  check_int_target.template operator()<int64_t>();
 
   // STRING target: short_string and long_string decode; every other source is null.
   auto const string_type = cudf::data_type{cudf::type_id::STRING};
@@ -3045,7 +3090,7 @@ TEST_F(CastVariantStatusTest, TypeMismatchStatus)
 {
   // Type mismatch → type_mismatch status
   auto stream = cudf::test::get_default_stream();
-  auto values = make_value_col(enc_int8(5));  // INT8 cast to INT32 target → mismatch
+  auto values = make_value_col(enc_float64(5.0));  // FLOAT64 cast to INT32 target → mismatch
   auto status = make_status_buffer(cudf::column_view{values}.size());
   auto got    = cudf::io::parquet::experimental::cast_variant(
     values, cudf::data_type{cudf::type_id::INT32}, status->mutable_view(), stream, cmr());
@@ -3202,6 +3247,37 @@ TEST_F(CastVariantStatusTest, DecimalStatusTracking)
     *status, {ST_SUCCESS, ST_VNULL, ST_MISMATCH, ST_OVERFLOW, ST_MALFORMED, ST_MALFORMED});
   cudf::test::fixed_point_column_wrapper<int32_t> expected{
     {1234, 0, 0, 0, 0, 0}, {true, false, false, false, false, false}, expected_scale};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*got, expected);
+}
+
+TEST_F(CastVariantStatusTest, IntegerStatusTracking)
+{
+  // A narrowing decode, a variant null, a non-integer primitive, an overflow, and the malformed
+  // forms.
+  auto stream = cudf::test::get_default_stream();
+
+  auto truncated_payload = enc_int32(1234);
+  truncated_payload.pop_back();
+
+  std::vector<std::vector<uint8_t>> const val_rows{
+    enc_int64(-100),       // success (fits an int8)
+    enc_null(),            // variant_null
+    enc_decimal4(100, 0),  // type_mismatch (recognized non-integer primitive)
+    enc_int16(300),        // overflow (does not fit an int8)
+    {},                    // malformed (empty blob)
+    truncated_payload};    // malformed (payload shorter than the width implies)
+  auto col =
+    wrap_multi_row_variant(std::vector<std::vector<uint8_t>>(6, build_metadata({})), val_rows);
+  auto values = cudf::structs_column_view{col}.get_sliced_child(1, stream);
+
+  auto status = make_status_buffer(values.size());
+  auto got    = cudf::io::parquet::experimental::cast_variant(
+    values, cudf::data_type{cudf::type_id::INT8}, status->mutable_view(), stream, cmr());
+
+  expect_status_values(
+    *status, {ST_SUCCESS, ST_VNULL, ST_MISMATCH, ST_OVERFLOW, ST_MALFORMED, ST_MALFORMED});
+  cudf::test::fixed_width_column_wrapper<int8_t> expected{
+    {-100, 0, 0, 0, 0, 0}, {true, false, false, false, false, false}};
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*got, expected);
 }
 
@@ -3386,9 +3462,9 @@ TEST_F(ExtractVariantFieldsStatusTest, CastStatusReachesBatchedOutput)
   auto const stream = cudf::test::get_default_stream();
 
   // "y" as INT32 is a type mismatch where it resolves, so the cast's own status has to reach the
-  // batched output too
+  // batched output too. "x" holds INT32 values, which an INT64 target accepts.
   std::vector<std::string_view> const paths{"x", "y", "nope"};
-  std::vector<cudf::data_type> const types{cudf::data_type{cudf::type_id::INT32},
+  std::vector<cudf::data_type> const types{cudf::data_type{cudf::type_id::INT64},
                                            cudf::data_type{cudf::type_id::INT32},
                                            cudf::data_type{cudf::type_id::STRING}};
 

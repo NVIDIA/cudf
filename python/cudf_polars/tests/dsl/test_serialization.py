@@ -13,6 +13,7 @@ from cudf_polars.dsl.expressions.boolean import BooleanFunction
 from cudf_polars.dsl.expressions.datetime import TemporalFunction
 from cudf_polars.dsl.expressions.string import StringFunction
 from cudf_polars.dsl.expressions.struct import StructFunction
+from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 
 
 @pytest.fixture(
@@ -39,25 +40,17 @@ def test_function_name_invalid(function):
 def test_from_polars_all_names(function):
     # Test that all valid names of polars expressions are correctly converted
     polars_function = getattr(polars._expr_nodes, function.__name__)
-    polars_names = [name for name in dir(polars_function) if not name.startswith("_")]
+    polars_names = {name for name in dir(polars_function) if not name.startswith("_")}
     # Check names advertised by polars are the same as we advertise
-    polars_names_set = set(polars_names)
-    cudf_polars_names_set = set(function.Name.__members__)
+    expected_names = set(function.Name.__members__)
     if function == StructFunction:
-        cudf_polars_names_set = cudf_polars_names_set - {
-            "FieldByIndex",
-            "MultipleFields",
-        }
-    assert polars_names_set == cudf_polars_names_set
-    names = function.Name
-    if function == StructFunction:
-        names = set(names) - {
-            StructFunction.Name.FieldByIndex,
-            StructFunction.Name.MultipleFields,
-        }
-    for name in names:
-        attr = getattr(polars_function, name.name)
-        assert function.Name.from_polars(attr) == name
+        expected_names -= {"FieldByIndex", "MultipleFields"}
+    if POLARS_VERSION_LT_22:
+        expected_names -= {"DateDiff", "FormatWithSpecs", "FromCodePoint"}
+    assert polars_names == expected_names
+    for name in polars_names:
+        attr = getattr(polars_function, name)
+        assert function.Name.from_polars(attr) is function.Name[name]
 
 
 def test_from_polars_invalid_attribute(function):

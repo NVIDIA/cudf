@@ -27,6 +27,8 @@
 
 #include <memory>
 #include <optional>
+#include <span>
+#include <unordered_set>
 #include <vector>
 
 namespace cudf::io::parquet::detail {
@@ -211,6 +213,48 @@ class reader_impl {
    */
   void assemble_dict_transcoded_columns(std::vector<std::unique_ptr<column>>& out_columns,
                                         cudf::memory_resources mr);
+
+  /**
+   * @brief Whether any output column should be output as DICTIONARY32.
+   */
+  [[nodiscard]] bool has_output_dict_columns() const
+  {
+    return not _output_dict_column_indices.empty();
+  }
+
+  /**
+   * @brief Sets which output buffers should be output as DICTIONARY32 columns.
+   */
+  void initialize_output_dict_column_indices(parquet_reader_options const& options);
+
+  /**
+   * @brief Resolves DICTIONARY32 column names to indices of the given output buffers.
+   */
+  [[nodiscard]] std::unordered_set<std::size_t> resolve_output_dict_column_indices(
+    std::span<std::string const> column_names,
+    std::span<cudf::io::detail::inline_column_buffer const> output_buffers,
+    bool ignore_missing_columns) const;
+
+  /**
+   * @brief Gathers the rows of a table that the mask retains.
+   *
+   * Selected STRING columns are gathered on the temporary resource since they are encoded as
+   * DICTIONARY32 afterwards. Other columns are gathered on the output resource.
+   */
+  [[nodiscard]] std::vector<std::unique_ptr<column>> filter_output_columns(
+    table_view input,
+    column_view mask,
+    std::size_t num_prepended_columns,
+    cuda::stream_ref stream,
+    cudf::memory_resources mr) const;
+
+  /**
+   * @brief Encodes the selected flat STRING columns of a table as DICTIONARY32 columns.
+   */
+  [[nodiscard]] std::unique_ptr<table> encode_output_dict_columns(std::unique_ptr<table> tbl,
+                                                                  std::size_t num_prepended_columns,
+                                                                  cuda::stream_ref stream,
+                                                                  cudf::memory_resources mr) const;
 
   /**
    * @brief Copies over the relevant page mask information for the subpass
@@ -539,6 +583,8 @@ class reader_impl {
   struct {
     // timestamp_type
     data_type timestamp_type;
+    // Policy for timestamps that overflow the output timestamp type
+    cudf::io::overflow_policy ts_overflow_policy;
     // decimal_width
     type_id decimal_width;
     // Use specified row selection
@@ -557,8 +603,6 @@ class reader_impl {
     bool prepend_source_index_column = false;
     // Whether to prepend the file-local row index column to the output
     bool prepend_row_index_column = false;
-    // Whether to try outputting DICTIONARY32 columns for fully dict-encoded string columns
-    bool output_dict_columns = false;
   } _options;
 
   // Converts the input filter to AST output filter.
@@ -625,11 +669,12 @@ class reader_impl {
   // Parquet-dict → DICTIONARY32 transcode.
   std::vector<bool> _dict_transcode_eligible;
 
-  // LIBCUDF_PARQUET_NZ_MAP selector is fixed for the reader lifetime so
-  // every pass and output chunk agrees on which nz map consumer kinds may
-  // be selected. Read here rather than in a constructor body because
-  // `hybrid_scan_reader_impl` reaches this class through the default constructor.
-  bool _nz_map_enabled{cudf::detail::get_bool_env_or("LIBCUDF_PARQUET_NZ_MAP", false)};
+  // Indices of the output buffers to be output as DICTIONARY32 columns.
+  std::unordered_set<std::size_t> _output_dict_column_indices;
+
+  // LIBCUDF_PARQUET_NZ_MAP=0 turns off the nz map. Read here rather than in a constructor body
+  // because `hybrid_scan_reader_impl` reaches this class through the default constructor.
+  bool _nz_map_enabled{cudf::detail::get_bool_env_or("LIBCUDF_PARQUET_NZ_MAP", true)};
 };
 
 }  // namespace cudf::io::parquet::detail

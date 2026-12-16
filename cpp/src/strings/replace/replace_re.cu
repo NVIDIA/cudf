@@ -12,7 +12,7 @@
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/offsets_iterator_factory.cuh>
-#include <cudf/detail/utilities/batched_memcpy.hpp>
+#include <cudf/strings/detail/gather.cuh>
 #include <cudf/strings/detail/replace.hpp>
 #include <cudf/strings/detail/utilities.cuh>
 #include <cudf/strings/replace_re.hpp>
@@ -22,7 +22,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/buffer>
-#include <cuda/iterator>
 #include <cuda/stream>
 
 namespace cudf {
@@ -105,7 +104,7 @@ struct replace_regex_fn {
  *
  * The regex is run once over every row to compute the output sizes. This pass also records
  * which rows have at least one match. Rows without a match are copied unchanged from the input
- * with a batched memcpy. Only the matched rows run the regex again to write their output.
+ * by a separate copy kernel. Only the matched rows run the regex again to write their output.
  * The write pass is still launched over all rows (rather than a compacted list of the matched
  * rows) so each warp processes neighboring rows; rows without a match return immediately.
  *
@@ -138,34 +137,11 @@ std::pair<std::unique_ptr<column>, cuda::device_buffer<char>> make_replace_child
     cudf::detail::offsetalator_factory::make_input_iterator(offsets->view());
 
   // copy the rows without a match directly from the input
-  auto const d_in_offsets =
-    cudf::detail::offsetalator_factory::make_input_iterator(input.offsets(), input.offset());
-  auto const d_in_chars = input.chars_begin(stream);
-  auto const d_matched  = matched.data();
-  auto const d_out      = chars.data();
-  auto const src_itr =
-    cuda::transform_iterator(cuda::counting_iterator<size_type>{0},
-                             cuda::proclaim_return_type<char const*>(
-                               [d_in_chars, d_in_offsets] __device__(size_type idx) -> char const* {
-                                 return d_in_chars + d_in_offsets[idx];
-                               }));
-  auto const dst_itr = cuda::transform_iterator(
-    cuda::counting_iterator<size_type>{0},
-    cuda::proclaim_return_type<char*>([d_out, d_out_offsets] __device__(size_type idx) -> char* {
-      return d_out + d_out_offsets[idx];
-    }));
-  auto const size_itr = cuda::transform_iterator(
-    cuda::counting_iterator<size_type>{0},
-    cuda::proclaim_return_type<std::size_t>([d_matched, d_out_offsets] __device__(
-                                              size_type idx) -> std::size_t {
-      return d_matched[idx] ? 0
-                            : static_cast<std::size_t>(d_out_offsets[idx + 1] - d_out_offsets[idx]);
-    }));
-  cudf::detail::batched_memcpy_async(
-    src_itr, dst_itr, size_itr, strings_count, stream, mr.as_temporary());
+  copy_unchanged_rows(
+    input, matched.data(), chars.data(), d_out_offsets, char_bytes / strings_count, stream);
 
   // run the regex again on only the matched rows to write their output
-  fn.d_chars   = d_out;
+  fn.d_chars   = chars.data();
   fn.d_offsets = d_out_offsets;
   launch_for_each_kernel(fn, d_prog, strings_count, stream, mr);
   return std::make_pair(std::move(offsets), std::move(chars));

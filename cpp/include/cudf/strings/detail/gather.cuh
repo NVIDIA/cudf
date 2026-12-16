@@ -30,7 +30,9 @@
 #include <thrust/binary_search.h>
 #include <thrust/execution_policy.h>
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <memory>
 
@@ -105,6 +107,95 @@ __forceinline__ __device__ void copy_string_warp(char const* in_start,
     }
     auto const ichar = out_end_aligned + warp_lane;
     if (ichar < out_end) { out_chars[ichar] = in_start[ichar - out_start]; }
+  }
+}
+
+/**
+ * @brief Copies each unchanged row from the input to the output
+ *
+ * Each row is copied by a group of `threads_per_row` consecutive threads.
+ * Rows where `d_changed[idx]` is true are skipped: the caller writes those separately.
+ * Null rows should have an output size of 0 and so copy nothing.
+ *
+ * @tparam threads_per_row Number of threads copying one row: a power of 2 no larger than a warp
+ */
+template <int threads_per_row>
+CUDF_KERNEL void copy_unchanged_rows_kernel(char const* d_in_chars,
+                                            cudf::detail::input_offsetalator d_in_offsets,
+                                            bool const* d_changed,
+                                            char* d_out_chars,
+                                            cudf::detail::input_offsetalator d_out_offsets,
+                                            size_type num_rows)
+{
+  auto const tid = cudf::detail::grid_1d::global_thread_id();
+  auto const idx = static_cast<size_type>(tid / threads_per_row);
+  if (idx >= num_rows || d_changed[idx]) { return; }
+  auto const lane      = static_cast<int64_t>(tid % threads_per_row);
+  auto const d_src     = d_in_chars + d_in_offsets[idx];
+  auto const out_start = d_out_offsets[idx];
+  auto const out_end   = d_out_offsets[idx + 1];
+  if constexpr (threads_per_row == cudf::detail::warp_size) {
+    // a full warp per row: use the vectorized warp copy
+    auto const alignment_offset = cuda::std::bit_cast<std::uintptr_t>(d_out_chars) % sizeof(uint4);
+    copy_string_warp(d_src, d_out_chars, out_start, out_end, alignment_offset, lane);
+  } else {
+    // the threads of a row copy consecutive bytes so their accesses are coalesced
+    auto const d_dst = d_out_chars + out_start;
+    auto const size  = out_end - out_start;
+    for (auto i = lane; i < size; i += threads_per_row) {
+      d_dst[i] = d_src[i];
+    }
+  }
+}
+
+/**
+ * @brief Copies the unchanged rows from the input to the output
+ *
+ * This is for functions (e.g. replace) whose output row is the input row when nothing in
+ * it changes. A sizing pass records which rows change, this copies the others, and the write
+ * pass can then return immediately for the unchanged rows.
+ *
+ * The number of threads per row is chosen from the average row size so that each thread
+ * copies about 8 bytes of an average row. Rows averaging 256 bytes or more are each copied
+ * by a full warp using `copy_string_warp`.
+ *
+ * @param input Input strings column
+ * @param d_changed Per row: true if the row is written by the caller and so is not copied
+ * @param d_out_chars Output chars buffer
+ * @param d_out_offsets Output offsets
+ * @param avg_bytes Average number of bytes per output row
+ * @param stream CUDA stream used for the kernel launch
+ */
+inline void copy_unchanged_rows(strings_column_view const& input,
+                                bool const* d_changed,
+                                char* d_out_chars,
+                                cudf::detail::input_offsetalator d_out_offsets,
+                                int64_t avg_bytes,
+                                cuda::stream_ref stream)
+{
+  auto const num_rows        = input.size();
+  auto const threads_per_row = static_cast<int>(
+    std::min(cuda::std::bit_ceil(static_cast<uint64_t>(std::max(avg_bytes / 8, int64_t{1}))),
+             static_cast<uint64_t>(cudf::detail::warp_size)));
+
+  auto const d_in_chars = input.chars_begin(stream);
+  auto const d_in_offsets =
+    cudf::detail::offsetalator_factory::make_input_iterator(input.offsets(), input.offset());
+
+  auto const launch = [&](auto kernel) {
+    auto constexpr block_size = 256;
+    auto const grid =
+      cudf::detail::grid_1d{static_cast<thread_index_type>(num_rows) * threads_per_row, block_size};
+    kernel<<<grid.num_blocks, block_size, 0, stream.get()>>>(
+      d_in_chars, d_in_offsets, d_changed, d_out_chars, d_out_offsets, num_rows);
+  };
+  switch (threads_per_row) {
+    case 1: launch(copy_unchanged_rows_kernel<1>); break;
+    case 2: launch(copy_unchanged_rows_kernel<2>); break;
+    case 4: launch(copy_unchanged_rows_kernel<4>); break;
+    case 8: launch(copy_unchanged_rows_kernel<8>); break;
+    case 16: launch(copy_unchanged_rows_kernel<16>); break;
+    default: launch(copy_unchanged_rows_kernel<32>); break;
   }
 }
 

@@ -1479,12 +1479,14 @@ class Frame(BinaryOperand, Scannable, Serializable):
 
         Returns
         -------
-        1-D cupy array of insertion points
+        int, numpy.integer or cupy.ndarray
+            A scalar insertion point for a scalar input, or a one-dimensional
+            array of insertion points for an array-like input.
 
         Examples
         --------
         >>> s = cudf.Series([1, 2, 3])
-        >>> s.searchsorted(4)
+        >>> print(s.searchsorted(4))
         3
         >>> s.searchsorted([0, 4])
         array([0, 3])
@@ -1497,7 +1499,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
         locations may be returned:
 
         >>> s = cudf.Series([2, 1, 3])
-        >>> s.searchsorted(1)
+        >>> print(s.searchsorted(1))
         0
 
         >>> df = cudf.DataFrame({'a': [1, 3, 5, 7], 'b': [10, 12, 14, 16]})

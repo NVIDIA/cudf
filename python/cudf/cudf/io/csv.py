@@ -422,6 +422,9 @@ def to_csv(
     if quoting is None:
         quoting = csv.QUOTE_MINIMAL
 
+    if chunksize is not None and chunksize <= 0:
+        raise ValueError("chunksize must be positive")
+
     if not isinstance(sep, str):
         raise TypeError(f'"sep" must be string, not {type(sep).__name__}')
     elif len(sep) != 1:
@@ -526,9 +529,18 @@ def to_csv(
     # categories dtype to write the actual data to csv. Remove this
     # workaround once following issue is fixed:
     # https://github.com/NVIDIA/cudf/issues/6661
-    if any(
-        isinstance(dtype, CategoricalDtype) for _, dtype in df._dtypes
-    ) or isinstance(df.index, CategoricalIndex):
+    categorical_levels = (
+        index
+        and isinstance(df.index, MultiIndex)
+        and any(
+            isinstance(col, CategoricalColumn) for col in df.index._columns
+        )
+    )
+    if (
+        any(isinstance(dtype, CategoricalDtype) for _, dtype in df._dtypes)
+        or isinstance(df.index, CategoricalIndex)
+        or categorical_levels
+    ):
         df = df.copy(deep=False)
         for col_name, col in df._column_labels_and_values:
             if isinstance(col.dtype, CategoricalDtype):
@@ -540,6 +552,15 @@ def to_csv(
                     df.index._column, na_rep if index else ""
                 ),
                 name=df.index.name,
+            )
+        elif categorical_levels:
+            df.index = df.index._from_columns_like_self(
+                [
+                    _csv_categorical_values(col, na_rep)
+                    if isinstance(col, CategoricalColumn)
+                    else col
+                    for col in df.index._columns
+                ]
             )
 
     rows_per_chunk = chunksize if chunksize else len(df)
@@ -572,6 +593,8 @@ def to_csv(
             and isinstance(sink, str)
         )
         if remote_file or local_chunked_file:
+            if format_datetimes and rows_per_chunk < len(df):
+                _validate_csv_timezone_bounds(df, index, rows_per_chunk)
             # Building writer options can also fail. Validate them before
             # opening the destination, without serializing the first chunk.
             write_chunk(
@@ -621,6 +644,24 @@ def _csv_categorical_values(col, na_rep):
         if not pd.isna(replacement):
             values = values.fillna(replacement)
     return values
+
+
+def _validate_csv_timezone_bounds(table, index, rows_per_chunk):
+    """Check later chunks before opening a path that could be overwritten."""
+    columns = [*(table.index._columns if index else ()), *table._columns]
+    bounds = np.iinfo(np.int64)
+    for col in columns:
+        if not isinstance(col, DatetimeTZColumn) or not col.valid_count:
+            continue
+        # A UTC offset is less than a day. Only timestamps near the storage
+        # limits can overflow, so ordinary dates need just one reduction.
+        day = int(np.timedelta64(1, "D") / np.timedelta64(1, col.time_unit))
+        lo, hi = col._utc_time.astype(np.dtype("int64")).minmax()
+        if lo > bounds.min + day and hi < bounds.max - day:
+            continue
+        for start in range(rows_per_chunk, len(col), rows_per_chunk):
+            chunk = col.slice(start, min(start + rows_per_chunk, len(col)))
+            chunk._local_time_from_offsets(chunk._utc_offsets())
 
 
 def _validate_unquoted_datetimes(

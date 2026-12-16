@@ -209,7 +209,7 @@ void write_compressed_to_sink(data_sink* out_sink,
  */
 struct escape_strings_fn {
   column_device_view const d_column;
-  string_view const d_delimiter;  // check for column delimiter
+  string_view const d_delimiters;  // column delimiter followed by custom line terminators
   size_type* d_sizes{};
   char* d_chars{};
   cudf::detail::input_offsetalator d_offsets;
@@ -234,11 +234,10 @@ struct escape_strings_fn {
 
     auto const d_str = d_column.element<string_view>(idx);
 
-    // if quote, new-line or a column delimiter appear in the string
-    // the entire string must be double-quoted.
     bool const quote_row = thrust::any_of(
-      thrust::seq, d_str.begin(), d_str.end(), [d_delimiter = d_delimiter](auto chr) {
-        return chr == quote || chr == new_line || chr == d_delimiter[0];
+      thrust::seq, d_str.begin(), d_str.end(), [delimiters = d_delimiters](auto chr) {
+        return chr == quote || chr == new_line || chr == delimiters[0] ||
+               (delimiters.size_bytes() > 1 && delimiters.find(chr) != string_view::npos);
       });
 
     char* d_buffer  = d_chars ? d_chars + d_offsets[idx] : nullptr;
@@ -291,12 +290,13 @@ struct column_to_strings_fn {
       return std::make_unique<column>(column_v, stream_, mr_);
     }
 
-    // handle special characters: {delimiter, '\n', "} in row:
-    string_scalar delimiter{
-      std::string{options_.get_inter_column_delimiter()}, true, stream_, mr_.as_temporary()};
+    std::string delimiters{options_.get_inter_column_delimiter()};
+    auto const& terminator = options_.get_line_terminator();
+    if (terminator != "\n") { delimiters += terminator; }
+    string_scalar separators{delimiters, true, stream_, mr_.as_temporary()};
 
     auto d_column = column_device_view::create(column_v, stream_, mr_.as_temporary());
-    escape_strings_fn fn{*d_column, delimiter.value(stream_)};
+    escape_strings_fn fn{*d_column, separators.value(stream_)};
     auto [offsets_column, chars] =
       cudf::strings::detail::make_strings_children(fn, column_v.size(), stream_, mr_);
 

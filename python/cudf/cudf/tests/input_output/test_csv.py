@@ -1846,28 +1846,102 @@ def test_csv_writer_timezone_out_of_bounds(ticks, tz, arrow):
             frame.to_csv(index=False)
 
 
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("arrow", [False, True])
+def test_csv_datetime_chunk_failure_preserves_destination(
+    tmp_path, remote, arrow
+):
+    import fsspec
+
+    fs = fsspec.filesystem("memory" if remote else "file")
+    path = str(tmp_path / "timestamps.csv")
+    fs.pipe(path, b"original")
+    tz = "Asia/Kathmandu"
+    dtype = (
+        pd.ArrowDtype(pa.timestamp("ns", tz))
+        if arrow
+        else pd.DatetimeTZDtype("ns", tz)
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame(
+            {"when": cudf.Series([0, 2**63 - 1], dtype="int64").astype(dtype)}
+        )
+        with pytest.raises(pd.errors.OutOfBoundsDatetime):
+            frame.to_csv(
+                f"memory://{path}" if remote else path,
+                index=False,
+                chunksize=1,
+            )
+    assert fs.cat(path) == b"original"
+
+
 @pytest.mark.skipif(
     not os.path.isdir("/proc/self/fd"), reason="requires procfs"
 )
 def test_csv_datetime_chunk_failure_closes_local_file(tmp_path):
+    import pylibcudf as plc
+
     path = tmp_path / "timestamps.csv"
-    with cudf.option_context("mode.pandas_compatible", True):
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        patch.object(
+            plc.io.csv,
+            "write_csv",
+            side_effect=[None, OSError("second chunk")],
+        ),
+        pytest.raises(OSError, match="second chunk") as retained,
+    ):
         frame = cudf.DataFrame(
-            {
-                "when": cudf.Series([0, 2**63 - 1], dtype="int64").astype(
-                    pd.DatetimeTZDtype("ns", "Asia/Kathmandu")
-                )
-            }
+            {"when": pd.to_datetime(["2025-01-01", "2025-01-02"])}
         )
-        with pytest.raises(pd.errors.OutOfBoundsDatetime) as retained:
-            frame.to_csv(path, index=False, chunksize=1)
+        frame.to_csv(path, index=False, chunksize=1)
 
     assert retained.value.__traceback__ is not None
-    assert path.read_bytes().startswith(b"when\n1970-01-01")
     assert not any(
         os.path.realpath(f"/proc/self/fd/{fd}") == str(path)
         for fd in os.listdir("/proc/self/fd")
     )
+
+
+@pytest.mark.parametrize("chunksize", [-8, 0, 1])
+def test_csv_datetime_chunk_size_before_open(tmp_path, chunksize):
+    import fsspec
+
+    fs = fsspec.filesystem("memory")
+    path = str(tmp_path / "timestamps.csv")
+    fs.pipe(path, b"original")
+    frame = pd.DataFrame({"t": [pd.Timestamp("2025-01-01")]})
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame)
+        if chunksize <= 0:
+            with pytest.raises(ValueError, match="chunksize"):
+                actual.to_csv(f"memory://{path}", chunksize=chunksize)
+            assert fs.cat(path) == b"original"
+        else:
+            actual.to_csv(f"memory://{path}", chunksize=chunksize)
+            assert fs.cat(path) == frame.to_csv().encode()
+
+
+@pytest.mark.parametrize("chunksize", [1, None])
+def test_csv_categorical_datetime_multiindex(chunksize):
+    times = pd.Categorical(pd.to_datetime(["2025-01-01", None, "2025-01-03"]))
+    frame = pd.DataFrame({"k": [3, 2, 1], "t": times, "v": range(3)})
+    frame = frame.set_index(["k", "t"])
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame).to_csv(
+            chunksize=chunksize, na_rep="NaT"
+        )
+    assert actual == frame.to_csv(chunksize=chunksize, na_rep="NaT")
+
+
+@pytest.mark.parametrize("terminator", [":", ":|", "|"])
+def test_csv_timestamp_terminator_minimal(terminator):
+    frame = pd.DataFrame({"t": [pd.Timestamp("2025-01-01 12:30:00")]})
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame).to_csv(
+            index=False, lineterminator=terminator
+        )
+    assert actual == frame.to_csv(index=False, lineterminator=terminator)
 
 
 @pytest.mark.parametrize("as_index", [False, True])
@@ -2018,21 +2092,17 @@ def test_csv_writer_terminator_sep(lineterminator, sep, cudf_mixed_dataframe):
 @pytest.mark.parametrize(
     "lineterminator", ["\r\n", "ABC", "\t\t", np.str_("\r\n")]
 )
-def test_csv_writer_multichar_terminator(lineterminator, cudf_mixed_dataframe):
-    df = cudf_mixed_dataframe
-
-    default_terminator_csv = StringIO()
-    df.to_csv(default_terminator_csv)
-
-    # Need to check manually since readers don't support
-    # multicharacter line terminators
-    expected = default_terminator_csv.getvalue().replace("\n", lineterminator)
-
-    buffer = StringIO()
-    df.to_csv(buffer, lineterminator=lineterminator)
-    got = buffer.getvalue()
-
-    assert_eq(expected, got)
+def test_csv_writer_multichar_terminator(
+    lineterminator, cudf_mixed_dataframe, pd_mixed_dataframe
+):
+    result = cudf_mixed_dataframe.to_csv(lineterminator=lineterminator)
+    # The record terminator can require quoting a value even when the
+    # default newline would not. Check the records against pandas directly.
+    header = cudf_mixed_dataframe.head(0).to_csv(lineterminator=lineterminator)
+    records = pd_mixed_dataframe.to_csv(
+        lineterminator=lineterminator, header=False
+    )
+    assert result == header + records
 
 
 @pytest.mark.parametrize(

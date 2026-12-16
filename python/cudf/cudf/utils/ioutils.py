@@ -1358,7 +1358,7 @@ lineterminator : str, optional
     The newline character or character sequence to use in the output file.
     Defaults to :data:`os.linesep`.
 chunksize : int or None, default None
-    Rows to write at a time
+    Positive number of rows to write at a time.
 storage_options : dict, optional, default None
     Extra options that make sense for a particular storage connection,
     e.g. host, port, username, password, etc. For HTTP(S) URLs the key-value
@@ -1409,33 +1409,6 @@ df : DataFrame
 doc_dataframe_to_csv = docfmt_partial(
     docstring=_docstring_to_csv.format(df_param="", example=_to_csv_example)
 )
-
-_docstring_kafka_datasource = """
-Configuration object for a Kafka Datasource
-
-Parameters
-----------
-kafka_configs : dict, key/value pairs of librdkafka configuration values.
-    The complete list of valid configurations can be found at
-    https://github.com/edenhill/librdkafka/blob/master/CONFIGURATION.md
-topic : string, case sensitive name of the Kafka topic that contains the
-    source data.
-partition : int,
-    Zero-based identifier of the Kafka partition that the underlying consumer
-    should consume messages from. Valid values are 0 - (N-1)
-start_offset : int, Kafka Topic/Partition offset that consumption
-    should begin at. Inclusive.
-end_offset : int, Kafka Topic/Partition offset that consumption
-    should end at. Inclusive.
-batch_timeout : int, default 10000
-    Maximum number of milliseconds that will be spent trying to
-    consume messages between the specified 'start_offset' and 'end_offset'.
-delimiter : string, default None, optional delimiter to insert into the
-    output between kafka messages, Ex: "\n"
-
-"""
-doc_kafka_datasource = docfmt_partial(docstring=_docstring_kafka_datasource)
-
 
 _docstring_text_datasource = """
 Configuration object for a text Datasource

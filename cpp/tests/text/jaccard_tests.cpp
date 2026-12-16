@@ -200,9 +200,9 @@ TEST_F(JaccardTest, LongRowsMismatched)
 {
   // long rows paired with empty or short rows in the other column
   std::vector<std::string> h_input1{
-    make_long_row(40000, 1), "", make_long_row(30000, 2), "short", make_long_row(50000, 3)};
+    make_long_row(70000, 1), "", make_long_row(30000, 2), "short", make_long_row(50000, 3)};
   std::vector<std::string> h_input2{
-    "", make_long_row(40000, 1), "short", make_long_row(30000, 2), make_long_row(50000, 4)};
+    "", make_long_row(70000, 1), "short", make_long_row(30000, 2), make_long_row(50000, 4)};
   auto input1 = cudf::test::strings_column_wrapper(h_input1.begin(), h_input1.end());
   auto input2 = cudf::test::strings_column_wrapper(h_input2.begin(), h_input2.end());
   test_rows(
@@ -217,9 +217,9 @@ TEST_F(JaccardTest, LongRowsMismatched)
 TEST_F(JaccardTest, LongRowsSliced)
 {
   std::vector<std::string> h_input1{
-    "abcdefg", make_long_row(40000, 1), "hijklmn", make_long_row(30000, 2), "opqrstu"};
+    "abcdefg", make_long_row(70000, 1), "hijklmn", make_long_row(30000, 2), "opqrstu"};
   std::vector<std::string> h_input2{
-    "abcdxyz", make_long_row(40000, 5), "hijkxyz", make_long_row(30000, 2), "opqrxyz"};
+    "abcdxyz", make_long_row(70000, 5), "hijkxyz", make_long_row(30000, 2), "opqrxyz"};
   auto input1  = cudf::test::strings_column_wrapper(h_input1.begin(), h_input1.end());
   auto input2  = cudf::test::strings_column_wrapper(h_input2.begin(), h_input2.end());
   auto sliced1 = cudf::slice(input1, {1, 4}).front();

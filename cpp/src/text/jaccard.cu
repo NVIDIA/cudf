@@ -762,9 +762,9 @@ CUDF_KERNEL void partition_values_kernel(cuda::std::span<hash_value_type const> 
  * Each block processes a single (row, partition) work item using 2 shared-memory sets.
  * The counts are accumulated atomically into the output for each row.
  *
- * A partition with more values than `max_bucket_size` is processed in multiple passes
- * using sub-partitions of its hash range. In the unlikely event a sub-partition still
- * overflows a set, the partition is processed again using more sub-partitions.
+ * A partition that may have more unique values than `max_bucket_size` is processed in
+ * multiple passes using sub-partitions of its hash range. In the unlikely event a sub-partition
+ * still overflows a set, the partition is processed again using more sub-partitions.
  *
  * @param d_hashes1 Hash values for the first column
  * @param d_offsets1 Offsets to each row's values in d_hashes1
@@ -825,7 +825,14 @@ CUDF_KERNEL void count_partitions_kernel(cuda::std::span<hash_value_type const> 
 
   // Rows with more than `max_partitions * block_set_capacity` values have larger buckets.
   // These are processed in passes over sub-partitions sized to keep the sets from filling up.
-  auto const bucket_size = static_cast<int64_t>(cuda::std::max(hashes1.size(), hashes2.size()));
+  // The hash values spread evenly over the partitions so a bucket has at most about
+  // row-size/partitions unique values. A larger bucket holds duplicates which need no
+  // extra set slots, so the bucket size alone could select many unneeded passes.
+  auto const row_size =
+    cuda::std::max(d_offsets1[row + 1] - d_offsets1[row], d_offsets2[row + 1] - d_offsets2[row]);
+  auto const bucket_size =
+    cuda::std::min(static_cast<int64_t>(cuda::std::max(hashes1.size(), hashes2.size())),
+                   cudf::detail::div_rounding_up_safe(row_size, static_cast<int64_t>(partitions)));
   uint64_t sub_partitions =
     cuda::std::max(int64_t{1}, cudf::detail::div_rounding_up_safe(bucket_size, max_bucket_size));
   cudf::size_type count1     = 0;

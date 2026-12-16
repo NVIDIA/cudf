@@ -48,6 +48,8 @@ async def concatenate_actor(
     ch_in: Channel[TableChunk],
     *,
     collective_id: int,
+    target_partition_size: int,
+    repartition_events: set[IR],
 ) -> None:
     """
     Concatenation actor.
@@ -72,6 +74,11 @@ async def concatenate_actor(
         The input Channel[TableChunk].
     collective_id
         Pre-allocated collective ID for this operation.
+    target_partition_size
+        Byte threshold for recording a repartition event.
+    repartition_events
+        Record ``ir`` before emitting output if gathering or concatenating its
+        input produced a chunk larger than ``target_partition_size``.
     """
     async with shutdown_on_error(
         context,
@@ -124,6 +131,7 @@ async def concatenate_actor(
                     TableChunk.from_message(msg, br=context.br()) for msg in buffered
                 ]
 
+        repartitioned = need_global_repartition or len(chunks) > 1
         if chunks:
             if len(chunks) == 1:
                 (merged_chunk,) = chunks
@@ -135,6 +143,8 @@ async def concatenate_actor(
                     ir_context,
                     site=ReservationSite.CONCATENATE_INPUTS,
                 )
+            if repartitioned and merged_chunk.data_alloc_size() > target_partition_size:
+                repartition_events.add(ir)
             del chunks
             await send_chunk(
                 context,
@@ -188,6 +198,10 @@ def _(
             channels[ir].reserve_input_slot(),
             channels[ir.children[0]].reserve_output_slot(),
             collective_id=collective_id,
+            target_partition_size=rec.state[
+                "config_options"
+            ].executor.target_partition_size,
+            repartition_events=rec.state["repartition_events"],
         )
     ]
     return nodes, channels

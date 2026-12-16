@@ -850,11 +850,22 @@ class _CallbackConsumer:
         self.context = context
         self.input_ir = input_ir
         self.stopped = False
+        self.error: Exception | None = None
         self.pending: list[pl.DataFrame] = []
         self.pending_rows = 0
 
     async def consume(self, chunk: TableChunk) -> None:
         """Convert a table chunk and invoke the callback on complete batches."""
+        try:
+            await self._consume(chunk)
+        except Exception as exc:
+            # Drain communication before reporting a local processing failure.
+            self.error = exc
+            self.stopped = True
+            self.pending.clear()
+            self.pending_rows = 0
+
+    async def _consume(self, chunk: TableChunk) -> None:
         if self.stopped:
             raise RuntimeError("Cannot consume data after the callback requested stop")
         chunk, _ = await make_table_chunks_available_or_wait(
@@ -893,6 +904,8 @@ class _CallbackConsumer:
 
     async def finish(self) -> None:
         """Invoke the callback on a final partial batch."""
+        if self.error is not None:
+            raise self.error
         if not self.stopped and self.pending_rows:
             batch = (
                 self.pending[0]
@@ -912,6 +925,8 @@ async def callback_sink_actor(
     ch_out: Channel[TableChunk],
     collective_id: int,
     parallel: bool,  # noqa: FBT001
+    warning_message: str | None,
+    fallback_messages: set[str],
 ) -> None:
     """Invoke a callback on input batches and emit an empty result."""
     async with shutdown_on_error(
@@ -962,6 +977,8 @@ async def callback_sink_actor(
                 chunk = TableChunk.from_message(msg, br=context.br())
                 if consumer is not None:
                     await consumer.consume(chunk)
+                    if exchange is None and consumer.error is not None:
+                        raise consumer.error
                 else:
                     chunk, extra = await make_table_chunks_available_or_wait(
                         context,
@@ -994,6 +1011,8 @@ async def callback_sink_actor(
             reservation_context=ir_context.channel_reservation_context(),
         )
         await ch_out.drain(context)
+        if warning_message is not None and not metadata.duplicated:
+            fallback_messages.add(warning_message)
 
 
 @generate_ir_sub_network.register(CallbackSink)
@@ -1006,8 +1025,9 @@ def _(
         rec.state["config_options"].executor.parallel_sink_batches
         and not ir.maintain_order
     )
+    warning_message = None
     if rec.state["comm"].nranks > 1 and not parallel:
-        _fallback_inform(
+        warning_message = _fallback_inform(
             "sink_batches callbacks are executed on rank 0 for multi-rank "
             "streaming unless parallel_sink_batches=True and "
             "maintain_order=False.",
@@ -1023,6 +1043,8 @@ def _(
             channels[ir].reserve_input_slot(),
             rec.state["collective_id_map"][ir][0],
             parallel,
+            warning_message,
+            rec.state["fallback_messages"],
         )
     ]
     return nodes, channels

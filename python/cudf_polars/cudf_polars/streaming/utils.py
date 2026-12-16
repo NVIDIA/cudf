@@ -52,9 +52,11 @@ def _concat(*dfs: DataFrame, context: IRExecutionContext) -> DataFrame:
 
 def _fallback_inform(
     msg: str, config_options: ConfigOptions[StreamingExecutor]
-) -> None:
-    """Inform the user of single-partition fallback."""
+) -> str | None:
+    """Apply planning policy or return a deferred fallback warning."""
     match fallback_mode := config_options.executor.fallback_mode:
+        case "warn-lazy":
+            return msg
         case "warn":
             warnings.warn(msg, stacklevel=2)
         case "raise":
@@ -62,10 +64,27 @@ def _fallback_inform(
         case "silent":
             pass
         case _:  # pragma: no cover; Should never get here.
-            raise ValueError(
-                f"{fallback_mode} is not a supported 'fallback_mode' "
-                "option. Please use 'warn', 'raise', or 'silent'."
-            )
+            raise ValueError(f"Unsupported fallback_mode: {fallback_mode}")
+    return None
+
+
+def _wrap_fallback(
+    ir: IR,
+    partition_info: MutableMapping[IR, PartitionInfo],
+    config_options: ConfigOptions[StreamingExecutor],
+    *,
+    msg: str | None = None,
+) -> IR:
+    """Wrap an operation whose children have already been lowered."""
+    from cudf_polars.streaming.fallback import Fallback
+    from cudf_polars.streaming.repartition import Repartition
+
+    children = tuple(Repartition(child.schema, child) for child in ir.children)
+    partition_info.update((child, PartitionInfo(count=1)) for child in children)
+    message = _fallback_inform(msg, config_options) if msg is not None else None
+    result = Fallback(ir.schema, ir, message, *children)
+    partition_info[result] = PartitionInfo(count=1)
+    return result
 
 
 def _lower_ir_fallback(
@@ -74,10 +93,6 @@ def _lower_ir_fallback(
     *,
     msg: str | None = None,
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
-    # Catch-all single-partition lowering logic.
-    # If any children contain multiple partitions,
-    # those children will be collapsed with `Repartition`.
-    from cudf_polars.streaming.repartition import Repartition
     from cudf_polars.streaming.select import _inline_hstack_false
 
     # Make sure we avoid mixed-length columns in intermediate TableChunks.
@@ -91,24 +106,12 @@ def _lower_ir_fallback(
     lowered_children, _partition_info = zip(*(rec(c) for c in ir.children), strict=True)
     partition_info = reduce(operator.or_, _partition_info)
 
-    # Ensure all children are single-partitioned
-    children = []
-    inform = False
-    for c in lowered_children:
-        if partition_info[c].count > 1:
-            inform = True
-        child = Repartition(c.schema, c)
-        partition_info[child] = PartitionInfo(count=1)
-        children.append(child)
-
-    if inform and msg:
-        # Warn/raise the user if any children were collapsed
-        # and the "fallback_mode" configuration is not "silent"
-        _fallback_inform(msg, rec.state["config_options"])
-
-    # Reconstruct and return
-    new_node = ir.reconstruct(children)
-    partition_info[new_node] = PartitionInfo(count=1)
+    new_node = _wrap_fallback(
+        ir.reconstruct(lowered_children),
+        partition_info,
+        rec.state["config_options"],
+        msg=msg,
+    )
     return new_node, partition_info
 
 

@@ -57,6 +57,10 @@ class GenState(TypedDict):
         Partition information.
     fanout_nodes
         Dictionary mapping IR nodes to fanout information.
+    repartition_events
+        Repartitioned inputs exceeding the target partition size.
+    fallback_messages
+        Lazy diagnostic messages to emit after the network completes.
     ir_context
         The execution context for the IR node.
     max_concurrent_io_tasks
@@ -78,6 +82,8 @@ class GenState(TypedDict):
     config_options: ConfigOptions[StreamingExecutor]
     partition_info: MutableMapping[IR, PartitionInfo]
     fanout_nodes: dict[IR, FanoutInfo]
+    repartition_events: set[IR]
+    fallback_messages: set[str]
     ir_context: IRExecutionContext
     max_concurrent_io_tasks: MaxConcurrentIOTasks
     stats: StatsCollector

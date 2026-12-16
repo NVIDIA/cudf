@@ -210,11 +210,13 @@ class StreamingFallbackMode(enum.StrEnum):
     Upon encountering an unsupported operation, the streaming executor will fall
     back to using a single partition, which might use a large amount of memory.
 
-    * ``StreamingFallbackMode.WARN`` : Emit a warning and fall back to a single partition.
+    * ``StreamingFallbackMode.WARN_LAZY`` : Warn after execution if repartitioned inputs exceeded the target partition size.
+    * ``StreamingFallbackMode.WARN`` : Warn during lowering about missing streaming support.
     * ``StreamingFallbackMode.SILENT``: Silently fall back to a single partition.
-    * ``StreamingFallbackMode.RAISE`` : Raise an exception.
+    * ``StreamingFallbackMode.RAISE`` : Reject missing streaming support during lowering.
     """
 
+    WARN_LAZY = "warn-lazy"
     WARN = "warn"
     RAISE = "raise"
     SILENT = "silent"
@@ -1088,8 +1090,11 @@ class StreamingExecutor:
         * ``Cluster.DASK``: Multi-GPU Dask execution
 
     fallback_mode
-        How to handle errors when the GPU engine fails to execute a query.
-        ``StreamingFallbackMode.WARN`` by default.
+        Diagnostics for operations missing streaming support.
+        ``StreamingFallbackMode.WARN_LAZY`` by default. ``WARN`` and ``RAISE``
+        report during lowering regardless of input size. ``WARN_LAZY`` warns
+        on rank 0 after execution when repartitioned inputs exceeded
+        ``target_partition_size``.
 
         This can be set using the ``CUDF_POLARS__EXECUTOR__FALLBACK_MODE``
         environment variable.
@@ -1261,7 +1266,7 @@ class StreamingExecutor:
         default_factory=_make_default_factory(
             f"{_env_prefix}__FALLBACK_MODE",
             StreamingFallbackMode.__call__,
-            default=StreamingFallbackMode.WARN,
+            default=StreamingFallbackMode.WARN_LAZY,
         )
     )
     rank_local_cpu_compute: RankLocalCPUComputeMode = dataclasses.field(

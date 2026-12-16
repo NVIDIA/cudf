@@ -425,9 +425,14 @@ class StreamingOptions:
         The environment variable accepts an int or a JSON dict.
         Category: executor.
     fallback_mode
-        Fallback behavior (``"warn"``, ``"raise"``, ``"silent"``).
+        Single-partition GPU fallback diagnostics. ``"warn"`` and ``"raise"``
+        report missing streaming support during lowering regardless of input
+        size. ``"warn-lazy"`` warns on rank 0 after execution when gathering or
+        concatenating an input produced a partition larger than
+        ``target_partition_size``. Callback sinks may also warn about serial
+        execution. ``"silent"`` suppresses diagnostics.
         Env: ``CUDF_POLARS__EXECUTOR__FALLBACK_MODE``.
-        Default: ``"warn"``.
+        Default: ``"warn-lazy"``.
         Category: executor.
     rank_local_cpu_compute
         When to evaluate operations on the CPU with Polars (``"never"``,
@@ -1076,10 +1081,10 @@ class StreamingOptions:
             dest="fallback_mode",
             default=None,
             type=str,
-            choices=["warn", "raise", "silent"],
+            choices=["warn-lazy", "warn", "raise", "silent"],
             help=textwrap.dedent("""\
-                Behavior when a query node cannot run on the GPU.
-                Env: CUDF_POLARS__EXECUTOR__FALLBACK_MODE. Built-in default: warn."""),
+                Diagnostics for operations missing streaming GPU support.
+                Env: CUDF_POLARS__EXECUTOR__FALLBACK_MODE. Built-in default: warn-lazy."""),
         )
         g.add_argument(
             "--rank-local-cpu-compute",

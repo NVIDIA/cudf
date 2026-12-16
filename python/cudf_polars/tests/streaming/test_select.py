@@ -4,22 +4,27 @@
 from __future__ import annotations
 
 import contextlib
+import pickle
+import warnings
 from decimal import Decimal
 
 import pytest
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
 import pylibcudf as plc
 
 from cudf_polars import Translator
 from cudf_polars.containers import DataType
 from cudf_polars.dsl import expr
-from cudf_polars.dsl.ir import HConcat, HStack, Projection, Select
+from cudf_polars.dsl.ir import ConditionalJoin, HConcat, HStack, Projection, Select
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.engine.options import StreamingOptions
+from cudf_polars.streaming.actor_graph import repartition as repartition_actors
 from cudf_polars.streaming.actor_graph.core import evaluate_logical_plan
 from cudf_polars.streaming.base import StatsCollector
+from cudf_polars.streaming.fallback import Fallback
 from cudf_polars.streaming.parallel import lower_ir_graph
 from cudf_polars.streaming.select import _inline_hstack_false, _sub_expr
 from cudf_polars.testing.asserts import (
@@ -54,10 +59,20 @@ def test_select(df, engine):
     assert_gpu_result_equal(query, engine=engine)
 
 
-@pytest.mark.parametrize("fallback_mode", ["silent", "raise", "warn", "foo"])
-def test_select_reduce_fallback(df, spmd_engine_factory, fallback_mode):
+@pytest.mark.spmd
+@pytest.mark.parametrize(
+    "fallback_mode", ["silent", "raise", "warn", "warn-lazy", "foo"]
+)
+@pytest.mark.parametrize("rows_per_partition", [3, 30])
+def test_select_reduce_fallback(
+    df, spmd_engine_factory, fallback_mode, rows_per_partition
+):
     engine = spmd_engine_factory(
-        StreamingOptions(max_rows_per_partition=3, fallback_mode=fallback_mode),
+        StreamingOptions(
+            max_rows_per_partition=rows_per_partition,
+            target_partition_size=1,
+            fallback_mode=fallback_mode,
+        ),
     )
     match = "This selection is not supported for multiple partitions."
 
@@ -67,7 +82,9 @@ def test_select_reduce_fallback(df, spmd_engine_factory, fallback_mode):
         (pl.col("a") * 2 + pl.col("b")).alias("d").median(),
     )
 
-    if fallback_mode == "silent":
+    if fallback_mode == "silent" or (
+        fallback_mode == "warn-lazy" and rows_per_partition == 30 and engine.nranks == 1
+    ):
         ctx = contextlib.nullcontext()
     elif fallback_mode == "raise":
         ctx = pytest.raises(
@@ -80,9 +97,132 @@ def test_select_reduce_fallback(df, spmd_engine_factory, fallback_mode):
             match="'foo' is not a valid StreamingFallbackMode",
         )
     else:
-        ctx = pytest.warns(UserWarning, match=match)
+        ctx = warns_on_spmd(
+            engine,
+            UserWarning,
+            match=match,
+            when=fallback_mode == "warn" or engine.rank == 0,
+        )
     with ctx:
-        assert_gpu_result_equal(query, engine=engine)
+        assert_frame_equal(query.collect(engine=engine), query.collect())
+
+
+@pytest.mark.spmd
+@pytest.mark.parametrize("rows_per_partition", [2, 20])
+@pytest.mark.parametrize("operation", ["forward_fill", "drop_nulls"])
+@pytest.mark.parametrize("target_partition_size", [1, 1 << 20])
+def test_lazy_fallback_warning_timing(
+    spmd_engine_factory, rows_per_partition, operation, target_partition_size, recwarn
+):
+    engine = spmd_engine_factory(
+        StreamingOptions(
+            max_rows_per_partition=rows_per_partition,
+            target_partition_size=target_partition_size,
+            fallback_mode="warn-lazy",
+        )
+    )
+    source = pl.LazyFrame({"a": [None, 1, None, 3], "b": [None, 2, None, 4]})
+    selections = (
+        [pl.col("a").forward_fill()]
+        if operation == "forward_fill"
+        else [pl.col("a").drop_nulls(), pl.col("b").drop_nulls()]
+    )
+    query = source.select(selections)
+    expected = pl.concat([source] * engine.nranks).select(selections).collect()
+    ir = Translator(query._ldf.visit(), engine).translate_ir()
+    lowering = lower_ir_graph(
+        ir, ConfigOptions.from_polars_engine(engine), StatsCollector()
+    )
+    lowering_warning_count = len(recwarn)
+    result = query.collect(engine=engine)
+    assert lowering_warning_count == 0
+    assert pickle.loads(pickle.dumps(lowering.lowered)) == lowering.lowered
+    assert_frame_equal(result, expected)
+    assert len(recwarn) == (
+        engine.rank == 0
+        and target_partition_size == 1
+        and (rows_per_partition == 2 or engine.nranks > 1)
+    )
+
+
+@pytest.mark.spmd
+@pytest.mark.parametrize("duplicated", [False, True])
+def test_lazy_fallback_single_chunk(spmd_engine_factory, duplicated):
+    engine = spmd_engine_factory(
+        StreamingOptions(target_partition_size=1, fallback_mode="warn-lazy")
+    )
+    source = pl.LazyFrame({"a": [engine.rank]})
+    if duplicated:
+        source = engine.execute(source.select(pl.col("a").max())).lazy()
+    query = source.select(pl.col("a").forward_fill())
+    with warns_on_spmd(
+        engine,
+        UserWarning,
+        match="fill_null",
+        when=not duplicated and engine.nranks > 1 and engine.rank == 0,
+    ) as caught:
+        result = query.collect(engine=engine)
+    expected = [engine.nranks - 1] if duplicated else list(range(engine.nranks))
+    assert_frame_equal(result, pl.DataFrame({"a": expected}))
+    assert caught is None or len(caught) == 1
+
+
+@pytest.mark.spmd
+@pytest.mark.parametrize("failure", ["warning", "evaluation", "assembly"])
+@pytest.mark.parametrize("operation", ["select", "conditional_join"])
+def test_lazy_fallback_error_on_all_ranks(
+    spmd_engine_factory, monkeypatch, failure, operation
+):
+    engine = spmd_engine_factory(
+        StreamingOptions(
+            max_rows_per_partition=2,
+            target_partition_size=1,
+            fallback_mode="warn-lazy",
+        )
+    )
+    source = pl.LazyFrame({"a": [None, 1, None, 3] * 16})
+    query = (
+        source.select(pl.col("a").forward_fill())
+        if operation == "select"
+        else source.join_where(pl.LazyFrame({"b": range(4)}), pl.col("a") > pl.col("b"))
+    )
+    with monkeypatch.context() as patch, warnings.catch_warnings():
+        if failure == "assembly":
+            concatenate = repartition_actors.concat_batch
+
+            async def assemble(*args, **kwargs):
+                if engine.rank == 0:
+                    raise ValueError("fallback assembly failed")
+                return await concatenate(*args, **kwargs)
+
+            patch.setattr(repartition_actors, "concat_batch", assemble)
+        elif failure == "evaluation":
+            operation_type = Select if operation == "select" else ConditionalJoin
+            original = operation_type.do_evaluate
+
+            def evaluate(cls, *args, **kwargs):
+                if engine.rank == 0:
+                    raise ValueError("fallback evaluation failed")
+                return original(*args, **kwargs)
+
+            patch.setattr(operation_type, "do_evaluate", classmethod(evaluate))
+        warnings.simplefilter("error", UserWarning)
+        error = None
+        try:
+            query.collect(engine=engine)
+        except Exception as exc:
+            error = exc
+    result = pl.LazyFrame({"a": [1]}).select(pl.col("a").sum()).collect(engine=engine)
+    assert_frame_equal(result, pl.DataFrame({"a": [engine.nranks]}))
+    assert error is not None
+    matcher = pytest.RaisesGroup(
+        pytest.RaisesExc(
+            Exception, match="fill_null|ConditionalJoin|fallback|another rank"
+        ),
+        flatten_subgroups=True,
+        allow_unwrapped=True,
+    )
+    assert matcher.matches(error), matcher.fail_reason
 
 
 @pytest.mark.parametrize("method", ["select", "with_columns"])
@@ -208,7 +348,9 @@ def test_select_fused_reductions_keep_unaligned_hconcat_unsafe(
         StatsCollector(),
     )
     hconcats = [
-        node for node in traversal([lowering.lowered]) if isinstance(node, HConcat)
+        node.operation
+        for node in traversal([lowering.lowered])
+        if isinstance(node, Fallback) and isinstance(node.operation, HConcat)
     ]
 
     assert hconcats

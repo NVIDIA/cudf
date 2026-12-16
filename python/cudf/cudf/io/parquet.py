@@ -1746,17 +1746,6 @@ def to_parquet(
             if isinstance(partitioning, ds.Partitioning)
             else partitioning or ()
         )
-        # Match an integer index on append when a data column displaces
-        # the range field. Arrow stringifies data labels before partitioning.
-        if (
-            index is not False
-            and isinstance(df.index, RangeIndex)
-            and df._data._pad_key("__index_level_0__") in df._data
-            and set(partition_fields).issubset(map(str, df._column_names))
-        ):
-            df = df.copy(deep=False)
-            df.index = df.index._as_int_index()
-
         if partition_offsets is not None:
             warnings.warn(
                 "partition_offsets will be ignored when engine is not cudf"
@@ -1766,7 +1755,26 @@ def to_parquet(
         if index is None:
             index = True
 
-        pa_table = df.to_arrow(preserve_index=index)
+        if (
+            index
+            and df._data._pad_key("__index_level_0__") in df._data
+            and not isinstance(df.index, MultiIndex)
+            and df.index.dtype.kind in "iu"
+        ):
+            # When a data column displaces the range field, keep integer
+            # and range appends on the same physical key. Prefer the
+            # ordinary integer field unless the partition selects the
+            # generated field. Both retain the original logical name.
+            label = df.index.name if df.index.name is not None else "index"
+            ordinary = str(df._data._pad_key(label))
+            remaining = set(partition_fields).difference(
+                map(str, df._column_names)
+            )
+            pa_table = df._to_arrow(
+                index, use_range_field=bool(remaining - {ordinary})
+            )
+        else:
+            pa_table = df.to_arrow(preserve_index=index)
         # Check for conflicting arguments in kwargs
         if "root_path" in kwargs:
             raise ValueError(

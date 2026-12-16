@@ -381,6 +381,12 @@ file_columns : set, optional, default None
 See Also
 --------
 cudf.read_parquet
+
+Notes
+-----
+When writing with ``engine="pyarrow"`` for older cuDF readers, give decimal
+columns and index levels distinct names. Readers that look up precision by
+logical name can fail when the two share a label.
 """
 doc_to_parquet = docfmt_partial(docstring=_docstring_to_parquet)
 

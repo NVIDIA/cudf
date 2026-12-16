@@ -6501,6 +6501,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         b: [[4,5,6]]
         """
 
+        return self._to_arrow(
+            preserve_index,
+            use_range_field=isinstance(self.index, cudf.RangeIndex),
+        )
+
+    def _to_arrow(
+        self, preserve_index: bool | None, *, use_range_field: bool
+    ) -> pa.Table:
         out = super().to_arrow()
         index_descr: Sequence[dict[str, Any]] | Sequence[str] = []
         write_index = preserve_index is not False
@@ -6530,7 +6538,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 for level, (label, col) in enumerate(
                     zip(names, index._columns, strict=True)
                 ):
-                    if isinstance(index, cudf.RangeIndex):
+                    if use_range_field:
                         label = None
                     elif label is None and not isinstance(index, MultiIndex):
                         label = "index"

@@ -319,6 +319,44 @@ def test_parquet_append_padded_index_collision(tmp_path, range_first, name):
     assert_eq(cudf.read_parquet(tmp_path).sort_index().index, expected.index)
 
 
+@pytest.mark.parametrize("range_first", [True, False])
+@pytest.mark.parametrize("padded", [True, False])
+@pytest.mark.parametrize("field", ["__index_level_1__", "index"])
+def test_append_partition_by_displaced_index(
+    tmp_path, range_first, padded, field
+):
+    import pyarrow.parquet as pq
+
+    data = "__index_level_0__"
+    label = (data, "") if padded else data
+    key = str((field, "")) if padded else field
+    frames = [
+        pd.DataFrame({label: [10, 11]}, index=pd.RangeIndex(5, 9, 2)),
+        pd.DataFrame({label: [12, 13, 14]}, index=pd.Index([5, 7, 8])),
+    ]
+    if not range_first:
+        frames.reverse()
+    for frame in frames:
+        cudf.from_pandas(frame).to_parquet(
+            tmp_path, engine="pyarrow", partition_cols=[key]
+        )
+
+    values = {}
+    for path in tmp_path.glob("*/*.parquet"):
+        table = pq.ParquetFile(path).read()
+        metadata = table.schema.pandas_metadata
+        assert metadata["index_columns"] == [key]
+        assert metadata["columns"][-1]["name"] is None
+        values.setdefault(path.parent.name, []).extend(
+            table[str(label)].to_pylist()
+        )
+    assert {k: sorted(v) for k, v in values.items()} == {
+        f"{key}=5": [10, 12],
+        f"{key}=7": [11, 13],
+        f"{key}=8": [14],
+    }
+
+
 def test_parquet_partition_by_padded_range_field(tmp_path):
     frame = pd.DataFrame(
         {("__index_level_0__", ""): [10, 11]},

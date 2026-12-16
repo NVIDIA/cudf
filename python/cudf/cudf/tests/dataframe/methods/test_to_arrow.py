@@ -231,6 +231,29 @@ def test_to_arrow_multiindex_columns_keeps_physical_row_index(
     assert cudf.DataFrame.from_arrow(table).index.name == name
 
 
+@pytest.mark.parametrize("levels", [2, 3])
+def test_parquet_append_multiindex_columns_by_index(tmp_path, levels):
+    import pyarrow.dataset as ds
+    import pyarrow.parquet as pq
+
+    columns = pd.MultiIndex.from_tuples([("a",) + ("u",) * (levels - 1)])
+    key = str(("row",) + ("",) * (levels - 1))
+    payload = str(columns[0])
+    # Existing datasets use the padded physical field as the Hive key.
+    pq.write_to_dataset(
+        pa.table({payload: [1], key: [5]}), tmp_path, partition_cols=[key]
+    )
+    source = pd.DataFrame(
+        [[2], [3]], columns=columns, index=pd.Index([5, 6], name="row")
+    )
+    frame = cudf.from_pandas(source)
+    frame.to_parquet(tmp_path, engine="pyarrow", partition_cols=[key])
+    dataset = ds.dataset(tmp_path, format="parquet", partitioning="hive")
+    selected = dataset.to_table(filter=ds.field(key) == 5)
+    assert sorted(selected[payload].to_pylist()) == [1, 2]
+    pd.testing.assert_frame_equal(frame.to_arrow().to_pandas(), source)
+
+
 @pytest.mark.parametrize("name", [None, "row"])
 def test_arrow_generated_index_name_roundtrip(name):
     frame = cudf.DataFrame(

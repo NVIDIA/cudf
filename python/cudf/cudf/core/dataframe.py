@@ -6534,17 +6534,18 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         label = None
                     elif label is None and not isinstance(index, MultiIndex):
                         label = "index"
-                    # Arrow stringifies column labels, including tuples. Use
-                    # a free field and retain the logical name in metadata.
-                    field = str(label)
+                    # Existing Hive partition keys use the padded field
+                    # from inserting an index into hierarchical columns.
+                    field = str(self._data._pad_key(label))
                     if label is None or field in out.column_names:
                         for i in itertools.count(level):
-                            field = f"__index_level_{i}__"
-                            # Later levels own their explicit names, even
-                            # when the name resembles a generated field.
-                            if (
-                                field not in out.column_names
-                                and field not in names[level + 1 :]
+                            field = str(
+                                self._data._pad_key(f"__index_level_{i}__")
+                            )
+                            # Reserve later levels' explicit fields too.
+                            if field not in out.column_names and all(
+                                field != str(self._data._pad_key(name))
+                                for name in names[level + 1 :]
                             ):
                                 break
                     fields.append(field)

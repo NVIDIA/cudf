@@ -150,3 +150,27 @@ def test_unbound_join_delegated_from_pandas_subclass():
     right = pd.DataFrame({"b": [2]})
     expected = pd.DataFrame.join(left, right, on="key")
     assert_eq(left.join(xpd.DataFrame(right))._fsproxy_slow, expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="join suffixes keyword")
+@pytest.mark.parametrize("overlap", [False, True])
+def test_join_one_shot_suffixes_on_fallback(overlap):
+    class Suffixes:
+        def __init__(self):
+            self.values = iter(["_x", "_x"])
+
+        def __iter__(self):
+            return self.values
+
+    def join(module):
+        left = module.DataFrame({"a": [1]})
+        right = module.DataFrame({"a" if overlap else "b": [2]})
+        suffixes = Suffixes()
+        result = left.join(right, suffixes=suffixes)
+        return result, list(suffixes)
+
+    with disable_module_accelerator():
+        expected, remaining = join(pd)
+    actual, actual_remaining = join(xpd)
+    pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
+    assert actual_remaining == remaining

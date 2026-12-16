@@ -9,6 +9,7 @@ from cudf.pandas import LOADED
 from cudf.pandas.fast_slow_proxy import (
     FallbackError,
     NotImplementedFallbackError,
+    as_proxy_object,
 )
 from cudf.testing import assert_eq
 
@@ -130,3 +131,31 @@ def test_columns_rename_respects_transfer_block(monkeypatch):
     assert isinstance(renamed._fsproxy_wrapped, pd.Index)
     assert renamed.name == "copy"
     assert columns.name is None
+
+
+@pytest.mark.parametrize("level", [None, "a"])
+def test_multiindex_rename_preserves_cpu_owner(level, monkeypatch):
+    owner = pd.DataFrame(
+        {"v": [1, 2]},
+        index=pd.MultiIndex.from_tuples(
+            [("x", 0), ("y", 1)], names=["a", "b"]
+        ),
+    )
+    index = as_proxy_object(owner.index)
+    kwargs = (
+        {"names": ["c", "d"]}
+        if level is None
+        else {"names": "c", "level": level}
+    )
+    expected = owner.index.rename(**kwargs)
+    result = index.rename(**kwargs)
+    assert index._fsproxy_wrapped is owner.index
+    pd.testing.assert_index_equal(expected, result._fsproxy_slow)
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        with pytest.raises(NotImplementedFallbackError):
+            index.rename(**kwargs, inplace=True)
+    assert index._fsproxy_wrapped is owner.index
+    assert owner.index.names == ["a", "b"]
+    assert index.rename(**kwargs, inplace=True) is None
+    pd.testing.assert_index_equal(expected, owner.index)

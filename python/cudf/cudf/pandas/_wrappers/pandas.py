@@ -6,8 +6,10 @@ import copyreg
 import datetime
 import functools
 import inspect
+import itertools
 import os
 import pickle
+from collections.abc import Iterable, Mapping, Sequence, Set
 
 import pandas as pd
 
@@ -319,6 +321,17 @@ class _DataFramePipe(_MethodProxy):
         return pipe(frame.copy(deep=False), *args, **kwargs)
 
 
+class _JoinSuffixes:
+    """Replay a one-shot suffix pair on fallback, only if labels overlap."""
+
+    def __init__(self, suffixes):
+        self._suffixes = suffixes
+
+    def __iter__(self):
+        self._suffixes, current = itertools.tee(self._suffixes)
+        return current
+
+
 def _DataFrame_join(
     join,
     /,
@@ -335,6 +348,12 @@ def _DataFrame_join(
 ):
     suffixes = _resolve_join_suffixes(lsuffix, rsuffix, suffixes)
     _warn_legacy_join_suffixes(lsuffix, rsuffix)
+    if (
+        isinstance(suffixes, Iterable)
+        and not isinstance(suffixes, (Sequence, Mapping, Set))
+        and not hasattr(suffixes, "ndim")
+    ):
+        suffixes = _JoinSuffixes(suffixes)
     return join(
         self,
         other,
@@ -551,6 +570,9 @@ def Index__setattr__(self, name, value):
 
 class _IndexRename(_MethodProxy):
     def __call__(self, index, name, *, inplace=False):
+        return self._rename(index, name, inplace)
+
+    def _rename(self, index, name, inplace, **kwargs):
         # pandas tests truthiness, while cudf.Index.rename checks identity.
         inplace = bool(inplace)
         # A slow Index can be shared with a Categorical or another pandas owner.
@@ -560,7 +582,7 @@ class _IndexRename(_MethodProxy):
             if isinstance(wrapped, pd.Index):
                 if inplace:
                     return _FunctionProxy(_Unusable(), wrapped.rename)(
-                        name, inplace=True
+                        name, inplace=True, **kwargs
                     )
                 # Convert a temporary proxy so the original keeps its owner.
                 temporary = as_proxy_object(wrapped)
@@ -568,7 +590,13 @@ class _IndexRename(_MethodProxy):
                     index._fsproxy_transfer_block
                 )
                 index = temporary
-        return super().__call__(index, name, inplace=inplace)
+        return super().__call__(index, name, inplace=inplace, **kwargs)
+
+
+class _MultiIndexRename(_IndexRename):
+    def __call__(self, index, names, *, level=None, inplace=False):
+        kwargs = {} if level is None else {"level": level}
+        return self._rename(index, names, inplace, **kwargs)
 
 
 class _IndexJoin(_MethodProxy):
@@ -963,6 +991,7 @@ MultiIndex = make_final_proxy_type(
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
         "names": _FastSlowAttribute("names"),
+        "rename": _FastSlowAttribute("rename", method_proxy=_MultiIndexRename),
         "_lexsort_depth": _FastSlowAttribute("_lexsort_depth", private=True),
         "_should_fallback_to_positional": _FastSlowAttribute(
             "_should_fallback_to_positional", private=True

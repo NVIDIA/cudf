@@ -480,7 +480,9 @@ cdef class TableChunk:
             ``__arrow_c_stream__`` or ``__arrow_c_array__``, such as a
             ``polars.DataFrame`` or a ``pyarrow.Table``. A stream must have at
             most one batch. Pass an ``ArrowHostArray`` to compute the size to
-            reserve with :meth:`from_arrow_cost` first.
+            reserve with :meth:`from_arrow_cost` first. A stream is consumed
+            even if the call fails, so pass an ``ArrowHostArray`` to retry
+            with a larger reservation.
         stream
             The CUDA stream to associate with the new chunk.
         reservation

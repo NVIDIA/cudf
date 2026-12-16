@@ -37,6 +37,11 @@ SIGNALS = {
     "CMake": r"CMake Error|CMakeLists\.txt|\bfind_package\s*\(",
 }
 PYTHON_SPECIALTIES = {"cudf.pandas", "cudf-polars", "pylibcudf"}
+NATIVE_REPRODUCTION = re.compile(
+    r"(?<!never )(?<!not )\breproduc(?:es|ed|ible)\s+"
+    r"(?:directly in `?libcudf`?(?=[.,;]|\s*$)|in `?libcudf`?(?=\s+(?:independently of|without)\b))",
+    re.IGNORECASE,
+)
 
 
 SECTION = re.compile(r"(?m)^(?:(#{1,6})[ \t]+(.+)|\*\*(.+?)\*\*[ \t]*)$")
@@ -138,6 +143,17 @@ def classify(issue, component_owners):
         if matches := match_components(
             text, component_owners, explicit=explicit
         ):
+            # A standalone native reproduction identifies the failing layer even
+            # when the report also describes symptoms through the Python bindings.
+            if (
+                source == "problem or requested behavior"
+                and matches.keys() == {"libcudf", "pylibcudf"}
+                and (native := NATIVE_REPRODUCTION.search(text))
+            ):
+                return ["libcudf"], {
+                    "matched_signals": {"libcudf": native.group()},
+                    "signal_source": "standalone libcudf reproduction",
+                }
             return sorted(matches), {
                 "matched_signals": matches,
                 "signal_source": source,
@@ -356,7 +372,7 @@ def propose(
     }
 
 
-def apply_triage_duty(issue, proposal, config, roster):
+def apply_triage_duty(issue, proposal, roster, owners, team_members):
     if issue.get("assignees"):
         return {
             **proposal,
@@ -374,15 +390,24 @@ def apply_triage_duty(issue, proposal, config, roster):
     component = proposal.get("component")
     component_duty = roster.get(component, [])
     repo_duty = roster.get("repository", [])
-    if proposal["first_contact"] and not (component_duty or repo_duty):
+    if not (component_duty or repo_duty):
+        return proposal
+    components = proposal.get("components", [component])
+    teams = {owners[name] for name in components if name in owners}
+    try:
+        codeowners = {
+            login
+            for team in sorted(teams)
+            for login in eligible_members(team, team_members, author)
+        }
+    except (RuntimeError, TimeoutExpired):
         return proposal
     for kind, contacts in (
         ("Component triage duty", component_duty),
         ("Repository triage duty", repo_duty),
-        ("Current DM pilot fallback", [config["primary_contact"]]),
     ):
         eligible = sorted(
-            {login for login in contacts if login.casefold() != author}
+            codeowners & {login.casefold() for login in contacts}
         )
         if eligible:
             # Related issues should share a fallback when they explicitly cite a parent.
@@ -394,11 +419,7 @@ def apply_triage_duty(issue, proposal, config, roster):
                 "routing_basis": "triage duty",
                 "reason": f"{kind}; {fallback_reason(proposal)}",
             }
-    return {
-        **proposal,
-        "first_contact": None,
-        "reason": f"No alternate triage contact configured; {fallback_reason(proposal)}",
-    }
+    return proposal
 
 
 def fallback_reason(proposal):
@@ -500,11 +521,7 @@ def dm_payload(config, proposal):
     ]
     if components := proposal.get("components"):
         lines.append("Components involved: " + ", ".join(components))
-    if (
-        not proposal["first_contact"]
-        and (not proposal["component"] or proposal.get("components"))
-        and "assignee" not in proposal["reason"]
-    ):
+    if not proposal["first_contact"] and "assignee" not in proposal["reason"]:
         lines.append(
             f"Routing decision: {config['primary_contact']} to confirm the first contact"
         )
@@ -667,7 +684,11 @@ def main():
             issue, owners, team_members, linked_activity, routing_evidence
         )
         proposal = apply_triage_duty(
-            issue, proposal, config, policy.get("triage_duty", {})
+            issue,
+            proposal,
+            policy.get("triage_duty", {}),
+            owners,
+            team_members,
         )
         proposals.append({**proposal, "title": issue.get("title", "")})
     if args.diagnostics or (args.event and routing_evidence.failures):

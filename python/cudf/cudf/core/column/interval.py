@@ -11,6 +11,7 @@ from pandas.core.arrays.arrow.extension_types import ArrowIntervalType
 
 import pylibcudf as plc
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import binaryop
 from cudf.core.column.column import (
     ColumnBase,
@@ -191,6 +192,24 @@ class IntervalColumn(ColumnBase):
         if nullable:
             raise NotImplementedError(
                 f"pandas does not have a native nullable type for {self.dtype}."
+            )
+        if self.null_count and self.subtype.kind in "iu":
+            # Float bounds can lose precision. pandas 3.1 added support
+            # for nullable integer bounds in an IntervalIndex.
+            if PANDAS_GE_31:
+                return pd.IntervalIndex.from_arrays(
+                    self.left.to_pandas(nullable=True),
+                    self.right.to_pandas(nullable=True),
+                    closed=self.closed,
+                )
+            return pd.Index(
+                [
+                    pd.Interval(**item, closed=self.closed)
+                    if item is not None
+                    else None
+                    for item in self.to_arrow().to_pylist()
+                ],
+                dtype=object,
             )
         pd_type = cast("IntervalDtype", self.dtype).to_pandas()
         return pd.IntervalIndex.from_arrays(

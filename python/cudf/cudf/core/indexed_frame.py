@@ -289,25 +289,15 @@ class _FrameIndexer:
         pending = loc._cast_warnings = []
         loc[key] = value
         if pending:
-
-            def state():
-                return (
-                    id(frame.index),
-                    frame._column_names,
-                    tuple(col.plc_column for col in frame._columns),
-                )
-
-            before = state()
             for message in pending:
                 _warn_incompatible_expansion_dtype(*message)
-            if state() != before:
-                # A hook changed the target. Revalidate once against the
-                # live data without recursively warning about its writes.
-                loc = frame.loc
-                loc._cast_warnings = []
-                loc[key] = value
-                return True
-        frame._data, frame._index = candidate._data, candidate._index
+            # A warning hook can mutate buffers or rename the index in
+            # place. Revalidate against the live frame without warning twice.
+            loc = frame.loc
+            loc._cast_warnings = []
+            loc[key] = value
+        else:
+            frame._data, frame._index = candidate._data, candidate._index
         return True
 
     def _index_with_new_label(self, label):
@@ -375,6 +365,14 @@ class _FrameIndexer:
                         )
                     elif col.dtype.kind == "b" and first.dtype.kind != "b":
                         self._cast_warnings.append((col.dtype, first.dtype))
+                elif (
+                    not PANDAS_GE_31
+                    and col.dtype.kind == "b"
+                    and pd.isna(value)
+                ):
+                    first = self._promote_expanding_bool(
+                        column_empty(1, col.dtype)
+                    )
                 columns = [first]
             else:
                 columns = [
@@ -391,6 +389,17 @@ class _FrameIndexer:
         data = self._frame._data._from_columns_like_self(columns)
         self._frame._data, self._frame._index = data, idx_copy
 
+    @staticmethod
+    def _promote_expanding_bool(col):
+        # Keep the device storage boolean. Dtype metadata follows copies and
+        # slices independently of the null count, unlike a validity mask.
+        if col.dtype == np.dtype("bool") and cudf.get_option(
+            "mode.pandas_compatible"
+        ):
+            dtype = np.dtype("bool", metadata={"cudf_pandas_object": True})
+            return ColumnBase.create(col.plc_column, dtype)
+        return col
+
     def _expanded_columns(self, items, *, partial):
         columns = []
         for name, col in self._frame._data.items():
@@ -401,7 +410,7 @@ class _FrameIndexer:
                 if (
                     not selected
                     and col.dtype.kind == "b"
-                    and not col.null_count
+                    and col._pandas_dtype.kind == "b"
                     and self._cast_warnings is not None
                 ):
                     self._cast_warnings.append((col.dtype, np.dtype("object")))
@@ -434,6 +443,7 @@ class _FrameIndexer:
                 new = ColumnBase.create(codes.plc_column, col.dtype)
             else:
                 new = col.append(column_empty(1, dtype=col.dtype))
+                new = self._promote_expanding_bool(new)
             columns.append(new)
         return columns
 

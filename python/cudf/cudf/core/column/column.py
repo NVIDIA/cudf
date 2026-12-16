@@ -736,6 +736,19 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     def dtype(self) -> DtypeObj:
         return self._dtype
 
+    @property
+    def _pandas_dtype(self) -> DtypeObj:
+        """Logical dtype for pandas, even after filling the last missing value."""
+        dtype = self.dtype
+        if (
+            isinstance(dtype, np.dtype)
+            and dtype.kind == "b"
+            and dtype.metadata
+            and dtype.metadata.get("cudf_pandas_object")
+        ):
+            return np.dtype("object")
+        return dtype
+
     @cached_property
     def size(self) -> int:
         return self.plc_column.size()
@@ -1190,14 +1203,14 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             # xref https://github.com/NVIDIA/cudf/issues/21120
             # TODO: Revisit using pa_array.to_pandas() once pandas 3.0 is supported
             np_array = pa_array.to_numpy(zero_copy_only=False, writable=True)
-            if (
-                self.dtype == np.dtype("bool")
-                and pa_array.null_count
-                and self._PANDAS_NA_VALUE is np.nan
+            if self.dtype.kind == "b" and self._pandas_dtype == np.dtype(
+                "object"
             ):
                 # Arrow uses None for null booleans. pandas expansion uses
                 # object NaN while cuDF retains the boolean mask on device.
-                np_array[pd.isna(np_array)] = np.nan
+                np_array = np_array.astype(object, copy=False)
+                if pa_array.null_count:
+                    np_array[pd.isna(np_array)] = np.nan
             return pd.Index(
                 np_array,
                 dtype=np_array.dtype,

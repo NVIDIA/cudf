@@ -313,3 +313,79 @@ def test_loc_append_ordered_categorical(first):
             obj.loc[1, "a"] = 2
     assert_eq(actual, expected)
     assert actual["grade"].min() == expected["grade"].min()
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 restores extension dtypes"
+)
+@pytest.mark.parametrize(
+    "dtype,value",
+    [
+        ("Int64", 1),
+        ("Int32", None),
+        ("Int64", pd.NA),
+        ("Int64", np.nan),
+        ("boolean", True),
+        ("Float32", 1.5),
+    ],
+)
+def test_loc_first_row_keeps_extension_dtype(dtype, value):
+    expected = pd.DataFrame({"a": pd.Series([], dtype=dtype)})
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.loc[0] = [value]
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("index", [["r"], ["r", "s"], ["r", "r", "s"]])
+def test_loc_new_arrow_string_column(index):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"a": range(len(index))}, index=index)
+        frame.loc["r", "new"] = pa.scalar("x")
+    assert frame["new"].to_arrow().to_pylist() == [
+        "x" if label == "r" else None for label in index
+    ]
+
+
+@pytest.mark.parametrize("left", [2**53, 2**53 + 1])
+@pytest.mark.parametrize("size", [1, 2])
+def test_loc_new_wide_interval_column(left, size):
+    span = pd.Interval(left, left + 1)
+    # pandas expands through float64, collapsing one of these bounds.
+    with cudf.option_context("mode.pandas_compatible", False):
+        frame = cudf.DataFrame({"a": range(size)})
+        frame.loc[0, "span"] = span
+    result = frame["span"]
+    assert result.dtype.subtype == np.dtype("int64")
+    assert result.to_arrow().to_pylist() == [
+        {"left": left, "right": left + 1},
+        *([None] if size > 1 else []),
+    ]
+    converted = result.to_pandas()
+    assert converted.iloc[0] == span
+    if size > 1:
+        assert pd.isna(converted.iloc[1])
+
+
+def test_masked_boolean_without_expansion():
+    with cudf.option_context("mode.pandas_compatible", True):
+        series = cudf.Series([True, None], dtype="bool")
+        assert series.iloc[1] is pd.NA
+        assert series.to_pandas().iloc[1] is None
+        assert series.to_frame().dtypes.iloc[0] == np.dtype("bool")
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+def test_loc_warning_hook_preserves_inplace_changes(monkeypatch):
+    series = cudf.Series([1])
+
+    def mutate(*args, **kwargs):
+        series.index.name = "new"
+        series.iloc[:] = 7
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", mutate)
+        series.loc[1] = 1.5
+    expected = pd.Series([7.0, 1.5], index=pd.RangeIndex(2, name="new"))
+    assert_eq(series, expected)

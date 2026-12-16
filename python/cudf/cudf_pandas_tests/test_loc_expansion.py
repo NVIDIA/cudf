@@ -203,7 +203,7 @@ def test_loc_first_value(dtype, value, monkeypatch):
         assert pd.isna(result.iloc[0])
     else:
         assert result.iloc[0] == int(value)
-        assert_eq(result, expected)
+    assert_eq(result, expected)
 
 
 @pytest.mark.parametrize("case", ["mixed", "NA", "bool"])
@@ -278,3 +278,23 @@ def test_loc_unassigned_boolean_warning_as_error(monkeypatch):
             pd.errors.Pandas4Warning, match="incompatible dtype"
         ):
             frame.loc[1, "a"] = 2
+
+
+def test_loc_boolean_column_stays_object_after_fill(monkeypatch):
+    expected = pd.DataFrame({"b": [False, True]})
+    actual = xpd.DataFrame({"b": [False, True]})
+    for row, value in enumerate((True, False)):
+        expected.loc[row, "flag"] = value
+        with monkeypatch.context() as m:
+            m.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+            actual.loc[row, "flag"] = value
+            assert actual["flag"].dtype == expected["flag"].dtype
+            assert_eq(actual.dtypes._fsproxy_slow, expected.dtypes)
+            for dtype in ("bool", "object"):
+                selected = actual.select_dtypes(include=dtype)
+                assert_eq(
+                    selected._fsproxy_wrapped,
+                    expected.select_dtypes(include=dtype),
+                )
+            assert_eq(actual._fsproxy_wrapped, expected)
+    assert_eq(actual._fsproxy_slow, expected)

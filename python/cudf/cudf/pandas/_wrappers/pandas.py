@@ -10,7 +10,6 @@ import operator
 import os
 import pickle
 
-import numpy as np
 import pandas as pd
 
 # cuGraph third party integration test, test_cugraph_from_pandas_adjacency,
@@ -367,13 +366,11 @@ if ipython_shell:
 
 
 def _Series_dtype(self):
-    dtype = self._fsproxy_wrapped.dtype
-    if (
-        dtype == np.dtype("bool")
-        and self._fsproxy_state is _State.FAST
-        and self._fsproxy_wrapped._column.null_count
-    ):
-        return np.dtype("object")
+    dtype = (
+        self._fsproxy_wrapped._column._pandas_dtype
+        if self._fsproxy_state is _State.FAST
+        else self._fsproxy_wrapped.dtype
+    )
     if isinstance(
         dtype,
         (
@@ -1293,11 +1290,14 @@ _DataFrameIlocIndexer = make_intermediate_proxy_type(
 
 
 def _loc_setitem(self, key, value):
-    from cudf.core.indexed_frame import _warn_incompatible_expansion_dtype
+    from cudf.core.indexed_frame import (
+        _FrameIndexer,
+        _warn_incompatible_expansion_dtype,
+    )
 
     def setitem(assign, indexer, key, value):
         pending = []
-        if not isinstance(indexer, pd.core.indexing._LocIndexer):
+        if isinstance(indexer, _FrameIndexer):
             # Use a fresh indexer so nested and later calls cannot share warnings.
             indexer = indexer._frame.loc
             indexer._cast_warnings = pending

@@ -405,7 +405,10 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                 self._frame.index = (
                     idx if idx is not None else cudf.RangeIndex(len(new_ser))
                 )
-            self._frame._data.insert(key[1], new_ser._column)
+            col = new_ser._column
+            if not (isinstance(key[0], slice) and key[0] == slice(None)):
+                col = self._promote_expanding_bool(col)
+            self._frame._data.insert(key[1], col)
         else:
             if is_scalar(value):
                 try:
@@ -507,6 +510,21 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                         for i, (old, new) in enumerate(
                             zip(self._frame._columns, columns, strict=True)
                         ):
+                            if is_pandas_nullable_extension_dtype(old.dtype):
+                                if new.dtype.kind not in "Mm" and pd.isna(
+                                    row.iloc[i]
+                                ):
+                                    columns[i] = column_empty(
+                                        1, dtype=old.dtype
+                                    )
+                                    continue
+                                if (
+                                    new.dtype.kind == old.dtype.kind
+                                    or new.dtype.kind in "iu"
+                                    and old.dtype.kind in "iu"
+                                ) and new.can_cast_safely(old.dtype):
+                                    columns[i] = new.astype(old.dtype)
+                                    continue
                             if (
                                 old.dtype != new.dtype
                                 and old.dtype != np.dtype("object")
@@ -667,7 +685,14 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
         else:
             index = frame.index
             data = frame._data._from_columns_like_self(frame._columns)
-        value_col = as_column(value, length=1)
+        # A typed scatter needs one value per matching row for duplicate labels.
+        scatter = isinstance(value, (pa.Scalar, pd.Interval))
+        size = (
+            len(positions)
+            if scatter and isinstance(positions, ColumnBase)
+            else 1
+        )
+        value_col = as_column(value, length=size)
         dtype = value_col.dtype
         if (
             isinstance(dtype, np.dtype)
@@ -675,20 +700,26 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
             and _can_promote_expanding_integer(value_col, value)
         ):
             dtype = np.dtype("float64")
-        elif isinstance(dtype, IntervalDtype) and dtype.subtype.kind in "iu":
+        elif (
+            isinstance(value, pd.Interval)
+            and isinstance(dtype, IntervalDtype)
+            and dtype.subtype.kind in "iu"
+            and all(
+                int(float(bound)) == int(bound)
+                for bound in (value.left, value.right)
+            )
+        ):
             dtype = IntervalDtype(np.dtype("float64"), closed=dtype.closed)
             value_col = value_col.astype(dtype)
         series = Series._from_column(
             column_empty(len(index), dtype), index=index
         )
-        series.iloc[positions] = (
-            value_col if isinstance(dtype, IntervalDtype) else value
-        )
+        series.iloc[positions] = value_col if scatter else value
         if not len(data):
             data.label_dtype = frame._data.to_pandas_index.insert(
                 0, name
             ).dtype
-        data.insert(name, series._column)
+        data.insert(name, self._promote_expanding_bool(series._column))
         frame._data, frame._index = data, index
 
 
@@ -1643,11 +1674,18 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         string                 str
         dtype: object
         """
-        result_dict = dict(self._dtypes)
+        return pd.Series(
+            self._reported_dtypes(),
+            index=self._data.to_pandas_index,
+            dtype="object",
+        )
+
+    def _reported_dtypes(self):
+        result_dict = {
+            key: col._pandas_dtype for key, col in self._data.items()
+        }
         if cudf.get_option("mode.pandas_compatible"):
             for key, value in result_dict.items():
-                if value == np.dtype("bool") and self._data[key].null_count:
-                    result_dict[key] = np.dtype("object")
                 if isinstance(
                     value,
                     (
@@ -1662,10 +1700,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         f"Column '{key}' has {type(value).__name__}, which is not supported in pandas."
                     )
 
-        result = pd.Series(
-            result_dict, index=self._data.to_pandas_index, dtype="object"
-        )
-        return result
+        return result_dict
 
     @property
     def ndim(self) -> int:
@@ -7950,6 +7985,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             ) or entry is float:
                 # np.dtype("float") coerces to np.float64 from Numpy 1.20
                 return (np.float64, np.float32)
+            elif entry in ("bool", bool, np.bool_):
+                return (np.bool_,)
+            elif entry in ("object", object, np.object_):
+                return (np.object_,)
             return (pd.core.dtypes.common.infer_dtype_from_object(entry),)
 
         include, exclude = (
@@ -8004,13 +8043,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 )
             )
 
+        dtypes = self._reported_dtypes()
         if (
             np.object_ in include
             and str not in include
             and str not in exclude
             and any(
                 isinstance(dtype, pd.StringDtype) and dtype.na_value is np.nan
-                for _, dtype in self._dtypes
+                for dtype in dtypes.values()
             )
         ):
             warnings.warn(
@@ -8025,7 +8065,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         to_select = [
             label
-            for label, dtype in self._dtypes
+            for label, dtype in dtypes.items()
             if (not include or dtype_predicate(dtype, include))
             and (not exclude or not dtype_predicate(dtype, exclude))
         ]

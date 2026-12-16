@@ -103,11 +103,7 @@ class NumericalColumn(NumericalBaseColumn):
     def _PANDAS_NA_VALUE(self) -> ScalarLike:
         """NumPy floats and expanded pandas booleans use NaN for missing values."""
         if isinstance(self.dtype, np.dtype) and (
-            self.dtype.kind == "f"
-            or (
-                self.dtype.kind == "b"
-                and cudf.get_option("mode.pandas_compatible")
-            )
+            self.dtype.kind == "f" or self._pandas_dtype == np.dtype("object")
         ):
             return np.nan
         return super()._PANDAS_NA_VALUE

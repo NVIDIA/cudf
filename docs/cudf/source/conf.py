@@ -893,6 +893,7 @@ nitpick_ignore = [
     ("py:class", "CudaStreamLike"),
     ("py:class", "Datasource"),
     ("py:class", "Kind"),
+    ("py:class", "overflow_policy"),
     ("py:class", "PyarrowDataType"),
     ("py:class", "Span"),
     ("py:class", "SupportsArrayInterface"),

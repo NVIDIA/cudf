@@ -659,10 +659,12 @@ def _truncate_frame(dtype: pl.DataType) -> pl.LazyFrame:
                 time_unit="ns",
                 eager=True,
             ),
+            # A sparse range still exercises nonaligned rounding without
+            # creating hundreds of tiny partitions in the streaming tests.
             pl.datetime_range(
                 datetime.datetime(2026, 1, 5, 9, 30),
                 datetime.datetime(2026, 1, 5, 16, 0),
-                "1m7s131us",
+                "13m7s131us",
                 time_unit="ns",
                 eager=True,
             ),

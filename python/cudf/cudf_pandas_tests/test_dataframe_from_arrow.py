@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 from contextlib import ExitStack
 
 import numpy as np
@@ -121,15 +122,21 @@ def test_from_arrow_index_metadata(index, unit, monkeypatch):
     "name",
     ["__index_level_0__", "__index_level_1__", "__index_level_x__", "rows"],
 )
-@pytest.mark.parametrize("as_range", [False, True])
-def test_from_arrow_generated_index_name(name, as_range, monkeypatch):
+@pytest.mark.parametrize("kind", ["range", "named", "unnamed"])
+def test_from_arrow_logical_index_name(name, kind, monkeypatch):
     with disable_module_accelerator():
         index = (
             pd.RangeIndex(5, 9, 2, name=name)
-            if as_range
+            if kind == "range"
             else pd.Index([9, 3], name=name)
         )
         table = pa.Table.from_pandas(pd.DataFrame({"a": [1, 2]}, index=index))
+        if kind == "unnamed":
+            metadata = table.schema.pandas_metadata
+            metadata["columns"][-1]["name"] = None
+            table = table.replace_schema_metadata(
+                {b"pandas": json.dumps(metadata)}
+            )
         expected = pd.DataFrame.from_arrow(table)
         expected_reset = expected.reset_index()
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")

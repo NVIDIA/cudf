@@ -347,14 +347,18 @@ def _from_arrow_fast(data):
             "Arrow conversion requires pandas dtype handling"
         )
     result = cudf.DataFrame.from_arrow(data)
-    # Arrow clears generated names only for physical index fields.
-    # A RangeIndex described solely by metadata retains its name.
+    # Physical field names need not be logical index names. A RangeIndex
+    # described solely by metadata already has its logical name.
     if metadata and (index := metadata.get("index_columns")):
         field = index[0]
-        if isinstance(field, str) and re.match(
-            r"^__index_level_\d+__$", field
-        ):
-            result.index.name = None
+        if isinstance(field, str):
+            position = data.schema.get_field_index(field)
+            if position >= 0:
+                result.index.name = (
+                    None
+                    if re.match(r"^__index_level_\d+__$", field)
+                    else metadata["columns"][position]["name"]
+                )
     # pandas promotes plain Arrow integer columns containing nulls to float.
     for name, col in zip(data.column_names, data.columns, strict=True):
         if pa.types.is_integer(col.type) and col.null_count:

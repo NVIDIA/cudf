@@ -4100,7 +4100,6 @@ NODEIDS_THAT_FAIL = {
 # --collect-skipped collects them with skip markers instead.
 NODEIDS_PATHS_TO_SKIP: dict[str, str] = {
     "tests/arithmetic/test_array_ops.py": "Tests private pandas APIs, for example pandas.core.ops.array_ops.comparison_op",
-    "tests/arrays/floating/test_contains.py": "Tests private pandas APIs, for example the _data attribute",
     "tests/arrays/sparse/test_libsparse.py": "Tests private pandas APIs",
     "tests/arrays/test_ndarray_backed.py": "Tests private pandas APIs, for example pandas.core.arrays.Categorical._empty",
     "tests/construction/test_extract_array.py": "Tests private pandas APIs, for example pandas.core.construction.extract_array",
@@ -4359,6 +4358,8 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/arrays/datetimes/test_constructors.py::TestDatetimeArrayConstructor::test_copy": "Tests private pandas APIs, for example the _ndarray attribute",
     "tests/arrays/datetimes/test_reductions.py::TestReductions::test_mean_2d": "Tests private pandas APIs, for example the _data attribute",
     "tests/arrays/floating/test_construction.py::test_floating_array_constructor_copy": "Tests private pandas APIs, for example the _data attribute",
+    "tests/arrays/floating/test_contains.py::test_contains_nan[False]": "Tests private pandas APIs, for example the _data attribute",
+    "tests/arrays/floating/test_contains.py::test_contains_nan[True]": "Tests private pandas APIs, for example the _data attribute",
     "tests/arrays/integer/test_construction.py::test_integer_array_constructor_copy": "Tests private pandas APIs, for example the _data attribute",
     "tests/arrays/interval/test_interval.py::TestMethods::test_where_raises[other0]": "Tests private pandas APIs, for example the _where attribute",
     "tests/arrays/interval/test_interval.py::TestMethods::test_where_raises[other1]": "Tests private pandas APIs, for example the _where attribute",
@@ -7874,7 +7875,6 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/indexes/multi/test_copy.py::test_copy_deep_false_retains_id": "Tests private pandas APIs, for example the _id attribute",
     "tests/indexes/multi/test_copy.py::test_shallow_copy": "Tests private pandas APIs, for example the _view attribute",
     "tests/indexes/multi/test_equivalence.py::test_is_all_dates": "Tests private pandas APIs, for example the _is_all_dates attribute",
-    "tests/indexes/multi/test_formats.py::test_repr_roundtrip_raises": "Inspects the lazy pandas module __dict__ with vars(pandas)",
     "tests/indexes/multi/test_get_level_values.py::test_get_level_values_when_periods": "Tests private pandas APIs, for example the _get_level_values attribute",
     "tests/indexes/multi/test_get_set.py::test_get_level_number_integer": "Tests private pandas APIs, for example the _get_level_number attribute",
     "tests/indexes/multi/test_get_set.py::test_get_level_number_out_of_bounds": "Tests private pandas APIs, for example the _get_level_number attribute",
@@ -7910,14 +7910,6 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/indexes/multi/test_sorting.py::test_reconstruct_sort": "Tests private pandas APIs, for example the _sort_levels_monotonic attribute",
     "tests/indexes/numeric/test_indexing.py::TestGetIndexer::test_get_loc_masked_na_and_nan[False]": "Flaky/version-sensitive cudf.pandas dispatch",
     "tests/indexes/numeric/test_indexing.py::TestGetLoc::test_get_loc_overflows": "Tests private pandas APIs, for example the _engine attribute",
-    "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float32-float]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float32-float_dec]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float32-mixed]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float32-mixed_dec]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float64-float]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float64-float_dec]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float64-mixed]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float64-mixed_dec]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
     "tests/indexes/numeric/test_numeric.py::TestNumericInt::test_is_monotonic": "Tests private pandas APIs, for example the _is_strictly_monotonic_increasing attribute",
     "tests/indexes/numeric/test_numeric.py::TestNumericInt::test_is_strictly_monotonic": "Tests private pandas APIs, for example the _is_strictly_monotonic_increasing attribute",
     "tests/indexes/period/methods/test_astype.py::TestPeriodIndexAsType::test_astype_object": "Tests private pandas APIs, for example the _mpl_repr attribute",
@@ -7955,7 +7947,6 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/indexes/ranges/test_range.py::TestRangeIndex::test_is_monotonic": "Tests private pandas APIs, for example the _is_strictly_monotonic_increasing attribute",
     "tests/indexes/ranges/test_range.py::TestRangeIndex::test_min_fitting_element": "Tests private pandas APIs, for example pandas.core.indexes.range.min_fitting_element",
     "tests/indexes/ranges/test_range.py::TestRangeIndex::test_nbytes_pypy_compat": "Tests private pandas APIs, for example pandas.core.indexes.range.getsizeof",
-    "tests/indexes/ranges/test_range.py::TestRangeIndex::test_repr_roundtrip": "Inspects the lazy pandas module __dict__ with vars(pandas)",
     "tests/indexes/test_any_index.py::TestConversion::test_to_series_with_arguments[bool-dtype]": "Tests private pandas APIs, for example the _values attribute",
     "tests/indexes/test_any_index.py::TestConversion::test_to_series_with_arguments[bool-object]": "Tests private pandas APIs, for example the _values attribute",
     "tests/indexes/test_any_index.py::TestConversion::test_to_series_with_arguments[categorical]": "Tests private pandas APIs, for example the _values attribute",
@@ -8311,20 +8302,6 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/indexes/test_old_base.py::TestBase::test_memory_usage_doesnt_trigger_engine[uint32]": "Tests private pandas APIs, for example the _cache attribute",
     "tests/indexes/test_old_base.py::TestBase::test_memory_usage_doesnt_trigger_engine[uint64]": "Tests private pandas APIs, for example the _cache attribute",
     "tests/indexes/test_old_base.py::TestBase::test_memory_usage_doesnt_trigger_engine[uint8]": "Tests private pandas APIs, for example the _cache attribute",
-    "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index0]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index10]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index11]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index12]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index13]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index1]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index2]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index3]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index4]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index5]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index6]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index7]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index8]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index9]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
     "tests/indexes/test_old_base.py::TestBase::test_shallow_copy_shares_cache[simple_index0]": "Tests private pandas APIs, for example the _cache attribute",
     "tests/indexes/test_old_base.py::TestBase::test_shallow_copy_shares_cache[simple_index10]": "Tests private pandas APIs, for example the _cache attribute",
     "tests/indexes/test_old_base.py::TestBase::test_shallow_copy_shares_cache[simple_index11]": "Tests private pandas APIs, for example the _cache attribute",
@@ -8882,11 +8859,6 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/indexing/test_indexing.py::TestDatetimelikeCoercion::test_setitem_dt64_string_values['dateutil/US/Pacific'-setitem-key2-array0]": "Asserts private APIs",
     "tests/indexing/test_indexing.py::TestDatetimelikeCoercion::test_setitem_dt64_string_values['dateutil/US/Pacific'-setitem-key2-array1]": "Asserts private APIs",
     "tests/indexing/test_indexing.py::TestDatetimelikeCoercion::test_setitem_dt64_string_values['dateutil/US/Pacific'-setitem-key2-list]": "Asserts private APIs",
-    **_datetime_setitem_skips(
-        "<DstTzInfo 'US/Pacific' LMT-1 day, 16:07:00 STD>",
-        "<UTC>0",
-        "<UTC>1",
-    ),
     "tests/indexing/test_indexing.py::TestDatetimelikeCoercion::test_setitem_dt64_string_values[None-iloc-key0-Categorical]": "Asserts private APIs",
     "tests/indexing/test_indexing.py::TestDatetimelikeCoercion::test_setitem_dt64_string_values[None-iloc-key0-Index]": "Asserts private APIs",
     "tests/indexing/test_indexing.py::TestDatetimelikeCoercion::test_setitem_dt64_string_values[None-iloc-key0-array0]": "Asserts private APIs",
@@ -9067,9 +9039,6 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/indexing/test_indexing.py::TestDatetimelikeCoercion::test_setitem_dt64_string_values[datetime.timezone.utc-setitem-key2-array0]": "Asserts private APIs",
     "tests/indexing/test_indexing.py::TestDatetimelikeCoercion::test_setitem_dt64_string_values[datetime.timezone.utc-setitem-key2-array1]": "Asserts private APIs",
     "tests/indexing/test_indexing.py::TestDatetimelikeCoercion::test_setitem_dt64_string_values[datetime.timezone.utc-setitem-key2-list]": "Asserts private APIs",
-    **_datetime_setitem_skips(
-        "pytz.FixedOffset(-300)", "pytz.FixedOffset(300)"
-    ),
     "tests/indexing/test_indexing.py::TestDatetimelikeCoercion::test_setitem_dt64_string_values[tzlocal()-iloc-key0-Categorical]": "Asserts private APIs",
     "tests/indexing/test_indexing.py::TestDatetimelikeCoercion::test_setitem_dt64_string_values[tzlocal()-iloc-key0-Index]": "Asserts private APIs",
     "tests/indexing/test_indexing.py::TestDatetimelikeCoercion::test_setitem_dt64_string_values[tzlocal()-iloc-key0-array0]": "Asserts private APIs",
@@ -10582,28 +10551,6 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/io/sas/test_sas7bdat.py::test_encoding_options": "Tests private pandas APIs, for example pandas.io.sas.sas7bdat.SAS7BDATReader",
     "tests/io/sas/test_sas7bdat.py::test_string_fast_path_blank_missing": "Tests private pandas APIs, for example pandas.io.sas.sas7bdat.SAS7BDATReader",
     "tests/io/sas/test_sas7bdat.py::test_string_fast_path_invalid_utf8": "Tests private pandas APIs, for example pandas.io.sas.sas7bdat.SAS7BDATReader",
-    **{
-        f"tests/io/sas/test_sas7bdat.py::test_string_fast_path_matches_object_path[{chunked}-{name}-{encoding}]": "Tests private pandas APIs, for example pandas.io.sas.sas7bdat.SAS7BDATReader"
-        for chunked in (False, True)
-        for name in (
-            "load_log",
-            "productsales",
-            "test1",
-            "test16",
-            "test2",
-            "test3",
-        )
-        for encoding in (
-            "ascii",
-            "cp037",
-            "cp1251",
-            "cp1252",
-            "cp437",
-            "latin-1",
-            "latin9",
-            "utf-8",
-        )
-    },
     "tests/io/sas/test_sas7bdat.py::test_string_fast_path_respects_string_storage": "Tests private pandas APIs, for example pandas.io.sas.sas7bdat.SAS7BDATReader",
     "tests/io/sas/test_sas7bdat.py::test_string_fast_path_skipped[kwargs0]": "Tests private pandas APIs, for example pandas.io.sas.sas7bdat.SAS7BDATReader",
     "tests/io/sas/test_sas7bdat.py::test_string_fast_path_skipped[kwargs1]": "Tests private pandas APIs, for example pandas.io.sas.sas7bdat.SAS7BDATReader",
@@ -11484,23 +11431,6 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/scalar/timestamp/test_constructors.py::test_constructor_ambiguous_dst": "Tests private pandas APIs, for example the _value attribute",
     "tests/scalar/timestamp/test_constructors.py::test_constructor_before_dst_switch[1552211999999999872]": "Tests private pandas APIs, for example the _value attribute",
     "tests/scalar/timestamp/test_constructors.py::test_constructor_before_dst_switch[1552211999999999999]": "Tests private pandas APIs, for example the _value attribute",
-    **{
-        f"tests/scalar/timestamp/test_formats.py::TestTimestampRendering::test_repr[{date}-{freq}-{tz}]": "Inspects the lazy pandas module __dict__ with vars(pandas)"
-        for date in (
-            "2014-01-01 00:00:00.000000001",
-            "2014-01-01 09:00",
-            "2014-03-07",
-        )
-        for freq in ("D", "M", "N", "S")
-        for tz in (
-            "Asia/Tokyo",
-            "US/Eastern",
-            "UTC",
-            "dateutil/America/Los_Angeles",
-        )
-    },
-    "tests/scalar/timestamp/test_formats.py::TestTimestampRendering::test_repr_utcoffset": "Inspects the lazy pandas module __dict__ with vars(pandas)",
-    "tests/scalar/timestamp/test_formats.py::TestTimestampRendering::test_to_timestamp_repr_is_code": "Inspects the lazy pandas module __dict__ with vars(pandas)",
     "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_addition_doesnt_downcast_reso": "Tests private pandas APIs, for example the _creso attribute",
     "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_addsub_offset[ms-'+01:15']": "Tests private pandas APIs, for example the _creso attribute",
     "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_addsub_offset[ms-'-02:15']": "Tests private pandas APIs, for example the _creso attribute",
@@ -13612,6 +13542,42 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/window/test_ewm.py::test_ewm_getitem_attributes_retained[True-True-span]": "Tests private pandas APIs, for example the _attributes attribute",
 }
 
+# Keep generated parameter groups separate from the literal keys sorted
+# by sort_plugin_dictionaries.py.
+NODEIDS_TO_SKIP.update(
+    _datetime_setitem_skips(
+        "<DstTzInfo 'US/Pacific' LMT-1 day, 16:07:00 STD>",
+        "<UTC>0",
+        "<UTC>1",
+        "pytz.FixedOffset(-300)",
+        "pytz.FixedOffset(300)",
+    )
+)
+NODEIDS_TO_SKIP.update(
+    {
+        f"tests/io/sas/test_sas7bdat.py::test_string_fast_path_matches_object_path[{chunked}-{name}-{encoding}]": "Tests private pandas APIs, for example pandas.io.sas.sas7bdat.SAS7BDATReader"
+        for chunked in (False, True)
+        for name in (
+            "load_log",
+            "productsales",
+            "test1",
+            "test16",
+            "test2",
+            "test3",
+        )
+        for encoding in (
+            "ascii",
+            "cp037",
+            "cp1251",
+            "cp1252",
+            "cp437",
+            "latin-1",
+            "latin9",
+            "utf-8",
+        )
+    }
+)
+
 if not PANDAS_GE_31:
     NODEIDS_TO_SKIP.update(
         {
@@ -13684,13 +13650,14 @@ if not PANDAS_GE_31:
             "tests/strings/test_strings.py::test_has_regex_unsupported_code[a|b-False]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
             "tests/strings/test_strings.py::test_has_regex_unsupported_code[test\\\\(\\\\?\\\\=ing\\\\)-False]": "Tests private pandas APIs, for example pandas.core.arrays._arrow_string_mixins.ArrowStringArrayMixin._has_unsupported_regex",
             "tests/test_sorting.py::TestSafeSort::test_codes_out_of_bound": "Tests private pandas APIs, for example pandas.core.algorithms.safe_sort",
+            "tests/tseries/offsets/test_business_day.py::TestBusinessDay::test_apply_corner": "Tests private pandas APIs, for example pandas._libs.tslibs.offsets.ApplyTypeError",
         }
     )
 
 if PANDAS_GE_31:
     NODEIDS_TO_SKIP.update(
         {
-            "tests/indexes/ranges/test_range.py::TestRangeIndex::test_repr": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/arrays/floating/test_contains.py::test_hasnans_from_arrow[False]": "Tests private pandas APIs, for example the _data attribute",
             "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_frame_with_scalar[__add__-object]": "Strict XPASS from an upstream pandas 3.1.1 xfail, also on unaccelerated pandas",
             "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_frame_with_scalar[__floordiv__-object]": "Strict XPASS from an upstream pandas 3.1.1 xfail, also on unaccelerated pandas",
             "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_frame_with_scalar[__mod__-object]": "Strict XPASS from an upstream pandas 3.1.1 xfail, also on unaccelerated pandas",
@@ -13703,6 +13670,50 @@ if PANDAS_GE_31:
             "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_frame_with_scalar[__rtruediv__-object]": "Strict XPASS from an upstream pandas 3.1.1 xfail, also on unaccelerated pandas",
             "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_frame_with_scalar[__sub__-object]": "Strict XPASS from an upstream pandas 3.1.1 xfail, also on unaccelerated pandas",
             "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_frame_with_scalar[__truediv__-object]": "Strict XPASS from an upstream pandas 3.1.1 xfail, also on unaccelerated pandas",
+            "tests/indexes/multi/test_formats.py::test_repr_roundtrip_raises": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float32-float]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float32-float_dec]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float32-mixed]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float32-mixed_dec]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float64-float]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float64-float_dec]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float64-mixed]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/numeric/test_numeric.py::TestFloatNumericIndex::test_repr_roundtrip[float64-mixed_dec]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/ranges/test_range.py::TestRangeIndex::test_repr": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/ranges/test_range.py::TestRangeIndex::test_repr_roundtrip": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index0]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index10]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index11]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index12]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index13]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index1]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index2]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index3]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index4]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index5]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index6]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index7]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index8]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/indexes/test_old_base.py::TestBase::test_repr_roundtrip[simple_index9]": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/scalar/timestamp/test_formats.py::TestTimestampRendering::test_repr_utcoffset": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+            "tests/scalar/timestamp/test_formats.py::TestTimestampRendering::test_to_timestamp_repr_is_code": "Inspects the lazy pandas module __dict__ with vars(pandas)",
+        }
+    )
+    NODEIDS_TO_SKIP.update(
+        {
+            f"tests/scalar/timestamp/test_formats.py::TestTimestampRendering::test_repr[{date}-{freq}-{tz}]": "Inspects the lazy pandas module __dict__ with vars(pandas)"
+            for date in (
+                "2014-01-01 00:00:00.000000001",
+                "2014-01-01 09:00",
+                "2014-03-07",
+            )
+            for freq in ("D", "M", "N", "S")
+            for tz in (
+                "Asia/Tokyo",
+                "US/Eastern",
+                "UTC",
+                "dateutil/America/Los_Angeles",
+            )
         }
     )
 

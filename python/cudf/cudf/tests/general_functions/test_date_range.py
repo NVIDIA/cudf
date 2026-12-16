@@ -437,3 +437,46 @@ def test_date_range_repeated_hour_after_reading_local_time():
     expected = pd.Series(pd.date_range(**kwargs))
     assert_eq(source.dt.tz_localize(None), expected.dt.tz_localize(None))
     assert_eq(source, expected)
+
+
+@pytest.mark.parametrize("freq", ["W", "2W-SAT", "h", "D"])
+@pytest.mark.parametrize("zone", [None, "US/Eastern"])
+@pytest.mark.parametrize("subtract", [False, True])
+def test_date_range_scalar_shift_frequency(freq, zone, subtract):
+    kwargs = {"start": "2024-01-07", "periods": 3, "freq": freq, "tz": zone}
+    source = cudf.date_range(**kwargs)
+    reference = pd.date_range(**kwargs)
+    delta = pd.Timedelta(days=1)
+    actual = source - delta if subtract else source + delta
+    expected = reference - delta if subtract else reference + delta
+    assert actual.freq == expected.freq
+    assert actual.to_arrow().equals(pa.Array.from_pandas(expected))
+    if isinstance(source.freq, pd.offsets.Week):
+        assert (
+            actual.inferred_freq
+            == pd.DatetimeIndex(expected, freq="infer").freq
+        )
+
+
+@pytest.mark.parametrize("weekday", [None, 3, 6])
+def test_index_from_pandas_week_offset(weekday):
+    source = pd.date_range(
+        "2024-01-04", periods=3, freq=pd.offsets.Week(weekday=weekday)
+    )
+    actual = cudf.Index(source)
+    assert actual.freq == source.freq
+    assert actual.to_arrow().equals(pa.Array.from_pandas(source))
+
+
+@pytest.mark.parametrize(
+    "start,reason",
+    [("2024-03-10 02:30", "nonexistent"), ("2024-11-03 01:30", "ambiguous")],
+)
+@pytest.mark.parametrize(
+    "bounds", [{"freq": "h"}, {"end": "2024-11-07 00:00"}]
+)
+def test_date_range_invalid_naive_endpoint(start, reason, bounds):
+    kwargs = {"start": start, "tz": "US/Eastern", "periods": 3, **bounds}
+    for make_range in (pd.date_range, cudf.date_range):
+        with pytest.raises(ValueError, match=reason):
+            make_range(**kwargs)

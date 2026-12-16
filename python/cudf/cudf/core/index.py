@@ -1719,11 +1719,14 @@ class Index(SingleColumnFrame):
             other_name = getattr(other, "name", self.name)
 
         ret.name = self.name if _is_same_name(self.name, other_name) else None
-        # pandas preserves the freq on a DatetimeIndex when shifting it by a
-        # constant timedelta / Tick offset (vector shifts drop the freq).
+        # A scalar shift preserves fixed ticks. A calendar day also has
+        # fixed duration for timezone-naive timestamps.
         if (
             isinstance(self, DatetimeIndex)
-            and self.freq is not None
+            and (
+                isinstance(self.freq, pd.offsets.Tick)
+                or (self.tz is None and isinstance(self.freq, pd.offsets.Day))
+            )
             and op in {"__add__", "__sub__"}
             and isinstance(ret, DatetimeIndex)
             and is_scalar(other)
@@ -3889,12 +3892,18 @@ class DatetimeIndex(Index):
             # special case of YS-JAN, YS-FEB, etc
             # 365 days is allowable, but if it's the first of the month, pandas
             # has a special freq for it, which would take more work to determine
-            # same with specifically 7 day intervals, where pandas has a unique
-            # frequency depending on the day of the week corresponding to the days
             if freq == pd.Timedelta("365 days") and not self.is_year_end.all():
                 raise NotImplementedError("Can't infer anchored year start")
-            elif freq == pd.Timedelta("7 days"):
-                raise NotImplementedError("Can't infer anchored week")
+            # Infer the weekday from the shifted values, since scalar
+            # arithmetic can move a weekly series to a different day.
+            week = pd.Timedelta(weeks=1)
+            if freq and freq % week == pd.Timedelta(0):
+                if len(self) < 3:
+                    return None
+                return pd.offsets.Week(
+                    n=int(freq // week),
+                    weekday=pd.Timestamp(self[0]).weekday(),
+                )
 
             cmps = freq.components
 
@@ -5887,7 +5896,7 @@ def _as_index(
         return cudf.DatetimeIndex._from_data(
             {None: as_column(data, nan_as_null=nan_as_null)},
             name=data.name,
-            freq=data.freq.freqstr if data.freq else None,
+            freq=data.freq,
         )
     elif isinstance(data, pd.MultiIndex):
         if dtype is not None:

@@ -994,6 +994,10 @@ def date_range(
     have periods linearly spaced elements between start and end (inclusive on both
     sides).
 
+    For sub-day ticks and linear interpolation, a naive endpoint in a
+    daylight saving gap or repeated hour raises ``ValueError``. Supply a
+    timezone-aware endpoint to distinguish repeated instants.
+
     For spans whose relative tick count reaches the signed 64-bit limit
     when rounded to a float, cuDF interpolates with exact integer arithmetic.
     With at least two periods, cuDF always preserves both endpoints.

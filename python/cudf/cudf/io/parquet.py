@@ -1978,18 +1978,35 @@ class ParquetWriter:
             if explicit:
                 self._index_dtype = np.dtype("int64")
 
+        self._validate_index(idx, partitions_info)
+        self._write_table(table, partitions_info)
+
+    def _validate_index(self, idx, partitions_info):
+        dtype = self._index_dtype
+        if not self._write_index or dtype is None:
+            return
+        # Reject incompatible indexes before appending any rows.
+        if idx.dtype.kind != "i":
+            raise TypeError(
+                f"Incompatible index dtype {idx.dtype}, expected {dtype}"
+            )
+        col = idx._column
+        if col.dtype == dtype or col.can_cast_safely(dtype):
+            return
+        # Each writer consumes only its assigned slices of the grouped table.
+        if not partitions_info or any(
+            not col.slice(start, start + size).can_cast_safely(dtype)
+            for start, size in partitions_info
+            if size
+        ):
+            raise OverflowError(f"Index values do not fit in {dtype}")
+
+    def _write_table(self, table, partitions_info):
         columns = table._columns
         if self._write_index:
+            idx = table.index
             dtype = self._index_dtype
-            # Reject incompatible indexes before the native writer can
-            # invalidate the footer for the preceding chunks.
-            if dtype is not None and idx.dtype.kind != "i":
-                raise TypeError(
-                    f"Incompatible index dtype {idx.dtype}, expected {dtype}"
-                )
             if dtype is not None and idx._column.dtype != dtype:
-                if not idx._column.can_cast_safely(dtype):
-                    raise OverflowError(f"Index values do not fit in {dtype}")
                 idx = Index._from_column(
                     idx._column.astype(dtype), name=idx.name
                 )
@@ -2302,6 +2319,7 @@ class ParquetDatasetWriter:
         metadata_file_paths = []
         full_offsets = [0]
         rotated_paths = set()
+        new_sizes = {}
 
         for idx, keys in enumerate(part_names.itertuples(index=False)):
             subdir = fs.sep.join(
@@ -2362,7 +2380,7 @@ class ParquetDatasetWriter:
                         )
                         new_full_path = fs.sep.join([prefix, new_file_name])
 
-                    self._file_sizes[new_full_path] = self._file_sizes.get(
+                    new_sizes[new_full_path] = self._file_sizes.get(
                         new_full_path, 0
                     ) + (current_file_size / parts)
                     full_paths.append(new_full_path)
@@ -2401,7 +2419,9 @@ class ParquetDatasetWriter:
             else:  # path not currently handled by any chunked writer
                 new_cw_paths.append((path, part_info, meta_path))
 
-        # Write out the parts of grouped_df currently handled by existing cw's
+        # Check every destination before changing file sizes or appending
+        # rows. A rejected index must leave the whole batch safe to retry.
+        batches = []
         for cw_idx, path_to_part_info_map in existing_cw_batch.items():
             cw, cw_paths, _ = self._chunked_writers[cw_idx]
             # match found paths with this cw's paths and nullify partition info
@@ -2409,7 +2429,12 @@ class ParquetDatasetWriter:
             this_cw_part_info = [
                 path_to_part_info_map.get(path, (0, 0)) for path in cw_paths
             ]
-            cw.write_table(grouped_df, this_cw_part_info)
+            cw._validate_index(grouped_df.index, this_cw_part_info)
+            batches.append((cw, this_cw_part_info))
+
+        self._file_sizes.update(new_sizes)
+        for cw, part_info in batches:
+            cw._write_table(grouped_df, part_info)
 
         # Release retired writers before opening any replacement files
         self._release_rotated_writers(rotated_paths)

@@ -758,6 +758,35 @@ def test_parquet_writer_incompatible_index(keys):
     assert_eq(first, cudf.read_parquet(buffer), check_index_type=False)
 
 
+@pytest.mark.parametrize("max_file_size", [None, 6000])
+def test_dataset_writer_index_width_per_partition(tmp_path, max_file_size):
+    def frame(parts, values, dtype):
+        return cudf.DataFrame(
+            {"p": parts, "x": values}, index=np.array(values, dtype=dtype)
+        )
+
+    large = 2**32
+    with ParquetDatasetWriter(
+        str(tmp_path),
+        partition_cols=["p"],
+        index=True,
+        file_name_prefix="part",
+        max_file_size=max_file_size,
+    ) as writer:
+        writer.write_table(frame([0], [10], "int64"))
+        writer.write_table(frame([1], [20], "int32"))
+        # Reject the batch before either partition appends any rows.
+        with pytest.raises(OverflowError, match="int32"):
+            writer.write_table(frame([0, 1], [30, large], "int64"))
+        writer.write_table(frame([0, 1], [large, 40], "int64"))
+
+    for part, values in enumerate(([10, large], [20, 40])):
+        (path,) = (tmp_path / f"p={part}").iterdir()
+        result = pq.ParquetFile(path).read().to_pandas()
+        assert result.index.tolist() == values
+        assert result.x.tolist() == values
+
+
 def test_parquet_writer_range_overflow():
     buffer = BytesIO()
     df = cudf.DataFrame({"k": np.array([1, 2], dtype="int32"), "x": [3, 4]})

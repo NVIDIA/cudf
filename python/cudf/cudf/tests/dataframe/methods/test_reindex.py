@@ -290,3 +290,17 @@ def test_reindex_rows_keeps_distinct_wide_integer_columns():
     assert result.shape == (1, 3)
     assert result[wide].isna().all()
     assert result[wide - 1].isna().all()
+
+
+def test_reindex_empty_sequence_preserves_multiindex_levels():
+    columns = pd.MultiIndex(
+        levels=[["unused", "a", "b"], [1, 2, 7]],
+        codes=[[1, 2], [0, 1]],
+        names=["key", "field"],
+    )
+    frame = pd.DataFrame([[1, 2]], columns=columns)
+    actual = cudf.from_pandas(frame).reindex(columns=[]).columns
+    expected = frame.reindex(columns=[]).columns
+    pd.testing.assert_index_equal(actual, expected)
+    for got, want in zip(actual.levels, expected.levels, strict=True):
+        pd.testing.assert_index_equal(got, want)

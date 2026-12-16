@@ -454,7 +454,6 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                         value.shape,
                         self._frame.loc[key[0]].shape,
                     )
-                value_column_names = set(value._column_names)
                 row_key = key[0]
                 if (
                     isinstance(row_key, (Series, pd.Series))
@@ -489,9 +488,7 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                 else:
                     scatter_map = _indices_from_labels(self._frame, row_key)
                 for col in columns_df._column_names:
-                    columns_df[col][scatter_map] = (
-                        value._data[col] if col in value_column_names else NA
-                    )
+                    columns_df[col][scatter_map] = value._data.get(col, NA)
 
             else:
                 if not is_column_like(value):
@@ -1889,6 +1886,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     for col_name in self._data:
                         self._data[col_name][mask] = value
             else:
+                # Resolve ambiguous NaN targets before replacing any columns.
+                arg = [
+                    self._data._resolve_nan_key(
+                        self._data._pad_key(col), for_update=True
+                    )
+                    for col in arg
+                ]
                 if isinstance(value, (cupy.ndarray, np.ndarray)):
                     _setitem_with_dataframe(
                         input_df=self,
@@ -4533,10 +4537,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     .rename(index=rename_label, level=level)
                     .index
                 )
-                # A fractional label can force wide integers through float64,
-                # rounding distinct keys to the same value.
-                if labels.dtype.kind == "f" and any(
-                    is_integer(raw) and int(raw) != float(normalized)
+                # Float and complex labels can round distinct integer keys
+                # to the same real component.
+                if labels.dtype.kind in "fc" and any(
+                    is_integer(raw) and int(raw) != float(normalized.real)
                     for raw, normalized in zip(mapped, labels, strict=True)
                 ):
                     labels = pd.Index(

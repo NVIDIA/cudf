@@ -268,9 +268,10 @@ def test_rename_empty_duplicate_nan_insert_preserves_index():
 
 
 @pytest.mark.parametrize("wide", [2**53 + 1, np.uint64(2**64 - 1)])
-def test_rename_column_preserves_wide_integer_keys(wide):
+@pytest.mark.parametrize("other", [0.5, 1j])
+def test_rename_column_preserves_wide_integer_keys(wide, other):
     frame = cudf.DataFrame({"a": [1], "b": [2], "c": [3]})
-    mapped = {"a": 0.5, "b": wide, "c": 2**53}
+    mapped = {"a": other, "b": wide, "c": 2**53}
     result = frame.rename(columns=mapped)
     assert result[wide].iloc[0] == 2
     assert result[2**53].iloc[0] == 3

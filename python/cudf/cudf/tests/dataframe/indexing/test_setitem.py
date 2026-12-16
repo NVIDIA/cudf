@@ -900,3 +900,29 @@ def test_loc_setitem_bool_mask_dataframe_rhs_label_aligned():
     pdf.loc[[True] * 5, ["x", "y"]] = pval
     gdf.loc[[True] * 5, ["x", "y"]] = gval
     assert_eq(pdf, gdf)
+
+
+@pytest.mark.parametrize(
+    "value", [9, np.array([[9, 8]]), pd.DataFrame([[9, 8]])]
+)
+def test_setitem_ambiguous_nan_is_atomic(value):
+    first, second = float("nan"), float("nan")
+    frame = cudf.DataFrame({"a": [1], first: [2], second: [3]})
+    if isinstance(value, pd.DataFrame):
+        value = cudf.from_pandas(value)
+    with pytest.raises(ValueError, match="ambiguous"):
+        frame[["a", float("nan")]] = value
+    assert frame["a"].iloc[0] == 1
+    assert frame[first].iloc[0] == 2
+    assert frame[second].iloc[0] == 3
+
+
+@pytest.mark.parametrize("rows", [[0], [True, False]])
+def test_loc_aligns_fresh_nan_replacement_column(rows):
+    expected = pd.DataFrame({float("nan"): [1, 2]})
+    replacement = pd.DataFrame({float("nan"): [9]})
+    actual = cudf.from_pandas(expected)
+    key = (rows, [float("nan")])
+    expected.loc[key] = replacement
+    actual.loc[key] = cudf.from_pandas(replacement)
+    assert_eq(actual, expected)

@@ -1040,7 +1040,6 @@ row_group_pass_data compute_row_group_passes(std::span<row_group_size_info const
   std::size_t cur_pass_byte_size       = 0;
   std::size_t cur_pass_num_leaf_values = 0;
   std::size_t cur_pass_num_rows        = 0;
-  std::size_t cur_rg_start             = 0;
   std::size_t cur_row_count            = 0;
 
   for (std::size_t cur_rg_index = 0; cur_rg_index < row_group_sizes.size(); cur_rg_index++) {
@@ -1069,18 +1068,18 @@ row_group_pass_data compute_row_group_passes(std::span<row_group_size_info const
     // column size limit
     // 2. For nested lists (list<list<list<...>>>), one or more nested list(s) may have number of
     // rows (computed by dremel decoding) exceeding the cudf column size limit
-    if ((cur_pass_byte_size + compressed_rg_size >= comp_read_limit) or
-        (cur_pass_num_leaf_values + row_group_leaf_values >= max_rows_per_pass) or
-        (cur_pass_num_rows + row_group_rows >= max_rows_per_pass)) {
-      // A single row group (the current one) is larger than the read limit:
-      // We always need to include at least one row group, so end the pass at the end of the current
-      // row group
-      if (cur_rg_start == cur_rg_index) {
+    // A zero-row row group never starts a new pass, so no pass ends up with zero rows
+    if ((row_group_rows > 0) and
+        ((cur_pass_byte_size + compressed_rg_size >= comp_read_limit) or
+         (cur_pass_num_leaf_values + row_group_leaf_values >= max_rows_per_pass) or
+         (cur_pass_num_rows + row_group_rows >= max_rows_per_pass))) {
+      // The pass has no rows yet, so it has to take this row group even though it exceeds the
+      // limit. End the pass after it
+      if (cur_pass_num_rows == 0) {
         CUDF_EXPECTS(std::cmp_less_equal(rgi.unadjusted_num_rows, max_rows_per_pass),
                      "Number of rows in each row group must be smaller than the column size limit");
         result.pass_row_group_offsets.push_back(cur_rg_index + 1);
         result.pass_start_row_counts.push_back(cur_row_count + row_group_rows);
-        cur_rg_start             = cur_rg_index + 1;
         cur_pass_byte_size       = 0;
         cur_pass_num_leaf_values = 0;
         cur_pass_num_rows        = 0;
@@ -1089,7 +1088,6 @@ row_group_pass_data compute_row_group_passes(std::span<row_group_size_info const
       else {
         result.pass_row_group_offsets.push_back(cur_rg_index);
         result.pass_start_row_counts.push_back(cur_row_count);
-        cur_rg_start             = cur_rg_index;
         cur_pass_byte_size       = compressed_rg_size;
         cur_pass_num_leaf_values = row_group_leaf_values;
         cur_pass_num_rows        = row_group_rows;
@@ -1102,10 +1100,15 @@ row_group_pass_data compute_row_group_passes(std::span<row_group_size_info const
     cur_row_count += row_group_rows;
   }
 
-  // Add the last pass if necessary
+  // Add the last pass if necessary and include any trailing zero-row row groups into the previous
+  // pass
   if (result.pass_row_group_offsets.back() != row_group_sizes.size()) {
-    result.pass_row_group_offsets.push_back(row_group_sizes.size());
-    result.pass_start_row_counts.push_back(cur_row_count);
+    if (cur_pass_num_rows == 0 and result.pass_row_group_offsets.size() > 1) {
+      result.pass_row_group_offsets.back() = row_group_sizes.size();
+    } else {
+      result.pass_row_group_offsets.push_back(row_group_sizes.size());
+      result.pass_start_row_counts.push_back(cur_row_count);
+    }
   }
 
   return result;

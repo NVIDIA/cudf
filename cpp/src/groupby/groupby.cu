@@ -31,6 +31,7 @@
 #include <cuda/stream>
 
 #include <memory>
+#include <stdexcept>
 #include <utility>
 
 namespace cudf {
@@ -194,6 +195,9 @@ void verify_valid_requests(std::span<RequestType const> requests)
           "SUM_OVERFLOW aggregation only supports signed integer types and decimal types. "
           "Unsigned integers, bool, dictionary columns, and other types are not supported.");
       }
+      CUDF_EXPECTS(cudf::detail::get_nan_semantics(*agg) != nan_semantics::TOTALLY_ORDERED,
+                   "Groupby does not yet support nan_semantics::TOTALLY_ORDERED.",
+                   std::invalid_argument);
     }
   }
 }

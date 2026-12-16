@@ -2570,3 +2570,25 @@ def test_to_csv_quoting_empty_dataframe(quoting):
     pandas_output = pdf.to_csv(quoting=quoting)
 
     assert cudf_output == pandas_output
+
+
+@pytest.mark.parametrize("option", ["lineterminator", "sep"])
+def test_csv_writer_validates_effective_dialect_before_open(tmp_path, option):
+    import fsspec
+
+    class DialectString(str):
+        def __str__(self):
+            return "|"
+
+    fs = fsspec.filesystem("memory")
+    path = str(tmp_path / "existing.csv")
+    fs.pipe(path, b"original")
+    frame = cudf.DataFrame({"a|b": [1]})
+    with pytest.raises(csv.Error, match="need to escape"):
+        frame.to_csv(
+            f"memory://{path}",
+            index=False,
+            quoting=csv.QUOTE_NONE,
+            **{option: DialectString("!")},
+        )
+    assert fs.cat(path) == b"original"

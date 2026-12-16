@@ -436,7 +436,10 @@ def to_csv(
 
     if not isinstance(sep, str):
         raise TypeError(f'"sep" must be string, not {type(sep).__name__}')
-    elif len(sep) > 1:
+    # Validate and write the same dialect, even for str subclasses.
+    sep = str(sep)
+    lineterminator = str(lineterminator)
+    if len(sep) > 1:
         raise TypeError('"sep" must be a 1-character string')
 
     if encoding and encoding != "utf-8":
@@ -621,8 +624,8 @@ def _plc_write_csv(
                     .na_rep(na_rep)
                     .include_header(header)
                     .rows_per_chunk(rows_per_chunk)
-                    .line_terminator(str(lineterminator))
-                    .inter_column_delimiter(str(sep))
+                    .line_terminator(lineterminator)
+                    .inter_column_delimiter(sep)
                     .true_value("True")
                     .false_value("False")
                     .quoting(quote_style)

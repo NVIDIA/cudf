@@ -599,6 +599,48 @@ def test_parquet_row_groups_inferred_range(tmp_path, low_memory, step):
     assert_eq(table.iloc[10_000:], result)
 
 
+def test_parquet_inferred_range_filters(tmp_path):
+    table = cudf.DataFrame({"k": [100, 102, 104], "x": [0, 1, 2]}).set_index(
+        "k"
+    )
+    path = tmp_path / "filtered.parquet"
+    table.to_parquet(path)
+    result = cudf.read_parquet(
+        path, filters=[("x", ">", 0)], categorical_partitions=None
+    )
+    assert_eq(table.iloc[1:], result)
+
+
+def test_parquet_named_ranges_across_files(tmp_path):
+    paths = []
+    for start in (100, 200):
+        path = tmp_path / f"{start}.parquet"
+        paths.append(path)
+        table = pd.DataFrame(
+            {"x": [0, 1]}, index=pd.RangeIndex(start, start + 4, 2, name="k")
+        )
+        table.to_parquet(path)
+    expected = pd.DataFrame(
+        {"x": [0, 1, 0, 1]}, index=pd.Index([100, 102, 200, 202], name="k")
+    )
+    assert_eq(expected, cudf.read_parquet(paths))
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_parquet_writer_inferred_range_dtype(reverse):
+    chunks = [
+        pd.DataFrame({"k": np.array(keys, dtype="int32"), "x": [0, 1, 2]})
+        for keys in ([100, 102, 104], [201, 202, 204])
+    ]
+    if reverse:
+        chunks.reverse()
+    buffer = BytesIO()
+    with ParquetWriter(buffer, index=True) as writer:
+        for chunk in chunks:
+            writer.write_table(cudf.from_pandas(chunk).set_index("k"))
+    assert_eq(pd.concat(chunks).set_index("k"), cudf.read_parquet(buffer))
+
+
 @pytest.mark.parametrize("row_group_size", [1, 5])
 def test_parquet_read_row_groups_non_contiguous(tmp_path, pdf, row_group_size):
     fname = tmp_path / "row_group.parquet"
@@ -3992,8 +4034,11 @@ def test_parquet_row_groups_stepped_range_index(tmp_path, kwargs, rows):
     fname = tmp_path / "stepped_index.parquet"
     pdf.to_parquet(fname, row_group_size=2)
 
-    # Row groups are indexed by row position, as for a default index
-    expected = pdf.reset_index(drop=True).iloc[rows]
+    # Explicit row groups preserve labels. Groups selected internally by
+    # a filter retain the file positions.
+    if "filters" in kwargs:
+        pdf = pdf.reset_index(drop=True)
+    expected = pdf.iloc[rows]
     got = cudf.read_parquet(fname, **kwargs)
 
     assert_eq(expected, got)

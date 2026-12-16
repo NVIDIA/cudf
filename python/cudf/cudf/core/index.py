@@ -284,6 +284,17 @@ def _accept_legacy_range_indexer_args(func):
     return wrapper
 
 
+def _accept_legacy_range_searchsorted_args(func):
+    @wraps(func)
+    def wrapper(self, *args, **kwargs):
+        # RangeIndex accepted ascending immediately after side, without sorter.
+        if len(args) > 2 and isinstance(args[2], (bool, np.bool_)):
+            args = (*args[:2], kwargs.pop("sorter", None), *args[2:])
+        return func(self, *args, **kwargs)
+
+    return wrapper
+
+
 def _normalize_range_index_target(target):
     # Preserve integer labels before as_column can narrow them to int32
     # or convert them to float64 when a missing value is present.
@@ -2573,6 +2584,8 @@ class RangeIndex(Index):
 
     _range: range
     _materialized_dtype: np.dtype | None = None
+    # A set_index key must retain its original physical type on disk.
+    _is_inferred: bool = False
 
     @_performance_tracking
     def __init__(
@@ -2597,6 +2610,7 @@ class RangeIndex(Index):
             self._range = range(start.start, start.stop, start.step)
             if isinstance(start, RangeIndex):
                 self._materialized_dtype = start._materialized_dtype
+                self._is_inferred = start._is_inferred
             if name is None:
                 self._name = start.name
         else:
@@ -2797,6 +2811,7 @@ class RangeIndex(Index):
         if isinstance(index, slice):
             result = type(self)(self._range[index], name=self.name)
             result._materialized_dtype = self._materialized_dtype
+            result._is_inferred = self._is_inferred
             return result
         elif is_integer(index):
             new_key = int(index)
@@ -2857,6 +2872,7 @@ class RangeIndex(Index):
 
         header["name"] = self.name
         header["dtype"] = self.dtype.str
+        header["is_inferred"] = self._is_inferred
         header["frame_count"] = 0
         return header, frames
 
@@ -2870,6 +2886,7 @@ class RangeIndex(Index):
         step = h.get("step", 1)
         result = cls(start=start, stop=stop, step=step, name=name)
         result._materialized_dtype = np.dtype(header["dtype"])
+        result._is_inferred = header.get("is_inferred", False)
         return result
 
     @property
@@ -3103,6 +3120,7 @@ class RangeIndex(Index):
         if isinstance(taken, RangeIndex):
             # A later change to the default width must not recast the gather.
             taken._materialized_dtype = result.dtype
+            taken._is_inferred = self._is_inferred
         return taken
 
     @_performance_tracking
@@ -3437,25 +3455,23 @@ class RangeIndex(Index):
             return cupy.arange(len(self))
 
     @_performance_tracking
+    @_accept_legacy_range_searchsorted_args
     def searchsorted(
         self,
         value=no_default,
         side: Literal["left", "right"] = "left",
-        ascending: bool | None = True,
+        sorter=None,
+        ascending: bool = True,
         na_position: Literal["first", "last"] = "last",
         *,
         values=no_default,
-        sorter=None,
     ):
-        # Accept Index keywords without changing RangeIndex positional calls.
         if (value is no_default) == (values is no_default):
             raise TypeError("Specify exactly one of 'value' or 'values'")
         if value is no_default:
             value = values
         if sorter is not None:
             raise NotImplementedError("sorter is currently not supported.")
-        if ascending is None:  # Index's positional sorter=None
-            ascending = True
         assert (len(self) <= 1) or (ascending == (self.step > 0)), (
             "Invalid ascending flag"
         )

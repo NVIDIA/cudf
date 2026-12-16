@@ -3782,6 +3782,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         idx = RangeIndex(0, name=idx.name)
                     elif len(idx) > 1:
                         idx = RangeIndex._try_reconstruct_range_index(idx)
+                    if isinstance(idx, RangeIndex):
+                        idx._materialized_dtype = data_to_add[0].dtype
+                        idx._is_inferred = True
         else:
             idx = MultiIndex._from_data(dict(enumerate(data_to_add)))
             idx.names = names

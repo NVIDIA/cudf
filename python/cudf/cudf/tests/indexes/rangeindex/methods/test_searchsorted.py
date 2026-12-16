@@ -19,6 +19,7 @@ def test_searchsorted(side):
     assert_eq(expected, actual.searchsorted(values=values, side=side))
     assert_eq(expected, actual.searchsorted(values, side=side, sorter=None))
     assert_eq(expected, actual.searchsorted(values, side, None))
+    assert_eq(expected, actual.searchsorted(values, side, None, True))
 
 
 @pytest.mark.parametrize("side", ["left", "right"])
@@ -38,6 +39,10 @@ def test_searchsorted_float(side, ascending, start, value):
     position = actual.searchsorted(value, side=side, ascending=ascending)
     assert isinstance(position, (int, np.integer))
     assert position == expected
+    assert (
+        actual.searchsorted(value, side, None, ascending, "first") == expected
+    )
+    assert actual.searchsorted(value, side, ascending, "first") == expected
     assert "_column" not in vars(actual)
 
 

@@ -80,6 +80,16 @@ BYTE_SIZES = {
 }
 
 
+def _restore_inferred_index(table: DataFrame, index: bool | None) -> DataFrame:
+    # Write inferred keys as columns so filtering preserves their labels
+    # and evenly spaced chunks have the same schema as irregular chunks.
+    idx = table.index
+    if index is not False and isinstance(idx, RangeIndex) and idx._is_inferred:
+        key = Index._from_column(idx._column, name=idx.name)
+        return DataFrame._from_data(table._data, index=key)
+    return table
+
+
 def _plc_write_parquet(
     table,
     filepaths_or_buffers,
@@ -1161,6 +1171,7 @@ def read_parquet(
         ignore_missing_columns=ignore_missing_columns,
         case_sensitive_names=case_sensitive_names,
         filters=ast_filter,
+        filtered_row_groups=filters is not None and row_groups is not None,
         **kwargs,
     )
     # Build a lookup from (possibly lowered) name -> actual DataFrame column name
@@ -1412,6 +1423,7 @@ def _read_parquet(
     ignore_missing_columns: bool = True,
     case_sensitive_names: bool = True,
     filters: plc_expr.Expression | None = None,
+    filtered_row_groups: bool = False,
     *args,
     **kwargs,
 ) -> DataFrame:
@@ -1500,6 +1512,7 @@ def _read_parquet(
                 filepaths_or_buffers,
                 allow_range_index,
                 use_pandas_metadata,
+                filtered_row_groups=filtered_row_groups,
                 nrows=nrows,
                 skip_rows=skip_rows,
             )
@@ -1547,6 +1560,7 @@ def _read_parquet(
                 filepaths_or_buffers,
                 allow_range_index,
                 use_pandas_metadata,
+                filtered_row_groups=filtered_row_groups,
                 nrows=nrows,
                 skip_rows=skip_rows,
             )
@@ -1629,6 +1643,7 @@ def to_parquet(
 ):
     """{docstring}"""
 
+    df = _restore_inferred_index(df, index)
     if engine == "cudf":
         if kwargs:
             raise ValueError(
@@ -1940,6 +1955,7 @@ class ParquetWriter:
 
     def write_table(self, table, partitions_info=None) -> None:
         """Writes a single table to the file"""
+        table = _restore_inferred_index(table, self.index)
         columns = table._columns
         if self.index is True or (
             self.index is None
@@ -2629,6 +2645,7 @@ def _process_metadata(
     filepaths_or_buffers,
     allow_range_index: bool,
     use_pandas_metadata: bool,
+    filtered_row_groups: bool = False,
     nrows: int = -1,
     skip_rows: int = 0,
 ) -> DataFrame:
@@ -2637,7 +2654,7 @@ def _process_metadata(
     column_index_type = None
     index_col_names = None
     meta = None
-    named_ranges = {}
+    ranges = {}
     for i, single_file in enumerate(per_file_user_data):
         if b"pandas" not in single_file:
             continue
@@ -2647,14 +2664,18 @@ def _process_metadata(
             meta
         )
         is_range_index &= file_is_range_index
-        if (
-            row_groups is not None
-            and use_pandas_metadata
-            and file_is_range_index
-            and index_col[0]["name"] is not None
+        if file_is_range_index and (
+            (row_groups is None and len(per_file_user_data) == 1)
+            or (
+                use_pandas_metadata
+                and (
+                    (len(per_file_user_data) == 1 and not filtered_row_groups)
+                    or index_col[0]["name"] is not None
+                )
+            )
         ):
             info = index_col[0]
-            named_ranges[i] = RangeIndex(
+            ranges[i] = RangeIndex(
                 info["start"], info["stop"], info["step"], name=info["name"]
             )
 
@@ -2697,19 +2718,6 @@ def _process_metadata(
             if not allow_range_index:
                 return df
 
-            if len(per_file_user_data) > 1:
-                # Rows before skip_rows were not read, so the range covers
-                # them too before it is sliced below
-                range_index_meta = {
-                    "kind": "range",
-                    "name": None,
-                    "start": 0,
-                    "stop": skip_rows + len(df),
-                    "step": 1,
-                }
-            else:
-                range_index_meta = index_col[0]
-
             if row_groups is not None:
                 import pyarrow.parquet as pq
 
@@ -2730,9 +2738,9 @@ def _process_metadata(
                         row_groups_i.append((start, stop))
                         start = stop
 
-                    # Named ranges carry labels. Unnamed ranges use file
-                    # positions, including for partitioned datasets.
-                    labels = named_ranges.get(i)
+                    # Partitioned datasets can repeat the same unnamed
+                    # range metadata in each file.
+                    labels = ranges.get(i)
                     if labels is None or len(labels) != file_meta.num_rows:
                         labels = RangeIndex(file_meta.num_rows)
                     for rg in row_groups[i]:
@@ -2744,12 +2752,16 @@ def _process_metadata(
                 else:
                     idx = Index._from_column(column_empty(0))
             else:
-                idx = RangeIndex(
-                    start=range_index_meta["start"],
-                    stop=range_index_meta["stop"],
-                    step=range_index_meta["step"],
-                    name=range_index_meta["name"],
-                )
+                if len(ranges) == len(per_file_user_data) == 1:
+                    idx = ranges[0]
+                elif (
+                    len(ranges) == len(per_file_user_data)
+                    and sum(map(len, ranges.values())) == len(df)
+                    and not skip_rows
+                ):
+                    idx = concat(list(ranges.values()))
+                else:
+                    idx = RangeIndex(skip_rows + len(df))
                 # skip_rows and nrows count rows, not index values
                 idx = idx[
                     skip_rows : skip_rows + nrows if nrows > -1 else None

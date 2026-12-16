@@ -3217,12 +3217,7 @@ class IndexedFrame(Frame):
                 keep_index=keep_index and not has_range_index
             )
             if keep_index and has_range_index:
-                lo = index.start + start * index.step
-                hi = index.start + stop * index.step
-                step = index.step * stride
-                result.index = RangeIndex(
-                    start=lo, stop=hi, step=step, name=index.name
-                )
+                result.index = index[arg]
             return result
         if start < 0:
             start = start + num_rows

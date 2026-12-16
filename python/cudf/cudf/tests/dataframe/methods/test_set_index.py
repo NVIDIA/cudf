@@ -256,6 +256,16 @@ def test_set_index_range_overflow(bounds):
         frame.set_index(index)
 
 
+def test_set_index_range_preserves_width():
+    frame = cudf.DataFrame(
+        {"key": np.arange(3, dtype="int32"), "v": [2, 0, 1]}
+    )
+    result = frame.set_index("key")
+    assert result.index.dtype == frame["key"].dtype
+    assert result.iloc[:0].index.dtype == frame["key"].dtype
+    assert result.sort_values("v").index.dtype == frame["key"].dtype
+
+
 def test_set_index_range_notnull():
     df = cudf.DataFrame({"key": [1, 3, 5], "v": [4, 5, 6]}).set_index("key")
     assert_eq(df[df.index.notnull()], df)

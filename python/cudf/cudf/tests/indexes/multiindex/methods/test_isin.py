@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from collections import UserList
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -96,6 +98,7 @@ def test_isin_multiindex(data, values, level, err):
     "values",
     [
         [("foo", "one", "B"), ("bar",)],
+        UserList([("foo", "one", "B"), ("bar",)]),
         [("foo", "one")],
         [("foo", "one", "B"), ("bar", "two", "A", "x")],
     ],

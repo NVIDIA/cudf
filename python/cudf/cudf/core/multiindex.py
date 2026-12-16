@@ -760,8 +760,9 @@ class MultiIndex(Index):
         array([ True, False, False])
         """
         if level is None:
-            if PANDAS_GE_31 and isinstance(
-                values, (list, tuple, set, np.ndarray, pd.Index, Generator)
+            if PANDAS_GE_31 and (
+                is_list_like(values)
+                or isinstance(values, (set, pd.Index, Generator))
             ):
                 tuples = []
                 for position, value in enumerate(values):

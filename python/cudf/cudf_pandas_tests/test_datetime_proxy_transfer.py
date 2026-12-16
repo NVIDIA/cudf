@@ -6,7 +6,7 @@ import pandas as xpd
 import pytest
 
 from cudf.pandas import LOADED
-from cudf.pandas.fast_slow_proxy import NotImplementedFallbackError, _State
+from cudf.pandas.fast_slow_proxy import _State
 from cudf.testing import assert_eq
 
 if not LOADED:
@@ -22,19 +22,18 @@ pd = xpd._fsproxy_slow
 def test_datetime_index_default_localization_errors(wall, policy, monkeypatch):
     zone = "Europe/Paris"
     other_policy = "ambiguous" if policy == "nonexistent" else "nonexistent"
-    for module in (pd, xpd):
-        idx = module.DatetimeIndex([wall])
-        with pytest.raises(ValueError):
-            idx.tz_localize(zone)
-        with pytest.raises(ValueError):
-            idx.tz_localize(zone, **{other_policy: "NaT"})
-    expected = pd.DatetimeIndex([wall]).tz_localize(zone, **{policy: "NaT"})
+    values = [None, "2024-01-01 12:00", wall]
+    reference = pd.DatetimeIndex(values)
+    expected = reference.tz_localize(zone, **{policy: "NaT"})
+    idx = xpd.DatetimeIndex(values)
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-    idx = xpd.DatetimeIndex([wall])
-    with pytest.raises(
-        NotImplementedFallbackError, match="offending local timestamp"
-    ):
-        idx.tz_localize(zone, **{other_policy: "NaT"})
+    for options in ({}, {other_policy: "NaT"}):
+        with pytest.raises(ValueError) as error:
+            reference.tz_localize(zone, **options)
+        with pytest.raises(ValueError) as actual_error:
+            idx.tz_localize(zone, **options)
+        assert str(actual_error.value) == str(error.value)
+        assert idx._fsproxy_state is _State.FAST
     actual = idx.tz_localize(zone, **{policy: "NaT"})
     assert actual._fsproxy_state is _State.FAST
     assert_eq(expected, actual._fsproxy_slow)

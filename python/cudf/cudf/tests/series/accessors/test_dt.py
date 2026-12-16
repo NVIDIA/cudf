@@ -1116,10 +1116,11 @@ def test_to_pytimedelta(dtype):
     assert all(type(v) is datetime.timedelta for v in got)
 
 
-@pytest.mark.parametrize("zone", ["Etc/UTC", "Europe/Berlin"])
-def test_arrow_datetime_timezone_matches_pandas(zone):
+@pytest.mark.parametrize("zone", ["UTC", "Etc/UTC", "Europe/Berlin"])
+@pytest.mark.parametrize("pandas_compatible", [False, True])
+def test_arrow_datetime_timezone_matches_pandas(zone, pandas_compatible):
     source = pd.Series([None], dtype=pd.ArrowDtype(pa.timestamp("ns")))
-    with cudf.option_context("mode.pandas_compatible", True):
+    with cudf.option_context("mode.pandas_compatible", pandas_compatible):
         actual = cudf.from_pandas(source).dt.tz_localize(zone)
         expect = source.dt.tz_localize(zone)
         assert actual.dt.tz is expect.dt.tz
@@ -1134,18 +1135,25 @@ def test_arrow_datetime_timezone_matches_pandas(zone):
     "zone, values",
     [
         ("America/New_York", ["2024-01-01", None]),
+        # The first historical gap has a non-hour offset before it.
+        ("America/Phoenix", ["1883-11-18T11:45"]),
+        # Historical DST rules differ from the generated modern cycle.
+        ("America/New_York", ["1974-01-06T02:30", "1974-03-10T02:30"]),
         ("America/New_York", [None, "2024-03-10T02:30"]),
         ("America/New_York", ["2024-11-03T01:30", "2024-03-10T02:30"]),
         ("America/New_York", ["2024-03-10T02:30", "2024-11-03T01:30"]),
         ("Australia/Lord_Howe", ["2024-10-06T02:10", "2024-10-06T02:30"]),
     ],
 )
-def test_arrow_datetime_localize_dst(zone, values, unit, policy):
+@pytest.mark.parametrize("pandas_compatible", [False, True])
+def test_arrow_datetime_localize_dst(
+    zone, values, unit, policy, pandas_compatible
+):
     source = pd.Series(
         np.array(values, dtype=f"datetime64[{unit}]"),
         dtype=pd.ArrowDtype(pa.timestamp(unit)),
     )
-    with cudf.option_context("mode.pandas_compatible", True):
+    with cudf.option_context("mode.pandas_compatible", pandas_compatible):
         actual = cudf.from_pandas(source)
         try:
             expected = source.dt.tz_localize(zone, nonexistent=policy)
@@ -1174,9 +1182,12 @@ def test_arrow_datetime_localize_dst(zone, values, unit, policy):
         {"nonexistent": datetime.timedelta(hours=1)},
     ],
 )
-def test_arrow_datetime_localize_validates_explicit_options(tz, options):
+@pytest.mark.parametrize("pandas_compatible", [False, True])
+def test_arrow_datetime_localize_validates_explicit_options(
+    tz, options, pandas_compatible
+):
     source = pd.Series([None], dtype=pd.ArrowDtype(pa.timestamp("ns")))
-    with cudf.option_context("mode.pandas_compatible", True):
+    with cudf.option_context("mode.pandas_compatible", pandas_compatible):
         actual = cudf.from_pandas(source)
         with pytest.raises(NotImplementedError) as expected:
             source.dt.tz_localize(tz, **options)
@@ -1185,9 +1196,10 @@ def test_arrow_datetime_localize_validates_explicit_options(tz, options):
         assert str(got.value) == str(expected.value)
 
 
-def test_arrow_datetime_localize_aware():
+@pytest.mark.parametrize("pandas_compatible", [False, True])
+def test_arrow_datetime_localize_aware(pandas_compatible):
     source = pd.Series([None], dtype=pd.ArrowDtype(pa.timestamp("ns")))
-    with cudf.option_context("mode.pandas_compatible", True):
+    with cudf.option_context("mode.pandas_compatible", pandas_compatible):
         actual = cudf.from_pandas(source).dt.tz_localize("Etc/UTC")
         expected = source.dt.tz_localize("Etc/UTC")
         with pytest.raises(pa.ArrowInvalid) as reference:
@@ -1195,3 +1207,18 @@ def test_arrow_datetime_localize_aware():
         with pytest.raises(pa.ArrowInvalid) as got:
             actual.dt.tz_localize("Europe/Berlin")
         assert str(got.value) == str(reference.value)
+
+
+@pytest.mark.parametrize("zone", ["Etc/UTC", "Europe/Berlin"])
+@pytest.mark.parametrize("pandas_compatible", [False, True])
+def test_arrow_datetime_localization_independent_of_source(
+    zone, pandas_compatible
+):
+    with cudf.option_context("mode.pandas_compatible", pandas_compatible):
+        dtype = pd.ArrowDtype(pa.timestamp("s"))
+        start = pd.Timestamp("2024-01-01 12:00")
+        source = cudf.from_pandas(pd.Series([start], dtype=dtype))
+        localized = source.dt.tz_localize(zone)
+        source.iloc[0] = start + pd.Timedelta(hours=1)
+        assert localized.dt.hour.iloc[0] == 12
+        assert localized.dt.tz_localize(None).iloc[0] == start

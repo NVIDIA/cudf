@@ -4814,8 +4814,7 @@ class DatetimeProperties(BaseDatelikeProperties):
     def tz(self) -> tzinfo | None:
         col = self.series._column
         if (
-            cudf.get_option("mode.pandas_compatible")
-            and isinstance(col.dtype, pd.ArrowDtype)
+            isinstance(col.dtype, pd.ArrowDtype)
             and pa.types.is_timestamp(col.dtype.pyarrow_dtype)
             and (zone := col.dtype.pyarrow_dtype.tz) is not None
         ):
@@ -5237,12 +5236,10 @@ class DatetimeProperties(BaseDatelikeProperties):
         nonexistent: Literal["raise", "NaT", "shift_forward", "shift_backward"]
         | NoDefault = no_default,
     ) -> Series:
-        arrow_compatible = (
-            cudf.get_option("mode.pandas_compatible")
-            and isinstance(self.series.dtype, pd.ArrowDtype)
-            and pa.types.is_timestamp(self.series.dtype.pyarrow_dtype)
-        )
-        if arrow_compatible:
+        arrow_timestamp = isinstance(
+            self.series.dtype, pd.ArrowDtype
+        ) and pa.types.is_timestamp(self.series.dtype.pyarrow_dtype)
+        if arrow_timestamp:
             if ambiguous is not no_default and ambiguous != "raise":
                 raise NotImplementedError(f"{ambiguous=} is not supported")
             if nonexistent is not no_default and nonexistent not in {
@@ -5252,9 +5249,9 @@ class DatetimeProperties(BaseDatelikeProperties):
             }:
                 raise NotImplementedError(f"{nonexistent=} is not supported")
         if ambiguous is no_default:
-            ambiguous = "raise" if arrow_compatible else "NaT"
+            ambiguous = "raise" if arrow_timestamp else "NaT"
         if nonexistent is no_default:
-            nonexistent = "raise" if arrow_compatible else "NaT"
+            nonexistent = "raise" if arrow_timestamp else "NaT"
         return self._return_result_like_self(
             self.series._column.tz_localize(tz, ambiguous, nonexistent)
         )

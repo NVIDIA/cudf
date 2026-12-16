@@ -1,0 +1,9 @@
+{
+  "tests": {
+    "STREAM_IDENTIFICATION_TEST": {
+      "srcs": [
+        "identify_stream_usage/test_default_stream_identification.cu"
+      ]
+    }
+  }
+}

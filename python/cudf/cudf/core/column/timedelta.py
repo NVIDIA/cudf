@@ -528,7 +528,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
             return self
         return self.cast(dtype=dtype)  # type: ignore[return-value]
 
-    def _sum_ticks(self, unit: str, arrow: bool) -> int | float:
+    def _sum_ticks(self, unit: str, arrow: bool, exact: bool) -> int | float:
         ticks = self.astype(self._UNDERLYING_DTYPE)
         units = unit_to_nanoseconds_conversion
         scale = units[self.time_unit] // units[unit]
@@ -546,14 +546,9 @@ class TimeDeltaColumn(TemporalBaseColumn):
                     "Overflow when converting between datetime64 units"
                 )
             if not arrow:
-                # Widen only when a partial sum might overflow. Pandas 3.0
-                # accumulated in float64, which rounds large values.
-                if PANDAS_GE_31 and bound * self.valid_count > limit:
+                if exact and bound * self.valid_count > limit:
                     ticks = ticks.astype(Decimal128Dtype(38, 0))
-                elif (
-                    not PANDAS_GE_31
-                    and bound * self.valid_count * scale >= 2**53
-                ):
+                elif not exact and bound * self.valid_count * scale >= 2**53:
                     ticks = ticks.astype(np.dtype(np.float64))
 
         # libcudf skips nulls without compacting the column first.
@@ -590,10 +585,13 @@ class TimeDeltaColumn(TemporalBaseColumn):
         ):
             return pd.NA if arrow else np.timedelta64("NaT", unit)
 
-        # Combine column totals without imposing libcudf's single-column
-        # size limit or rejecting intermediate sums that later cancel.
+        # Pandas 3.0 rounds individual column reductions to float64. Keep
+        # subtotals exact when columns can cancel before the final cast.
+        exact = PANDAS_GE_31 or len(columns) > 1
         total = sum(
-            col._sum_ticks(unit, arrow) for col in columns if col.valid_count
+            col._sum_ticks(unit, arrow, exact)
+            for col in columns
+            if col.valid_count
         )
         if arrow:
             # Arrow duration addition is modular, including for mixed frames.

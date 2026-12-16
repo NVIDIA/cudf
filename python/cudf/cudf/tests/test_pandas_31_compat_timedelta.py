@@ -54,6 +54,14 @@ def test_timedelta_frame_sum_large_values_cancel(arrow):
         np.testing.assert_equal(result, expected)
 
 
+@pytest.mark.parametrize("axis", [0, None])
+def test_timedelta_frame_sum_cancellation_remainder(axis):
+    frame = pd.DataFrame({"a": [0, 2**54], "b": [-(2**54), 1]}, dtype="m8[ns]")
+    expected = frame.sum(axis=axis)
+    result = cudf.from_pandas(frame).sum(axis=axis)
+    assert_eq(expected, result, check_exact=True)
+
+
 def test_timedelta_frame_sum_unit_overflow():
     frame = cudf.DataFrame(
         {

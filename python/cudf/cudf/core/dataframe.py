@@ -1182,6 +1182,20 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if isinstance(data, Iterator) and not is_scalar(data):
             data = list(data)
 
+        if (
+            PANDAS_GE_31
+            and dtype is not None
+            and isinstance(data, np.ndarray)
+            and data.dtype.names
+            and any(
+                field.kind == "m" and np.datetime_data(field)[0] in {"M", "Y"}
+                for field, *_ in data.dtype.fields.values()
+            )
+        ):
+            # The mapping path checks the requested unit before converting
+            # calendar fields. from_records would cast them only afterwards.
+            data = {name: data[name] for name in data.dtype.names}
+
         second_index = None
         second_columns = None
         attrs = None

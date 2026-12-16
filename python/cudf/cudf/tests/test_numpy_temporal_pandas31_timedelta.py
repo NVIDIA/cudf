@@ -41,13 +41,20 @@ def test_timedelta_calendar_units_validate_explicit_resolution(unit, value):
     dtype = np.dtype("m8[ns]")
     valid = np.array([1], dtype=f"m8[{unit}]")
     invalid = np.array([value], dtype=valid.dtype)
-    for data in (valid, {"x": valid}):
+
+    def inputs(values):
+        yield values
+        yield {"x": values}
+        yield np.rec.fromarrays([values], names="x")
+        yield np.rec.fromarrays([values, [1]], names="x,y")
+
+    for data in inputs(valid):
         assert_eq(
             pd.DataFrame(data, dtype=dtype), cudf.DataFrame(data, dtype=dtype)
         )
     for mod in (pd, cudf):
         with pytest.raises(pd.errors.OutOfBoundsTimedelta):
             mod.Series(invalid, dtype=dtype)
-        for data in (invalid, {"x": invalid}):
+        for data in inputs(invalid):
             with pytest.raises(pd.errors.OutOfBoundsTimedelta):
                 mod.DataFrame(data, dtype=dtype)

@@ -448,12 +448,14 @@ class StringColumn(ColumnBase, Scannable):
                 for i in range(0, len(self), batch)
             )
 
-        clock = r"[0-9]{1,6} days ([01]?[0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
+        day_pattern = r"[0-9]{1,6} days"
+        clock = day_pattern + r" ([01]?[0-9]|2[0-4]):[0-5][0-9]:[0-5][0-9]"
+        sign = "-?" if PANDAS_GE_31 else ""
         if matches("(" + clock + r"(\.[0-9]{1,9})?|NaT)"):
             magnitude = self
-        elif PANDAS_GE_31 and matches(r"(-?[0-9]{1,6} days|NaT)"):
+        elif matches(f"({sign}{day_pattern}|NaT)"):
             fmt = "%D days"
-            magnitude = self.replace_str("-", "")
+            magnitude = self.replace_str("-", "") if PANDAS_GE_31 else self
         else:
             return None
         # Only libcudf's seconds parser can bypass the nanosecond intermediate.

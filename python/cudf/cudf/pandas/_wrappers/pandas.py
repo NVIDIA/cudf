@@ -246,9 +246,12 @@ def _fast_astype(frame, dtype, errors="raise"):
         frame = frame.copy(deep=False)
     # Let pandas apply "ignore" if the GPU cannot complete the cast. This
     # also lets pandas handle partially convertible DataFrame dtype mappings.
-    return frame.astype(
+    result = frame.astype(
         dtype, copy=False, errors="raise" if errors == "ignore" else errors
     )
+    if result.attrs is frame.attrs:
+        frame._propagate_metadata(result)
+    return result
 
 
 _pandas_astype = _FunctionProxy(_fast_astype, pd.DataFrame.astype)

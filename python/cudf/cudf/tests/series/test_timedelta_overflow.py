@@ -133,3 +133,16 @@ def test_timedelta_multiply_repeated_factors(labels, as_frame):
     expected = durations * factors
     assert_eq(expected, left * right)
     assert_eq(expected, right * left)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="checked timedelta multiplication"
+)
+@pytest.mark.parametrize("freq", ["D", "-1D"])
+@pytest.mark.parametrize("start", [1, 2, 3])
+def test_timedelta_multiply_index_freq(start, freq):
+    dates = pd.date_range("2024-01-01", periods=5, freq=freq)
+    durations = pd.Series([1, 2], index=dates[:2], dtype="m8[ns]")
+    factors = pd.Series([3, 4], index=dates[start : start + 2])
+    result = cudf.from_pandas(durations) * cudf.from_pandas(factors)
+    assert result.index.freq == (durations * factors).index.freq

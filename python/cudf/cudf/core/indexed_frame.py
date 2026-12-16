@@ -5186,10 +5186,24 @@ class IndexedFrame(Frame):
         )
         merge.preserve_key_order = True
         joined = merge.perform_merge()
+        index = joined.index
+        if isinstance(index, cudf.DatetimeIndex) and index.freq is not None:
+            # Equal-frequency ranges must overlap or adjoin. Only disjoint
+            # ranges need an endpoint check.
+            freq = index.freq if index.freq.n > 0 else -index.freq
+            if index.freq != getattr(right, "freq", None):
+                freq = None
+            elif len(index) == len(left) + len(right):
+                try:
+                    if index[0] + (len(index) - 1) * freq != index[-1]:
+                        freq = None
+                except (OverflowError, pd.errors.OutOfBoundsDatetime):
+                    freq = None
+            index._freq = freq
 
         def unpack(frame, partner, columns, unmatched):
             out = frame._from_columns_like_self(list(columns))
-            out.index = joined.index
+            out.index = index
             if unmatched:
                 for name, col in out._column_labels_and_values:
                     duration = (

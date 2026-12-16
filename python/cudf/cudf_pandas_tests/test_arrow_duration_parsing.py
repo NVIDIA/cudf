@@ -134,7 +134,6 @@ def test_astype_ignore_preserves_copy_warning(valid, copy):
         pd.testing.assert_series_equal(_slow_arg(actual), expected)
 
 
-@pytest.mark.skipif(PANDAS_GE_31, reason="legacy Arrow duration parser")
 @pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
 @pytest.mark.parametrize("as_frame", [False, True])
 @pytest.mark.parametrize(
@@ -145,13 +144,12 @@ def test_astype_ignore_preserves_copy_warning(valid, copy):
         ("100000 days 00:00:00", _State.FAST),
         ("106751 days 23:47:16", _State.FAST),
         ("106751 days 23:47:17", _State.SLOW),
-        ("1 days 24:00:00", _State.SLOW),
+        ("1 days 24:00:00", _State.FAST),
+        ("106751 days 24:00:00", _State.SLOW),
         ("-1 days 23:59:59", _State.SLOW),
     ],
 )
-def test_legacy_duration_clock_boundaries(
-    monkeypatch, unit, as_frame, value, state
-):
+def test_duration_clock_boundaries(monkeypatch, unit, as_frame, value, state):
     with disable_module_accelerator():
         dtype = pd.ArrowDtype(pa.duration(unit))
 
@@ -182,7 +180,9 @@ def test_legacy_duration_clock_boundaries(
 @pytest.mark.parametrize(
     "source_dtype", [object, "string[python]", "string[pyarrow]"]
 )
-@pytest.mark.parametrize("value", ["1 days 1:02:03", "-1 days 23:59:59", "42"])
+@pytest.mark.parametrize(
+    "value", ["1 days", "1 days 1:02:03", "-1 days 23:59:59", "42"]
+)
 @pytest.mark.parametrize("unit", ["s", "ns"])
 def test_arrow_duration_uses_source_dtype(
     monkeypatch, source_dtype, value, unit
@@ -196,7 +196,10 @@ def test_arrow_duration_uses_source_dtype(
     fast = (
         source_dtype == "string[pyarrow]"
         or (source_dtype == "string[python]" and unit == "ns")
-    ) and (value == "1 days 1:02:03" or (PANDAS_GE_31 and value == "42"))
+    ) and (
+        value in {"1 days", "1 days 1:02:03"}
+        or (PANDAS_GE_31 and value == "42")
+    )
     with monkeypatch.context() as strict:
         if fast:
             strict.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")

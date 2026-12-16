@@ -159,3 +159,13 @@ def test_apply_reduction_matches_direct_method_exactly(monkeypatch, method):
     series = xpd.Series._fsproxy_wrap(values, None)
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     assert series.apply(func=method) == getattr(series, method)()
+
+
+def test_columns_preserve_pandas_backed_frame(monkeypatch):
+    index = pd.date_range("2024-01-01", periods=3, freq="D")
+    source = pd.DataFrame({"value": [1, 2, 3]}, index=index)
+    frame = xpd.DataFrame._fsproxy_wrap(source, None)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    columns = frame.columns
+    assert frame._fsproxy_wrapped is source
+    assert columns._fsproxy_wrapped is source.columns

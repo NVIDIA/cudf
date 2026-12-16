@@ -262,10 +262,20 @@ def _DataFrame__dtypes(self):
 
 @functools.wraps(pd.DataFrame.columns)
 def _DataFrame_columns(self):
-    result = _fast_slow_function_call(
-        lambda self: self.columns,
-        self,
-    )[0]
+    source = self._fsproxy_wrapped
+    if (
+        isinstance(source, pd.DataFrame)
+        and isinstance(source.index, pd.DatetimeIndex)
+        and source.index.freq is not None
+    ):
+        # Reading column labels after a frequency change must not detach
+        # the pandas data still shared with the original frame.
+        result = _maybe_wrap_result(source.columns, None)
+    else:
+        result = _fast_slow_function_call(
+            lambda self: self.columns,
+            self,
+        )[0]
     result.force_state(_State.SLOW)
     return result
 

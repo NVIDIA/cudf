@@ -18,8 +18,6 @@ def test_non_native_host_array_constructor(box, dtype, compatible):
     with cudf.option_context("mode.pandas_compatible", compatible):
         actual = cudf.DataFrame(data, dtype=dtype)
         expected = pd.DataFrame(data, dtype=dtype)
-        if not compatible:
-            expected = expected.astype("float64")
         assert_eq(actual, expected)
 
 
@@ -60,7 +58,9 @@ def test_pandas_non_native_rows_use_native_selection_in_default_mode():
     source = pd.DataFrame({"a": np.array([1.0, 2.0], dtype=">f8")})
     with cudf.option_context("mode.pandas_compatible", False):
         actual = cudf.DataFrame(source, index=[1])
-    assert_eq(actual, pd.DataFrame({"a": [2.0]}, index=[1]))
+    assert_eq(
+        actual, pd.DataFrame({"a": np.array([2.0], dtype=">f8")}, index=[1])
+    )
 
 
 @pytest.mark.parametrize(
@@ -104,7 +104,7 @@ def test_native_non_native_byteorder_input_values(dtype):
     values = np.array([0, 256], dtype=dtype)
     with cudf.option_context("mode.pandas_compatible", False):
         actual = cudf.Series(values)
-    assert_eq(actual, pd.Series(values.astype(values.dtype.newbyteorder("="))))
+    assert_eq(actual, pd.Series(values))
 
 
 @pytest.mark.parametrize("columns", [["ok"], ["missing", "ok"], []])
@@ -188,3 +188,37 @@ def test_device_byteorder_is_native(dtype):
             device = obj.to_cupy()
             assert device.dtype.isnative
             np.testing.assert_array_equal(device.get(), expected)
+
+
+@pytest.mark.parametrize("compatible", [True, False])
+@pytest.mark.parametrize("dtype", [">i4", ">u4"])
+def test_non_native_integer_nulls(dtype, compatible):
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        series = cudf.Series([1, None, 256], dtype=dtype)
+        exported = series.to_pandas()
+        assert exported.dtype == np.dtype(">f8")
+        np.testing.assert_array_equal(
+            exported.to_numpy(), [1.0, np.nan, 256.0]
+        )
+        target = "Int32" if dtype == ">i4" else "UInt32"
+        pd.testing.assert_series_equal(
+            series.to_pandas(nullable=True),
+            pd.Series([1, None, 256], dtype=target),
+        )
+
+
+@pytest.mark.parametrize("compatible", [True, False])
+@pytest.mark.parametrize("dtype", [">i4", ">f8", np.dtype(">i4")])
+def test_to_cupy_non_native_dtype_argument(dtype, compatible):
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        values = np.array([1, 256], dtype=">i4")
+        series = cudf.Series(values)
+        assert series.dtype == values.dtype
+        for obj in (
+            series,
+            series.to_frame(),
+            cudf.DataFrame({"a": series, "b": series}),
+        ):
+            device = obj.to_cupy(dtype=dtype)
+            assert device.dtype == np.dtype(dtype).newbyteorder("=")
+            np.testing.assert_array_equal(device.get(), obj.to_numpy())

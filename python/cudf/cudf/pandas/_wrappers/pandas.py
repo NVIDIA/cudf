@@ -46,6 +46,7 @@ from ..annotation import nvtx
 from ..fast_slow_proxy import (
     _CUDF_PANDAS_NVTX_COLORS,
     _DELETE,
+    _BlockState,
     _fast_slow_function_call,
     _FastSlowAttribute,
     _FunctionProxy,
@@ -2892,6 +2893,11 @@ def _dataframe_constructor_data(data, columns, dtype):
         (columns is not None or dtype is not None)
         and is_proxy_object(data)
         and isinstance(data._fsproxy_wrapped, (pd.Series, pd.DataFrame))
+        and data._fsproxy_transfer_block
+        not in (
+            _BlockState.TO_FAST,
+            _BlockState.TO_FAST_DUE_TO_MIXED_TYPE_ERROR,
+        )
     ):
         # Apply projection and casting before requiring GPU-representable data.
         return data._fsproxy_wrapped

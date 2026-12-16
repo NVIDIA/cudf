@@ -7,7 +7,7 @@ import pandas as xpd
 import pytest
 
 from cudf.pandas import LOADED
-from cudf.pandas.fast_slow_proxy import _State
+from cudf.pandas.fast_slow_proxy import FallbackError, _State
 from cudf.testing import assert_eq
 
 if not LOADED:
@@ -89,3 +89,25 @@ def test_frame_projection_skips_non_native_series(
         actual = xpd.DataFrame(source, index=index, columns=columns)
         assert actual._fsproxy_state is _State.FAST
     assert_eq(actual._fsproxy_slow, expected)
+
+
+@pytest.mark.parametrize("box", ["series", "frame"])
+@pytest.mark.parametrize("kwargs", [{"columns": ["a"]}, {"dtype": "float64"}])
+def test_constructor_respects_transfer_block(box, kwargs, monkeypatch):
+    source = xpd.Series([1, 256], name="a")
+    if box == "frame":
+        source = source.to_frame()
+    source.force_state(_State.SLOW)
+    original = source._fsproxy_wrapped
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        with pytest.raises(
+            FallbackError, match="Slow-to-fast transfer is blocked"
+        ):
+            xpd.DataFrame(source, **kwargs)
+    result = xpd.DataFrame(source, **kwargs)
+    assert result._fsproxy_state is _State.SLOW
+    assert source._fsproxy_wrapped is original
+    pd.testing.assert_frame_equal(
+        result._fsproxy_slow, pd.DataFrame(original, **kwargs)
+    )

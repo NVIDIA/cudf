@@ -63,6 +63,16 @@ if TYPE_CHECKING:
     from cudf.core.series import Series
 
 
+def _cupy_dtype(dtype):
+    """CuPy buffers use native byte order, independent of the host dtype."""
+    dtype = getattr(dtype, "numpy_dtype", dtype)
+    if isinstance(dtype, str):
+        dtype = np.dtype(dtype)
+    if isinstance(dtype, np.dtype) and not dtype.isnative:
+        return dtype.newbyteorder("=")
+    return dtype
+
+
 class Frame(BinaryOperand, Scannable, Serializable):
     """A collection of Column objects.
 
@@ -813,12 +823,8 @@ class Frame(BinaryOperand, Scannable, Serializable):
                 )
 
         target_dtype = to_dtype if dtype is None else dtype
-        if (
-            module is cupy
-            and isinstance(target_dtype, np.dtype)
-            and not target_dtype.isnative
-        ):
-            target_dtype = target_dtype.newbyteorder("=")
+        if module is cupy:
+            target_dtype = _cupy_dtype(target_dtype)
         if self.ndim == 1:
             return to_array(self._columns[0], target_dtype)
         else:
@@ -915,9 +921,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
         ):
             if dtype is None:
                 dtype = self._columns[0].dtype
-            dtype = getattr(dtype, "numpy_dtype", dtype)
-            if isinstance(dtype, np.dtype) and not dtype.isnative:
-                dtype = dtype.newbyteorder("=")
+            dtype = _cupy_dtype(dtype)
 
             shape = (len(self), self._num_columns)
             out = cupy.empty(shape, dtype=dtype, order="F")
@@ -931,10 +935,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
             return out
         elif self._num_columns == 1:
             col = self._columns[0]
-            final_dtype = col.dtype if dtype is None else dtype
-            final_dtype = getattr(final_dtype, "numpy_dtype", final_dtype)
-            if isinstance(final_dtype, np.dtype) and not final_dtype.isnative:
-                final_dtype = final_dtype.newbyteorder("=")
+            final_dtype = _cupy_dtype(col.dtype if dtype is None else dtype)
             col_dtype = getattr(col.dtype, "numpy_dtype", col.dtype)
 
             if (

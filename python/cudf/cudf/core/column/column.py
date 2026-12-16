@@ -1181,8 +1181,11 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         elif nullable or (
             not arrow_type and is_pandas_nullable_extension_dtype(self.dtype)
         ):
+            dtype = self.dtype
+            if isinstance(dtype, np.dtype) and not dtype.isnative:
+                dtype = dtype.newbyteorder("=")
             pandas_nullable_dtype = np_dtypes_to_pandas_dtypes.get(
-                self.dtype, self.dtype
+                dtype, dtype
             )
             pandas_array = pandas_nullable_dtype.__from_arrow__(pa_array)
             return pd.Index(pandas_array, copy=False)
@@ -1191,7 +1194,13 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             # TODO: Revisit using pa_array.to_pandas() once pandas 3.0 is supported
             np_array = pa_array.to_numpy(zero_copy_only=False, writable=True)
             if isinstance(self.dtype, np.dtype) and not self.dtype.isnative:
-                np_array = np_array.astype(self.dtype)
+                # Arrow promotes nullable integers to floats to represent NaN.
+                dtype = (
+                    self.dtype
+                    if np_array.dtype.kind == self.dtype.kind
+                    else np_array.dtype.newbyteorder(self.dtype.byteorder)
+                )
+                np_array = np_array.astype(dtype)
             return pd.Index(
                 np_array,
                 dtype=np_array.dtype,
@@ -3757,7 +3766,7 @@ def as_column(
             return result_column
         elif arbitrary.dtype.kind in "biuf":
             if not arbitrary.dtype.isnative:
-                if dtype is None and cudf.get_option("mode.pandas_compatible"):
+                if dtype is None:
                     dtype = arbitrary.dtype
                 # Not supported by pylibcudf
                 arbitrary = arbitrary.astype(arbitrary.dtype.newbyteorder("="))

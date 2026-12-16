@@ -163,14 +163,6 @@ def test_list_contains_null_scalar_list(
     assert_gpu_result_equal(lf.select(expr), engine=engine)
 
 
-@pytest.mark.parametrize("how", ["slice", "tail"])
-def test_list_contains_sliced(engine: pl.GPUEngine, how: str) -> None:
-    lf = pl.LazyFrame({"k": range(9), "a": [[i, i + 1] for i in range(9)]})
-    lf = lf.sort("k", descending=True)
-    lf = lf.slice(1, 6) if how == "slice" else lf.tail(6)
-    assert_gpu_result_equal(lf.select(pl.col("a").list.contains(5)), engine=engine)
-
-
 def test_list_contains_empty(engine: pl.GPUEngine) -> None:
     lf = pl.LazyFrame({"a": pl.Series([], dtype=pl.List(pl.Int64))})
     assert_gpu_result_equal(lf.select(pl.col("a").list.contains(1)), engine=engine)

@@ -165,6 +165,11 @@
         "streams/search_test.cpp"
       ]
     },
+    "STREAM_SELECTION_TEST": {
+      "srcs": [
+        "streams/selection_test.cpp"
+      ]
+    },
     "STREAM_SORTING_TEST": {
       "srcs": [
         "streams/sorting_test.cpp"

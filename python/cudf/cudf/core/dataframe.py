@@ -1194,7 +1194,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         ):
             # The mapping path checks the requested unit before converting
             # calendar fields. from_records would cast them only afterwards.
-            data = {name: data[name] for name in data.dtype.names}
+            if index is None:
+                index = cudf.RangeIndex(len(data))
+            names = data.dtype.names if columns is None else columns
+            data = {name: data[name] for name in names}
 
         second_index = None
         second_columns = None

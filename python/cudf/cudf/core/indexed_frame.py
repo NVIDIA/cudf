@@ -5193,14 +5193,33 @@ class IndexedFrame(Frame):
         joined = merge.perform_merge()
         index = joined.index
         if isinstance(index, cudf.DatetimeIndex) and index.freq is not None:
-            # Equal-frequency ranges must overlap or adjoin. Only disjoint
-            # ranges need an endpoint check.
             freq = index.freq if index.freq.n > 0 else -index.freq
             if index.freq != getattr(right, "freq", None):
                 freq = None
-            elif len(index) == len(left) + len(right):
+            elif (
+                isinstance(freq, (pd.offsets.Day, pd.offsets.Tick))
+                and len(index) > 1
+            ):
+                # A gather can leave stale metadata even on overlapping ranges.
+                # Check all steps on-device, using local days across DST.
+                dates = index
+                if isinstance(freq, pd.offsets.Day) and index.tz is not None:
+                    dates = index.tz_localize(None)
+                labels = dates._column
+                steps = labels.slice(1, len(index)) - labels.slice(
+                    0, len(index) - 1
+                )
+                if (
+                    steps.null_count
+                    or (steps != np.timedelta64(freq.nanos, "ns")).any()
+                ):
+                    freq = None
+            elif len(index) > 1:
                 try:
-                    if index[0] + (len(index) - 1) * freq != index[-1]:
+                    if (
+                        not index.is_unique
+                        or index[0] + (len(index) - 1) * freq != index[-1]
+                    ):
                         freq = None
                 except (OverflowError, pd.errors.OutOfBoundsDatetime):
                     freq = None

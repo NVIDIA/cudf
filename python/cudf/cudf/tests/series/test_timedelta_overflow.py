@@ -140,12 +140,29 @@ def test_timedelta_multiply_repeated_factors(labels, as_frame):
 )
 @pytest.mark.parametrize("freq", ["D", "-1D"])
 @pytest.mark.parametrize("start", [1, 2, 3])
-def test_timedelta_multiply_index_freq(start, freq):
-    dates = pd.date_range("2024-01-01", periods=5, freq=freq)
+@pytest.mark.parametrize("tz", [None, "US/Pacific"])
+def test_timedelta_multiply_index_freq(start, freq, tz):
+    dates = pd.date_range("2024-03-09", periods=5, freq=freq, tz=tz)
     durations = pd.Series([1, 2], index=dates[:2], dtype="m8[ns]")
     factors = pd.Series([3, 4], index=dates[start : start + 2])
     result = cudf.from_pandas(durations) * cudf.from_pandas(factors)
     assert result.index.freq == (durations * factors).index.freq
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="checked timedelta multiplication"
+)
+@pytest.mark.parametrize("positions", [[0, 0, 1], [0, 1, 3], [0, 0, 2]])
+def test_timedelta_multiply_irregular_index(positions):
+    dates = pd.date_range("2024-01-01", periods=4)
+    durations = pd.Series(range(4), index=dates, dtype="m8[ns]")
+    factors = pd.Series([3, 4], index=dates[:2])
+    left = cudf.from_pandas(durations).take(positions)
+    right = cudf.from_pandas(factors)
+    expected = durations.take(positions) * factors
+    for result in (left * right, right * left):
+        assert_eq(result, expected)
+        assert result.index.freq == expected.index.freq
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 duration arithmetic")

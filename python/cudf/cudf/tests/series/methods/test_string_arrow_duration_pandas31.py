@@ -30,6 +30,7 @@ pytestmark = pytest.mark.skipif(
         ["42", "+7", "-7", None],
         ["1 days", "-2 days", None],
         ["1 days 00:00:00", "NaT", None],
+        ["-1 days 00:00:00", "2 days 01:02:03", None],
         [],
         [None, None],
     ],

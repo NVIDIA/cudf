@@ -58,3 +58,20 @@ def test_timedelta_calendar_units_validate_explicit_resolution(unit, value):
         for data in inputs(invalid):
             with pytest.raises(pd.errors.OutOfBoundsTimedelta):
                 mod.DataFrame(data, dtype=dtype)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 calendar-unit alignment"
+)
+def test_timedelta_calendar_fields_selection():
+    records = np.array(
+        [(1, 1000), (2, 1000)], dtype=[("x", "m8[Y]"), ("y", "m8[Y]")]
+    )
+    for columns in ([], ["x"]):
+        assert_eq(
+            pd.DataFrame(records, columns=columns, dtype="m8[ns]"),
+            cudf.DataFrame(records, columns=columns, dtype="m8[ns]"),
+        )
+    for mod in (pd, cudf):
+        with pytest.raises(ValueError, match="no field of name missing"):
+            mod.DataFrame(records, columns=["missing"], dtype="m8[s]")

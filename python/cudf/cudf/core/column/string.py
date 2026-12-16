@@ -448,20 +448,34 @@ class StringColumn(ColumnBase, Scannable):
                 for i in range(0, len(self), batch)
             )
 
-        day_pattern = r"[0-9]{1,6} days"
-        clock = day_pattern + r" ([01]?[0-9]|2[0-4]):[0-5][0-9]:[0-5][0-9]"
-        sign = "-?" if PANDAS_GE_31 else ""
-        if matches("(" + clock + r"(\.[0-9]{1,9})?|NaT)"):
-            magnitude = self
-        elif matches(f"({sign}{day_pattern}|NaT)"):
+        # Only the native seconds parser bypasses nanosecond conversion.
+        native_seconds = (
+            dtype.pyarrow_dtype.unit == "s"
+            and not cudf.get_option("mode.pandas_compatible")
+        )
+        width = 10 if native_seconds else 6
+        day_pattern = rf"[0-9]{{1,{width}}} days"
+        clock = (
+            day_pattern
+            + r" ([01]?[0-9]|2[0-4]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,9})?"
+        )
+        # libcudf negates the entire clock, while pandas negates only days.
+        negative = "-" + day_pattern + r" 00?:00:00(\.0{1,9})?"
+        if not matches(f"({clock}|{negative}|NaT)"):
+            sign = "-?" if PANDAS_GE_31 else ""
+            if not matches(f"({sign}{day_pattern}|NaT)"):
+                return None
             fmt = "%D days"
-            magnitude = self.replace_str("-", "") if PANDAS_GE_31 else self
+        magnitude = self.replace_str("-", "")
+        if native_seconds:
+            # libcudf parses the unsigned magnitude into a signed int32.
+            ten_digit_days = magnitude.slice_strings(10, 15) == " days"
+            if (
+                ten_digit_days
+                & (magnitude.slice_strings(0, 10) > "2147483647")
+            ).any():
+                return None
         else:
-            return None
-        # Only libcudf's seconds parser can bypass the nanosecond intermediate.
-        if dtype.pyarrow_dtype.unit != "s" or cudf.get_option(
-            "mode.pandas_compatible"
-        ):
             six_digit_days = magnitude.slice_strings(6, 11) == " days"
             latest = "106751 days 23:47:16.854775807"
             too_late = six_digit_days & (magnitude > latest)

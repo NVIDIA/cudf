@@ -228,16 +228,26 @@ def test_large_arrow_duration_clock():
         assert source.astype(dtype, errors="ignore") is source
 
 
-def test_native_arrow_seconds_beyond_nanosecond_limit():
+@pytest.mark.parametrize("days", [106752, 1_000_000, 2_147_483_647])
+def test_native_arrow_seconds_beyond_nanosecond_limit(days):
     # pandas parses through nanoseconds and raises OutOfBoundsDatetime
     # (3.0) or OutOfBoundsTimedelta (3.1). Native seconds fit directly.
     with cudf.option_context("mode.pandas_compatible", False):
-        result = cudf.Series(["106752 days 00:00:01"]).astype(
+        result = cudf.Series([f"{days} days 00:00:01"]).astype(
             pd.ArrowDtype(pa.duration("s"))
         )
-    assert result.to_arrow().cast(pa.int64()).to_pylist() == [
-        106752 * 86400 + 1
-    ]
+    assert result.to_arrow().cast(pa.int64()).to_pylist() == [days * 86400 + 1]
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow duration parsing"
+)
+def test_native_arrow_seconds_day_overflow():
+    with cudf.option_context("mode.pandas_compatible", False):
+        with pytest.raises(NotImplementedError, match="pandas parsing"):
+            cudf.Series(["2147483648 days 00:00:00"]).astype(
+                pd.ArrowDtype(pa.duration("s"))
+            )
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 exact duration sums")

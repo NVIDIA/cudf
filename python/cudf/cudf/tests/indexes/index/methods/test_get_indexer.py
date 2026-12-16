@@ -51,6 +51,17 @@ def test_get_indexer_categorical_intervals(closed):
     )
 
 
+@pytest.mark.parametrize("has_null", [False, True])
+def test_get_indexer_all_null_categorical_intervals(has_null):
+    categories = pd.IntervalIndex.from_tuples([(0, 1)])
+    index = categories.insert(1, None) if has_null else categories
+    target = pd.CategoricalIndex([None], categories=categories)
+    assert_eq(
+        index.get_indexer(target),
+        cudf.from_pandas(index).get_indexer(cudf.from_pandas(target)),
+    )
+
+
 @pytest.mark.parametrize("float_index", [cudf.Index, cudf.CategoricalIndex])
 def test_get_indexer_large_integer_categories(float_index):
     floats = float_index([float(2**53), 0.5])

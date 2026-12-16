@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from cudf.api.types import is_dtype_equal
-from cudf.core.column import CategoricalColumn, IntervalColumn, as_column
+from cudf.core.column import (
+    CategoricalColumn,
+    IntervalColumn,
+    as_column,
+    column_empty,
+)
 from cudf.core.dtype.validators import (
     is_dtype_obj_numeric,
     is_dtype_obj_string,
@@ -155,7 +160,11 @@ def _match_join_keys(
             common_type = get_dtype_of_same_kind(other.dtype, categories)
 
         # Decode first to retain the mask on nullable integer categories.
-        decoded = cat._get_decategorized_column().astype(common_type)
+        if isinstance(common_type, IntervalDtype) and cat.is_all_null:
+            # All-null categoricals decode to integer codes, not intervals.
+            decoded = column_empty(len(cat), dtype=common_type)
+        else:
+            decoded = cat._get_decategorized_column().astype(common_type)
         other = other.astype(common_type)
         return (decoded, other) if left_is_categorical else (other, decoded)
 

@@ -92,8 +92,8 @@ cdef class _ParquetSourceInfo(SourceInfo):
     ):
         cdef size_t i, j
         cdef int64_t count
-        self.rows_per_file = []
-        self.rows_per_group = []
+        cdef list rows_per_file = []
+        cdef list rows_per_group = []
         for i in range(footers.size()):
             count = footers[i].num_rows
             # Match libcudf's fallback for files with no file-level total.
@@ -103,10 +103,16 @@ cdef class _ParquetSourceInfo(SourceInfo):
                     for j in range(footers[i].row_groups.size())
                 ]
                 if include_row_groups:
-                    self.rows_per_group.append(groups)
+                    rows_per_group.append(groups)
                 if count == 0:
                     count = sum(groups)
-            self.rows_per_file.append(count)
+            rows_per_file.append(count)
+        self._set_counts(rows_per_file, rows_per_group)
+
+    def _set_counts(self, rows_per_file, rows_per_group):
+        """Publish the complete counts once all source footers are available."""
+        self.rows_per_file = rows_per_file
+        self.rows_per_group = rows_per_group
 
 
 def _warn_deprecated(api_name, new_api):

@@ -24,6 +24,9 @@ from pylibcudf.utils import CudaStreamLike
 class _ParquetSourceInfo(SourceInfo):
     rows_per_file: list[int]
     rows_per_group: list[list[int]]
+    def _set_counts(
+        self, rows_per_file: list[int], rows_per_group: list[list[int]]
+    ) -> None: ...
 
 class ParquetReaderOptions:
     def __init__(self): ...

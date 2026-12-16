@@ -1518,6 +1518,18 @@ doc_get_reader_filepath_or_buffer = docfmt_partial(
 )
 
 
+def _pandas_index_names(metadata: dict) -> list[Hashable]:
+    fields = metadata["index_columns"]
+    # Older pandas metadata has only the logical name.
+    names = {
+        col.get("field_name", col["name"]): col["name"]
+        for col in metadata["columns"]
+    }
+    if len(fields) == 1:
+        names.setdefault("__index_level_0__", None)
+    return [names.get(field, field) for field in fields]
+
+
 def _index_level_name(
     index_name: Hashable, level: int, column_names: list[Hashable]
 ) -> Hashable:

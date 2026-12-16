@@ -6457,13 +6457,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         out = out.set_index(idx)
                 else:
                     out = out.set_index(index_col)
-                    logical_names = {
-                        col["field_name"]: col["name"]
-                        for col in pd_meta["columns"]
-                    }
-                    out.index.names = [
-                        logical_names.get(name, name) for name in index_col
-                    ]
+                    out.index.names = ioutils._pandas_index_names(pd_meta)
         return out
 
     @_performance_tracking
@@ -6528,8 +6522,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 if isinstance(index, MultiIndex):
                     index_levels = index.levels
                 fields = []
+                names = index.names
                 for level, (label, col) in enumerate(
-                    zip(index.names, index._columns, strict=True)
+                    zip(names, index._columns, strict=True)
                 ):
                     if isinstance(index, cudf.RangeIndex):
                         label = None
@@ -6541,7 +6536,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     if label is None or field in out.column_names:
                         for i in itertools.count(level):
                             field = f"__index_level_{i}__"
-                            if field not in out.column_names:
+                            # Later levels own their explicit names, even
+                            # when the name resembles a generated field.
+                            if (
+                                field not in out.column_names
+                                and field not in names[level + 1 :]
+                            ):
                                 break
                     fields.append(field)
                     column = col.to_arrow()

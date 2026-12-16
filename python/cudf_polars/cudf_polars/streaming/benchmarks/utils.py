@@ -666,6 +666,9 @@ class RunConfig:
         from cudf_polars.engine.options import StreamingOptions
 
         streaming_options = StreamingOptions._from_argparse(args)
+        # Fail on unknown rapidsmpf options at startup, also for runs that
+        # build no engine, such as DuckDB.
+        streaming_options.to_rapidsmpf_options()
 
         path = args.path
         name = args.query_set

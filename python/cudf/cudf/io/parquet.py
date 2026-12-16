@@ -1746,14 +1746,13 @@ def to_parquet(
             if isinstance(partitioning, ds.Partitioning)
             else partitioning or ()
         )
-        # If the usual range field is occupied, match an unnamed integer
-        # index on append unless the caller partitions on the generated field.
+        # Match an integer index on append when a data column displaces
+        # the range field. Arrow stringifies data labels before partitioning.
         if (
             index is not False
             and isinstance(df.index, RangeIndex)
-            and df.index.name is None
             and "__index_level_0__" in df._data
-            and set(partition_fields).issubset(df._data)
+            and set(partition_fields).issubset(map(str, df._column_names))
         ):
             df = df.copy(deep=False)
             df.index = df.index._as_int_index()
@@ -2706,18 +2705,14 @@ def _process_metadata(
             and index_col is not None
             and index_col_names is None
         ):
-            index_col_names = {}
-            for idx_col in index_col:
-                for c in meta["columns"]:
-                    if c["field_name"] == idx_col:
-                        index_col_names[idx_col] = c["name"]
+            index_col_names = ioutils._pandas_index_names(meta)
 
     if meta is not None:
         # Book keep each column metadata as the order
         # of `meta["columns"]` and `column_names` are not
         # guaranteed to be deterministic and same always.
         meta_data_per_column = {
-            col_meta["name"]: col_meta for col_meta in meta["columns"]
+            col.get("field_name", col["name"]): col for col in meta["columns"]
         }
 
         # update the decimal precision of each column
@@ -2800,17 +2795,14 @@ def _process_metadata(
                 ]
 
             df.index = idx
-        elif set(index_col).issubset(names):
+        elif index_col_names is not None and set(index_col).issubset(names):
             index_data = df[index_col]
-            actual_index_names = iter(index_col_names.values())
             if index_data._num_columns == 1:
                 idx = Index._from_column(
-                    index_data._columns[0], name=next(actual_index_names)
+                    index_data._columns[0], name=index_col_names[0]
                 )
             else:
-                idx = MultiIndex.from_frame(
-                    index_data, names=list(actual_index_names)
-                )
+                idx = MultiIndex.from_frame(index_data, names=index_col_names)
             df = df.drop(columns=index_col)
             df.index = idx
         else:

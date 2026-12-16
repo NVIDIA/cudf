@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import warnings
 
 import numpy as np
@@ -243,21 +244,73 @@ def test_arrow_generated_index_name_roundtrip(name):
     assert_eq(cudf.DataFrame.from_arrow(table), frame, check_index_type=False)
 
 
+@pytest.mark.parametrize("name", [None, "row"])
+@pytest.mark.filterwarnings(
+    "ignore:The DataFrame has column names of mixed type:UserWarning"
+)
+@pytest.mark.parametrize("partitioned", [False, True])
 @pytest.mark.parametrize("range_first", [False, True])
-def test_append_range_with_generated_index_collision(tmp_path, range_first):
+def test_append_range_with_generated_index_collision(
+    tmp_path, range_first, partitioned, name
+):
     frames = [
-        pd.DataFrame({"__index_level_0__": [10, 11]}, index=index)
+        pd.DataFrame({"__index_level_0__": [10, 11]}, index=index.rename(name))
         for index in (pd.RangeIndex(5, 9, 2), pd.Index([2, 4]))
     ]
     if not range_first:
         frames.reverse()
     for frame in frames:
-        cudf.from_pandas(frame).to_parquet(tmp_path, engine="pyarrow")
+        data = cudf.from_pandas(frame)
+        if partitioned:
+            data[1] = 7
+        data.to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            partition_cols=["1"] if partitioned else None,
+        )
     expected = pd.concat(frames).sort_index()
+    folder = tmp_path / "1=7" if partitioned else tmp_path
     pd.testing.assert_frame_equal(
-        pd.read_parquet(tmp_path).sort_index(), expected
+        pd.read_parquet(folder).sort_index(), expected
     )
-    assert_eq(cudf.read_parquet(tmp_path).sort_index(), expected)
+    assert_eq(cudf.read_parquet(folder).sort_index(), expected)
+
+
+@pytest.mark.parametrize("name", ["row", None])
+def test_arrow_legacy_index_metadata(name, tmp_path):
+    import pyarrow.parquet as pq
+
+    expected = pd.DataFrame({"x": [1, 2]}, index=pd.Index([4, 6], name=name))
+    table = pa.Table.from_pandas(expected, preserve_index=True)
+    metadata = table.schema.pandas_metadata
+    if name is None:
+        metadata["columns"].pop()
+    else:
+        for column in metadata["columns"]:
+            del column["field_name"]
+    table = table.replace_schema_metadata({b"pandas": json.dumps(metadata)})
+    assert_eq(cudf.DataFrame.from_arrow(table), expected)
+    pq.write_table(table, tmp_path / "data.parquet")
+    assert_eq(cudf.read_parquet(tmp_path), expected)
+
+
+def test_parquet_decimal_and_index_same_name(tmp_path):
+    frame = cudf.DataFrame({"x": [1, 2]}, index=cudf.Index([10, 20], name="x"))
+    frame["x"] = frame.x.astype(cudf.Decimal128Dtype(6, 2))
+    frame.to_parquet(tmp_path, engine="pyarrow")
+    result = cudf.read_parquet(tmp_path)
+    assert result.x.dtype.precision == 6
+    assert_eq(result, frame)
+
+
+def test_parquet_partition_by_named_index_level(tmp_path):
+    key = "__index_level_0__"
+    index = cudf.MultiIndex.from_arrays(
+        [[1, 2], [100, 200]], names=[None, key]
+    )
+    frame = cudf.DataFrame({"value": [42, 43]}, index=index)
+    frame.to_parquet(tmp_path, engine="pyarrow", partition_cols=[key])
+    assert {p.name for p in tmp_path.iterdir()} == {f"{key}=100", f"{key}=200"}
 
 
 @pytest.mark.parametrize("spec", ["columns", "arrow", "tuple"])

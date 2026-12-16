@@ -9,7 +9,6 @@ import inspect
 import os
 import pickle
 
-import numpy as np
 import pandas as pd
 
 # cuGraph third party integration test, test_cugraph_from_pandas_adjacency,
@@ -303,67 +302,11 @@ def _ExcelWriter__init__(self, *args, **kwargs):
     pass
 
 
-# Importing values explicitly is safe. An implicit transfer can change the
-# result of a later pandas operation that relies on frequency or UTC storage.
-def _check_pandas_datetime_dtype(dtype):
-    if isinstance(dtype, pd.CategoricalDtype) and dtype.categories is not None:
-        dtype = dtype.categories.dtype
-    if (
-        isinstance(dtype, pd.DatetimeTZDtype)
-        and dtype.tz is datetime.timezone.utc
-    ):
-        raise NotImplementedError(
-            "Pandas-backed UTC arrays require pandas semantics"
-        )
-
-
-def _check_pandas_datetime_axis(axis):
-    if isinstance(axis, pd.MultiIndex):
-        for level in axis.levels:
-            _check_pandas_datetime_axis(level)
-    elif isinstance(axis, pd.DatetimeIndex) and axis.freq is not None:
-        # A reduction can return this axis, e.g. DataFrame.sum returns the
-        # columns as a Series index. Keep its pandas offset on implicit calls.
-        raise NotImplementedError(
-            "Pandas-backed index operations must retain frequency"
-        )
-    else:
-        _check_pandas_datetime_dtype(axis.dtype)
-
-
-def _slow_to_fast_dataframe(slow, *, explicit=False):
-    if not explicit:
-        _check_pandas_datetime_axis(slow.index)
-        _check_pandas_datetime_axis(slow.columns)
-    for dtype in slow.dtypes:
-        if isinstance(dtype, np.dtype) and not dtype.isnative:
-            raise AttributeError(
-                "Non-native byte-order DataFrames cannot use GPU storage. Cast non-native columns to native byte order first."
-            )
-        if not explicit:
-            _check_pandas_datetime_dtype(dtype)
-    return cudf.from_pandas(slow)
-
-
-def _as_gpu_object(self):
-    if self._fsproxy_state is _State.FAST:
-        return self._fsproxy_wrapped
-    source = self._fsproxy_wrapped
-    if isinstance(source, pd.Index):
-        return cudf.from_pandas(source)
-    if isinstance(source, pd.Series):
-        dtype = source.dtype
-        if isinstance(dtype, np.dtype) and not dtype.isnative:
-            source = source.astype(dtype.newbyteorder("="))
-        return _slow_to_fast_series(source, explicit=True)
-    native = {
-        name: dtype.newbyteorder("=")
-        for name, dtype in source.dtypes.items()
-        if isinstance(dtype, np.dtype) and not dtype.isnative
-    }
-    if native:
-        source = source.astype(native)
-    return _slow_to_fast_dataframe(source, explicit=True)
+def _groupby_fast_rejection(*args, **kwargs):
+    # cuDF rejects literal observed=False before inspecting the data.
+    if kwargs.get("observed") is False:
+        return "observed parameter is not yet implemented"
+    return None
 
 
 DataFrame = make_final_proxy_type(
@@ -371,9 +314,11 @@ DataFrame = make_final_proxy_type(
     cudf.DataFrame,
     pd.DataFrame,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=_slow_to_fast_dataframe,
+    slow_to_fast=cudf.from_pandas,
     additional_attributes={
-        "as_gpu_object": _as_gpu_object,
+        "groupby": _FastSlowAttribute(
+            "groupby", fast_rejection=_groupby_fast_rejection
+        ),
         "__array__": array_method,
         "__dir__": _DataFrame__dir__,
         "__arrow_c_stream__": _FastSlowAttribute("__arrow_c_stream__"),
@@ -435,14 +380,7 @@ def _Series_dtype(self):
     return _maybe_wrap_result(dtype, None)
 
 
-def _slow_to_fast_series(slow, *, explicit=False):
-    if not explicit:
-        _check_pandas_datetime_axis(slow.index)
-        _check_pandas_datetime_dtype(slow.dtype)
-    if isinstance(slow.dtype, np.dtype) and not slow.dtype.isnative:
-        raise AttributeError(
-            "Non-native byte-order Series cannot use GPU storage"
-        )
+def _slow_to_fast_series(slow):
     # Series.array would wrap ordinary NumPy storage just to check this flag.
     if PANDAS_GE_31 and getattr(slow._values, "_readonly", False):
         # Even a read can replace the proxy's backing Series with a writable
@@ -475,7 +413,9 @@ Series = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=_slow_to_fast_series,
     additional_attributes={
-        "as_gpu_object": _as_gpu_object,
+        "groupby": _FastSlowAttribute(
+            "groupby", fast_rejection=_groupby_fast_rejection
+        ),
         "__array__": array_method,
         "__array_function__": array_function_method,
         "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),
@@ -697,21 +637,14 @@ CategoricalDtype = make_final_proxy_type(
     },
 )
 
-
-def _slow_to_fast_index(index):
-    _check_pandas_datetime_axis(index)
-    return cudf.from_pandas(index)
-
-
 DatetimeIndex = make_final_proxy_type(
     "DatetimeIndex",
     cudf.DatetimeIndex,
     pd.DatetimeIndex,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=_slow_to_fast_index,
+    slow_to_fast=cudf.from_pandas,
     bases=(Index,),
     additional_attributes={
-        "as_gpu_object": _as_gpu_object,
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
         "_data": _FastSlowAttribute("_data", private=True),
@@ -925,10 +858,9 @@ MultiIndex = make_final_proxy_type(
     cudf.MultiIndex,
     pd.MultiIndex,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=_slow_to_fast_index,
+    slow_to_fast=cudf.from_pandas,
     bases=(Index,),
     additional_attributes={
-        "as_gpu_object": _as_gpu_object,
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
         "names": _FastSlowAttribute("names"),

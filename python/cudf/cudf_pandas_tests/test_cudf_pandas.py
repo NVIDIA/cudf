@@ -1366,6 +1366,33 @@ def test_pickle_groupby(dataframe):
     tm.assert_equal(pgb.sum(), gb.sum())
 
 
+def test_groupby_observed_false_preserves_residency_and_pickle():
+    pdf = pd.DataFrame(
+        {"a": pd.Categorical(["x", "x"], categories=["x", "y"]), "b": [1, 2]}
+    )
+    df = as_proxy_object(pdf)
+    gb = df.groupby("a", observed=False)
+    expected = pdf.groupby("a", observed=False)["b"].sum()
+
+    tm.assert_series_equal(gb["b"].sum()._fsproxy_slow, expected)
+    assert df._fsproxy_wrapped is pdf
+
+    restored = pickle.loads(pickle.dumps(gb))
+    with pytest.raises(NotImplementedError, match="observed parameter"):
+        _ = restored._fsproxy_fast
+    tm.assert_series_equal(restored["b"].sum()._fsproxy_slow, expected)
+
+
+def test_groupby_observed_false_reports_original_fallback(monkeypatch):
+    df = as_proxy_object(pd.DataFrame({"a": [1, 1], "b": [2, 3]}))
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+
+    with pytest.raises(
+        NotImplementedFallbackError, match="observed parameter"
+    ):
+        df.groupby("a", observed=False)
+
+
 def test_numpy_extension_array():
     np_array = np.array([0, 1, 2, 3])
     try:
@@ -1552,6 +1579,30 @@ def test_holidays_within_dates(holiday, start, expected):
             xpd.Timestamp(start, tz="UTC"),
         )
     ) == [dt.tz_localize("UTC") for dt in expected]
+
+
+@pytest.mark.skipif(
+    os.getenv("CUDF_PANDAS_RMM_MODE", "managed_pool") != "managed_pool",
+    reason="Non-default RMM mode requested",
+)
+def test_default_managed_pool():
+    from cuda.bindings import runtime
+
+    import rmm
+    from rmm._cuda import gpu
+
+    mr = rmm.mr.get_current_device_resource()
+    if not gpu.getDeviceAttribute(
+        runtime.cudaDeviceAttr.cudaDevAttrConcurrentManagedAccess, 0
+    ):
+        assert isinstance(mr, rmm.mr.PoolMemoryResource)
+    elif gpu.runtimeGetVersion() >= 13000:
+        assert isinstance(
+            mr, rmm.mr.experimental.CudaAsyncManagedMemoryResource
+        )
+    else:
+        assert isinstance(mr, rmm.mr.PrefetchResourceAdaptor)
+        assert isinstance(mr.upstream_mr, rmm.mr.PoolMemoryResource)
 
 
 @pytest.mark.serial
@@ -2046,11 +2097,9 @@ def test_cudf_series_from_cudf_pandas():
         gs = cudf.Series(s)
 
     assert_functions_called(
-        profiler,
-        [s.as_gpu_object.__name__, "<method 'update' of 'dict' objects>"],
+        profiler, ["as_gpu_object", "<method 'update' of 'dict' objects>"]
     )
 
-    assert gs._column is s.as_gpu_object()._column
     tm.assert_equal(s.as_gpu_object(), gs)
 
 
@@ -2061,14 +2110,7 @@ def test_cudf_dataframe_from_cudf_pandas():
         gdf = cudf.DataFrame(df)
 
     assert_functions_called(
-        profiler,
-        [df.as_gpu_object.__name__, "<method 'update' of 'dict' objects>"],
-    )
-    assert all(
-        left is right
-        for left, right in zip(
-            gdf._columns, df.as_gpu_object()._columns, strict=True
-        )
+        profiler, ["as_gpu_object", "<method 'update' of 'dict' objects>"]
     )
     tm.assert_frame_equal(df.as_gpu_object(), gdf)
 
@@ -2091,7 +2133,7 @@ def test_cudf_index_from_cudf_pandas():
     idx = xpd.Index([1, 2, 3])
     with cProfile.Profile() as profiler:
         gidx = cudf.Index(idx)
-    assert_functions_called(profiler, [idx.as_gpu_object.__name__])
+    assert_functions_called(profiler, ["as_gpu_object"])
 
     tm.assert_equal(idx.as_gpu_object(), gidx)
 

@@ -36,6 +36,7 @@ from cudf.api.types import (
     is_scalar,
     is_string_dtype,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import copying
 from cudf.core.column import (
     CategoricalColumn,
@@ -619,11 +620,6 @@ class IndexedFrame(Frame):
                 index.names = index_names
             else:
                 index.name = index_names[0]
-            # Preserve DatetimeIndex frequency if the original index had one
-            if isinstance(self.index, cudf.DatetimeIndex) and isinstance(
-                index, cudf.DatetimeIndex
-            ):
-                index._freq = self.index._freq
 
         data = dict(zip(column_names, data_columns, strict=True))
         out = type(self)._from_data(data, index)
@@ -2943,7 +2939,9 @@ class IndexedFrame(Frame):
             elif (ascending and idx.is_monotonic_increasing) or (
                 not ascending and idx.is_monotonic_decreasing
             ):
-                out = self.copy()
+                out = self.copy(deep=not PANDAS_GE_31)
+                if PANDAS_GE_31:
+                    out.attrs = copy.deepcopy(self.attrs)
             else:
                 inds = idx.argsort(
                     ascending=ascending, na_position=na_position
@@ -3205,7 +3203,6 @@ class IndexedFrame(Frame):
             raise ValueError("slice step cannot be zero")
         if (
             keep_index
-            and arg.step not in (1, None)
             and isinstance(self.index, cudf.DatetimeIndex)
             and self.index.freq is not None
         ):
@@ -4876,7 +4873,25 @@ class IndexedFrame(Frame):
         if self._get_axis_from_axis_arg(axis) != 0:
             raise NotImplementedError("Only axis=0 is supported.")
 
-        return self._gather(GatherMap(indices, len(self), nullify=False))
+        gather_map = GatherMap(indices, len(self), nullify=False)
+        result = self._gather(gather_map)
+        if (
+            isinstance(self.index, cudf.DatetimeIndex)
+            and self.index.freq is not None
+        ):
+            if len(result) < 2:
+                result.index._freq = self.index.freq
+            else:
+                positions = gather_map.column.astype(SIZE_TYPE_DTYPE) % len(
+                    self
+                )
+                steps = positions.slice(1, len(positions)) - positions.slice(
+                    0, len(positions) - 1
+                )
+                lo, hi = steps.minmax()
+                if lo == hi and lo != 0:
+                    result.index._freq = self.index.freq * int(lo)
+        return result
 
     def _reset_index(
         self,
@@ -7564,12 +7579,14 @@ def _drop_rows_by_labels(
         if (
             isinstance(obj.index, cudf.DatetimeIndex)
             and obj.index.freq is not None
-            and (
-                res.index.equals(obj.index[: len(res)])
-                or res.index.equals(obj.index[len(obj) - len(res) :])
-            )
         ):
-            res.index._freq = obj.index.freq
+            # Only a contiguous deletion in index order preserves frequency.
+            if errors == "ignore":
+                idx = idx[idx.isin(obj.index)]
+            if idx.equals(obj.index[: len(idx)]) or idx.equals(
+                obj.index[len(res) :]
+            ):
+                res.index._freq = obj.index.freq
         res._attrs = obj.attrs
         return res
 

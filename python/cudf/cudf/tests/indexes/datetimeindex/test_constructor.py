@@ -235,3 +235,17 @@ def test_imported_frequency_after_scalar_shift(tz, freq):
         ):
             assert actual.freq == expected.freq
             pd.testing.assert_index_equal(actual.to_pandas(), expected)
+
+
+@pytest.mark.parametrize(
+    "positions", [[0, 2, 3], [0, 2], [2, 1], [0, 0], [0, -1]]
+)
+def test_datetime_index_after_take(positions):
+    frame = pd.DataFrame(
+        {"v": range(4)}, index=pd.date_range("2024", periods=4, freq="h")
+    )
+    result = cudf.from_pandas(frame).take(positions)
+    expected = frame.take(positions)
+    assert result.index.freq == expected.index.freq
+    assert cudf.DatetimeIndex(result.index).freq == expected.index.freq
+    assert_eq(result, expected)

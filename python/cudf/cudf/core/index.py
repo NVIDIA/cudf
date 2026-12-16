@@ -29,7 +29,6 @@ from cudf.api.types import (
     is_list_like,
     is_scalar,
 )
-from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import copying, sorting
 from cudf.core.accessors import StringMethods
 from cudf.core.column import (
@@ -4576,11 +4575,7 @@ class DatetimeIndex(Index):
                 result.freq = freq
             except (TypeError, ValueError):
                 if len(result) >= 3:
-                    result.freq = (
-                        pd.tseries.frequencies.infer_freq_str(result)
-                        if PANDAS_GE_31
-                        else result.inferred_freq
-                    )
+                    result.freq = pd.DatetimeIndex(result, freq="infer").freq
         return result
 
     @_performance_tracking

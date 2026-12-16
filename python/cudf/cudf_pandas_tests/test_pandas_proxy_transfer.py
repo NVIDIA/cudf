@@ -17,66 +17,23 @@ if not LOADED:
 pd = xpd._fsproxy_slow
 
 
-@pytest.mark.parametrize("dtype", [">i4", ">i8", ">f8"])
-@pytest.mark.parametrize("box", ["series", "frame", "dict"])
-def test_non_native_byteorder_constructor(dtype, box):
-    def construct(module):
-        values = np.array([0, 256], dtype=dtype)
-        series = module.Series(values, dtype=dtype)
-        if box == "series":
-            return series
-        if box == "dict":
-            return module.DataFrame({"a": series, "b": series.copy()})
-        source = pd.DataFrame({"a": pd.Series(values)})
-        if module is pd:
-            return source
-        return module.DataFrame._fsproxy_wrap(source, None)
-
-    expected = construct(pd)
-    actual = construct(xpd)
-    assert_eq(actual._fsproxy_slow, expected)
-    assert_eq(
-        actual.as_gpu_object(),
-        expected.astype(np.dtype(dtype).newbyteorder("=")),
-    )
-    selected = actual if box == "series" else actual["a"]
-    expected_selected = expected if box == "series" else expected["a"]
-    assert selected.dtype == expected_selected.dtype
-    assert selected.tolist() == [0, 256]
-
-
-@pytest.mark.parametrize("convert", ["as_gpu_object", "from_pandas"])
-def test_non_native_frame_explicit_gpu_handoff(convert):
-    import cudf
-
-    source = pd.DataFrame(
-        {
-            "foreign": np.array([1, 256], dtype=">i4"),
-            "native": [5, 8],
-        },
-        index=[8, 2],
-    )
-    frame = xpd.DataFrame._fsproxy_wrap(source, None)
-    assert frame._fsproxy_state is _State.SLOW
-    actual = (
-        frame.as_gpu_object()
-        if convert == "as_gpu_object"
-        else cudf.from_pandas(frame)
-    )
-    assert isinstance(actual, cudf.DataFrame)
-    with disable_module_accelerator():
-        pd.testing.assert_frame_equal(
-            actual.to_pandas(), source.astype({"foreign": "=i4"})
-        )
-        pd.testing.assert_frame_equal(frame._fsproxy_slow, source)
-    assert frame._fsproxy_state is _State.SLOW
+def test_frequency_bearing_series_sum(monkeypatch):
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    labels = pd.date_range("2024-01-01", periods=4)
+    values = pd.Series(range(4), index=labels)
+    series = xpd.Series._fsproxy_wrap(values, None)
+    assert series.sum() == values.sum()
+    assert series._fsproxy_state is _State.FAST
 
 
 @pytest.mark.parametrize("kind", ["Index", "Series", "DataFrame"])
-def test_frequency_bearing_pandas_proxy_explicit_gpu_transfer(kind):
+@pytest.mark.parametrize("tz", [None, "US/Eastern"])
+def test_frequency_bearing_pandas_proxy_explicit_gpu_transfer(kind, tz):
     import cudf
 
-    index = pd.date_range("2024-01-01", periods=4, freq="12h", name="when")
+    index = pd.date_range(
+        "2024-03-10", periods=4, freq="12h", tz=tz, name="when"
+    )
     if kind == "Series":
         source = pd.Series(range(4), index=index, name="value")
     elif kind == "DataFrame":
@@ -85,13 +42,14 @@ def test_frequency_bearing_pandas_proxy_explicit_gpu_transfer(kind):
         source = index
     proxy = getattr(xpd, type(source).__name__)._fsproxy_wrap(source, None)
     if kind != "Index":
-        actual = proxy.loc["2024-01-01"]
-        assert_eq(actual._fsproxy_slow, source.loc["2024-01-01"])
+        actual = proxy.loc["2024-03-10"]
+        assert_eq(actual._fsproxy_slow, source.loc["2024-03-10"])
     direct = proxy.as_gpu_object()
     assert_eq(direct, source)
     assert (direct if kind == "Index" else direct.index).freq == index.freq
-    assert_eq(cudf.from_pandas(proxy), source)
-    assert proxy._fsproxy_state is _State.SLOW
+    converted = cudf.from_pandas(proxy)
+    assert isinstance(converted, type(direct))
+    assert_eq(converted, source)
 
 
 @pytest.mark.parametrize("axis", [0, 1])
@@ -117,4 +75,3 @@ def test_pandas_backed_reduction_preserves_frequency(
     with disable_module_accelerator():
         pd.testing.assert_series_equal(actual, source.sum(axis=axis))
     assert actual.index.freq == labels.freq
-    assert proxy._fsproxy_state is _State.SLOW

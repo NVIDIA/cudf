@@ -134,8 +134,8 @@ class ColumnAccessor(MutableMapping):
         column length and data.values() are all Columns
     pandas_index : pd.Index, optional
         The source pandas index the keys were taken from, if any.
-        A matching pd.MultiIndex primes the ``to_pandas_index`` cache
-        (see ``_prime_to_pandas_index``).
+        A matching MultiIndex or a DatetimeIndex with a frequency primes
+        the ``to_pandas_index`` cache (see ``_prime_to_pandas_index``).
     """
 
     _data: dict[Hashable, ColumnBase]
@@ -207,13 +207,12 @@ class ColumnAccessor(MutableMapping):
         its levels, losing an explicit unsorted level layout (the level
         order affects pandas operations that work on level codes, e.g.
         legacy ``stack(sort=True)``). Keeping the source MultiIndex itself
-        preserves that fidelity. Only a hierarchical columns axis whose
-        length matches the data is primed; anything else is ignored.
+        preserves that fidelity. Likewise, datetime labels alone cannot
+        recover an explicitly supplied frequency.
         """
-        if (
-            self.multiindex
-            and isinstance(index, pd.MultiIndex)
-            and len(self._data) == len(index)
+        if len(self._data) == len(index) and (
+            (self.multiindex and isinstance(index, pd.MultiIndex))
+            or (isinstance(index, pd.DatetimeIndex) and index.freq is not None)
         ):
             self.to_pandas_index = index
 

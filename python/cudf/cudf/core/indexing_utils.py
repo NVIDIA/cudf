@@ -11,7 +11,7 @@ import pandas as pd
 
 import pylibcudf as plc
 
-import cudf  # noqa: TC001 (used at runtime for cudf.DataFrame etc., not type-only)
+import cudf
 from cudf.api.types import (
     _is_scalar_or_zero_d_array,
     is_integer,
@@ -677,6 +677,27 @@ def parse_single_row_loc_key(
         If labels cannot be coerced to index dtype
     """
     n = len(index)
+    if (
+        isinstance(key, str)
+        and len(key) == 10
+        and key[4] == key[7] == "-"
+        and isinstance(index, cudf.DatetimeIndex)
+        and isinstance(index.freq, pd.offsets.Tick)
+        and index.freq.nanos % pd.Timedelta(days=1).value
+    ):
+        # An ISO date on a sub-day grid selects the entire local day.
+        start = pd.Timestamp(key, tz=index.tz)
+        stop = start + pd.DateOffset(days=1) - pd.Timedelta(1, index.unit)
+        if index.freq.n < 0:
+            start, stop = stop, start
+        if index.tz is not None:
+            # Search UTC instants, even if the local day crosses a DST change.
+            index = index.tz_convert(None)
+            start, stop = start.tz_convert(None), stop.tz_convert(None)
+        bounds = index.find_label_range(slice(start, stop))
+        if not range(n)[bounds] and index.is_monotonic_increasing:
+            raise KeyError(key)
+        return SliceIndexer(bounds)
     if isinstance(key, slice):
         return find_label_range_or_mask(key, index)
     else:

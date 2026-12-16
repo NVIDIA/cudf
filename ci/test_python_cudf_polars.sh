@@ -30,70 +30,14 @@ rapids-logger "Check GPU usage"
 nvidia-smi
 rapids-print-env
 
-run_suite() {
-    local suffix="$1"
-    ./ci/run_cudf_polars_pytests.sh \
-      --junitxml="${RAPIDS_TESTS_DIR}/junit-cudf-polars${suffix}.xml" \
-      --numprocesses=4 \
-      --dist=worksteal \
-      --cov-config=./pyproject.toml \
-      --cov=cudf_polars \
-      --cov-fail-under=100 \
-      --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-polars-coverage${suffix}.xml" \
-      --cov-report=term-missing:skip-covered \
-      --durations=50 --durations-min=1
-}
-
 rapids-logger "pytest cudf-polars"
-if [[ -z ${CUDF_POLARS_PAIRED_BASE:-} ]]; then
-    run_suite ""
-    exit
-fi
-
-baseline="$CUDF_POLARS_PAIRED_BASE"
-candidate=$(git rev-parse HEAD)
-test_files=(
-    python/cudf_polars/tests/expressions/test_agg.py
-    python/cudf_polars/tests/expressions/test_numeric_binops.py
-    python/cudf_polars/tests/test_scan.py
-)
-if ! git cat-file -e "${baseline}^{commit}"; then
-    git fetch --no-tags --depth=1 https://github.com/NVIDIA/cudf.git "$baseline"
-fi
-
-unset POLARS_MAX_THREADS
-printf 'Paired baseline: %s; candidate checkout: %s\n' "$baseline" "$candidate"
-lscpu
-python - <<'PYTHON'
-import os
-from pathlib import Path
-
-import polars as pl
-
-print(f"CPU affinity: {sorted(os.sched_getaffinity(0))}")
-print(f"Polars {pl.__version__} automatic threads: {pl.thread_pool_size()}")
-for name in ("cpu.max", "cpu/cpu.cfs_quota_us", "cpu/cpu.cfs_period_us"):
-    path = Path("/sys/fs/cgroup", name)
-    if path.exists():
-        print(f"{name}: {path.read_text().strip()}")
-PYTHON
-
-# Swap only the test files so both sides use the same installed packages.
-trap 'git restore --source="$candidate" --worktree -- "${test_files[@]}"' EXIT
-status=0
-run=0
-for mode in baseline candidate candidate baseline; do
-    run=$((run + 1))
-    source_tree="${!mode}"
-    git restore --source="$source_tree" --worktree -- "${test_files[@]}"
-    printf 'Suite A/B begin: run=%s mode=%s tree=%s\n' "$run" "$mode" "$source_tree"
-    start=$SECONDS
-    result=0
-    PYTEST_ADDOPTS="${PYTEST_ADDOPTS:-} -rX" run_suite "-paired-${run}-${mode}" || result=$?
-    printf 'Suite A/B end: run=%s mode=%s wall_seconds=%s exit=%s\n' \
-        "$run" "$mode" "$((SECONDS - start))" "$result"
-    if ((result != 0)); then
-        status=$result
-    fi
-done
-exit "$status"
+./ci/run_cudf_polars_pytests.sh \
+  --junitxml="${RAPIDS_TESTS_DIR}/junit-cudf-polars.xml" \
+  --numprocesses=4 \
+  --dist=worksteal \
+  --cov-config=./pyproject.toml \
+  --cov=cudf_polars \
+  --cov-fail-under=100 \
+  --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-polars-coverage.xml" \
+  --cov-report=term-missing:skip-covered \
+  --durations=50 --durations-min=1

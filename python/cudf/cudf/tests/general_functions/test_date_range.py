@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+from zoneinfo import ZoneInfo
+
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -396,3 +398,29 @@ def test_date_range_interpolates_elapsed_time_across_dst():
     assert actual.to_arrow().equals(
         pa.Array.from_pandas(pd.date_range(**kwargs))
     )
+
+
+def test_date_range_ticks_in_pandas_compatible_mode():
+    kwargs = {
+        "start": "2024-03-31",
+        "periods": 4,
+        "freq": "h",
+        "tz": ZoneInfo("Europe/Paris"),
+    }
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.date_range(**kwargs)
+    expected = pd.date_range(**kwargs)
+    assert actual.to_arrow().equals(pa.Array.from_pandas(expected))
+    assert actual.freq == expected.freq
+
+
+@pytest.mark.parametrize(
+    "freq",
+    [cudf.DateOffset(weeks=1), cudf.DateOffset(weeks=-2), "W", "2W-SAT"],
+)
+def test_date_range_serializes_weekday(freq):
+    index = cudf.date_range("2024-01-06", periods=3, freq=freq)
+    header, frames = index.serialize()
+    result = cudf.DatetimeIndex.deserialize(header, frames)
+    assert result.to_arrow().equals(index.to_arrow())
+    assert result.freq == index.freq

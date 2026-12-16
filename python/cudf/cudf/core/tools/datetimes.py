@@ -1229,7 +1229,7 @@ def date_range(
 
     naive = DatetimeIndex._from_column(res, name=name, freq=freq)
     if utc_ticks:
-        localized = naive.tz_localize("UTC").tz_convert(tz)
+        localized = naive.tz_localize(zoneinfo.ZoneInfo("UTC")).tz_convert(tz)
         localized._freq = naive.freq
         return localized
     localized = naive.tz_localize(tz)

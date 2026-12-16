@@ -3639,6 +3639,10 @@ class DatetimeIndex(Index):
                 normalize=header_payload.get("normalize", False),
                 **header_payload["kwds"],
             )
+        elif isinstance(header_payload, str) and header_payload.endswith("W"):
+            # Serialized Week.freqstr uses W for relative weeks and W-SUN
+            # for Sundays. Only the public W alias implies Sunday.
+            freq = cudf.DateOffset._from_freqstr(header_payload)
         else:
             freq = header_payload
 

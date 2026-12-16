@@ -589,12 +589,15 @@ TEST_F(ParquetReaderTest, NzMapStructMatchesLevelDecoder)
   using struct_col = cudf::test::structs_column_wrapper;
 
   // 0: a nullable struct of nullable leaves, one per delta encoding plus a PLAIN leaf whose pages
-  // stay on the level-decoding kernel. Struct nulls and leaf nulls fall on different rows.
+  // stay on the level-decoding kernel. Struct nulls and leaf nulls fall on different rows. The
+  // struct is null on every row of the second page, so that page's leaves hold no values.
   int32_col s0_ints{ints, ints + num_rows, nulls_at(7, 0)};
   str_col s0_dlba{strings, strings + num_rows, nulls_at(5, 1)};
   str_col s0_dba{prefixed, prefixed + num_rows, nulls_at(9, 2)};
   int64_col s0_plain{int64s, int64s + num_rows, nulls_at(13, 3)};
-  struct_col s0{{s0_ints, s0_dlba, s0_dba, s0_plain}, nulls_at(11, 4)};
+  auto const s0_valid = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return (i % 11) != 4 and (i < 1000 or i >= 2000); });
+  struct_col s0{{s0_ints, s0_dlba, s0_dba, s0_plain}, s0_valid};
 
   // 1: a required struct of nullable and required leaves.
   int32_col s1_ints{ints, ints + num_rows, nulls_at(7, 5)};

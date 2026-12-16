@@ -218,3 +218,26 @@ def test_from_arrow_nullable_boolean_keyword(keyword, monkeypatch):
     actual = xpd.DataFrame.from_arrow(**{keyword: table})
     with disable_module_accelerator():
         pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
+@pytest.mark.parametrize("resolved", [False, True])
+def test_from_arrow_restore_after_patch(monkeypatch, resolved):
+    original = pd.DataFrame.__dict__["from_arrow"]
+    saved = (
+        xpd.DataFrame.from_arrow
+        if resolved
+        else xpd.DataFrame.__dict__["from_arrow"]
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(xpd.DataFrame, "from_arrow", lambda data: None)
+        assert pd.DataFrame.from_arrow(None) is None
+        xpd.DataFrame.from_arrow = saved
+        assert pd.DataFrame.__dict__["from_arrow"] is original
+
+        # A native pandas call must stay outside the accelerator even for
+        # data that would require fallback through the proxy.
+        table = pa.table({"a": [True, None]})
+        patch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        with disable_module_accelerator():
+            assert type(pd.DataFrame.from_arrow(table)) is pd.DataFrame

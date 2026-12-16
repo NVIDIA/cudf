@@ -311,13 +311,15 @@ def _supports_arrow_index_metadata(data, metadata):
     return True
 
 
-def _dataframe_from_arrow(data=no_default, *, table=no_default):
-    # Keep the existing cuDF keyword alongside pandas 3.1's data argument.
-    if table is not no_default:
-        if data is not no_default:
-            raise TypeError("Specify only one of 'data' and 'table'")
-        data = table
-    return _from_arrow_proxy(data)
+class _FromArrowProxy(_FunctionProxy):
+    # Normalize both keywords on the proxy so saving and restoring the
+    # resolved method retains the original pandas classmethod.
+    def __call__(self, data=no_default, *, table=no_default):
+        if table is not no_default:
+            if data is not no_default:
+                raise TypeError("Specify only one of 'data' and 'table'")
+            data = table
+        return super().__call__(data)
 
 
 def _from_arrow_fast(data):
@@ -355,12 +357,6 @@ def _from_arrow_fast(data):
         if pa.types.is_integer(col.type) and col.null_count:
             result._data[name] = result._data[name].astype(np.dtype("float64"))
     return result
-
-
-if PANDAS_GE_31:
-    _from_arrow_proxy = _FunctionProxy(
-        _from_arrow_fast, pd.DataFrame.from_arrow
-    )
 
 
 def _to_xarray(self):
@@ -430,7 +426,9 @@ DataFrame = make_final_proxy_type(
         "_mgr": _FastSlowAttribute("_mgr", private=True),
         "plot": _FastSlowAttribute("plot", private=True),
         "sparse": _FastSlowAttribute("sparse", private=True),
-        "from_arrow": staticmethod(_dataframe_from_arrow)
+        "from_arrow": _FromArrowProxy(
+            _from_arrow_fast, pd.DataFrame.from_arrow
+        )
         if PANDAS_GE_31
         else _FastSlowAttribute("from_arrow"),
         "expanding": _FastSlowAttribute("expanding", private=True),

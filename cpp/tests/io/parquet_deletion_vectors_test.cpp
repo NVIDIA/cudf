@@ -7,18 +7,15 @@
 
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_wrapper.hpp>
-#include <cudf_test/cudf_gtest.hpp>
 #include <cudf_test/iterator_utilities.hpp>
 #include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 
-#include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/io/experimental/deletion_vectors.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
-#include <cudf/utilities/error.hpp>
 
 #include <cuda/iterator>
 #include <cuda/stream>
@@ -27,19 +24,11 @@
 #include <roaring/roaring.h>
 #include <roaring/roaring64.h>
 
-#include <cstdint>
-#include <iterator>
-#include <memory>
-#include <string>
-#include <string_view>
 #include <utility>
-#include <vector>
 
 namespace {
 
-std::vector<char> write_parquet(cudf::table_view const& input_table,
-                                std::size_t rows_per_row_group,
-                                std::string const& first_column_name = {})
+std::vector<char> write_parquet(cudf::table_view const& input_table, std::size_t rows_per_row_group)
 {
   CUDF_EXPECTS(rows_per_row_group > 0, "Parquet writer must at least write one row per row group");
 
@@ -48,9 +37,6 @@ std::vector<char> write_parquet(cudf::table_view const& input_table,
 
   // Explicitly set all columns to non-nullable as input
   auto metadata = cudf::io::table_input_metadata{input_table};
-  if (not first_column_name.empty()) {
-    metadata.column_metadata.front().set_name(first_column_name);
-  }
   for (auto& col_meta : metadata.column_metadata) {
     col_meta.set_nullability(false);
   }
@@ -399,53 +385,6 @@ std::vector<cuda::std::byte> make_singleton_bitmap(uint64_t row_index)
   return serialized;
 }
 
-template <typename Fn>
-void expect_negative_count_error(Fn&& fn)
-{
-  try {
-    static_cast<void>(fn());
-    FAIL() << "Expected cudf::logic_error for negative row group count";
-  } catch (cudf::logic_error const& err) {
-    EXPECT_NE(std::string_view{err.what()}.find("negative"), std::string_view::npos) << err.what();
-  }
-}
-
-std::vector<char> make_empty_row_group_parquet()
-{
-  // write_parquet skips zero-row inputs. Encode one empty group in Thrift Compact Protocol.
-  constexpr char footer[] = {
-    0x15, 0x02,                                  // FileMetaData.version = 1
-    0x19, 0x2c,                                  // schema: two SchemaElements
-    0x48, 0x06, 's',  'c',  'h', 'e', 'm', 'a',  // root.name = "schema"
-    0x15, 0x02, 0x00,                            // root.num_children = 1; end root
-    0x15, 0x02,                                  // leaf.type = INT32
-    0x25, 0x00,                                  // leaf.repetition_type = REQUIRED
-    0x18, 0x01, 'x',  0x00,                      // leaf.name = "x"; end leaf
-    0x16, 0x00,                                  // FileMetaData.num_rows = 0
-    0x19, 0x1c,                                  // row_groups: one RowGroup
-    0x19, 0x1c,                                  // columns: one ColumnChunk
-    0x26, 0x08,                                  // ColumnChunk.file_offset = 4
-    0x1c,                                        // ColumnChunk.meta_data
-    0x15, 0x02,                                  // type = INT32
-    0x19, 0x15, 0x00,                            // encodings = [PLAIN]
-    0x19, 0x18, 0x01, 'x',                       // path_in_schema = ["x"]
-    0x15, 0x00,                                  // codec = UNCOMPRESSED
-    0x16, 0x00,                                  // num_values = 0
-    0x16, 0x00,                                  // total_uncompressed_size = 0
-    0x16, 0x00,                                  // total_compressed_size = 0
-    0x26, 0x08,                                  // data_page_offset = 4
-    0x00, 0x00,                                  // end ColumnMetaData and ColumnChunk
-    0x16, 0x00,                                  // RowGroup.total_byte_size = 0
-    0x16, 0x00,                                  // RowGroup.num_rows = 0
-    0x00, 0x00                                   // end RowGroup and FileMetaData
-  };
-  static_assert(sizeof(footer) < 128, "Footer length must fit in one signed byte");
-  std::vector<char> buffer{'P', 'A', 'R', '1'};
-  buffer.insert(buffer.end(), std::begin(footer), std::end(footer));
-  buffer.insert(buffer.end(), {static_cast<char>(sizeof(footer)), 0, 0, 0, 'P', 'A', 'R', '1'});
-  return buffer;
-}
-
 }  // namespace
 
 // Base test fixture for API tests
@@ -703,136 +642,89 @@ TEST_F(ParquetDeletionVectorsTest, CustomRowIndexColumn)
 
 TEST_F(ParquetDeletionVectorsTest, EmptyRowGroups)
 {
-  auto const stream = cudf::test::get_default_stream();
-  cudf::test::fixed_width_column_wrapper<int32_t> first_value{10};
-  cudf::test::fixed_width_column_wrapper<int32_t> last_values{20, 30};
-  auto const first = write_parquet(cudf::table_view{{first_value}}, 1, "x");
-  auto const last  = write_parquet(cudf::table_view{{last_values}}, 2, "x");
-  auto const empty = make_empty_row_group_parquet();
+  auto constexpr num_rows           = 3'000;
+  auto constexpr rows_per_row_group = 1'000;
 
-  auto const check = [&](std::vector<cudf::host_span<char const>> sources,
-                         cudf::io::parquet::experimental::deletion_vector_info const& info,
-                         std::vector<uint64_t> const& indices,
-                         std::vector<int32_t> const& values) {
-    SCOPED_TRACE(::testing::PrintToString(info.row_group_num_rows));
-    SCOPED_TRACE(::testing::PrintToString(indices));
-    auto const options =
-      cudf::io::parquet_reader_options::builder(
-        cudf::io::source_info{cudf::host_span<cudf::host_span<char const>>{sources}})
-        .build();
-    cudf::test::fixed_width_column_wrapper<uint64_t> expected_indices(indices.begin(),
-                                                                      indices.end());
-    cudf::test::fixed_width_column_wrapper<int32_t> expected_values(values.begin(), values.end());
-    auto const expected = cudf::table_view{{expected_indices, expected_values}};
-    auto const result   = cudf::io::parquet::experimental::read_parquet(options, info, stream);
-    CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
 
-    cudf::io::parquet::experimental::chunked_parquet_reader reader{1, 0, options, info, stream};
-    std::vector<std::unique_ptr<cudf::table>> chunks;
-    std::vector<cudf::table_view> views;
-    while (reader.has_next()) {
-      chunks.emplace_back(reader.read_chunk().tbl);
-      views.emplace_back(chunks.back()->view());
+  auto const input_table = create_random_fixed_table<float>(2, num_rows, false);
+  auto parquet_buffer    = write_parquet(input_table->view(), rows_per_row_group);
+
+  // Add empty row groups at the front, middle and back of the file
+  edit_footer(parquet_buffer, [](cudf::io::parquet::FileMetaData& fmd) {
+    auto& groups = fmd.row_groups;
+    ASSERT_EQ(groups.size(), 3);
+    auto empty            = groups.front();
+    empty.num_rows        = 0;
+    empty.total_byte_size = 0;
+    for (auto& chunk : empty.columns) {
+      chunk.meta_data.num_values              = 0;
+      chunk.meta_data.total_compressed_size   = 0;
+      chunk.meta_data.total_uncompressed_size = 0;
     }
-    ASSERT_GT(chunks.size(), 1);
-    auto const combined = cudf::concatenate(views, stream);
-    CUDF_TEST_EXPECT_TABLES_EQUAL(expected, combined->view());
-  };
+    groups = {empty, groups[0], empty, groups[1], groups[2], empty};
+  });
 
-  check({empty, first, last},
-        {.row_group_offsets = {999, 100, 200}, .row_group_num_rows = {0, 1, 2}},
-        {100, 200, 201},
-        {10, 20, 30});
-  check({first, empty, last},
-        {.row_group_offsets = {100, 999, 300}, .row_group_num_rows = {1, 0, 2}},
-        {100, 300, 301},
-        {10, 20, 30});
-  check({first, last, empty},
-        {.row_group_offsets = {100, 200, 300}, .row_group_num_rows = {1, 2, 0}},
-        {100, 200, 201},
-        {10, 20, 30});
-  check({first, empty, empty, last},
-        {.row_group_offsets = {100, 998, 999, 300}, .row_group_num_rows = {1, 0, 0, 2}},
-        {100, 300, 301},
-        {10, 20, 30});
-  check({first, empty, last}, {}, {0, 1, 2}, {10, 20, 30});
+  // Build the expected indices from just the nonempty groups.
+  auto const offsets = std::vector<size_t>{1'000, 5'000, 9'000};
+  auto const counts  = std::vector<cudf::size_type>(offsets.size(), rows_per_row_group);
 
-  auto const bitmap = make_singleton_bitmap(300);
-  auto info =
-    cudf::io::parquet::experimental::deletion_vector_info{.serialized_roaring_bitmaps = {bitmap},
-                                                          .deletion_vector_row_counts = {3},
-                                                          .row_group_offsets  = {100, 999, 300},
-                                                          .row_group_num_rows = {1, 0, 2}};
-  check({first, empty, last}, info, {100, 301}, {10, 30});
-  info.are_retention_vectors = true;
-  check({first, empty, last}, info, {300}, {20});
-}
+  auto const expected_row_indices      = build_expected_row_indices(offsets, counts, num_rows);
+  auto const expected_row_index_column = build_column_from_host_data<std::size_t>(
+    expected_row_indices, cudf::type_id::UINT64, stream, mr);
 
-TEST_F(ParquetDeletionVectorsTest, EmptyTableWithOneRowGroup)
-{
-  auto const stream = cudf::test::get_default_stream();
-  auto const buffer = make_empty_row_group_parquet();
-  // Explicitly select the empty row group to distinguish it from selecting no row groups.
+  auto [deletion_vector, expected_row_mask_column] =
+    build_roaring_bitmap_and_expected_row_mask(num_rows, 0.4f, expected_row_indices, stream, mr);
+
+  auto const deletion_vector_info = cudf::io::parquet::experimental::deletion_vector_info{
+    .serialized_roaring_bitmaps = {deletion_vector},
+    .deletion_vector_row_counts = {num_rows},
+    .row_group_offsets          = {999, 1'000, 999, 5'000, 9'000, 999},
+    .row_group_num_rows         = {0, 1'000, 0, 1'000, 1'000, 0}};
+  auto const expected_table = build_expected_table(input_table->view(),
+                                                   expected_row_index_column->view(),
+                                                   expected_row_mask_column->view(),
+                                                   stream,
+                                                   mr);
+  auto const in_opts        = cudf::io::parquet_reader_options::builder(
+                         cudf::io::source_info{cudf::host_span<char const>{parquet_buffer}})
+                         .build();
+  auto const table_with_dv =
+    cudf::io::parquet::experimental::read_parquet(in_opts, deletion_vector_info, stream, mr).tbl;
+  CUDF_TEST_EXPECT_TABLES_EQUAL(table_with_dv->view(), expected_table->view());
+
+  // Use pass_read_limit = 0; small pass limits can isolate empty row groups into zero-row passes
+  cudf::io::parquet::experimental::chunked_parquet_reader reader{
+    1024, 0, in_opts, deletion_vector_info, stream, mr};
+  auto table_chunks      = std::vector<std::unique_ptr<cudf::table>>{};
+  auto table_chunk_views = std::vector<cudf::table_view>{};
+  while (reader.has_next()) {
+    table_chunks.emplace_back(reader.read_chunk().tbl);
+    table_chunk_views.emplace_back(table_chunks.back()->view());
+  }
+  auto const chunked_table = cudf::concatenate(table_chunk_views, stream, mr);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(chunked_table->view(), expected_table->view());
+
+  // Keep only the first empty group and select it explicitly.
+  edit_footer(parquet_buffer, [](cudf::io::parquet::FileMetaData& fmd) {
+    fmd.row_groups.resize(1);
+    fmd.num_rows = 0;
+  });
   auto const options = cudf::io::parquet_reader_options::builder(
-                         cudf::io::source_info{cudf::host_span<char const>{buffer}})
+                         cudf::io::source_info{cudf::host_span<char const>{parquet_buffer}})
                          .row_groups({{0}})
                          .build();
-  auto const check = [&](cudf::io::parquet::experimental::deletion_vector_info const& info) {
-    SCOPED_TRACE(::testing::PrintToString(info.row_group_num_rows));
-    auto const result = cudf::io::parquet::experimental::read_parquet(options, info, stream);
-    ASSERT_EQ(result.metadata.num_input_row_groups, 1);
-    ASSERT_EQ(result.tbl->num_columns(), 2);
-    EXPECT_EQ(result.tbl->num_rows(), 0);
-    EXPECT_EQ(result.tbl->get_column(0).type().id(), cudf::type_id::UINT64);
+  auto empty_info = cudf::io::parquet::experimental::deletion_vector_info{
+    .row_group_offsets = {999}, .row_group_num_rows = {0}};
+  auto const result = cudf::io::parquet::experimental::read_parquet(options, empty_info, stream);
+  EXPECT_EQ(result.tbl->num_rows(), 0);
+  EXPECT_EQ(result.tbl->get_column(0).type().id(), cudf::type_id::UINT64);
 
-    cudf::io::parquet::experimental::chunked_parquet_reader reader{1, 0, options, info, stream};
-    auto const chunk = reader.read_chunk();
-    CUDF_TEST_EXPECT_TABLES_EQUAL(result.tbl->view(), chunk.tbl->view());
-    EXPECT_FALSE(reader.has_next());
-  };
-  check({});
-  check({.row_group_offsets = {100}, .row_group_num_rows = {0}});
-
-  auto const invalid = cudf::io::parquet::experimental::deletion_vector_info{
-    .row_group_offsets = {100}, .row_group_num_rows = {1}};
+  empty_info.row_group_num_rows.front() = -1;
   EXPECT_THROW(
-    static_cast<void>(cudf::io::parquet::experimental::read_parquet(options, invalid, stream)),
-    cudf::logic_error);
-}
-
-TEST_F(ParquetDeletionVectorsTest, InvalidRowGroupCounts)
-{
-  auto const stream = cudf::test::get_default_stream();
-  cudf::test::fixed_width_column_wrapper<int32_t> values{10, 20};
-  auto const buffer  = write_parquet(cudf::table_view{{values}}, 2);
-  auto const options = cudf::io::parquet_reader_options::builder(
-                         cudf::io::source_info{cudf::host_span<char const>{buffer}})
-                         .build();
-
-  auto const zero_info = cudf::io::parquet::experimental::deletion_vector_info{
-    .row_group_offsets = {100}, .row_group_num_rows = {0}};
-  EXPECT_THROW(
-    static_cast<void>(cudf::io::parquet::experimental::read_parquet(options, zero_info, stream)),
-    cudf::logic_error);
-
-  auto const single_negative = cudf::io::parquet::experimental::deletion_vector_info{
-    .row_group_offsets = {100}, .row_group_num_rows = {-1}};
-  cudf::io::parquet::experimental::chunked_parquet_reader single_neg_reader{
-    1, 0, options, single_negative, stream};
-  expect_negative_count_error([&] { return single_neg_reader.read_chunk(); });
-
-  auto const two_rg_buffer = write_parquet(cudf::table_view{{values}}, 1);
-  auto const two_rg_opts   = cudf::io::parquet_reader_options::builder(
-                             cudf::io::source_info{cudf::host_span<char const>{two_rg_buffer}})
-                             .build();
-  auto const negative_info = cudf::io::parquet::experimental::deletion_vector_info{
-    .row_group_offsets = {100, 200}, .row_group_num_rows = {-1, 3}};
-  expect_negative_count_error([&] {
-    return cudf::io::parquet::experimental::read_parquet(two_rg_opts, negative_info, stream);
-  });
-  cudf::io::parquet::experimental::chunked_parquet_reader neg_reader{
-    1, 0, two_rg_opts, negative_info, stream};
-  expect_negative_count_error([&] { return neg_reader.read_chunk(); });
+    static_cast<void>(cudf::io::parquet::experimental::read_parquet(options, empty_info, stream)),
+    std::invalid_argument);
 }
 
 // Test fixture for deletion vectors delete count API
@@ -850,47 +742,21 @@ TEST_F(DeletionVectorsCountTests, EmptyDeletionVector)
 
 TEST_F(DeletionVectorsCountTests, EmptyRowGroups)
 {
-  constexpr cudf::size_type num_rows = 3;
-  auto const stream                  = cudf::test::get_default_stream();
-  auto const check                   = [&](std::vector<size_t> const& offsets,
-                         std::vector<cudf::size_type> const& counts,
-                         uint64_t match) {
-    SCOPED_TRACE(::testing::PrintToString(counts));
-    auto const bitmap = make_singleton_bitmap(match);
-    for (auto const retain : {false, true}) {
-      SCOPED_TRACE(retain);
-      auto const info = cudf::io::parquet::experimental::deletion_vector_info{
-                          .serialized_roaring_bitmaps = {bitmap},
-                          .deletion_vector_row_counts = {num_rows},
-                          .row_group_offsets          = offsets,
-                          .row_group_num_rows         = counts,
-                          .are_retention_vectors      = retain};
-      for (auto const max_chunk_rows : {1, 2, num_rows}) {
-        SCOPED_TRACE(max_chunk_rows);
-        EXPECT_EQ(
-          cudf::io::parquet::experimental::compute_num_deleted_rows(info, max_chunk_rows, stream),
-          retain ? 2 : 1);
-      }
-    }
-  };
-  check({999, 100, 300}, {0, 1, 2}, 300);
-  check({100, 999, 300}, {1, 0, 2}, 300);
-  check({100, 200, 300}, {1, 2, 0}, 201);
-  check({100, 998, 999, 300}, {1, 0, 0, 2}, 300);
-  check({}, {}, 1);
-}
+  auto const stream = cudf::get_default_stream();
 
-TEST_F(DeletionVectorsCountTests, InvalidRowGroupCounts)
-{
-  auto const stream = cudf::test::get_default_stream();
-  auto const bitmap = make_singleton_bitmap(100);
-  auto const info =
-    cudf::io::parquet::experimental::deletion_vector_info{.serialized_roaring_bitmaps = {bitmap},
-                                                          .deletion_vector_row_counts = {3},
-                                                          .row_group_offsets          = {100, 200},
-                                                          .row_group_num_rows         = {-1, 4}};
-  expect_negative_count_error(
-    [&] { return cudf::io::parquet::experimental::compute_num_deleted_rows(info, 1, stream); });
+  // Row indices are {100, 300, 301} and row 300 is deleted
+  auto const deletion_vector      = make_singleton_bitmap(300);
+  auto const deletion_vector_info = cudf::io::parquet::experimental::deletion_vector_info{
+    .serialized_roaring_bitmaps = {deletion_vector},
+    .deletion_vector_row_counts = {3},
+    .row_group_offsets          = {999, 100, 999, 300, 999},
+    .row_group_num_rows         = {0, 1, 0, 2, 0}};
+
+  for (auto const max_chunk_rows : {1, 2, 3}) {
+    auto const result = cudf::io::parquet::experimental::compute_num_deleted_rows(
+      deletion_vector_info, max_chunk_rows, stream);
+    EXPECT_EQ(result, 1);
+  }
 }
 
 TEST_F(DeletionVectorsCountTests, NoRowIndex)

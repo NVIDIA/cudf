@@ -154,7 +154,7 @@ class NumericalColumn(NumericalBaseColumn):
             not nullable
             and not arrow_type
             and isinstance(dtype, np.dtype)
-            and dtype.kind in "biuf"
+            and dtype.kind in "iuf"
             and not self.nullable
         ):
             # A column with no mask can use NumPy storage directly.

@@ -8624,7 +8624,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             )
 
         corr = cupy.corrcoef(values, rowvar=False)
-        if corr.ndim == 2 and values.shape[0] and values.dtype.kind == "f":
+        if values.shape[0] and values.dtype.kind == "f":
             # Centering rounded floating-point means can give an exactly
             # constant column a nonzero variance.
             constant = cupy.all(values == values[0], axis=0)

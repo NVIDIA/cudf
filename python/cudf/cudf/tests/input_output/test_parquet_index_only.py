@@ -78,6 +78,7 @@ def test_pyarrow_empty_columns_shared_schema_writes_file(tmp_path):
             schema=pa.schema([("row", pa.int64())]),
         )
     assert len(metadata) == 1
+    assert metadata[0].row_group(0).column(0).file_path == ""
     assert path.is_file()
     pd.testing.assert_frame_equal(pq.read_table(path).to_pandas(), frame)
 
@@ -797,18 +798,41 @@ def test_index_only_storage_options_with_buffer():
     assert pq.read_table(sink.getvalue()).num_rows == 2
 
 
-def test_index_only_empty_basename_template(tmp_path):
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("template", [None, "part-{i}.parquet"])
+def test_index_only_empty_basename_template(tmp_path, retry, template):
     path = tmp_path / "out"
+    if retry:
+        # An interrupted first write can leave just the directory.
+        path.mkdir()
+    options = {"basename_template": template} if template is not None else {}
+    metadata = []
     frame = cudf.DataFrame(index=cudf.Index([], dtype="int64", name="row"))
     frame.to_parquet(
-        path, engine="pyarrow", basename_template="part-{i}.parquet"
+        path, engine="pyarrow", metadata_collector=metadata, **options
     )
-    assert (path / "part-0.parquet").is_file()
+    (fragment,) = path.iterdir()
+    if template is not None:
+        assert fragment.name == "part-0.parquet"
+    assert metadata[0].row_group(0).column(0).file_path == fragment.name
     assert pq.read_table(path).to_pandas().index.name == "row"
     cudf.DataFrame(index=cudf.Index([3], name="row")).to_parquet(
         path, engine="pyarrow"
     )
     assert pq.read_table(path).to_pandas().index.tolist() == [3]
+
+
+def test_index_only_empty_directory_retry_with_fsspec(tmp_path):
+    import fsspec
+
+    fs = fsspec.filesystem("memory")
+    path = f"/{tmp_path.name}/out"
+    fs.makedirs(path)
+    frame = cudf.DataFrame(index=cudf.Index([], dtype="int64", name="row"))
+    for _ in range(2):
+        frame.to_parquet(path, filesystem=fs, engine="pyarrow")
+    assert len(fs.ls(path)) == 1
+    assert pq.read_table(path, filesystem=fs).to_pandas().index.name == "row"
 
 
 @pytest.mark.parametrize(
@@ -889,3 +913,33 @@ def test_index_only_file_access_policy(tmp_path):
         after.st_mode,
     )
     assert os.getxattr(path, acl) == access
+
+
+def test_index_only_symlink_write(tmp_path):
+    target = tmp_path / "existing.parquet"
+    target.touch()
+    link = tmp_path / "link.parquet"
+    link.symlink_to(target.name)
+    cudf.DataFrame(index=cudf.RangeIndex(2)).to_parquet(link, engine="pyarrow")
+    assert link.is_symlink()
+    assert pq.read_table(target).to_pandas().index.tolist() == [0, 1]
+
+
+def test_index_only_file_policy_change(tmp_path, monkeypatch):
+    path = tmp_path / "existing.parquet"
+    path.write_bytes(b"original")
+    path.chmod(0o644)
+    copy_mode = shutil.copymode
+
+    def revoke(*args):
+        copy_mode(*args)
+        path.chmod(0o600)
+
+    monkeypatch.setattr(shutil, "copymode", revoke)
+    frame = cudf.DataFrame(index=cudf.RangeIndex(2))
+    metadata = []
+    with pytest.raises(OSError, match="changed"):
+        frame.to_parquet(path, engine="pyarrow", metadata_collector=metadata)
+    assert not metadata
+    assert path.read_bytes() == b"original"
+    assert path.stat().st_mode & 0o777 == 0o600

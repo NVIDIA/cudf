@@ -287,13 +287,16 @@ partition_cols : list, optional, default None
     For remote filesystems, partition files are built in host memory and
     uploaded concurrently.
     With no data columns, PyArrow creates a dataset at a new path so
-    subsequent writes append. An empty first batch creates a readable
-    fragment with a generated filename or a supplied ``basename_template``.
+    subsequent writes append. An empty first batch at a new path or
+    empty directory creates a readable fragment with a generated filename
+    or a supplied ``basename_template``.
     Partitioning and other dataset options use Arrow's dataset writer,
     which emits no fragment for empty input.
-    Buffers and existing files use single-file writes. Dataset options
-    such as ``basename_template`` require a directory path. At least one
-    physical index field must remain outside the partition keys.
+    Buffers and existing files use single-file writes. When replacing
+    local files, coordinate writes and permission changes externally.
+    The final permission check and atomic rename are separate operations.
+    Dataset options such as ``basename_template`` require a directory path.
+    At least one physical index field must remain outside the partition keys.
 partition_file_name : str, optional, default None
     File name to use for partitioned datasets. Different partitions
     will be written to different directories, but all files will

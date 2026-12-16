@@ -2013,6 +2013,15 @@ def _publish_local_parquet(staged, path):
             os.setxattr(staged, acl, os.getxattr(path, acl))
         elif acl in os.listxattr(staged):
             os.removexattr(staged, acl)
+    # Rename cannot conditionally compare metadata. Refuse a stale policy
+    # if the destination changed while staging its ownership and access ACL.
+    latest = os.stat(path, follow_symlinks=False)
+    if (
+        not os.path.samestat(current, latest)
+        or current.st_ctime_ns != latest.st_ctime_ns
+        or current.st_mode != latest.st_mode
+    ):
+        raise OSError("Parquet destination changed while copying permissions")
     os.replace(staged, path)
 
 
@@ -2201,10 +2210,8 @@ def to_parquet(
                     file = not directory and filesystem.isfile(path)
             # Arrow's dataset writer emits no fragment for an empty table.
             single_file = False
-            if (
-                index_only
-                and not directory
-                and (file or not len(df) or not isinstance(path, str))
+            if index_only and (
+                file or not len(df) or not isinstance(path, str)
             ):
                 dataset_options = inspect.signature(
                     ds.write_dataset
@@ -2221,6 +2228,14 @@ def to_parquet(
                     partition_cols is None
                     and kwargs.keys().isdisjoint(dataset_options)
                 )
+                if single_file and directory:
+                    # A previous attempt may have created the directory
+                    # without writing its first empty fragment.
+                    single_file = not (
+                        filesystem.get_file_info(fs.FileSelector(path))
+                        if isinstance(filesystem, fs.FileSystem)
+                        else filesystem.ls(path, detail=False)
+                    )
                 if not single_file and not isinstance(path, str):
                     raise _UnsafeWriteError(
                         "PyArrow dataset options require a directory path"
@@ -2277,7 +2292,8 @@ def to_parquet(
                             filesystem.makedirs(path, exist_ok=True)
                         path = posixpath.join(path, basename)
                     if file and isinstance(filesystem, fs.LocalFileSystem):
-                        # Encode beside the file before atomically publishing it.
+                        # Stage beside the actual target, preserving symlinks.
+                        path = os.path.realpath(path, strict=True)
                         with tempfile.TemporaryDirectory(
                             dir=os.path.dirname(path) or "."
                         ) as folder:
@@ -2302,6 +2318,8 @@ def to_parquet(
                         pq.write_table(pa_table, path, *args, **kwargs)
                     if collector is not None:
                         for metadata in kwargs["metadata_collector"]:
+                            if new_dataset:
+                                metadata.set_file_path(basename)
                             append_metadata(metadata)
                 except Exception as err:
                     # A pandas retry opens the destination before validating

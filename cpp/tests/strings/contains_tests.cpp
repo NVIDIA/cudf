@@ -1418,18 +1418,27 @@ TEST_F(StringsContainsTests, InstructionCountBoundaries)
   EXPECT_EQ(
     cudf::strings::regex_program::create("(?:" + group + "{999}){32}")->instructions_count(),
     31969);
+  // capture groups are included in the limit
+  std::string capture_group;
+  for (int i = 0; i < 16; ++i) {
+    capture_group += "(";
+  }
+  capture_group += "a" + std::string(16, ')');
+  EXPECT_THROW(cudf::strings::regex_program::create("(?:" + capture_group + "{999}){32}"),
+               cudf::logic_error);
   // groups emptied by an inner zero repeat are not expanded
   EXPECT_EQ(cudf::strings::regex_program::create("(?:(?:(?:(?:a){0}){999}){999}){999}b")
               ->instructions_count(),
             2);
-  auto const prog = cudf::strings::regex_program::create("((((?:a){0}){999}){999}){999}b");
-  EXPECT_EQ(prog->instructions_count(), 8);
-  cudf::test::strings_column_wrapper input({"xb", "x", "ab"});
+  // unless they contain capture groups, which are still copied
+  EXPECT_THROW(cudf::strings::regex_program::create("((((?:a){0}){999}){999}){999}b"),
+               cudf::logic_error);
+  auto const prog = cudf::strings::regex_program::create("((a{0})){2}(b)");
+  cudf::test::strings_column_wrapper input({"xb", "x"});
   auto const results = cudf::strings::extract(cudf::strings_column_view(input), *prog);
-  cudf::test::strings_column_wrapper expected({"", "", ""}, {1, 0, 1});
-  auto const expected_view = cudf::column_view(expected);
-  CUDF_TEST_EXPECT_TABLES_EQUAL(results->view(),
-                                cudf::table_view({expected_view, expected_view, expected_view}));
+  cudf::test::strings_column_wrapper empty({"", ""}, {1, 0});
+  cudf::test::strings_column_wrapper last({"b", ""}, {1, 0});
+  CUDF_TEST_EXPECT_TABLES_EQUAL(results->view(), cudf::table_view({empty, empty, empty, last}));
 }
 
 TEST_F(StringsContainsTests, CrlfLineAnchorExtNewline)

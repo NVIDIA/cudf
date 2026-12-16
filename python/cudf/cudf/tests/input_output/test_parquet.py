@@ -627,7 +627,11 @@ def test_parquet_inferred_range_filters(tmp_path, operation):
         ({"skip_rows": 1, "nrows": 2}, slice(1, 3)),
     ],
 )
-def test_parquet_named_ranges_across_files(tmp_path, kwargs, rows):
+@pytest.mark.parametrize("columns", [None, []])
+@pytest.mark.parametrize("low_memory", [True, False])
+def test_parquet_named_ranges_across_files(
+    tmp_path, kwargs, rows, columns, low_memory
+):
     paths = []
     for start in (100, 200):
         path = tmp_path / f"{start}.parquet"
@@ -639,7 +643,15 @@ def test_parquet_named_ranges_across_files(tmp_path, kwargs, rows):
     expected = pd.DataFrame(
         {"x": [0, 1, 0, 1]}, index=pd.Index([100, 102, 200, 202], name="k")
     )
-    assert_eq(expected.iloc[rows], cudf.read_parquet(paths, **kwargs))
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(paths, columns=columns, **kwargs)
+    if columns is None:
+        assert_eq(expected.iloc[rows], result)
+    elif PYARROW_GE_26:
+        assert result.shape[1] == 0
+        assert_eq(expected.index[rows], result.index)
+    else:
+        assert result.shape == (0, 0)
 
 
 @pytest.mark.parametrize("nrows", [None, 3])
@@ -703,6 +715,19 @@ def test_parquet_writer_mixed_ranges(inferred_first, name, index):
     if inferred_first:
         expected.index = expected.index.astype("int32")
     assert_eq(expected, cudf.read_parquet(buffer))
+
+
+@pytest.mark.parametrize("keys", [[1, 2, 3], [1, 2, 4]])
+def test_parquet_writer_incompatible_index(keys):
+    first = cudf.DataFrame({"k": keys, "x": [1, 2, 3]}).set_index("k")
+    first.index.name = None
+    second = cudf.DataFrame({"x": [4, 5]}, index=[1.5, 2.5])
+    buffer = BytesIO()
+    with pytest.raises(TypeError, match="index dtype"):
+        with ParquetWriter(buffer) as writer:
+            writer.write_table(first)
+            writer.write_table(second)
+    assert_eq(first, cudf.read_parquet(buffer), check_index_type=False)
 
 
 def test_parquet_writer_range_overflow():

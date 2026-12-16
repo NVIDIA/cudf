@@ -1981,8 +1981,13 @@ class ParquetWriter:
         columns = table._columns
         if self._write_index:
             dtype = self._index_dtype
-            if signed and dtype is not None and idx._column.dtype != dtype:
-                # An incompatible write would leave the file without a footer.
+            # Reject incompatible indexes before the native writer can
+            # invalidate the footer for the preceding chunks.
+            if dtype is not None and idx.dtype.kind != "i":
+                raise TypeError(
+                    f"Incompatible index dtype {idx.dtype}, expected {dtype}"
+                )
+            if dtype is not None and idx._column.dtype != dtype:
                 if not idx._column.can_cast_safely(dtype):
                     raise OverflowError(f"Index values do not fit in {dtype}")
                 idx = Index._from_column(
@@ -2785,8 +2790,12 @@ def _process_metadata(
                 # The reader reports counts for the first chunk's selected
                 # rows. Partial reads need the full lengths from footers.
                 complete = len(ranges) == len(per_file_user_data)
+                empty_projection = not names and PYARROW_GE_26
                 if complete and (
-                    skip_rows or nrows >= 0 or sum(rows_per_file) != len(df)
+                    empty_projection
+                    or skip_rows
+                    or nrows >= 0
+                    or sum(rows_per_file) != len(df)
                 ):
                     rows_per_file = [
                         f.num_rows
@@ -2804,7 +2813,13 @@ def _process_metadata(
                     # for rows outside the requested window.
                     parts = []
                     start = skip_rows
-                    stop = start + len(df)
+                    # A zero-column table cannot report its selected length.
+                    if empty_projection:
+                        stop = (
+                            sum(rows_per_file) if nrows < 0 else start + nrows
+                        )
+                    else:
+                        stop = start + len(df)
                     for labels in ranges.values():
                         part = labels[start:stop]
                         if len(part):

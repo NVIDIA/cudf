@@ -3585,6 +3585,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         verify_integrity : boolean, default False
             Check for duplicates in the new index.
 
+        Notes
+        -----
+        A single signed NumPy integer key with a constant, nonzero step
+        can produce a :class:`RangeIndex`. cuDF preserves the key's integer
+        width when materializing its labels. Unsigned, nullable and
+        single-element keys stay materialized.
+
         Examples
         --------
         >>> df = cudf.DataFrame({

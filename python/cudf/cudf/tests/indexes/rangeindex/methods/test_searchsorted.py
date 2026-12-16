@@ -26,7 +26,7 @@ def test_searchsorted(side):
 @pytest.mark.parametrize("ascending", [True, False])
 @pytest.mark.parametrize(
     "start, value",
-    [(1, 1.5), (1, 3.0), (1, np.nan), (2**53 + 1, float(2**53))],
+    [(1, 1.5), (1, 3.0), (2**53 + 1, float(2**53))],
 )
 def test_searchsorted_float(side, ascending, start, value):
     index = pd.RangeIndex(start, start + 4)
@@ -44,6 +44,21 @@ def test_searchsorted_float(side, ascending, start, value):
     )
     assert actual.searchsorted(value, side, ascending, "first") == expected
     assert "_column" not in vars(actual)
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("ascending", [True, False])
+@pytest.mark.parametrize("na_position", ["first", "last"])
+def test_searchsorted_nan(side, ascending, na_position):
+    index = cudf.RangeIndex(1, 5) if ascending else cudf.RangeIndex(4, 0, -1)
+    expected = 0 if na_position == "first" else len(index)
+    assert (
+        index.searchsorted(
+            np.nan, side=side, ascending=ascending, na_position=na_position
+        )
+        == expected
+    )
+    assert "_column" not in vars(index)
 
 
 def test_searchsorted_preserves_large_labels():

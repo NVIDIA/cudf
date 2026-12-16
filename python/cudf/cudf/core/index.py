@@ -3492,12 +3492,13 @@ class RangeIndex(Index):
             offset = (int(value) - ri.start - int(left)) // ri.step + 1
             offset = max(min(len(ri), offset), 0)
         elif is_float(value):
+            if np.isnan(value):
+                # Match a null search key in either sort order.
+                return 0 if na_position == "first" else len(ri)
             # Compare in NumPy's common dtype so rounded labels tie as in pandas.
             search = bisect_left if left else bisect_right
             cast = np.promote_types(np.int64, type(value)).type
-            offset = (
-                len(ri) if np.isnan(value) else search(ri, value, key=cast)
-            )
+            offset = search(ri, value, key=cast)
         else:
             return super().searchsorted(
                 _normalize_range_index_target(value),

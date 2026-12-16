@@ -289,12 +289,17 @@ class _FrameIndexer:
         pending = loc._cast_warnings = []
         loc[key] = value
         if pending:
+            # Snapshot mutable selectors before a warning handler can
+            # change them. Revalidate the labels against the live frame.
+            row, labels = key if isinstance(key, tuple) else (key, slice(None))
+            if isinstance(labels, (list, np.ndarray, cp.ndarray, pd.Series)):
+                labels = labels.copy()
+                key = row, labels
             for message in pending:
                 _warn_incompatible_expansion_dtype(*message)
             # A warning hook can mutate buffers or rename the index in
             # place. Revalidate against the live frame without warning twice.
             data = frame._data
-            row, labels = key if isinstance(key, tuple) else (key, slice(None))
             if len(data) > 1 and not is_scalar(labels) and row in frame.index:
                 # The hook created this row. Stage multi-column overwrites
                 # so a failed later write cannot leak earlier assignments.

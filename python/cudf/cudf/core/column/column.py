@@ -736,15 +736,18 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     def dtype(self) -> DtypeObj:
         return self._dtype
 
-    @property
-    def _is_pandas_object(self) -> bool:
-        dtype = self.dtype
+    @staticmethod
+    def _is_pandas_object_dtype(dtype: DtypeObj) -> bool:
         return (
             isinstance(dtype, np.dtype)
             and dtype.kind == "b"
             and dtype.metadata is not None
             and bool(dtype.metadata.get("cudf_pandas_object"))
         )
+
+    @property
+    def _is_pandas_object(self) -> bool:
+        return self._is_pandas_object_dtype(self.dtype)
 
     @property
     def _pandas_dtype(self) -> DtypeObj:
@@ -2366,9 +2369,9 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     def astype(self, dtype: DtypeObj, copy: bool | None = False) -> ColumnBase:
         if self.dtype == dtype:
             result = self
-            # NumPy equality ignores metadata. An explicit cast to bool
-            # must remove the marker, while a copy retains the same dtype.
-            if self.dtype is not dtype and self._is_pandas_object:
+            # NumPy equality ignores metadata. A boolean cast can either
+            # add the object marker during concatenation or remove it.
+            if self.dtype is not dtype and self.dtype.kind == "b":
                 result = self.as_numerical_column(dtype)
                 if copy:
                     return result.copy()

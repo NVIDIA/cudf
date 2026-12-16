@@ -487,3 +487,76 @@ def test_loc_expanded_boolean_concat(reverse):
         )
         assert actual.dtype == np.dtype("bool")
         pd.testing.assert_series_equal(actual.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("dtype", ["bool", "boolean"])
+@pytest.mark.parametrize("op", ["eq", "ne"])
+def test_loc_expanded_boolean_comparison(dtype, op):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"a": [1, 2]})
+        frame.loc[0, "flag"] = True
+        plain = cudf.Series([True, False], name="flag", dtype=dtype)
+        expanded = frame["flag"]
+        for lhs, rhs in ((plain, expanded), (expanded, plain)):
+            expected = getattr(lhs.to_pandas(), op)(rhs.to_pandas())
+            actual = getattr(lhs, op)(rhs)
+            assert_eq(actual, expected)
+        assert expanded.isna().sum() == 1
+
+
+@pytest.mark.parametrize(
+    "left,right",
+    [
+        ("bool", "expanded"),
+        ("boolean", "expanded"),
+        ("bool[pyarrow]", "expanded"),
+        ("expanded", "bool"),
+        ("expanded", "expanded"),
+        ("bool", "missing"),
+        ("missing", "bool"),
+    ],
+)
+def test_loc_expanded_boolean_frame_concat(left, right):
+    def make_frame(kind):
+        if kind not in {"expanded", "missing"}:
+            return cudf.DataFrame({"flag": cudf.Series([False], dtype=kind)})
+        frame = cudf.DataFrame({"a": [1, 2]})
+        frame.loc[0, "flag"] = True
+        frame = frame[["flag"]]
+        return frame.iloc[1:] if kind == "missing" else frame
+
+    with cudf.option_context("mode.pandas_compatible", True):
+        inputs = [make_frame(left), make_frame(right)]
+        expected = pd.concat(
+            [f.to_pandas() for f in inputs], ignore_index=True
+        )
+        actual = cudf.concat(inputs, ignore_index=True)
+        pd.testing.assert_frame_equal(actual.to_pandas(), expected)
+        assert actual.dtypes["flag"] == np.dtype("object")
+        assert_eq(actual.astype("bool"), expected.astype("bool"))
+
+
+def test_loc_empty_interval_row():
+    expected = pd.DataFrame(columns=["span"])
+    actual = cudf.DataFrame(columns=["span"])
+    for frame in (expected, actual):
+        frame.loc[0] = [pd.Interval(0, 1)]
+    assert_eq(actual, expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+@pytest.mark.parametrize("box", [list, np.array, pd.Series])
+def test_loc_warning_handler_mutates_column_selector(monkeypatch, box):
+    frame = cudf.DataFrame({"a": [1], "b": [2]})
+    columns = box(["a"])
+
+    def change_column(*args, **kwargs):
+        columns[0] = "b"
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", change_column)
+        frame.loc[1, columns] = 1.5
+
+    assert columns[0] == "b"
+    assert_eq(frame, pd.DataFrame({"a": [1.0, 1.5], "b": [2.0, np.nan]}))

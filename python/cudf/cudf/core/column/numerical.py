@@ -436,7 +436,18 @@ class NumericalColumn(NumericalBaseColumn):
                     get_dtype_of_same_kind(self.dtype, np.dtype(truediv_type))
                 )._binaryop(other, op)
         elif op in cmp_ops:
-            out_dtype = get_dtype_of_same_kind(self.dtype, np.dtype(np.bool_))
+            # A nullable boolean operand determines the result even when
+            # the object-backed boolean is on the left.
+            comparison_dtype = (
+                other.dtype
+                if self._is_pandas_object
+                and isinstance(other, ColumnBase)
+                and other.dtype.kind == "b"
+                else self.dtype
+            )
+            out_dtype = get_dtype_of_same_kind(
+                comparison_dtype, np.dtype(np.bool_)
+            )
 
             # If `other` is a Python integer and it is out-of-bounds
             # promotion could fail but we can trivially define the result
@@ -765,8 +776,12 @@ class NumericalColumn(NumericalBaseColumn):
         elif (
             cudf.get_option("mode.pandas_compatible")
             and op in cmp_ops
-            and not is_pandas_nullable_extension_dtype(self.dtype)
-            and self._pandas_dtype.kind != "b"
+            and not is_pandas_nullable_extension_dtype(out_dtype)
+            and (
+                self._pandas_dtype.kind != "b"
+                or isinstance(other, ColumnBase)
+                and other._is_pandas_object
+            )
         ):
             # For numeric dtypes, pandas converts nulls to NaN and the
             # comparison follows NumPy semantics (NaN == anything is False,
@@ -945,11 +960,19 @@ class NumericalColumn(NumericalBaseColumn):
 
     def as_numerical_column(self, dtype: DtypeObj) -> NumericalColumn:
         if dtype == self.dtype:
-            if self.dtype is dtype or not self._is_pandas_object:
+            if (
+                self.dtype is dtype
+                or self._is_pandas_object
+                == self._is_pandas_object_dtype(dtype)
+            ):
                 return self
             # Missing entries of an object boolean are NaN, and bool(NaN)
             # is True. Keep the source column's mask and metadata intact.
-            col = self.fillna(True) if self.has_nulls() else self
+            col = (
+                self.fillna(True)
+                if self._is_pandas_object and self.has_nulls()
+                else self
+            )
             return cast(
                 "NumericalColumn", ColumnBase.create(col.plc_column, dtype)
             )

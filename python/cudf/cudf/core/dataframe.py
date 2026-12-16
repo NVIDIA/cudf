@@ -517,7 +517,9 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                     # into columns. Mixed object rows infer each scalar separately.
                     row = pd.Series(value)
                     dtype = (
-                        None if row.dtype == np.dtype("object") else row.dtype
+                        None
+                        if row.dtype == np.dtype("object")
+                        else cudf.dtype(row.dtype)
                     )
                     columns = [as_column([item], dtype=dtype) for item in row]
                     if self._cast_warnings is not None:
@@ -9945,7 +9947,11 @@ def _get_non_null_cols_and_dtypes(col_idxs, list_of_columns):
             # non-null Column with the same name is found.
             if idx not in dtypes:
                 dtypes[idx] = cols[idx].dtype
-            if cols[idx].null_count != len(cols[idx]):
+            # An object boolean still determines the logical dtype when
+            # a slice contains only missing entries.
+            if cols[idx].null_count != len(cols[idx]) or (
+                len(cols[idx]) and cols[idx]._is_pandas_object
+            ):
                 if idx not in non_null_columns:
                     non_null_columns[idx] = [cols[idx]]
                 else:
@@ -9967,7 +9973,17 @@ def _find_common_dtypes_and_categories(
         dtypes[idx] = cols[0].dtype
         # If all the non-null dtypes are int/float, find a common dtype
         if all(is_dtype_obj_numeric(col.dtype) for col in cols):
-            dtypes[idx] = find_common_type([col.dtype for col in cols])
+            dtype = find_common_type([col.dtype for col in cols])
+            # An expanded boolean carries its object dtype in metadata.
+            # Keep nullable boolean storage if it also represents pd.NA.
+            if dtype.kind == "b" and all(
+                isinstance(col.dtype, np.dtype) or not col.has_nulls()
+                for col in cols
+            ):
+                dtype = next(
+                    (col.dtype for col in cols if col._is_pandas_object), dtype
+                )
+            dtypes[idx] = dtype
         # If all categorical dtypes, combine the categories
         elif all(isinstance(col.dtype, CategoricalDtype) for col in cols):
             # Combine and de-dupe the categories

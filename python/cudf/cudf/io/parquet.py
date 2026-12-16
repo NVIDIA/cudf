@@ -1751,7 +1751,7 @@ def to_parquet(
         if (
             index is not False
             and isinstance(df.index, RangeIndex)
-            and "__index_level_0__" in df._data
+            and df._data._pad_key("__index_level_0__") in df._data
             and set(partition_fields).issubset(map(str, df._column_names))
         ):
             df = df.copy(deep=False)

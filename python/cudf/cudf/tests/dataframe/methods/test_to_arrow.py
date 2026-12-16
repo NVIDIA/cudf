@@ -299,6 +299,38 @@ def test_append_range_with_generated_index_collision(
     assert_eq(cudf.read_parquet(folder).sort_index(), expected)
 
 
+@pytest.mark.parametrize("name", [None, "row"])
+@pytest.mark.parametrize("range_first", [False, True])
+def test_parquet_append_padded_index_collision(tmp_path, range_first, name):
+    frames = [
+        pd.DataFrame(
+            {("__index_level_0__", ""): [10, 11]}, index=index.rename(name)
+        )
+        for index in (pd.RangeIndex(5, 9, 2), pd.Index([2, 4]))
+    ]
+    if not range_first:
+        frames.reverse()
+    for frame in frames:
+        cudf.from_pandas(frame).to_parquet(tmp_path, engine="pyarrow")
+    expected = pd.concat(frames).sort_index()
+    pd.testing.assert_frame_equal(
+        pd.read_parquet(tmp_path).sort_index(), expected
+    )
+    assert_eq(cudf.read_parquet(tmp_path).sort_index().index, expected.index)
+
+
+def test_parquet_partition_by_padded_range_field(tmp_path):
+    frame = pd.DataFrame(
+        {("__index_level_0__", ""): [10, 11]},
+        index=pd.RangeIndex(5, 9, 2, name="row"),
+    )
+    key = str(("__index_level_1__", ""))
+    cudf.from_pandas(frame).to_parquet(
+        tmp_path, engine="pyarrow", partition_cols=[key]
+    )
+    assert {p.name for p in tmp_path.iterdir()} == {f"{key}=5", f"{key}=7"}
+
+
 @pytest.mark.parametrize("name", ["row", None])
 def test_arrow_legacy_index_metadata(name, tmp_path):
     import pyarrow.parquet as pq

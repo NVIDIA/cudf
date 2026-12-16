@@ -655,10 +655,9 @@ void reader_impl::preprocess_file(read_mode mode)
 
   std::vector<data_type> output_dtypes;
   if (_expr_conv.get_converted_expr().has_value()) {
-    std::transform(_output_buffers_template.cbegin(),
-                   _output_buffers_template.cend(),
-                   std::back_inserter(output_dtypes),
-                   [](auto const& col) { return col.type; });
+    std::ranges::transform(_output_buffers_template,
+                           std::back_inserter(output_dtypes),
+                           &io::detail::inline_column_buffer::type);
   }
 
   std::tie(_file_itm_data.global_skip_rows,
@@ -1117,10 +1116,7 @@ void reader_impl::allocate_columns(read_mode mode,
                    });
 
     auto const max_depth =
-      (*std::max_element(h_cols_info.cbegin(),
-                         h_cols_info.cend(),
-                         [](auto& l, auto& r) { return l.nesting_depth < r.nesting_depth; }))
-        .nesting_depth;
+      std::ranges::max(h_cols_info, {}, &input_col_info::nesting_depth).nesting_depth;
 
     auto const d_cols_info =
       cudf::detail::make_device_buffer_async(h_cols_info, _stream, _mr.as_temporary());

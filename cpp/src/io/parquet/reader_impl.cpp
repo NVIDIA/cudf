@@ -1015,15 +1015,20 @@ std::unordered_set<std::size_t> reader_impl::resolve_output_dict_column_indices(
   }
 
   for (auto const& name : column_names) {
-    auto const is_eligible_column = [&](auto const& buffer) {
-      return buffer.type.id() == type_id::STRING and
+    // Flat string columns that are not read as binary are eligible
+    auto const is_eligible_column = [&](std::size_t i) {
+      auto const& buffer = output_buffers[i];
+      return buffer.type.id() == type_id::STRING and not buffer.string_as_binary and
+             output_column_schema(i)
+               .value_or(reader_column_schema{})
+               .is_enabled_convert_binary_to_strings() and
              are_column_paths_equal(buffer.name, name, _options.case_sensitive_names);
     };
+    auto const all_indices = std::views::iota(std::size_t{0}, output_buffers.size());
     // Only output the column if exactly one string column matches the name
-    auto const num_matches = std::ranges::count_if(output_buffers, is_eligible_column);
+    auto const num_matches = std::ranges::count_if(all_indices, is_eligible_column);
     if (num_matches == 1) {
-      indices.insert(static_cast<std::size_t>(std::distance(
-        output_buffers.begin(), std::ranges::find_if(output_buffers, is_eligible_column))));
+      indices.insert(*std::ranges::find_if(all_indices, is_eligible_column));
       continue;
     }
     CUDF_EXPECTS(num_matches == 0,

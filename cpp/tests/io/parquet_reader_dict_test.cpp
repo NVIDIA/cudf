@@ -946,3 +946,25 @@ TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsCaseMatchingMixedTypes)
     }
   }
 }
+
+TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsCaseMatchingBinary)
+{
+  // `A` is read as binary, so a case-insensitive "a" only matches the STRING `a`
+  auto upper = cudf::test::strings_column_wrapper{"P", "Q", "P", "Q"};
+  auto lower = cudf::test::strings_column_wrapper{"x", "y", "x", "y"};
+
+  auto const filepath =
+    temp_env->get_temp_filepath("Dict32EncodedColumnsCaseMatchingBinary.parquet");
+  write_parquet(cudf::table_view{{upper, lower}}, filepath, {"A", "a"});
+
+  auto binary = cudf::io::reader_column_schema{};
+  binary.set_convert_binary_to_strings(false);
+  auto const options = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+                         .set_column_schema({binary, cudf::io::reader_column_schema{}})
+                         .case_sensitive_names(false)
+                         .dict32_encoded_columns({"a"})
+                         .build();
+  auto const tbl = cudf::io::read_parquet(options).tbl;
+  EXPECT_EQ(tbl->view().column(0).type().id(), cudf::type_id::LIST);
+  expect_dictionary_of(lower, tbl->view().column(1));
+}

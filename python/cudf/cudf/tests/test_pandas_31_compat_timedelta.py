@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from decimal import localcontext
+
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -236,3 +238,14 @@ def test_native_arrow_seconds_beyond_nanosecond_limit():
     assert result.to_arrow().cast(pa.int64()).to_pylist() == [
         106752 * 86400 + 1
     ]
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 exact duration sums")
+def test_duration_sum_ignores_decimal_context():
+    a = 5 * 10**18
+    frame = pd.DataFrame(
+        {"x": [a, a + 1], "y": [-a, -a]}, dtype="timedelta64[ns]"
+    )
+    with localcontext(prec=19):
+        result = cudf.from_pandas(frame).sum(axis=None)
+    assert result == frame.sum(axis=None) == pd.Timedelta(1, "ns")

@@ -5165,6 +5165,11 @@ class IndexedFrame(Frame):
         # Join the rows once. Only an unmatched gather position promotes
         # integer factors, not an existing null or a repeated label.
         left, right = _unify_categorical_indexes(self.index, other.index)
+        if left.names != right.names and (
+            isinstance(left, cudf.MultiIndex)
+            or isinstance(right, cudf.MultiIndex)
+        ):
+            raise ValueError("cannot join with no overlapping index names")
         nleft = self._num_columns
         merge = Merge(
             cudf.DataFrame._from_data(

@@ -146,3 +146,51 @@ def test_timedelta_multiply_index_freq(start, freq):
     factors = pd.Series([3, 4], index=dates[start : start + 2])
     result = cudf.from_pandas(durations) * cudf.from_pandas(factors)
     assert result.index.freq == (durations * factors).index.freq
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 duration arithmetic")
+def test_nullable_float_duration_factor():
+    times = pd.Series([2, 4], dtype="timedelta64[ns]")
+    factors = pd.Series([1.5, pd.NA], dtype="Float64")
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.from_pandas(times) * cudf.from_pandas(factors)
+    assert_eq(result, times * factors)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 duration arithmetic")
+@pytest.mark.parametrize("both_multi", [True, False])
+def test_duration_factor_disjoint_level_names(both_multi):
+    left = pd.MultiIndex.from_arrays([[0, 1]], names=["sample"])
+    right = pd.Index([1, 2], name="run")
+    if both_multi:
+        right = pd.MultiIndex.from_arrays([right])
+    times = pd.Series([2, 4], dtype="timedelta64[ns]", index=left)
+    factors = pd.Series([2, 3], index=right)
+    with pytest.raises(ValueError, match="no overlapping index names"):
+        times * factors
+    with pytest.raises(ValueError, match="no overlapping index names"):
+        cudf.from_pandas(times) * cudf.from_pandas(factors)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 total_seconds kernel")
+def test_total_seconds_nonblocking_stream(monkeypatch):
+    import pylibcudf as plc
+
+    from cudf.core.column import timedelta
+
+    expected = pd.Series([1234, None], dtype="timedelta64[ms]")
+    series = cudf.from_pandas(expected)
+    kernel = timedelta._total_seconds
+    streams = []
+
+    def capture_stream(*args):
+        streams.append(cp.cuda.get_current_stream().ptr)
+        return kernel(*args)
+
+    monkeypatch.setattr(timedelta, "_total_seconds", capture_stream)
+    stream = cp.cuda.Stream(non_blocking=True)
+    with stream:
+        result = series.dt.total_seconds()
+        assert cp.cuda.get_current_stream() is stream
+    assert streams == [plc.utils._get_stream(None).__cuda_stream__()[1]]
+    assert_eq(result, expected.dt.total_seconds())

@@ -301,7 +301,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
                     )
                 return (
                     products.nans_to_nulls()
-                    .astype(self._UNDERLYING_DTYPE)
+                    .cast(self._UNDERLYING_DTYPE)
                     .astype(self.dtype)
                 )
             if op in {"__mul__", "__mod__", "__truediv__", "__floordiv__"}:
@@ -357,7 +357,10 @@ class TimeDeltaColumn(TemporalBaseColumn):
                         memory, self.offset * self.dtype.itemsize
                     ),
                 )
-                result = _total_seconds(values, pps)
+                # Use the same stream for the kernel and its cuDF consumer,
+                # even inside a non-blocking CuPy stream context.
+                with cp.cuda.Stream.from_external(plc.utils._get_stream(None)):
+                    result = _total_seconds(values, pps)
                 mask = self.mask
                 if mask is not None and self.offset:
                     mask = as_buffer(
@@ -554,9 +557,16 @@ class TimeDeltaColumn(TemporalBaseColumn):
         # libcudf skips nulls without compacting the column first.
         with ticks.access(mode="read", scope="internal"):
             data = ticks.plc_column
-            result = plc.reduce.reduce(
+            subtotal = plc.reduce.reduce(
                 data, plc.aggregation.sum(), data.type()
-            ).to_py()
+            )
+            # Scalar.to_py scales decimals using the caller's precision,
+            # which can lose low ticks before opposite subtotals cancel.
+            result = (
+                subtotal.to_arrow().as_py()
+                if isinstance(ticks.dtype, Decimal128Dtype)
+                else subtotal.to_py()
+            )
         assert result is not None
         return (result if isinstance(result, float) else int(result)) * scale
 

@@ -1197,15 +1197,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 ):
                     # These NumPy-backed columns can share one Arrow import
                     # without changing label metadata or converting NaNs to nulls.
-                    arrays = [
-                        pa.array(
-                            column.to_numpy(copy=False), from_pandas=False
-                        )
-                        for _, column in data.items()
-                    ]
                     table = plc.Table.from_arrow(
-                        pa.Table.from_arrays(
-                            arrays, names=[str(i) for i in range(len(arrays))]
+                        pa.Table.from_pydict(
+                            {
+                                str(i): column.to_numpy(copy=False)
+                                for i, (_, column) in enumerate(data.items())
+                            }
                         )
                     )
                     cols = {

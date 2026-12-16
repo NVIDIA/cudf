@@ -83,28 +83,6 @@ BOOL_TYPES = {"bool"}
 ALL_TYPES = NUMERIC_TYPES | DATETIME_TYPES | TIMEDELTA_TYPES | OTHER_TYPES
 
 
-def _check_constructor_byteorder(data, dtype) -> None:
-    """Check the storage dtype of a new Series or DataFrame."""
-    if not cudf.get_option("mode.pandas_compatible"):
-        return
-    if dtype is None:
-        if isinstance(data, dict):
-            return
-        if isinstance(data, pd.arrays.NumpyExtensionArray):
-            dtype = data.dtype.numpy_dtype
-        else:
-            dtype = getattr(data, "dtype", None)
-    if isinstance(dtype, str):
-        try:
-            dtype = np.dtype(dtype)
-        except TypeError:
-            return
-    if isinstance(dtype, np.dtype) and not dtype.isnative:
-        raise NotImplementedError(
-            "Non-native byte-order dtypes require pandas storage"
-        )
-
-
 def _find_common_type_decimal(dtypes: Iterable[DecimalDtype]) -> DecimalDtype:
     # Find the largest scale and the largest difference between
     # precision and scale of the columns to be concatenated
@@ -559,6 +537,9 @@ def dtype_to_pylibcudf_type(dtype: DtypeObj) -> plc.DataType:
         dtype = np.dtype("object")
     elif is_pandas_nullable_numpy_dtype(dtype):
         dtype = dtype.numpy_dtype  # type: ignore[union-attr]
+    # Device storage is always native, even when preserving a host dtype.
+    if isinstance(dtype, np.dtype) and not dtype.isnative:
+        dtype = dtype.newbyteorder("=")
     return plc.DataType(SUPPORTED_NUMPY_TO_PYLIBCUDF_TYPES[dtype])
 
 

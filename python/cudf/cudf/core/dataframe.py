@@ -111,7 +111,6 @@ from cudf.utils import docutils, ioutils, queryutils
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     SIZE_TYPE_DTYPE,
-    _check_constructor_byteorder,
     can_convert_to_column,
     dtype_from_pylibcudf_column,
     find_common_type,
@@ -879,7 +878,6 @@ def _array_to_column_accessor(
     dtype: Dtype | None = None,
 ) -> ColumnAccessor:
     """Convert a 1D or 2D numpy or cupy array to a ColumnAccessor for DataFrame.__init__"""
-    _check_constructor_byteorder(data, dtype)
     if data.ndim not in {1, 2}:
         raise ValueError(
             f"records dimension expected 1 or 2 but found: {data.ndim}"
@@ -985,7 +983,6 @@ def _mapping_to_column_accessor(
             if isinstance(key, tuple):
                 tuple_key_count += 1
                 tuple_key_lengths.add(len(key))
-            _check_constructor_byteorder(value, dtype)
             column = as_column(value, nan_as_null=nan_as_null, dtype=dtype)
             if (
                 dtype is None
@@ -1184,7 +1181,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             data = list(data)
 
         if (
-            isinstance(data, pd.Series)
+            isinstance(data, (Series, pd.Series))
             and data.name is not None
             and columns is not None
             and not columns.isin([data.name]).any()
@@ -1193,7 +1190,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             # The named Series contributes no values. Import only the requested
             # axes and empty columns, preserving pandas' dtype for missing data.
             data = pd.DataFrame(
-                data,
+                pd.Series(name=data.name),
                 index=None if index is None else index.to_pandas(),
                 columns=columns,
                 dtype=dtype,
@@ -1225,7 +1222,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 # view triggers pandas copy-on-write if index conversion fails.
                 cols = {
                     i: Series(
-                        col_value, dtype=dtype, nan_as_null=nan_as_null
+                        col_value,
+                        dtype=dtype if index is None else None,
+                        nan_as_null=nan_as_null,
                     )._column
                     if isinstance(col_value.dtype, np.dtype)
                     and not col_value.dtype.isnative
@@ -1454,7 +1453,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             new_data = {
                 second_label: col_accessor[second_label]
                 if second_label in col_accessor
-                else column_empty(nrows, dtype=DEFAULT_STRING_DTYPE)
+                else column_empty(
+                    nrows,
+                    dtype=np.dtype("float64")
+                    if isinstance(data, DataFrame)
+                    else DEFAULT_STRING_DTYPE,
+                )
                 for second_label in second_columns
             }
             col_accessor = ColumnAccessor(
@@ -9613,6 +9617,13 @@ def from_pandas(obj, nan_as_null=no_default):
         nan_as_null = False if get_option("mode.pandas_compatible") else None
 
     if isinstance(obj, pd.DataFrame):
+        native = {
+            name: dtype.newbyteorder("=")
+            for name, dtype in obj.dtypes.items()
+            if isinstance(dtype, np.dtype) and not dtype.isnative
+        }
+        if native:
+            obj = obj.astype(native)
         return DataFrame(obj, nan_as_null=nan_as_null)
     elif isinstance(obj, pd.Series):
         dtype = obj.dtype

@@ -68,7 +68,6 @@ from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.docutils import copy_docstring
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
-    _check_constructor_byteorder,
     _get_nan_for_dtype,
     dtype_from_pylibcudf_column,
     find_common_type,
@@ -565,7 +564,6 @@ class Series(SingleColumnFrame, IndexedFrame):
             data = {}
             if dtype is None and index is not None and len(index) > 0:
                 dtype = np.dtype("float64")
-        _check_constructor_byteorder(data, dtype)
         if dtype is not None:
             dtype = cudf.dtype(dtype)
         attrs = None

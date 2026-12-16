@@ -153,7 +153,11 @@ class NumericalColumn(NumericalBaseColumn):
         if not isinstance(self.dtype, np.dtype):
             dtype = self.dtype.numpy_dtype
         else:
-            dtype = self.dtype
+            dtype = (
+                self.dtype
+                if self.dtype.isnative
+                else self.dtype.newbyteorder("=")
+            )
 
         if len(self) == 0:
             return cp.empty(0, dtype=dtype)

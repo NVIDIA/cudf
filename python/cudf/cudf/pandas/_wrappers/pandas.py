@@ -313,20 +313,28 @@ def _groupby_fast_rejection(*args, **kwargs):
 def as_gpu_object(self):
     # Only an explicit transfer may normalize the caller's byte order.
     obj = self._fsproxy_wrapped
-    if isinstance(obj, pd.DataFrame):
+    if isinstance(obj, (pd.Series, cudf.Series)):
+        if isinstance(obj.dtype, np.dtype) and not obj.dtype.isnative:
+            if isinstance(obj, cudf.Series):
+                return obj.astype(obj.dtype.newbyteorder("="))
+            return cudf.from_pandas(obj)
+    elif isinstance(obj, (pd.DataFrame, cudf.DataFrame)):
+        dtypes = (
+            obj._dtypes
+            if isinstance(obj, cudf.DataFrame)
+            else obj.dtypes.items()
+        )
         native = {
             name: dtype.newbyteorder("=")
-            for name, dtype in obj.dtypes.items()
+            for name, dtype in dtypes
             if isinstance(dtype, np.dtype) and not dtype.isnative
         }
         if native:
-            return cudf.from_pandas(obj.astype(native))
-    elif (
-        isinstance(obj, pd.Series)
-        and isinstance(obj.dtype, np.dtype)
-        and not obj.dtype.isnative
-    ):
-        return cudf.from_pandas(obj)
+            return (
+                obj.astype(native)
+                if isinstance(obj, cudf.DataFrame)
+                else cudf.from_pandas(obj)
+            )
     return self._fsproxy_slow_to_fast()
 
 
@@ -335,7 +343,7 @@ DataFrame = make_final_proxy_type(
     cudf.DataFrame,
     pd.DataFrame,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=cudf.from_pandas,
+    slow_to_fast=cudf.DataFrame,
     additional_attributes={
         "as_gpu_object": as_gpu_object,
         "groupby": _FastSlowAttribute(
@@ -404,9 +412,7 @@ def _Series_dtype(self):
 
 def _slow_to_fast_series(slow):
     if isinstance(slow.dtype, np.dtype) and not slow.dtype.isnative:
-        raise NotImplementedError(
-            "Non-native byte order requires pandas storage"
-        )
+        return cudf.Series(slow)
     # Series.array would wrap ordinary NumPy storage just to check this flag.
     if PANDAS_GE_31 and getattr(slow._values, "_readonly", False):
         # Even a read can replace the proxy's backing Series with a writable

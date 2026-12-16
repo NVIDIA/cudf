@@ -1190,6 +1190,8 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             # xref https://github.com/NVIDIA/cudf/issues/21120
             # TODO: Revisit using pa_array.to_pandas() once pandas 3.0 is supported
             np_array = pa_array.to_numpy(zero_copy_only=False, writable=True)
+            if isinstance(self.dtype, np.dtype) and not self.dtype.isnative:
+                np_array = np_array.astype(self.dtype)
             return pd.Index(
                 np_array,
                 dtype=np_array.dtype,
@@ -2509,7 +2511,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                 "strides": (self.dtype.itemsize,),
                 "typestr": self.dtype.numpy_dtype.str
                 if not isinstance(self.dtype, np.dtype)
-                else self.dtype.str,
+                else self.dtype.newbyteorder("=").str,
                 "data": (
                     data_buf.ptr + self.offset * self.dtype.itemsize,
                     False,
@@ -3536,8 +3538,8 @@ def as_column(
             arb_dtype = np.dtype(arbitrary.dtype)
             if arb_dtype.kind == "f" and arb_dtype.itemsize == 2:
                 raise TypeError("Unsupported type float16")
-            elif arb_dtype.kind in "mM":
-                # not supported by cupy
+            elif arb_dtype.kind in "mM" or not arb_dtype.isnative:
+                # Normalize non-native host buffers in the NumPy import path.
                 arbitrary = np.asarray(arbitrary)
             else:
                 arbitrary = cp.asarray(arbitrary)
@@ -3755,6 +3757,8 @@ def as_column(
             return result_column
         elif arbitrary.dtype.kind in "biuf":
             if not arbitrary.dtype.isnative:
+                if dtype is None and cudf.get_option("mode.pandas_compatible"):
+                    dtype = arbitrary.dtype
                 # Not supported by pylibcudf
                 arbitrary = arbitrary.astype(arbitrary.dtype.newbyteorder("="))
             result_column = ColumnBase.create(

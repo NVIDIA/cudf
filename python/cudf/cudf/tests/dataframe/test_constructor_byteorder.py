@@ -16,17 +16,11 @@ def test_non_native_host_array_constructor(box, dtype, compatible):
     values = np.array([1.0, 256.0], dtype=">f8")
     data = {"a": values} if box == "dict" else values[:, None]
     with cudf.option_context("mode.pandas_compatible", compatible):
-        if compatible and dtype is None:
-            with pytest.raises(NotImplementedError, match="byte-order"):
-                cudf.DataFrame(data)
-        else:
-            actual = cudf.DataFrame(data, dtype=dtype)
-            native_data = (
-                {"a": values.astype("float64")}
-                if box == "dict"
-                else values.astype("float64")[:, None]
-            )
-            assert_eq(actual, pd.DataFrame(native_data, dtype=dtype))
+        actual = cudf.DataFrame(data, dtype=dtype)
+        expected = pd.DataFrame(data, dtype=dtype)
+        if not compatible:
+            expected = expected.astype("float64")
+        assert_eq(actual, expected)
 
 
 @pytest.mark.parametrize("box", ["frame", "series"])
@@ -37,14 +31,10 @@ def test_pandas_input_byteorder_override(box, dtype):
     if box == "frame":
         source = source.to_frame()
     with cudf.option_context("mode.pandas_compatible", True):
-        if dtype != "float64":
-            with pytest.raises(NotImplementedError, match="byte-order"):
-                cudf.DataFrame(source, dtype=dtype)
-        else:
-            assert_eq(
-                cudf.DataFrame(source, dtype=dtype),
-                pd.DataFrame(source, dtype=dtype),
-            )
+        assert_eq(
+            cudf.DataFrame(source, dtype=dtype),
+            pd.DataFrame(source, dtype=dtype),
+        )
 
 
 @pytest.mark.parametrize("box", ["frame", "series"])
@@ -149,9 +139,52 @@ def test_non_native_drop_labels():
 def test_non_native_numpy_extension_array():
     values = pd.arrays.NumpyExtensionArray(np.array([1, 256], dtype=">i4"))
     with cudf.option_context("mode.pandas_compatible", True):
-        with pytest.raises(NotImplementedError, match="byte-order"):
-            cudf.Series(values)
+        assert_eq(cudf.Series(values), pd.Series(values))
         assert_eq(
             cudf.Series(values, dtype="int32"),
             pd.Series([1, 256], dtype="int32"),
         )
+
+
+def test_native_frame_selects_rows_before_category_inference():
+    source = pd.DataFrame({"a": np.array([1, 256], dtype=">i4")})
+    with cudf.option_context("mode.pandas_compatible", False):
+        result = cudf.DataFrame(source, index=[1], dtype="category")
+    assert result["a"].cat.categories.to_pandas().tolist() == [256]
+    assert result["a"].cat.codes.iloc[0] == 0
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_from_pandas_normalizes_non_native_frame(compatible):
+    source = pd.DataFrame({"a": np.array([1, 256], dtype=">i4"), "b": [3, 4]})
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        result = cudf.from_pandas(source)
+    pd.testing.assert_frame_equal(
+        result.to_pandas(), source.astype({"a": "=i4"})
+    )
+    assert source["a"].dtype == np.dtype(">i4")
+
+
+@pytest.mark.parametrize("dtype", [">i4", ">i8", ">f8"])
+def test_device_byteorder_is_native(dtype):
+    values = np.array([1, 256, -5], dtype=dtype)
+    with cudf.option_context("mode.pandas_compatible", True):
+        series = cudf.Series(values)
+        assert series.dtype == values.dtype
+        assert np.dtype(series.__cuda_array_interface__["typestr"]).isnative
+        np.testing.assert_array_equal(series.values.get(), values)
+        assert_eq(series + 1, pd.Series(values) + 1)
+        for obj, expected in [
+            (series, values),
+            (series.to_frame(), values[:, None]),
+            (
+                cudf.DataFrame({"a": series, "b": series}),
+                np.column_stack([values, values]),
+            ),
+        ]:
+            host = obj.to_numpy()
+            assert host.dtype == values.dtype
+            np.testing.assert_array_equal(host, expected)
+            device = obj.to_cupy()
+            assert device.dtype.isnative
+            np.testing.assert_array_equal(device.get(), expected)

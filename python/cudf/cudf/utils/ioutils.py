@@ -276,16 +276,19 @@ index : bool, default None
     ``RangeIndex`` will be stored as a range in the metadata so it
     doesn't require much space and is faster. Other indexes will
     be included as columns in the file output.
+    With ``engine="pyarrow"`` and no data columns, nonempty frames need
+    a physical index to preserve the rows. In this case, ``index=None``
+    writes a ``RangeIndex`` as a column and ``index=False`` raises.
 partition_cols : list, optional, default None
     Column names by which to partition the dataset
     Columns are partitioned in the order they are given.
     For remote filesystems, partition files are built in host memory and
     uploaded concurrently.
-    With no data columns, PyArrow writes nonempty frames to a dataset
-    at a new path so subsequent writes append. It writes a single file
-    for buffers, existing files and empty frames at new paths unless
-    dataset options are specified. At least one physical index field
-    must remain outside the partition keys to preserve the row count.
+    With no data columns, PyArrow creates a dataset at a new path so
+    subsequent writes append, including after an empty first batch.
+    Buffers and existing files use single-file writes. Dataset options
+    such as ``basename_template`` require a directory path. At least one
+    physical index field must remain outside the partition keys.
 partition_file_name : str, optional, default None
     File name to use for partitioned datasets. Different partitions
     will be written to different directories, but all files will

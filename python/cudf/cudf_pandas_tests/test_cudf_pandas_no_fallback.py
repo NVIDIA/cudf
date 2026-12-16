@@ -227,3 +227,6 @@ def test_timestamp_conversion_prevents_fallback(tmp_path, monkeypatch):
     with pytest.raises(pa.ArrowInvalid):
         frame.to_parquet(old, engine="pyarrow", coerce_timestamps="ms")
     assert old.read_bytes() == before
+    with pytest.raises(TypeError):
+        frame.to_parquet(old, engine="pyarrow", invalid_writer_option=7)
+    assert old.read_bytes() == before

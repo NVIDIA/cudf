@@ -541,6 +541,7 @@ def test_pyarrow_index_only_native_s3_dataset(
 ):
     from urllib.parse import urlsplit
 
+    import pyarrow as pa
     import pyarrow.fs as pa_fs
     import pyarrow.parquet as pq
 
@@ -559,6 +560,11 @@ def test_pyarrow_index_only_native_s3_dataset(
     monkeypatch.setattr("fsspec.core.url_to_fs", unexpected_fsspec)
     with cudf.option_context("mode.pandas_compatible", True):
         cudf.from_pandas(frame).to_parquet(uri, engine="pyarrow")
+        with pytest.raises(pa.ArrowInvalid):
+            cudf.from_pandas(frame).to_parquet(
+                uri.replace("endpoint_override", "endpoint_overide"),
+                engine="pyarrow",
+            )
         with pytest.raises(ValueError, match="storage_options"):
             cudf.from_pandas(frame).to_parquet(
                 uri, engine="pyarrow", storage_options={"anon": False}

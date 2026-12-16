@@ -21,7 +21,6 @@ from cudf.core.column.column import ColumnBase, as_column
 from cudf.core.dataframe import DataFrame
 from cudf.core.index import DatetimeIndex, Index, ensure_index
 from cudf.core.series import Series
-from cudf.options import get_option
 from cudf.utils.dtypes import DEFAULT_STRING_DTYPE, dtype_from_pylibcudf_column
 from cudf.utils.scalar import pa_scalar_to_plc_scalar
 from cudf.utils.temporal import infer_format, unit_to_nanoseconds_conversion
@@ -994,6 +993,11 @@ def date_range(
     have periods linearly spaced elements between start and end (inclusive on both
     sides).
 
+    For spans whose relative tick count reaches the signed 64-bit limit
+    when rounded to a float, cuDF interpolates with exact integer arithmetic.
+    This preserves both endpoints for two or more periods and can differ
+    from pandas for wide nanosecond ranges.
+
     cudf supports `freq` specified with either fixed-frequency offset
     (such as weeks, days, hours, minutes...) or non-fixed frequency offset
     (such as years and months). Specifying `freq` with a mixed fixed and
@@ -1058,11 +1062,7 @@ def date_range(
         # Small intervals near modern dates cannot retain nanoseconds when
         # absolute epoch ticks are passed through floating-point interpolation.
         span = int(end) - int(start)
-        if (
-            not get_option("mode.pandas_compatible")
-            and float(abs(span)) >= float(2**63)
-            and periods >= 0
-        ):
+        if float(abs(span)) >= float(2**63) and periods >= 0:
             # Both endpoints fit even though their difference does not.
             arr = np.fromiter(
                 (

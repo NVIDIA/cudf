@@ -30,7 +30,7 @@ from cudf_polars.dsl.ir import (
     Slice,
     Sort,
 )
-from cudf_polars.dsl.traversal import post_traversal
+from cudf_polars.dsl.traversal import reverse_post_traversal
 from cudf_polars.dsl.utils.column_domain import column_domain_bindings
 from cudf_polars.streaming.hint_sorted import HintSorted
 from cudf_polars.utils.sorting import sort_order
@@ -88,7 +88,7 @@ def collect_partitioning_requests(
     requests: dict[IR, tuple[PartitioningRequest, ...]] = {}
     # Reverse post-order ensures every downstream consumer is processed before
     # any shared upstream producer whose requests must be propagated further.
-    for node in reversed(list(post_traversal([ir]))):
+    for node in reverse_post_traversal([ir]):
         child_requests = _direct_child_requests(node)
         child_requests.extend(_propagated_child_requests(node, requests))
         for child, request in child_requests:

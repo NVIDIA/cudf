@@ -28,9 +28,11 @@ def test_date_range_tz():
 
 
 @pytest.mark.parametrize("start", ["2020-03-07", "2020-10-31"])
-@pytest.mark.parametrize("freq", ["D", "2D", "-1D"])
+@pytest.mark.parametrize("freq", [None, "D", "2D", "-1D"])
 def test_date_range_calendar_freq_across_dst(start, freq):
-    kwargs = {"start": start, "periods": 4, "freq": freq, "tz": "US/Pacific"}
+    kwargs = {"start": start, "periods": 4, "tz": "US/Pacific"}
+    if freq is not None:
+        kwargs["freq"] = freq
     result = cudf.date_range(**kwargs)
     expected = pd.date_range(**kwargs)
     assert result.to_arrow().equals(pa.Array.from_pandas(expected))
@@ -268,6 +270,10 @@ def test_date_range_weekly_anchor(bounds, freq):
     kwargs = {**bounds, "freq": freq, "tz": "Europe/London"}
     actual = cudf.date_range(**kwargs)
     expected = pd.date_range(**kwargs)
+    if "start" not in bounds and len(expected) != bounds["periods"]:
+        # pandas 3.0.0 computes the start before aligning an off-anchor
+        # end, losing the first date for W and -1W-THU.
+        expected = pd.date_range(**{**kwargs, "end": expected[-1]})
     assert actual.to_arrow().equals(pa.Array.from_pandas(expected))
     assert actual.freq == expected.freq
 
@@ -331,12 +337,19 @@ def test_date_range_endpoint_timezone_agreement(freq, start_tz, end_tz, tz):
         )
 
 
-@pytest.mark.parametrize("start,end", [("1900", "2200"), ("2200", "1900")])
+@pytest.mark.parametrize(
+    "start,end",
+    [("1900", "2200"), ("2200", "1900"), (pd.Timestamp(0), pd.Timestamp.max)],
+)
 @pytest.mark.parametrize("periods", [0, 1, 2, 4])
-def test_date_range_interpolates_wider_than_int64(start, end, periods):
+@pytest.mark.parametrize("pandas_compatible", [False, True])
+def test_date_range_interpolates_wide_spans(
+    start, end, periods, pandas_compatible
+):
     start_tick = pd.Timestamp(start).as_unit("ns").value
     end_tick = pd.Timestamp(end).as_unit("ns").value
-    actual = cudf.date_range(start, end, periods=periods, unit="ns")
+    with cudf.option_context("mode.pandas_compatible", pandas_compatible):
+        actual = cudf.date_range(start, end, periods=periods, unit="ns")
     expected = [
         start_tick + (end_tick - start_tick) * i // max(periods - 1, 1)
         for i in range(periods)

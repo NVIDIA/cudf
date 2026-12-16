@@ -297,3 +297,31 @@ def test_empty_frame_assignment_untouched_dtype(compatible, multiindex):
         else:
             assert actual[keys[1]].dtype == np.dtype("int16")
             assert actual[keys[1]].isna().all()
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_insert_rejects_existing_multiindex_group(empty):
+    expected = pd.DataFrame(
+        [] if empty else [[1]],
+        columns=pd.MultiIndex.from_tuples([("a", "x")]),
+        dtype="int64",
+    )
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        with pytest.raises(ValueError, match="already exists"):
+            frame.insert(0, "a", [2])
+    assert_eq(actual, expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+def test_assign_warning_precedes_callback():
+    expected = pd.DataFrame(
+        [[1]], columns=pd.MultiIndex.from_tuples([("a", "x")])
+    )
+    for frame in (expected, cudf.from_pandas(expected)):
+        with (
+            warnings.catch_warnings(),
+            pytest.raises(pd.errors.Pandas4Warning),
+        ):
+            warnings.simplefilter("error", pd.errors.Pandas4Warning)
+            frame.assign(new=lambda _: pytest.fail("callback ran"))

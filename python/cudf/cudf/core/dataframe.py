@@ -4090,6 +4090,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 )
             return key
         if key in self._data._grouped_data:
+            if not assign:
+                raise ValueError(f"Cannot insert '{key}', already exists")
             return key
         hint = "Use a full-length tuple key instead."
         if assign:

@@ -382,18 +382,13 @@ class NumericalColumn(NumericalBaseColumn):
             "__eq__",
             "__ne__",
         }
-        other_is_categorical = isinstance(
-            other, cudf.core.column.CategoricalColumn
-        )
-        if cudf.get_option("mode.pandas_compatible") and isinstance(
-            other, cudf.core.column.CategoricalColumn
-        ):
+        if isinstance(other, cudf.core.column.CategoricalColumn):
             if op in {
                 "__eq__",
                 "__ne__",
             } and is_pandas_nullable_extension_dtype(other.categories.dtype):
                 return other._compare_numeric(self, op, categorical_left=False)
-            if op not in {
+            if cudf.get_option("mode.pandas_compatible") and op not in {
                 "NULL_EQUALS",
                 "NULL_NOT_EQUALS",
                 "__eq__",
@@ -452,7 +447,7 @@ class NumericalColumn(NumericalBaseColumn):
         )
         if (
             op in cmp_ops
-            and not other_is_categorical
+            and not isinstance(other, cudf.core.column.CategoricalColumn)
             and not is_pandas_nullable_extension_dtype(self.dtype)
             and is_pandas_nullable_extension_dtype(other_cudf_dtype)
         ):

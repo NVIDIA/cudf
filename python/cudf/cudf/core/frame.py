@@ -1831,6 +1831,17 @@ class Frame(BinaryOperand, Scannable, Serializable):
                         )
                         left_column = left_column.fillna(fill_value)
                         right_column = right_column.fillna(fill_value)
+                        # Arrow checks for zero divisors before the result
+                        # mask is applied. Never divide at a shared null.
+                        if fn == "__floordiv__" and output_null_count:
+                            if reflect:
+                                left_column = left_column.set_mask(
+                                    output_mask, output_null_count
+                                )
+                            else:
+                                right_column = right_column.set_mask(
+                                    output_mask, output_null_count
+                                )
                     elif left_has_nulls:
                         left_column = left_column.fillna(fill_value)
                     elif right_has_nulls:

@@ -2620,9 +2620,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             )
             if nullable_series:
                 bitwise = fn in {"__and__", "__or__", "__xor__"}
-                complete_arrow_bool = (
+                complete_bool = (
                     bitwise
-                    and isinstance(other.dtype, pd.ArrowDtype)
                     and other.dtype.kind == "b"
                     and not other._column.has_nulls()
                     and len(self_pd_columns) == len(other_pd_index)
@@ -2634,10 +2633,21 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 for col in lhs.columns:
                     if col.dtype.kind != "b" and other.dtype.kind != "b":
                         continue
+                    if col.dtype == other.dtype and (
+                        bitwise or fn in _EQUALITY_OPS
+                    ):
+                        continue
                     if (
-                        complete_arrow_bool
-                        and col.dtype == np.dtype(bool)
+                        complete_bool
                         and not col.has_nulls()
+                        and (
+                            col.dtype == np.dtype(bool)
+                            or (
+                                col.dtype.kind in "iu"
+                                and not isinstance(col.dtype, pd.ArrowDtype)
+                                and isinstance(other.dtype, pd.BooleanDtype)
+                            )
+                        )
                     ):
                         continue
                     if bitwise and (
@@ -2691,6 +2701,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     right = other.dtype
                     source = left if isinstance(left, pd.ArrowDtype) else right
                     left_numpy = getattr(left, "numpy_dtype", left)
+                    if bitwise and right.kind == "b":
+                        return right
                     if left.kind == "b":
                         dtype = right.numpy_dtype
                     elif right.kind == "b":
@@ -2740,6 +2752,15 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         )
                     return col.astype(dtype)
 
+                # A fill must fit the original extension array, even when
+                # the binary operation will promote it to a wider dtype.
+                if fill_value is not None:
+                    for col in (*lhs.columns, other._column):
+                        if (
+                            is_pandas_nullable_extension_dtype(col.dtype)
+                            and col.has_nulls()
+                        ):
+                            col._validate_fillna_value(fill_value)
                 lhs = lhs._from_columns_like_self(
                     _nullable_operand(col) for col in lhs.columns
                 )
@@ -2813,6 +2834,22 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         if fn == "__floordiv__" and dtype.kind in "iu":
                             left = self._data[name].dtype
                             if left.kind == other.dtype.kind:
+                                if left.kind == "i" and value is not pd.NA:
+                                    # The sole overflowing signed quotient
+                                    # is the dividend's minimum divided by -1.
+                                    dividend = other.dtype if reflect else left
+                                    minimum = np.iinfo(
+                                        getattr(
+                                            dividend, "numpy_dtype", dividend
+                                        )
+                                    ).min
+                                    scalar, needle = (
+                                        (minimum, -1)
+                                        if reflect
+                                        else (-1, minimum)
+                                    )
+                                    if value == scalar and needle in lhs[name]:
+                                        raise pa.ArrowInvalid("overflow")
                                 dtype = get_dtype_of_same_kind(
                                     dtype, other.dtype.numpy_dtype
                                 )

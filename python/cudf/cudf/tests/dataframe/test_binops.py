@@ -840,9 +840,9 @@ def test_dataframe_series_boolean_arithmetic(left_dtype, labels, op):
 def test_dataframe_series_boolean_unsupported_arithmetic(op):
     pdf = pd.DataFrame({"a": [True, False, None]}, dtype="boolean")
     psr = pd.Series([True], index=["a"], dtype="boolean")
-    with pytest.raises((TypeError, NotImplementedError)):
+    with pytest.raises((TypeError, NotImplementedError)) as expected:
         op(pdf, psr)
-    with pytest.raises((TypeError, NotImplementedError)):
+    with pytest.raises(type(expected.value)):
         op(cudf.from_pandas(pdf), cudf.from_pandas(psr))
 
 
@@ -871,3 +871,86 @@ def test_frame_series_broadcast_memory(nullable):
                 np.isscalar(right) for _, right, _, _ in operands.values()
             )
         assert result.iloc[-1, -1] == values[-1] + 31
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+@pytest.mark.parametrize(
+    "op", [operator.and_, operator.or_, operator.xor, operator.eq, operator.ne]
+)
+@pytest.mark.parametrize("value", [None, True, False])
+def test_arrow_boolean_series_broadcast(op, value):
+    frame = pd.DataFrame({"a": [True, False, None]}, dtype="bool[pyarrow]")
+    series = pd.Series([value], index=frame.columns, dtype="bool[pyarrow]")
+    assert_eq(
+        op(cudf.from_pandas(frame), cudf.from_pandas(series)),
+        op(frame, series),
+    )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+@pytest.mark.parametrize("op", [operator.and_, operator.or_, operator.xor])
+def test_integer_frame_boolean_series_broadcast(op):
+    frame = pd.DataFrame({"a": [1, 0, 2]})
+    series = pd.Series([True], index=frame.columns, dtype="boolean")
+    assert_eq(
+        op(cudf.from_pandas(frame), cudf.from_pandas(series)),
+        op(frame, series),
+    )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+@pytest.mark.parametrize("missing_left", [False, True])
+def test_broadcast_fill_before_promotion(missing_left):
+    frame = pd.DataFrame(
+        {"a": [None, 1]}, dtype="Int64" if missing_left else "Float64"
+    )
+    series = pd.Series(
+        [2.0 if missing_left else None],
+        index=frame.columns,
+        dtype="Float64" if missing_left else "Int64",
+    )
+    for lhs, rhs in [
+        (frame, series),
+        (cudf.from_pandas(frame), cudf.from_pandas(series)),
+    ]:
+        with pytest.raises(TypeError):
+            lhs.add(rhs, fill_value=0.5)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+@pytest.mark.parametrize("op", ["floordiv", "rfloordiv"])
+@pytest.mark.parametrize("width", [8, 64])
+def test_arrow_broadcast_division_overflow(op, width):
+    dtype = f"int{width}[pyarrow]"
+    minimum = -(2 ** (width - 1))
+    left, right = (minimum, -1) if op == "floordiv" else (-1, minimum)
+    frame = pd.DataFrame({"a": [left]}, dtype=dtype)
+    series = pd.Series([right], index=frame.columns, dtype=dtype)
+    for lhs, rhs in [
+        (frame, series),
+        (cudf.from_pandas(frame), cudf.from_pandas(series)),
+    ]:
+        with pytest.raises(pa.ArrowInvalid):
+            getattr(lhs, op)(rhs)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+@pytest.mark.parametrize("op", ["floordiv", "rfloordiv"])
+def test_arrow_broadcast_division_shared_nulls(op):
+    frame = pd.DataFrame({"a": [None]}, dtype="int64[pyarrow]")
+    series = pd.Series([None], index=frame.columns, dtype="int64[pyarrow]")
+    expected = getattr(frame, op)(series, fill_value=0)
+    actual = getattr(cudf.from_pandas(frame), op)(
+        cudf.from_pandas(series), fill_value=0
+    )
+    assert_eq(actual, expected)

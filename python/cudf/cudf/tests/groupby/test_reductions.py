@@ -1792,3 +1792,39 @@ def test_arrow_group_median_with_separate_nan_and_numeric_groups():
         )
     expected = frame.groupby("key")["value"].agg(["median", "min", "count"])
     pd.testing.assert_frame_equal(result.to_pandas(), expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow group medians")
+@pytest.mark.parametrize("dtype", ["float32[pyarrow]", "float64[pyarrow]"])
+@pytest.mark.parametrize("sort", [True, False])
+def test_arrow_group_median_mixed_nan_order(dtype, sort):
+    # Even and odd groups with NaNs at different positions, interleaved
+    # with nulls that must be excluded before selection.
+    keys = [2, 1, 2, 1, 2, 1, 3, 3, 3, 4, 4, 5, 5, 5]
+    values = [
+        np.nan,
+        2,
+        None,
+        np.nan,
+        2,
+        None,
+        1,
+        np.nan,
+        3,
+        None,
+        None,
+        9,
+        4,
+        2,
+    ]
+    with pd.option_context("future.distinguish_nan_and_na", True):
+        frame = pd.DataFrame(
+            {"key": keys, "value": pd.Series(values, dtype=dtype)}
+        )
+    ops = ["count", "median", "min", "max", "first", "last"]
+    expected = frame.groupby("key", sort=sort)["value"].agg(ops)
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = (
+            cudf.from_pandas(frame).groupby("key", sort=sort)["value"].agg(ops)
+        )
+    pd.testing.assert_frame_equal(result.to_pandas(), expected)

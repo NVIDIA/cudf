@@ -71,10 +71,17 @@ def test_nullable_boolean_cast_preserves_sliced_string_mask(
             .iloc[start:stop]
             .astype(dtype)
         )
-    expected = pd.Series(
-        [False, None, True, False, None, True], dtype=dtype
+    # cuDF uses string truthiness here. pandas rejects these strings
+    # with TypeError (boolean) or ArrowInvalid (bool[pyarrow]).
+    source = pd.Series(
+        ["", None, "x", "", None, "y"], dtype=source_dtype
     ).iloc[start:stop]
-    assert_eq(actual, expected)
+    with pytest.raises(
+        pa.ArrowInvalid if isinstance(dtype, pd.ArrowDtype) else TypeError
+    ):
+        source.astype(dtype)
+    assert_eq(actual.isna(), source.isna())
+    assert_eq(actual.dropna(), source.dropna().astype(bool).astype(dtype))
 
 
 @pytest.mark.skipif(
@@ -334,3 +341,37 @@ def test_arrow_mixed_sign_broadcast_floor_division():
             frame.floordiv(series)
         with pytest.raises(pa.ArrowInvalid):
             left.floordiv(right)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="cuDF uses masked float validity with pandas 3.1"
+)
+@pytest.mark.parametrize("skipna", [True, False])
+@pytest.mark.parametrize("masked", [True, False])
+def test_nullable_cumsum_valid_nan(skipna, masked):
+    values = pd.Series(
+        pd.arrays.FloatingArray(
+            np.array([1.0, np.nan, 3.0, 4.0]),
+            np.array([False, False, masked, False]),
+        )
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(values).cumsum(skipna=skipna)
+        expected = values.cumsum(skipna=skipna)
+        assert_eq(actual, expected)
+        assert_eq(actual.isna(), expected.isna())
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("op", [operator.eq, operator.ne])
+def test_nullable_categorical_numeric_comparison(reverse, op):
+    cat = pd.Series(
+        pd.Categorical.from_codes(
+            [0, 1, -1], categories=pd.Index([1, 2], dtype="Int64")
+        )
+    )
+    numeric = pd.Series([1, None, 0], dtype="Int64")
+    left, right = (numeric, cat) if reverse else (cat, numeric)
+    assert_eq(
+        op(cudf.from_pandas(left), cudf.from_pandas(right)), op(left, right)
+    )

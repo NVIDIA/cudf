@@ -734,9 +734,9 @@ class IndexedFrame(Frame):
         results = []
         for col in self._columns:
             if skipna:
-                result_col = col.nans_to_nulls()
+                result_col = col._prepare_for_null_handling()
             else:
-                if col.has_nulls(include_nan=True):
+                if col.has_nulls(include_nan=col._nan_is_null):
                     first_index = col.isnull().find_first_value(True)
                     result_col = col.copy()
                     result_col[first_index:] = None

@@ -203,6 +203,57 @@ def _(dtype: CategoricalDtype, str_agg: str) -> bool:
     )
 
 
+@functools.cache
+def _arrow_group_median_kernel():
+    # Match pandas' quickselect implementation, one thread per group.
+    # Valid NaNs compare false in both directions, so their position matters.
+    # Even groups select the upper middle first, then the lower middle
+    # on the same partitioned array.
+    return cp.ElementwiseKernel(
+        "raw int32 offsets",
+        "raw T values, float64 median",
+        """
+        const int begin = offsets[i], end = offsets[i + 1];
+        const int n = end - begin;
+        if (n == 0) {
+            median = nan("");
+        } else {
+            double sum = 0;
+            for (int k = begin + n / 2; k >= begin + (n - 1) / 2; --k) {
+                int lo = begin, hi = end - 1;
+                while (lo < hi) {
+                    const T pivot = values[k];
+                    int l = lo, r = hi;
+                    do {
+                        while (values[l] < pivot) ++l;
+                        while (pivot < values[r]) --r;
+                        if (l <= r) {
+                            const T tmp = values[l];
+                            values[l++] = values[r];
+                            values[r--] = tmp;
+                        }
+                    } while (l <= r);
+                    if (r < k) lo = l;
+                    if (l > k) hi = r;
+                }
+                sum += values[k];
+            }
+            median = n % 2 ? sum : sum / 2;
+        }
+        """,
+        "cudf_group_median_with_nan",
+    )
+
+
+def _arrow_group_medians(groups: plc.Column) -> plc.Column:
+    offsets = ColumnBase.from_pylibcudf(groups.child(0)).values
+    # Selection mutates the list elements. Keep other aggregations intact.
+    values = ColumnBase.from_pylibcudf(groups.child(1)).values.copy()
+    medians = cp.empty(groups.size(), dtype="float64")
+    _arrow_group_median_kernel()(offsets, values, medians)
+    return plc.Column.from_cuda_array_interface(medians)
+
+
 def _is_all_scan_aggregate(all_aggs: list[list[str]]) -> bool:
     """
     Returns True if all are scan aggregations.
@@ -1092,8 +1143,9 @@ class GroupBy(Serializable, Reducible, Scannable):
     ]:
         included_aggregations = []
         column_included = []
-        requests = []
+        request_aggregations = []
         request_values = []
+        ordered_medians = []
         result_columns: list[list[plc.Column]] = []
         pandas_compatible = get_option("mode.pandas_compatible")
 
@@ -1102,7 +1154,9 @@ class GroupBy(Serializable, Reducible, Scannable):
         ):
             valid_aggregations = get_valid_aggregation(col.dtype)
             included_aggregations_i = []
-            col_aggregations = []
+            col_aggregations: list[
+                tuple[str | None, plc.aggregation.Aggregation]
+            ] = []
             for agg in aggs:
                 str_agg = str(agg)
                 if _is_unsupported_agg_for_type(col.dtype, str_agg):
@@ -1116,6 +1170,7 @@ class GroupBy(Serializable, Reducible, Scannable):
                 ):
                     included_aggregations_i.append((agg, agg_obj.kind))
                     nan_handling = None
+                    plc_agg = agg_obj.plc_obj
                     if pandas_compatible and uses_float_validity(col.dtype):
                         if agg_obj.kind == "QUANTILE":
                             nan_handling = "QUANTILE"
@@ -1127,13 +1182,12 @@ class GroupBy(Serializable, Reducible, Scannable):
                             and 0 < col.nan_count < col.valid_count
                             and self._group_contains_nan_and_number(col)
                         ):
-                            # pandas' selection algorithm depends on the
-                            # positions of NaNs among the numeric values.
-                            raise NotImplementedError(
-                                "Arrow group medians with valid NaNs and "
-                                "numeric values require pandas"
+                            # Retain valid NaNs in input order, skipping nulls.
+                            ordered_medians.append((i, len(col_aggregations)))
+                            plc_agg = plc.aggregation.collect_list(
+                                plc.types.NullPolicy.EXCLUDE
                             )
-                    col_aggregations.append((nan_handling, agg_obj.plc_obj))
+                    col_aggregations.append((nan_handling, plc_agg))
             included_aggregations.append(included_aggregations_i)
             result_columns.append([])
             for nan_handling, batch in itertools.groupby(
@@ -1151,20 +1205,22 @@ class GroupBy(Serializable, Reducible, Scannable):
                 else:
                     input_col = col
                 request_values.append(input_col)
-                requests.append(
-                    plc.groupby.GroupByRequest(
-                        input_col.plc_column, [agg for _, agg in batch]
-                    )
-                )
+                request_aggregations.append([agg for _, agg in batch])
                 column_included.append(i)
 
-        if not requests and any(len(v) > 0 for v in aggregations):
+        if not request_values and any(len(v) > 0 for v in aggregations):
             raise pd.errors.DataError(
                 "All requested aggregations are unsupported."
             )
 
         key_dtypes = [col.dtype for col in self.grouping._key_columns]
         with access_columns(*request_values, mode="read", scope="internal"):
+            requests = [
+                plc.groupby.GroupByRequest(input_col.plc_column, aggs)
+                for input_col, aggs in zip(
+                    request_values, request_aggregations, strict=True
+                )
+            ]
             with self._groupby as plc_groupby:
                 keys, results = (
                     plc_groupby.scan(requests)
@@ -1174,6 +1230,8 @@ class GroupBy(Serializable, Reducible, Scannable):
 
         for i, result in zip(column_included, results, strict=True):
             result_columns[i].extend(result.columns())
+        for i, j in ordered_medians:
+            result_columns[i][j] = _arrow_group_medians(result_columns[i][j])
 
         return (
             result_columns,

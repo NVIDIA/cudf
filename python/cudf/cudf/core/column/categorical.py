@@ -285,7 +285,6 @@ class CategoricalColumn(ColumnBase):
             and not isinstance(other, CategoricalColumn)
             and other.dtype.kind in "biuf"
             and op in {"__eq__", "__ne__"}
-            and cudf.get_option("mode.pandas_compatible")
             and is_pandas_nullable_extension_dtype(self.categories.dtype)
         ):
             return self._compare_numeric(other, op, categorical_left=True)

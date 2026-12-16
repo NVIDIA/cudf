@@ -508,3 +508,23 @@ def test_loc_datetime_key_out_of_bounds():
         ser_pd.loc[[key]]
     with pytest.raises(pd.errors.OutOfBoundsDatetime):
         ser_cudf.loc[[key]]
+
+
+@pytest.mark.parametrize("tz", [None, "US/Eastern"])
+@pytest.mark.parametrize(
+    "start, periods, freq, key",
+    [
+        ("2024-01-01", 1, "h", "2024-01-01"),
+        ("2024-01-01 12:00", 3, "D", "2024-01-02"),
+        ("2024-01-01", 3, "49h", "2024-01-02"),
+        ("2024-03-10", 25, "h", "2024-03-10"),
+        ("2024-11-03", 26, "h", "2024-11-03"),
+    ],
+)
+def test_loc_date_string_uses_local_resolution(tz, start, periods, freq, key):
+    index = pd.date_range(start, periods=periods, freq=freq, tz=tz)
+    source = pd.Series(range(periods), index=index)
+    actual = cudf.from_pandas(source)
+    assert_eq(actual.loc[key], source.loc[key])
+    with pytest.raises(KeyError):
+        actual.loc["2025-01-01"]

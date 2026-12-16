@@ -2134,3 +2134,17 @@ def test_empty_dataframe_data_none_with_columns():
     expected = pd.DataFrame(data=None, columns=["x", "y"])
     got = cudf.DataFrame(data=None, columns=["x", "y"])
     assert_eq(got, expected)
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_datetime_frequency_after_dict_alignment(reverse):
+    full = pd.Series(range(5), index=pd.date_range("2024", periods=5))
+    items = [full, full[2:]]
+    if reverse:
+        items.reverse()
+    expected = pd.DataFrame(dict(enumerate(items)))
+    actual = cudf.DataFrame(
+        {i: cudf.from_pandas(value) for i, value in enumerate(items)}
+    )
+    assert actual.index.freq == expected.index.freq
+    assert_eq(actual, expected, check_dtype=False)

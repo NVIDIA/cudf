@@ -210,11 +210,13 @@ class ColumnAccessor(MutableMapping):
         preserves that fidelity. Likewise, datetime labels alone cannot
         recover an explicitly supplied frequency.
         """
-        if len(self._data) == len(index) and (
-            (self.multiindex and isinstance(index, pd.MultiIndex))
-            or (isinstance(index, pd.DatetimeIndex) and index.freq is not None)
-        ):
+        if len(self._data) != len(index):
+            return
+        if self.multiindex and isinstance(index, pd.MultiIndex):
             self.to_pandas_index = index
+        elif isinstance(index, pd.DatetimeIndex) and index.freq is not None:
+            # A shallow pandas copy still shares the mutable frequency.
+            self.to_pandas_index = index.copy(deep=True)
 
     def __iter__(self) -> Iterator:
         return iter(self._data)
@@ -539,6 +541,7 @@ class ColumnAccessor(MutableMapping):
             label_dtype=self.label_dtype,
             verify=False,
             level_dtypes=self._level_dtypes,
+            pandas_index=self.__dict__.get("to_pandas_index"),
         )
 
     def select_by_label(self, key: Any) -> Self:

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from copy import copy, deepcopy
 
@@ -136,3 +136,18 @@ def test_categorical_dataframe_slice_copy():
     gdf = gdf[1:].copy()
 
     assert_eq(exp, gdf)
+
+
+@pytest.mark.parametrize("deep", [False, True])
+def test_copy_preserves_independent_datetime_columns(deep):
+    columns = pd.date_range("2024-01-01", periods=3, freq="h", name="when")
+    frame = cudf.DataFrame(0, index=[0], columns=columns)
+    copied = frame.copy(deep=deep)
+    columns.name = "changed"
+    columns.freq = None
+    for result in (frame, copied):
+        assert result.columns.name == "when"
+        assert result.columns.freq == pd.offsets.Hour()
+        assert result.to_pandas().columns.freq == pd.offsets.Hour()
+    copied.columns.freq = None
+    assert frame.columns.freq == pd.offsets.Hour()

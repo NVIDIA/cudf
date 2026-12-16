@@ -4767,6 +4767,10 @@ class IndexedFrame(Frame):
             how=how,
             thresh=thresh,
         )
+        if result_columns[0].size() == len(self):
+            # No labels changed. Reuse the original index metadata, including
+            # any frequency that cannot be inferred from the selected rows.
+            return self.copy(deep=False)
         return self._from_columns_like_self(
             [
                 ColumnBase.create(col, dtype)

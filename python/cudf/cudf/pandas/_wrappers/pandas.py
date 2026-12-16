@@ -8,6 +8,7 @@ import functools
 import inspect
 import os
 import pickle
+import types
 
 import pandas as pd
 
@@ -49,6 +50,7 @@ from ..fast_slow_proxy import (
     _FastSlowAttribute,
     _FunctionProxy,
     _maybe_wrap_result,
+    _MethodProxy,
     _setattr_fsproxy_no_mirror,
     _State,
     _Unusable,
@@ -302,6 +304,16 @@ def _ExcelWriter__init__(self, *args, **kwargs):
     pass
 
 
+def as_gpu_object(self):
+    # Explicit imports can transfer the datetime axis separately. Implicit
+    # operations continue to use the ordinary constructor for their receiver.
+    if isinstance(self._fsproxy_wrapped, pd.Series):
+        return _slow_to_fast_series(self._fsproxy_wrapped, explicit=True)
+    if self._fsproxy_state is _State.SLOW:
+        return cudf.from_pandas(self._fsproxy_wrapped)
+    return self._fsproxy_wrapped
+
+
 def _groupby_fast_rejection(*args, **kwargs):
     # cuDF rejects literal observed=False before inspecting the data.
     if kwargs.get("observed") is False:
@@ -314,8 +326,9 @@ DataFrame = make_final_proxy_type(
     cudf.DataFrame,
     pd.DataFrame,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=cudf.from_pandas,
+    slow_to_fast=cudf.DataFrame,
     additional_attributes={
+        "as_gpu_object": as_gpu_object,
         "groupby": _FastSlowAttribute(
             "groupby", fast_rejection=_groupby_fast_rejection
         ),
@@ -380,7 +393,7 @@ def _Series_dtype(self):
     return _maybe_wrap_result(dtype, None)
 
 
-def _slow_to_fast_series(slow):
+def _slow_to_fast_series(slow, *, explicit=False):
     # Series.array would wrap ordinary NumPy storage just to check this flag.
     if PANDAS_GE_31 and getattr(slow._values, "_readonly", False):
         # Even a read can replace the proxy's backing Series with a writable
@@ -389,7 +402,28 @@ def _slow_to_fast_series(slow):
         raise NotImplementedError(
             "Read-only Series must remain on the slow side"
         )
-    return cudf.from_pandas(slow)
+    return cudf.from_pandas(slow) if explicit else cudf.Series(slow)
+
+
+class _SeriesReduction(_MethodProxy):
+    def __get__(self, instance, owner):
+        return self if instance is None else types.MethodType(self, instance)
+
+    def __call__(self, *args, **kwargs):
+        # A scalar reduction needs no row labels. Transfer just its values
+        # without replacing the caller's frequency-bearing pandas index.
+        if args and isinstance(args[0], Series):
+            source = args[0]._fsproxy_wrapped
+            if (
+                isinstance(source, pd.Series)
+                and isinstance(source.index, pd.DatetimeIndex)
+                and source.index.freq is not None
+            ):
+                values = Series._fsproxy_wrap(
+                    source.reset_index(drop=True), None
+                )
+                args = (values, *args[1:])
+        return super().__call__(*args, **kwargs)
 
 
 _SeriesAtIndexer = make_intermediate_proxy_type(
@@ -413,6 +447,25 @@ Series = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=_slow_to_fast_series,
     additional_attributes={
+        "as_gpu_object": as_gpu_object,
+        **{
+            name: _SeriesReduction(
+                getattr(cudf.Series, name), getattr(pd.Series, name)
+            )
+            for name in (
+                "all",
+                "any",
+                "count",
+                "max",
+                "mean",
+                "median",
+                "min",
+                "prod",
+                "std",
+                "sum",
+                "var",
+            )
+        },
         "groupby": _FastSlowAttribute(
             "groupby", fast_rejection=_groupby_fast_rejection
         ),
@@ -642,9 +695,10 @@ DatetimeIndex = make_final_proxy_type(
     cudf.DatetimeIndex,
     pd.DatetimeIndex,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=cudf.from_pandas,
+    slow_to_fast=cudf.Index,
     bases=(Index,),
     additional_attributes={
+        "as_gpu_object": as_gpu_object,
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
         "_data": _FastSlowAttribute("_data", private=True),

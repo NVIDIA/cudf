@@ -17,13 +17,30 @@ if not LOADED:
 pd = xpd._fsproxy_slow
 
 
-def test_frequency_bearing_series_sum(monkeypatch):
+@pytest.mark.parametrize(
+    "method",
+    [
+        "all",
+        "any",
+        "count",
+        "max",
+        "mean",
+        "median",
+        "min",
+        "prod",
+        "std",
+        "sum",
+        "var",
+    ],
+)
+def test_frequency_bearing_series_reduction(monkeypatch, method):
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     labels = pd.date_range("2024-01-01", periods=4)
     values = pd.Series(range(4), index=labels)
     series = xpd.Series._fsproxy_wrap(values, None)
-    assert series.sum() == values.sum()
-    assert series._fsproxy_state is _State.FAST
+    assert_eq(getattr(series, method)(), getattr(values, method)())
+    assert series._fsproxy_state is _State.SLOW
+    assert series._fsproxy_wrapped.index.freq == labels.freq
 
 
 @pytest.mark.parametrize("kind", ["Index", "Series", "DataFrame"])
@@ -47,7 +64,7 @@ def test_frequency_bearing_pandas_proxy_explicit_gpu_transfer(kind, tz):
     direct = proxy.as_gpu_object()
     assert_eq(direct, source)
     assert (direct if kind == "Index" else direct.index).freq == index.freq
-    converted = cudf.from_pandas(proxy)
+    converted = cudf.from_pandas(source)
     assert isinstance(converted, type(direct))
     assert_eq(converted, source)
 

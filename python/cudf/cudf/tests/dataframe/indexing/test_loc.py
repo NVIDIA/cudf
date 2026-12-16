@@ -1785,6 +1785,23 @@ def test_nested_boolean_selector_preserves_source_order(
     assert_eq(frame.loc[tuple(keys), :], actual)
 
 
+def test_row_slice_has_independent_column_level_names():
+    columns = pd.MultiIndex(
+        levels=[["unused", "b", "a"], [2, 1]],
+        codes=[[1, 2], [0, 1]],
+        names=["key", "field"],
+    )
+    source = cudf.from_pandas(pd.DataFrame([[1, 2], [3, 4]], columns=columns))
+    result = source.iloc[:1]
+    for actual, expected in zip(
+        result.columns.levels, columns.levels, strict=True
+    ):
+        pd.testing.assert_index_equal(actual, expected)
+    result.columns.set_names(["x", "y"], inplace=True)
+    assert source.columns.names == ["key", "field"]
+    assert result.columns.names == ["x", "y"]
+
+
 def test_multiindex_column_slice_keeps_unused_levels():
     axis = pd.MultiIndex(
         levels=[["unused", "A", "B"], ["y", "x"]],

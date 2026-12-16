@@ -280,6 +280,11 @@ class ColumnAccessor(MutableMapping):
         verify : bool, optional
             Whether to verify column length and type.
         """
+        # Preserve the original level dictionaries, but let the new frame
+        # rename its column levels independently. Do not populate the cache.
+        cached = (
+            self.__dict__.get("to_pandas_index") if self.multiindex else None
+        )
         return type(self)(
             data=dict(zip(self.names, columns, strict=True)),
             multiindex=self.multiindex,
@@ -288,7 +293,7 @@ class ColumnAccessor(MutableMapping):
             label_dtype=self.label_dtype,
             verify=verify,
             level_dtypes=self._level_dtypes,
-            pandas_index=self.__dict__.get("to_pandas_index"),
+            pandas_index=cached.copy() if cached is not None else None,
         )
 
     @property

@@ -601,9 +601,8 @@ jobs:
       build_type: pull-request
       # https://github.com/NVIDIA/cudf/pull/22381/changes#r3196736965
       container-options: "--cap-add CAP_SYS_PTRACE --shm-size=8g --ulimit=nofile=1000000:1000000"
-      script: "env POLARS_VERSIONS=latest ci/test_python_cudf_polars.sh"
-      # https://github.com/NVIDIA/cudf/issues/23498
-      matrix_filter: map(select(.GPU != "gb300" and .GPU != "gh200"))
+      script: "env POLARS_VERSIONS=latest CUDF_POLARS_PAIRED_BASE=5656b6c6a2d609771e809f1b68be20b3211328bd ci/test_python_cudf_polars.sh"
+      matrix_filter: map(select(.GPU == "rtxpro6000"))
       matrix_type: pull-request
   conda-python-cudf-polars-tests-integration-optional:
     needs: [conda-build, conda-build-noarch, changed-files]

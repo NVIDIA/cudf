@@ -125,14 +125,14 @@ double mean_read_ms(auto&& read)
 }
 
 // Time a Vortex scan, optionally comparing it with the same Parquet columns.
-void time_scan(fs::path const& path,
+void time_scan(vx_session const* session,
+               fs::path const& path,
                std::span<char const* const> names,
-               std::optional<fs::path> parquet = std::nullopt)
+               std::optional<fs::path> const& parquet)
 {
   if (path.extension() != ".vortex") {
     throw std::invalid_argument("Expected a .vortex input file: " + path.string());
   }
-  auto session = setup_gpu();
   std::vector<vx_view> columns;
   for (auto const* name : names) {
     columns.push_back(vx_view_from_cstr(name));
@@ -146,7 +146,7 @@ void time_scan(fs::path const& path,
   std::size_t width = 0;
   auto scan_batches = [&] {
     rows  = 0;
-    width = vortex_example::scan(session.get(), path, count_rows, columns).size();
+    width = vortex_example::scan(session, path, count_rows, columns).size();
   };
 
   if (!parquet) {
@@ -165,7 +165,7 @@ void time_scan(fs::path const& path,
   // Release the reference table before timing either reader.
   {
     auto const [data, metadata] = read_parquet();
-    verify(session.get(), path, data->view(), column_names(metadata), columns);
+    verify(session, path, data->view(), column_names(metadata), columns);
   }
 
   // Include the cost of producing one owning table, as read_parquet does.
@@ -173,7 +173,7 @@ void time_scan(fs::path const& path,
     std::vector<cudf::table> batches;
     // Copy each batch before Vortex releases its buffers.
     auto keep = [&](cudf::table_view batch) { batches.emplace_back(batch); };
-    vortex_example::scan(session.get(), path, keep, columns);
+    vortex_example::scan(session, path, keep, columns);
     if (batches.size() > 1) {
       std::vector<cudf::table_view> const views(batches.begin(), batches.end());
       auto const table = cudf::concatenate(views);
@@ -191,6 +191,29 @@ void time_scan(fs::path const& path,
     parquet_ms / scan_ms,
     table_ms,
     parquet_ms / table_ms);
+}
+
+// Scan each file in the same GPU session, applying the same column selection.
+//
+// File paths come first. Use --columns to disambiguate a column ending in .vortex.
+void scan_files(std::span<char const* const> args, std::optional<fs::path> parquet = std::nullopt)
+{
+  std::size_t file_count = 1;
+  while (!parquet && file_count < args.size() &&
+         std::string_view{args[file_count]}.ends_with(".vortex")) {
+    ++file_count;
+  }
+  auto names = args.subspan(file_count);
+  if (!names.empty() && std::string_view{names.front()} == "--columns") {
+    names = names.subspan(1);
+    if (names.empty()) { throw std::invalid_argument("--columns requires a column name"); }
+  }
+
+  auto const session = setup_gpu();
+  for (auto const* path : args.first(file_count)) {
+    if (file_count > 1) { std::cout << path << ": "; }
+    time_scan(session.get(), path, names, parquet);
+  }
 }
 
 // Keep the output private until it passes verification.
@@ -265,13 +288,13 @@ int main(int argc, char** argv)
     if (action == "--convert" && argc == 4) {
       convert_parquet(argv[2], argv[3]);
     } else if (action == "--scan" && argc >= 3) {
-      time_scan(argv[2], {argv + 3, argv + argc});
+      scan_files({argv + 2, argv + argc});
     } else if (action == "--compare" && argc >= 4) {
-      time_scan(argv[3], {argv + 4, argv + argc}, argv[2]);
+      scan_files({argv + 3, argv + argc}, argv[2]);
     } else {
       std::cerr << "Usage: vortex --convert INPUT.parquet NEW_OUTPUT.vortex\n"
-                   "       vortex --scan INPUT.vortex [COLUMN ...]\n"
-                   "       vortex --compare INPUT.parquet INPUT.vortex [COLUMN ...]\n";
+                   "       vortex --scan INPUT.vortex [INPUT.vortex ...] [--columns COLUMN ...]\n"
+                   "       vortex --compare INPUT.parquet INPUT.vortex [--columns COLUMN ...]\n";
       return action == "--help" || action == "-h" ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     return EXIT_SUCCESS;

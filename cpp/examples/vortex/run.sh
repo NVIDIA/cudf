@@ -2,13 +2,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Build and run the Vortex read/write example with libcudf.
-#
-# 1. Ask before installing Pixi if needed, then use it to set up libcudf, CUDA and Rust.
-# 2. Select the latest stable Vortex release unless --ref is given.
-# 3. Build the C++ example and cache the Vortex CUDA library by commit.
-# 4. Scan the sample or NDS-H data. Add --compare to time both formats.
-
 set -euo pipefail
 
 readonly pixi_installer=https://pixi.sh/install.sh
@@ -18,39 +11,32 @@ readonly lineitem_file="build/lineitem-sf$scale_factor.vortex"
 readonly lineitem_parquet="build/lineitem-sf$scale_factor.parquet"
 compare=false
 
-# Show how to select a demo and a Vortex revision.
+# Show how to scan NDS-H data or work with local files.
 usage() {
   cat <<EOF
-Usage: $0 [--ndsh] [--compare] [--ref REF]
+Usage: $0 --ndsh [--compare]
+       $0 --scan INPUT.vortex [INPUT.vortex ...] [--columns COLUMN ...]
+       $0 --convert INPUT.parquet NEW_OUTPUT.vortex
+       $0 --compare INPUT.parquet INPUT.vortex [--columns COLUMN ...]
 
-If Pixi is missing, the script asks before installing it with curl.
-To install Pixi yourself:
-  curl -fsSL $pixi_installer | sh
+  --ndsh     Scan SF$scale_factor lineitem: all columns, then those used by Q1, Q5, Q6, Q9 and Q10.
+             This times reads, not full queries. Add --compare to time Parquet too.
+  --scan     Time GPU reads of one or more Vortex files, one result per file.
+  --convert  Write a GPU-readable Vortex file and verify it against the Parquet input.
+  --compare  Check that both files return the same data and compare read times.
 
-From the cuDF repository root:
+Add --ref REF to any command to use a tag, branch or full commit SHA instead of the latest release.
 
-  # Convert the sample Parquet file to Vortex, verify it and time a GPU scan.
-  ./cpp/examples/vortex/run.sh
-
-  # Compare SF$scale_factor lineitem scans for the NDS-H queries, then read just the ship dates.
-  ./cpp/examples/vortex/run.sh --ndsh
-  ./cpp/examples/vortex/build/vortex --scan cpp/examples/vortex/$lineitem_file l_shipdate
-
-  # Verify the same columns and compare Parquet and Vortex read times.
-  ./cpp/examples/vortex/run.sh --compare
+Examples from the cuDF root:
   ./cpp/examples/vortex/run.sh --ndsh --compare
+  ./cpp/examples/vortex/run.sh --ndsh --ref develop
+  ./cpp/examples/vortex/run.sh --convert orders.parquet orders.vortex
+  ./cpp/examples/vortex/run.sh --scan orders.vortex
+  ./cpp/examples/vortex/run.sh --scan data/*.vortex --columns price quantity
+  ./cpp/examples/vortex/run.sh --compare orders.parquet orders.vortex
 
-  # Use a branch, tag or commit instead of the latest stable Vortex release.
-  ./cpp/examples/vortex/run.sh --ref develop
-  ./cpp/examples/vortex/run.sh --ndsh --ref 0.97.0
-  ./cpp/examples/vortex/run.sh --ref 390302a43979701c9f59c015291237ea6e85da44
-
-To run the commands separately after the sample demo:
-
-  cd cpp/examples/vortex/build
-  ./vortex --convert sample.parquet sample.vortex
-  ./vortex --scan sample.vortex
-  ./vortex --compare sample.parquet sample.vortex
+If Pixi is missing, the script asks before installing it. To install it yourself:
+  curl -fsSL $pixi_installer | sh
 EOF
 }
 
@@ -140,39 +126,12 @@ build_example() {
   with_pixi cmake --build build -- --quiet
 }
 
-# Time the selected columns in Vortex alone or in both formats.
-scan_file() {
-  local parquet=$1 vortex=$2
-  shift 2
-  if [[ $compare == true ]]; then
-    build/vortex --compare "$parquet" "$vortex" "$@"
-  else
-    build/vortex --scan "$vortex" "$@"
-  fi
-}
-
-# Convert the sample and time a GPU scan separately from verification.
-run_sample() {
-  local work=$1
-  if [[ ! -e build/sample.parquet ]]; then
-    cp ../../../java/src/test/resources/splittable.parquet build/sample.parquet
-  fi
-
-  build/vortex --convert build/sample.parquet "$work/sample.vortex"
-  scan_file build/sample.parquet "$work/sample.vortex"
-}
-
-# Label a timed lineitem scan, reading all columns if none are listed.
-scan_lineitem() {
-  printf '%-12s ' "$1 columns"
-  shift
-  scan_file "$lineitem_parquet" "$lineitem_file" "$@"
-}
-
-# Generate lineitem once and compare a full scan with each query's column selection.
-run_ndsh() {
-  local work=$1 parquet=$lineitem_parquet
+# Cache the verified Vortex file and keep Parquet only when comparing reads.
+prepare_lineitem() (
+  local parquet=$lineitem_parquet work
   if [[ ! -f $parquet && ( ! -f $lineitem_file || $compare == true ) ]]; then
+    work=$(mktemp -d build/lineitem.XXXXXXXX)
+    trap 'rm -rf -- "$work"' EXIT
     echo "Generating lineitem at scale factor $scale_factor..."
     with_pixi uvx --quiet tpchgen-cli@4.0.0 parquet \
       --tables lineitem --scale-factor "$scale_factor" --output-dir "$work"
@@ -184,7 +143,22 @@ run_ndsh() {
   if [[ $compare == true && $parquet != "$lineitem_parquet" ]]; then
     mv -n "$parquet" "$lineitem_parquet"
   fi
+)
 
+# Time the selected lineitem columns in Vortex alone or in both formats.
+scan_lineitem() {
+  printf '%-12s ' "$1 columns"
+  shift
+  if [[ $compare == true ]]; then
+    build/vortex --compare "$lineitem_parquet" "$lineitem_file" "$@"
+  else
+    build/vortex --scan "$lineitem_file" "$@"
+  fi
+}
+
+# Compare a full scan with the columns used by each NDS-H query.
+run_ndsh() {
+  prepare_lineitem
   echo "NDS-H SF$scale_factor lineitem: read times, not query runtimes"
   scan_lineitem All
   scan_lineitem Q1  l_returnflag l_linestatus l_quantity l_extendedprice l_discount \
@@ -195,36 +169,53 @@ run_ndsh() {
   scan_lineitem Q10 l_extendedprice l_discount l_orderkey l_returnflag
 }
 
-# Build and run the selected demo, keeping temporary files separate from cached data.
-main() (
-  local ndsh=false ref='' revision work
+# Build in the example directory, but resolve user file paths from the caller's directory.
+main() {
+  local ndsh=false ref='' revision caller=$PWD
+  local -a args=()
   while (( $# )); do
     case $1 in
-      --ndsh) ndsh=true ;;
-      --compare) compare=true ;;
+      --ndsh)
+        if [[ $ndsh == true ]]; then usage >&2; exit 1; fi
+        ndsh=true
+        ;;
       --ref)
         if [[ -z ${2:-} || $2 == -* ]]; then usage >&2; exit 1; fi
         ref=$2
         shift
         ;;
       -h|--help) usage; exit 0 ;;
-      *) usage >&2; exit 1 ;;
+      *) args+=("$1") ;;
     esac
     shift
   done
+
+  set -- "${args[@]}"
+  if [[ $ndsh == true ]]; then
+    if [[ $# == 1 && $1 == --compare ]]; then
+      compare=true
+    elif (( $# )); then
+      usage >&2
+      exit 1
+    fi
+  elif ! [[ ( ${1:-} == --scan && $# -ge 2 ) ||
+            ( ${1:-} == --convert && $# -eq 3 ) ||
+            ( ${1:-} == --compare && $# -ge 3 ) ]]; then
+    usage >&2
+    exit 1
+  fi
 
   ensure_pixi
   cd "$(dirname "$0")"
   revision=$(resolve_revision "$ref")
   build_example "$revision"
-
-  work=$(mktemp -d build/demo.XXXXXXXX)
-  trap 'rm -rf -- "$work"' EXIT
   if [[ $ndsh == true ]]; then
-    run_ndsh "$work"
+    run_ndsh
   else
-    run_sample "$work"
+    local executable=$PWD/build/vortex
+    cd "$caller"
+    "$executable" "$@"
   fi
-)
+}
 
 main "$@"

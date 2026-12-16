@@ -8,4 +8,4 @@ Current examples:
 - Strings: demonstrates using libcudf for accessing and creating strings columns and for building custom kernels for strings
 - Nested Types: demonstrates using libcudf for some operations on nested types
 - Pack/Unpack: demonstrates packing and unpacking cuDF tables to and from device and host memory
-- [Vortex](vortex/README.md): convert Parquet to Vortex and read it on the GPU. Run `./cpp/examples/vortex/run.sh` from the cuDF root.
+- Vortex: demonstrates scanning selected columns from Vortex files on the GPU with libcudf

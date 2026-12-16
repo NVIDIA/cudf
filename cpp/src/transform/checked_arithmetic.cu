@@ -124,8 +124,8 @@ CUDF_KERNEL void checked_binary_kernel(size_type row_size,
 
   column_device_view_core const inputs[]          = {lhs, rhs};
   mutable_column_device_view_core const outputs[] = {out};
-  cudf::detail::transform_kernel<true, input_accessors, output_accessors>(
-    row_size, nullptr, inputs, outputs, status, checked_binary_row_operation{op});
+  cudf::detail::transform_kernel<true, input_accessors, output_accessors, false>(
+    row_size, nullptr, inputs, outputs, nullptr, status, checked_binary_row_operation{op});
 }
 
 template <typename T>
@@ -140,8 +140,8 @@ CUDF_KERNEL void checked_unary_kernel(size_type row_size,
 
   column_device_view_core const inputs[]          = {input};
   mutable_column_device_view_core const outputs[] = {out};
-  cudf::detail::transform_kernel<true, input_accessors, output_accessors>(
-    row_size, nullptr, inputs, outputs, status, checked_unary_row_operation{op});
+  cudf::detail::transform_kernel<true, input_accessors, output_accessors, false>(
+    row_size, nullptr, inputs, outputs, nullptr, status, checked_unary_row_operation{op});
 }
 
 void handle_status(packed_evaluation_status status, error_policy policy)

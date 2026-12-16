@@ -79,14 +79,15 @@ __device__ void transform_kernel(size_type row_size,
                                  void* __restrict__ user_data,
                                  column_device_view_core const* __restrict__ input_cols,
                                  mutable_column_device_view_core const* __restrict__ output_cols,
+                                 size_type* __restrict__ null_counts,
                                  detail::packed_evaluation_status* __restrict__ status)
 {
   auto operation = [&](size_type row, auto... args) {
     return invoke_transform_op<has_user_data>(user_data, row, args...);
   };
 
-  detail::transform_kernel<is_null_aware, InputAccessors, OutputAccessors>(
-    row_size, stencil, input_cols, output_cols, status, operation);
+  detail::transform_kernel<is_null_aware, InputAccessors, OutputAccessors, true>(
+    row_size, stencil, input_cols, output_cols, null_counts, status, operation);
 }
 
 }  // namespace jit
@@ -107,7 +108,8 @@ extern "C" __global__ void cudf_kernel_entry(
   void* __restrict__ user_data,
   cudf::column_device_view_core const* __restrict__ input_cols,
   cudf::mutable_column_device_view_core const* __restrict__ output_cols,
+  cudf::size_type* __restrict__ null_counts,
   cudf::detail::packed_evaluation_status* __restrict__ status)
 {
-  CUDF_KERNEL_INSTANCE(row_size, stencil, user_data, input_cols, output_cols, status);
+  CUDF_KERNEL_INSTANCE(row_size, stencil, user_data, input_cols, output_cols, null_counts, status);
 }

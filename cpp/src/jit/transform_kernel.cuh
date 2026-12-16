@@ -22,6 +22,61 @@
 
 namespace cudf::detail {
 
+// Every block contains complete warps. Only thread 0 receives the result;
+// the final barrier allows the next reduction to reuse its shared storage.
+template <typename T, typename WarpReduce>
+__device__ T block_reduce(T value, T identity, WarpReduce warp_reduce)
+{
+  __shared__ T warp_results[detail::warp_size];
+  auto const lane   = threadIdx.x % detail::warp_size;
+  auto const warp   = threadIdx.x / detail::warp_size;
+  auto const result = warp_reduce(value);
+  if (lane == 0) { warp_results[warp] = result; }
+  __syncthreads();
+
+  auto block_result = identity;
+  if (warp == 0) {
+    value        = lane < blockDim.x / detail::warp_size ? warp_results[lane] : identity;
+    block_result = warp_reduce(value);
+  }
+  __syncthreads();
+  return block_result;
+}
+
+// Intrinsics avoid CUB's CUDA runtime type dependencies in NVRTC's --minimal mode.
+__device__ inline size_type block_sum(size_type value)
+{
+  return block_reduce(value, size_type{0}, [](size_type value) {
+#if __CUDA_ARCH__ >= 800
+    return __reduce_add_sync(0xffff'ffffu, value);
+#else
+    for (int offset = detail::warp_size / 2; offset > 0; offset /= 2) {
+      value += __shfl_down_sync(0xffff'ffffu, value, offset);
+    }
+    return value;
+#endif
+  });
+}
+
+__device__ inline packed_evaluation_status block_min(packed_evaluation_status value)
+{
+  return block_reduce(value, evaluation_status::success, [](packed_evaluation_status value) {
+#if __CUDA_ARCH__ >= 800
+    auto const high         = static_cast<uint32_t>(value >> 32);
+    auto const minimum_high = __reduce_min_sync(0xffff'ffffu, high);
+    // Preserve the complete packed ordering: only lanes with the smallest high word
+    // contribute to the low-word minimum.
+    auto const low = high == minimum_high ? static_cast<uint32_t>(value) : ~uint32_t{0};
+    return (packed_evaluation_status{minimum_high} << 32) | __reduce_min_sync(0xffff'ffffu, low);
+#else
+    for (int offset = detail::warp_size / 2; offset > 0; offset /= 2) {
+      value = cuda::std::min(value, __shfl_down_sync(0xffff'ffffu, value, offset));
+    }
+    return value;
+#endif
+  });
+}
+
 template <typename T>
 inline constexpr bool is_fixed_width_repr_compatible =
   cudf::is_fixed_width<T>() && cudf::is_rep_layout_compatible<T>();
@@ -34,14 +89,18 @@ inline constexpr bool is_fixed_width_repr_compatible =
 template <bool IsNullAware,
           typename InputAccessors,
           typename OutputAccessors,
+          bool CountNulls,
           typename RowOperation>
 __device__ void transform_kernel(size_type row_size,
                                  bitmask_type const* __restrict__ stencil,
                                  column_device_view_core const* __restrict__ input_cols,
                                  mutable_column_device_view_core const* __restrict__ output_cols,
+                                 size_type* __restrict__ null_counts,
                                  packed_evaluation_status* __restrict__ status,
                                  RowOperation&& operation)
 {
+  if (grid_1d::global_thread_id(0, blockIdx.x, blockDim.x) >= row_size) { return; }
+
   constexpr auto all_fixed_width_repr_compatible = []<typename... A>() {
     return (is_fixed_width_repr_compatible<typename A::element_type> && ...);
   };
@@ -88,6 +147,7 @@ __device__ void transform_kernel(size_type row_size,
       }
     }
   } else {
+    size_type thread_null_counts[OutputAccessors::size == 0 ? 1 : OutputAccessors::size]{};
     // Keep every lane in a warp on the same loop iteration when writing validity.
     auto const warp_padded_size =
       cudf::detail::round_up_safe<thread_index_type>(row_size, detail::warp_size);
@@ -106,17 +166,32 @@ __device__ void transform_kernel(size_type row_size,
              ...);
             (jit::warp_compact_validity<Out>(active_mask, output_cols, row_index, outs.has_value()),
              ...);
+            if constexpr (CountNulls) {
+              ((thread_null_counts[Out::index] += !outs.has_value()), ...);
+            }
             thread_status =
               cuda::std::min(thread_status, evaluation_status::make(status, row_index));
           });
         }(Out::nullable_output_arg(output_cols, row_index)...);
       });
     }
+    if constexpr (CountNulls) {
+      OutputAccessors::map([&]<typename... Out> {
+        (
+          [&] {
+            auto const count = block_sum(thread_null_counts[Out::index]);
+            if (threadIdx.x == 0) { atomicAdd(null_counts + Out::index, count); }
+          }(),
+          ...);
+      });
+    }
   }
 
-  if (thread_status == evaluation_status::success) { return; }
+  // This block-wide check keeps the 64-bit reduction off the successful path.
+  if (!__syncthreads_or(thread_status != evaluation_status::success)) { return; }
 
-  atomicMin(reinterpret_cast<unsigned long long*>(status), thread_status);
+  auto const block_status = block_min(thread_status);
+  if (threadIdx.x == 0) { atomicMin(reinterpret_cast<unsigned long long*>(status), block_status); }
 }
 
 }  // namespace cudf::detail

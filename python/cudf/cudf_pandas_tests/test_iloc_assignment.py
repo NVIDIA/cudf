@@ -120,3 +120,14 @@ def test_iloc_cannot_write_datetime_into_string_column():
                 {"a": module.to_datetime(["2024", "2025"])}
             )
         assert_eq(frame, pd.DataFrame({"a": ["before", "after"]}))
+
+
+def test_iloc_ranges_mixed_replacement_stays_on_gpu(monkeypatch):
+    expected = pd.DataFrame(np.arange(4).reshape(2, 2))
+    actual = xpd.DataFrame(np.arange(4).reshape(2, 2))
+    replacement = {"a": [10, 20], "b": [30.0, 40.0]}
+    expected.iloc[range(2), range(2)] = pd.DataFrame(replacement)
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual.iloc[range(2), range(2)] = xpd.DataFrame(replacement)
+    assert_eq(actual._fsproxy_slow, expected)

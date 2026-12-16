@@ -145,6 +145,22 @@ def test_iloc_dataframe_assigns_by_position(columns):
     assert_eq(expected, actual)
 
 
+@pytest.mark.parametrize("use_pandas", [True, False])
+@pytest.mark.parametrize("dtype", ["float64", "int32", "Int64"])
+def test_iloc_range_assignment_with_mixed_frame(use_pandas, dtype):
+    expected = pd.DataFrame(np.arange(4).reshape(2, 2))
+    actual = cudf.from_pandas(expected)
+    replacement = pd.DataFrame(
+        {"a": [10, 20], "b": pd.Series([30, 40], dtype=dtype)}
+    )
+    key = range(2), range(2)
+    expected.iloc[key] = replacement
+    actual.iloc[key] = (
+        replacement if use_pandas else cudf.from_pandas(replacement)
+    )
+    assert_eq(actual, expected)
+
+
 def test_iloc_failed_reverse_assignment_is_atomic():
     expected = pd.DataFrame({"a": [1, 2], "b": [3.0, 4.0], "c": ["x", "y"]})
     actual = cudf.from_pandas(expected)

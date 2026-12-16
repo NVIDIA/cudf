@@ -606,7 +606,18 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
             return 0
         return len(spec.key.column)
 
-    def _uses_single_block(self, rows, cols):
+    @staticmethod
+    def _block_dtype(frame):
+        columns = frame._columns
+        if columns:
+            dtype = columns[0].dtype
+            if isinstance(dtype, np.dtype) and all(
+                col.dtype == dtype for col in columns
+            ):
+                return dtype
+        return None
+
+    def _uses_single_block(self, rows, cols, value=None):
         # Equal nullable dtypes still occupy separate pandas blocks. A
         # nontrivial MultiIndex selection also uses per-column assignment.
         if (
@@ -617,11 +628,18 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
             and not (isinstance(cols, slice) and cols == slice(None))
         ):
             return False
-        columns = self._frame._columns
-        dtype = columns[0].dtype
-        return isinstance(dtype, np.dtype) and all(
-            col.dtype == dtype for col in columns
-        )
+        dtype = self._block_dtype(self._frame)
+        if dtype is None:
+            return False
+        if isinstance(value, cudf.DataFrame):
+            # Mixed replacements or casts that require validation must
+            # be assigned one column at a time.
+            source = self._block_dtype(value)
+            return (
+                source is not None
+                and find_common_type((source, dtype)) == dtype
+            )
+        return True
 
     def _replacement_columns(self, rows, cols, value, width, paired):
         if is_scalar(value):
@@ -689,12 +707,14 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
         if not width:
             return
 
+        if isinstance(value, pd.DataFrame):
+            value = cudf.from_pandas(value)
         # pandas pairs two ranges when indexing a homogeneous block.
         paired = (
             isinstance(rows, range)
             and isinstance(cols, range)
             and width > 1
-            and self._uses_single_block(rows, cols)
+            and self._uses_single_block(rows, cols, value)
         )
         if paired and len(rows) not in (1, width):
             _shape_mismatch_error((len(rows),), (width,))

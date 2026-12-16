@@ -901,7 +901,7 @@ class DaskEngine(StreamingEngine):
 
     If ``dask_client`` is provided, it is used directly and its lifetime is
     managed by the caller. If ``dask_client`` is ``None``, a
-    :class:`distributed.LocalCluster` is created automatically (one worker
+    :class:`distributed.SpecCluster` is created automatically (one worker
     per visible GPU) and torn down by :meth:`shutdown`.
 
     Prefer the context-manager form in scripts: it guarantees that workers are
@@ -913,8 +913,14 @@ class DaskEngine(StreamingEngine):
     ----------
     dask_client
         An existing :class:`~distributed.Client` to use. If ``None``, a
-        :class:`~distributed.LocalCluster` (one worker per visible GPU)
+        :class:`~distributed.SpecCluster` (one worker per visible GPU)
         and a new client are created and owned by this engine.
+    scheduler_options
+        Scheduler specification passed as the ``scheduler`` argument to
+        :class:`~distributed.SpecCluster`. The ``cls`` entry selects the
+        scheduler class or its import path, and ``options`` supplies its
+        constructor arguments. ``None`` uses the default scheduler.
+        Ignored when ``dask_client`` is provided.
     rapidsmpf_options
         RapidsMPF options forwarded to every worker. If ``None``, defaults to
         ``Options(get_environment_variables())``.
@@ -988,6 +994,7 @@ class DaskEngine(StreamingEngine):
         rapidsmpf_options: Options | None = None,
         executor_options: dict[str, Any] | None = None,
         engine_options: dict[str, Any] | None = None,
+        scheduler_options: dict[str, Any] | None = None,
     ) -> None:
         executor_options = resolve_kvikio_executor_options(executor_options or {})
         engine_options = engine_options or {}
@@ -1060,7 +1067,9 @@ class DaskEngine(StreamingEngine):
                     }
                 # Set scheduler/client log level to WARNING in the main process.
                 owned_cluster = distributed.SpecCluster(
-                    workers=worker_spec, silence_logs=logging.WARNING
+                    workers=worker_spec,
+                    scheduler=scheduler_options,
+                    silence_logs=logging.WARNING,
                 )
                 owned_client = distributed.Client(owned_cluster)
                 dask_client = owned_client
@@ -1148,6 +1157,8 @@ class DaskEngine(StreamingEngine):
         """Reset the engine; see :meth:`StreamingEngine._reset` for the contract."""
         if self._dask_context is None:
             raise RuntimeError("Cannot reset a shut-down engine")
+        # Resolve first: it can raise, and a failed reset must leave the engine unchanged.
+        rapidsmpf_options = resolve_rapidsmpf_options(rapidsmpf_options)
         existing_executor_options = self.config.get("executor_options", {})
         if not isinstance(existing_executor_options, dict):
             existing_executor_options = {}
@@ -1167,7 +1178,7 @@ class DaskEngine(StreamingEngine):
         engine_options.setdefault("allow_gpu_sharing", self._allow_gpu_sharing)
         self._allow_gpu_sharing = bool(engine_options["allow_gpu_sharing"])
 
-        self.rapidsmpf_options = resolve_rapidsmpf_options(rapidsmpf_options)
+        self.rapidsmpf_options = rapidsmpf_options
         rapidsmpf_options_as_bytes = self.rapidsmpf_options.serialize()
 
         ctx = self._dask_context
@@ -1270,6 +1281,7 @@ class DaskEngine(StreamingEngine):
         options: StreamingOptions,
         *,
         dask_client: distributed.Client | None = None,
+        scheduler_options: dict[str, Any] | None = None,
     ) -> DaskEngine:
         """
         Create a :class:`DaskEngine` from a :class:`~cudf_polars.engine.options.StreamingOptions` object.
@@ -1285,7 +1297,10 @@ class DaskEngine(StreamingEngine):
             Unified streaming configuration.
         dask_client
             An existing :class:`distributed.Client` to use. If ``None``, a
-            :class:`distributed.LocalCluster` is created automatically.
+            :class:`distributed.SpecCluster` is created automatically.
+        scheduler_options
+            Scheduler specification passed to :class:`~distributed.SpecCluster`,
+            as in :class:`DaskEngine`. Ignored when ``dask_client`` is provided.
 
         Returns
         -------
@@ -1300,6 +1315,7 @@ class DaskEngine(StreamingEngine):
         """
         return cls(
             dask_client=dask_client,
+            scheduler_options=scheduler_options,
             rapidsmpf_options=options.to_rapidsmpf_options(),
             executor_options=options.to_executor_options(),
             engine_options=options.to_engine_options(),

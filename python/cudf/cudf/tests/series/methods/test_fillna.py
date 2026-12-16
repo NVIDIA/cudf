@@ -480,7 +480,11 @@ def test_fillna_nan_and_null():
 @pytest.mark.parametrize("tz", ["Etc/UTC", "Europe/Berlin"])
 @pytest.mark.parametrize("missing", [True, False])
 @pytest.mark.parametrize("millis", [[1000, 2000], [1234, 2000], [1000, 2345]])
-def test_fillna_timezone_resolution(tz, missing, millis):
+@pytest.mark.parametrize("pandas_compatible", [False, True])
+@pytest.mark.parametrize("kind", ["series", "frame", "mapping"])
+def test_fillna_timezone_resolution(
+    tz, missing, millis, pandas_compatible, kind
+):
     source = (
         pd.Series(
             pd.to_datetime([None if missing else 1, 2], unit="s", utc=True)
@@ -493,10 +497,17 @@ def test_fillna_timezone_resolution(tz, missing, millis):
         .dt.as_unit("ms")
         .dt.tz_convert(tz)
     )
-    with cudf.option_context("mode.pandas_compatible", True):
+    with cudf.option_context("mode.pandas_compatible", pandas_compatible):
         gs, gf = cudf.from_pandas(source), cudf.from_pandas(fill)
         results = []
         for original, replacement in ((source, fill), (gs, gf)):
+            if kind == "frame":
+                original, replacement = (
+                    original.to_frame(),
+                    replacement.to_frame(),
+                )
+            elif kind == "mapping":
+                original, replacement = original.to_frame(), {0: replacement}
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
                 result = original.fillna(replacement)

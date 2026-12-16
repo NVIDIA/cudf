@@ -47,7 +47,9 @@ class BitwiseFunction(Expr):
     __slots__ = ("name", "options")
     _non_child = ("dtype", "name", "options")
 
-    _valid_ops: ClassVar[frozenset[Name]] = frozenset({Name.CountOnes, Name.CountZeros})
+    _valid_ops: ClassVar[frozenset[Name]] = frozenset(
+        {Name.CountOnes, Name.CountZeros, Name.LeadingOnes}
+    )
 
     def __init__(
         self,
@@ -79,10 +81,51 @@ class BitwiseFunction(Expr):
         """Evaluate this expression given a dataframe for context."""
         (child,) = self.children
         column = child.evaluate(df, context=context)
-        result = plc.unary.unary_operation(
-            column.obj, plc.unary.UnaryOperator.BIT_COUNT, stream=df.stream
-        )
-        if self.name == self.Name.CountZeros:
+        if self.name == self.Name.LeadingOnes:
+            input_type = child.dtype.polars_type
+            if isinstance(input_type, pl.Boolean):
+                result = plc.unary.unary_operation(
+                    column.obj, plc.unary.UnaryOperator.BIT_COUNT, stream=df.stream
+                )
+            else:
+                bit_width = 8 * plc.types.size_of(child.dtype.plc_type)
+                result = plc.unary.unary_operation(
+                    column.obj, plc.unary.UnaryOperator.BIT_INVERT, stream=df.stream
+                )
+                result_type = child.dtype.plc_type
+                for shift in (1 << i for i in range(bit_width.bit_length() - 1)):
+                    shifted = plc.binaryop.binary_operation(
+                        result,
+                        plc.Scalar.from_py(
+                            shift, plc.DataType(plc.TypeId.INT32), stream=df.stream
+                        ),
+                        plc.binaryop.BinaryOperator.SHIFT_RIGHT_UNSIGNED,
+                        result_type,
+                        stream=df.stream,
+                    )
+                    result = plc.binaryop.binary_operation(
+                        result,
+                        shifted,
+                        plc.binaryop.BinaryOperator.BITWISE_OR,
+                        result_type,
+                        stream=df.stream,
+                    )
+                result = plc.unary.unary_operation(
+                    result, plc.unary.UnaryOperator.BIT_COUNT, stream=df.stream
+                )
+                result = plc.binaryop.binary_operation(
+                    plc.Scalar.from_py(
+                        bit_width, plc.DataType(plc.TypeId.INT32), stream=df.stream
+                    ),
+                    result,
+                    plc.binaryop.BinaryOperator.SUB,
+                    plc.DataType(plc.TypeId.INT32),
+                    stream=df.stream,
+                )
+        elif self.name == self.Name.CountZeros:
+            result = plc.unary.unary_operation(
+                column.obj, plc.unary.UnaryOperator.BIT_COUNT, stream=df.stream
+            )
             input_type = child.dtype.polars_type
             bit_width = (
                 1
@@ -97,5 +140,9 @@ class BitwiseFunction(Expr):
                 plc.binaryop.BinaryOperator.SUB,
                 plc.DataType(plc.TypeId.INT32),
                 stream=df.stream,
+            )
+        else:
+            result = plc.unary.unary_operation(
+                column.obj, plc.unary.UnaryOperator.BIT_COUNT, stream=df.stream
             )
         return Column(result, dtype=DataType(pl.Int32())).astype(self.dtype, df.stream)

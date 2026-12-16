@@ -20,6 +20,7 @@ import pyarrow as pa
 import pylibcudf as plc
 
 import cudf
+from cudf.api.types import is_scalar
 from cudf.core._internals import binaryop
 from cudf.core._internals.timezones import (
     get_compatible_timezone,
@@ -1234,9 +1235,14 @@ class DatetimeTZColumn(DatetimeColumn):
         fill_value: ScalarLike | ColumnLike,
         method: plc.replace.ReplacePolicy | None = None,
     ) -> Self:
+        if not self.null_count or method is not None or is_scalar(fill_value):
+            return super().fillna(fill_value, method)
+        # DataFrame.fillna(other_frame) passes aligned Series. pandas uses
+        # where for that case, so it promotes without the Series warning.
+        frame_fill = isinstance(fill_value, cudf.Series)
+        fill_value = as_column(fill_value)
         if (
-            self.null_count
-            and isinstance(self.dtype, pd.DatetimeTZDtype)
+            isinstance(self.dtype, pd.DatetimeTZDtype)
             and isinstance(fill_value, DatetimeTZColumn)
             and isinstance(fill_value.dtype, pd.DatetimeTZDtype)
             and self.tz == fill_value.tz
@@ -1253,7 +1259,7 @@ class DatetimeTZColumn(DatetimeColumn):
                     != 0
                 ).any()
             ):
-                if cudf.get_option("mode.pandas_compatible"):
+                if not frame_fill:
                     _warn_pandas_31_deprecation(
                         f"'DatetimeArray' is not supported as a fill value for "
                         f"{self.dtype} dtype. In a future version, calling "

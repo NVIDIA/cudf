@@ -222,18 +222,26 @@ def test_at_tuple_selects_one_multiindex_label(key):
 
 @pytest.mark.parametrize("indexer", ["at", "loc"])
 @pytest.mark.parametrize("start, key", [(0, 2**63 + 1), (-1, 2**63)])
-def test_narrow_index_unsigned_label(indexer, start, key):
+@pytest.mark.parametrize("compatible", [True, False])
+def test_narrow_index_unsigned_label(indexer, start, key, compatible):
     obj = cudf.Series([1], index=cudf.Index([start], dtype="int8"))
-    with warnings.catch_warnings():
+    with (
+        cudf.option_context("mode.pandas_compatible", compatible),
+        warnings.catch_warnings(),
+    ):
         warnings.simplefilter("ignore", pd.errors.Pandas4Warning)
         getattr(obj, indexer)[np.uint64(key)] = 9
     assert obj.index.to_arrow().to_pylist() == [start, key]
     assert obj.to_arrow().to_pylist() == [1, 9]
 
 
-def test_narrow_index_rejects_inexact_unsigned_label():
+@pytest.mark.parametrize("compatible", [True, False])
+def test_narrow_index_rejects_inexact_unsigned_label(compatible):
     expected = pd.Series([1], index=pd.Index([-1], dtype="int8"))
     obj = cudf.from_pandas(expected)
-    with pytest.raises(MixedTypeError, match="negative and unsigned"):
+    with (
+        cudf.option_context("mode.pandas_compatible", compatible),
+        pytest.raises(MixedTypeError, match="negative and unsigned"),
+    ):
         obj.loc[np.uint64(2**63 + 1)] = 9
     assert_eq(obj, expected)

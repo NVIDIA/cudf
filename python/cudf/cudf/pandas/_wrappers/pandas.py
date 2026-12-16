@@ -404,6 +404,23 @@ def _at_setitem(self, key, value):
             # commit a deferred write before its warning has run.
             if deferred is None:
                 assign(indexer, key, value)
+            return
+
+        # pandas needs an object index even when cuDF can store all labels
+        # exactly as uint64. Fall back before warning or mutating the frame.
+        row = key[0] if isinstance(key, tuple) and key else key
+        if (
+            cudf.api.types.is_integer(row)
+            and int(row) >= 2**63
+            and cudf.api.types.is_signed_integer_dtype(
+                indexer._frame.index.dtype
+            )
+        ):
+            raise cudf.errors.MixedTypeError(
+                "Mixed signed and unsigned labels require object storage"
+            )
+        if not PANDAS_GE_31:
+            assign(indexer, key, value)
         elif not indexer._set_existing(key, value):
             deferred = type(indexer._frame).__name__
 
@@ -423,7 +440,7 @@ _SeriesAtIndexer = make_intermediate_proxy_type(
     "_SeriesAtIndexer",
     cudf.core.series._SeriesAtIndexer,
     pd.core.indexing._AtIndexer,
-    additional_attributes={"__setitem__": _at_setitem} if PANDAS_GE_31 else {},
+    additional_attributes={"__setitem__": _at_setitem},
 )
 
 
@@ -1333,7 +1350,7 @@ _AtIndexer = make_intermediate_proxy_type(
     "_AtIndexer",
     cudf.core.dataframe._DataFrameAtIndexer,
     pd.core.indexing._AtIndexer,
-    additional_attributes={"__setitem__": _at_setitem} if PANDAS_GE_31 else {},
+    additional_attributes={"__setitem__": _at_setitem},
 )
 
 _iAtIndexer = make_intermediate_proxy_type(

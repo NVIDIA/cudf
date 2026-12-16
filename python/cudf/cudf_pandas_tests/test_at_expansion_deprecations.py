@@ -14,12 +14,26 @@ from cudf.pandas.module_accelerator import disable_module_accelerator
 
 @pytest.mark.parametrize(
     "kind",
-    ["series", "multiindex", "dataframe", "duplicate", "nested", "wide"],
+    [
+        "series",
+        "multiindex",
+        "dataframe",
+        "duplicate",
+        "nested",
+        "wide",
+        "wide_frame",
+    ],
 )
 def test_at_expansion_warns_once_before_fallback(kind):
     def make_frame():
         if kind == "nested":
             return pd.Series([1, 2], index=[0, 1]), ((0, 1),), 9
+        if kind == "wide_frame":
+            return (
+                pd.DataFrame({"a": [1]}, index=pd.Index([0], dtype="int8")),
+                (np.uint64(2**63 + 1), "a"),
+                9,
+            )
         if kind == "wide":
             return (
                 pd.Series([1], index=pd.Index([0], dtype="int8")),
@@ -66,7 +80,7 @@ def test_at_expansion_warns_once_before_fallback(kind):
         for warning in expected_warnings
     ]
     with disable_module_accelerator():
-        if kind in {"dataframe", "duplicate"}:
+        if kind in {"dataframe", "duplicate", "wide_frame"}:
             pd.testing.assert_frame_equal(_slow_arg(actual), expected)
         else:
             pd.testing.assert_series_equal(_slow_arg(actual), expected)

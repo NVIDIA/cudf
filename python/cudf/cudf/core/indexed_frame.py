@@ -312,10 +312,6 @@ class _FrameIndexer:
                 if idx.dtype.kind == "i" and dtype == np.dtype("uint64"):
                     if int(key_val) <= np.iinfo(np.int64).max:
                         dtype = np.dtype("int64")
-                    elif cudf.get_option("mode.pandas_compatible"):
-                        raise MixedTypeError(
-                            "Mixed signed and unsigned labels require object storage"
-                        )
                     elif index_col.is_all_null or index_col.min() >= 0:
                         index_col = index_col.astype(dtype)
                     elif int(float(key_val)) != int(key_val):

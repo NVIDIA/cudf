@@ -1700,7 +1700,16 @@ class GroupBy(Serializable, Reducible, Scannable):
                 result = result.where(non_null_counts == group_sizes, None)
         if min_count and min_count > 0:
             counts = self.agg("count")
-            result = result.where(counts >= min_count, None)
+            if self._as_index:
+                result = result.where(counts >= min_count, None)
+            else:
+                # With as_index=False, counts also contains the group keys.
+                key_names = set(self.grouping.names)
+                for name in result._column_names:
+                    if name not in key_names:
+                        result[name] = result[name].where(
+                            counts[name] >= min_count, None
+                        )
         return result
 
     def _scan(self, op: str, *args, **kwargs):

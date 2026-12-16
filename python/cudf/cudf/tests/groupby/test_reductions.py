@@ -1543,3 +1543,14 @@ def test_groupby_series_reduce_min_count(min_count):
         got = gsr.groupby(gkeys).sum(min_count=min_count)
     expect = psr.groupby(pkeys).sum(min_count=min_count)
     assert_eq(expect, got)
+
+
+@pytest.mark.parametrize("keys", [["a", "a", "b"], [0, 0, 1]])
+@pytest.mark.parametrize("min_count", [1, 2])
+def test_groupby_numeric_sum_min_count_preserves_keys(keys, min_count):
+    pdf = pd.DataFrame({"key": keys, "x": [2.0, 3.0, 1.0], "s": list("xyz")})
+    gdf = cudf.from_pandas(pdf)
+    kwargs = {"numeric_only": True, "min_count": min_count}
+    expected = pdf.groupby("key", as_index=False).sum(**kwargs)
+    actual = gdf.groupby("key", as_index=False, sort=True).sum(**kwargs)
+    assert_eq(actual, expected)

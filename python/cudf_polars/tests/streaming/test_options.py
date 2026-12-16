@@ -612,6 +612,7 @@ def test_executor_options_sort_strategy_cli() -> None:
     with pytest.raises(SystemExit):
         parser.parse_args(["--sort-strategy", "bogus"])
 
+
 # ---------------------------------------------------------------------------
 # RAPIDSMPF_* environment variables without a field
 # ---------------------------------------------------------------------------

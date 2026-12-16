@@ -1778,7 +1778,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if self.index.name is not None:
             index.name = self.index.name
         if self._num_columns:
-            self._data = self.reindex(index=index)._data
+            # Reindex only the rows. Keep the original column level dtypes.
+            resized = self.reindex(index=index)
+            self._data = self._data._from_columns_like_self(
+                resized._columns, verify=False
+            )
         self._index = index
 
     @_performance_tracking
@@ -1868,7 +1872,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         and isinstance(value, (pd.Series, Series))
                         and len(value)
                     ):
-                        self._initialize_row_index(value.index)
+                        index = value.index
+                        value = as_column(value)
+                        self._initialize_row_index(index)
                     if not is_scalar(value) and len(self) == 0:
                         value = as_column(value)
                         length = len(value)
@@ -4204,6 +4210,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 dtype=dtype,
             )
 
+        # Convert before warning or publishing a new row axis. An unsupported
+        # Series payload must leave an empty receiver unchanged.
+        if isinstance(value, pd.Series) and not len(self):
+            value = Series(value, nan_as_null=nan_as_null)
+
         if check_key and self._data.multiindex:
             # Check the value before warning so fallback only warns once.
             if not isinstance(value, (Series, pd.Series, ColumnBase)) and not (
@@ -4220,13 +4231,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             name = self._data._pad_key(
                 self._new_column_key(name, assign=False)
             )
-            # Temporal padding aliases NaT for duplicate detection. Preserve
-            # empty strings that the caller supplied in a full tuple.
-            normalized = self._normalize_temporal_padding(name)
-            if normalized in self._data or name in self._data:
-                raise ValueError(f"Cannot insert '{name}', already exists")
             if not explicit:
-                name = normalized
+                name = self._normalize_temporal_padding(name)
+            if name in self._data:
+                raise ValueError(f"Cannot insert '{name}', already exists")
 
         if len(self) == 0:
             if not num_cols and self._data.multiindex and len(value):

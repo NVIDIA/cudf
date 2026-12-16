@@ -122,14 +122,15 @@ def test_multiindex_group_matches_labels():
     assert_eq(expected, actual)
 
 
-def test_multiindex_duplicate_before_resize():
+@pytest.mark.parametrize("key", ["a", ("a", pd.NaT)])
+def test_multiindex_duplicate_before_resize(key):
     columns = pd.MultiIndex.from_tuples(
         [("a", pd.NaT), ("b", pd.Timestamp("2024-01-01"))]
     )
     expected = pd.DataFrame(columns=columns)
     actual = cudf.from_pandas(expected)
     with pytest.raises(ValueError, match="already exists"):
-        actual.insert(2, ("a", ""), [1])
+        actual.insert(2, key, [1])
     assert_eq(expected, actual)
 
 
@@ -190,9 +191,12 @@ def test_multiindex_warning_as_error_preserves_empty_frame():
     assert_eq(frame, expected)
 
 
-def test_multiindex_group_with_blank_label():
+@pytest.mark.parametrize("empty", [False, True])
+def test_multiindex_group_with_blank_label(empty):
     expected = pd.DataFrame(
-        [[1]], columns=pd.MultiIndex.from_tuples([("a", "")])
+        [] if empty else [[1.0]],
+        columns=pd.MultiIndex.from_tuples([("a", "")]),
+        dtype="float64",
     )
     actual = cudf.from_pandas(expected)
     rhs = pd.DataFrame({"v": [9]})
@@ -232,10 +236,45 @@ def test_multiindex_group_matrix(module):
 
 
 def test_multiindex_explicit_empty_temporal_label():
-    columns = pd.MultiIndex.from_tuples([("a", pd.Timestamp("2024-01-01"))])
-    actual = cudf.from_pandas(pd.DataFrame([[1]], columns=columns))
+    columns = pd.MultiIndex.from_tuples(
+        [("a", pd.Timestamp("2024-01-01")), ("b", pd.NaT)]
+    )
+    actual = cudf.from_pandas(pd.DataFrame([[1, 3]], columns=columns))
     # Native cuDF keeps explicit tuple components. Only a generated
     # placeholder should become NaT for a temporal level.
     actual.insert(1, ("b", ""), [2])
     assert actual.columns[1] == ("b", "")
     assert actual[("b", "")].iloc[0] == 2
+    assert actual[("b", pd.NaT)].iloc[0] == 3
+
+
+@pytest.mark.parametrize("insert", [False, True])
+def test_unsupported_series_does_not_resize_empty_frame(insert):
+    expected = pd.DataFrame(columns=pd.MultiIndex.from_tuples([("a", "x")]))
+    actual = cudf.from_pandas(expected)
+    rhs = pd.Series([1], dtype="float16", index=[42])
+    with pytest.raises(TypeError, match="float16"):
+        if insert:
+            actual.insert(1, ("b", "y"), rhs)
+        else:
+            actual[("a", "x")] = rhs
+    assert_eq(actual, expected)
+
+
+def test_empty_frame_assignment_keeps_categorical_levels():
+    columns = pd.MultiIndex.from_arrays(
+        [
+            pd.CategoricalIndex(
+                ["a", "b"], categories=["b", "a", "c"], ordered=True
+            ),
+            ["x", "y"],
+        ],
+        names=["first", "second"],
+    )
+    expected = pd.DataFrame(columns=columns, dtype="float64")
+    actual = cudf.from_pandas(expected)
+    rhs = pd.Series([1, 2], index=[4, 5])
+    expected[("a", "x")] = rhs
+    actual[("a", "x")] = cudf.from_pandas(rhs)
+    pd.testing.assert_index_equal(actual.columns, columns, exact=True)
+    assert_eq(actual, expected)

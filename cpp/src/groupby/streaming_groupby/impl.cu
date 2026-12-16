@@ -46,7 +46,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <iterator>
 #include <memory>
 #include <ranges>
 #include <span>
@@ -259,8 +258,9 @@ void streaming_groupby::impl::initialize(table_view const& data,
       agg_requests, stream, detail::hash::aggregation_mode::STREAMING_ATOMIC);
 
   _agg_kinds.assign(agg_kinds_hv.begin(), agg_kinds_hv.end());
-  _agg_semantics.reserve(agg_objects.size());
-  std::ranges::transform(agg_objects, std::back_inserter(_agg_semantics), [](auto const& agg) {
+  // Replace, not append: a failed earlier initialization may have filled this
+  _agg_semantics.resize(agg_objects.size());
+  std::ranges::transform(agg_objects, _agg_semantics.begin(), [](auto const& agg) {
     return cudf::detail::get_nan_semantics(*agg);
   });
   _agg_objects         = std::move(agg_objects);

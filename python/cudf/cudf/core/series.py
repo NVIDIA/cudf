@@ -1413,7 +1413,7 @@ class Series(SingleColumnFrame, IndexedFrame):
         if isinstance(spec, indexing_utils.MapIndexer):
             result = self._gather(spec.key, keep_index=True)
         elif isinstance(spec, indexing_utils.MaskIndexer):
-            result = self._apply_boolean_mask(spec.key, keep_index=True)
+            return self._apply_boolean_mask(spec.key, keep_index=True)
         elif isinstance(spec, indexing_utils.SliceIndexer):
             result = self._slice(spec.key)
         elif isinstance(spec, indexing_utils.ScalarIndexer):

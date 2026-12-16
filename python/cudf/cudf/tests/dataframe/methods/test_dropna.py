@@ -200,7 +200,11 @@ def test_dropna_datetime_frequency(series, missing):
     )
     if series:
         source = source["v"]
-    actual = cudf.from_pandas(source).dropna()
+    frame = cudf.from_pandas(source)
+    frame.attrs["tag"] = "source"
+    actual = frame.dropna()
+    actual.attrs["tag"] = "result"
+    assert frame.attrs["tag"] == "source"
     expected = source.dropna()
     assert actual.index.freq == expected.index.freq
     assert_eq(actual, expected)

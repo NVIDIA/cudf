@@ -151,3 +151,25 @@ def test_copy_preserves_independent_datetime_columns(deep):
         assert result.to_pandas().columns.freq == pd.offsets.Hour()
     copied.columns.freq = None
     assert frame.columns.freq == pd.offsets.Hour()
+
+
+def test_copy_multiindex_column_names():
+    columns = pd.MultiIndex.from_tuples([("b", 1), ("a", 2)])
+    frame = cudf.DataFrame([[1, 2]], columns=columns)
+    copied = frame.copy()
+    copied.columns.names = ["new", "names"]
+    assert frame.columns.names == [None, None]
+
+
+def test_datetime_columns_value_changes():
+    columns = pd.date_range("2024", periods=3, freq="h")
+    source = pd.DataFrame([[1, 2, 3]], columns=columns)
+    frame = cudf.from_pandas(source)
+    for obj in (source, frame):
+        obj[columns[0]] = 4
+    assert frame.columns.freq == source.columns.freq
+    result, expected = frame.shift(1), source.shift(1)
+    assert_eq(result, expected, check_dtype=False)
+    assert result.columns.freq == expected.columns.freq
+    frame["new"] = 0
+    assert "new" in frame.columns

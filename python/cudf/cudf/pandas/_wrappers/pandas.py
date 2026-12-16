@@ -321,12 +321,22 @@ def _groupby_fast_rejection(*args, **kwargs):
     return None
 
 
+def _slow_to_fast_dataframe(slow):
+    # An implicit conversion can lose the original frequency during alignment.
+    if (
+        isinstance(slow.index, pd.DatetimeIndex)
+        and slow.index.freq is not None
+    ):
+        raise NotImplementedError("Preserve frequency on pandas-backed frames")
+    return cudf.DataFrame(slow)
+
+
 DataFrame = make_final_proxy_type(
     "DataFrame",
     cudf.DataFrame,
     pd.DataFrame,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=cudf.DataFrame,
+    slow_to_fast=_slow_to_fast_dataframe,
     additional_attributes={
         "as_gpu_object": as_gpu_object,
         "groupby": _FastSlowAttribute(
@@ -412,7 +422,12 @@ class _SeriesReduction(_MethodProxy):
     def __call__(self, *args, **kwargs):
         # A scalar reduction needs no row labels. Transfer just its values
         # without replacing the caller's frequency-bearing pandas index.
-        if args and isinstance(args[0], Series):
+        if (
+            args
+            and is_proxy_object(args[0])
+            and isinstance(args[0], Series)
+            and args[0]._fsproxy_transfer_block is None
+        ):
             source = args[0]._fsproxy_wrapped
             if (
                 isinstance(source, pd.Series)
@@ -420,7 +435,13 @@ class _SeriesReduction(_MethodProxy):
                 and source.index.freq is not None
             ):
                 values = Series._fsproxy_wrap(
-                    source.reset_index(drop=True), None
+                    pd.Series(
+                        source.array,
+                        dtype=source.dtype,
+                        name=source.name,
+                        copy=False,
+                    ),
+                    None,
                 )
                 args = (values, *args[1:])
         return super().__call__(*args, **kwargs)

@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+import threading
+
 import numpy as np
 import pandas as xpd
 import pytest
 
 from cudf.pandas import LOADED
-from cudf.pandas.fast_slow_proxy import _State
+from cudf.pandas.fast_slow_proxy import FallbackError, _State
 from cudf.pandas.module_accelerator import disable_module_accelerator
 from cudf.testing import assert_eq
 
@@ -92,3 +94,21 @@ def test_pandas_backed_reduction_preserves_frequency(
     with disable_module_accelerator():
         pd.testing.assert_series_equal(actual, source.sum(axis=axis))
     assert actual.index.freq == labels.freq
+
+
+def test_series_reduction_receiver_and_attrs():
+    source = pd.Series([1, 2], index=pd.date_range("2024", periods=2))
+    assert xpd.Series.sum(source) == 3
+    source.attrs["lock"] = threading.Lock()
+    proxy = xpd.Series._fsproxy_wrap(source, None)
+    assert proxy.sum() == 3
+    assert proxy._fsproxy_wrapped is source
+
+
+def test_series_reduction_honors_transfer_block(monkeypatch):
+    source = pd.Series([1, 2], index=pd.date_range("2024", periods=2))
+    proxy = xpd.Series._fsproxy_wrap(source, None)
+    proxy.force_state(_State.SLOW)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    with pytest.raises(FallbackError, match="transfer is blocked"):
+        proxy.sum()

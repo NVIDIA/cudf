@@ -213,7 +213,7 @@ class ColumnAccessor(MutableMapping):
         if len(self._data) != len(index):
             return
         if self.multiindex and isinstance(index, pd.MultiIndex):
-            self.to_pandas_index = index
+            self.to_pandas_index = index.copy()
         elif isinstance(index, pd.DatetimeIndex) and index.freq is not None:
             # A shallow pandas copy still shares the mutable frequency.
             self.to_pandas_index = index.copy(deep=True)
@@ -289,6 +289,7 @@ class ColumnAccessor(MutableMapping):
             label_dtype=self.label_dtype,
             verify=verify,
             level_dtypes=self._level_dtypes,
+            pandas_index=self.__dict__.get("to_pandas_index"),
         )
 
     @property
@@ -706,8 +707,12 @@ class ColumnAccessor(MutableMapping):
 
         old_ncols = len(self)
         self._data[key] = value
-        new_ncols = len(self)
-        self._clear_cache(old_ncols, new_ncols)
+        if len(self) == old_ncols:
+            # Replacing a column changes values, but not the cached axis.
+            self.__dict__.pop("columns", None)
+            self.__dict__.pop("_grouped_data", None)
+        else:
+            self._clear_cache(old_ncols, len(self))
 
     def _select_by_label_list_like(self, key: tuple) -> Self:
         # Special-casing for boolean mask

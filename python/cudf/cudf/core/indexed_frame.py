@@ -3359,6 +3359,12 @@ class IndexedFrame(Frame):
             keep=keep,
             nulls_are_equal=nulls_are_equal,
         )
+        if (
+            not ignore_index
+            and isinstance(self.index, cudf.DatetimeIndex)
+            and result_columns[0].size() == len(self)
+        ):
+            return self._propagate_metadata(self.copy(deep=False))
         return self._from_columns_like_self(
             [
                 ColumnBase.create(col, dtype)
@@ -4770,7 +4776,7 @@ class IndexedFrame(Frame):
         if result_columns[0].size() == len(self):
             # No labels changed. Reuse the original index metadata, including
             # any frequency that cannot be inferred from the selected rows.
-            return self.copy(deep=False)
+            return self._propagate_metadata(self.copy(deep=False))
         return self._from_columns_like_self(
             [
                 ColumnBase.create(col, dtype)
@@ -4809,6 +4815,12 @@ class IndexedFrame(Frame):
                 plc.Table([col.plc_column for col in cols]),
                 mask_col.plc_column,
             )
+            if (
+                keep_index
+                and isinstance(self.index, cudf.DatetimeIndex)
+                and plc_table.num_rows() == len(self)
+            ):
+                return self._propagate_metadata(self.copy(deep=False))
             result = self._from_columns_like_self(
                 [
                     ColumnBase.create(col, dtype)

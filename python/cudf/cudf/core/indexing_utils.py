@@ -689,30 +689,38 @@ def parse_single_row_loc_key(
         # have sub-day resolution. Even a one-hour grid can contain just
         # one midnight, and a daily grid can start at noon.
         unit = index.unit
-        if index.tz is not None:
-            index = index.tz_localize(None)
+        local = index.tz_localize(None) if index.tz is not None else index
         ticks_per_day = (
             pd.Timedelta(days=1).value // unit_to_nanoseconds_conversion[unit]
         )
         if (
-            index._column.astype(np.dtype(np.int64)) % ticks_per_day != 0
+            local._column.astype(np.dtype(np.int64)) % ticks_per_day != 0
         ).any():
             start = pd.Timestamp(key)
             stop = start + pd.Timedelta(days=1) - pd.Timedelta(1, unit)
-            increasing = index.is_monotonic_increasing
+            # The repeated hour at a DST transition can move local times
+            # backwards even though the local dates are still ordered.
+            if (
+                index.tz is not None
+                and not local.is_monotonic_increasing
+                and index.is_monotonic_increasing
+            ):
+                local = local.floor("D")
+            increasing = local.is_monotonic_increasing
             if not increasing:
-                if not index.is_monotonic_decreasing:
-                    matches = (index._column >= start) & (
-                        index._column <= stop
+                if not local.is_monotonic_decreasing:
+                    matches = (local._column >= start) & (
+                        local._column <= stop
                     )
                     return MaskIndexer(BooleanMask(matches, n))
                 start, stop = stop, start
-            bounds = index.find_label_range(slice(start, stop))
+            bounds = local.find_label_range(slice(start, stop))
             positions = range(n)[bounds]
             # An empty day between existing dates is a valid empty slice.
             if increasing and not positions and positions.start in (0, n):
                 raise KeyError(key)
             return SliceIndexer(bounds)
+        index = local
     if isinstance(key, slice):
         return find_label_range_or_mask(key, index)
     else:

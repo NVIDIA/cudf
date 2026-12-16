@@ -519,12 +519,17 @@ def test_loc_datetime_key_out_of_bounds():
         ("2024-01-01", 3, "49h", "2024-01-02"),
         ("2024-03-10", 25, "h", "2024-03-10"),
         ("2024-11-03", 26, "h", "2024-11-03"),
+        ("2024-11-03", 100, "30min", "2024-11-03"),
     ],
 )
 def test_loc_date_string_uses_local_resolution(tz, start, periods, freq, key):
     index = pd.date_range(start, periods=periods, freq=freq, tz=tz)
     source = pd.Series(range(periods), index=index)
     actual = cudf.from_pandas(source)
-    assert_eq(actual.loc[key], source.loc[key])
+    result = actual.loc[key]
+    expected = source.loc[key]
+    assert_eq(result, expected)
+    if isinstance(expected, pd.Series):
+        assert result.index.freq == expected.index.freq
     with pytest.raises(KeyError):
         actual.loc["2025-01-01"]

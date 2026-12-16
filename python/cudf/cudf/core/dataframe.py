@@ -954,7 +954,8 @@ def _mapping_to_column_accessor(
             data[key] = aligned_series
         index_from_data = aligned_series.index
         if (
-            isinstance(index_from_data, DatetimeIndex)
+            index is None
+            and isinstance(index_from_data, DatetimeIndex)
             and index_from_data.freq is None
         ):
             # Alignment can pad a shorter Series without changing the
@@ -1205,11 +1206,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     i: as_column(col_value, nan_as_null=nan_as_null)
                     for i, (_, col_value) in enumerate(data.items())
                 }
-                new_idx = (
-                    ensure_index(data.index, nan_as_null=nan_as_null)
-                    if isinstance(data.index, pd.DatetimeIndex)
-                    else from_pandas(data.index, nan_as_null=nan_as_null)
-                )
+                new_idx = from_pandas(data.index, nan_as_null=nan_as_null)
                 df = type(self)._from_data(cols, new_idx)
                 # Checks duplicate columns and sets column metadata
                 df.columns = data.columns
@@ -9573,19 +9570,21 @@ def from_pandas(obj, nan_as_null=no_default):
     if nan_as_null is no_default:
         nan_as_null = False if get_option("mode.pandas_compatible") else None
 
-    if isinstance(obj, (pd.DataFrame, pd.Series)):
-        cls = DataFrame if isinstance(obj, pd.DataFrame) else Series
+    if isinstance(obj, pd.DataFrame):
+        return DataFrame(obj, nan_as_null=nan_as_null)
+    elif isinstance(obj, pd.Series):
         if (
             isinstance(obj.index, pd.DatetimeIndex)
             and obj.index.freq is not None
         ):
             # An explicit transfer can import the validated offset separately.
-            # Ordinary constructors still use the generic index conversion.
             index = DatetimeIndex(obj.index, nan_as_null=nan_as_null)
-            result = cls(obj.reset_index(drop=True), nan_as_null=nan_as_null)
+            result = Series(
+                obj.reset_index(drop=True), nan_as_null=nan_as_null
+            )
             result.index = index
             return result
-        return cls(obj, nan_as_null=nan_as_null)
+        return Series(obj, nan_as_null=nan_as_null)
     # This carveout for cudf.pandas is undesirable, but fixes crucial issues
     # for core RAPIDS projects like cuML and cuGraph that rely on
     # `cudf.from_pandas`, so we allow it for now.

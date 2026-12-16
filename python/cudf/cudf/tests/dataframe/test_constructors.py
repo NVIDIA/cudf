@@ -2148,3 +2148,21 @@ def test_datetime_frequency_after_dict_alignment(reverse):
     )
     assert actual.index.freq == expected.index.freq
     assert_eq(actual, expected, check_dtype=False)
+
+
+def test_datetime_explicit_index_without_frequency():
+    labels = pd.date_range("2024", periods=4, freq="h")
+    index = pd.DatetimeIndex(labels.values, freq=None)
+    data = pd.Series(range(4), index=labels)
+    actual = cudf.DataFrame({"v": cudf.from_pandas(data)}, index=index)
+    assert actual.index.freq is None
+
+
+def test_datetime_index_dataframe_in_pandas_mode():
+    source = pd.DataFrame(
+        {"v": [1, 2]}, index=pd.date_range("2024", periods=2, freq="h")
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.DataFrame(source)
+    assert_eq(result, source)
+    assert result.index.freq == source.index.freq

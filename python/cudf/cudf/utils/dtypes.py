@@ -83,6 +83,28 @@ BOOL_TYPES = {"bool"}
 ALL_TYPES = NUMERIC_TYPES | DATETIME_TYPES | TIMEDELTA_TYPES | OTHER_TYPES
 
 
+def _check_constructor_byteorder(data, dtype) -> None:
+    """Check the storage dtype of a new Series or DataFrame."""
+    if not cudf.get_option("mode.pandas_compatible"):
+        return
+    if dtype is None:
+        if isinstance(data, dict):
+            return
+        if isinstance(data, pd.arrays.NumpyExtensionArray):
+            dtype = data.dtype.numpy_dtype
+        else:
+            dtype = getattr(data, "dtype", None)
+    if isinstance(dtype, str):
+        try:
+            dtype = np.dtype(dtype)
+        except TypeError:
+            return
+    if isinstance(dtype, np.dtype) and not dtype.isnative:
+        raise NotImplementedError(
+            "Non-native byte-order dtypes require pandas storage"
+        )
+
+
 def _find_common_type_decimal(dtypes: Iterable[DecimalDtype]) -> DecimalDtype:
     # Find the largest scale and the largest difference between
     # precision and scale of the columns to be concatenated

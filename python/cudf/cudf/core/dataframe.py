@@ -53,6 +53,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils, reshape
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
@@ -110,6 +111,7 @@ from cudf.utils import docutils, ioutils, queryutils
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     SIZE_TYPE_DTYPE,
+    _check_constructor_byteorder,
     can_convert_to_column,
     dtype_from_pylibcudf_column,
     find_common_type,
@@ -877,6 +879,7 @@ def _array_to_column_accessor(
     dtype: Dtype | None = None,
 ) -> ColumnAccessor:
     """Convert a 1D or 2D numpy or cupy array to a ColumnAccessor for DataFrame.__init__"""
+    _check_constructor_byteorder(data, dtype)
     if data.ndim not in {1, 2}:
         raise ValueError(
             f"records dimension expected 1 or 2 but found: {data.ndim}"
@@ -982,6 +985,7 @@ def _mapping_to_column_accessor(
             if isinstance(key, tuple):
                 tuple_key_count += 1
                 tuple_key_lengths.add(len(key))
+            _check_constructor_byteorder(value, dtype)
             column = as_column(value, nan_as_null=nan_as_null, dtype=dtype)
             if (
                 dtype is None
@@ -1238,17 +1242,18 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             second_columns = columns
         elif isinstance(data, (Series, pd.Series)):
             if isinstance(data, pd.Series):
-                if (
-                    data.name is None
-                    and index is not None
-                    and dtype is not None
-                    and get_option("mode.pandas_compatible")
-                ):
-                    # pandas selects rows before casting an unnamed Series.
-                    # Named Series use its dict-of-columns constructor instead.
-                    data = data.reindex(index=index.to_pandas())
-                    index = None
-                data = Series(data, dtype=dtype, nan_as_null=nan_as_null)
+                series_dtype = dtype
+                if index is not None and dtype is not None:
+                    if not get_option("mode.pandas_compatible"):
+                        # The native constructor casts after reindexing.
+                        series_dtype = None
+                    elif data.name is None:
+                        # pandas selects rows before casting an unnamed Series.
+                        data = data.reindex(index=index.to_pandas())
+                        index = None
+                data = Series(
+                    data, dtype=series_dtype, nan_as_null=nan_as_null
+                )
             index, second_index = data.index, index
             # Series.name is not None and Series.name in columns
             #   -> align
@@ -4366,6 +4371,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         )
 
         return self._mimic_inplace(outdf, inplace=inplace)
+
+    @_performance_tracking
+    @docutils.copy_docstring(IndexedFrame.duplicated)
+    def duplicated(
+        self, subset=None, keep: Literal["first", "last", False] = "first"
+    ) -> Series:
+        if PANDAS_GE_31 and self.empty:
+            return Series._from_column(
+                as_column(False, length=len(self)),
+                index=self.index,
+                attrs=self.attrs,
+            )
+        return super().duplicated(subset=subset, keep=keep)
 
     @_performance_tracking
     def pop(self, item):

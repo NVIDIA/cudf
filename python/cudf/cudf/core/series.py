@@ -68,6 +68,7 @@ from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.docutils import copy_docstring
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
+    _check_constructor_byteorder,
     _get_nan_for_dtype,
     dtype_from_pylibcudf_column,
     find_common_type,
@@ -564,20 +565,7 @@ class Series(SingleColumnFrame, IndexedFrame):
             data = {}
             if dtype is None and index is not None and len(index) > 0:
                 dtype = np.dtype("float64")
-        if cudf.get_option("mode.pandas_compatible"):
-            checked_dtype = dtype
-            if dtype is None and not isinstance(data, dict):
-                checked_dtype = getattr(data, "dtype", None)
-            if isinstance(checked_dtype, (str, np.dtype)):
-                try:
-                    numpy_dtype = np.dtype(checked_dtype)
-                except TypeError:
-                    pass
-                else:
-                    if not numpy_dtype.isnative:
-                        raise NotImplementedError(
-                            "Non-native byte-order dtypes require pandas storage"
-                        )
+        _check_constructor_byteorder(data, dtype)
         if dtype is not None:
             dtype = cudf.dtype(dtype)
         attrs = None

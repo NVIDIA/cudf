@@ -87,10 +87,11 @@ def test_from_pandas_normalizes_non_native_series(dtype, values):
 
 
 @pytest.mark.parametrize("values", [[1.0, np.nan], ["1", "invalid"]])
-def test_pandas_unnamed_series_selected_before_dtype_cast(values):
+@pytest.mark.parametrize("compatible", [True, False])
+def test_pandas_unnamed_series_selected_before_dtype_cast(values, compatible):
     source = pd.Series(values, index=["keep", "drop"])
     kwargs = {"index": ["keep", "keep"], "dtype": "int64"}
-    with cudf.option_context("mode.pandas_compatible", True):
+    with cudf.option_context("mode.pandas_compatible", compatible):
         actual = cudf.DataFrame(source, **kwargs)
     assert_eq(actual, pd.DataFrame(source, **kwargs))
 
@@ -103,6 +104,9 @@ def test_pandas_named_series_cast_before_row_selection():
     with cudf.option_context("mode.pandas_compatible", True):
         with pytest.raises(ValueError):
             cudf.DataFrame(source, **kwargs)
+    with cudf.option_context("mode.pandas_compatible", False):
+        actual = cudf.DataFrame(source, **kwargs)
+    assert_eq(actual, pd.DataFrame({"a": [1]}))
 
 
 @pytest.mark.parametrize("dtype", [">i4", ">i8", ">f8"])
@@ -133,3 +137,21 @@ def test_series_dict_dtype_attribute_is_unrelated_to_storage(compatible):
     with cudf.option_context("mode.pandas_compatible", compatible):
         actual = cudf.Series(Records(a=1, b=2))
     assert_eq(actual, pd.Series({"a": 1, "b": 2}))
+
+
+def test_non_native_drop_labels():
+    with cudf.option_context("mode.pandas_compatible", True):
+        df = cudf.DataFrame({"a": [1, 2]})
+        result = df.drop(index=np.array([1], dtype=">i4"))
+    assert_eq(result, df.iloc[:1])
+
+
+def test_non_native_numpy_extension_array():
+    values = pd.arrays.NumpyExtensionArray(np.array([1, 256], dtype=">i4"))
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pytest.raises(NotImplementedError, match="byte-order"):
+            cudf.Series(values)
+        assert_eq(
+            cudf.Series(values, dtype="int32"),
+            pd.Series([1, 256], dtype="int32"),
+        )

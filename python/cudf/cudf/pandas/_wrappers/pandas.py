@@ -9,6 +9,7 @@ import inspect
 import os
 import pickle
 
+import numpy as np
 import pandas as pd
 
 # cuGraph third party integration test, test_cugraph_from_pandas_adjacency,
@@ -302,6 +303,33 @@ def _ExcelWriter__init__(self, *args, **kwargs):
     pass
 
 
+def _groupby_fast_rejection(*args, **kwargs):
+    # cuDF rejects literal observed=False before inspecting the data.
+    if kwargs.get("observed") is False:
+        return "observed parameter is not yet implemented"
+    return None
+
+
+def as_gpu_object(self):
+    # Only an explicit transfer may normalize the caller's byte order.
+    obj = self._fsproxy_wrapped
+    if isinstance(obj, pd.DataFrame):
+        native = {
+            name: dtype.newbyteorder("=")
+            for name, dtype in obj.dtypes.items()
+            if isinstance(dtype, np.dtype) and not dtype.isnative
+        }
+        if native:
+            return cudf.from_pandas(obj.astype(native))
+    elif (
+        isinstance(obj, pd.Series)
+        and isinstance(obj.dtype, np.dtype)
+        and not obj.dtype.isnative
+    ):
+        return cudf.from_pandas(obj)
+    return self._fsproxy_slow_to_fast()
+
+
 DataFrame = make_final_proxy_type(
     "DataFrame",
     cudf.DataFrame,
@@ -309,6 +337,10 @@ DataFrame = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=cudf.from_pandas,
     additional_attributes={
+        "as_gpu_object": as_gpu_object,
+        "groupby": _FastSlowAttribute(
+            "groupby", fast_rejection=_groupby_fast_rejection
+        ),
         "__array__": array_method,
         "__dir__": _DataFrame__dir__,
         "__arrow_c_stream__": _FastSlowAttribute("__arrow_c_stream__"),
@@ -371,6 +403,10 @@ def _Series_dtype(self):
 
 
 def _slow_to_fast_series(slow):
+    if isinstance(slow.dtype, np.dtype) and not slow.dtype.isnative:
+        raise NotImplementedError(
+            "Non-native byte order requires pandas storage"
+        )
     # Series.array would wrap ordinary NumPy storage just to check this flag.
     if PANDAS_GE_31 and getattr(slow._values, "_readonly", False):
         # Even a read can replace the proxy's backing Series with a writable
@@ -403,6 +439,10 @@ Series = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=_slow_to_fast_series,
     additional_attributes={
+        "as_gpu_object": as_gpu_object,
+        "groupby": _FastSlowAttribute(
+            "groupby", fast_rejection=_groupby_fast_rejection
+        ),
         "__array__": array_method,
         "__array_function__": array_function_method,
         "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),

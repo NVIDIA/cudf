@@ -242,9 +242,23 @@ def test_from_arrow_zero_column_projection(offset, size):
         assert_eq(cudf.DataFrame.from_arrow(exported), result)
 
 
-def test_from_arrow_metadata_only_range_name():
+@pytest.mark.parametrize("source", ["data", "empty", "projection"])
+@pytest.mark.parametrize("offset", [0, 1])
+def test_from_arrow_metadata_only_range(source, offset):
+    index = pd.RangeIndex(5, 9, 2, name="__index_level_0__")
     frame = pd.DataFrame(
-        {"a": [1, 2]}, index=pd.RangeIndex(5, 9, 2, name="__index_level_0__")
+        None if source == "empty" else {"a": [1, 2]}, index=index
     )
     table = pa.Table.from_pandas(frame)
-    assert_eq(cudf.DataFrame.from_arrow(table), frame)
+    if source == "projection":
+        table = table.select([])
+    # Slicing leaves the original range in the schema metadata.
+    table = table.slice(offset, len(frame) - offset)
+    result = cudf.DataFrame.from_arrow(table)
+    assert type(result.index) is cudf.RangeIndex
+    assert_eq(result, table.to_pandas())
+    exported = result.to_arrow()
+    assert exported.shape == table.shape
+    assert (
+        exported.schema.pandas_metadata["index_columns"][0]["kind"] == "range"
+    )

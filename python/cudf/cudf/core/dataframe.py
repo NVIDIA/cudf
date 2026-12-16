@@ -6428,16 +6428,18 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if table.num_columns == 0:
             # Arrow retains its row count when a projection drops every field.
             out._index = cudf.RangeIndex(table.num_rows)
-            # Match pyarrow's to_pandas: empty tables produce object dtype
-            # columns, not the cudf default string dtype.
+            # Arrow defaults to object for empty column labels unless the
+            # schema records their original dtype.
             out._data.label_dtype = np.dtype("O")
-        if isinstance(table.schema.pandas_metadata, dict):
-            # Maybe set .index or .columns attributes
-            pd_meta = table.schema.pandas_metadata
+        pd_meta = table.schema.pandas_metadata
+        if isinstance(pd_meta, dict):
             if "column_indexes" in pd_meta:
-                out._data._level_names = [
-                    col_meta["name"] for col_meta in pd_meta["column_indexes"]
-                ]
+                axes = pd_meta["column_indexes"]
+                out._data._level_names = [axis["name"] for axis in axes]
+                if table.num_columns == 0 and len(axes) == 1:
+                    out._data.label_dtype = cudf.api.types.pandas_dtype(
+                        axes[0].get("numpy_type", "object")
+                    )
             if index_col := pd_meta["index_columns"]:
                 if isinstance(index_col[0], dict):
                     range_meta = index_col[0]
@@ -6447,16 +6449,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         step=range_meta["step"],
                         name=range_meta["name"],
                     )
+                    # Slices can retain the original range metadata.
+                    # https://github.com/apache/arrow/issues/15178
                     if len(idx) == len(out):
-                        # `idx` is generated from arrow `pandas_metadata`
-                        # which can get out of date with many of the
-                        # arrow operations. Hence verifying if the
-                        # lengths match, or else don't need to set
-                        # an index at all i.e., Default RangeIndex
-                        # will be set.
-                        # See more about the discussion here:
-                        # https://github.com/apache/arrow/issues/15178
-                        out = out.set_index(idx)
+                        out.index = idx
                 else:
                     out = out.set_index(index_col)
             if index_col == ["__index_level_0__"]:

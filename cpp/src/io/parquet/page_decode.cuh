@@ -1124,28 +1124,30 @@ inline __device__ bool setup_local_page_info(auto* const s,
 {
   int t = threadIdx.x;
 
-  // Decide from the global page whether it needs any local state. Kernels are launched over all
-  // pages, so this avoids loading the state of dictionary pages, of pages the filter rejects, and,
-  // past the preprocessing stage, of pages of flat columns without rows in the requested range.
+  // Past the preprocessing stage, decide from the global page whether it needs any local state.
+  // Kernels are launched over all pages, so this avoids loading the state of dictionary pages, of
+  // pages the filter rejects, and of pages of flat columns without rows in the requested range.
   // All threads of the block read the same global fields, so they all take the same path. The
   // null counts of skipped decoded pages are zeroed as the full setup below would (the
   // null_count_back_copier copies its zeroed counts back), since they are summed over all pages of
-  // the subpass.
-  bool const is_rejected = (p->flags & PAGEINFO_FLAGS_DICTIONARY) != 0 or not filter(*p);
-  bool const is_out_of_range =
-    not is_rejected and stage != page_processing_stage::PREPROCESS and
-    is_flat_page_without_rows(*p, chunks[p->chunk_idx], min_row, num_rows);
-  if (is_rejected or is_out_of_range) {
-    if constexpr (requires { s->nesting; }) {
-      if (is_out_of_range and stage == page_processing_stage::DECODE) {
-        for (int depth = t; depth < p->num_output_nesting_levels; depth += blockDim.x) {
-          p->nesting_decode[depth].null_count = 0;
+  // the subpass. The preprocessing kernels check the fetched page instead, since checking the
+  // global page raises the register use of preprocess_levels_kernel and lowers its occupancy.
+  if (stage != page_processing_stage::PREPROCESS) {
+    bool const is_rejected = (p->flags & PAGEINFO_FLAGS_DICTIONARY) != 0 or not filter(*p);
+    bool const is_out_of_range =
+      not is_rejected and is_flat_page_without_rows(*p, chunks[p->chunk_idx], min_row, num_rows);
+    if (is_rejected or is_out_of_range) {
+      if constexpr (requires { s->nesting; }) {
+        if (is_out_of_range and stage == page_processing_stage::DECODE) {
+          for (int depth = t; depth < p->num_output_nesting_levels; depth += blockDim.x) {
+            p->nesting_decode[depth].null_count = 0;
+          }
         }
+        if (!t) { s->nesting.nesting_info = nullptr; }
+        __syncthreads();
       }
-      if (!t) { s->nesting.nesting_info = nullptr; }
-      __syncthreads();
+      return false;
     }
-    return false;
   }
 
   // Fetch page info
@@ -1155,6 +1157,12 @@ inline __device__ bool setup_local_page_info(auto* const s,
     s->setup.col = chunks[s->setup.page.chunk_idx];
   }
   __syncthreads();
+
+  // return false if this is a dictionary page or it does not pass the filter condition
+  if (stage == page_processing_stage::PREPROCESS and
+      ((s->setup.page.flags & PAGEINFO_FLAGS_DICTIONARY) != 0 or !filter(s->setup.page))) {
+    return false;
+  }
 
   // our starting row (absolute index) is
   // col.start_row == absolute row index

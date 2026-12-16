@@ -3,6 +3,7 @@
 
 import warnings
 
+import numpy as np
 import pandas as xpd
 import pytest
 
@@ -198,7 +199,7 @@ def test_resampler_literal_tuple_matches_pandas(components, monkeypatch):
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
-@pytest.mark.parametrize("box", [list, tuple])
+@pytest.mark.parametrize("box", [list, tuple, np.array, "Series", "Index"])
 @pytest.mark.parametrize(
     "mask,op",
     [
@@ -219,7 +220,12 @@ def test_resampler_boolean_row_subset_keeps_bins(box, mask, op, monkeypatch):
         source = module.DataFrame(data, index=dates)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", pd.errors.Pandas4Warning)
-            return getattr(source.resample("2D")[box(mask)], op)()
+            key = (
+                getattr(module, box)(mask)
+                if isinstance(box, str)
+                else box(mask)
+            )
+            return getattr(source.resample("2D")[key], op)()
 
     expected = select(pd)
     with monkeypatch.context() as context:

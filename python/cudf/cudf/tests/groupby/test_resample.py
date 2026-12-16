@@ -4,6 +4,7 @@
 import warnings
 from contextlib import nullcontext
 
+import cupy as cp
 import numpy as np
 import pandas as pd
 import pytest
@@ -728,3 +729,44 @@ def test_selected_resampler_numeric_only_min_count(op, min_count):
         else nullcontext(),
     ):
         assert_eq(reduce(cudf.from_pandas(frame)), reduce(frame))
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize(
+    "box", [np.array, cp.array, pd.Index, pd.Series, cudf.Index, cudf.Series]
+)
+def test_resampler_array_mask_keeps_original_bins(box):
+    dates = pd.date_range("2026-01-01", periods=3, freq="h").to_numpy()
+    frame = pd.DataFrame({True: [1, 2, 3], False: [4, 5, 6]}, index=dates)
+    mask = [True, True, False]
+    expected = frame.resample("D")[np.array(mask)].mean()
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame).resample("D")[box(mask)].mean()
+    assert_eq(actual, expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize("op", ["sum", "prod", "mean", "min", "max"])
+@pytest.mark.parametrize("retained", [True, False])
+def test_resampler_short_mask_missing_values(op, retained):
+    frame = pd.DataFrame(
+        {
+            True: [1.0, 2.0, 3.0],
+            False: [4.0, 5.0, 6.0],
+            "x": [2.0, np.nan, 8.0],
+        },
+        index=pd.date_range("2026-01-01", periods=3, freq="h").to_numpy(),
+    )
+    mask = [True, retained, not retained]
+    with cudf.option_context("mode.pandas_compatible", True):
+        expected = frame.resample("D")[mask]
+        actual = cudf.from_pandas(frame).resample("D")[mask]
+        if retained:
+            err = AssertionError if op in ("min", "max") else ValueError
+            for obj in (expected, actual):
+                with pytest.raises(
+                    err, match=r"len\(index\) != len\(labels\)"
+                ):
+                    getattr(obj, op)()
+        else:
+            assert_eq(getattr(actual, op)(), getattr(expected, op)())

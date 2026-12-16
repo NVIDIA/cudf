@@ -1292,6 +1292,10 @@ class GroupBy(Serializable, Reducible, Scannable):
             grouped_key_cols,
             included_aggregations,
         ) = self._aggregate(columns, normalized_aggs)
+        if isinstance(self.grouping, _ResampleGrouping):
+            self.grouping._validate_masked_reductions(
+                columns, included_aggregations
+            )
 
         result_index = self.grouping.keys._from_columns_like_self(
             grouped_key_cols,

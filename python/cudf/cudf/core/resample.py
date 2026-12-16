@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import cupy as cp
+import numpy as np
 import pandas as pd
 
 import cudf
@@ -174,6 +176,12 @@ def _resampler_selection_key(key):
             "will raise a KeyError in a future version. Use a list instead."
         )
         return list(key)
+    if isinstance(key, (cudf.Index, cudf.Series)):
+        key = key.to_pandas()
+    elif isinstance(key, cp.ndarray):
+        key = key.get()
+    if isinstance(key, (pd.Index, pd.Series, np.ndarray)):
+        return list(key)
     return key
 
 
@@ -185,12 +193,10 @@ class DataFrameResampler(_Resampler, DataFrameGroupBy):
             raise KeyError(f"Columns not found: {str(missing)[1:-1]}")
 
     def __getitem__(self, key):
-        if (
-            PANDAS_GE_31
-            and get_option("mode.pandas_compatible")
-            and isinstance(key, (tuple, list))
-        ):
+        normalize = PANDAS_GE_31 and get_option("mode.pandas_compatible")
+        if normalize:
             key = _resampler_selection_key(key)
+        if normalize and isinstance(key, list):
             self._validate_selection(key)
             grouping = self.grouping
             if key and all(map(is_bool, key)) and not all(key):
@@ -248,6 +254,20 @@ class _ResampleGrouping(_Grouping):
             len(bins) - last_start,
         )
         return selected, result
+
+    def _validate_masked_reductions(self, columns, aggregations):
+        if self._last_bin_counts is None:
+            return
+        # A retained missing value disables pandas' reduceat path. The
+        # remaining kernel checks the shorter input against the original
+        # grouping labels, with a different error for extrema.
+        for col, aggs in zip(columns, aggregations, strict=True):
+            if col.has_nulls(include_nan=True):
+                for _, kind in aggs:
+                    if kind in {"MIN", "MAX"}:
+                        raise AssertionError("len(index) != len(labels)")
+                    if kind in {"SUM", "PRODUCT", "MEAN"}:
+                        raise ValueError("len(index) != len(labels)")
 
     _reduction_identities = {
         "SUM": 0,

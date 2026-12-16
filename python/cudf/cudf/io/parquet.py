@@ -2782,7 +2782,11 @@ def _process_metadata(
                     idx = concat(filtered_idx)
                 else:
                     idx = Index._from_column(column_empty(0))
-            elif len(ranges) == len(per_file_user_data) == 1:
+            elif len(ranges) == len(per_file_user_data) == 1 and (
+                nrows < 0 or not names
+            ):
+                # A bounded read can hide stale metadata if both slices
+                # have nrows rows. Validate those reads against footers below.
                 idx = ranges[0][
                     skip_rows : skip_rows + nrows if nrows > -1 else None
                 ]

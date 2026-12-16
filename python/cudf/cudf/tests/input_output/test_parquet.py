@@ -657,7 +657,10 @@ def test_parquet_named_ranges_across_files(
 @pytest.mark.parametrize("low_memory", [False, True])
 @pytest.mark.parametrize("skip_rows", [0, 1])
 @pytest.mark.parametrize("shorter", [False, True])
-def test_parquet_single_stale_range(tmp_path, low_memory, skip_rows, shorter):
+@pytest.mark.parametrize("nrows", [None, 1])
+def test_parquet_single_stale_range(
+    tmp_path, low_memory, skip_rows, shorter, nrows
+):
     frame = pd.DataFrame(
         {"x": range(4)}, index=pd.RangeIndex(10, 18, 2, name="k")
     )
@@ -671,9 +674,11 @@ def test_parquet_single_stale_range(tmp_path, low_memory, skip_rows, shorter):
         table = pa.Table.from_pandas(frame).slice(0, 2)
     path = tmp_path / "stale.parquet"
     pq.write_table(table, path, row_group_size=1)
-    expected = frame.reset_index(drop=True).iloc[skip_rows : len(table)]
+    expected = (
+        frame.reset_index(drop=True).iloc[skip_rows : len(table)].iloc[:nrows]
+    )
     with cudf.option_context("io.parquet.low_memory", low_memory):
-        result = cudf.read_parquet(path, skip_rows=skip_rows)
+        result = cudf.read_parquet(path, skip_rows=skip_rows, nrows=nrows)
     assert_eq(expected, result)
 
 

@@ -95,7 +95,7 @@ except ImportError:
     CUDF_POLARS_AVAILABLE = False
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
     from cudf_polars.engine.options import StreamingOptions
     from cudf_polars.quent import QuentConfig
@@ -666,6 +666,9 @@ class RunConfig:
         from cudf_polars.engine.options import StreamingOptions
 
         streaming_options = StreamingOptions._from_argparse(args)
+        # Fail on unknown rapidsmpf options at startup, also for runs that
+        # build no engine, such as DuckDB.
+        streaming_options.to_rapidsmpf_options()
 
         path = args.path
         name = args.query_set
@@ -1076,6 +1079,8 @@ class QueryResult:
         The columns that the query sorts by. Each tuple contains (column_name, descending_flag).
         Used for the ties/limit boundary logic in validation. ``None`` means the sort
         order is unknown, and validation compares rows in the order they were returned.
+    nulls_last: bool | Sequence[bool]
+        NULL placement for the sort keys, either a single bool or one per key.
     sort_keys: list[tuple[pl.Expr, bool]] | None
         Optional Polars expressions for the sortedness check. Use this when the query
         sorts by a conditional expression (e.g. ``CASE WHEN lochierarchy = 0 THEN i_category END``)
@@ -1090,7 +1095,7 @@ class QueryResult:
     frame: pl.LazyFrame
     sort_by: list[tuple[str, bool]] | None
     limit: int | None = None
-    nulls_last: bool = True
+    nulls_last: bool | Sequence[bool] = True
     sort_keys: list[tuple[pl.Expr, bool]] | None = None
 
 

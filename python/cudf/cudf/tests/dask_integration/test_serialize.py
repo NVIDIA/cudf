@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import decimal
 import itertools
+from collections import deque
 
 import msgpack
 import numpy as np
@@ -253,6 +254,7 @@ def test_serialize_groupby_df():
     "key,columns",
     [
         ([True, True, True], ["x"]),
+        (deque([True, True, True]), ["x"]),
         (np.array([True, True, True]), ["x"]),
         (["x", "key"], ["x", "key"]),
         (np.array(["key", "x"]), ["key", "x"]),

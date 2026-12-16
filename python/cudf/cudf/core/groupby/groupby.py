@@ -18,7 +18,7 @@ import pyarrow as pa
 
 import pylibcudf as plc
 
-from cudf.api.types import infer_dtype, is_list_like, is_scalar
+from cudf.api.types import is_list_like, is_scalar
 from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import aggregation, copying, sorting
 from cudf.core.abc import Serializable
@@ -1274,6 +1274,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             raise NotImplementedError(
                 "Passing args to func is currently not supported."
             )
+        from cudf.core import resample
         from cudf.core.dataframe import DataFrame
         from cudf.core.resample import _ResampleGrouping
 
@@ -1298,6 +1299,17 @@ class GroupBy(Serializable, Reducible, Scannable):
 
         is_scan = _is_all_scan_aggregate(normalized_aggs)
         multilevel = _is_multi_agg(func)
+        # Only results reindexed to all bins need promotion. The internal
+        # min/max for all/any must stay boolean until empty groups are filled.
+        has_empty_bins = (
+            not is_scan
+            and isinstance(self.grouping, resample._ResampleGrouping)
+            and (
+                isinstance(self, resample._Resampler)
+                or self._selection is not None
+            )
+            and len(self.grouping.bin_labels) > len(result_index)
+        )
         data = {}
         resample_reduction = not is_scan and isinstance(
             self.grouping, _ResampleGrouping
@@ -1364,6 +1376,15 @@ class GroupBy(Serializable, Reducible, Scannable):
                         )
                 elif agg_kind == "NUNIQUE":
                     cast_dtype = np.dtype(np.int64)
+                elif (
+                    has_empty_bins
+                    and agg_kind in {"NTH", "MIN", "MAX"}
+                    and isinstance(orig_dtype, np.dtype)
+                    and orig_dtype.kind in "biu"
+                ):
+                    # Empty bins introduce NaN for first/last/min/max. Pandas
+                    # promotes plain booleans and integers before a later fill.
+                    cast_dtype = np.dtype(np.float64)
                 elif (
                     agg_name in {"cumsum", "cumprod"}
                     and is_pandas_nullable_extension_dtype(orig_dtype)
@@ -1588,7 +1609,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             )
         return result
 
-    def _reduce_numeric_only(self, op: str):
+    def _select_numeric_columns(self):
         raise NotImplementedError(
             f"numeric_only is not implemented for {type(self)}"
         )
@@ -1625,7 +1646,9 @@ class GroupBy(Serializable, Reducible, Scannable):
             The numeric_only, min_count
         """
         if numeric_only:
-            return self._reduce_numeric_only(op)
+            return self._select_numeric_columns()._reduce(
+                op, False, min_count, *args, **kwargs
+            )
 
         if op == "sum" and self._has_string_value_column():
             result = self._string_sum(
@@ -4021,7 +4044,7 @@ class DataFrameGroupBy(GroupBy, GetAttrGetItemMixin):
 
     _PROTECTED_KEYS = frozenset(("obj",))
 
-    def _reduce_numeric_only(self, op: str):
+    def _select_numeric_columns(self):
         columns = list(
             name
             for name, dtype in self.obj._dtypes
@@ -4029,10 +4052,11 @@ class DataFrameGroupBy(GroupBy, GetAttrGetItemMixin):
                 is_dtype_obj_numeric(dtype) and name not in self.grouping.names
             )
         )
-        return self[columns].agg(op)
+        return self[columns]
 
     def __getitem__(self, key):
-        new = self.obj[key].groupby(
+        selected, column_selection = self.obj._getitem_with_selection(key)
+        new = selected.groupby(
             by=self.grouping._selection_keys,
             dropna=self._dropna,
             sort=self._sort,
@@ -4042,14 +4066,7 @@ class DataFrameGroupBy(GroupBy, GetAttrGetItemMixin):
         # Track explicit column selection so include_groups=False does not
         # strip columns the user explicitly asked for (matches pandas
         # behavior of returning group-key columns when reselected).
-        row_selection = (
-            isinstance(key, slice)
-            or getattr(key, "ndim", 0) == 1
-            and getattr(getattr(key, "dtype", None), "kind", None) == "b"
-            or isinstance(key, list)
-            and infer_dtype(key, skipna=False) == "boolean"
-        )
-        new._selection = () if row_selection else new.obj._column_names
+        new._selection = new.obj._column_names if column_selection else ()
         return new
 
     def idxmin(

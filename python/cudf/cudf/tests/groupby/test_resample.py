@@ -256,6 +256,47 @@ def test_resample_empty_preserves_input_unit_and_freq(input_unit, freq, agg):
     assert_eq(actual, expected, check_dtype=False, check_index_type=False)
 
 
+@pytest.mark.parametrize("operation", ["first", "last", "min", "max"])
+@pytest.mark.parametrize("has_gap", [False, True])
+def test_resample_integer_dtype_after_fill(operation, has_gap):
+    index = pd.date_range(
+        "2024-01-01", periods=2, freq="2D" if has_gap else "D"
+    )
+    frame = pd.DataFrame(
+        {
+            "integer": np.array([1, 2], dtype="uint16"),
+            "boolean": [False, True],
+            "nullable": pd.array([1, 2], dtype="Int16"),
+            "arrow": pd.array([1, 2], dtype="int64[pyarrow]"),
+        },
+        index=index.to_numpy(),
+    )
+    gdf = cudf.from_pandas(frame)
+    masked = [None, 2]
+    frame["masked"] = masked
+    gdf["masked"] = cudf.Series(masked, index=gdf.index, dtype="uint16")
+
+    expected = getattr(frame.resample("D"), operation)().reset_index(drop=True)
+    actual = getattr(gdf.resample("D"), operation)().reset_index(drop=True)
+    assert actual["masked"].dtype == actual["integer"].dtype
+    pd.testing.assert_frame_equal(actual.to_pandas(), expected)
+    pd.testing.assert_frame_equal(actual.ffill().to_pandas(), expected.ffill())
+    selected = getattr(gdf["integer"].resample("D"), operation)()
+    assert selected.dtype == expected["integer"].dtype
+
+
+@pytest.mark.parametrize("operation", ["cummin", "cummax"])
+def test_resample_scan_keeps_uint64_precision(operation):
+    frame = pd.DataFrame(
+        {"x": np.array([2**53 + 1, 2**53 + 3], dtype="uint64")},
+        index=pd.DatetimeIndex(["2024-01-01", "2024-01-03"]),
+    )
+    expected = frame.resample("D")["x"].agg(operation)
+    result = cudf.from_pandas(frame).resample("D")["x"].agg(operation)
+    assert_eq(expected, result)
+    assert result.to_arrow().to_pylist() == [2**53 + 1, 2**53 + 3]
+
+
 def test_resample_size_matches_pandas_with_empty_buckets():
     # GroupBy.size bypasses _Resampler.agg, so the freq has to be re-attached
     # by the size override; empty buckets must come back as 0 (not NaN), and
@@ -666,3 +707,24 @@ def test_resample_arrow_undefined_result_mask(
             True,
             True,
         ]
+
+
+@pytest.mark.parametrize("min_count", [0, 1, 2])
+@pytest.mark.parametrize("op", ["sum", "prod"])
+def test_selected_resampler_numeric_only_min_count(op, min_count):
+    frame = pd.DataFrame(
+        {"x": [None, 5.0], "label": ["x", "y"]},
+        index=pd.DatetimeIndex(["2024-01-01", "2024-01-03"]),
+    )
+
+    def reduce(obj):
+        selected = obj.resample("D")[["x", "label"]]
+        return getattr(selected, op)(numeric_only=True, min_count=min_count)
+
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pd.option_context("future.infer_freq_returns_offset", False)
+        if PANDAS_GE_31
+        else nullcontext(),
+    ):
+        assert_eq(reduce(cudf.from_pandas(frame)), reduce(frame))

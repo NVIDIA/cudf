@@ -23,7 +23,7 @@ conda activate python_imports
 set -u
 rapids-print-env
 
-for package in pylibcudf cudf cudf_kafka cudf_streaming; do
+for package in pylibcudf cudf cudf_streaming; do
     rapids-logger "Import ${package} on a CPU-only runner"
     python -c "import ${package}"
 done

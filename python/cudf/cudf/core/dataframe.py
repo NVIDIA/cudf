@@ -1156,8 +1156,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
     ):
         if copy is not None:
             raise NotImplementedError("copy is not currently implemented.")
+        pandas_compatible = get_option("mode.pandas_compatible")
         if nan_as_null is no_default:
-            nan_as_null = not get_option("mode.pandas_compatible")
+            nan_as_null = not pandas_compatible
 
         if columns is not None:
             if isinstance(columns, (Index, Series, cupy.ndarray)):
@@ -1180,12 +1181,20 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if isinstance(data, Iterator) and not is_scalar(data):
             data = list(data)
 
-        if (
+        if isinstance(data, pd.DataFrame) and columns is not None:
+            data = data.reindex(columns=columns)
+
+        # Project columns first. Native row selection happens on device
+        # before casting, while pandas casts a named Series before selection.
+        import_dtype = dtype
+        if not pandas_compatible:
+            if index is not None:
+                import_dtype = None
+        elif (
             isinstance(data, (Series, pd.Series))
             and data.name is not None
             and columns is not None
             and not columns.isin([data.name]).any()
-            and get_option("mode.pandas_compatible")
         ):
             # The named Series contributes no values. Import only the requested
             # axes and empty columns, preserving pandas' dtype for missing data.
@@ -1196,6 +1205,23 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 dtype=dtype,
             )
             index = columns = None
+        elif index is not None and (
+            (
+                isinstance(data, pd.Series)
+                and data.name is None
+                and dtype is not None
+            )
+            or (
+                isinstance(data, pd.DataFrame)
+                and any(
+                    isinstance(dt, np.dtype) and not dt.isnative
+                    for dt in data.dtypes
+                )
+            )
+        ):
+            # Preserve pandas' row selection errors for non-native buffers.
+            data = data.reindex(index=index.to_pandas())
+            index = None
 
         second_index = None
         second_columns = None
@@ -1205,25 +1231,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             attrs = deepcopy(data.attrs)
             allows_duplicate_labels = data.flags.allows_duplicate_labels
             if isinstance(data, pd.DataFrame):
-                if columns is not None:
-                    data = data.reindex(columns=columns)
-                if (
-                    index is not None
-                    and get_option("mode.pandas_compatible")
-                    and any(
-                        isinstance(dt, np.dtype) and not dt.isnative
-                        for dt in data.dtypes
-                    )
-                ):
-                    # pandas aligns host rows before casting non-native buffers.
-                    data = data.reindex(index=index.to_pandas())
-                    index = None
                 # Keep the Series local to the comprehension. A live column
                 # view triggers pandas copy-on-write if index conversion fails.
                 cols = {
                     i: Series(
                         col_value,
-                        dtype=dtype if index is None else None,
+                        dtype=import_dtype,
                         nan_as_null=nan_as_null,
                     )._column
                     if isinstance(col_value.dtype, np.dtype)
@@ -1241,17 +1254,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             second_columns = columns
         elif isinstance(data, (Series, pd.Series)):
             if isinstance(data, pd.Series):
-                series_dtype = dtype
-                if index is not None and dtype is not None:
-                    if not get_option("mode.pandas_compatible"):
-                        # The native constructor casts after reindexing.
-                        series_dtype = None
-                    elif data.name is None:
-                        # pandas selects rows before casting an unnamed Series.
-                        data = data.reindex(index=index.to_pandas())
-                        index = None
                 data = Series(
-                    data, dtype=series_dtype, nan_as_null=nan_as_null
+                    data, dtype=import_dtype, nan_as_null=nan_as_null
                 )
             index, second_index = data.index, index
             # Series.name is not None and Series.name in columns

@@ -132,3 +132,23 @@ def test_malformed_regex_after_retained_accessor_fallback(box):
     with pytest.raises(re.error):
         accessor.contains(r"[\u20]")
     assert values._fsproxy_wrapped is wrapped
+
+
+@pytest.mark.parametrize("flags", [re.VERBOSE, 0])
+def test_categorical_contains_verbose_comment(flags):
+    values = ["a", "b", None]
+    pattern = r"a # \u"
+    source = xpd.Series(values, dtype="category")
+    assert source._fsproxy_state is _State.FAST
+    reference = pd.Series(values, dtype="category")
+    if flags:
+        result = source.str.contains(pattern, flags=flags)
+        assert_eq(
+            result._fsproxy_slow, reference.str.contains(pattern, flags=flags)
+        )
+    else:
+        with pytest.raises(re.error):
+            reference.str.contains(pattern)
+        with pytest.raises(re.error):
+            source.str.contains(pattern)
+        assert source._fsproxy_state is _State.FAST

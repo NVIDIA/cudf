@@ -216,9 +216,14 @@ def _StringMethods_contains(
             # moved back to the GPU. Read the current parent's dtype in place.
             parent = self._fsproxy_parents[0]._fsproxy_wrapped
             if isinstance(parent, (cudf.Series, cudf.Index)):
-                sample = pd.Series(
-                    [""] if len(parent) else [], dtype=parent.dtype
+                # Validate against a sample without copying the parent's
+                # category dictionary to the host.
+                dtype = (
+                    "category"
+                    if isinstance(parent.dtype, cudf.CategoricalDtype)
+                    else parent.dtype
                 )
+                sample = pd.Series([""] if len(parent) else [], dtype=dtype)
                 sample.str.contains(
                     pat, case=case, flags=flags, na=na, regex=regex
                 )

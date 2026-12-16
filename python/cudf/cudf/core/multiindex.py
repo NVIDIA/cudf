@@ -817,25 +817,31 @@ class MultiIndex(Index):
         )
 
     @staticmethod
-    def _level_slice_bound(level, label, side):
+    def _datetime_bound(level, label, side):
+        # A partial string describes a whole interval in local time.
+        period = pd.Period(label)
+        stamp = period.start_time if side == "left" else period.end_time
+        tz = pd.Timestamp(label).tz
+        stamp = stamp.as_unit(level.unit)
+        if level.tz is not None:
+            # Compare instants in UTC, including bounds with an explicit
+            # offset different from the timezone of the level.
+            return stamp.tz_localize(tz or level.tz).tz_convert(None)
+        if tz is not None:
+            raise ValueError(
+                "The index must be timezone aware when indexing with "
+                "a date string with a UTC offset"
+            )
+        return stamp
+
+    @classmethod
+    def _level_slice_bound(cls, level, label, side):
         if label is None:
             return 0 if side == "left" else len(level)
         if isinstance(level, cudf.DatetimeIndex) and isinstance(label, str):
-            # A partial string describes a whole interval in local time.
-            period = pd.Period(label)
-            stamp = period.start_time if side == "left" else period.end_time
-            tz = pd.Timestamp(label).tz
-            label = stamp.as_unit(level.unit)
+            label = cls._datetime_bound(level, label, side)
             if level.tz is not None:
-                # Compare instants in UTC, including bounds with an explicit
-                # offset different from the timezone of the level.
-                label = label.tz_localize(tz or level.tz).tz_convert(None)
                 level = level.tz_convert(None)
-            elif tz is not None:
-                raise ValueError(
-                    "The index must be timezone aware when indexing with "
-                    "a date string with a UTC offset"
-                )
         return level.get_slice_bound(label, side)
 
     def _masked_positions(self, index, row_tuple, max_length):
@@ -864,7 +870,8 @@ class MultiIndex(Index):
         # row count, even for large lists on several sparse levels.
         selected = None
         order_keys = []
-        unordered = False
+        datetime_keys = {}
+        unordered = None  # No multi-label selector yet.
         before_mask = True
         for i, key in enumerate(row_tuple):
             if self._is_row_mask(key):
@@ -885,10 +892,27 @@ class MultiIndex(Index):
                 stop = self._level_slice_bound(levels[i], key.stop, "right")
                 matches = (codes[i] >= start) & (codes[i] < stop)
                 before_mask = False
+            elif isinstance(key, str) and isinstance(
+                levels[i], cudf.DatetimeIndex
+            ):
+                # Scalar selections also work on unsorted levels. Compare
+                # the row values without assuming contiguous level codes.
+                start = self._datetime_bound(levels[i], key, "left")
+                stop = self._datetime_bound(levels[i], key, "right")
+                dates = index._columns[i]
+                if levels[i].tz is not None:
+                    dates = dates._utc_time
+                if before_mask:
+                    datetime_keys[i] = (dates, start)
+                matches = ((dates >= start) & (dates <= stop)).fillna(False)
+                if not matches.any():
+                    raise KeyError(key)
             else:
                 values = (
                     key
-                    if is_list_like(key) and not isinstance(key, tuple)
+                    if isinstance(key, (pd.Index, cudf.Index))
+                    or is_list_like(key)
+                    and not isinstance(key, tuple)
                     else [key]
                 )
                 if not len(values):
@@ -937,21 +961,26 @@ class MultiIndex(Index):
             return positions
         positions = positions.apply_retention_mask(selected)
         if (
-            not order_keys
+            unordered is None
+            or not (order_keys or datetime_keys)
             or not len(positions)
             or (not unordered and lexsorted(index.nlevels))
         ):
             return positions
-        # Only lists before the first mask affect the order. Stable sorting
-        # by their ranks preserves source order within each selected group.
-        ranks = []
+        # When a list triggers sorting, pandas ranks an exact match for a
+        # datetime string before the other timestamps in the same period.
+        ranks = {
+            i: dates.take(positions) != start
+            for i, (dates, start) in datetime_keys.items()
+        }
         for i, key in order_keys:
             # Like pandas, gather by level code so -1 uses the last rank.
             size = len(levels[i])
             rank = as_column(size, length=size, dtype=SIZE_TYPE_DTYPE)
             unique = key.unique()
             rank[unique] = ColumnBase.from_range(range(len(unique)))
-            ranks.append(rank.take(codes[i].take(positions)))
+            ranks[i] = rank.take(codes[i].take(positions))
+        ranks = [ranks[i] for i in sorted(ranks)]
         order = sorting.order_by(
             ranks,
             ascending=[True] * len(ranks),

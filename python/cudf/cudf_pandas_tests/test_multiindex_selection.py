@@ -42,3 +42,26 @@ def test_loc_unordered_list_after_mask_stays_on_gpu(monkeypatch):
         context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
         actual = actual.loc[key, :]
     assert_eq(expected.loc[key, :], actual._fsproxy_slow)
+
+
+def test_masked_multiindex_keys_stay_on_gpu(monkeypatch):
+    index = pd.MultiIndex.from_product(
+        [
+            pd.DatetimeIndex(
+                ["2024-01-01", "2024-01-15", "2024-02-01"], tz="US/Eastern"
+            ),
+            ["a", "b"],
+            [0],
+        ]
+    )
+    expected = pd.DataFrame({"v": range(len(index))}, index=index)
+    frame = xpd.DataFrame(expected)
+    mask = [True] * len(index)
+    labels = xpd.Index(["b", "a"])
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual = frame.loc[("2024-01", labels, mask), :]
+    assert_eq(
+        expected.loc[("2024-01", pd.Index(["b", "a"]), mask), :],
+        actual._fsproxy_slow,
+    )

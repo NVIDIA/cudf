@@ -1952,3 +1952,34 @@ def test_multiindex_trailing_slices_drop_scalar_level(pad):
     key = ("a",) + (slice(None),) * pad
     assert_eq(frame.loc[key], source.loc[key])
     assert_eq(frame["v"].loc[key], source["v"].loc[key])
+
+
+@pytest.mark.parametrize("labels", [["b", "a"], ["b"], []])
+def test_multiindex_mask_index_selector(labels):
+    index = pd.MultiIndex.from_product([["a", "b"], [1, 2]])
+    source = pd.DataFrame({"v": range(4)}, index=index)
+    key = (pd.Index(labels), [True, False, True, True])
+    assert_eq(cudf.from_pandas(source).loc[key, :], source.loc[key, :])
+
+
+@pytest.mark.parametrize(
+    "key", ["2024-01", "2024-01-15", pd.Timestamp("2024-01-15")]
+)
+@pytest.mark.parametrize("ordered", [True, False])
+def test_multiindex_mask_datetime_scalar(key, ordered):
+    dates = pd.DatetimeIndex(["2024-01-01", "2024-01-15", "2024-02-01"])
+    codes = [0, 1, 2] if ordered else [2, 1, 0]
+    index = pd.MultiIndex(levels=[dates, [1]], codes=[codes, [0, 0, 0]])
+    source = pd.DataFrame({"v": range(3)}, index=index)
+    row_key = (key, [True, True, True])
+    assert_eq(cudf.from_pandas(source).loc[row_key, :], source.loc[row_key, :])
+
+
+@pytest.mark.parametrize("labels", [["b", "a"], "b"])
+def test_multiindex_mask_datetime_order(labels):
+    index = pd.MultiIndex.from_product(
+        [pd.to_datetime(["2024-01-15", "2024-01-01"]), [1], ["a", "b"]]
+    )
+    source = pd.DataFrame({"v": range(4)}, index=index)
+    key = ("2024-01", [True] * 4, labels)
+    assert_eq(cudf.from_pandas(source).loc[key, :], source.loc[key, :])

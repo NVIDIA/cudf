@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from pylibcudf.exception_handler cimport libcudf_exception_handler
-from rmm.librmm.memory_resource cimport device_async_resource_ref
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 
 # Cython requires types used as locals, attributes, or return values to be
@@ -11,7 +11,7 @@ cdef extern from * nogil:
     """
     #include <cudf/utilities/memory_resource.hpp>
 
-    #include <rmm/resource_ref.hpp>
+    #include <cuda/memory_resource>
 
     #include <optional>
 
@@ -21,33 +21,33 @@ cdef extern from * nogil:
         pylibcudf_memory_resources() noexcept = default;
 
         pylibcudf_memory_resources(
-            rmm::device_async_resource_ref output_mr) noexcept
+            cuda::mr::device_resource_ref output_mr) noexcept
           : mrs(std::in_place, output_mr) {}
 
         pylibcudf_memory_resources(
-            rmm::device_async_resource_ref output_mr,
-            rmm::device_async_resource_ref temporary_mr) noexcept
+            cuda::mr::device_resource_ref output_mr,
+            cuda::mr::device_resource_ref temporary_mr) noexcept
           : mrs(std::in_place, output_mr, temporary_mr) {}
 
         operator cudf::memory_resources() const {
             return mrs.value();
         }
 
-        rmm::device_async_resource_ref get_output_mr() const {
+        cuda::mr::device_resource_ref get_output_mr() const {
             return mrs.value().get_output_mr();
         }
 
-        rmm::device_async_resource_ref get_temporary_mr() const {
+        cuda::mr::device_resource_ref get_temporary_mr() const {
             return mrs.value().get_temporary_mr();
         }
     };
     """
     cdef cppclass memory_resources "pylibcudf_memory_resources":
         memory_resources() noexcept
-        memory_resources(device_async_resource_ref output_mr) noexcept
+        memory_resources(device_resource_ref output_mr) noexcept
         memory_resources(
-            device_async_resource_ref output_mr,
-            device_async_resource_ref temporary_mr,
+            device_resource_ref output_mr,
+            device_resource_ref temporary_mr,
         ) noexcept
-        device_async_resource_ref get_output_mr() except +libcudf_exception_handler
-        device_async_resource_ref get_temporary_mr() except +libcudf_exception_handler
+        device_resource_ref get_output_mr() except +libcudf_exception_handler
+        device_resource_ref get_temporary_mr() except +libcudf_exception_handler

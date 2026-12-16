@@ -36,6 +36,7 @@
 #include <cuda/stream>
 
 #include <memory>
+#include <stdexcept>
 
 namespace cudf {
 
@@ -106,14 +107,16 @@ template <>
 inline std::vector<std::unique_ptr<aggregation>> rolling_preprocessor::operator()<aggregation::MIN>(
   data_type col_type, aggregation const&) const
 {
-  return preprocess_minmax(col_type, make_argmin_aggregation<>, make_min_aggregation<>);
+  return preprocess_minmax(
+    col_type, [] { return make_argmin_aggregation(); }, [] { return make_min_aggregation(); });
 }
 
 template <>
 inline std::vector<std::unique_ptr<aggregation>> rolling_preprocessor::operator()<aggregation::MAX>(
   data_type col_type, aggregation const&) const
 {
-  return preprocess_minmax(col_type, make_argmax_aggregation<>, make_max_aggregation<>);
+  return preprocess_minmax(
+    col_type, [] { return make_argmax_aggregation(); }, [] { return make_max_aggregation(); });
 }
 
 // COLLECT_LIST, COLLECT_SET, and NTH_ELEMENT aggregations do not perform a rolling operation.
@@ -251,7 +254,7 @@ struct rolling_postprocessor {
                                                      min_periods,
                                                      collect_agg._null_handling,
                                                      stream,
-                                                     cudf::get_current_device_resource_ref());
+                                                     mr.as_temporary());
 
     return lists::detail::distinct(lists_column_view{collected_list->view()},
                                    collect_agg._nulls_equal,
@@ -436,8 +439,7 @@ struct rolling_window_launcher {
       auto const d_inp_ptr         = column_device_view::create(input, stream);
       auto const d_default_out_ptr = column_device_view::create(default_outputs, stream);
       auto const d_out_ptr = mutable_column_device_view::create(output->mutable_view(), stream);
-      auto d_valid_count =
-        cudf::detail::device_scalar<size_type>{0, stream, cudf::get_current_device_resource_ref()};
+      auto d_valid_count = cudf::detail::device_scalar<size_type>{0, stream, mr.get_temporary_mr()};
 
       auto constexpr block_size = 256;
       auto const grid           = cudf::detail::grid_1d(input.size(), block_size);
@@ -570,6 +572,10 @@ std::unique_ptr<column> rolling_window(column_view const& input,
 {
   static_assert(warp_size == cudf::detail::size_in_bits<cudf::bitmask_type>(),
                 "bitmask_type size does not match CUDA warp size");
+
+  CUDF_EXPECTS(cudf::detail::get_nan_semantics(agg) != nan_semantics::TOTALLY_ORDERED,
+               "Rolling windows do not yet support nan_semantics::TOTALLY_ORDERED.",
+               std::invalid_argument);
 
   if (input.is_empty()) { return cudf::detail::empty_output_for_rolling_aggregation(input, agg); }
 

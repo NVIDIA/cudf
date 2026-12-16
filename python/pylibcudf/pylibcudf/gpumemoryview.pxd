@@ -3,13 +3,14 @@
 from libc.stdint cimport uint8_t, uint64_t, uintptr_t
 from libcpp.memory cimport unique_ptr
 
-from pylibcudf.libcudf.types cimport bitmask_type
+from pylibcudf.libcudf.types cimport bitmask_type, size_type
 from pylibcudf.libcudf.utilities.device_buffer cimport byte, device_buffer
 
 
 ctypedef fused buffer_element:
     byte
     bitmask_type
+    size_type
 
 
 cdef class _CudaDeviceBuffer:

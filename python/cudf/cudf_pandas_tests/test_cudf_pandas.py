@@ -31,6 +31,7 @@ from numba import (
 
 from rmm import RMMError
 
+from cudf.errors import MixedTypeError
 from cudf.pandas import LOADED, Profiler
 from cudf.pandas.fast_slow_proxy import (
     AttributeFallbackError,
@@ -304,6 +305,15 @@ def test_groupby_rolling(dataframe):
     tm.assert_frame_equal(expected, got)
 
 
+@pytest.mark.parametrize("window", ["expanding", "ewm"])
+def test_groupby_window_types(dataframe, window):
+    pdf, df = dataframe
+    kwargs = {"com": 0.5} if window == "ewm" else {}
+    expected = getattr(pdf.groupby("a"), window)(**kwargs).mean()
+    got = getattr(df.groupby("a"), window)(**kwargs).mean()
+    tm.assert_frame_equal(expected, got)
+
+
 def test_groupby_rolling_window(dataframe):
     pdf, df = dataframe
     expected = pdf.groupby("a").rolling(2, win_type="triang").mean()
@@ -469,7 +479,8 @@ def test_excel_round_trip(dataframe):
     excel_cudf_pandas.seek(0)
 
     tm.assert_frame_equal(
-        pd.read_excel(excel_pdf), xpd.read_excel(excel_cudf_pandas)
+        pd.read_excel(excel_pdf, engine="openpyxl"),
+        xpd.read_excel(excel_cudf_pandas, engine="openpyxl"),
     )
 
 
@@ -606,6 +617,18 @@ def test_array_ufunc(series):
     got = np.subtract(sr, sr)
     assert isinstance(got, sr.__class__)
     tm.assert_equal(expect, got)
+
+
+@pytest.mark.parametrize("function", [np.add, np.where])
+def test_numpy_callable_dispatch(series, function):
+    psr, sr = series
+    if function is np.add:
+        expected = function(psr, 1)
+        got = function(sr, 1)
+    else:
+        expected = function(psr > 1, psr, 0)
+        got = function(sr > 1, sr, 0)
+    tm.assert_equal(expected, got)
 
 
 @pytest.mark.xfail(strict=False, reason="Fails in CI, passes locally.")
@@ -1343,6 +1366,33 @@ def test_pickle_groupby(dataframe):
     tm.assert_equal(pgb.sum(), gb.sum())
 
 
+def test_groupby_observed_false_preserves_residency_and_pickle():
+    pdf = pd.DataFrame(
+        {"a": pd.Categorical(["x", "x"], categories=["x", "y"]), "b": [1, 2]}
+    )
+    df = as_proxy_object(pdf)
+    gb = df.groupby("a", observed=False)
+    expected = pdf.groupby("a", observed=False)["b"].sum()
+
+    tm.assert_series_equal(gb["b"].sum()._fsproxy_slow, expected)
+    assert df._fsproxy_wrapped is pdf
+
+    restored = pickle.loads(pickle.dumps(gb))
+    with pytest.raises(NotImplementedError, match="observed parameter"):
+        _ = restored._fsproxy_fast
+    tm.assert_series_equal(restored["b"].sum()._fsproxy_slow, expected)
+
+
+def test_groupby_observed_false_reports_original_fallback(monkeypatch):
+    df = as_proxy_object(pd.DataFrame({"a": [1, 1], "b": [2, 3]}))
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+
+    with pytest.raises(
+        NotImplementedFallbackError, match="observed parameter"
+    ):
+        df.groupby("a", observed=False)
+
+
 def test_numpy_extension_array():
     np_array = np.array([0, 1, 2, 3])
     try:
@@ -1531,6 +1581,30 @@ def test_holidays_within_dates(holiday, start, expected):
     ) == [dt.tz_localize("UTC") for dt in expected]
 
 
+@pytest.mark.skipif(
+    os.getenv("CUDF_PANDAS_RMM_MODE", "managed_pool") != "managed_pool",
+    reason="Non-default RMM mode requested",
+)
+def test_default_managed_pool():
+    from cuda.bindings import runtime
+
+    import rmm
+    from rmm._cuda import gpu
+
+    mr = rmm.mr.get_current_device_resource()
+    if not gpu.getDeviceAttribute(
+        runtime.cudaDeviceAttr.cudaDevAttrConcurrentManagedAccess, 0
+    ):
+        assert isinstance(mr, rmm.mr.PoolMemoryResource)
+    elif gpu.runtimeGetVersion() >= 13000:
+        assert isinstance(
+            mr, rmm.mr.experimental.CudaAsyncManagedMemoryResource
+        )
+    else:
+        assert isinstance(mr, rmm.mr.PrefetchResourceAdaptor)
+        assert isinstance(mr.upstream_mr, rmm.mr.PoolMemoryResource)
+
+
 @pytest.mark.serial
 @pytest.mark.parametrize(
     "env_value",
@@ -1621,7 +1695,9 @@ def test_cudf_pandas_debugging_failed(monkeypatch):
 
 
 def test_excelwriter_pathlike(tmpdir):
-    assert isinstance(pd.ExcelWriter(tmpdir.join("foo.xlsx")), os.PathLike)
+    with pd.ExcelWriter(tmpdir.join("foo.xlsx")) as writer:
+        pd.DataFrame().to_excel(writer)
+        assert isinstance(writer, os.PathLike)
 
 
 def test_is_proxy_object():
@@ -1831,6 +1907,23 @@ def test_fallback_raises_error(monkeypatch):
         monkeycontext.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "True")
         with pytest.raises(FallbackError):
             pd.Series(range(2)).astype(object)
+
+
+def test_unavailable_function_reports_argument_conversion_error(monkeypatch):
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    buffer = BytesIO(pickle.dumps([1, 2]))
+    with pytest.raises(FallbackError) as exc_info:
+        xpd.read_pickle(buffer)
+    assert exc_info.type is FallbackError
+
+
+def test_early_fallback_result_blocks_repeated_mixed_type_transfers():
+    series = as_proxy_object(pd.Series([1, "a"], dtype=object))
+    result = series.infer_objects()
+    with pytest.raises(MixedTypeError):
+        _ = result._fsproxy_fast
+    with pytest.raises(MixedTypeError, match="transfer is blocked"):
+        _ = result._fsproxy_fast
 
 
 def mock_mean_memory_error(self, *args, **kwargs):

@@ -306,7 +306,7 @@ def test_date_range_interpolates_relative_nanoseconds(start, end):
     assert_eq(cudf.date_range(**kwargs), pd.date_range(**kwargs))
 
 
-@pytest.mark.parametrize("freq", ["h", "W-WED"])
+@pytest.mark.parametrize("freq", ["h", "W-WED", "D", None])
 @pytest.mark.parametrize(
     "start_tz,end_tz,tz",
     [
@@ -323,6 +323,8 @@ def test_date_range_endpoint_timezone_agreement(freq, start_tz, end_tz, tz):
     start = pd.Timestamp("2025-10-24", tz=start_tz)
     end = pd.Timestamp("2025-11-06", tz=end_tz)
     kwargs = {"start": start, "end": end, "freq": freq, "tz": tz}
+    if freq is None:
+        kwargs["periods"] = 5
     try:
         expected = pd.date_range(**kwargs)
     except (TypeError, AssertionError) as error:
@@ -355,3 +357,42 @@ def test_date_range_interpolates_wide_spans(
         for i in range(periods)
     ]
     np.testing.assert_array_equal(actual.to_pandas().asi8, expected)
+
+
+@pytest.mark.parametrize("bound", ["start", "end"])
+def test_date_range_daily_infers_endpoint_zone(bound):
+    endpoint = pd.Timestamp(
+        "2024-03-09" if bound == "start" else "2024-03-12", tz="US/Pacific"
+    )
+    kwargs = {bound: endpoint, "periods": 4, "freq": "D"}
+    expected = pd.date_range(**kwargs)
+    actual = cudf.date_range(**kwargs)
+    assert actual.to_arrow().equals(pa.Array.from_pandas(expected))
+    assert actual.freq == expected.freq
+
+
+@pytest.mark.parametrize("periods", [0, 1, 2, 4])
+@pytest.mark.parametrize("start,end", [(-(10**18), 1), (1, -(10**18))])
+def test_date_range_interpolation_keeps_exact_endpoint(start, end, periods):
+    result = cudf.date_range(
+        np.datetime64(start, "ns"), np.datetime64(end, "ns"), periods=periods
+    )
+    ticks = result.to_pandas().asi8
+    assert len(ticks) == periods
+    if periods:
+        assert ticks[0] == start
+    if periods > 1:
+        assert ticks[-1] == end
+
+
+def test_date_range_interpolates_elapsed_time_across_dst():
+    kwargs = {
+        "start": pd.Timestamp("2024-03-09", tz="US/Pacific"),
+        "end": pd.Timestamp("2024-03-12", tz="US/Pacific"),
+        "periods": 4,
+    }
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.date_range(**kwargs)
+    assert actual.to_arrow().equals(
+        pa.Array.from_pandas(pd.date_range(**kwargs))
+    )

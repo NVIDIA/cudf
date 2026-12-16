@@ -668,7 +668,7 @@ class Index(SingleColumnFrame):
         self,
         label: Hashable,
         side: Literal["left", "right"],
-    ) -> int | np.intp:
+    ) -> int | np.integer:
         """
         Calculate slice bound that corresponds to given label.
         Returns leftmost (one-past-the-rightmost if ``side=='right'``) position
@@ -681,7 +681,7 @@ class Index(SingleColumnFrame):
 
         Returns
         -------
-        int
+        int or numpy integer
             Index of label.
         """
         if side not in {"left", "right"}:
@@ -3300,7 +3300,7 @@ class RangeIndex(Index):
     @_performance_tracking
     def searchsorted(
         self,
-        value: int | float,
+        value,
         side: Literal["left", "right"] = "left",
         ascending: bool = True,
         na_position: Literal["first", "last"] = "last",
@@ -3312,19 +3312,37 @@ class RangeIndex(Index):
             raise ValueError("side must be 'left' or 'right'")
         flip = self.step < 0
         ri = self._range[::-1] if flip else self._range
+        if is_integer(value) or (
+            isinstance(value, (np.ndarray, cupy.ndarray))
+            and value.dtype.kind in "iu"
+        ):
+            # Preserve the probe dtype for pandas' unsigned wraparound.
+            if isinstance(value, np.integer):
+                value = np.asarray([value])
+            elif isinstance(value, np.ndarray):
+                value = cupy.asarray(value)
+            shift = int((side == "left") != flip)
+            offset = (value - ri.start - shift) // ri.step + 1
+            if flip:
+                offset = len(ri) - offset
+            if isinstance(offset, cupy.ndarray) and offset.ndim:
+                return offset.clip(0, len(ri)).astype(cupy.intp, copy=False)
+            if not isinstance(offset, int):
+                offset = offset.item()
+            return self._searchsorted_scalar(max(min(len(ri), offset), 0))
+
+        if not is_scalar(value):
+            return super().searchsorted(
+                value, side=side, ascending=ascending, na_position=na_position
+            )
+        # pandas uses the requested order for non-integers, even when the
+        # step of a singleton range points in the other direction.
+        search = bisect_left if (side == "left") == ascending else bisect_right
         if isinstance(value, (float, np.floating)):
-            # pandas uses the requested order for floats, even when the
-            # step of a singleton range points in the other direction.
-            flip = not ascending
             if not np.isfinite(value):
                 offset = 0 if value == -np.inf else len(ri)
             else:
                 # Search in the common float dtype without materializing the range.
-                search = (
-                    bisect_left
-                    if (side == "left") == ascending
-                    else bisect_right
-                )
                 common = (
                     np.longdouble
                     if isinstance(value, np.longdouble)
@@ -3332,10 +3350,10 @@ class RangeIndex(Index):
                 )
                 offset = search(ri, common(value), key=common)
         else:
-            shift = int((side == "left") != flip)
-            offset = (operator.index(value) - ri.start - shift) // ri.step + 1
-            offset = max(min(len(ri), offset), 0)
-        return self._searchsorted_scalar(len(ri) - offset if flip else offset)
+            offset = search(ri, value)
+        return self._searchsorted_scalar(
+            offset if ascending else len(ri) - offset
+        )
 
     @_performance_tracking
     def _factorize(

@@ -31,6 +31,7 @@ from cudf.core.column import (
     ColumnBase,
     access_columns,
     as_column,
+    column_empty,
     deserialize_columns,
     serialize_columns,
 )
@@ -1444,9 +1445,9 @@ class Frame(BinaryOperand, Scannable, Serializable):
 
     @staticmethod
     def _searchsorted_scalar(position: int) -> int | np.intp:
-        if PANDAS_GE_31 and not pd.get_option("future.python_scalars"):
-            return np.intp(position)
-        return int(position)
+        if PANDAS_GE_31 and pd.get_option("future.python_scalars"):
+            return int(position)
+        return np.intp(position)
 
     @_performance_tracking
     def searchsorted(
@@ -1523,11 +1524,17 @@ class Frame(BinaryOperand, Scannable, Serializable):
         elif sorter is not None:
             raise NotImplementedError("sorter is currently not supported.")
 
-        scalar_flag = None
-        if is_scalar(values):
-            scalar_flag = True
-
-        if not isinstance(values, Frame):
+        scalar_flag = is_scalar(values)
+        if (
+            scalar_flag
+            and self.ndim == 1
+            and self._columns[0].dtype.kind == "m"
+            and not isinstance(values, np.datetime64)
+            and pd.isna(values)
+        ):
+            # A missing scalar searches for NaT even when its dtype is float.
+            values = [column_empty(1, dtype=self._columns[0].dtype)]
+        elif not isinstance(values, Frame):
             values = [as_column(values)]
         else:
             values = [*values._columns]

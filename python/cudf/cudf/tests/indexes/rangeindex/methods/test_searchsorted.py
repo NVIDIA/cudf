@@ -73,3 +73,21 @@ def test_rangeindex_float_precision(args, key, side):
         assert actual.get_slice_bound(key, side) == expected.get_slice_bound(
             key, side
         )
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("value", [np.int64(2), np.uint64(0), np.bool_(True)])
+def test_rangeindex_numpy_scalar_search(value, side):
+    expected = pd.RangeIndex(1, 5).searchsorted(value, side=side)
+    actual = cudf.RangeIndex(1, 5).searchsorted(value, side=side)
+    assert actual == expected
+    assert type(actual) is type(expected)
+
+
+@pytest.mark.parametrize(
+    "value", [np.array([2]), np.array([0, 1, 3, 5], dtype="uint64")]
+)
+def test_rangeindex_numpy_array_search(value):
+    expected = pd.RangeIndex(1, 5).searchsorted(value)
+    actual = cudf.RangeIndex(1, 5).searchsorted(value)
+    np.testing.assert_array_equal(actual.get(), expected, strict=True)

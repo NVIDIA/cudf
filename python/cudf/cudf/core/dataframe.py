@@ -4093,6 +4093,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             )
 
         if len(self) == 0:
+            # Reject a duplicate before adopting the inserted values' index.
+            if name in self._data:
+                raise ValueError(f"Cannot insert '{name}', already exists")
             if isinstance(value, (pd.Series, Series)):
                 if not ignore_index:
                     self.index = Index(value.index)
@@ -4495,9 +4498,6 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 except OverflowError:
                     pass
 
-        if out_index is not None:
-            result.index = out_index
-
         if columns:
             if result._data.multiindex:
                 new_ca = result._data.rename_levels(
@@ -4506,14 +4506,41 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 new_ca._level_dtypes = None
                 result._data = new_ca
             else:
-                # Use the row axis of a zero-column frame to rename just
-                # the host labels. Assign the normalized labels as lookup
-                # keys too, including any missing values.
-                result.columns = (
+                # Keep the mapper outputs as well as pandas' normalized
+                # labels, without calling user code twice.
+                mapped = []
+
+                def rename_label(label):
+                    new = (
+                        columns(label)
+                        if callable(columns)
+                        else columns.get(label, label)
+                    )
+                    mapped.append(new)
+                    return new
+
+                labels = (
                     pd.DataFrame(index=self._data.to_pandas_index)
-                    .rename(index=columns, level=level)
+                    .rename(index=rename_label, level=level)
                     .index
                 )
+                # A fractional label can force wide integers through float64,
+                # rounding distinct keys to the same value.
+                if labels.dtype.kind == "f" and any(
+                    is_integer(raw) and int(raw) != float(normalized)
+                    for raw, normalized in zip(mapped, labels, strict=True)
+                ):
+                    labels = pd.Index(
+                        mapped,
+                        dtype=object,
+                        name=labels.name,
+                        tupleize_cols=False,
+                    )
+                result.columns = labels
+
+        # A rejected column rename must leave both axes intact.
+        if out_index is not None:
+            result.index = out_index
 
         return result
 

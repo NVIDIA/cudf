@@ -95,7 +95,8 @@ def test_dataframe_rename_duplicate_column():
     with pytest.raises(
         ValueError, match="Duplicate column names are not allowed"
     ):
-        gdf.rename(columns={"a": "b"}, inplace=True)
+        gdf.rename(index={0: 5}, columns={"a": "b"}, inplace=True)
+    assert_eq(gdf, pd.DataFrame({"a": [1, 2, 3], "b": [3, 4, 5]}))
 
 
 @pytest.mark.parametrize("level", ["x", 0])
@@ -230,3 +231,36 @@ def test_rename_missing_nullable_column_to_string():
     expected = source.rename(columns=mapper)
     actual = cudf.from_pandas(source).rename(columns=mapper)
     pd.testing.assert_index_equal(expected.columns, actual.columns, exact=True)
+
+
+def test_rename_nan_column_selection_and_mutation():
+    expected = pd.DataFrame({np.nan: [1], 2.0: [2]})
+    actual = cudf.from_pandas(expected).rename(columns={2.0: 3.0})
+    expected = expected.rename(columns={2.0: 3.0})
+    assert_eq(actual.loc[:, [float("nan")]], expected.loc[:, [np.nan]])
+    for frame in (actual, expected):
+        frame[float("nan")] = [9]
+        with pytest.raises(ValueError, match="already exists"):
+            frame.insert(1, float("nan"), [5])
+        frame.insert(1, 4.0, [7])
+    assert_eq(actual, expected)
+    del actual[float("nan")]
+    del expected[float("nan")]
+    assert_eq(actual, expected)
+
+
+def test_rename_empty_duplicate_nan_insert_preserves_index():
+    frame = cudf.DataFrame({np.nan: [], 2.0: []}).rename(columns={2.0: 3.0})
+    with pytest.raises(ValueError, match="already exists"):
+        frame.insert(0, float("nan"), [1])
+    assert frame.shape == (0, 2)
+
+
+@pytest.mark.parametrize("wide", [2**53 + 1, np.uint64(2**64 - 1)])
+def test_rename_column_preserves_wide_integer_keys(wide):
+    frame = cudf.DataFrame({"a": [1], "b": [2], "c": [3]})
+    mapped = {"a": 0.5, "b": wide, "c": 2**53}
+    result = frame.rename(columns=mapped)
+    assert result[wide].iloc[0] == 2
+    assert result[2**53].iloc[0] == 3
+    assert int(result.columns[1]) == int(wide)

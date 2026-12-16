@@ -2930,6 +2930,10 @@ def test_concat_with_axis():
     [
         [pd.RangeIndex(0, 10), pd.RangeIndex(10, 20)],
         [pd.RangeIndex(3, name="x"), pd.Index([3], name="x")],
+        [
+            pd.RangeIndex(0, 4, 2, name="x"),
+            pd.Index([3], dtype="int32", name="x"),
+        ],
         [pd.Index([3], name="x"), pd.RangeIndex(3, name="x")],
         [pd.RangeIndex(10, 20), pd.RangeIndex(22, 40), pd.RangeIndex(50, 60)],
         [pd.RangeIndex(10, 20, 2), pd.RangeIndex(20, 40, 2)],
@@ -2944,6 +2948,20 @@ def test_range_index_concat(objs):
     for obj in objs[1:]:
         expected = expected.append(obj)
     assert_eq(expected, actual)
+
+
+def test_concat_range_different_widths():
+    with cudf.option_context("default_integer_bitwidth", 32):
+        indexes = [cudf.RangeIndex(2), cudf.RangeIndex(2**34, 2**34 + 2)]
+        expected = cudf.Index([0, 1, 2**34, 2**34 + 1], dtype="int64")
+        assert_eq(expected, cudf.concat(indexes))
+
+
+def test_concat_range_and_multiindex():
+    indexes = [cudf.RangeIndex(2), cudf.MultiIndex.from_tuples([(4, 5)])]
+    for objs in (indexes, indexes[::-1]):
+        with pytest.raises(TypeError, match="MultiIndex"):
+            cudf.concat(objs)
 
 
 @pytest.mark.parametrize(

@@ -138,15 +138,7 @@ def _plc_write_parquet(
             columns = itertools.chain(table.index._columns, table._columns)
             plc_table = plc.Table([col.plc_column for col in columns])
             tbl_meta = plc.io.types.TableInputMetadata(plc_table)
-            for level, idx_name in enumerate(table.index.names):
-                idx_name_str = ioutils._index_level_name(
-                    idx_name, level, table._column_names
-                )
-                if not isinstance(idx_name_str, str):
-                    raise ValueError(
-                        f"Index name must be a string, got {type(idx_name_str)}"
-                    )
-                tbl_meta.column_metadata[level].set_name(idx_name_str)
+            _set_index_metadata(table, tbl_meta)
             num_index_cols_meta = table.index.nlevels
         else:
             plc_table = plc.Table([col.plc_column for col in table._columns])
@@ -1443,15 +1435,11 @@ def _read_parquet(
         if skip_rows is None:
             skip_rows = 0
         empty_columns = columns is not None and len(columns) == 0
+        # Predicate pushdown can discard rows within a row group.
+        allow_range_index = filters is None and (
+            not empty_columns or PYARROW_GE_26
+        )
         if get_option("io.parquet.low_memory"):
-            # If filters are used, we can't rely on a RangeIndex
-            # (row count may be reduced)
-            allow_range_index = (
-                filters is None
-                and columns is not None
-                and (len(columns) != 0 or PYARROW_GE_26)
-            )
-
             options = (
                 plc.io.parquet.ParquetReaderOptions.builder(
                     plc.io.SourceInfo(filepaths_or_buffers)
@@ -1528,12 +1516,6 @@ def _read_parquet(
                 )
             return df
         else:
-            allow_range_index = True
-            if (
-                columns is not None and len(columns) == 0 and not PYARROW_GE_26
-            ) or filters:
-                allow_range_index = False
-
             options = (
                 plc.io.parquet.ParquetReaderOptions.builder(
                     plc.io.SourceInfo(filepaths_or_buffers)
@@ -1958,19 +1940,23 @@ class ParquetWriter:
 
     def write_table(self, table, partitions_info=None) -> None:
         """Writes a single table to the file"""
-        if not self.initialized:
-            self._initialize_chunked_state(
-                table,
-                num_partitions=len(partitions_info) if partitions_info else 1,
+        columns = table._columns
+        if self.index is True or (
+            self.index is None
+            and (
+                table.index.name is not None
+                or isinstance(table.index, MultiIndex)
             )
-        if self.index is not False and (
-            table.index.name is not None or isinstance(table.index, MultiIndex)
         ):
-            columns = itertools.chain(table.index._columns, table._columns)
+            columns = table.index._columns + columns
+        with access_columns(*columns, mode="read", scope="internal"):
             plc_table = plc.Table([col.plc_column for col in columns])
-        else:
-            plc_table = plc.Table([col.plc_column for col in table._columns])
-        self.writer.write(plc_table, partitions_info)
+            if not self.initialized:
+                num_partitions = len(partitions_info) if partitions_info else 1
+                self._initialize_chunked_state(
+                    table, plc_table, num_partitions
+                )
+            self.writer.write(plc_table, partitions_info)
 
     def close(self, metadata_file_path=None) -> np.ndarray | None:
         if not self.initialized:
@@ -1993,43 +1979,17 @@ class ParquetWriter:
         self.close()
 
     def _initialize_chunked_state(
-        self, table, num_partitions: int = 1
+        self, table, plc_table: plc.Table, num_partitions: int = 1
     ) -> None:
         """Prepares all the values required to build the
         chunked_parquet_writer_options and creates a writer
         """
 
-        # Set the table_metadata
-        num_index_cols_meta = 0
-        plc_table = plc.Table([col.plc_column for col in table._columns])
+        # Describe the columns actually written, including named ranges.
+        num_index_cols_meta = plc_table.num_columns() - table._num_columns
         self.tbl_meta = plc.io.types.TableInputMetadata(plc_table)
-        if self.index is not False:
-            if isinstance(table.index, MultiIndex):
-                plc_table = plc.Table(
-                    [
-                        col.plc_column
-                        for col in itertools.chain(
-                            table.index._columns, table._columns
-                        )
-                    ]
-                )
-                self.tbl_meta = plc.io.types.TableInputMetadata(plc_table)
-                for level, idx_name in enumerate(table.index.names):
-                    self.tbl_meta.column_metadata[level].set_name(idx_name)
-                num_index_cols_meta = len(table.index.names)
-            else:
-                if table.index.name is not None:
-                    plc_table = plc.Table(
-                        [
-                            col.plc_column
-                            for col in itertools.chain(
-                                table.index._columns, table._columns
-                            )
-                        ]
-                    )
-                    self.tbl_meta = plc.io.types.TableInputMetadata(plc_table)
-                    self.tbl_meta.column_metadata[0].set_name(table.index.name)
-                    num_index_cols_meta = 1
+        if num_index_cols_meta:
+            _set_index_metadata(table, self.tbl_meta)
 
         for i, name in enumerate(table._column_names, num_index_cols_meta):
             self.tbl_meta.column_metadata[i].set_name(name)
@@ -2038,7 +1998,7 @@ class ParquetWriter:
                 self.tbl_meta.column_metadata[i],
             )
 
-        index = False if isinstance(table.index, RangeIndex) else self.index
+        index = num_index_cols_meta > 0
         user_data = [
             {"pandas": ioutils.generate_pandas_metadata(table, index)}
         ] * num_partitions
@@ -2499,6 +2459,19 @@ def _hive_dirname(name, val):
     return f"{name}={val}"
 
 
+def _set_index_metadata(
+    table: DataFrame, tbl_meta: plc.io.types.TableInputMetadata
+) -> None:
+    column_names = list(table._column_names)
+    for level, idx_name in enumerate(table.index.names):
+        idx_name_str = ioutils._index_level_name(idx_name, level, column_names)
+        if not isinstance(idx_name_str, str):
+            raise ValueError(
+                f"Index name must be a string, got {type(idx_name_str)}"
+            )
+        tbl_meta.column_metadata[level].set_name(idx_name_str)
+
+
 def _set_col_metadata(
     dtype: DtypeObj,
     col_meta: plc.io.types.ColumnInMetadata,
@@ -2664,7 +2637,8 @@ def _process_metadata(
     column_index_type = None
     index_col_names = None
     meta = None
-    for single_file in per_file_user_data:
+    named_ranges = {}
+    for i, single_file in enumerate(per_file_user_data):
         if b"pandas" not in single_file:
             continue
         json_str = single_file[b"pandas"].decode("utf-8")
@@ -2673,6 +2647,16 @@ def _process_metadata(
             meta
         )
         is_range_index &= file_is_range_index
+        if (
+            row_groups is not None
+            and use_pandas_metadata
+            and file_is_range_index
+            and index_col[0]["name"] is not None
+        ):
+            info = index_col[0]
+            named_ranges[i] = RangeIndex(
+                info["start"], info["stop"], info["step"], name=info["name"]
+            )
 
         if (
             not file_is_range_index
@@ -2746,15 +2730,14 @@ def _process_metadata(
                         row_groups_i.append((start, stop))
                         start = stop
 
-                    # Index the selected row groups by their row
-                    # positions in the file
+                    # Named ranges carry labels. Unnamed ranges use file
+                    # positions, including for partitioned datasets.
+                    labels = named_ranges.get(i)
+                    if labels is None or len(labels) != file_meta.num_rows:
+                        labels = RangeIndex(file_meta.num_rows)
                     for rg in row_groups[i]:
-                        filtered_idx.append(
-                            RangeIndex(
-                                start=row_groups_i[rg][0],
-                                stop=row_groups_i[rg][1],
-                            )
-                        )
+                        start, stop = row_groups_i[rg]
+                        filtered_idx.append(labels[start:stop])
 
                 if len(filtered_idx) > 0:
                     idx = concat(filtered_idx)

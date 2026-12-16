@@ -587,6 +587,18 @@ def test_parquet_read_row_groups(tmp_path, pdf, row_group_size):
     assert_eq(pdf.reset_index(drop=True), gdf.reset_index(drop=True))
 
 
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("step", [2, -2])
+def test_parquet_row_groups_inferred_range(tmp_path, low_memory, step):
+    rows = np.arange(20_000)
+    table = cudf.DataFrame({"k": 100 + step * rows, "x": rows}).set_index("k")
+    path = tmp_path / "range.parquet"
+    table.to_parquet(path, row_group_size_rows=10_000)
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(path, row_groups=[1])
+    assert_eq(table.iloc[10_000:], result)
+
+
 @pytest.mark.parametrize("row_group_size", [1, 5])
 def test_parquet_read_row_groups_non_contiguous(tmp_path, pdf, row_group_size):
     fname = tmp_path / "row_group.parquet"
@@ -2137,6 +2149,22 @@ def test_parquet_writer_gpu_chunked_context(tmp_path, simple_pdf, simple_gdf):
     got = pd.read_parquet(gdf_fname)
     expect = pd.concat([simple_pdf, simple_pdf])
     assert_eq(got, expect)
+
+
+@pytest.mark.parametrize("index", [None, True, False])
+@pytest.mark.parametrize("named", [True, False])
+def test_parquet_writer_chunked_range_index(index, named):
+    table = cudf.DataFrame({"x": [1, 2, 3]})
+    if named:
+        table["k"] = [100, 102, 104]
+        table = table.set_index("k")
+    buffer = BytesIO()
+    with ParquetWriter(buffer, index=index) as writer:
+        writer.write_table(table)
+        writer.write_table(table)
+    ignore_index = index is False or (index is None and not named)
+    expected = cudf.concat([table, table], ignore_index=ignore_index)
+    assert_eq(expected, cudf.read_parquet(buffer))
 
 
 def test_parquet_write_bytes_io(simple_gdf):

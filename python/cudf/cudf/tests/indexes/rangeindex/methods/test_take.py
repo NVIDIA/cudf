@@ -10,15 +10,18 @@ import cudf
 from cudf.testing import assert_eq
 
 
-def test_rangeindex_take_default_user_option(default_integer_bitwidth):
-    # Test that RangeIndex is materialized into 32 bit index under user
-    # configuration for take operation.
-    idx = cudf.RangeIndex(0, 100)
-    actual = idx.take([0, 3, 7, 62])
-    expected = cudf.Index(
-        [0, 3, 7, 62], dtype=f"int{default_integer_bitwidth}"
+@pytest.mark.parametrize("indices", [[1], [1, 3], [0, 3, 7, 62]])
+@pytest.mark.parametrize("bits", [32, 64])
+def test_rangeindex_take_default_user_option(indices, bits):
+    with cudf.option_context("default_integer_bitwidth", bits):
+        actual = cudf.RangeIndex(100, name="k").take(indices)
+    dtype = np.dtype(f"int{bits}")
+    assert actual.dtype == actual[:].dtype == dtype
+    assert type(actual).deserialize(*actual.serialize()).dtype == dtype
+    assert_eq(
+        cudf.Series(indices, dtype=dtype, name="k"),
+        actual.to_frame(index=False)["k"],
     )
-    assert_eq(expected, actual)
 
 
 @pytest.mark.parametrize("bounds", [(1, 5, 1), (10, -2, -3)])

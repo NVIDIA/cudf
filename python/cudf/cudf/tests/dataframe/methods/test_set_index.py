@@ -241,6 +241,21 @@ def test_set_index_preserves_large_labels(key):
         assert_eq(frame.set_index(key).reset_index(), result.reset_index())
 
 
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        (2**63, 2**63 + 1),
+        (-(2**63), -(2**63) - 2, -1),
+        (-(2**63), 2**63, 2**64 - 1),
+    ],
+)
+def test_set_index_range_overflow(bounds):
+    index = cudf.RangeIndex(*bounds)
+    frame = cudf.DataFrame({"a": range(len(index))})
+    with pytest.raises(OverflowError):
+        frame.set_index(index)
+
+
 def test_set_index_range_notnull():
     df = cudf.DataFrame({"key": [1, 3, 5], "v": [4, 5, 6]}).set_index("key")
     assert_eq(df[df.index.notnull()], df)

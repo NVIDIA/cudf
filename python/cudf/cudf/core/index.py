@@ -9,7 +9,7 @@ import operator
 import warnings
 from bisect import bisect_left, bisect_right
 from collections import Counter
-from collections.abc import Hashable, MutableMapping
+from collections.abc import Hashable, Iterator, MutableMapping
 from contextlib import contextmanager
 from functools import cache, cached_property, wraps
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
@@ -34,6 +34,7 @@ from cudf.api.types import (
 )
 from cudf.core._internals import copying, sorting
 from cudf.core.accessors import StringMethods
+from cudf.core.buffer import SpillableBuffer
 from cudf.core.column import (
     CategoricalColumn,
     ColumnBase,
@@ -217,20 +218,26 @@ def _index_from_data(data: MutableMapping, name: Any = no_default):
 
 
 @contextmanager
-def _integer_view(column: ColumnBase) -> Generator[cupy.ndarray]:
-    """Read integer data without exporting the buffer or casting nulls to float."""
+def _range_index_view(column: ColumnBase) -> Generator[cupy.ndarray]:
+    """Read numeric data without exporting the buffer or casting nulls to float."""
     dtype = getattr(column.dtype, "numpy_dtype", column.dtype)
     with column.access(mode="read", scope="internal"):
         data = column.data
         assert data is not None
         memory = cupy.cuda.UnownedMemory(data.ptr, data.size, data)
-        yield cupy.ndarray(
+        view = cupy.ndarray(
             len(column),
             dtype=dtype,
             memptr=cupy.cuda.MemoryPointer(
                 memory, column.offset * dtype.itemsize
             ),
         )
+        try:
+            yield view
+        finally:
+            # Spilling may free the allocation on a different stream.
+            if isinstance(data, SpillableBuffer):
+                cupy.cuda.get_current_stream().synchronize()
 
 
 @cupy.fuse()
@@ -239,12 +246,27 @@ def _has_constant_step(left, middle, right):
 
 
 @cupy.fuse()
-def _range_positions(target, first, last, step, origin, stride):
+def _range_positions(target, first, last, step, origin, stride, bits):
+    if target.dtype.kind == "f":
+        # Check the signed bounds before casting, then subtract in integer
+        # arithmetic so a large start cannot round away a small difference.
+        integral = (
+            (target >= -(2.0**63))
+            & (target < 2.0**63)
+            & (target == cupy.trunc(target))
+        )
+        if target.dtype == cupy.float32:
+            # Float32 comparisons may flush subnormals to zero. Accept only
+            # a true signed zero when matching the zero label.
+            integral = integral & ((target != 0) | ((bits & 0x7FFFFFFF) == 0))
+        target = cupy.where(integral, target, 0).astype(cupy.int64)
+    else:
+        integral = True
     # Unsigned offsets span the full int64 domain without rounding.
     offsets = target.astype(cupy.uint64) - first.astype(cupy.uint64)
     valid = (target >= first) & (target <= last) & (offsets % step == 0)
     positions = origin + stride * (offsets // step).astype(cupy.int64)
-    return cupy.where(valid, positions, -1)
+    return cupy.where(valid & integral, positions, -1)
 
 
 def _accept_legacy_range_indexer_args(func):
@@ -253,10 +275,10 @@ def _accept_legacy_range_indexer_args(func):
         # RangeIndex used to accept limit before method. Disambiguate
         # positional arguments before Python binds the keyword arguments.
         if args and (args[0] is None or is_integer(args[0])):
-            if len(args) > 1 and isinstance(args[1], str):
+            if len(args) > 1 and (args[1] is None or isinstance(args[1], str)):
                 args = (args[1], args[0], *args[2:])
-            elif len(args) == 1 and "method" in kwargs:
-                args = (kwargs.pop("method"), args[0])
+            elif len(args) == 1 and "limit" not in kwargs:
+                args = (kwargs.pop("method", None), args[0])
         return func(self, target, *args, **kwargs)
 
     return wrapper
@@ -265,14 +287,9 @@ def _accept_legacy_range_indexer_args(func):
 def _normalize_range_index_target(target):
     # Preserve integer labels before as_column can narrow them to int32
     # or convert them to float64 when a missing value is present.
-    if (
-        isinstance(target, (list, tuple))
-        and (
-            cudf.get_option("default_integer_bitwidth") == 32
-            or cudf.get_option("mode.pandas_compatible")
-        )
-        and infer_dtype(target) == "integer"
-    ):
+    if isinstance(target, Iterator):
+        target = list(target)
+    if isinstance(target, (list, tuple)) and infer_dtype(target) == "integer":
         return pa.array(target, from_pandas=True)
     return target
 
@@ -1808,10 +1825,19 @@ class Index(SingleColumnFrame):
     @classmethod
     @_performance_tracking
     def _concat(cls, objs):
+        result = None
         if all(isinstance(obj, RangeIndex) for obj in objs):
             result = _concat_range_index(objs)
-        else:
-            data = concat_columns([o._column for o in objs])
+        if result is None:
+            columns = [o._column for o in objs]
+            # Inferred ranges can be wider than the other integer keys.
+            if any(isinstance(o, RangeIndex) for o in objs) and all(
+                isinstance(col.dtype, np.dtype) and col.dtype.kind == "i"
+                for col in columns
+            ):
+                common = find_common_type([col.dtype for col in columns])
+                columns = [col.astype(common) for col in columns]
+            data = concat_columns(columns)
             if cls is IntervalIndex:
                 data = ColumnBase.create(
                     data.plc_column, objs[0]._column.dtype
@@ -2546,6 +2572,7 @@ class RangeIndex(Index):
     """
 
     _range: range
+    _materialized_dtype: np.dtype | None = None
 
     @_performance_tracking
     def __init__(
@@ -2568,6 +2595,8 @@ class RangeIndex(Index):
             self._range = start
         elif isinstance(start, (pd.RangeIndex, RangeIndex)):
             self._range = range(start.start, start.stop, start.step)
+            if isinstance(start, RangeIndex):
+                self._materialized_dtype = start._materialized_dtype
             if name is None:
                 self._name = start.name
         else:
@@ -2715,7 +2744,7 @@ class RangeIndex(Index):
 
         name = self.name if name is None else name
 
-        return RangeIndex(self._range, name=name)
+        return RangeIndex(self, name=name)
 
     @_performance_tracking
     def astype(self, dtype: Dtype, copy: bool = True) -> Self:
@@ -2766,7 +2795,9 @@ class RangeIndex(Index):
         if index is Ellipsis:
             index = slice(None)
         if isinstance(index, slice):
-            return type(self)(self._range[index], name=self.name)
+            result = type(self)(self._range[index], name=self.name)
+            result._materialized_dtype = self._materialized_dtype
+            return result
         elif is_integer(index):
             new_key = int(index)
             try:
@@ -2837,10 +2868,9 @@ class RangeIndex(Index):
         start = h["start"]
         stop = h["stop"]
         step = h.get("step", 1)
-        dtype = np.dtype(header["dtype"])
-        return RangeIndex(
-            start=start, stop=stop, step=step, dtype=dtype, name=name
-        )
+        result = cls(start=start, stop=stop, step=step, name=name)
+        result._materialized_dtype = np.dtype(header["dtype"])
+        return result
 
     @property
     @_performance_tracking
@@ -2852,6 +2882,8 @@ class RangeIndex(Index):
         via `default_integer_bitwidth` as 32 bit in `cudf.options` when all
         labels fit in 32 bits.
         """
+        if self._materialized_dtype is not None:
+            return self._materialized_dtype
         dtype = _maybe_convert_to_default_type(np.dtype(np.int64))
         if dtype == np.dtype(np.int32) and self._range:
             limits = np.iinfo(np.int32)
@@ -3015,48 +3047,44 @@ class RangeIndex(Index):
                 target=target, limit=limit, method=method, tolerance=tolerance
             )
 
-        if not len(self) or not len(target_col):
+        if (
+            not len(self)
+            or not len(target_col)
+            or target_col.dtype.kind == "b"
+        ):
             return cupy.full(len(target_col), -1, dtype=np.int64)
 
         ascending = self.step > 0
         bounds = self._range if ascending else self._range[::-1]
         start, stop, step = bounds.start, bounds.stop, bounds.step
-        if target_col.dtype.kind in "iu":
-            with _integer_view(target_col) as values:
-                # Clip to representable labels before converting Python ints.
-                limits = np.iinfo(values.dtype)
-                skipped = max(0, (limits.min - start + step - 1) // step)
-                first = start + skipped * step
-                last = min(stop - 1, limits.max)
-                if first > last:
-                    return cupy.full(len(values), -1, dtype=np.int64)
-                if first + step > last:
-                    # A singleton's step may not fit in uint64.
-                    last, step = first, 1
-                locs = _range_positions(
-                    values,
-                    values.dtype.type(first),
-                    values.dtype.type(last),
-                    np.uint64(step),
-                    np.int64(
-                        skipped if ascending else len(self) - 1 - skipped
-                    ),
-                    np.int64(1 if ascending else -1),
-                )
-            if target_col.has_nulls():
-                locs[target_col.isnull().values] = -1
-            return locs
-
-        target_array = target_col.values
-        locs = target_array - start
-        valid = (locs % step == 0) & (locs >= 0) & (target_array < stop)
-        locs[~valid] = -1
-        locs[valid] = locs[valid] / step
-
-        if step != self.step:
-            # Reversed
-            locs[valid] = len(self) - 1 - locs[valid]
-        return locs.astype(np.int64)
+        with _range_index_view(target_col) as values:
+            # Clip to representable labels before converting Python ints.
+            dtype = (
+                np.dtype("int64") if values.dtype.kind == "f" else values.dtype
+            )
+            limits = np.iinfo(dtype)
+            skipped = max(0, (limits.min - start + step - 1) // step)
+            first = start + skipped * step
+            last = min(stop - 1, limits.max)
+            if first > last:
+                return cupy.full(len(values), -1, dtype=np.int64)
+            if first + step > last:
+                # A singleton's step may not fit in uint64.
+                last, step = first, 1
+            locs = _range_positions(
+                values,
+                dtype.type(first),
+                dtype.type(last),
+                np.uint64(step),
+                np.int64(skipped if ascending else len(self) - 1 - skipped),
+                np.int64(1 if ascending else -1),
+                values.view(cupy.uint32)
+                if values.dtype == cupy.float32
+                else None,
+            )
+        if target_col.has_nulls():
+            locs[target_col.isnull().values] = -1
+        return locs
 
     @copy_docstring(Index.take)
     def take(
@@ -3067,10 +3095,15 @@ class RangeIndex(Index):
         )
         if len(result) == 1 and not result._column.has_nulls():
             start = int(result[0])
-            return type(self)(
+            taken = type(self)(
                 start, start + self.step, self.step, name=self.name
             )
-        return cast("Self", self._try_reconstruct_range_index(result))
+        else:
+            taken = cast("Self", self._try_reconstruct_range_index(result))
+        if isinstance(taken, RangeIndex):
+            # A later change to the default width must not recast the gather.
+            taken._materialized_dtype = result.dtype
+        return taken
 
     @_performance_tracking
     def get_loc(self, key) -> int:
@@ -3136,21 +3169,24 @@ class RangeIndex(Index):
                     and (end_s - step_o <= end_o)
                 ):
                     result = type(self)(start_r, end_r + step_o, step_o)
-            # Checking to determine when the steps are even but one of
-            # the inputs spans across is near half or less then half
-            # the other input. This case needs manipulation to step
-            # size.
+            # Interleaved ranges must differ by exactly half a step.
             elif (
                 step_o == step_s
-                and (step_s % 2 == 0)
-                and (abs(start_s - start_o) <= step_s / 2)
-                and (abs(end_s - end_o) <= step_s / 2)
+                and 2 * abs(start_s - start_o) == step_s
+                and 2 * abs(end_s - end_o) == step_s
             ):
-                result = type(self)(start_r, end_r + step_s / 2, step_s / 2)
+                half_step = step_s // 2
+                result = type(self)(start_r, end_r + half_step, half_step)
             if result is not None:
-                if sort in {None, True} and not result.is_monotonic_increasing:
-                    return result.sort_values()
-                else:
+                if sort in {None, True}:
+                    return result
+                # An unsorted union keeps the left labels first, then
+                # appends new labels in their original order.
+                if self.step < 0:
+                    result = result[::-1]
+                if result._range[: len(self)] == self._range and (
+                    len(result) <= len(self) + 1 or self.step * other.step > 0
+                ):
                     return result
 
         # If all the above optimizations don't cater to the inputs,
@@ -3235,7 +3271,7 @@ class RangeIndex(Index):
                     return cls(range(start, start + 1), name=index.name)
             return index
 
-        with _integer_view(index._column) as values:
+        with _range_index_view(index._column) as values:
             # Use Python integers so the step and endpoints cannot wrap.
             start, second = values[:2].get().tolist()
             step = second - start
@@ -3403,11 +3439,23 @@ class RangeIndex(Index):
     @_performance_tracking
     def searchsorted(
         self,
-        value,
+        value=no_default,
         side: Literal["left", "right"] = "left",
-        ascending: bool = True,
+        ascending: bool | None = True,
         na_position: Literal["first", "last"] = "last",
+        *,
+        values=no_default,
+        sorter=None,
     ):
+        # Accept Index keywords without changing RangeIndex positional calls.
+        if (value is no_default) == (values is no_default):
+            raise TypeError("Specify exactly one of 'value' or 'values'")
+        if value is no_default:
+            value = values
+        if sorter is not None:
+            raise NotImplementedError("sorter is currently not supported.")
+        if ascending is None:  # Index's positional sorter=None
+            ascending = True
         assert (len(self) <= 1) or (ascending == (self.step > 0)), (
             "Invalid ascending flag"
         )
@@ -6057,10 +6105,8 @@ def _getdefault_name(values, name):
 
 
 @_performance_tracking
-def _concat_range_index(indexes: list[RangeIndex]) -> Index:
-    """
-    An internal Utility function to concat RangeIndex objects.
-    """
+def _concat_range_index(indexes: list[RangeIndex]) -> RangeIndex | None:
+    """Return a single range if the labels form a progression."""
     start = step = next_ = None
 
     # Filter the empty indexes
@@ -6080,20 +6126,14 @@ def _concat_range_index(indexes: list[RangeIndex]) -> Index:
         elif step is None:
             # First non-empty index had only one element
             if obj.start == start:
-                result = Index._from_column(
-                    concat_columns([x._column for x in indexes])
-                )
-                return result
+                return None
             step = obj.start - start
 
         non_consecutive = (step != obj.step and len(obj) > 1) or (
             next_ is not None and obj.start != next_
         )
         if non_consecutive:
-            result = Index._from_column(
-                concat_columns([x._column for x in indexes])
-            )
-            return result
+            return None
         if step is not None:
             next_ = obj[-1] + step
 

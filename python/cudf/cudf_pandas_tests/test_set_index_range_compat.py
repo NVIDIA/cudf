@@ -35,3 +35,11 @@ def test_set_index_signed_progression_matches_pandas(
     pd.testing.assert_index_equal(
         expected.index, result._fsproxy_slow.index, exact=True
     )
+
+
+def test_set_index_boolean_target():
+    data = {"key": [0, 1]}
+    target = [True, False]
+    expected = pd.DataFrame(data).set_index("key").index.get_indexer(target)
+    actual = xpd.DataFrame(data).set_index("key").index.get_indexer(target)
+    assert_eq(expected, actual)

@@ -3699,8 +3699,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             keys[0], (RangeIndex, pd.RangeIndex)
         ):
             # A range is already unique and needs no materialized key column.
+            index = RangeIndex(keys[0])
+            # Materialization uses a signed start and step. The exclusive
+            # stop may be outside int64 even when all the labels fit.
+            limits = np.iinfo(np.int64)
+            if len(index) and not all(
+                limits.min <= value <= limits.max
+                for value in (index.start, index.step, index[-1])
+            ):
+                raise OverflowError(
+                    "RangeIndex cannot be represented as int64"
+                )
             df = self if inplace else self.copy(deep=False)
-            df.index = RangeIndex(keys[0])
+            df.index = index
             return df if not inplace else None
 
         # Preliminary type check

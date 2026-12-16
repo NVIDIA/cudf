@@ -123,7 +123,9 @@ def test_range_index_preserves_spillability(manager: SpillManager):
     labels = df.set_index("a").index
     assert labels._column.data.owner.spillable
     labels._column.data.owner.spill(target="cpu")
-    actual = cudf.RangeIndex(0, 9, 2).get_indexer(labels)
+    with cupy.cuda.Stream(non_blocking=True) as stream:
+        actual = cudf.RangeIndex(0, 9, 2).get_indexer(labels)
+        assert stream.done or not labels._column.data.owner.spillable
     assert_eq(np.array([0, 1, -1, 4]), actual)
     assert labels._column.data.owner.spillable
 

@@ -55,15 +55,22 @@ run_logged_build "${log_dir}/cpp.log" \
   build_conda_package libcudf "${cpp_dir}" &
 cpp_pid=$!
 
-noarch_builds=()
+extra_builds=()
 if [[ "${INCLUDE_NOARCH:-false}" == "true" ]]; then
   noarch_dir="${cpp_dir}-noarch"
   noarch_channel_dir="${noarch_dir}/channel"
   for package in cudf dask-cudf cudf-polars; do
     run_logged_build "${log_dir}/${package}.log" \
       build_conda_package "${package}" "${noarch_dir}/${package}" &
-    noarch_builds+=("$!" "${log_dir}/${package}.log")
+    extra_builds+=("$!" "${log_dir}/${package}.log")
   done
+fi
+
+if [[ "${INCLUDE_QUENT:-false}" == "true" ]]; then
+  quent_dir="${cpp_dir}-quent"
+  run_logged_build "${log_dir}/cudf-polars-quent.log" \
+    build_conda_package cudf-polars-quent "${quent_dir}" &
+  extra_builds+=("$!" "${log_dir}/cudf-polars-quent.log")
 fi
 
 # pylibcudf needs only libcudf; it need not wait for the full C++ invocation.
@@ -89,7 +96,7 @@ streaming_pid=$!
 wait_for_builds \
   "${cpp_pid}" "${log_dir}/cpp.log" \
   "${streaming_pid}" "${log_dir}/cudf_streaming.log" \
-  "${noarch_builds[@]}"
+  "${extra_builds[@]}"
 
 # The C++ invocation already has a complete channel; merge the independently
 # produced Python channels to preserve the two downstream artifact contracts.
@@ -107,4 +114,9 @@ if [[ "${INCLUDE_NOARCH:-false}" == "true" ]]; then
     "${noarch_dir}/cudf" "${noarch_dir}/dask-cudf" "${noarch_dir}/cudf-polars"
   record_package_artifact cudf_noarch "${noarch_channel_dir}" \
     "$(rapids-artifact-name conda_python cudf cudf --pure --arch any --cuda "${RAPIDS_CUDA_VERSION}")"
+fi
+
+if [[ "${INCLUDE_QUENT:-false}" == "true" ]]; then
+  record_package_artifact cudf_polars_quent "${quent_dir}" \
+    "$(rapids-artifact-name conda_python cudf-polars-quent cudf --stable)"
 fi

@@ -41,6 +41,10 @@ on:
         default: false
         required: false
         type: boolean
+      include-quent:
+        default: false
+        required: false
+        type: boolean
       sha:
         required: false
         type: string
@@ -158,6 +162,7 @@ jobs:
         env:
           CUDF_CI_RAPIDS_CMAKE_SOURCE_DIR: ${{ steps.rapids-cmake.outputs.source-dir }}
           INCLUDE_NOARCH: ${{ inputs.include-noarch && matrix.ARCH == 'amd64' }}
+          INCLUDE_QUENT: ${{ inputs.include-quent && matrix.CUDA_VER == fromJSON(needs.compute-matrix.outputs.matrix).include[0].CUDA_VER && (inputs.package-format == 'conda' || matrix.ARCH == 'amd64') }}
           INPUTS_PURE_PACKAGE: ${{ inputs.pure-package }}
           INPUTS_SCRIPT: ${{ inputs.script || format('ci/build_{0}{1}.sh', inputs.package-format, inputs.pure-package && '_noarch' || '') }}
           # Match the shared Conda jobs until sharded repodata is reliable in CI.
@@ -238,6 +243,14 @@ jobs:
           compression-level: 0
           name: ${{ steps.build-packages.outputs.cudf_polars_artifact_name }}
           path: ${{ steps.build-packages.outputs.cudf_polars_output_dir }}
+      - name: Upload cudf-polars-quent Conda channel or wheel
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: inputs.include-quent && matrix.CUDA_VER == fromJSON(needs.compute-matrix.outputs.matrix).include[0].CUDA_VER && (inputs.package-format == 'conda' || matrix.ARCH == 'amd64')
+        with:
+          if-no-files-found: error
+          compression-level: 0
+          name: ${{ steps.build-packages.outputs.cudf_polars_quent_artifact_name }}
+          path: ${{ steps.build-packages.outputs.cudf_polars_quent_output_dir }}
       - name: Save CPM source cache
         # Main pushes and nightlies seed one cache per format. Nightlies also
         # refresh the cache when rapids-cmake changes without a cuDF commit.

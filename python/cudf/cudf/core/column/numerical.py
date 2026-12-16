@@ -88,7 +88,6 @@ if TYPE_CHECKING:
         DtypeObj,
         ScalarLike,
     )
-    from cudf.core.buffer import Buffer
     from cudf.core.column import DecimalColumn
     from cudf.core.column.datetime import DatetimeColumn
     from cudf.core.column.string import StringColumn
@@ -161,7 +160,8 @@ class NumericalColumn(NumericalBaseColumn):
             # A column with no mask can use NumPy storage directly.
             values = np.empty(len(self), dtype=dtype)
             if values.size:
-                data = cast("Buffer", self.data)
+                data = self.data
+                assert data is not None
                 stream = plc.utils._get_stream(None)
                 # Keep the pointer internal so this read does not expose the buffer
                 # to CuPy or alter its copy-on-write and spilling behavior.

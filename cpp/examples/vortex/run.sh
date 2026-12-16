@@ -20,8 +20,8 @@ Usage: $0 --ndsh [--compare]
        $0 --roundtrip INPUT.{parquet,vortex}
        $0 --compare INPUT.parquet INPUT.vortex [--columns COLUMN ...]
 
-  --ndsh       Scan SF$scale_factor lineitem: all columns, then those used by Q1, Q5, Q6, Q9 and Q10.
-               This times reads, not full queries. Add --compare to time Parquet too.
+  --ndsh       Scan all 16 SF$scale_factor lineitem columns together, then one at a time.
+               This times GPU reads, not queries. Add --compare to check and time Parquet reads.
   --scan       Time GPU reads of one or more Vortex files, one result per file.
   --convert    Write a new GPU-readable Vortex file from Parquet without reading it back.
   --roundtrip  Write a temporary Vortex file, read it on the GPU and check it against the input.
@@ -149,10 +149,9 @@ prepare_lineitem() (
   fi
 )
 
-# Time the selected lineitem columns in Vortex alone or in both formats.
+# Time one lineitem column, or the full table if no column is specified.
 scan_lineitem() {
-  printf '%-12s ' "$1 columns"
-  shift
+  printf '%-16s ' "${1:-All columns}"
   if [[ $compare == true ]]; then
     build/vortex --compare "$lineitem_parquet" "$lineitem_file" "$@"
   else
@@ -160,17 +159,22 @@ scan_lineitem() {
   fi
 }
 
-# Compare a full scan with the columns used by each NDS-H query.
+# Scan the full table first, then each column in schema order.
 run_ndsh() {
+  local column
+  local -a columns=(
+    l_orderkey l_partkey l_suppkey l_linenumber
+    l_quantity l_extendedprice l_discount l_tax
+    l_returnflag l_linestatus l_shipdate l_commitdate
+    l_receiptdate l_shipinstruct l_shipmode l_comment
+  )
+
   prepare_lineitem
-  echo "NDS-H SF$scale_factor lineitem: read times, not query runtimes"
-  scan_lineitem All
-  scan_lineitem Q1  l_returnflag l_linestatus l_quantity l_extendedprice l_discount \
-                    l_shipdate l_orderkey l_tax
-  scan_lineitem Q5  l_orderkey l_suppkey l_extendedprice l_discount
-  scan_lineitem Q6  l_extendedprice l_discount l_shipdate l_quantity
-  scan_lineitem Q9  l_suppkey l_partkey l_orderkey l_extendedprice l_discount l_quantity
-  scan_lineitem Q10 l_extendedprice l_discount l_orderkey l_returnflag
+  echo "NDS-H SF$scale_factor lineitem: GPU read times"
+  scan_lineitem
+  for column in "${columns[@]}"; do
+    scan_lineitem "$column"
+  done
 }
 
 # Build in the example directory, but resolve user file paths from the caller's directory.

@@ -18,9 +18,8 @@ run this command from the cuDF root:
 ```
 
 The script generates `lineitem` at scale factor 10 and caches both formats.
-It verifies and times reads of the full table and the columns used by
-[Q1, Q5, Q6, Q9 and Q10](../../benchmarks/ndsh/README.md), without running
-the queries.
+It checks that both formats return the same data and times GPU reads of the
+full table, then each of the 16 columns separately. It does not run queries.
 
 `Vortex scan` processes GPU batches as they arrive. `Vortex table` includes
 combining them into one cuDF table for comparison with Parquet. Timings

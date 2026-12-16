@@ -8,6 +8,7 @@ import functools
 import inspect
 import os
 import pickle
+from collections.abc import Iterator
 
 import numpy as np
 import pandas as pd
@@ -2904,11 +2905,42 @@ def _dataframe_constructor_data(data, columns, dtype):
     return data
 
 
+def _needs_pandas_row_selection(data):
+    if is_proxy_object(data):
+        if data._fsproxy_transfer_block in (
+            _BlockState.TO_FAST,
+            _BlockState.TO_SLOW,
+            _BlockState.TO_FAST_DUE_TO_MIXED_TYPE_ERROR,
+        ):
+            return False
+        data = data._fsproxy_wrapped
+    if isinstance(data, (pd.Series, cudf.Series)):
+        dtypes = (data.dtype,)
+    elif isinstance(data, pd.DataFrame):
+        dtypes = data.dtypes
+    elif isinstance(data, cudf.DataFrame):
+        dtypes = (dt for _, dt in data._dtypes)
+    else:
+        return False
+    return any(isinstance(dt, np.dtype) and not dt.isnative for dt in dtypes)
+
+
 @functools.wraps(pd.DataFrame.__init__)
 def _proxy_dataframe_init(
     self, data=None, index=None, columns=None, dtype=None, copy=None
 ):
     data = _dataframe_constructor_data(data, columns, dtype)
+    if index is not None and _needs_pandas_row_selection(data):
+        # pandas can reject a non-native buffer during row selection,
+        # before the cast. Only these inputs need host-side alignment.
+        if is_proxy_object(data):
+            data = data.as_cpu_object()
+        elif isinstance(data, (cudf.Series, cudf.DataFrame)):
+            data = data.to_pandas()
+        data = pd.DataFrame(
+            data, index=index, columns=columns, dtype=dtype, copy=copy
+        )
+        index = columns = dtype = copy = None
     _original_proxy_dataframe_init(self, data, index, columns, dtype, copy)
 
 
@@ -2926,6 +2958,18 @@ def DataFrame_init_(
         index = index.as_gpu_object()
     if is_proxy_object(columns):
         columns = columns.as_cpu_object()
+    # pandas treats a named Series as a dict entry and casts the selected
+    # column before row alignment. An unnamed Series is reindexed first.
+    if (
+        index is not None
+        and dtype is not None
+        and isinstance(data, (pd.Series, cudf.Series))
+        and data.name is not None
+    ):
+        if isinstance(columns, Iterator):
+            columns = list(columns)
+        if columns is None or data.name in columns:
+            data = data.astype(dtype)
     if (
         (
             (data_is_proxy and isinstance(data, type(self)))

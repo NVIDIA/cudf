@@ -35,28 +35,10 @@ def test_pandas_input_byteorder_override(box, dtype):
         )
 
 
-@pytest.mark.parametrize("box", ["frame", "series"])
-@pytest.mark.parametrize("rows", [[0], [1]])
-def test_pandas_non_native_rows_selected_before_cast(rows, box):
-    source = pd.Series(np.array([1.0, np.nan], dtype=">f8"))
-    if box == "frame":
-        source = source.to_frame()
-    kwargs = {"index": rows, "dtype": "int64"}
-    # pandas' row selection on a non-native buffer can raise before the cast.
-    with cudf.option_context("mode.pandas_compatible", True):
-        try:
-            expected = pd.DataFrame(source, **kwargs)
-        except ValueError as err:
-            with pytest.raises(type(err)) as caught:
-                cudf.DataFrame(source, **kwargs)
-            assert str(caught.value) == str(err)
-        else:
-            assert_eq(cudf.DataFrame(source, **kwargs), expected)
-
-
-def test_pandas_non_native_rows_use_native_selection_in_default_mode():
+@pytest.mark.parametrize("compatible", [False, True])
+def test_pandas_non_native_rows_use_native_selection(compatible):
     source = pd.DataFrame({"a": np.array([1.0, 2.0], dtype=">f8")})
-    with cudf.option_context("mode.pandas_compatible", False):
+    with cudf.option_context("mode.pandas_compatible", compatible):
         actual = cudf.DataFrame(source, index=[1])
     assert_eq(
         actual, pd.DataFrame({"a": np.array([2.0], dtype=">f8")}, index=[1])
@@ -86,17 +68,21 @@ def test_pandas_unnamed_series_selected_before_dtype_cast(values, compatible):
     assert_eq(actual, pd.DataFrame(source, **kwargs))
 
 
-def test_pandas_named_series_cast_before_row_selection():
+@pytest.mark.parametrize("compatible", [False, True])
+def test_native_named_series_reindexes_before_cast(compatible):
     source = pd.Series(["1", "invalid"], name="a")
-    kwargs = {"index": [0], "dtype": "int64"}
-    with pytest.raises(ValueError):
-        pd.DataFrame(source, **kwargs)
-    with cudf.option_context("mode.pandas_compatible", True):
-        with pytest.raises(ValueError):
-            cudf.DataFrame(source, **kwargs)
-    with cudf.option_context("mode.pandas_compatible", False):
-        actual = cudf.DataFrame(source, **kwargs)
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        actual = cudf.DataFrame(source, index=[0], dtype="int64")
     assert_eq(actual, pd.DataFrame({"a": [1]}))
+
+
+@pytest.mark.parametrize("columns", [[], ["other"]])
+@pytest.mark.parametrize("compatible", [False, True])
+def test_excluded_series_is_not_cast(columns, compatible):
+    source = pd.Series(["invalid"], name="a")
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        actual = cudf.DataFrame(source, columns=columns, dtype="int64")
+    assert_eq(actual, pd.DataFrame(source, columns=columns, dtype="int64"))
 
 
 @pytest.mark.parametrize("dtype", [">i4", ">i8", ">f8"])

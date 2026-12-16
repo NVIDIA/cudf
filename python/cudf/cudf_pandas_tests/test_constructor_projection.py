@@ -105,9 +105,61 @@ def test_constructor_respects_transfer_block(box, kwargs, monkeypatch):
             FallbackError, match="Slow-to-fast transfer is blocked"
         ):
             xpd.DataFrame(source, **kwargs)
+    monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
     result = xpd.DataFrame(source, **kwargs)
     assert result._fsproxy_state is _State.SLOW
     assert source._fsproxy_wrapped is original
     pd.testing.assert_frame_equal(
         result._fsproxy_slow, pd.DataFrame(original, **kwargs)
     )
+
+
+@pytest.mark.parametrize("box", ["frame", "series"])
+@pytest.mark.parametrize("rows", [[0], [1]])
+@pytest.mark.parametrize("wrapped", [None, _State.FAST, _State.SLOW])
+def test_pandas_non_native_rows_selected_before_cast(rows, box, wrapped):
+    source = pd.Series(np.array([1.0, np.nan], dtype=">f8"))
+    if box == "frame":
+        source = source.to_frame()
+    actual = source
+    if wrapped is not None:
+        cls = xpd.DataFrame if box == "frame" else xpd.Series
+        actual = (
+            cls(source)
+            if wrapped is _State.FAST
+            else cls._fsproxy_wrap(source, None)
+        )
+        assert actual._fsproxy_state is wrapped
+    kwargs = {"index": rows, "dtype": "int64"}
+    # pandas' row selection on a non-native buffer can raise before the cast.
+    try:
+        expected = pd.DataFrame(source, **kwargs)
+    except ValueError as err:
+        with pytest.raises(type(err)) as caught:
+            xpd.DataFrame(actual, **kwargs)
+        assert str(caught.value) == str(err)
+    else:
+        assert_eq(xpd.DataFrame(actual, **kwargs)._fsproxy_slow, expected)
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_pandas_named_series_cast_before_row_selection(wrapped, monkeypatch):
+    monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+    source = pd.Series(["1", "invalid"], name="a")
+    kwargs = {"index": [0], "dtype": "int64"}
+    with pytest.raises(ValueError):
+        pd.DataFrame(source, **kwargs)
+    if wrapped:
+        source = xpd.Series(source)
+    with pytest.raises(ValueError):
+        xpd.DataFrame(source, **kwargs)
+
+
+def test_projection_skips_cast_before_reindex(monkeypatch):
+    source = pd.Series(["invalid"], name="a")
+    kwargs = {"columns": [], "index": [0], "dtype": "int64"}
+    expected = pd.DataFrame(source, **kwargs)
+    series = xpd.Series(source)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    actual = xpd.DataFrame(series, **kwargs)
+    assert_eq(actual._fsproxy_slow, expected)

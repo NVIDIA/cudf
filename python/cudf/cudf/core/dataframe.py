@@ -1156,9 +1156,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
     ):
         if copy is not None:
             raise NotImplementedError("copy is not currently implemented.")
-        pandas_compatible = get_option("mode.pandas_compatible")
         if nan_as_null is no_default:
-            nan_as_null = not pandas_compatible
+            nan_as_null = not get_option("mode.pandas_compatible")
 
         if columns is not None:
             if isinstance(columns, (Index, Series, cupy.ndarray)):
@@ -1184,12 +1183,6 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if isinstance(data, pd.DataFrame) and columns is not None:
             data = data.reindex(columns=columns)
 
-        # Project columns first. Native row selection happens on device
-        # before casting, while pandas casts a named Series before selection.
-        import_dtype = dtype
-        if not pandas_compatible:
-            if index is not None:
-                import_dtype = None
         elif (
             isinstance(data, (Series, pd.Series))
             and data.name is not None
@@ -1205,24 +1198,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 dtype=dtype,
             )
             index = columns = None
-        elif index is not None and (
-            (
-                isinstance(data, pd.Series)
-                and data.name is None
-                and dtype is not None
-            )
-            or (
-                isinstance(data, pd.DataFrame)
-                and any(
-                    isinstance(dt, np.dtype) and not dt.isnative
-                    for dt in data.dtypes
-                )
-            )
-        ):
-            # Preserve pandas' row selection errors for non-native buffers.
-            data = data.reindex(index=index.to_pandas())
-            index = None
 
+        # When selecting rows, defer the cast until after reindexing so
+        # excluded values cannot cause conversion errors.
+        import_dtype = dtype if index is None else None
         second_index = None
         second_columns = None
         attrs = None
@@ -1260,8 +1239,6 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             index, second_index = data.index, index
             # Series.name is not None and Series.name in columns
             #   -> align
-            # Series.name is not None and Series.name not in columns
-            #   -> return empty DataFrame
             # Series.name is None and no columns
             #   -> return 1 column DataFrame
             # Series.name is None and columns
@@ -1284,22 +1261,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     rangeindex=col_is_rangeindex,
                 )
             else:
-                if columns is not None and not columns.isin([data.name]).any():
-                    index = index[:0]
-                    col_accessor = ColumnAccessor(
-                        {
-                            # Zero-row no-data columns default to ``object``
-                            # to match pandas.
-                            col: column_empty(0, dtype=np.dtype("object"))
-                            for col in columns
-                        },
-                        verify=False,
-                    )
-                else:
-                    col_accessor = ColumnAccessor(
-                        {data.name: data._column}, verify=False
-                    )
-                    second_columns = columns
+                col_accessor = ColumnAccessor(
+                    {data.name: data._column}, verify=False
+                )
+                second_columns = columns
         elif data is None or (
             isinstance(data, dict)
             and columns is not None

@@ -19,6 +19,8 @@ from cudf.testing import assert_eq
         ("assign", "new"),
         ("setitem", ("new", "")),
         ("insert", ("new", "")),
+        ("frame", "new"),
+        ("frame", ("new",)),
         ("setitem", ("new",)),
         ("insert", ("new",)),
     ],
@@ -39,7 +41,14 @@ def test_multiindex_column_expansion_warning(operation, key, empty):
     def expand(frame):
         if operation == "assign":
             return frame.assign(new=[2, 3])
-        if operation == "insert":
+        if operation == "frame":
+            rhs = pd.DataFrame({"v": [2, 3]})
+            frame[key] = (
+                rhs
+                if isinstance(frame, pd.DataFrame)
+                else cudf.from_pandas(rhs)
+            )
+        elif operation == "insert":
             frame.insert(len(frame.columns), key, [2, 3])
         else:
             frame[key] = [2, 3]
@@ -86,12 +95,50 @@ def test_multiindex_existing_group(key):
     assert_eq(actual, expected)
 
 
+def test_multiindex_group_aligns_columns():
+    expected = pd.DataFrame(
+        [[1, 2]], columns=pd.MultiIndex.from_tuples([("a", "x"), ("a", "y")])
+    )
+    actual = cudf.from_pandas(expected)
+    rhs = pd.DataFrame({"y": [20], "x": [10]})
+    expected["a"] = rhs
+    actual["a"] = cudf.from_pandas(rhs)
+    assert_eq(expected, actual)
+
+
+def test_multiindex_group_matches_labels():
+    columns = pd.MultiIndex.from_arrays(
+        [pd.array(["a", pd.NA], dtype="string"), ["x", "y"]]
+    )
+    expected = pd.DataFrame([[1, 2]], columns=columns)
+    actual = cudf.from_pandas(expected)
+    with pytest.raises(ValueError, match="length equal to number of levels"):
+        actual[(slice(None),)] = 9
+    assert_eq(expected, actual)
+    expected["a"] = 9
+    actual["a"] = 9
+    assert_eq(expected, actual)
+
+
+def test_multiindex_duplicate_before_resize():
+    columns = pd.MultiIndex.from_tuples(
+        [("a", pd.NaT), ("b", pd.Timestamp("2024-01-01"))]
+    )
+    expected = pd.DataFrame(columns=columns)
+    actual = cudf.from_pandas(expected)
+    with pytest.raises(ValueError, match="already exists"):
+        actual.insert(2, ("a", ""), [1])
+    assert_eq(expected, actual)
+
+
 @pytest.mark.parametrize("compatible", [False, True])
 def test_multiindex_internal_insert_no_warning(compatible):
     expected = pd.DataFrame(
-        [[1]],
-        columns=pd.MultiIndex.from_tuples([("a", "b")]),
-        index=pd.Index([1], name="row"),
+        [[1, 2]],
+        columns=pd.MultiIndex.from_tuples(
+            [("a", pd.NaT), ("b", pd.Timestamp("2024-01-01"))]
+        ),
+        index=pd.Index([42], name="a"),
     )
     actual = cudf.from_pandas(expected)
     with (
@@ -100,7 +147,8 @@ def test_multiindex_internal_insert_no_warning(compatible):
     ):
         warnings.simplefilter("error", pd.errors.Pandas4Warning)
         table = actual.to_arrow()
-    assert table.num_columns == 2
+    assert table.num_columns == 3
+    assert table.column(2).to_pylist() == [42]
     assert table.num_rows == 1
 
 
@@ -122,6 +170,11 @@ def test_multiindex_assign_reuses_column_groups(monkeypatch, compatible):
         warnings.simplefilter("ignore", pd.errors.Pandas4Warning)
         m.setattr(pd.MultiIndex, "from_tuples", fail)
         result = frame.assign(one=1, two=2, three=3)
+        groups = frame._data._grouped_data
+        frame["one"] = 1
+        frame["two"] = 2
+        assert frame._data._grouped_data is groups
+        assert "one" in groups and "two" in groups
     assert result.shape == (1, 4)
 
 

@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 from cudf.testing._utils import assert_exceptions_equal, expect_warning_if
 
@@ -303,9 +304,6 @@ def test_multiindex_columns(query):
     assert_eq(expected, got)
 
 
-@pytest.mark.xfail(
-    reason="https://github.com/pandas-dev/pandas/issues/43351",
-)
 def test_multicolumn_set_item():
     rng = np.random.default_rng(seed=0)
     pdf = pd.DataFrame(rng.random(size=(7, 5)))
@@ -333,8 +331,9 @@ def test_multicolumn_set_item():
     pdf = pdf.T
     pdf.columns = pdfIndex
     gdf = cudf.from_pandas(pdf)
-    pdf["d"] = [1, 2, 3, 4, 5]
-    gdf["d"] = [1, 2, 3, 4, 5]
+    for frame in (pdf, gdf):
+        with expect_warning_if(PANDAS_GE_31, pd.errors.Pandas4Warning):
+            frame["d"] = [1, 2, 3, 4, 5]
     assert_eq(pdf, gdf)
 
 

@@ -1802,16 +1802,34 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             if self._data.multiindex:
                 prefix = arg if isinstance(arg, tuple) else (arg,)
                 if len(prefix) < self._data.nlevels:
-                    group = self._data._select_by_label_with_wildcard(prefix)
-                    if group:
+                    # A partial key names a group, never a wildcard selection.
+                    try:
+                        group = self._data._select_by_label_grouped(prefix)
+                    except (KeyError, TypeError):
+                        pass
+                    else:
                         if isinstance(value, DataFrame):
-                            _setitem_with_dataframe(
-                                self, value, list(group), None
-                            )
+                            if value._num_columns != len(group):
+                                raise ValueError(
+                                    "Columns must be same length as key"
+                                )
+                            labels = group.to_pandas_index
+                            if not labels.equals(
+                                value._data.to_pandas_index
+                            ) and not labels.equals(pd.Index([""])):
+                                value = value.reindex(columns=labels)
+                        keys = [
+                            (*prefix, *k) if group.multiindex else (*prefix, k)
+                            for k in group
+                        ]
+                        if isinstance(value, DataFrame):
+                            _setitem_with_dataframe(self, value, keys, None)
                         else:
-                            for col in group:
+                            for col in keys:
                                 self[col] = value
                         return
+                if isinstance(value, DataFrame) and value._num_columns == 1:
+                    value = value[value._column_names[0]]
             if isinstance(value, DataFrame):
                 _setitem_with_dataframe(
                     input_df=self,
@@ -4147,15 +4165,43 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             )
 
         if check_key and self._data.multiindex:
-            # Convert unsupported inputs before warning so pandas fallback
-            # emits only one warning. Validate before changing an empty axis.
-            if not isinstance(value, (Series, pd.Series, ColumnBase)) and len(
-                value
+            # Check the value before warning so fallback only warns once.
+            if not isinstance(value, (Series, pd.Series, ColumnBase)) and not (
+                isinstance(value, (list, tuple)) and not value
             ):
                 value = as_column(value, nan_as_null=nan_as_null)
-            name = self._new_column_key(name, assign=False)
+            if (
+                len(self)
+                and not isinstance(value, (Series, pd.Series))
+                and len(value) != len(self)
+            ):
+                raise ValueError("All columns must be of equal length")
+            name = self._data._pad_key(
+                self._new_column_key(name, assign=False)
+            )
+            # Normalize temporal padding before resizing an empty frame.
+            if self._data.level_dtypes is not None:
+                name = tuple(
+                    pd.NaT
+                    if isinstance(label, str)
+                    and not label
+                    and (
+                        dtype.kind in "Mm" or isinstance(dtype, pd.PeriodDtype)
+                    )
+                    else label
+                    for label, dtype in zip(
+                        name, self._data.level_dtypes, strict=True
+                    )
+                )
+            if name in self._data:
+                raise ValueError(f"Cannot insert '{name}', already exists")
 
         if len(self) == 0:
+            if not num_cols and self._data.multiindex and len(value):
+                # The first labels determine the level dtypes.
+                self._data = ColumnAccessor(
+                    {}, multiindex=True, level_names=self._data.level_names
+                )
             if isinstance(value, (pd.Series, Series)):
                 if not ignore_index:
                     self.index = Index(value.index)
@@ -4169,13 +4215,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         verify=False,
                     )
                     self._data = ca
-                elif self._data.multiindex:
-                    # The first labels determine the level dtypes, while the
-                    # empty axis already specifies the number and names of levels.
-                    self._data = ColumnAccessor(
-                        {}, multiindex=True, level_names=self._data.level_names
-                    )
-                else:
+                elif not self._data.multiindex:
                     self._data = ColumnAccessor({})
                 self._index = RangeIndex(length)
 
@@ -9751,7 +9791,7 @@ def _setitem_with_dataframe(
         replace_df = replace_df.reindex(input_df.index)
 
     for col_1, col_2 in zip(input_cols, replace_df._column_names, strict=True):
-        if col_1 in input_df._column_names:
+        if col_1 in input_df._data:
             if mask is not None:
                 input_df._data[col_1][mask] = as_column(replace_df[col_2])
             else:

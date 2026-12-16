@@ -32,9 +32,8 @@ size_type concatenated_table_num_rows(std::vector<ViewType> const& views)
 {
   if (views.empty()) { return 0; }
   auto const num_rows = views.front().num_rows();
-  CUDF_EXPECTS(std::all_of(views.begin(),
-                           views.end(),
-                           [num_rows](auto const& view) { return view.num_rows() == num_rows; }),
+  CUDF_EXPECTS(std::ranges::all_of(
+                 views, [num_rows](auto const& view) { return view.num_rows() == num_rows; }),
                "Mismatch in number of rows");
   return num_rows;
 }
@@ -45,7 +44,7 @@ template <typename ColumnView>
 table_view_base<ColumnView>::table_view_base(std::vector<ColumnView> const& cols) : _columns{cols}
 {
   if (num_columns() > 0) {
-    std::for_each(_columns.begin(), _columns.end(), [this](ColumnView col) {
+    std::ranges::for_each(_columns, [this](ColumnView col) {
       CUDF_EXPECTS(col.size() == _columns.front().size(), "Column size mismatch.");
     });
     _num_rows = _columns.front().size();
@@ -60,11 +59,10 @@ table_view_base<ColumnView>::table_view_base(std::vector<ColumnView> const& cols
   : _columns{cols}, _num_rows{num_rows}
 {
   CUDF_EXPECTS(num_rows >= 0, "Number of rows cannot be negative.", std::invalid_argument);
-  CUDF_EXPECTS(std::all_of(cols.begin(),
-                           cols.end(),
-                           [num_rows](ColumnView const& col) { return col.size() == num_rows; }),
-               "Column size mismatch",
-               std::invalid_argument);
+  CUDF_EXPECTS(
+    std::ranges::all_of(cols, [num_rows](ColumnView const& col) { return col.size() == num_rows; }),
+    "Column size mismatch",
+    std::invalid_argument);
 }
 
 // Explicit instantiation for a table of `column_view`s
@@ -124,10 +122,7 @@ std::vector<column_view> get_nullable_columns(table_view const& table)
   return result;
 }
 
-bool nullable(table_view const& view)
-{
-  return std::ranges::any_of(view, [](auto const& col) { return col.nullable(); });
-}
+bool nullable(table_view const& view) { return std::ranges::any_of(view, &column_view::nullable); }
 
 bool has_nulls(table_view const& view)
 {
@@ -159,14 +154,9 @@ namespace detail {
 template <typename TableView>
 bool is_relationally_comparable(TableView const& lhs, TableView const& rhs)
 {
-  return std::equal(lhs.begin(),
-                    lhs.end(),
-                    rhs.begin(),
-                    rhs.end(),
-                    [](column_view const& lcol, column_view const& rcol) {
-                      return cudf::is_relationally_comparable(lcol.type()) and
-                             cudf::have_same_types(lcol, rcol);
-                    });
+  return std::ranges::equal(lhs, rhs, [](column_view const& lcol, column_view const& rcol) {
+    return cudf::is_relationally_comparable(lcol.type()) and cudf::have_same_types(lcol, rcol);
+  });
 }
 
 // Explicit template instantiation for a table of immutable views

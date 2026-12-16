@@ -3,9 +3,11 @@
 
 import warnings
 
+import numpy as np
 import pandas as pd
 import pytest
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas.fast_slow_proxy import _slow_arg
 from cudf.pandas.module_accelerator import disable_module_accelerator
 
@@ -81,3 +83,32 @@ def test_multiindex_numeric_expansion_on_gpu(monkeypatch, operation):
     assert caught == reference
     with disable_module_accelerator():
         pd.testing.assert_frame_equal(_slow_arg(actual), expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+@pytest.mark.parametrize("empty", [True, False])
+def test_multiindex_expansion_retry(empty):
+    frame = pd.DataFrame(
+        [[1]], columns=pd.MultiIndex.from_tuples([("a", "b")])
+    )
+    with pytest.warns(pd.errors.Pandas4Warning) as caught:
+        if empty:
+            frame = frame.iloc[:0]
+            frame["new"] = np.array([], dtype=np.complex128)
+        else:
+            with pytest.raises(ValueError, match="Length of values"):
+                frame["new"] = [1, 2]
+    assert len(caught) == 1
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+def test_multiindex_assign_callback_on_pandas_frame():
+    frame = pd.DataFrame(
+        [[1]], columns=pd.MultiIndex.from_tuples([("a", "b")])
+    )
+    _slow_arg(frame)
+    calls = []
+    with warnings.catch_warnings(), pytest.raises(pd.errors.Pandas4Warning):
+        warnings.simplefilter("error", pd.errors.Pandas4Warning)
+        frame.assign(a=lambda df: calls.append(1) or 2, new=3)
+    assert calls == [1]

@@ -315,10 +315,16 @@ _assign = _FunctionProxy(cudf.DataFrame.assign, pd.DataFrame.assign)
 @functools.wraps(pd.DataFrame.assign)
 def _DataFrame_assign(self, **kwargs):
     frame = self._fsproxy_wrapped
-    if isinstance(frame, cudf.DataFrame) and frame._data.multiindex:
-        # Dispatch each write separately so fallback on a later key
-        # cannot replay an earlier user callback.
-        return frame._assign_columns(self.copy(deep=False), kwargs)
+    if (isinstance(frame, cudf.DataFrame) and frame._data.multiindex) or (
+        isinstance(frame, pd.DataFrame)
+        and isinstance(frame.columns, pd.MultiIndex)
+    ):
+        # Copying can transfer a pandas-backed frame to the GPU. Dispatch
+        # each write separately to avoid replaying earlier callbacks.
+        result = self.copy(deep=False)
+        frame = result._fsproxy_wrapped
+        if isinstance(frame, cudf.DataFrame):
+            return frame._assign_columns(result, kwargs)
     return _assign(self, **kwargs)
 
 

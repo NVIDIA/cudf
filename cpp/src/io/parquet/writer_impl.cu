@@ -476,8 +476,8 @@ struct leaf_schema_fn {
   {
     col_schema.type        = (timestamp_is_int96) ? Type::INT96 : Type::INT64;
     col_schema.stats_dtype = statistics_dtype::dtype_timestamp64;
-    col_schema.ts_scale    = 1000;
     if (not timestamp_is_int96) {
+      col_schema.ts_scale       = 1000;
       col_schema.converted_type = ConvertedType::TIMESTAMP_MILLIS;
       col_schema.logical_type   = LogicalType{TimestampType{timestamp_is_utc, TimeUnit::MILLIS}};
     }
@@ -511,11 +511,7 @@ struct leaf_schema_fn {
     col_schema.type           = (timestamp_is_int96) ? Type::INT96 : Type::INT64;
     col_schema.converted_type = std::nullopt;
     col_schema.stats_dtype    = statistics_dtype::dtype_timestamp64;
-    if (timestamp_is_int96) {
-      col_schema.ts_scale = -1000;  // negative value indicates division by absolute value
-    }
-    // set logical type if it's not int96
-    else {
+    if (not timestamp_is_int96) {
       col_schema.logical_type = LogicalType{TimestampType{timestamp_is_utc, TimeUnit::NANOS}};
     }
   }

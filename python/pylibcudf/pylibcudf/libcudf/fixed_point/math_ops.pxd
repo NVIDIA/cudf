@@ -10,7 +10,7 @@ from pylibcudf.libcudf.scalar.scalar cimport scalar
 from pylibcudf.libcudf.types cimport data_type, error_policy
 
 from rmm.librmm.cuda_stream_ref cimport stream_ref
-from rmm.librmm.memory_resource cimport device_async_resource_ref
+from rmm.librmm.memory_resource cimport device_resource_ref
 
 
 cdef extern from "cudf/fixed_point/math_ops.hpp" namespace "cudf" nogil:
@@ -26,7 +26,7 @@ cdef extern from "cudf/fixed_point/math_ops.hpp" namespace "cudf" nogil:
         rounding_method method,
         decimal_intermediate intermediate,
         stream_ref stream,
-        device_async_resource_ref mr
+        device_resource_ref mr
     ) except +libcudf_exception_handler
 
     cdef unique_ptr[column] divide_decimal(
@@ -37,7 +37,7 @@ cdef extern from "cudf/fixed_point/math_ops.hpp" namespace "cudf" nogil:
         rounding_method method,
         decimal_intermediate intermediate,
         stream_ref stream,
-        device_async_resource_ref mr
+        device_resource_ref mr
     ) except +libcudf_exception_handler
 
     cdef unique_ptr[column] divide_decimal(
@@ -48,5 +48,5 @@ cdef extern from "cudf/fixed_point/math_ops.hpp" namespace "cudf" nogil:
         rounding_method method,
         decimal_intermediate intermediate,
         stream_ref stream,
-        device_async_resource_ref mr
+        device_resource_ref mr
     ) except +libcudf_exception_handler

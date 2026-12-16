@@ -38,9 +38,16 @@ def test_timedelta_calendar_units_match_pandas(unit):
 )
 @pytest.mark.parametrize("unit,value", [("Y", 1000), ("M", 12000)])
 def test_timedelta_calendar_units_validate_explicit_resolution(unit, value):
-    values = np.array([value], dtype=f"m8[{unit}]")
     dtype = np.dtype("m8[ns]")
-    with pytest.raises(pd.errors.OutOfBoundsTimedelta):
-        pd.Series(values, dtype=dtype)
-    with pytest.raises(pd.errors.OutOfBoundsTimedelta):
-        cudf.Series(values, dtype=dtype)
+    valid = np.array([1], dtype=f"m8[{unit}]")
+    invalid = np.array([value], dtype=valid.dtype)
+    for data in (valid, {"x": valid}):
+        assert_eq(
+            pd.DataFrame(data, dtype=dtype), cudf.DataFrame(data, dtype=dtype)
+        )
+    for mod in (pd, cudf):
+        with pytest.raises(pd.errors.OutOfBoundsTimedelta):
+            mod.Series(invalid, dtype=dtype)
+        for data in (invalid, {"x": invalid}):
+            with pytest.raises(pd.errors.OutOfBoundsTimedelta):
+                mod.DataFrame(data, dtype=dtype)

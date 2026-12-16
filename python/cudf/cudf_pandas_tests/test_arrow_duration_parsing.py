@@ -13,7 +13,15 @@ from cudf.pandas.fast_slow_proxy import (
 )
 from cudf.pandas.module_accelerator import disable_module_accelerator
 
-_FAST_INTEGERS = ("42", "-7", "+7", str(2**53 - 1), str(-(2**53 - 1)))
+_FAST_INTEGERS = (
+    "42",
+    "-7",
+    "+7",
+    "+1000000001",
+    str(2**53 - 1),
+    str(-(2**53 - 1)),
+)
+_FAST_CLOCKS = ("2 days 01:02:03", "1 days 00:00:00.0", "1 days 00:00:00.5")
 
 
 @pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
@@ -21,7 +29,7 @@ _FAST_INTEGERS = ("42", "-7", "+7", str(2**53 - 1), str(-(2**53 - 1)))
     "value",
     [
         *_FAST_INTEGERS,
-        "2 days 01:02:03",
+        *_FAST_CLOCKS,
         "1 day",
         "1.5",
         "1_000",
@@ -51,9 +59,7 @@ def test_arrow_duration_parser_boundaries_match_pandas(unit, value):
         return
 
     actual = convert()
-    if value == "2 days 01:02:03" or (
-        PANDAS_GE_31 and value in _FAST_INTEGERS
-    ):
+    if value in _FAST_CLOCKS or (PANDAS_GE_31 and value in _FAST_INTEGERS):
         assert actual._fsproxy_state is _State.FAST
     with disable_module_accelerator():
         pd.testing.assert_series_equal(_slow_arg(actual), expected)

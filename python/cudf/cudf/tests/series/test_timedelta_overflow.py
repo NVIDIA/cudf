@@ -110,3 +110,26 @@ def test_timedelta_multiply_aligned_factors(dtype, data):
     else:
         assert_eq(expected, left * right)
         assert_eq(expected, right * left)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="checked timedelta multiplication"
+)
+@pytest.mark.parametrize("as_frame", [False, True])
+@pytest.mark.parametrize("labels", [[0, 0, 1], [0, 0, 2]])
+def test_timedelta_multiply_repeated_factors(labels, as_frame):
+    durations = pd.Series([1, -1, 1], index=labels, dtype="m8[ns]")
+    # Nullable integers retain the exact ticks before alignment. Only a
+    # missing label promotes a NumPy integer factor to float64.
+    values = [2**53 + 1, None]
+    factors = pd.Series(values, dtype="Int64")
+    if 2 in labels:
+        factors = factors.astype("float64")
+    left = cudf.from_pandas(durations)
+    right = cudf.Series(values, dtype="int64")
+    if as_frame:
+        durations, factors = durations.to_frame(), factors.to_frame()
+        left, right = left.to_frame(), right.to_frame()
+    expected = durations * factors
+    assert_eq(expected, left * right)
+    assert_eq(expected, right * left)

@@ -5159,6 +5159,63 @@ class IndexedFrame(Frame):
             f"Sampling from axis 1 is not implemented for {self.__class__}."
         )
 
+    def _align_duration_factors(self, other):
+        from cudf.core.join.join import Merge
+
+        # Join the rows once. Only an unmatched gather position promotes
+        # integer factors, not an existing null or a repeated label.
+        left, right = _unify_categorical_indexes(self.index, other.index)
+        nleft = self._num_columns
+        merge = Merge(
+            cudf.DataFrame._from_data(
+                dict(enumerate(self._columns)), index=left
+            ),
+            cudf.DataFrame._from_data(
+                dict(enumerate(other._columns, nleft)),
+                index=right.set_names(left.names),
+            ),
+            left_index=True,
+            right_index=True,
+            how="outer",
+            sort=True,
+            on=None,
+            left_on=None,
+            right_on=None,
+            indicator=False,
+            suffixes=(None, None),
+        )
+        merge.preserve_key_order = True
+        joined = merge.perform_merge()
+
+        def unpack(frame, partner, columns, unmatched):
+            out = frame._from_columns_like_self(list(columns))
+            out.index = joined.index
+            if unmatched:
+                for name, col in out._column_labels_and_values:
+                    duration = (
+                        partner._column
+                        if partner.ndim == 1
+                        else partner._data.get(name)
+                    )
+                    if (
+                        isinstance(col.dtype, np.dtype)
+                        and col.dtype.kind in "iu"
+                        and duration is not None
+                        and isinstance(duration.dtype, np.dtype)
+                        and duration.dtype.kind == "m"
+                    ):
+                        out._data[name] = col.astype(np.dtype(np.float64))
+            return out
+
+        return (
+            unpack(
+                self, other, joined._columns[:nleft], merge._left_unmatched
+            ),
+            unpack(
+                other, self, joined._columns[nleft:], merge._right_unmatched
+            ),
+        )
+
     def _binaryop(
         self,
         other: Any,
@@ -5169,46 +5226,32 @@ class IndexedFrame(Frame):
         **kwargs,
     ):
         reflect, op = self._check_reflected_op(op)
-        (
-            operands,
-            out_index,
-            ca_attributes,
-        ) = self._make_operands_and_index_for_binop(
-            other, op, fill_value, reflect, can_reindex
-        )
-        if operands is NotImplemented:
-            return NotImplemented
+        lhs, rhs = self, other
         if (
             PANDAS_GE_31
             and op == "__mul__"
             and isinstance(other, IndexedFrame)
             and self.ndim == other.ndim
-            and out_index is not None
-            and len(out_index) > min(len(self), len(other))
+            and any(
+                isinstance(col.dtype, np.dtype) and col.dtype.kind == "m"
+                for col in itertools.chain(self._columns, other._columns)
+            )
+            and (
+                self.index.nlevels == other.index.nlevels == 1
+                or self.index.names == other.index.names
+            )
+            and not self.index.equals(other.index)
         ):
-            # Only promote NumPy integer factors when alignment added rows.
-            # Pre-existing nulls in native cuDF must not round large integers.
-            def promote(factor, duration, source):
-                if (
-                    isinstance(duration, ColumnBase)
-                    and isinstance(duration.dtype, np.dtype)
-                    and duration.dtype.kind == "m"
-                    and isinstance(factor, ColumnBase)
-                    and isinstance(factor.dtype, np.dtype)
-                    and factor.dtype.kind in "iu"
-                    and len(factor) > len(source)
-                    and factor.null_count
-                ):
-                    return factor.astype(np.dtype(np.float64))
-                return factor
-
-            for name, (left, right, reflected, fill) in operands.items():
-                operands[name] = (
-                    promote(left, right, self),
-                    promote(right, left, other),
-                    reflected,
-                    fill,
-                )
+            lhs, rhs = self._align_duration_factors(other)
+        (
+            operands,
+            out_index,
+            ca_attributes,
+        ) = lhs._make_operands_and_index_for_binop(
+            rhs, op, fill_value, reflect, can_reindex
+        )
+        if operands is NotImplemented:
+            return NotImplemented
         # Mirror pandas' `__finalize__(self).__finalize__(other)` for binary
         # ops: `other`'s attrs override `self`'s when non-empty, and
         # `allows_duplicate_labels` is the AND of both inputs.

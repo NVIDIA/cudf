@@ -140,6 +140,7 @@ if TYPE_CHECKING:
         Axis,
         ColumnLike,
         Dtype,
+        DtypeObj,
         NoDefault,
         ScalarLike,
     )
@@ -875,6 +876,8 @@ def _array_to_column_accessor(
     data: np.ndarray | cupy.ndarray,
     columns: pd.Index | None,
     nan_as_null: bool,
+    *,
+    dtype: DtypeObj | None = None,
 ) -> ColumnAccessor:
     """Convert a 1D or 2D numpy or cupy array to a ColumnAccessor for DataFrame.__init__"""
     if data.ndim not in {1, 2}:
@@ -895,7 +898,11 @@ def _array_to_column_accessor(
         columns_labels = pd.RangeIndex(data.shape[1])
     ca = ColumnAccessor(
         {
-            column_label: as_column(data[:, i], nan_as_null=nan_as_null)
+            column_label: as_column(
+                data[:, i],
+                nan_as_null=nan_as_null,
+                dtype=dtype,
+            )
             for column_label, i in zip(
                 columns_labels, range(data.shape[1]), strict=True
             )
@@ -1311,8 +1318,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         elif hasattr(data, "__array_interface__"):
             arr_interface = data.__array_interface__
             if len(arr_interface["descr"]) == 1:
+                array = np.asarray(data, order="F")
+                # Check the requested resolution while converting calendar
+                # offsets, before a later cast could wrap the seconds.
+                column_dtype = None
+                if (
+                    dtype is not None
+                    and PANDAS_GE_31
+                    and array.dtype.kind == "m"
+                    and np.datetime_data(array.dtype)[0] in {"M", "Y"}
+                ):
+                    column_dtype, dtype = cudf.dtype(dtype), None
                 col_accessor = _array_to_column_accessor(
-                    np.asarray(data, order="F"), columns, nan_as_null
+                    array, columns, nan_as_null, dtype=column_dtype
                 )
                 if index is None:
                     index = cudf.RangeIndex(arr_interface["shape"][0])
@@ -7689,6 +7707,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 and common_dtype.kind == "M"
                 and method in {"std", "nanstd"}
             ):
+                # CuPy can return infinity when the number of observations
+                # is at most ddof. Mask it before casting to duration ticks.
+                cupy.copyto(result, cupy.nan, where=cupy.isinf(result))
                 if isinstance(common_dtype, pd.ArrowDtype):
                     result_dtype = pd.ArrowDtype(
                         pa.duration(common_dtype.pyarrow_dtype.unit)

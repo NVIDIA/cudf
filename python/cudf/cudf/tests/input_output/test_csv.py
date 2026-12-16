@@ -2967,3 +2967,26 @@ def test_categorical_timestamp_fill_precision(
             assert str(actual.value) == str(error)
         else:
             assert gdf.to_csv(na_rep=na_rep) == expected
+
+
+def test_csv_ignored_arrow_categorical_index():
+    values = pd.array(
+        [pd.Timestamp("2024-01-01"), None], dtype="timestamp[ns][pyarrow]"
+    )
+    pdf = pd.DataFrame({"v": [1, 2]}, index=pd.CategoricalIndex(values))
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(pdf).to_csv(index=False)
+    assert actual == pdf.to_csv(index=False)
+
+
+@pytest.mark.parametrize("stream_type", [StringIO, BytesIO])
+def test_csv_late_overflow_preserves_stream(stream_type):
+    stream = stream_type()
+    dtype = pd.DatetimeTZDtype("ns", "Asia/Kathmandu")
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame(
+            {"when": cudf.Series([0, 2**63 - 1], dtype="int64").astype(dtype)}
+        )
+        with pytest.raises(pd.errors.OutOfBoundsDatetime):
+            frame.to_csv(stream, index=False, chunksize=1)
+    assert not stream.getvalue()

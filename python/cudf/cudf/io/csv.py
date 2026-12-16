@@ -529,6 +529,7 @@ def to_csv(
     # categories dtype to write the actual data to csv. Remove this
     # workaround once following issue is fixed:
     # https://github.com/NVIDIA/cudf/issues/6661
+    categorical_index = index and isinstance(df.index, CategoricalIndex)
     categorical_levels = (
         index
         and isinstance(df.index, MultiIndex)
@@ -538,7 +539,7 @@ def to_csv(
     )
     if (
         any(isinstance(dtype, CategoricalDtype) for _, dtype in df._dtypes)
-        or isinstance(df.index, CategoricalIndex)
+        or categorical_index
         or categorical_levels
     ):
         df = df.copy(deep=False)
@@ -546,11 +547,9 @@ def to_csv(
             if isinstance(col.dtype, CategoricalDtype):
                 df._data[col_name] = _csv_categorical_values(col, na_rep)
 
-        if isinstance(df.index, CategoricalIndex):
+        if categorical_index:
             df.index = Index._from_column(
-                _csv_categorical_values(
-                    df.index._column, na_rep if index else ""
-                ),
+                _csv_categorical_values(df.index._column, na_rep),
                 name=df.index.name,
             )
         elif categorical_levels:
@@ -587,14 +586,13 @@ def to_csv(
     with ExitStack() as stack:
         sink = path_or_buf
         remote_file = ioutils.is_fsspec_open_file(sink)
-        local_chunked_file = (
-            format_datetimes
-            and 0 < rows_per_chunk < len(df)
-            and isinstance(sink, str)
-        )
+        chunked = format_datetimes and 0 < rows_per_chunk < len(df)
+        if chunked and not return_as_string:
+            # Check caller-owned streams as well as file paths before the
+            # first write. A later chunk can overflow its local timestamp.
+            _validate_csv_timezone_bounds(df, index, rows_per_chunk)
+        local_chunked_file = chunked and isinstance(sink, str)
         if remote_file or local_chunked_file:
-            if format_datetimes and rows_per_chunk < len(df):
-                _validate_csv_timezone_bounds(df, index, rows_per_chunk)
             # Building writer options can also fail. Validate them before
             # opening the destination, without serializing the first chunk.
             write_chunk(
@@ -664,7 +662,7 @@ def _csv_categorical_values(col, na_rep, *, is_level=False):
 
 
 def _validate_csv_timezone_bounds(table, index, rows_per_chunk):
-    """Check later chunks before opening a path that could be overwritten."""
+    """Check later chunks before writing to the destination."""
     columns = [*(table.index._columns if index else ()), *table._columns]
     bounds = np.iinfo(np.int64)
     for col in columns:

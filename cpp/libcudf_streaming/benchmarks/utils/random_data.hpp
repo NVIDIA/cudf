@@ -9,6 +9,7 @@
 #include <cudf/types.hpp>
 
 #include <cuda/buffer>
+#include <cuda/memory_resource>
 
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/utils/misc.hpp>
@@ -52,7 +53,7 @@ cuda::device_buffer<std::int32_t> random_device_vector(std::size_t nelem,
                                                        std::int32_t min_val,
                                                        std::int32_t max_val,
                                                        cuda::stream_ref stream,
-                                                       rmm::device_async_resource_ref mr);
+                                                       cuda::mr::device_resource_ref mr);
 
 /**
  * @brief Generates a random numeric column (std::int32_t).
@@ -108,4 +109,4 @@ cudf::table random_table(cudf::size_type ncolumns,
  *
  * @throws std::invalid_argument if the memory type of `buffer` isn't supported.
  */
-void random_fill(rapidsmpf::Buffer& buffer, rmm::device_async_resource_ref mr);
+void random_fill(rapidsmpf::Buffer& buffer, cuda::mr::device_resource_ref mr);

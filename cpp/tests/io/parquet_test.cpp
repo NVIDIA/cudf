@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -7,7 +7,7 @@
 
 // NOTE: this file exists to define the parquet test's `main()` function.
 // `main()` is kept in its own compilation unit to keep the compilation time for
-// PARQUET_TEST at a minimum.
+// the Parquet tests at a minimum.
 //
 // Do not add any test definitions to this file.
 

@@ -17,9 +17,9 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.Random;
 import java.util.function.Consumer;
-import java.util.function.Supplier;
 
 import static ai.rapids.cudf.AssertUtils.assertColumnsAreEqual;
+import static ai.rapids.cudf.AssertUtils.assertThrowsWithMessageMatching;
 import static org.junit.jupiter.api.Assertions.*;
 
 public class DecimalColumnVectorTest extends CudfTestBase {
@@ -27,6 +27,15 @@ public class DecimalColumnVectorTest extends CudfTestBase {
   private static final int dec32Scale = 4;
   private static final int dec64Scale = 10;
   private static final int dec128Scale = 30;
+
+  private static final BigInteger TEN_10 = BigInteger.TEN.pow(10);
+  private static final BigInteger TEN_20 = BigInteger.TEN.pow(20);
+  private static final DType WIDE_OUT_TYPE = DType.create(DType.DTypeEnum.DECIMAL128, -20);
+  private static final String CUDF_FAILURE = "CUDF failure at: \\S+:\\d+: ";
+  private static final String DIVISION_BY_ZERO_AT_ROW_0 =
+      "Decimal division failed at row 0 with error `DIVISION_BY_ZERO` \\(1\\)";
+  private static final String OVERFLOW_AT_ROW_0 =
+      "Decimal division failed at row 0 with error `ARITHMETIC_OVERFLOW` \\(2\\)";
 
   private static final BigDecimal[] decimal32Zoo = new BigDecimal[20];
   private static final BigDecimal[] decimal64Zoo = new BigDecimal[20];
@@ -434,7 +443,7 @@ public class DecimalColumnVectorTest extends CudfTestBase {
   }
 
   @Test
-  public void testDivideDecimalWiderOutputType() {
+  public void testDivideDecimalColumnColumnWiderOutputType() {
     DType outType = DType.create(DType.DTypeEnum.DECIMAL128, -6);
     // 1.00/3.00, 2.00/3.00, -1.00/7.00
     try (ColumnVector lhs = ColumnVector.decimalFromLongs(-2, 100, 200, -100);
@@ -485,12 +494,16 @@ public class DecimalColumnVectorTest extends CudfTestBase {
       assertColumnsAreEqual(expected, result);
       assertColumnsAreEqual(expectedAllNull, allNull);
     }
-    DType tieType = DType.create(DType.DTypeEnum.DECIMAL64, -2);
+  }
+
+  @Test
+  public void testDivideDecimalScalarColumnRoundingTies() {
+    DType outType = DType.create(DType.DTypeEnum.DECIMAL64, -2);
     // 1/8, 1/-8
     try (Scalar lhs = Scalar.fromDecimal(0, 1L);
          ColumnVector rhs = ColumnVector.decimalFromInts(0, 8, -8);
-         ColumnVector halfUp = lhs.divideDecimal(rhs, tieType, ErrorPolicy.NULLIFY, RoundMode.HALF_UP);
-         ColumnVector halfEven = lhs.divideDecimal(rhs, tieType, ErrorPolicy.NULLIFY, RoundMode.HALF_EVEN);
+         ColumnVector halfUp = lhs.divideDecimal(rhs, outType, ErrorPolicy.NULLIFY, RoundMode.HALF_UP);
+         ColumnVector halfEven = lhs.divideDecimal(rhs, outType, ErrorPolicy.NULLIFY, RoundMode.HALF_EVEN);
          ColumnVector expectedHalfUp = ColumnVector.decimalFromLongs(-2, 13L, -13L);
          ColumnVector expectedHalfEven = ColumnVector.decimalFromLongs(-2, 12L, -12L)) {
       assertColumnsAreEqual(expectedHalfUp, halfUp);
@@ -499,52 +512,131 @@ public class DecimalColumnVectorTest extends CudfTestBase {
   }
 
   @Test
-  public void testDivideDecimalWideIntermediate() {
-    DType outType = DType.create(DType.DTypeEnum.DECIMAL128, -20);
-    BigInteger ten10 = BigInteger.TEN.pow(10);
-    BigInteger ten20 = BigInteger.TEN.pow(20);
-    // 1.0000000000/1.00000000000000000000, -1.0000000000/1.00000000000000000000,
-    // 3.0000000000/-1.00000000000000000000, at scale -20, rescale the dividends to 10^40
-    try (ColumnVector lhs = ColumnVector.decimalFromBigInt(-10, ten10, ten10.negate(),
-             ten10.multiply(BigInteger.valueOf(3)));
-         ColumnVector rhs = ColumnVector.decimalFromBigInt(-20, ten20, ten20, ten20.negate());
-         Scalar lhsScalar = Scalar.fromDecimal(-10, ten10);
-         Scalar rhsScalar = Scalar.fromDecimal(-20, ten20);
-         ColumnVector byDefault = lhs.divideDecimal(rhs, outType, ErrorPolicy.NULLIFY);
-         ColumnVector standard = lhs.divideDecimal(rhs, outType, ErrorPolicy.NULLIFY, RoundMode.HALF_UP,
-             DecimalIntermediate.STANDARD);
-         ColumnVector standardVS = lhs.divideDecimal(rhsScalar, outType, ErrorPolicy.NULLIFY, RoundMode.HALF_UP,
-             DecimalIntermediate.STANDARD);
-         ColumnVector standardSV = lhsScalar.divideDecimal(rhs, outType, ErrorPolicy.NULLIFY, RoundMode.HALF_UP,
-             DecimalIntermediate.STANDARD);
-         ColumnVector wide = lhs.divideDecimal(rhs, outType, ErrorPolicy.NULLIFY, RoundMode.HALF_UP,
-             DecimalIntermediate.WIDE);
-         ColumnVector wideVS = lhs.divideDecimal(rhsScalar, outType, ErrorPolicy.NULLIFY, RoundMode.HALF_EVEN,
-             DecimalIntermediate.WIDE);
-         ColumnVector wideSV = lhsScalar.divideDecimal(rhs, outType, ErrorPolicy.NULLIFY, RoundMode.HALF_EVEN,
-             DecimalIntermediate.WIDE);
-         ColumnVector expectedNull = ColumnVector.decimalFromBigInt(-20, null, null, null);
-         ColumnVector expectedWide = ColumnVector.decimalFromBigInt(-20, ten20, ten20.negate(),
-             ten20.multiply(BigInteger.valueOf(-3)));
-         ColumnVector expectedWideVS = ColumnVector.decimalFromBigInt(-20, ten20, ten20.negate(),
-             ten20.multiply(BigInteger.valueOf(3)));
-         ColumnVector expectedWideSV = ColumnVector.decimalFromBigInt(-20, ten20, ten20,
-             ten20.negate())) {
-      assertColumnsAreEqual(expectedNull, byDefault);
-      assertColumnsAreEqual(expectedNull, standard);
-      assertColumnsAreEqual(expectedNull, standardVS);
-      assertColumnsAreEqual(expectedNull, standardSV);
-      assertColumnsAreEqual(expectedWide, wide);
-      assertColumnsAreEqual(expectedWideVS, wideVS);
-      assertColumnsAreEqual(expectedWideSV, wideSV);
+  public void testDivideDecimalColumnScalarWiderOutputType() {
+    DType outType = DType.create(DType.DTypeEnum.DECIMAL128, -6);
+    // 1.00/3.00, 2.00/3.00, -1.00/3.00
+    try (ColumnVector lhs = ColumnVector.decimalFromLongs(-2, 100, 200, -100);
+         Scalar rhs = Scalar.fromDecimal(-2, 300L);
+         ColumnVector result = lhs.divideDecimal(rhs, outType, ErrorPolicy.NULLIFY);
+         ColumnVector expected = ColumnVector.decimalFromBigInt(-6,
+             BigInteger.valueOf(333333), BigInteger.valueOf(666667),
+             BigInteger.valueOf(-333333))) {
+      assertColumnsAreEqual(expected, result);
     }
   }
 
   @Test
-  public void testDivideDecimalPropagate() {
+  public void testDivideDecimalScalarColumnWiderOutputType() {
+    DType outType = DType.create(DType.DTypeEnum.DECIMAL128, -6);
+    // 1.00/3.00, 1.00/-7.00, 1.00/8.00
+    try (Scalar lhs = Scalar.fromDecimal(-2, 100L);
+         ColumnVector rhs = ColumnVector.decimalFromLongs(-2, 300, -700, 800);
+         ColumnVector result = lhs.divideDecimal(rhs, outType, ErrorPolicy.NULLIFY);
+         ColumnVector expected = ColumnVector.decimalFromBigInt(-6,
+             BigInteger.valueOf(333333), BigInteger.valueOf(-142857),
+             BigInteger.valueOf(125000))) {
+      assertColumnsAreEqual(expected, result);
+    }
+  }
+
+  @Test
+  public void testDivideDecimalNarrowerOutputType() {
+    DType outType = DType.create(DType.DTypeEnum.DECIMAL32, -2);
+    // 123.45/2, 999999999.00/100, 1000000000.00/100, -123.45/5, 19999999.99/2. DECIMAL32 holds at
+    // most 9 digits, so the third quotient overflows, and so does the fifth once rounded up.
+    try (ColumnVector lhs = ColumnVector.decimalFromLongs(-2, 12345L, 99999999900L,
+             100000000000L, -12345L, 1999999999L);
+         ColumnVector rhs = ColumnVector.decimalFromLongs(0, 2L, 100L, 100L, 5L, 2L);
+         ColumnVector result = lhs.divideDecimal(rhs, outType, ErrorPolicy.NULLIFY);
+         ColumnVector expected =
+             ColumnVector.decimalFromBoxedInts(-2, 6173, 999999999, null, -2469, null)) {
+      assertColumnsAreEqual(expected, result);
+      assertThrowsWithMessageMatching(CudfException.class,
+          "Decimal division failed at row 2 with error `ARITHMETIC_OVERFLOW` \\(2\\)",
+          () -> lhs.divideDecimal(rhs, outType, ErrorPolicy.PROPAGATE));
+    }
+  }
+
+  @Test
+  public void testDivideDecimalFewerDecimalPlaces() {
+    DType outType = DType.create(DType.DTypeEnum.DECIMAL64, -1);
+    // 1.2345/2.0, 0.2500/1.0, -0.3500/1.0, 9.9999/0.1
+    try (ColumnVector lhs = ColumnVector.decimalFromLongs(-4, 12345L, 2500L, -3500L, 99999L);
+         ColumnVector rhs = ColumnVector.decimalFromLongs(-1, 20L, 10L, 10L, 1L);
+         ColumnVector halfUp = lhs.divideDecimal(rhs, outType, ErrorPolicy.NULLIFY, RoundMode.HALF_UP);
+         ColumnVector halfEven = lhs.divideDecimal(rhs, outType, ErrorPolicy.NULLIFY, RoundMode.HALF_EVEN);
+         ColumnVector expectedHalfUp = ColumnVector.decimalFromLongs(-1, 6L, 3L, -4L, 1000L);
+         ColumnVector expectedHalfEven = ColumnVector.decimalFromLongs(-1, 6L, 2L, -4L, 1000L)) {
+      assertColumnsAreEqual(expectedHalfUp, halfUp);
+      assertColumnsAreEqual(expectedHalfEven, halfEven);
+    }
+  }
+
+  @Test
+  public void testDivideDecimalColumnColumnWideIntermediate() {
+    // 1.0000000000/1.00000000000000000000, -1.0000000000/1.00000000000000000000,
+    // 3.0000000000/-1.00000000000000000000, at scale -20, rescale the dividends to 10^40
+    try (ColumnVector lhs = ColumnVector.decimalFromBigInt(-10, TEN_10, TEN_10.negate(),
+             TEN_10.multiply(BigInteger.valueOf(3)));
+         ColumnVector rhs = ColumnVector.decimalFromBigInt(-20, TEN_20, TEN_20, TEN_20.negate());
+         ColumnVector byDefault = lhs.divideDecimal(rhs, WIDE_OUT_TYPE, ErrorPolicy.NULLIFY);
+         ColumnVector standard = lhs.divideDecimal(rhs, WIDE_OUT_TYPE, ErrorPolicy.NULLIFY,
+             RoundMode.HALF_UP, DecimalIntermediate.STANDARD);
+         ColumnVector wide = lhs.divideDecimal(rhs, WIDE_OUT_TYPE, ErrorPolicy.NULLIFY,
+             RoundMode.HALF_UP, DecimalIntermediate.WIDE);
+         ColumnVector expectedNull = ColumnVector.decimalFromBigInt(-20, null, null, null);
+         ColumnVector expectedWide = ColumnVector.decimalFromBigInt(-20, TEN_20, TEN_20.negate(),
+             TEN_20.multiply(BigInteger.valueOf(-3)))) {
+      assertColumnsAreEqual(expectedNull, byDefault);
+      assertColumnsAreEqual(expectedNull, standard);
+      assertColumnsAreEqual(expectedWide, wide);
+    }
+  }
+
+  @Test
+  public void testDivideDecimalColumnScalarWideIntermediate() {
+    // 1.0000000000, -1.0000000000 and 3.0000000000 divided by 1.00000000000000000000
+    try (ColumnVector lhs = ColumnVector.decimalFromBigInt(-10, TEN_10, TEN_10.negate(),
+             TEN_10.multiply(BigInteger.valueOf(3)));
+         Scalar rhs = Scalar.fromDecimal(-20, TEN_20);
+         ColumnVector byDefault = lhs.divideDecimal(rhs, WIDE_OUT_TYPE, ErrorPolicy.NULLIFY);
+         ColumnVector standard = lhs.divideDecimal(rhs, WIDE_OUT_TYPE, ErrorPolicy.NULLIFY,
+             RoundMode.HALF_UP, DecimalIntermediate.STANDARD);
+         ColumnVector wide = lhs.divideDecimal(rhs, WIDE_OUT_TYPE, ErrorPolicy.NULLIFY,
+             RoundMode.HALF_EVEN, DecimalIntermediate.WIDE);
+         ColumnVector expectedNull = ColumnVector.decimalFromBigInt(-20, null, null, null);
+         ColumnVector expectedWide = ColumnVector.decimalFromBigInt(-20, TEN_20, TEN_20.negate(),
+             TEN_20.multiply(BigInteger.valueOf(3)))) {
+      assertColumnsAreEqual(expectedNull, byDefault);
+      assertColumnsAreEqual(expectedNull, standard);
+      assertColumnsAreEqual(expectedWide, wide);
+    }
+  }
+
+  @Test
+  public void testDivideDecimalScalarColumnWideIntermediate() {
+    // 1.0000000000 divided by 1.00000000000000000000, 1.00000000000000000000 and
+    // -1.00000000000000000000
+    try (Scalar lhs = Scalar.fromDecimal(-10, TEN_10);
+         ColumnVector rhs = ColumnVector.decimalFromBigInt(-20, TEN_20, TEN_20, TEN_20.negate());
+         ColumnVector byDefault = lhs.divideDecimal(rhs, WIDE_OUT_TYPE, ErrorPolicy.NULLIFY);
+         ColumnVector standard = lhs.divideDecimal(rhs, WIDE_OUT_TYPE, ErrorPolicy.NULLIFY,
+             RoundMode.HALF_UP, DecimalIntermediate.STANDARD);
+         ColumnVector wide = lhs.divideDecimal(rhs, WIDE_OUT_TYPE, ErrorPolicy.NULLIFY,
+             RoundMode.HALF_EVEN, DecimalIntermediate.WIDE);
+         ColumnVector expectedNull = ColumnVector.decimalFromBigInt(-20, null, null, null);
+         ColumnVector expectedWide = ColumnVector.decimalFromBigInt(-20, TEN_20, TEN_20,
+             TEN_20.negate())) {
+      assertColumnsAreEqual(expectedNull, byDefault);
+      assertColumnsAreEqual(expectedNull, standard);
+      assertColumnsAreEqual(expectedWide, wide);
+    }
+  }
+
+  @Test
+  public void testDivideDecimalColumnColumnPropagate() {
     DType outType = DType.create(DType.DTypeEnum.DECIMAL32, -1);
     DType intType = DType.create(DType.DTypeEnum.DECIMAL32, 0);
-    DType wideType = DType.create(DType.DTypeEnum.DECIMAL128, -20);
     // 2.5/2, null/1 and 1.0/null succeed, since null inputs are not errors
     try (ColumnVector lhs = ColumnVector.decimalFromBoxedInts(-1, 25, null, 10);
          ColumnVector rhs = ColumnVector.decimalFromBoxedInts(0, 2, 1, null);
@@ -552,43 +644,115 @@ public class DecimalColumnVectorTest extends CudfTestBase {
          ColumnVector tooLarge = ColumnVector.decimalFromInts(0, 1000000000);
          ColumnVector ones = ColumnVector.decimalFromInts(0, 1);
          // 1.0000000000/1.00000000000000000000 at scale -20 rescales the dividend to 10^40
-         ColumnVector wideLhs = ColumnVector.decimalFromBigInt(-10, BigInteger.TEN.pow(10));
-         ColumnVector wideOne = ColumnVector.decimalFromBigInt(-20, BigInteger.TEN.pow(20));
-         Scalar zero = Scalar.fromDecimal(0, 0L);
-         Scalar one = Scalar.fromDecimal(0, 1L);
+         ColumnVector wideLhs = ColumnVector.decimalFromBigInt(-10, TEN_10);
+         ColumnVector wideOne = ColumnVector.decimalFromBigInt(-20, TEN_20);
          ColumnVector result = lhs.divideDecimal(rhs, outType, ErrorPolicy.PROPAGATE);
          ColumnVector expected = ColumnVector.decimalFromBoxedInts(-1, 13, null, null);
-         ColumnVector wide = wideLhs.divideDecimal(wideOne, wideType, ErrorPolicy.PROPAGATE,
+         ColumnVector wide = wideLhs.divideDecimal(wideOne, WIDE_OUT_TYPE, ErrorPolicy.PROPAGATE,
              RoundMode.HALF_UP, DecimalIntermediate.WIDE)) {
       assertColumnsAreEqual(expected, result);
       assertColumnsAreEqual(wideOne, wide);
-      assertErrorCode("ARITHMETIC_OVERFLOW",
-          () -> wideLhs.divideDecimal(wideOne, wideType, ErrorPolicy.PROPAGATE,
+      assertThrowsWithMessageMatching(CudfException.class, OVERFLOW_AT_ROW_0,
+          () -> wideLhs.divideDecimal(wideOne, WIDE_OUT_TYPE, ErrorPolicy.PROPAGATE,
               RoundMode.HALF_UP, DecimalIntermediate.STANDARD));
-      assertErrorCode("DIVISION_BY_ZERO",
+      assertThrowsWithMessageMatching(CudfException.class, DIVISION_BY_ZERO_AT_ROW_0,
           () -> lhs.divideDecimal(zeros, outType, ErrorPolicy.PROPAGATE));
-      assertErrorCode("DIVISION_BY_ZERO",
-          () -> lhs.divideDecimal(zero, outType, ErrorPolicy.PROPAGATE));
-      assertErrorCode("DIVISION_BY_ZERO",
-          () -> one.divideDecimal(zeros, outType, ErrorPolicy.PROPAGATE));
-      assertErrorCode("ARITHMETIC_OVERFLOW",
+      assertThrowsWithMessageMatching(CudfException.class, OVERFLOW_AT_ROW_0,
           () -> tooLarge.divideDecimal(ones, intType, ErrorPolicy.PROPAGATE));
     }
   }
 
-  private static void assertErrorCode(String code, Supplier<ColumnVector> divide) {
-    CudfException e = assertThrows(CudfException.class, () -> divide.get().close());
-    assertTrue(e.getMessage().contains(code), e.getMessage());
+  @Test
+  public void testDivideDecimalColumnScalarPropagate() {
+    DType outType = DType.create(DType.DTypeEnum.DECIMAL32, -1);
+    DType intType = DType.create(DType.DTypeEnum.DECIMAL32, 0);
+    // 2.5/1, null/1 and 1.0/1
+    try (ColumnVector lhs = ColumnVector.decimalFromBoxedInts(-1, 25, null, 10);
+         ColumnVector tooLarge = ColumnVector.decimalFromInts(0, 1000000000);
+         Scalar zero = Scalar.fromDecimal(0, 0);
+         Scalar one = Scalar.fromDecimal(0, 1);
+         ColumnVector result = lhs.divideDecimal(one, outType, ErrorPolicy.PROPAGATE)) {
+      assertColumnsAreEqual(lhs, result);
+      assertThrowsWithMessageMatching(CudfException.class, DIVISION_BY_ZERO_AT_ROW_0,
+          () -> lhs.divideDecimal(zero, outType, ErrorPolicy.PROPAGATE));
+      assertThrowsWithMessageMatching(CudfException.class, OVERFLOW_AT_ROW_0,
+          () -> tooLarge.divideDecimal(one, intType, ErrorPolicy.PROPAGATE));
+    }
   }
 
   @Test
-  public void testDivideDecimalInvalidTypes() {
+  public void testDivideDecimalScalarColumnPropagate() {
+    DType outType = DType.create(DType.DTypeEnum.DECIMAL32, -1);
+    DType intType = DType.create(DType.DTypeEnum.DECIMAL32, 0);
+    // 1/2, 1/1 and 1/null
+    try (Scalar one = Scalar.fromDecimal(0, 1);
+         Scalar tooLarge = Scalar.fromDecimal(0, 1000000000);
+         ColumnVector rhs = ColumnVector.decimalFromBoxedInts(0, 2, 1, null);
+         ColumnVector zeros = ColumnVector.decimalFromBoxedInts(0, 0, 1, null);
+         ColumnVector result = one.divideDecimal(rhs, outType, ErrorPolicy.PROPAGATE);
+         ColumnVector expected = ColumnVector.decimalFromBoxedInts(-1, 5, 10, null)) {
+      assertColumnsAreEqual(expected, result);
+      assertThrowsWithMessageMatching(CudfException.class, DIVISION_BY_ZERO_AT_ROW_0,
+          () -> one.divideDecimal(zeros, outType, ErrorPolicy.PROPAGATE));
+      // 1000000000/2 fits, so the first overflow is 1000000000/1
+      assertThrowsWithMessageMatching(CudfException.class,
+          "Decimal division failed at row 1 with error `ARITHMETIC_OVERFLOW` \\(2\\)",
+          () -> tooLarge.divideDecimal(rhs, intType, ErrorPolicy.PROPAGATE));
+    }
+  }
+
+  @Test
+  public void testDivideDecimalColumnColumnInvalidTypes() {
     DType decimalType = DType.create(DType.DTypeEnum.DECIMAL32, 0);
     try (ColumnVector ints = ColumnVector.fromInts(1, 2);
          ColumnVector decimals = ColumnVector.decimalFromInts(0, 1, 2)) {
-      assertThrows(CudfException.class, () -> ints.divideDecimal(decimals, decimalType, ErrorPolicy.NULLIFY));
-      assertThrows(CudfException.class, () -> decimals.divideDecimal(ints, decimalType, ErrorPolicy.NULLIFY));
-      assertThrows(CudfException.class, () -> decimals.divideDecimal(decimals, DType.INT32, ErrorPolicy.NULLIFY));
+      assertThrowsWithMessageMatching(CudfException.class,
+          CUDF_FAILURE + "Columns must be decimal type",
+          () -> ints.divideDecimal(decimals, decimalType, ErrorPolicy.NULLIFY));
+      assertThrowsWithMessageMatching(CudfException.class,
+          CUDF_FAILURE + "Columns must be decimal type",
+          () -> decimals.divideDecimal(ints, decimalType, ErrorPolicy.NULLIFY));
+      assertThrowsWithMessageMatching(CudfException.class,
+          CUDF_FAILURE + "Output type must be a decimal type",
+          () -> decimals.divideDecimal(decimals, DType.INT32, ErrorPolicy.NULLIFY));
+    }
+  }
+
+  @Test
+  public void testDivideDecimalColumnScalarInvalidTypes() {
+    DType decimalType = DType.create(DType.DTypeEnum.DECIMAL32, 0);
+    try (ColumnVector ints = ColumnVector.fromInts(1, 2);
+         ColumnVector decimals = ColumnVector.decimalFromInts(0, 1, 2);
+         Scalar intScalar = Scalar.fromInt(1);
+         Scalar decimalScalar = Scalar.fromDecimal(0, 1)) {
+      assertThrowsWithMessageMatching(CudfException.class,
+          CUDF_FAILURE + "Column and scalar must be decimal type",
+          () -> ints.divideDecimal(decimalScalar, decimalType, ErrorPolicy.NULLIFY));
+      assertThrowsWithMessageMatching(CudfException.class,
+          CUDF_FAILURE + "Column and scalar must be decimal type",
+          () -> decimals.divideDecimal(intScalar, decimalType, ErrorPolicy.NULLIFY));
+      assertThrowsWithMessageMatching(CudfException.class,
+          CUDF_FAILURE + "Output type must be a decimal type",
+          () -> decimals.divideDecimal(decimalScalar, DType.INT32, ErrorPolicy.NULLIFY));
+    }
+  }
+
+  @Test
+  public void testDivideDecimalScalarColumnInvalidTypes() {
+    DType decimalType = DType.create(DType.DTypeEnum.DECIMAL32, 0);
+    try (ColumnVector ints = ColumnVector.fromInts(1, 2);
+         ColumnVector decimals = ColumnVector.decimalFromInts(0, 1, 2);
+         Scalar intScalar = Scalar.fromInt(1);
+         Scalar decimalScalar = Scalar.fromDecimal(0, 1)) {
+      assertThrowsWithMessageMatching(CudfException.class,
+          CUDF_FAILURE + "Column and scalar must be decimal type",
+          () -> intScalar.divideDecimal(decimals, decimalType, ErrorPolicy.NULLIFY));
+      assertThrowsWithMessageMatching(CudfException.class,
+          CUDF_FAILURE + "Column and scalar must be decimal type",
+          () -> decimalScalar.divideDecimal(ints, decimalType, ErrorPolicy.NULLIFY));
+      assertThrowsWithMessageMatching(CudfException.class,
+          CUDF_FAILURE + "Output type must be a decimal type",
+          () -> decimalScalar.divideDecimal(decimals, DType.INT32, ErrorPolicy.NULLIFY));
     }
   }
 }

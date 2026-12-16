@@ -92,6 +92,24 @@ rapids-logger "Run polars tests"
 trap ERR
 set -e
 
+if [[ "${CI:-false}" == "true" && "${RAPIDS_BUILD_TYPE:-}" == "pull-request" && -n "${RAPIDS_ARTIFACTS_DIR:-}" ]]; then
+    rapids-logger "Summarize polars fallback diagnostics"
+    report_dir=$(mktemp -d)
+    if [[ -d "${RAPIDS_ARTIFACTS_DIR}" ]]; then
+        find "${RAPIDS_ARTIFACTS_DIR}" -maxdepth 1 -name "cudf-polars-fallback-${GITHUB_RUN_ID:-*}-*.json" -exec cp -t "${report_dir}" -- {} +
+    fi
+    summary_args=()
+    if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+        summary_args=(--summary-file "${GITHUB_STEP_SUMMARY}")
+    fi
+    # Diagnostics must not replace the test suite's pass/fail signal.
+    python ci/analyze_cudf_polars_fallbacks.py \
+        --reports-dir "${report_dir}" \
+        --output-dir cudf-polars-fallback-diagnostics \
+        "${summary_args[@]}" || true
+    rm -rf "${report_dir}"
+fi
+
 if [ ${EXITCODE} != 0 ]; then
     rapids-logger "Running polars test suite FAILED: exitcode ${EXITCODE}"
 else

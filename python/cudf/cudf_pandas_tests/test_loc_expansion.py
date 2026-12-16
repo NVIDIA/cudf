@@ -305,3 +305,23 @@ def test_loc_boolean_column_stays_object_after_fill(monkeypatch):
                 )
             assert_eq(actual._fsproxy_wrapped, expected)
     assert_eq(actual._fsproxy_slow, expected)
+
+
+@pytest.mark.parametrize("filled", [False, True])
+@pytest.mark.parametrize("side", ["left", "right", "both"])
+def test_loc_expanded_boolean_arithmetic(filled, side):
+    def add(module):
+        frame = module.DataFrame({"a": [1, 2]})
+        frame.loc[0, "flag"] = True
+        if filled:
+            frame.loc[1, "flag"] = False
+        if side == "both":
+            return frame["flag"] + frame["flag"]
+        other = module.Series([True, False])
+        if side == "left":
+            return frame["flag"] + other
+        return other + frame["flag"]
+
+    expected = add(pd)
+    actual = add(xpd)
+    pd.testing.assert_series_equal(actual._fsproxy_slow, expected)

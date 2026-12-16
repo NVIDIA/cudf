@@ -445,3 +445,45 @@ def test_loc_warning_hook_creates_row_before_failed_overwrite(
         with pytest.raises(TypeError, match="Invalid value"):
             frame.loc[1] = value
     assert_eq(frame, pd.DataFrame({"a": [1.0, 3.0], "b": [2, 4]}))
+
+
+def test_loc_expansion_with_column_iterator():
+    expected = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.loc[2, iter(["a"])] = 5
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("copy", [True, False])
+@pytest.mark.parametrize("filled", [True, False])
+def test_loc_expanded_boolean_cast(copy, filled):
+    expected = pd.DataFrame({"a": [1, 2]})
+    actual = cudf.from_pandas(expected)
+    with cudf.option_context("mode.pandas_compatible", True):
+        for frame in (actual, expected):
+            frame.loc[0, "flag"] = True
+            if filled:
+                frame.loc[1, "flag"] = False
+        result = actual.astype({"flag": "bool"}, copy=copy)
+        assert_eq(result, expected.astype({"flag": "bool"}))
+        assert result.dtypes["flag"] == np.dtype("bool")
+        assert actual.copy(deep=copy).dtypes["flag"] == np.dtype("object")
+        assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_loc_expanded_boolean_concat(reverse):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"a": [1, 2]})
+        frame.loc[0, "flag"] = True
+        frame.loc[1, "flag"] = False
+        inputs = [cudf.Series([False]), frame["flag"]]
+        if reverse:
+            inputs.reverse()
+        actual = cudf.concat(inputs, ignore_index=True)
+        expected = pd.concat(
+            [s.to_pandas() for s in inputs], ignore_index=True
+        )
+        assert actual.dtype == np.dtype("bool")
+        pd.testing.assert_series_equal(actual.to_pandas(), expected)

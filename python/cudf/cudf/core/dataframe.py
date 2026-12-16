@@ -357,6 +357,9 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
         if isinstance(key[0], Iterator):
             # Validation and per-column assignment must reuse the same labels.
             key = (list(key[0]), key[1])
+        if isinstance(key[1], Iterator):
+            # Staging and warning retries need the same column selection.
+            key = (key[0], list(key[1]))
 
         # Distinct NaN objects can denote the same column in pandas,
         # even though lookup in the underlying mapping compares identity.

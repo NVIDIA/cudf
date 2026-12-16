@@ -380,6 +380,18 @@ class NumericalColumn(NumericalBaseColumn):
             "__eq__",
             "__ne__",
         }
+        if (
+            op not in cmp_ops
+            and op not in {"NULL_EQUALS", "NULL_NOT_EQUALS"}
+            and (
+                self._is_pandas_object
+                or isinstance(other, ColumnBase)
+                and other._is_pandas_object
+            )
+        ):
+            # Python object arithmetic (e.g. True + True == 2) cannot use
+            # a boolean result buffer. Let pandas determine the result.
+            raise NotImplementedError("Arithmetic requires object storage")
         out_dtype = None
         if op in {"__truediv__", "__rtruediv__"}:
             # Division with integer types results in a suitable float.
@@ -901,7 +913,14 @@ class NumericalColumn(NumericalBaseColumn):
 
     def as_numerical_column(self, dtype: DtypeObj) -> NumericalColumn:
         if dtype == self.dtype:
-            return self
+            if self.dtype is dtype or not self._is_pandas_object:
+                return self
+            # Missing entries of an object boolean are NaN, and bool(NaN)
+            # is True. Keep the source column's mask and metadata intact.
+            col = self.fillna(True) if self.has_nulls() else self
+            return cast(
+                "NumericalColumn", ColumnBase.create(col.plc_column, dtype)
+            )
 
         if cudf.get_option("mode.pandas_compatible"):
             if (

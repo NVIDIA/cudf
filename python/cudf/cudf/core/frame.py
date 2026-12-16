@@ -494,6 +494,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
         if not copy:
             if all(
                 dtype.get(col_name, col.dtype) == col.dtype
+                and not col._is_pandas_object
                 for col_name, col in self._column_labels_and_values
             ):
                 return self.copy(deep=False)

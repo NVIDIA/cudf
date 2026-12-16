@@ -737,17 +737,19 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         return self._dtype
 
     @property
-    def _pandas_dtype(self) -> DtypeObj:
-        """Logical dtype for pandas, even after filling the last missing value."""
+    def _is_pandas_object(self) -> bool:
         dtype = self.dtype
-        if (
+        return (
             isinstance(dtype, np.dtype)
             and dtype.kind == "b"
-            and dtype.metadata
-            and dtype.metadata.get("cudf_pandas_object")
-        ):
-            return np.dtype("object")
-        return dtype
+            and dtype.metadata is not None
+            and bool(dtype.metadata.get("cudf_pandas_object"))
+        )
+
+    @property
+    def _pandas_dtype(self) -> DtypeObj:
+        """Logical dtype for pandas, even after filling the last missing value."""
+        return np.dtype("object") if self._is_pandas_object else self.dtype
 
     @cached_property
     def size(self) -> int:
@@ -1203,9 +1205,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             # xref https://github.com/NVIDIA/cudf/issues/21120
             # TODO: Revisit using pa_array.to_pandas() once pandas 3.0 is supported
             np_array = pa_array.to_numpy(zero_copy_only=False, writable=True)
-            if self.dtype.kind == "b" and self._pandas_dtype == np.dtype(
-                "object"
-            ):
+            if self._is_pandas_object:
                 # Arrow uses None for null booleans. pandas expansion uses
                 # object NaN while cuDF retains the boolean mask on device.
                 np_array = np_array.astype(object, copy=False)
@@ -2366,6 +2366,12 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     def astype(self, dtype: DtypeObj, copy: bool | None = False) -> ColumnBase:
         if self.dtype == dtype:
             result = self
+            # NumPy equality ignores metadata. An explicit cast to bool
+            # must remove the marker, while a copy retains the same dtype.
+            if self.dtype is not dtype and self._is_pandas_object:
+                result = self.as_numerical_column(dtype)
+                if copy:
+                    return result.copy()
         elif isinstance(dtype, CategoricalDtype):
             result = self.as_categorical_column(dtype)
         elif len(self) == 0:

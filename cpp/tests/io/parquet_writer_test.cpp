@@ -24,10 +24,13 @@
 #include <cudf/io/parquet_metadata.hpp>
 #include <cudf/io/parquet_schema.hpp>
 #include <cudf/io/types.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
+#include <cuda/cmath>
 #include <cuda/iterator>
 
 #include <src/io/parquet/parquet_common.hpp>
@@ -45,6 +48,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 using cudf::test::iterators::no_nulls;
 
@@ -1526,6 +1530,107 @@ TEST_F(ParquetWriterTest, VariableBitWidthDictEncoding)
   }
 }
 
+TEST_F(ParquetWriterTest, DictionaryPageSizeBound)
+{
+  // The dictionary index page size bound must cover the padding of the last bit-packed run
+
+  constexpr int page_size = 20'000;
+
+  // Bit width, rows in the last page as indices past the base values, and nullability
+  using test_case = std::tuple<int, std::vector<int>, bool>;
+  // The tail holds fresh values so that the last page is the only one at the full bit width. The
+  // second case ends in repeat runs of 2 values (13 is the smallest width where they are used)
+  // before the final bit-packed run.
+  for (auto const& [bit_width, tail, nullable] : {test_case{11, {0}, false},
+                                                  test_case{13, {0, 0, 1, 1, 2, 2, 3}, false},
+                                                  test_case{15, {0}, true}}) {
+    SCOPED_TRACE("bit_width=" + std::to_string(bit_width));
+
+    // Base rows fill whole pages and repeat each value ~3 times, or the dictionary is dropped as
+    // not smaller than plain encoding.
+    auto const num_distinct = (1 << bit_width) - 1 - (*std::ranges::max_element(tail) + 1);
+    auto const num_base     = cuda::round_up(3 * num_distinct, page_size);
+    std::vector<int64_t> values;
+    values.reserve(num_base + tail.size());
+    std::ranges::copy(std::views::iota(0, num_base) |
+                        std::views::transform([&](int i) { return int64_t{i % num_distinct}; }),
+                      std::back_inserter(values));
+    std::ranges::transform(
+      tail, std::back_inserter(values), [&](int t) { return int64_t{num_distinct + t}; });
+
+    auto const col =
+      nullable
+        ? cudf::test::fixed_width_column_wrapper<int64_t>(values.begin(), values.end(), no_nulls())
+        : cudf::test::fixed_width_column_wrapper<int64_t>(values.begin(), values.end());
+    auto const expected = table_view{{col}};
+
+    auto const filepath = temp_env->get_temp_filepath("DictionaryPageSizeBound.parquet");
+    auto writer_opts =
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, expected)
+        .compression(cudf::io::compression_type::NONE)
+        .stats_level(cudf::io::statistics_freq::STATISTICS_COLUMN)  // Write page index
+        .dictionary_policy(cudf::io::dictionary_policy::ALWAYS)
+        // Pages only break at fragment boundaries, so the last page holds just the tail
+        .max_page_size_rows(page_size)
+        .max_page_fragment_size(page_size / 4)
+        // Keep all rows in one chunk with a dictionary
+        .row_group_size_rows(std::numeric_limits<cudf::size_type>::max())
+        .row_group_size_bytes(std::numeric_limits<size_t>::max())
+        .build();
+    cudf::io::write_parquet(writer_opts);
+
+    auto datasource = cudf::io::datasource::create(filepath);
+    cudf::io::parquet::FileMetaData file_metadata;
+    read_footer(datasource, &file_metadata);
+    auto const oi = read_offset_index(datasource, file_metadata.row_groups.front().columns.front());
+    // `read_dict_bits` reads the first data byte, which is the bit width only without def levels
+    if (!nullable) { EXPECT_EQ(read_dict_bits(datasource, oi.page_locations.back()), bit_width); }
+
+    auto const result = cudf::io::read_parquet(
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info{datasource.get()}));
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
+  }
+}
+
+TEST_F(ParquetWriterTest, DefinitionLevelPageSizeBound)
+{
+  // The def level page size bound must cover the padding of the last bit-packed run
+
+  constexpr int num_rows = 9;
+  constexpr int depth    = 31;  // Max def level 32, so levels take 6 bits
+
+  // Nullable int32 leaf wrapped in `depth` nullable structs
+  std::unique_ptr<cudf::column> col =
+    cudf::test::fixed_width_column_wrapper<int32_t>(
+      cuda::counting_iterator(0), cuda::counting_iterator(num_rows), no_nulls())
+      .release();
+  for (int i = 0; i < depth; ++i) {
+    std::vector<std::unique_ptr<cudf::column>> children;
+    children.push_back(std::move(col));
+    col = cudf::make_structs_column(num_rows,
+                                    std::move(children),
+                                    0,
+                                    cudf::create_null_mask(num_rows, cudf::mask_state::ALL_VALID));
+  }
+  auto const expected = table_view{{col->view()}};
+
+  std::vector<char> buffer;
+  // The last page has a single row. V1 headers prefix the levels with their length, which the
+  // bound must also cover.
+  auto writer_opts =
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
+      .max_page_size_rows(8)
+      .max_page_fragment_size(8)
+      .write_v2_headers(false)
+      .build();
+  cudf::io::write_parquet(writer_opts);
+
+  auto const result = cudf::io::read_parquet(cudf::io::parquet_reader_options::builder(
+    cudf::io::source_info{cudf::host_span<std::byte const>(
+      reinterpret_cast<std::byte const*>(buffer.data()), buffer.size())}));
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
+}
+
 TEST_F(ParquetWriterTest, DictionaryNeverTest)
 {
   constexpr unsigned int nrows = 1'000U;
@@ -2101,6 +2206,47 @@ TEST_F(ParquetWriterTest, TimestampMicrosINT96NoOverflow)
   auto const result = read_parquet(in_opts);
 
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
+}
+
+TEST_F(ParquetWriterTest, TimestampINT96RoundTrip)
+{
+  using namespace cudf::io;
+  using rep = int64_t;
+
+  // INT96 stores the Julian day as int32, so the s and ms values stay well within that range
+  column_wrapper<cudf::timestamp_s, rep> seconds{
+    -6795364578, 12345678901, -99'999'999'999'999, 99'999'999'999'999};
+  column_wrapper<cudf::timestamp_ms, rep> millis{
+    -6795364578871, 1234567890123, -99'999'999'999'999'999, 99'999'999'999'999'999};
+  column_wrapper<cudf::timestamp_us, rep> micros{-6795364578871345,
+                                                 1234567890123456,
+                                                 std::numeric_limits<rep>::min(),
+                                                 std::numeric_limits<rep>::max()};
+  // Negative and positive values that are not whole microseconds
+  column_wrapper<cudf::timestamp_ns, rep> nanos{-6795364578871345152,
+                                                1234567890123456789,
+                                                std::numeric_limits<rep>::min(),
+                                                std::numeric_limits<rep>::max()};
+
+  table_view expected({seconds, millis, micros, nanos});
+
+  auto filepath = temp_env->get_temp_filepath("INT96Timestamps.parquet");
+  auto const out_opts =
+    parquet_writer_options::builder(sink_info{filepath}, expected).int96_timestamps(true).build();
+  write_parquet(out_opts);
+
+  // INT96 has no time unit, so read each column separately at its own unit
+  for (cudf::size_type i = 0; i < expected.num_columns(); ++i) {
+    SCOPED_TRACE(cudf::type_to_name(expected.column(i).type()));
+
+    auto const in_opts = parquet_reader_options::builder(source_info(filepath))
+                           .column_indices({i})
+                           .timestamp_type(expected.column(i).type())
+                           .build();
+    auto const result = read_parquet(in_opts);
+
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected.column(i), result.tbl->get_column(0));
+  }
 }
 
 TEST_F(ParquetWriterTest, PreserveNullability)

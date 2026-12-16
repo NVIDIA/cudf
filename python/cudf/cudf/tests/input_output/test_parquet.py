@@ -4202,17 +4202,23 @@ def test_parquet_range_ignored_projection(tmp_path, low_memory):
 @pytest.mark.skipif(
     not os.path.isdir("/proc/self/fd"), reason="requires procfs"
 )
-def test_parquet_failed_range_read_releases_files(tmp_path, low_memory):
+@pytest.mark.parametrize(
+    "read_kwargs, match",
+    [
+        ({"columns": ["absent"], "nrows": 1}, "absent"),
+        ({"columns": ["v"], "row_groups": [[1], [0]]}, "Invalid row group"),
+    ],
+)
+def test_parquet_failed_range_read_releases_files(
+    tmp_path, low_memory, read_kwargs, match
+):
     paths = [tmp_path / "a.parquet", tmp_path / "b.parquet"]
     for path in paths:
         pd.DataFrame({"v": [1]}).to_parquet(path)
     with cudf.option_context("io.parquet.low_memory", low_memory):
-        with pytest.raises(ValueError, match="absent") as error:
+        with pytest.raises(ValueError, match=match) as error:
             cudf.read_parquet(
-                paths,
-                columns=["absent"],
-                ignore_missing_columns=False,
-                nrows=1,
+                paths, ignore_missing_columns=False, **read_kwargs
             )
     # Retain the traceback just as a failed future would.
     assert error.value.__traceback__ is not None
@@ -4270,6 +4276,50 @@ def test_parquet_range_with_missing_metadata(
 
 
 @pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize(
+    "missing_rows, kwargs, rows",
+    [
+        ([], {}, slice(None)),
+        ([], {"row_groups": [[], [1]]}, [1]),
+        ([0], {"row_groups": [[], [1]]}, [1]),
+        ([0], {"skip_rows": 2, "nrows": 1}, [1]),
+    ],
+)
+def test_parquet_range_unused_missing_metadata(
+    tmp_path, low_memory, missing_rows, kwargs, rows
+):
+    first, second = tmp_path / "a.parquet", tmp_path / "b.parquet"
+    pq.write_table(
+        pa.table({"v": pa.array(missing_rows, type=pa.int64())}), first
+    )
+    frame = pd.DataFrame(
+        {"v": [1, 2, 3]}, index=pd.RangeIndex(10, 16, 2, name="row")
+    )
+    frame.to_parquet(second, row_group_size=1)
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet([first, second], **kwargs)
+    assert_eq(result, frame.iloc[rows])
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("step", [2**63, -(2**63) - 1])
+def test_parquet_range_wide_step(tmp_path, low_memory, step):
+    start = -(step // 2)
+    paths = [tmp_path / "a.parquet", tmp_path / "b.parquet"]
+    pd.DataFrame(
+        {"v": [0, 1]}, index=pd.RangeIndex(start, start + 2 * step, step)
+    ).to_parquet(paths[0])
+    pd.DataFrame({"v": [2]}, index=pd.RangeIndex(7, 8)).to_parquet(paths[1])
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        single = cudf.read_parquet(paths[0])
+        result = cudf.read_parquet(paths)
+    assert_eq(single.index + 1, pd.Index([start + 1, start + step + 1]))
+    assert_eq(
+        result, pd.DataFrame({"v": [0, 1, 2]}, index=[start, start + step, 7])
+    )
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
 def test_parquet_range_step_overflow(tmp_path, low_memory):
     paths = [tmp_path / "a.parquet", tmp_path / "b.parquet"]
     for value, (path, start) in enumerate(
@@ -4300,6 +4350,28 @@ def test_parquet_range_mixed_hive_partitions(tmp_path):
     assert_eq(
         result["v"], pd.Series([0, 1, 2, 3], index=[10, 11, 2, 3], name="v")
     )
+
+
+@pytest.mark.parametrize("start", [2, 10])
+@pytest.mark.parametrize("columns", [None, []])
+def test_parquet_range_selected_hive_partitions(tmp_path, start, columns):
+    paths = [tmp_path / "p=a" / "0.parquet", tmp_path / "p=b" / "1.parquet"]
+    for path, index in zip(
+        paths,
+        [pd.RangeIndex(start, start + 2), pd.RangeIndex(-1, 2)],
+        strict=True,
+    ):
+        path.parent.mkdir()
+        pd.DataFrame({"v": index}, index=index).to_parquet(
+            path, row_group_size=1
+        )
+    result = cudf.read_parquet(
+        paths, row_groups=[[0, 1], [1, 2]], columns=columns
+    )
+    expected = (
+        [start, start + 1, 0, 1] if columns is None or PYARROW_GE_26 else []
+    )
+    assert result.index.to_pandas().tolist() == expected
 
 
 def test_parquet_nested_struct_list():

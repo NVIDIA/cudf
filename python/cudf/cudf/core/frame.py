@@ -7,6 +7,7 @@ import itertools
 import operator
 import warnings
 from collections.abc import Mapping
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 import cupy
@@ -1530,11 +1531,16 @@ class Frame(BinaryOperand, Scannable, Serializable):
             and self.ndim == 1
             and self._columns[0].dtype.kind == "m"
             and not isinstance(values, np.datetime64)
-            and pd.isna(values)
         ):
-            # A missing scalar searches for NaT even when its dtype is float.
-            values = [column_empty(1, dtype=self._columns[0].dtype)]
-        elif not isinstance(values, Frame):
+            missing = pd.isna(values)
+            if isinstance(values, Decimal):
+                raise TypeError(
+                    "searchsorted requires compatible dtype or scalar"
+                )
+            if missing:
+                # A missing scalar searches for NaT even when its dtype is float.
+                values = column_empty(1, dtype=self._columns[0].dtype)
+        if not isinstance(values, Frame):
             values = [as_column(values)]
         else:
             values = [*values._columns]

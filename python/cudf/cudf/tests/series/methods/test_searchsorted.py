@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+from decimal import Decimal
+
 import cupy
 import numpy as np
 import pandas as pd
@@ -12,7 +14,15 @@ from cudf.testing._utils import assert_exceptions_equal, gen_rand
 
 
 @pytest.mark.parametrize(
-    "target", [1, 1.5, np.int64(1), np.arange(3, dtype="i8")]
+    "target",
+    [
+        1,
+        1.5,
+        np.int64(1),
+        np.arange(3, dtype="i8"),
+        Decimal("NaN"),
+        Decimal("1"),
+    ],
 )
 @pytest.mark.parametrize("box", ["Series", "TimedeltaIndex"])
 def test_searchsorted_timedelta_rejects_numeric(target, box):

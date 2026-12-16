@@ -53,6 +53,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils, reshape
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
@@ -4315,6 +4316,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         return self._mimic_inplace(outdf, inplace=inplace)
 
     @_performance_tracking
+    @docutils.copy_docstring(IndexedFrame.duplicated)
+    def duplicated(
+        self, subset=None, keep: Literal["first", "last", False] = "first"
+    ) -> Series:
+        if PANDAS_GE_31 and self.empty:
+            return Series._from_column(
+                as_column(False, length=len(self)),
+                index=self.index,
+                attrs=self.attrs,
+            )
+        return super().duplicated(subset=subset, keep=keep)
+
+    @_performance_tracking
     def pop(self, item):
         """Return a column and drop it from the DataFrame."""
         popped = self[item]
@@ -6551,7 +6565,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         _update_pandas_metadata_types_inplace(self, md_dict)
 
-        return out.replace_schema_metadata({b"pandas": json.dumps(md_dict)})
+        metadata = {b"pandas": json.dumps(md_dict)}
+        if keep_range_index and not out.num_columns and len(self):
+            # Replacing metadata on a zero-column table drops its row count.
+            return pa.table(
+                {"_": pa.nulls(len(self))}, metadata=metadata
+            ).select([])
+        return out.replace_schema_metadata(metadata)
 
     @_performance_tracking
     def to_records(self, index=True, column_dtypes=None, index_dtypes=None):

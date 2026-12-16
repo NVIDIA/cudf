@@ -237,3 +237,6 @@ def test_from_arrow_zero_column_projection(offset, size):
     table = pa.table({"a": [1, 2, 3]}).select([]).slice(offset, size)
     result = cudf.DataFrame.from_arrow(table)
     pd.testing.assert_frame_equal(result.to_pandas(), table.to_pandas())
+    for exported in (result.to_arrow(), pa.table(result)):
+        assert exported.shape == (size, 0)
+        assert_eq(cudf.DataFrame.from_arrow(exported), result)

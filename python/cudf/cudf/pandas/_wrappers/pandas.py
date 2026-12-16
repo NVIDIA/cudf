@@ -188,6 +188,14 @@ Timestamp = make_final_proxy_type(
     },
 )
 
+
+def _fast_tz_localize(accessor, tz, *args, **kwargs):
+    # pandas Arrow arrays reject cuDF's explicit "NaT" policies.
+    if (args or kwargs) and isinstance(accessor.series.dtype, pd.ArrowDtype):
+        raise NotImplementedError("Arrow timezone localization options")
+    return accessor.tz_localize(tz, *args, **kwargs)
+
+
 DatetimeProperties = make_intermediate_proxy_type(
     "DatetimeProperties",
     cudf.core.series.DatetimeProperties,
@@ -204,6 +212,11 @@ CombinedDatetimelikeProperties = make_intermediate_proxy_type(
     "CombinedDatetimelikeProperties",
     cudf.core.series.DatetimeProperties,
     pd.core.indexes.accessors.CombinedDatetimelikeProperties,
+    additional_attributes={
+        "tz_localize": _FastSlowAttribute(
+            "tz_localize", fast=_fast_tz_localize
+        ),
+    },
 )
 
 StringMethods = make_intermediate_proxy_type(
@@ -416,6 +429,16 @@ def _Series_dtype(self):
     return _maybe_wrap_result(dtype, None)
 
 
+def _fast_series_memory_usage(series, index=True, deep=False):
+    if not isinstance(series.dtype, pd.ArrowDtype) or series.dtype.kind != "M":
+        return series.memory_usage(index=index, deep=deep)
+    # Arrow counts the logical bitmap size, excluding GPU allocation padding.
+    size = len(series) * series.dtype.itemsize
+    if series._column.nullable:
+        size += (len(series) + 7) // 8
+    return size + (series.index.memory_usage() if index else 0)
+
+
 def _slow_to_fast_series(slow):
     # Series.array would wrap ordinary NumPy storage just to check this flag.
     if PANDAS_GE_31 and getattr(slow._values, "_readonly", False):
@@ -459,7 +482,9 @@ Series = make_final_proxy_type(
         "__arrow_array__": arrow_array_method,
         "__cuda_array_interface__": cuda_array_interface,
         "__iter__": custom_iter,
-        "memory_usage": _FastSlowAttribute("memory_usage"),
+        "memory_usage": _FastSlowAttribute(
+            "memory_usage", fast=_fast_series_memory_usage
+        ),
         "__sizeof__": _FastSlowAttribute("__sizeof__"),
         "dt": _AccessorAttr(CombinedDatetimelikeProperties),
         "at": _FastSlowAttribute("at"),

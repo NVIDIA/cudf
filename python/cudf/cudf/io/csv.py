@@ -17,6 +17,7 @@ import pylibcudf as plc
 from cudf.api.types import is_scalar
 from cudf.core.column import access_columns
 from cudf.core.dataframe import DataFrame
+from cudf.core.dtype.validators import is_dtype_obj_datetime_tz
 from cudf.core.dtypes import (
     CategoricalDtype,
     ListDtype,
@@ -28,6 +29,7 @@ from cudf.core.index import CategoricalIndex
 from cudf.options import get_option
 from cudf.utils import ioutils
 from cudf.utils.dtypes import (
+    DEFAULT_STRING_DTYPE,
     _maybe_convert_to_default_type,
     dtype_to_pylibcudf_type,
 )
@@ -485,24 +487,26 @@ def to_csv(
                 "Dataframe doesn't have the labels provided in columns"
             )
 
-    for _, dtype in df._dtypes:
+    casts = {}
+    for name, dtype in df._dtypes:
         if isinstance(dtype, (ListDtype, StructDtype)):
             raise NotImplementedError(
                 "Writing to csv format is not yet supported with "
                 f"{dtype} columns."
             )
+        if isinstance(dtype, CategoricalDtype):
+            # https://github.com/NVIDIA/cudf/issues/6661
+            casts[name] = dtype.categories.dtype
+        elif isinstance(dtype, pd.ArrowDtype) and is_dtype_obj_datetime_tz(
+            dtype
+        ):
+            # libcudf would write UTC ticks, dropping the local offset.
+            casts[name] = DEFAULT_STRING_DTYPE
 
-    # TODO: Need to typecast categorical columns to the underlying
-    # categories dtype to write the actual data to csv. Remove this
-    # workaround once following issue is fixed:
-    # https://github.com/NVIDIA/cudf/issues/6661
-    if any(
-        isinstance(dtype, CategoricalDtype) for _, dtype in df._dtypes
-    ) or isinstance(df.index, CategoricalIndex):
+    if casts or isinstance(df.index, CategoricalIndex):
         df = df.copy(deep=False)
-        for col_name, col in df._column_labels_and_values:
-            if isinstance(col.dtype, CategoricalDtype):
-                df._data[col_name] = col.astype(col.dtype.categories.dtype)
+        for name, dtype in casts.items():
+            df._data[name] = df._data[name].astype(dtype)
 
         if isinstance(df.index, CategoricalIndex):
             df.index = df.index.astype(df.index.categories.dtype)

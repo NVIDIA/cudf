@@ -486,7 +486,7 @@ class DatetimeColumn(TemporalBaseColumn):
             isinstance(self.dtype, pd.ArrowDtype)
             and (tz := self.dtype.pyarrow_dtype.tz) is not None
         ):
-            return zoneinfo.ZoneInfo(tz)
+            return pd.DatetimeTZDtype(self.time_unit, tz).tz
         return None
 
     @functools.cached_property
@@ -1442,7 +1442,10 @@ class DatetimeTZColumn(DatetimeColumn):
         return local
 
     def as_string_column(self, dtype: DtypeObj) -> StringColumn:
-        if not isinstance(self.dtype, pd.ArrowDtype):
+        if not isinstance(self.dtype, pd.ArrowDtype) or (
+            isinstance(dtype, np.dtype) and dtype.kind == "O"
+        ):
+            # Keep the ordinary datetime policy for object conversions.
             return self._local_time.as_string_column(dtype)
 
         offsets = self._utc_offsets()

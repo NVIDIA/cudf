@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
-import zoneinfo
 from typing import TYPE_CHECKING, Any, TypeGuard
 
 import numpy as np
@@ -146,10 +145,10 @@ def cudf_dtype_from_pa_type(typ: pa.DataType) -> DtypeObj:
             return cudf.Decimal64Dtype.from_arrow(typ)
         return cudf.Decimal128Dtype.from_arrow(typ)
     elif pa.types.is_timestamp(typ) and typ.tz is not None:
-        # pandas parses "UTC" as datetime.timezone.utc, whereas cuDF
-        # expects a ZoneInfo object for pandas-compatible timestamps.
-        tz = zoneinfo.ZoneInfo("UTC") if typ.tz == "UTC" else typ.tz
-        return get_compatible_timezone(pd.DatetimeTZDtype(typ.unit, tz))
+        dtype = pd.DatetimeTZDtype(typ.unit, typ.tz)
+        if typ.tz == "UTC" and cudf.get_option("mode.pandas_compatible"):
+            return dtype
+        return get_compatible_timezone(dtype)
     elif (
         pa.types.is_large_string(typ)
         or pa.types.is_string(typ)

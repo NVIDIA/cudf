@@ -112,3 +112,28 @@ def test_arrow_timezone_strings_and_reductions(unit, zone):
         assert_eq(result.astype(str), source.astype(str))
         for method in ("min", "max", "mean", "median"):
             assert getattr(result, method)() == getattr(source, method)()
+
+
+@pytest.mark.parametrize("zone", ["UTC", "US/Eastern"])
+def test_arrow_timezone_csv_and_groupby(zone):
+    dtype = pd.ArrowDtype(pa.timestamp("us", zone))
+    expected = pd.DataFrame(
+        {"key": [1, 1, 2], "when": pd.Series([0, None, 1234567], dtype=dtype)}
+    )
+    actual = cudf.from_pandas(expected)
+    assert actual.when.dt.tz == expected.when.dt.tz
+    assert_eq(actual.groupby("key").first(), expected.groupby("key").first())
+    assert actual.to_csv(index=False, na_rep="NA") == expected.to_csv(
+        index=False, na_rep="NA"
+    )
+    assert actual.when.dtype == dtype
+
+
+def test_timezone_scalar_keeps_utc_tzinfo():
+    from datetime import datetime, timezone
+
+    value = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.DataFrame({"key": [1, 2]})
+        result["when"] = value
+        assert result["when"].iloc[0].tzinfo is timezone.utc

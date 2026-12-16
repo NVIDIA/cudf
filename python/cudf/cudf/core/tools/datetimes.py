@@ -1038,8 +1038,11 @@ def date_range(
             "three must be specified"
         )
 
-    if periods is not None and not is_integer(periods):
-        raise TypeError(f"periods must be an integer, got {periods}")
+    if periods is not None:
+        if not is_integer(periods):
+            raise TypeError(f"periods must be an integer, got {periods}")
+        # NumPy integer divisors would narrow wide spans to fixed-width ticks.
+        periods = int(periods)
 
     _unit = _infer_date_range_unit(freq, unit, start, end)
     dtype: np.dtype = np.dtype(f"datetime64[{_unit}]")

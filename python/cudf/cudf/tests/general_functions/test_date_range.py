@@ -341,7 +341,7 @@ def test_date_range_endpoint_timezone_agreement(freq, start_tz, end_tz, tz):
     "start,end",
     [("1900", "2200"), ("2200", "1900"), (pd.Timestamp(0), pd.Timestamp.max)],
 )
-@pytest.mark.parametrize("periods", [0, 1, 2, 4])
+@pytest.mark.parametrize("periods", [0, 1, 2, 4, np.int64(4), np.uint32(4)])
 @pytest.mark.parametrize("pandas_compatible", [False, True])
 def test_date_range_interpolates_wide_spans(
     start, end, periods, pandas_compatible
@@ -351,7 +351,7 @@ def test_date_range_interpolates_wide_spans(
     with cudf.option_context("mode.pandas_compatible", pandas_compatible):
         actual = cudf.date_range(start, end, periods=periods, unit="ns")
     expected = [
-        start_tick + (end_tick - start_tick) * i // max(periods - 1, 1)
+        start_tick + (end_tick - start_tick) * i // max(int(periods) - 1, 1)
         for i in range(periods)
     ]
     np.testing.assert_array_equal(actual.to_pandas().asi8, expected)

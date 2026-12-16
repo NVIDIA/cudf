@@ -151,8 +151,8 @@ class NumericalColumn(NumericalBaseColumn):
     ) -> pd.Index:
         dtype = self.dtype
         if (
-            nullable is False
-            and arrow_type is False
+            not nullable
+            and not arrow_type
             and isinstance(dtype, np.dtype)
             and dtype.kind in "biuf"
             and not self.nullable

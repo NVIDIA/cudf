@@ -255,10 +255,7 @@ class NumericalColumn(NumericalBaseColumn):
         ).execute_with_args(self)
 
     def isnull(self) -> ColumnBase:
-        """Identify missing values in a Column.
-
-        For float columns, NaN values are also considered null.
-        """
+        """Identify missing values in a Column."""
         if not self.has_nulls(include_nan=self._nan_is_null):
             return as_column(False, length=len(self))
         if self._nan_is_null:
@@ -272,10 +269,7 @@ class NumericalColumn(NumericalBaseColumn):
         ).execute_with_args(self)
 
     def notnull(self) -> ColumnBase:
-        """Identify non-missing values in a Column.
-
-        For float columns, NaN values are considered null and excluded.
-        """
+        """Identify non-missing values in a Column."""
         if not self.has_nulls(include_nan=self._nan_is_null):
             result = as_column(True, length=len(self))
         else:

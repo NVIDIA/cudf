@@ -232,8 +232,9 @@ class ColumnAccessor(MutableMapping):
                 candidate = _canonicalize_nan_label(existing)
                 try:
                     match = candidate is canon or bool(candidate == canon)
-                except TypeError:
-                    # pd.NA has ambiguous truth value and is distinct from NaN.
+                except (TypeError, ValueError):
+                    # pd.NA and NumPy scalar-to-tuple comparisons can
+                    # produce ambiguous truth values.
                     continue
                 if match:
                     if not for_update:

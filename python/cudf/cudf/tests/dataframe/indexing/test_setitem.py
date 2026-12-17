@@ -944,3 +944,14 @@ def test_loc_exact_nan_source_wins():
     replacement = cudf.DataFrame({float("nan"): [3], key: [4]})
     frame.loc[[0], [key]] = replacement
     assert frame[key].iloc[0] == 4
+
+
+def test_setitem_repeated_nan_destination():
+    key = float("nan")
+    actual = cudf.DataFrame({"a": [1], key: [2]})
+    expected = pd.DataFrame({"a": [1], key: [2]})
+    labels = [key, float("nan")]
+    replacement = pd.DataFrame({"x": [10], "y": [20]})
+    expected[labels] = replacement
+    actual[labels] = cudf.from_pandas(replacement)
+    assert_eq(actual, expected)

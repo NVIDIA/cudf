@@ -30,8 +30,10 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
+import java.util.stream.IntStream;
 
 import static ai.rapids.cudf.AssertUtils.assertColumnsAreEqual;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -2310,13 +2312,15 @@ public class VariantUtilsTest extends CudfTestBase {
   }
 
   /**
-   * Parity at the first, middle and last path, for tests that already check every output
-   * explicitly; this avoids two single-path native calls per remaining path.
+   * Parity at the first, middle and last path, for tests that already check every output of at
+   * least one batched variant explicitly; this avoids two single-path native calls per remaining
+   * path. Both batched variants of a call share one native entry point.
    */
   private static void assertSampledMultiMatchesSingle(
       ColumnView variant, String[] paths, DType[] targetTypes) {
-    assertMultiMatchesSingle(
-        variant, paths, targetTypes, 0, paths.length / 2, paths.length - 1);
+    assertTrue(paths.length > 0, "sampled parity needs at least one path");
+    int[] indexes = IntStream.of(0, paths.length / 2, paths.length - 1).distinct().toArray();
+    assertMultiMatchesSingle(variant, paths, targetTypes, indexes);
   }
 
   /** Compares the batched results at {@code indexes} with the matching single-path calls. */
@@ -2383,7 +2387,8 @@ public class VariantUtilsTest extends CudfTestBase {
         assertStatusColumnsAreEqual(i < 4 ? success : missing, results.get(i).getStatus());
         assertColumnsAreEqual(expectedTyped.get(i), typed.get(i), paths[i]);
       }
-      assertMultiMatchesSingle(variant, paths, null);
+      assertSampledMultiMatchesSingle(variant, paths, null);
+      // The only check of extractVariantFieldsWithStatus here, so every path.
       assertMultiMatchesSingle(variant, paths, types);
       // A single-element batch.
       assertMultiMatchesSingle(variant, new String[] {paths[0]}, null);
@@ -2422,7 +2427,7 @@ public class VariantUtilsTest extends CudfTestBase {
         assertColumnsAreEqual(expectedValues.get(i), results.get(i).getValue(), paths[i]);
         assertStatusColumnsAreEqual(expectedStatuses.get(i), results.get(i).getStatus());
       }
-      assertMultiMatchesSingle(variant, paths, null);
+      assertSampledMultiMatchesSingle(variant, paths, null);
     }
   }
 
@@ -2475,8 +2480,8 @@ public class VariantUtilsTest extends CudfTestBase {
       assertStatusColumnsAreEqual(expectedIndexStatus, digitResults.get(0).getStatus());
       assertColumnsAreEqual(expectedNameValue, digitResults.get(1).getValue());
       assertStatusColumnsAreEqual(expectedNameStatus, digitResults.get(1).getStatus());
-      assertMultiMatchesSingle(arrays, arrayPaths, null);
-      assertMultiMatchesSingle(objects, digitPaths, null);
+      assertSampledMultiMatchesSingle(arrays, arrayPaths, null);
+      assertSampledMultiMatchesSingle(objects, digitPaths, null);
     }
   }
 
@@ -2614,8 +2619,10 @@ public class VariantUtilsTest extends CudfTestBase {
           assertColumnsAreEqual(expectedValuesTyped, typed.get(i), paths[i]);
         }
       }
-      // Every output is checked above, so a few positions suffice to check parity.
+      // The with-status raw and the typed outputs are checked above, so a few positions suffice
+      // for the other two variants.
       assertSampledMultiMatchesSingle(variant, paths, null);
+      assertSampledMultiMatchesSingle(variant, paths, types);
     }
   }
 
@@ -2969,49 +2976,58 @@ public class VariantUtilsTest extends CudfTestBase {
   void multiFieldValidatesArguments() {
     String[] paths = {"x", "y"};
     DType[] types = {DType.INT32, DType.STRING};
-    String[] nullPath = {"x", null};
-    DType[] nullType = {DType.INT32, null};
+    String[][] nullPaths = {{null, "y"}, {"x", null}};
+    DType[][] nullTypes = {{null, DType.STRING}, {DType.INT32, null}};
     DType[] shortTypes = {DType.INT32};
     DType[] longTypes = {DType.INT32, DType.STRING, DType.INT32};
+    DType[] unsupportedFirst = {DType.UINT32, DType.INT32};
     DType[] unsupportedLast = {DType.INT32, DType.UINT32};
     try (ColumnVector variant = makeXyzVariantColumn()) {
-      assertThrows(NullPointerException.class,
-          () -> VariantUtils.getVariantFieldValues(null, paths));
-      assertThrows(NullPointerException.class,
-          () -> VariantUtils.getVariantFieldValuesWithStatus(null, paths));
-      assertThrows(NullPointerException.class,
-          () -> VariantUtils.extractVariantFields(null, paths, types));
-      assertThrows(NullPointerException.class,
-          () -> VariantUtils.extractVariantFieldsWithStatus(null, paths, types));
+      assertEquals("variantStruct", assertThrows(NullPointerException.class,
+          () -> VariantUtils.getVariantFieldValues(null, paths)).getMessage());
+      assertEquals("variantStruct", assertThrows(NullPointerException.class,
+          () -> VariantUtils.getVariantFieldValuesWithStatus(null, paths)).getMessage());
+      assertEquals("variantStruct", assertThrows(NullPointerException.class,
+          () -> VariantUtils.extractVariantFields(null, paths, types)).getMessage());
+      assertEquals("variantStruct", assertThrows(NullPointerException.class,
+          () -> VariantUtils.extractVariantFieldsWithStatus(null, paths, types)).getMessage());
 
-      assertThrows(NullPointerException.class,
-          () -> VariantUtils.getVariantFieldValues(variant, null));
-      assertThrows(NullPointerException.class,
-          () -> VariantUtils.getVariantFieldValuesWithStatus(variant, null));
-      assertThrows(NullPointerException.class,
-          () -> VariantUtils.extractVariantFields(variant, null, types));
-      assertThrows(NullPointerException.class,
-          () -> VariantUtils.extractVariantFieldsWithStatus(variant, null, types));
+      assertEquals("paths", assertThrows(NullPointerException.class,
+          () -> VariantUtils.getVariantFieldValues(variant, null)).getMessage());
+      assertEquals("paths", assertThrows(NullPointerException.class,
+          () -> VariantUtils.getVariantFieldValuesWithStatus(variant, null)).getMessage());
+      assertEquals("paths", assertThrows(NullPointerException.class,
+          () -> VariantUtils.extractVariantFields(variant, null, types)).getMessage());
+      assertEquals("paths", assertThrows(NullPointerException.class,
+          () -> VariantUtils.extractVariantFieldsWithStatus(variant, null, types)).getMessage());
 
-      assertEquals("paths[1]", assertThrows(NullPointerException.class,
-          () -> VariantUtils.getVariantFieldValues(variant, nullPath)).getMessage());
-      assertEquals("paths[1]", assertThrows(NullPointerException.class,
-          () -> VariantUtils.getVariantFieldValuesWithStatus(variant, nullPath)).getMessage());
-      assertEquals("paths[1]", assertThrows(NullPointerException.class,
-          () -> VariantUtils.extractVariantFields(variant, nullPath, types)).getMessage());
-      assertEquals("paths[1]", assertThrows(NullPointerException.class,
-          () -> VariantUtils.extractVariantFieldsWithStatus(variant, nullPath, types))
-          .getMessage());
+      for (int i = 0; i < nullPaths.length; i++) {
+        String[] nullPath = nullPaths[i];
+        String name = "paths[" + i + "]";
+        assertEquals(name, assertThrows(NullPointerException.class,
+            () -> VariantUtils.getVariantFieldValues(variant, nullPath)).getMessage());
+        assertEquals(name, assertThrows(NullPointerException.class,
+            () -> VariantUtils.getVariantFieldValuesWithStatus(variant, nullPath)).getMessage());
+        assertEquals(name, assertThrows(NullPointerException.class,
+            () -> VariantUtils.extractVariantFields(variant, nullPath, types)).getMessage());
+        assertEquals(name, assertThrows(NullPointerException.class,
+            () -> VariantUtils.extractVariantFieldsWithStatus(variant, nullPath, types))
+            .getMessage());
+      }
 
-      assertThrows(NullPointerException.class,
-          () -> VariantUtils.extractVariantFields(variant, paths, null));
-      assertThrows(NullPointerException.class,
-          () -> VariantUtils.extractVariantFieldsWithStatus(variant, paths, null));
-      assertEquals("targetTypes[1]", assertThrows(NullPointerException.class,
-          () -> VariantUtils.extractVariantFields(variant, paths, nullType)).getMessage());
-      assertEquals("targetTypes[1]", assertThrows(NullPointerException.class,
-          () -> VariantUtils.extractVariantFieldsWithStatus(variant, paths, nullType))
-          .getMessage());
+      assertEquals("targetTypes", assertThrows(NullPointerException.class,
+          () -> VariantUtils.extractVariantFields(variant, paths, null)).getMessage());
+      assertEquals("targetTypes", assertThrows(NullPointerException.class,
+          () -> VariantUtils.extractVariantFieldsWithStatus(variant, paths, null)).getMessage());
+      for (int i = 0; i < nullTypes.length; i++) {
+        DType[] nullType = nullTypes[i];
+        String name = "targetTypes[" + i + "]";
+        assertEquals(name, assertThrows(NullPointerException.class,
+            () -> VariantUtils.extractVariantFields(variant, paths, nullType)).getMessage());
+        assertEquals(name, assertThrows(NullPointerException.class,
+            () -> VariantUtils.extractVariantFieldsWithStatus(variant, paths, nullType))
+            .getMessage());
+      }
 
       // Asserting the message makes sure the length check, not a later array access, rejects them.
       for (DType[] wrongLength : new DType[][] {shortTypes, longTypes}) {
@@ -3022,10 +3038,14 @@ public class VariantUtilsTest extends CudfTestBase {
             () -> VariantUtils.extractVariantFieldsWithStatus(variant, paths, wrongLength))
             .getMessage().contains("does not match paths length"));
       }
-      assertThrows(IllegalArgumentException.class,
-          () -> VariantUtils.extractVariantFields(variant, paths, unsupportedLast));
-      assertThrows(IllegalArgumentException.class,
-          () -> VariantUtils.extractVariantFieldsWithStatus(variant, paths, unsupportedLast));
+      for (DType[] unsupported : new DType[][] {unsupportedFirst, unsupportedLast}) {
+        assertTrue(assertThrows(IllegalArgumentException.class,
+            () -> VariantUtils.extractVariantFields(variant, paths, unsupported))
+            .getMessage().startsWith("unsupported Variant target type: UINT32"));
+        assertTrue(assertThrows(IllegalArgumentException.class,
+            () -> VariantUtils.extractVariantFieldsWithStatus(variant, paths, unsupported))
+            .getMessage().startsWith("unsupported Variant target type: UINT32"));
+      }
     }
   }
 
@@ -3033,6 +3053,7 @@ public class VariantUtilsTest extends CudfTestBase {
   void multiFieldInvalidPathThrowsAtAnyPosition() {
     DType[] types = {DType.INT32, DType.INT32, DType.INT32};
     try (ColumnVector variant = makeXyzVariantColumn()) {
+      long before = Rmm.getTotalBytesAllocated();
       for (String invalid : new String[] {"", "$.x["}) {
         for (int position = 0; position < 3; position++) {
           String[] paths = {"x", "$.y", "z"};
@@ -3045,9 +3066,20 @@ public class VariantUtilsTest extends CudfTestBase {
               () -> VariantUtils.extractVariantFields(variant, paths, types));
           assertThrows(CudfException.class,
               () -> VariantUtils.extractVariantFieldsWithStatus(variant, paths, types));
+          // The with-status calls allocate status columns before libcudf rejects the path.
+          assertEquals(before, Rmm.getTotalBytesAllocated(), invalid + " at " + position);
         }
       }
     }
+  }
+
+  /** Copies of {@code source}, as owned native handles. */
+  private static long[] copyHandles(ColumnView source, int count) {
+    long[] handles = new long[count];
+    for (int i = 0; i < count; i++) {
+      handles[i] = ColumnView.copyColumnViewToCV(source.getNativeView());
+    }
+    return handles;
   }
 
   @Test
@@ -3055,13 +3087,110 @@ public class VariantUtilsTest extends CudfTestBase {
     try (ColumnVector a = ColumnVector.fromInts(1, 2, 3)) {
       long before = Rmm.getTotalBytesAllocated();
       for (int count : new int[] {1, 3}) {
-        long[] handles = new long[count];
-        for (int i = 0; i < count; i++) {
-          handles[i] = ColumnView.copyColumnViewToCV(a.getNativeView());
-        }
+        long[] handles = copyHandles(a, count);
         assertTrue(Rmm.getTotalBytesAllocated() > before);
         assertThrows(IllegalArgumentException.class, () -> new VariantOperationResult(handles));
         assertEquals(before, Rmm.getTotalBytesAllocated(), count + " handles");
+      }
+    }
+  }
+
+  @Test
+  void multiFieldWrappingFreesColumnsOnWrongCount() {
+    try (ColumnVector a = ColumnVector.fromInts(1, 2, 3)) {
+      long before = Rmm.getTotalBytesAllocated();
+      for (int count : new int[] {1, 3}) {
+        long[] columns = copyHandles(a, count);
+        assertTrue(Rmm.getTotalBytesAllocated() > before);
+        assertThrows(IllegalStateException.class, () -> VariantUtils.toColumns(columns, 2));
+        assertEquals(before, Rmm.getTotalBytesAllocated(), "toColumns, " + count + " handles");
+        assertArrayEquals(new long[count], columns);
+
+        long[] results = copyHandles(a, count + 2);
+        assertTrue(Rmm.getTotalBytesAllocated() > before);
+        assertThrows(IllegalStateException.class, () -> VariantUtils.toResults(results, 2));
+        assertEquals(before, Rmm.getTotalBytesAllocated(),
+            "toResults, " + (count + 2) + " handles");
+        assertArrayEquals(new long[count + 2], results);
+      }
+    }
+  }
+
+  @Test
+  void multiFieldNativeChecksArguments() {
+    String[] paths = {"x", "y"};
+    String[] nullPath = {"x", null};
+    int[] two = {DType.INT32.getTypeId().getNativeId(), DType.INT32.getTypeId().getNativeId()};
+    int[] zeros = {0, 0};
+    try (ColumnVector variant = makeXyzVariantColumn()) {
+      long handle = variant.getNativeView();
+      for (boolean withStatus : new boolean[] {false, true}) {
+        // The Java wrappers check these first, so only a direct call reaches the native checks.
+        // The scoped maximum shows that they fail before any device allocation.
+        Rmm.resetScopedMaximumBytesAllocated();
+        for (int[][] arrays : new int[][][] {
+            {new int[] {two[0]}, zeros}, {two, new int[] {0}},
+            {new int[] {two[0], two[0], two[0]}, zeros}, {two, new int[] {0, 0, 0}}}) {
+          assertTrue(assertThrows(CudfException.class,
+              () -> VariantUtils.extractVariantFields(handle, paths, arrays[0], arrays[1],
+                  withStatus))
+              .getMessage().contains("one element per path"));
+        }
+        assertTrue(assertThrows(CudfException.class,
+            () -> VariantUtils.getVariantFieldValues(handle, nullPath, withStatus))
+            .getMessage().contains("path is null"));
+        assertTrue(assertThrows(CudfException.class,
+            () -> VariantUtils.extractVariantFields(handle, nullPath, two, zeros, withStatus))
+            .getMessage().contains("path is null"));
+        assertThrows(NullPointerException.class,
+            () -> VariantUtils.getVariantFieldValues(0, paths, withStatus));
+        assertThrows(NullPointerException.class,
+            () -> VariantUtils.getVariantFieldValues(handle, null, withStatus));
+        assertThrows(NullPointerException.class,
+            () -> VariantUtils.extractVariantFields(0, paths, two, zeros, withStatus));
+        assertThrows(NullPointerException.class,
+            () -> VariantUtils.extractVariantFields(handle, null, two, zeros, withStatus));
+        assertThrows(NullPointerException.class,
+            () -> VariantUtils.extractVariantFields(handle, paths, null, zeros, withStatus));
+        assertThrows(NullPointerException.class,
+            () -> VariantUtils.extractVariantFields(handle, paths, two, null, withStatus));
+        assertEquals(0, Rmm.getScopedMaximumBytesAllocated(), "withStatus " + withStatus);
+      }
+    }
+  }
+
+  @Test
+  void multiFieldIgnoresExtraStructChildren() {
+    String[] paths = {"x", "y", "z"};
+    DType[] types = {DType.INT32, DType.STRING, DType.INT32};
+    // Children after metadata and value, such as shredded columns, must not change the results.
+    try (ColumnVector variant = makeXyzVariantColumn();
+         ColumnVector extra = ColumnVector.fromInts(1, 2, 3);
+         ColumnView metadata = variant.getChildColumnView(0);
+         ColumnView value = variant.getChildColumnView(1);
+         ColumnView wide = ColumnView.makeStructView(variant.getRowCount(), metadata, value,
+             extra)) {
+      for (DType[] targetTypes : new DType[][] {null, types}) {
+        boolean typed = targetTypes != null;
+        try (CloseableArray<ColumnVector> expected = CloseableArray.wrap(typed
+                 ? VariantUtils.extractVariantFields(variant, paths, targetTypes)
+                 : VariantUtils.getVariantFieldValues(variant, paths));
+             CloseableArray<ColumnVector> actual = CloseableArray.wrap(typed
+                 ? VariantUtils.extractVariantFields(wide, paths, targetTypes)
+                 : VariantUtils.getVariantFieldValues(wide, paths));
+             CloseableArray<VariantOperationResult> expectedResults = CloseableArray.wrap(typed
+                 ? VariantUtils.extractVariantFieldsWithStatus(variant, paths, targetTypes)
+                 : VariantUtils.getVariantFieldValuesWithStatus(variant, paths));
+             CloseableArray<VariantOperationResult> results = CloseableArray.wrap(typed
+                 ? VariantUtils.extractVariantFieldsWithStatus(wide, paths, targetTypes)
+                 : VariantUtils.getVariantFieldValuesWithStatus(wide, paths))) {
+          for (int i = 0; i < paths.length; i++) {
+            assertColumnsAreEqual(expected.get(i), actual.get(i), paths[i]);
+            assertColumnsAreEqual(expected.get(i), results.get(i).getValue(), paths[i]);
+            assertStatusColumnsAreEqual(expectedResults.get(i).getStatus(),
+                results.get(i).getStatus());
+          }
+        }
       }
     }
   }

@@ -8,6 +8,8 @@ package ai.rapids.cudf;
 import java.util.EnumSet;
 import java.util.Objects;
 
+import static ai.rapids.cudf.References.reachabilityFence;
+
 /**
  * Utility methods for cuDF's experimental Parquet Variant extraction APIs.
  */
@@ -46,7 +48,7 @@ public class VariantUtils {
       throw new IllegalArgumentException(
           "prior Variant status row count must match the value row count");
     }
-    if (priorStatus.getValid() != null) {
+    if (ColumnView.getNativeValidityAddress(priorStatus.getNativeView()) != 0) {
       throw new IllegalArgumentException(
           "prior Variant status must not have a validity buffer, even when all rows are valid");
     }
@@ -76,7 +78,12 @@ public class VariantUtils {
     }
   }
 
-  private static void closeAll(ColumnVector[] columns, Throwable error) {
+  /**
+   * Attempt to close every non-null column, even if an earlier close fails. Failures other than
+   * {@code error} itself are added to {@code error} as suppressed exceptions.
+   * Package-private for {@link VariantOperationResult} and tests.
+   */
+  static void closeAll(ColumnVector[] columns, Throwable error) {
     for (ColumnVector column : columns) {
       if (column != null) {
         try {
@@ -90,7 +97,12 @@ public class VariantUtils {
     }
   }
 
-  private static ColumnVector[] toColumns(long[] columnHandles, int expectedCount) {
+  /**
+   * Wrap {@code columnHandles} into owning columns. If the count is not {@code expectedCount},
+   * every column is closed (see {@link #closeAll}) before the exception propagates.
+   * Package-private for tests.
+   */
+  static ColumnVector[] toColumns(long[] columnHandles, int expectedCount) {
     ColumnVector[] columns = ColumnVector.getColumnVectorsFromPointers(columnHandles);
     if (columns.length != expectedCount) {
       IllegalStateException error = new IllegalStateException("expected " + expectedCount +
@@ -103,10 +115,10 @@ public class VariantUtils {
 
   /**
    * Wrap {@code numPaths} value handles followed by {@code numPaths} status handles into one
-   * result per path. On failure every native column is freed exactly once before the exception
-   * propagates.
+   * result per path. On failure every column is closed exactly once (see {@link #closeAll})
+   * before the exception propagates. Package-private for tests.
    */
-  private static VariantOperationResult[] toResults(long[] columnHandles, int numPaths) {
+  static VariantOperationResult[] toResults(long[] columnHandles, int numPaths) {
     ColumnVector[] columns = toColumns(columnHandles, 2 * numPaths);
     try {
       VariantOperationResult[] results = new VariantOperationResult[numPaths];
@@ -136,7 +148,11 @@ public class VariantUtils {
   public static ColumnVector getVariantFieldValue(ColumnView variantStruct, String path) {
     Objects.requireNonNull(variantStruct, "variantStruct");
     Objects.requireNonNull(path, "path");
-    return new ColumnVector(getVariantFieldValue(variantStruct.getNativeView(), path));
+    try {
+      return new ColumnVector(getVariantFieldValue(variantStruct.getNativeView(), path));
+    } finally {
+      reachabilityFence(variantStruct);
+    }
   }
 
   /**
@@ -155,8 +171,12 @@ public class VariantUtils {
       ColumnView variantStruct, String path) {
     Objects.requireNonNull(variantStruct, "variantStruct");
     Objects.requireNonNull(path, "path");
-    return new VariantOperationResult(
-        getVariantFieldValueWithStatus(variantStruct.getNativeView(), path));
+    try {
+      return new VariantOperationResult(
+          getVariantFieldValueWithStatus(variantStruct.getNativeView(), path));
+    } finally {
+      reachabilityFence(variantStruct);
+    }
   }
 
   /**
@@ -177,7 +197,11 @@ public class VariantUtils {
    */
   public static ColumnVector getVariantTypeId(ColumnView valueBytes) {
     Objects.requireNonNull(valueBytes, "valueBytes");
-    return new ColumnVector(getVariantTypeId(valueBytes.getNativeView()));
+    try {
+      return new ColumnVector(getVariantTypeId(valueBytes.getNativeView()));
+    } finally {
+      reachabilityFence(valueBytes);
+    }
   }
 
   /**
@@ -203,12 +227,20 @@ public class VariantUtils {
    * <p>Timestamp targets accept both timezone-adjusted and NTZ encodings of the same unit
    * and preserve the signed 64-bit payload unchanged. No timezone or unit conversion is
    * performed. Mismatched units and truncated timestamp payloads produce null rows.
+   *
+   * @param valueBytes raw Variant-encoded value bytes, LIST&lt;UINT8&gt;
+   * @param targetType decoded output type
+   * @return the decoded column; the caller must close it
    */
   public static ColumnVector castVariantValue(ColumnView valueBytes, DType targetType) {
     Objects.requireNonNull(valueBytes, "valueBytes");
     validateTargetType(targetType);
-    return new ColumnVector(castVariantValue(
-        valueBytes.getNativeView(), targetType.getTypeId().getNativeId(), targetType.getScale()));
+    try {
+      return new ColumnVector(castVariantValue(
+          valueBytes.getNativeView(), targetType.getTypeId().getNativeId(), targetType.getScale()));
+    } finally {
+      reachabilityFence(valueBytes);
+    }
   }
 
   /**
@@ -230,9 +262,13 @@ public class VariantUtils {
       ColumnView valueBytes, DType targetType) {
     Objects.requireNonNull(valueBytes, "valueBytes");
     validateTargetType(targetType);
-    return new VariantOperationResult(castVariantValueWithStatus(
-        valueBytes.getNativeView(), targetType.getTypeId().getNativeId(),
-        targetType.getScale(), 0));
+    try {
+      return new VariantOperationResult(castVariantValueWithStatus(
+          valueBytes.getNativeView(), targetType.getTypeId().getNativeId(),
+          targetType.getScale(), 0));
+    } finally {
+      reachabilityFence(valueBytes);
+    }
   }
 
   /**
@@ -256,9 +292,14 @@ public class VariantUtils {
     Objects.requireNonNull(valueBytes, "valueBytes");
     validateTargetType(targetType);
     validatePriorStatus(valueBytes, priorStatus);
-    return new VariantOperationResult(castVariantValueWithStatus(
-        valueBytes.getNativeView(), targetType.getTypeId().getNativeId(),
-        targetType.getScale(), priorStatus.getNativeView()));
+    try {
+      return new VariantOperationResult(castVariantValueWithStatus(
+          valueBytes.getNativeView(), targetType.getTypeId().getNativeId(),
+          targetType.getScale(), priorStatus.getNativeView()));
+    } finally {
+      reachabilityFence(valueBytes);
+      reachabilityFence(priorStatus);
+    }
   }
 
   /**
@@ -294,15 +335,20 @@ public class VariantUtils {
    *             out-of-bounds indices, and container mismatches produce null rows. Wildcards,
    *             negative indices, and quoted names inside brackets are not supported.
    * @param targetType decoded output type
+   * @return the decoded column; the caller must close it
    */
   public static ColumnVector extractVariantField(
       ColumnView variantStruct, String path, DType targetType) {
     Objects.requireNonNull(variantStruct, "variantStruct");
     Objects.requireNonNull(path, "path");
     validateTargetType(targetType);
-    return new ColumnVector(extractVariantField(
-        variantStruct.getNativeView(), path, targetType.getTypeId().getNativeId(),
-        targetType.getScale()));
+    try {
+      return new ColumnVector(extractVariantField(
+          variantStruct.getNativeView(), path, targetType.getTypeId().getNativeId(),
+          targetType.getScale()));
+    } finally {
+      reachabilityFence(variantStruct);
+    }
   }
 
   /**
@@ -324,9 +370,13 @@ public class VariantUtils {
     Objects.requireNonNull(variantStruct, "variantStruct");
     Objects.requireNonNull(path, "path");
     validateTargetType(targetType);
-    return new VariantOperationResult(extractVariantFieldWithStatus(
-        variantStruct.getNativeView(), path, targetType.getTypeId().getNativeId(),
-        targetType.getScale()));
+    try {
+      return new VariantOperationResult(extractVariantFieldWithStatus(
+          variantStruct.getNativeView(), path, targetType.getTypeId().getNativeId(),
+          targetType.getScale()));
+    } finally {
+      reachabilityFence(variantStruct);
+    }
   }
 
   /**
@@ -355,8 +405,12 @@ public class VariantUtils {
   public static ColumnVector[] getVariantFieldValues(ColumnView variantStruct, String[] paths) {
     Objects.requireNonNull(variantStruct, "variantStruct");
     validatePaths(paths);
-    return toColumns(getVariantFieldValues(variantStruct.getNativeView(), paths, false),
-        paths.length);
+    try {
+      return toColumns(getVariantFieldValues(variantStruct.getNativeView(), paths, false),
+          paths.length);
+    } finally {
+      reachabilityFence(variantStruct);
+    }
   }
 
   /**
@@ -382,8 +436,12 @@ public class VariantUtils {
       ColumnView variantStruct, String[] paths) {
     Objects.requireNonNull(variantStruct, "variantStruct");
     validatePaths(paths);
-    return toResults(getVariantFieldValues(variantStruct.getNativeView(), paths, true),
-        paths.length);
+    try {
+      return toResults(getVariantFieldValues(variantStruct.getNativeView(), paths, true),
+          paths.length);
+    } finally {
+      reachabilityFence(variantStruct);
+    }
   }
 
   /**
@@ -413,8 +471,12 @@ public class VariantUtils {
     int[] typeIds = new int[paths.length];
     int[] scales = new int[paths.length];
     validateTargetTypes(targetTypes, paths.length, typeIds, scales);
-    return toColumns(extractVariantFields(
-        variantStruct.getNativeView(), paths, typeIds, scales, false), paths.length);
+    try {
+      return toColumns(extractVariantFields(
+          variantStruct.getNativeView(), paths, typeIds, scales, false), paths.length);
+    } finally {
+      reachabilityFence(variantStruct);
+    }
   }
 
   /**
@@ -443,8 +505,12 @@ public class VariantUtils {
     int[] typeIds = new int[paths.length];
     int[] scales = new int[paths.length];
     validateTargetTypes(targetTypes, paths.length, typeIds, scales);
-    return toResults(extractVariantFields(
-        variantStruct.getNativeView(), paths, typeIds, scales, true), paths.length);
+    try {
+      return toResults(extractVariantFields(
+          variantStruct.getNativeView(), paths, typeIds, scales, true), paths.length);
+    } finally {
+      reachabilityFence(variantStruct);
+    }
   }
 
   private static native long getVariantFieldValue(long variantStructHandle, String path);
@@ -467,11 +533,13 @@ public class VariantUtils {
       long variantStructHandle, String path, int cudfTypeId, int scale);
 
   // Returns paths.length value handles, followed by paths.length status handles when withStatus.
-  private static native long[] getVariantFieldValues(
+  // Package-private so that tests can reach the native argument checks directly.
+  static native long[] getVariantFieldValues(
       long variantStructHandle, String[] paths, boolean withStatus);
 
   // Returns paths.length value handles, followed by paths.length status handles when withStatus.
-  private static native long[] extractVariantFields(
+  // Package-private so that tests can reach the native argument checks directly.
+  static native long[] extractVariantFields(
       long variantStructHandle, String[] paths, int[] cudfTypeIds, int[] scales,
       boolean withStatus);
 }

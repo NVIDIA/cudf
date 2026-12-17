@@ -35,19 +35,16 @@ public final class VariantOperationResult implements AutoCloseable {
     if (wrapped.length != 2) {
       IllegalArgumentException error =
           new IllegalArgumentException("a Variant operation result must contain two columns");
-      for (ColumnVector column : wrapped) {
-        try {
-          column.close();
-        } catch (Throwable failure) {
-          error.addSuppressed(failure);
-        }
-      }
+      VariantUtils.closeAll(wrapped, error);
       throw error;
     }
     columns = wrapped;
   }
 
-  /** Take ownership of {@code value} and {@code status}; the caller must not close them. */
+  /**
+   * On success, take ownership of {@code value} and {@code status}; the caller must not close them.
+   * If this throws, the caller still owns them.
+   */
   VariantOperationResult(ColumnVector value, ColumnVector status) {
     if (value == null || status == null) {
       throw new IllegalArgumentException("value and status columns must be non-null");

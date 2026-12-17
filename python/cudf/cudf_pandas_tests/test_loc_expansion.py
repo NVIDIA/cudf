@@ -364,6 +364,15 @@ def test_loc_expanded_boolean_missing_assignment(monkeypatch, value):
     pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
 
 
+@pytest.mark.parametrize("other", [None, pd.NA, pd.NaT])
+def test_loc_expanded_boolean_no_replacement(monkeypatch, other):
+    expected, actual = _expand_boolean_row(monkeypatch)
+    kept = actual.y.where(actual.x > 0, other)
+    masked = actual.y.mask(actual.x < 0, other)
+    pd.testing.assert_series_equal(kept._fsproxy_slow, expected.y)
+    pd.testing.assert_series_equal(masked._fsproxy_slow, expected.y)
+
+
 @pytest.mark.parametrize("value", [None, pd.NA, pd.NaT])
 @pytest.mark.parametrize("operation", ["where", "mask", "loc"])
 def test_loc_expanded_boolean_explicit_missing(monkeypatch, value, operation):

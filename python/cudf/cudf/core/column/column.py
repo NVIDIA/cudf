@@ -3304,6 +3304,16 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     def where(
         self, cond: ColumnBase, other: ScalarLike | ColumnBase, inplace: bool
     ) -> ColumnBase:
+        # A sentinel only needs object storage if a row takes that value.
+        # Null conditions select the replacement, but all() skips them.
+        if (
+            self._is_pandas_object
+            and is_na_like(other)
+            and cond.dtype.kind == "b"
+            and not cond.has_nulls()
+            and cond.all()
+        ):
+            return self.copy()
         casted_col, casted_other = self._cast_self_and_other_for_where(
             other, inplace
         )

@@ -36,6 +36,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <thread>
 #include <tuple>
 #include <unordered_set>
@@ -2230,4 +2231,21 @@ TEST_F(StreamingGroupbyTest, SharedM2DependenciesPreserveRequestOrder)
     auto [released_keys, released_results] = std::move(gb).finalize_and_release();
     check(released_keys, released_results, cudf::table_view{{expected_keys}}, expected);
   }
+}
+
+TEST_F(StreamingGroupbyTest, TotallyOrderedNotSupported)
+{
+  std::vector<cudf::groupby::streaming_aggregation_request> reqs;
+  reqs.push_back(make_req(
+    1,
+    cudf::make_min_aggregation<cudf::groupby_aggregation>(cudf::nan_semantics::TOTALLY_ORDERED)));
+  EXPECT_THROW(cudf::groupby::streaming_groupby(KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS),
+               std::invalid_argument);
+
+  reqs.clear();
+  reqs.push_back(make_req(
+    1,
+    cudf::make_max_aggregation<cudf::groupby_aggregation>(cudf::nan_semantics::TOTALLY_ORDERED)));
+  EXPECT_THROW(cudf::groupby::streaming_groupby(KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS),
+               std::invalid_argument);
 }

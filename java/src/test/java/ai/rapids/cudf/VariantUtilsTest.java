@@ -29,6 +29,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 import static ai.rapids.cudf.AssertUtils.assertColumnsAreEqual;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -3079,45 +3080,45 @@ public class VariantUtilsTest extends CudfTestBase {
          ColumnVector expectedXStatus = statuses(VariantOperationStatus.SUCCESS,
              VariantOperationStatus.SUCCESS, VariantOperationStatus.MISSING_PATH)) {
       assertResultsCloseIndependently(
-          VariantUtils.getVariantFieldValuesWithStatus(variant, paths),
-          VariantUtils.getVariantFieldValues(variant, paths),
+          () -> VariantUtils.getVariantFieldValuesWithStatus(variant, paths),
+          () -> VariantUtils.getVariantFieldValues(variant, paths),
           expectedX, expectedY, expectedXStatus);
       assertResultsCloseIndependently(
-          VariantUtils.extractVariantFieldsWithStatus(variant, paths, types),
-          VariantUtils.extractVariantFields(variant, paths, types),
+          () -> VariantUtils.extractVariantFieldsWithStatus(variant, paths, types),
+          () -> VariantUtils.extractVariantFields(variant, paths, types),
           expectedTypedX, expectedTypedY, expectedXStatus);
     }
   }
 
   /**
    * Closes the batch outputs one at a time, out of order and twice, and checks that the outputs
-   * still open, and the retained columns of the first result, are unaffected. Takes ownership of
-   * {@code results} and {@code values}.
+   * still open, and the retained columns of the first result, are unaffected. Each batch is made
+   * only once the previous one has an owner, so a failure in either call leaks nothing.
    */
-  private static void assertResultsCloseIndependently(VariantOperationResult[] results,
-      ColumnVector[] values, ColumnVector expectedX, ColumnVector expectedY,
-      ColumnVector expectedXStatus) {
+  private static void assertResultsCloseIndependently(
+      Supplier<VariantOperationResult[]> makeResults, Supplier<ColumnVector[]> makeValues,
+      ColumnVector expectedX, ColumnVector expectedY, ColumnVector expectedXStatus) {
     // Closing a result again at the end is a no-op.
-    try (CloseableArray<VariantOperationResult> resultsToClose = CloseableArray.wrap(results);
-         CloseableArray<ColumnVector> valuesToClose = CloseableArray.wrap(values);
-         ColumnVector retainedValue = results[0].getValue().incRefCount();
-         ColumnVector retainedStatus = results[0].getStatus().incRefCount()) {
-      results[2].close();
-      assertColumnsAreEqual(expectedY, results[1].getValue());
-      results[1].close();
-      results[1].close();
-      assertColumnsAreEqual(expectedX, results[0].getValue());
-      results[0].close();
-      results[0].close();
+    try (CloseableArray<VariantOperationResult> results = CloseableArray.wrap(makeResults.get());
+         CloseableArray<ColumnVector> values = CloseableArray.wrap(makeValues.get());
+         ColumnVector retainedValue = results.get(0).getValue().incRefCount();
+         ColumnVector retainedStatus = results.get(0).getStatus().incRefCount()) {
+      results.get(2).close();
+      assertColumnsAreEqual(expectedY, results.get(1).getValue());
+      results.get(1).close();
+      results.get(1).close();
+      assertColumnsAreEqual(expectedX, results.get(0).getValue());
+      results.get(0).close();
+      results.get(0).close();
       assertEquals(1, retainedValue.getRefCount());
       assertEquals(1, retainedStatus.getRefCount());
       assertColumnsAreEqual(expectedX, retainedValue);
       assertStatusColumnsAreEqual(expectedXStatus, retainedStatus);
 
-      valuesToClose.closeAt(2);
-      assertColumnsAreEqual(expectedY, valuesToClose.get(1));
-      valuesToClose.closeAt(1);
-      assertColumnsAreEqual(expectedX, valuesToClose.get(0));
+      values.closeAt(2);
+      assertColumnsAreEqual(expectedY, values.get(1));
+      values.closeAt(1);
+      assertColumnsAreEqual(expectedX, values.get(0));
     }
   }
 }

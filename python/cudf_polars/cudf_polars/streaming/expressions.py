@@ -126,7 +126,7 @@ def align_hconcat_inputs(
     if streaming_safe:
         return list(inputs)
 
-    if any(partition_info[ir].count > 1 for ir in inputs):
+    if any(not partition_info[ir].compact for ir in inputs):
         _fallback_inform(
             "HConcat is not supported for multiple partitions.", config_options
         )

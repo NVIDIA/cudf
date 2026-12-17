@@ -56,9 +56,14 @@ def test_select(df, engine):
 
 
 @pytest.mark.parametrize("fallback_mode", ["silent", "raise", "warn", "foo"])
-def test_select_reduce_fallback(df, spmd_engine_factory, fallback_mode):
+@pytest.mark.parametrize("max_rows_per_partition", [3, 100])
+def test_select_reduce_fallback(
+    df, spmd_engine_factory, fallback_mode, max_rows_per_partition
+):
     engine = spmd_engine_factory(
-        StreamingOptions(max_rows_per_partition=3, fallback_mode=fallback_mode),
+        StreamingOptions(
+            max_rows_per_partition=max_rows_per_partition, fallback_mode=fallback_mode
+        ),
     )
     match = "This selection is not supported for multiple partitions."
 
@@ -115,9 +120,15 @@ def test_select_fill_null_with_zero_limit_stays_streaming(
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_select_scan_fill_null_with_strategy_fallback(tmp_path, spmd_engine_factory):
+@pytest.mark.parametrize("target_partition_size", [1, 1_000_000])
+def test_select_scan_fill_null_with_strategy_fallback(
+    tmp_path, spmd_engine_factory, target_partition_size
+):
     engine = spmd_engine_factory(
-        StreamingOptions(target_partition_size=1, fallback_mode="warn"),
+        StreamingOptions(
+            target_partition_size=target_partition_size,
+            fallback_mode="warn" if target_partition_size == 1 else "raise",
+        ),
     )
     path = tmp_path / "data.parquet"
     pl.DataFrame({"a": [None, 1, None, 3]}).write_parquet(path)
@@ -127,6 +138,7 @@ def test_select_scan_fill_null_with_strategy_fallback(tmp_path, spmd_engine_fact
         engine,
         UserWarning,
         match="fill_null with strategy other than 'zero' or 'one' is not supported for multiple partitions",
+        when=target_partition_size == 1,
     ):
         assert_gpu_result_equal(q, engine=engine)
 

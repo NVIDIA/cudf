@@ -75,11 +75,6 @@ def _(
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
     config_options = rec.state["config_options"]
 
-    # NOTE: We calculate the expected partition count
-    # to help trigger fallback warnings in lower_ir_graph.
-    # The generate_ir_sub_network logic is NOT required
-    # to obey this partition count. However, the count
-    # WILL match after an IO operation (for now).
     rows_per_partition = config_options.executor.max_rows_per_partition
     nrows = max(ir.df.shape()[0], 1)
     count = math.ceil(nrows / rows_per_partition)
@@ -905,13 +900,7 @@ def _(
 def _(
     ir: PythonScan, rec: LowerIRTransformer
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
-    # A PythonScan can emit multiple chunks and the count is unknown at lowering,
-    # so it always lowers as multi-partition (count > 1) regardless of world size.
-    # This forces downstream global operators to insert the required reduction
-    # instead of evaluating chunkwise.
-    #
-    # TODO: Remove this placeholder after the remaining count-dependent
-    # expression lowering and fanout decisions use runtime metadata.
+    # Placeholder estimate until shuffle sizing uses runtime metadata.
     return ir, {ir: PartitionInfo(count=2)}
 
 
@@ -927,11 +916,6 @@ def _(
         and ir.skip_rows == 0
         and ir.row_index is None
     ):
-        # NOTE: We calculate the expected partition count
-        # to help trigger fallback warnings in lower_ir_graph.
-        # The generate_ir_sub_network logic is NOT required
-        # to obey this partition count. However, the count
-        # WILL match after an IO operation (for now).
         plan = scan_partition_plan(ir, rec.state["stats"], config_options)
         paths = list(ir.paths)
         if plan.flavor == IOPartitionFlavor.SPLIT_FILES:

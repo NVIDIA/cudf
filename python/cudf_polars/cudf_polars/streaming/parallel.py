@@ -403,7 +403,7 @@ def _(
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
     child, partition_info = rec(ir.children[0])
 
-    if partition_info[child].count > 1 and _contains_over([ir.mask.value]):
+    if not partition_info[child].compact and _contains_over([ir.mask.value]):
         # mask contains .over(...), collapse to single partition
         return _lower_ir_fallback(
             ir,
@@ -414,7 +414,7 @@ def _(
             ),
         )
 
-    if partition_info[child].count > 1 and not all(
+    if not partition_info[child].compact and not all(
         expr.is_pointwise for expr in traversal([ir.mask.value])
     ):
         # TODO: Use expression decomposition to lower Filter

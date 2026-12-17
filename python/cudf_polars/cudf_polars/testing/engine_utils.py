@@ -114,8 +114,8 @@ def create_streaming_options(
     ----------
     blocksize_mode
         Block size configuration. ``"medium"`` uses moderate partition sizes,
-        while ``"small"`` uses very small partitions and sets
-        ``fallback_mode=SILENT`` to avoid excessive warnings from CPU fallback.
+        while ``"small"`` uses very small partitions. Both use
+        ``fallback_mode=SILENT`` so result tests allow single-partition fallback.
 
     Returns
     -------
@@ -134,6 +134,7 @@ def create_streaming_options(
                 dynamic_planning={},
                 target_partition_size=1_000_000,
                 raise_on_fail=True,
+                fallback_mode=StreamingFallbackMode.SILENT,
                 allow_gpu_sharing=True,
             )
         case "small":

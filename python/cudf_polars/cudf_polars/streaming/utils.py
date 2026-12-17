@@ -74,9 +74,7 @@ def _lower_ir_fallback(
     *,
     msg: str | None = None,
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
-    # Catch-all single-partition lowering logic.
-    # If any children contain multiple partitions,
-    # those children will be collapsed with `Repartition`.
+    # Catch-all lowering for operations that require complete inputs.
     from cudf_polars.streaming.repartition import Repartition
     from cudf_polars.streaming.select import _inline_hstack_false
 
@@ -95,15 +93,14 @@ def _lower_ir_fallback(
     children = []
     inform = False
     for c in lowered_children:
-        if partition_info[c].count > 1:
+        if not partition_info[c].compact:
             inform = True
         child = Repartition(c.schema, c)
         partition_info[child] = PartitionInfo(count=1, compact=True)
         children.append(child)
 
     if inform and msg:
-        # Warn/raise the user if any children were collapsed
-        # and the "fallback_mode" configuration is not "silent"
+        # Diagnose inputs whose completeness is not guaranteed.
         _fallback_inform(msg, rec.state["config_options"])
 
     # Reconstruct and return

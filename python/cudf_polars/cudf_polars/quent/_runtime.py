@@ -365,58 +365,6 @@ class QuentWorkerRuntime:
                             "Failed to record query memory event drops", exc_info=True
                         )
 
-    @contextlib.contextmanager
-    def root_actor(
-        self,
-        state: QuentQueryWorkerState,
-        operator_id: uuid.UUID,
-        buffer_resource: BufferResource,
-    ) -> Iterator[ActorBoundQuentIRExecutionState]:
-        """Attribute result materialization after the actor network finishes."""
-        # `execute_ir_on_rank` runs the streaming network, which results in
-        # a bunch of Message[TableChunk] objects sitting in the output channel.
-        # The contents of these messages can, in theory, be spilled, and we'd
-        # like to know when that happens.
-        #
-        # However, we're *outside* the streaming actor network, and so our usual
-        # tools like `shutdown_on_error()` to trace Actor setup, execution, and
-        # shutdown aren't available. We'll mimic just a small bit of that here,
-        # enough to ensure that we have an Actor for the final root node Operator
-        # with some meaningful telemetry.
-        from cudf_polars.quent._context import UnboundQuentIRExecutionState
-
-        assert _quent is not None
-        actor_id = _quent.now_v7()
-        bound = UnboundQuentIRExecutionState.from_query_worker_state(
-            state, operator_id
-        ).bind_actor(actor_id)
-        running = (
-            self.session.binding_context.actor_observer()
-            .handle(actor_id)
-            .started(operator=operator_id, worker=self.worker_resources.worker_id)
-            .running()
-        )
-        values: quent_bindings.OperatorStatisticsDict = {
-            "input_bytes": 0,
-            "output_bytes": 0,
-            "output_rows": None,
-            "chunk_count": 0,
-            "duplicated": False,
-            "decision": None,
-        }
-        error: BaseException | None = None
-        try:
-            yield bound
-        except BaseException as caught:  # pragma: no cover
-            error = caught
-            raise
-        finally:
-            state.ingest_memory_events(buffer_resource.drain_memory_events)
-            if error is None:
-                running.completed(values=values)
-            else:  # pragma: no cover
-                running.failed(error=str(error), values=values)
-
     def emit_physical_plan(
         self,
         state: QuentQueryWorkerState,

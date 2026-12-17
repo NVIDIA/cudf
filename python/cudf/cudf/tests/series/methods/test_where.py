@@ -8,7 +8,43 @@ import pandas as pd
 import pytest
 
 import cudf
+from cudf.errors import MixedTypeError
 from cudf.testing import assert_eq
+
+
+@pytest.mark.parametrize(
+    "dtype, values",
+    [
+        ("Int64", [1, None, 3]),
+        ("string", ["a", None, "b"]),
+        ("category", ["a", None, "b"]),
+    ],
+)
+def test_series_where_omitted_other_with_nulls(dtype, values):
+    series = pd.Series(values, dtype=dtype)
+    cond = [True, True, False]
+    assert_eq(series.where(cond), cudf.from_pandas(series).where(cond))
+
+
+@pytest.mark.parametrize("other", [None, pd.NA, pd.NaT])
+def test_series_where_no_replacement_on_expanded_boolean(other):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"x": [1.0], "y": [True]})
+        frame.loc[1, "x"] = 2.0
+        series = frame["y"]
+        expected = pd.Series([True, np.nan], dtype=object, name="y")
+        for method, cond in (
+            ("where", [True, True]),
+            ("mask", [False, False]),
+        ):
+            result = getattr(series, method)(cond, other)
+            pd.testing.assert_series_equal(
+                result.to_pandas(), getattr(expected, method)(cond, other)
+            )
+
+        # A missing condition does select the replacement.
+        with pytest.raises(MixedTypeError, match="requires object storage"):
+            series.where(cudf.Series([None, True], dtype=bool), other)
 
 
 def test_series_where_mixed_dtypes_error():

@@ -80,21 +80,15 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
-# Verify GitHub auth before resolving the PR or starting the container.
+# Get GH_TOKEN when the GitHub CLI has credentials configured.
 if ! command -v gh >/dev/null 2>&1; then
     echo "Error: the GitHub CLI (gh) is required." >&2
     exit 1
 fi
-if ! gh auth status --hostname github.com; then
-    echo "Error: authenticate with GitHub before reproducing CI (run gh auth login)." >&2
-    exit 1
-fi
-
-# Pass the authenticated token into the container for artifact downloads and sccache-dist.
 GH_TOKEN="${GH_TOKEN:-$(gh auth token 2>/dev/null || true)}"
 if [[ -z "$GH_TOKEN" ]]; then
-    echo "Error: gh is authenticated but did not provide a token for the container." >&2
-    exit 1
+    echo "Warning: GH_TOKEN not set and gh auth token failed."
+    echo "Artifact downloads and sccache distributed compilation may require GitHub authentication."
 fi
 
 # Determine RAPIDS_SHA from the PR's head commit

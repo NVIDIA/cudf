@@ -4,13 +4,6 @@
 
 set -euo pipefail
 
-# Use GitHub credentials for distributed compilation when available; local S3 cache access stays read-only.
-if [[ -z "${SCCACHE_DIST_AUTH_TOKEN:-}" && -n "${GH_TOKEN:-}" ]]; then
-  export SCCACHE_DIST_AUTH_TOKEN="${GH_TOKEN}"
-fi
-if [[ -z "${SCCACHE_DIST_AUTH_TOKEN:-}" ]]; then
-  unset SCCACHE_DIST_AUTH_TYPE
-fi
 source rapids-configure-sccache
 # shellcheck source=ci/build_conda_common.sh
 source ./ci/build_conda_common.sh

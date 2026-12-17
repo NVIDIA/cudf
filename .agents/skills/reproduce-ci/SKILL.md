@@ -16,11 +16,11 @@ Verify all of the following before proceeding. Stop and report if any are missin
    docker info
    ```
 
-2. **`gh` CLI** authenticated — run `gh auth status`. If not authenticated, guide the user to run:
+2. **`gh` CLI** available. Local authentication is optional for builds using only the read-only S3 cache. If artifact downloads or distributed compilation require credentials, authenticate with:
    ```bash
    gh auth login
    ```
-   The token needs `repo` scope. Do **not** run `gh auth token` from within the agent.
+   The runner passes `gh auth token` into the container when available.
 
 3. **Working directory** is a `cudf` checkout with the correct PR commit checked out.
 
@@ -176,5 +176,5 @@ After `run.sh` completes, analyze the local output against the CI outcome:
 | `GIT_DESCRIBE_NUMBER is undefined` | `git fetch https://github.com/NVIDIA/cudf.git --tags` |
 | Interactive GitHub auth prompt inside container | Ensure `GH_TOKEN` is set — `run.sh` passes it through automatically via `gh auth token` |
 | GPU driver mismatch causing test differences | Note driver version from CI log; compare with local `nvidia-smi` |
-| Log download returns empty or 403 | Verify `gh auth status` has `repo` scope; re-auth with `gh auth login` if needed |
+| Log download returns empty or 403 | Verify the GitHub CLI token has `repo` scope; re-auth with `gh auth login` if needed |
 | `RAPIDS_SHA` is unbound | The script auto-detects this from the PR via `gh`. If auto-detection fails, set `RAPIDS_SHA=<commit>` in your environment before running. |

@@ -291,37 +291,19 @@ def test_shutdown_skips_when_ray_not_initialized() -> None:
     assert engine._rank_actors is None
 
 
-def test_gathers_are_in_rank_order(ray_init_options: dict[str, Any]) -> None:
-    # Two ranks are sufficient to prove that the methods order by rank rather
-    # than actor-list position. The explicit reversal makes this deterministic,
-    # so additional engine constructions only repeat the same assertion.
-    engine = RayEngine(
-        executor_options={"max_rows_per_partition": 10},
-        engine_options={"allow_gpu_sharing": True},
-        num_ranks=2,
-        ray_init_options=ray_init_options,
+def test_gathers_are_in_rank_order(
+    reset_engine: RayEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    actors = reset_engine.rank_actors
+    reported = ray.get([actor.get_info.remote() for actor in actors])
+    assert sorted(rank for rank, _ in reported) == [0, 1]
+    ascending = sorted(range(len(actors)), key=lambda i: reported[i][0])
+    expected = [reported[i][1].pid for i in ascending]
+
+    # Reverse actor positions so an incorrectly position-ordered gather fails.
+    # Restore the list before the fixture shuts down the actors.
+    monkeypatch.setattr(
+        reset_engine, "_rank_actors", [actors[i] for i in reversed(ascending)]
     )
-    try:
-        # Each actor's own view: (rank, info) in actor order.
-        actors = engine.rank_actors
-        reported = ray.get([actor.get_info.remote() for actor in actors])
-        assert sorted(rank for rank, _ in reported) == [0, 1]
-
-        # Actor positions that put the ranks in ascending order.
-        ascending = sorted(range(len(actors)), key=lambda i: reported[i][0])
-
-        # What the gathers must return: the infos in rank order.
-        expected = [reported[i][1].pid for i in ascending]
-
-        # Hold the actors in descending rank order, so position and rank are
-        # guaranteed to disagree. Without this, a position-ordered gather can
-        # agree with rank order by luck.
-        engine._rank_actors = [actors[i] for i in reversed(ascending)]
-
-        assert [info.pid for info in engine.gather_cluster_info()] == expected
-
-        # `_run` reaches the same actor for a given rank, so its pids line up
-        # with the cluster info once both are in rank order.
-        assert engine._run(os.getpid) == expected
-    finally:
-        engine.shutdown()
+    assert [info.pid for info in reset_engine.gather_cluster_info()] == expected
+    assert reset_engine._run(os.getpid) == expected

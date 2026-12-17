@@ -40,13 +40,13 @@ _TEST_MEMORY_RESOURCE_CONFIG = MemoryResourceConfig(
 
 
 @pytest.fixture(scope="session")
-def ray_num_ranks(request: pytest.FixtureRequest) -> int:
+def ray_num_ranks() -> int:
     """
     Number of ranks for multi-rank streaming engines that share one GPU
     (currently ``RayEngine``). Single-GPU dev hosts and CI runners require
     ``allow_gpu_sharing=True`` to oversubscribe one device across actors.
     """
-    return getattr(request, "param", 2)
+    return 2
 
 
 @pytest.fixture(scope="session")
@@ -156,8 +156,6 @@ def _shared_ray_engine(
 @pytest.fixture(scope="session")
 def _unconfigured_engine(
     _engine_param: EngineFixtureParam,
-    # Rank-aware tests parametrize this; a rank change must reselect the engine.
-    ray_num_ranks: int,
     request: pytest.FixtureRequest,
 ) -> Generator[tuple[pl.GPUEngine, StreamingOptions | None], None, None]:
     """Select a base engine and the options its public fixture applies before use."""
@@ -235,6 +233,30 @@ def ray_engine(
     """Return the shared configured :class:`RayEngine`."""
     engine, options = _unconfigured_engine
     return configure_streaming_engine(engine, options)
+
+
+@pytest.fixture
+def ray_engine_for_rank_count(
+    ray_engine: RayEngine, request: pytest.FixtureRequest
+) -> Generator[RayEngine, None, None]:
+    ranks = request.param
+    if ranks == ray_engine.nranks:
+        yield ray_engine
+        return
+
+    from cudf_polars.engine.ray import RayEngine
+
+    # Rank count is fixed on each actor. Start a fresh set of actors inside
+    # the ordinary engine's runtime so the test doesn't restart Ray itself.
+    with RayEngine(
+        num_ranks=ranks,
+        engine_options={
+            "allow_gpu_sharing": True,
+            "memory_resource_config": _TEST_MEMORY_RESOURCE_CONFIG,
+        },
+    ) as engine:
+        assert engine.nranks == ranks
+        yield engine
 
 
 @pytest.fixture

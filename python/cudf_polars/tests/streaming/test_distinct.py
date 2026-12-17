@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Tests for dynamic Distinct operations using the rapidsmpf runtime."""
 
@@ -12,23 +12,32 @@ from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.testing.asserts import assert_gpu_result_equal
 
 
-@pytest.fixture(scope="module")
-def df() -> pl.LazyFrame:
-    """Create a test DataFrame with duplicates."""
+def _distinct_frame(repeats: int) -> pl.LazyFrame:
     return pl.LazyFrame(
         {
-            "x": list(range(50)) * 4,  # 200 rows, 50 unique
-            "y": list(range(10)) * 20,  # 200 rows, 10 unique
-            "z": [1.0, 2.0, 3.0, 4.0, 5.0] * 40,
+            "x": list(range(50)) * repeats,
+            "y": list(range(10)) * (5 * repeats),
+            "z": [1.0, 2.0, 3.0, 4.0, 5.0] * (10 * repeats),
         }
     )
 
 
+@pytest.fixture(scope="module")
+def df() -> pl.LazyFrame:
+    return _distinct_frame(repeats=4)
+
+
+@pytest.fixture(scope="module")
+def compact_distinct_frame() -> pl.LazyFrame:
+    # Each of the 50 keys appears in both default SPMD partitions.
+    return _distinct_frame(repeats=2)
+
+
 @pytest.mark.parametrize("subset", [None, ("y",), ("x", "y")])
 @pytest.mark.parametrize("keep", ["any", "none"])
-def test_dynamic_distinct_basic(df, streaming_engine, subset, keep):
+def test_dynamic_distinct_basic(compact_distinct_frame, streaming_engine, subset, keep):
     """Test dynamic distinct with various subset and keep options."""
-    q = df.unique(subset=subset, keep=keep, maintain_order=False)
+    q = compact_distinct_frame.unique(subset=subset, keep=keep, maintain_order=False)
 
     # For keep="any" with subset, select only the subset columns
     # to avoid non-deterministic results for non-key columns

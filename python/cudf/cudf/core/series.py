@@ -1242,6 +1242,14 @@ class Series(SingleColumnFrame, IndexedFrame):
         result.columns = columns.set_names(
             [value_level, *columns.names[1:]]
         ).droplevel(value_level)
+        if (
+            self.dtype == np.dtype("bool")
+            and result.size > self.size
+            and cudf.get_option("mode.pandas_compatible")
+        ):
+            # pandas promotes all NumPy bool columns to object when
+            # unstack introduces missing cells.
+            return result.astype(object)
         return result
 
     @_performance_tracking

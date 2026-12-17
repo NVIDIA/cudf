@@ -339,6 +339,16 @@ def test_attribute_error():
         df.blah
 
 
+@pytest.mark.parametrize("dtype", ["bool", "boolean"])
+@pytest.mark.parametrize("sparse", [False, True])
+def test_series_unstack_bool(dtype, sparse):
+    index = pd.MultiIndex.from_product([["x", "y"], [1, 2]])
+    ps = pd.Series([False, True, True, False], index=index, dtype=dtype)
+    if sparse:
+        ps = ps.iloc[:-1]
+    tm.assert_frame_equal(ps.unstack(), xpd.Series(ps).unstack())
+
+
 def test_df_from_series(series):
     psr, sr = series
     tm.assert_frame_equal(pd.DataFrame(psr), xpd.DataFrame(sr))

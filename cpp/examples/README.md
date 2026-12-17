@@ -1,6 +1,7 @@
 # Libcudf Examples
 
-This folder contains examples to demonstrate libcudf use cases. Running `build.sh` builds the examples that require only libcudf.
+This folder contains examples to demonstrate libcudf use cases. Running `build.sh` builds all
+examples except [Vortex](vortex/README.md), which has its own build script.
 
 Current examples:
 

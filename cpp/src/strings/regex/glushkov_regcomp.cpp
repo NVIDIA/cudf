@@ -13,7 +13,6 @@
 #include <array>
 #include <bit>
 #include <memory>
-#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -90,15 +89,36 @@ bool host_reclass_match_ascii(reclass const& cls, uint8_t const c)
   return false;
 }
 
-/// True for zero-width assertion instructions (not handled by Glushkov path).
-bool is_assertion(int32_t const type)
-{
-  return type == BOL || type == EOL || type == BOW || type == NBOW;
-}
-
 // ---------------------------------------------------------------------------
 // ε-closure traversal
 // ---------------------------------------------------------------------------
+
+/**
+ * @brief Result of an ε-closure that may pass through `^` or `$`
+ */
+struct closure_result {
+  std::vector<int32_t> positions;      ///< char-consuming instructions reached without a `^`
+  std::vector<int32_t> bol_positions;  ///< char-consuming instructions reached through a `^`
+  bool accept{};                       ///< END reached without a `$`
+  bool eol_accept{};                   ///< END reached through a `$`
+  bool unsupported{};                  ///< an assertion Glushkov cannot represent was reached
+};
+
+/**
+ * @brief Records the variant of a `^` or `$` instruction.
+ *
+ * All `^` (and all `$`) in a pattern must be the same variant since the device program holds
+ * one of each. Different variants are possible only with scoped inline flags.
+ *
+ * @return false if @p type already holds a different variant
+ */
+bool record_anchor_type(char& type, char32_t const c)
+{
+  auto const t = static_cast<char>(c);
+  if (type != 0 && type != t) { return false; }
+  type = t;
+  return true;
+}
 
 /**
  * @brief Iterative (explicit-stack) depth-first ε-closure from @p start.
@@ -106,25 +126,33 @@ bool is_assertion(int32_t const type)
  * Traversal order does not matter here: results are OR'd into bitmasks /
  * boolean flags by the caller.
  *
- * @return tuple of:
- *   - char_positions : IDs of reachable character-consuming instructions.
- *   - is_accept      : true if END is reachable.
- *   - has_assert     : true if an assertion instruction is encountered.
+ * Only anchors at the edges of the pattern are supported: a `^` (BOL) may appear only before
+ * the first character (@p allow_bol) and a `$` (EOL) only before END. These become conditions
+ * on injecting a start position and on accepting a match. Any other zero-width assertion
+ * (including `\b` and `\B`) sets `unsupported`.
+ *
+ * @param start Instruction to start from
+ * @param prog Thompson program
+ * @param allow_bol True for the closure from the start instruction
+ * @param gp Records the variants of the anchors found
  */
-std::tuple<std::vector<int32_t>, bool, bool> eps_closure(int32_t const start,
-                                                         reprog const& prog,
-                                                         std::unordered_set<int32_t>& seen)
+closure_result eps_closure_from(int32_t const start,
+                                reprog const& prog,
+                                bool const allow_bol,
+                                gkprog& gp)
 {
-  std::vector<int32_t> char_positions;
-  bool is_accept  = false;
-  bool has_assert = false;
+  closure_result result;
+  // an instruction may be reached with different anchor flags so visits are tracked per flag
+  constexpr int32_t bol_flag = 1;
+  constexpr int32_t eol_flag = 2;
+  std::unordered_set<int64_t> seen;
 
-  std::vector<int32_t> stack{start};
+  std::vector<std::pair<int32_t, int32_t>> stack{{start, 0}};
   while (!stack.empty()) {
-    int32_t const inst_id = stack.back();
+    auto const [inst_id, flags] = stack.back();
     stack.pop_back();
     if (inst_id < 0 || inst_id >= prog.insts_count()) continue;
-    if (!seen.insert(inst_id).second) continue;  // already visited
+    if (!seen.insert(static_cast<int64_t>(inst_id) * 4 + flags).second) continue;
 
     auto const& inst = prog.insts_data()[inst_id];
     switch (inst.type) {
@@ -133,39 +161,50 @@ std::tuple<std::vector<int32_t>, bool, bool> eps_closure(int32_t const start,
       case ANY:
       case ANYNL:
       case CCLASS:
-      case NCCLASS: char_positions.push_back(inst_id); break;
+      case NCCLASS:
+        if (flags & eol_flag) {
+          result.unsupported = true;  // a character after `$`
+        } else {
+          ((flags & bol_flag) ? result.bol_positions : result.positions).push_back(inst_id);
+        }
+        break;
 
       // Accept
-      case END: is_accept = true; break;
+      case END: ((flags & eol_flag) ? result.eol_accept : result.accept) = true; break;
 
       // ε-transitions: follow without consuming
       case LBRA:
-      case RBRA: stack.push_back(inst.u2.next_id); break;
+      case RBRA: stack.emplace_back(inst.u2.next_id, flags); break;
 
       case OR:
-        stack.push_back(inst.u2.left_id);
-        stack.push_back(inst.u1.right_id);
+        stack.emplace_back(inst.u2.left_id, flags);
+        stack.emplace_back(inst.u1.right_id, flags);
         break;
 
-      // Zero-width assertions: Glushkov path does not support these
       case BOL:
+        if (!allow_bol || (flags & eol_flag) || !record_anchor_type(gp.bol_type, inst.u1.c)) {
+          result.unsupported = true;
+        } else {
+          stack.emplace_back(inst.u2.next_id, flags | bol_flag);
+        }
+        break;
+
       case EOL:
+        if (!record_anchor_type(gp.eol_type, inst.u1.c)) {
+          result.unsupported = true;
+        } else {
+          stack.emplace_back(inst.u2.next_id, flags | eol_flag);
+        }
+        break;
+
+      // Word boundaries depend on the characters on both sides of a position
       case BOW:
-      case NBOW: has_assert = true; break;
+      case NBOW: result.unsupported = true; break;
 
       default: break;
     }
   }
-  return {std::move(char_positions), is_accept, has_assert};
-}
-
-/// Wrapper that supplies a fresh `seen` set for a standalone ε-closure.
-/// @return tuple of (char_positions, is_accept, has_assert); see eps_closure.
-std::tuple<std::vector<int32_t>, bool, bool> eps_closure_from(int32_t const start,
-                                                              reprog const& prog)
-{
-  std::unordered_set<int32_t> seen;
-  return eps_closure(start, prog, seen);
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -209,6 +248,9 @@ void ordered_eps_frontier(int32_t const start,
 
       case END: items.push_back({frontier_item::ACCEPT, -1}); break;
 
+      // the anchors are conditions on the edges of the pattern (see eps_closure_from)
+      case BOL:
+      case EOL:
       case LBRA:
       case RBRA: stack.push_back(inst.u2.next_id); break;
 
@@ -404,11 +446,9 @@ std::unique_ptr<gkprog> build_glushkov_program(reprog const& prog)
 {
   int32_t const num_insts = prog.insts_count();
 
-  // ---- Step 1: Reject ineligible patterns ----------------------------------
-  // Glushkov cannot handle zero-width assertions
-  for (int32_t i = 0; i < num_insts; ++i) {
-    if (is_assertion(prog.insts_data()[i].type)) { return nullptr; }
-  }
+  // ---- Step 1: Zero-width assertions ---------------------------------------
+  // Only `^` before the first character and `$` before the end are supported; they are found
+  // and checked by eps_closure_from below.
 
   // ---- Step 2: Enumerate all character-consuming instruction IDs ----------
   std::vector<int32_t> char_insts;
@@ -443,15 +483,19 @@ std::unique_ptr<gkprog> build_glushkov_program(reprog const& prog)
   }
 
   // ---- Step 4: first_set = ε_closure(startinst) ∩ {char-consuming} ------
+  // Positions reached only through a `^` go in first_bol_set instead.
   bool empty_matchable = false;
   {
-    auto const [plist, is_accept, has_assert] = eps_closure_from(prog.get_start_inst(), prog);
-    if (has_assert) { return nullptr; }
-    for (int32_t iid : plist) {
-      int32_t const pos = inst_to_pos[iid];
-      if (pos >= 0) { gp->first_set |= glushkov_state_t(1) << pos; }
+    auto const closure = eps_closure_from(prog.get_start_inst(), prog, true, *gp);
+    if (closure.unsupported) { return nullptr; }
+    for (int32_t iid : closure.positions) {
+      gp->first_set |= glushkov_state_t(1) << inst_to_pos[iid];
     }
-    empty_matchable = is_accept;
+    for (int32_t iid : closure.bol_positions) {
+      gp->first_bol_set |= glushkov_state_t(1) << inst_to_pos[iid];
+    }
+    gp->first_bol_set &= ~gp->first_set;
+    empty_matchable = closure.accept || closure.eol_accept;
   }
 
   // Empty-matchable patterns have ε-paths not represented as Glushkov positions.
@@ -465,14 +509,17 @@ std::unique_ptr<gkprog> build_glushkov_program(reprog const& prog)
     int32_t const inst_id = char_insts[idx];
     int32_t const next_id = prog.insts_data()[inst_id].u2.next_id;
 
-    auto const [follow_insts, is_accept, has_assert] = eps_closure_from(next_id, prog);
-    if (has_assert) { return nullptr; }
+    auto const closure = eps_closure_from(next_id, prog, false, *gp);
+    if (closure.unsupported) { return nullptr; }
 
-    for (int32_t fiid : follow_insts) {
-      int32_t const fpos = inst_to_pos[fiid];
-      if (fpos >= 0) { gp->follow_table[idx] |= glushkov_state_t(1) << fpos; }
+    for (int32_t fiid : closure.positions) {
+      gp->follow_table[idx] |= glushkov_state_t(1) << inst_to_pos[fiid];
     }
-    if (is_accept) { gp->accept_mask |= glushkov_state_t(1) << idx; }
+    if (closure.accept) {
+      gp->accept_mask |= glushkov_state_t(1) << idx;
+    } else if (closure.eol_accept) {
+      gp->accept_eol_mask |= glushkov_state_t(1) << idx;
+    }
   }
 
   // ---- Step 5b: Detect Thompson priority conflicts ------------------------
@@ -535,8 +582,8 @@ std::unique_ptr<gkprog> build_glushkov_program(reprog const& prog)
   // When every position in first_set is a CHAR instruction for the same
   // literal, record that character so glushkov_find can use a tight byte-scan
   // (like Thompson NFA's find_char) instead of a reach-table lookup per byte.
-  if (gp->first_set != 0) {
-    glushkov_state_t fs = gp->first_set;
+  if ((gp->first_set | gp->first_bol_set) != 0) {
+    glushkov_state_t fs = gp->first_set | gp->first_bol_set;
     char32_t common     = 0;
     bool all_char       = true;
     bool seen_first     = false;

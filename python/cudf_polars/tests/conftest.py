@@ -241,13 +241,17 @@ def ray_engine_for_rank_count(
 ) -> Generator[RayEngine, None, None]:
     ranks = request.param
     if ranks == ray_engine.nranks:
+        # Borrow the shared engine when its actors already have the right rank count.
         yield ray_engine
         return
 
     from cudf_polars.engine.ray import RayEngine
 
-    # Rank count is fixed on each actor. Start a fresh set of actors inside
-    # the ordinary engine's runtime so the test doesn't restart Ray itself.
+    # Rank count is fixed at actor creation. Parametrizing the shared fixture
+    # would tear down its Ray cluster every time the rank count changes.
+    # The ray_engine dependency starts Ray first, so this temporary engine
+    # owns only its actors. Its teardown leaves the shared cluster running
+    # and saves a cluster restart for later tests on this pytest worker.
     with RayEngine(
         num_ranks=ranks,
         engine_options={

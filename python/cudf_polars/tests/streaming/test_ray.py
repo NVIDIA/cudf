@@ -294,6 +294,8 @@ def test_shutdown_skips_when_ray_not_initialized() -> None:
 def test_gathers_are_in_rank_order(
     reset_engine: RayEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # The reset tests already provide isolated actors. Reuse them to avoid
+    # starting and stopping another pair just to check gather ordering.
     actors = reset_engine.rank_actors
     reported = ray.get([actor.get_info.remote() for actor in actors])
     assert sorted(rank for rank, _ in reported) == [0, 1]

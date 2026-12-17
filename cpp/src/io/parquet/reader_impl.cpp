@@ -652,7 +652,11 @@ reader_impl::reader_impl(std::size_t chunk_read_limit,
     // list, struct, dictionary are not supported by AST filter yet.
     // extract columns not present in get_column_names() & keep count to remove at end.
     filter_only_columns_names = get_column_names_in_expression(
-      options.get_filter(), *select_column_names, options, _metadata->get_schema_tree());
+      options.get_filter(),
+      *select_column_names,
+      options,
+      _metadata->get_schema_tree(),
+      get_column_path_resolver(options.is_enabled_case_sensitive_names()));
     _num_filter_only_columns = filter_only_columns_names->size();
   }
   std::tie(_input_columns, _output_buffers, _output_column_schemas) = _metadata->select_columns(
@@ -677,8 +681,10 @@ reader_impl::reader_impl(std::size_t chunk_read_limit,
   // Save the normalized output filter for `preprocess_file()` and `finalize_output()`.
   table_metadata metadata;
   populate_metadata(metadata);
-  _expr_conv =
-    parquet_filter_normalizer(options.get_filter(), metadata, _options.case_sensitive_names);
+  if (options.get_filter().has_value()) {
+    _expr_conv = parquet_filter_normalizer(
+      options.get_filter(), metadata, get_column_path_resolver(_options.case_sensitive_names));
+  }
 }
 
 void reader_impl::prepare_data(read_mode mode)
@@ -919,8 +925,17 @@ std::vector<size_t> reader_impl::calculate_output_num_rows_per_source(size_t con
   return num_rows_per_source;
 }
 
+column_path_resolver const& reader_impl::get_column_path_resolver(bool case_sensitive_names)
+{
+  if (not _column_path_resolver.has_value() or
+      _column_path_resolver->is_case_sensitive() != case_sensitive_names) {
+    _column_path_resolver.emplace(_metadata->get_schema_tree(), case_sensitive_names);
+  }
+  return *_column_path_resolver;
+}
+
 std::optional<std::vector<std::string>> reader_impl::get_column_projection(
-  parquet_reader_options const& options) const
+  parquet_reader_options const& options)
 {
   auto const ignore_missing_columns = ignore_missing_columns_policy(options);
 
@@ -928,7 +943,14 @@ std::optional<std::vector<std::string>> reader_impl::get_column_projection(
   auto const has_column_indices   = options.get_column_indices().has_value();
   auto const has_column_field_ids = options.get_column_field_ids().has_value();
 
-  if (has_column_names) { return options.get_column_names(); }
+  if (has_column_names) {
+    // Resolve the column names to the column paths in the schema
+    auto const& resolver = get_column_path_resolver(options.is_enabled_case_sensitive_names());
+    auto col_names       = options.get_column_names().value();
+    std::ranges::transform(
+      col_names, col_names.begin(), [&](auto const& name) { return resolver.resolve(name); });
+    return std::make_optional(std::move(col_names));
+  }
 
   if (has_column_indices) {
     std::vector<std::string> col_names;
@@ -993,20 +1015,33 @@ std::unordered_set<std::size_t> reader_impl::resolve_output_dict_column_indices(
   }
 
   for (auto const& name : column_names) {
-    auto const match = std::ranges::find_if(output_buffers, [&](auto const& buffer) {
-      return are_column_paths_equal(buffer.name, name, _options.case_sensitive_names);
-    });
-    if (match != output_buffers.end()) {
-      CUDF_EXPECTS(match->type.id() == type_id::STRING,
-                   std::format("Cannot output column '{}' as DICTIONARY32 because it is a {} "
-                               "column. Only flat STRING columns can be output as DICTIONARY32; "
-                               "remove it from the DICTIONARY32 columns.",
-                               name,
-                               cudf::type_to_name(match->type)),
-                   cudf::data_type_error);
-      indices.insert(static_cast<std::size_t>(std::distance(output_buffers.begin(), match)));
+    // Flat string columns that are not read as binary are eligible
+    auto const is_eligible_column = [&](std::size_t i) {
+      auto const& buffer = output_buffers[i];
+      return buffer.type.id() == type_id::STRING and not buffer.string_as_binary and
+             output_column_schema(i)
+               .value_or(reader_column_schema{})
+               .is_enabled_convert_binary_to_strings() and
+             are_column_paths_equal(buffer.name, name, _options.case_sensitive_names);
+    };
+    auto const all_indices = std::views::iota(std::size_t{0}, output_buffers.size());
+    // Only output the column if exactly one string column matches the name
+    auto const num_matches = std::ranges::count_if(all_indices, is_eligible_column);
+    if (num_matches == 1) {
+      indices.insert(*std::ranges::find_if(all_indices, is_eligible_column));
       continue;
     }
+    CUDF_EXPECTS(num_matches == 0,
+                 std::format("Encountered ambiguous DICTIONARY32 column '{}'", name),
+                 std::invalid_argument);
+    CUDF_EXPECTS(
+      std::ranges::none_of(output_buffers,
+                           [&](auto const& buffer) {
+                             return are_column_paths_equal(
+                               buffer.name, name, _options.case_sensitive_names);
+                           }),
+      std::format("Encountered DICTIONARY32 column '{}' that is not a flat STRING column", name),
+      cudf::data_type_error);
     CUDF_EXPECTS(ignore_missing_columns,
                  std::format("Cannot output column '{}' as DICTIONARY32 because it is not a "
                              "selected output column. Select the column for output or remove "

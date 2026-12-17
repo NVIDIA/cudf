@@ -268,14 +268,15 @@ struct schema_child_lookup {
    */
   struct schema_idx_cache {
     column_path_map<size_type> by_name;
+    // First matching child and number of matches per name ignoring case. Built on first use
+    std::optional<column_path_map<std::pair<size_type, size_type>>> case_insensitive_matches;
     std::unordered_map<int32_t, size_type> by_field_id;
 
     explicit schema_idx_cache(get_schema_fn const& schema_fn,
-                              bool case_sensitive_names,
                               int const schema_idx,
                               int const src_idx)
       : by_name{make_column_path_map<size_type>(
-          case_sensitive_names, schema_fn(schema_idx, src_idx).children_idx.size())},
+          true, schema_fn(schema_idx, src_idx).children_idx.size())},
         by_field_id{schema_fn(schema_idx, src_idx).children_idx.size()}
     {
       // Cache all children schema indices of the specified schema element by name and field ID
@@ -292,7 +293,7 @@ struct schema_child_lookup {
   };
 
   /**
-   * @brief Find child schema index by name in the specified source
+   * @brief Find child schema index by its exact name in the specified source
    */
   [[nodiscard]] size_type find_schema_child_by_name(int const schema_idx,
                                                     std::string_view name,
@@ -323,9 +324,19 @@ struct schema_child_lookup {
                    std::invalid_argument);
 
       return find_schema_child_by_field_id(dst_schema_idx, src_child.field_id.value(), src_idx);
-    } else {
-      return find_schema_child_by_name(dst_schema_idx, name, src_idx);
     }
+
+    // The name must not match multiple children in either source
+    auto const [dst_child_idx, num_dst_matches] =
+      find_schema_child(dst_schema_idx, name, case_sensitive_names, src_idx);
+    auto const [src_child_idx, num_src_matches] =
+      find_schema_child(src_schema_idx, name, case_sensitive_names);
+    CUDF_EXPECTS(num_dst_matches <= 1 and num_src_matches <= 1,
+                 std::format("Encountered ambiguous case-insensitive match for column '{}' across "
+                             "Parquet sources",
+                             name),
+                 std::invalid_argument);
+    return dst_child_idx;
   }
 
  private:
@@ -344,14 +355,44 @@ struct schema_child_lookup {
   /**
    * @brief Get or build cached child lookup maps for the specified schema element
    */
-  [[nodiscard]] schema_idx_cache const& get_schema_idx_cache(int const schema_idx,
-                                                             int const src_idx = 0)
+  [[nodiscard]] schema_idx_cache& get_schema_idx_cache(int const schema_idx, int const src_idx = 0)
   {
     auto const cache_key =
       (static_cast<std::uint64_t>(src_idx) << 32) | static_cast<std::uint32_t>(schema_idx);
-    auto [cache_iter, inserted] = schema_idx_caches.try_emplace(
-      cache_key, schema_fn, case_sensitive_names, schema_idx, src_idx);
+    auto [cache_iter, inserted] =
+      schema_idx_caches.try_emplace(cache_key, schema_fn, schema_idx, src_idx);
     return cache_iter->second;
+  }
+
+  /**
+   * @brief Returns the first child matching `name` and the number of matching children
+   */
+  [[nodiscard]] std::pair<size_type, size_type> find_schema_child(int const schema_idx,
+                                                                  std::string_view name,
+                                                                  bool const case_sensitive,
+                                                                  int const src_idx = 0)
+  {
+    if (case_sensitive) {
+      auto const child_idx = find_schema_child_by_name(schema_idx, name, src_idx);
+      return {child_idx, child_idx != -1 ? 1 : 0};
+    }
+    auto& matches = get_schema_idx_cache(schema_idx, src_idx).case_insensitive_matches;
+    // Build the matches of all children on first use
+    if (not matches.has_value()) {
+      auto const& children_idx = schema_fn(schema_idx, src_idx).children_idx;
+      matches.emplace(
+        make_column_path_map<std::pair<size_type, size_type>>(false, children_idx.size()));
+      for (auto const child_schema_idx : children_idx) {
+        auto const& child_name = schema_fn(child_schema_idx, src_idx).name;
+        // Keep the first matching child, and count every match
+        auto& [first_child_idx, num_matches] =
+          matches->try_emplace(child_name, static_cast<size_type>(child_schema_idx), 0)
+            .first->second;
+        ++num_matches;
+      }
+    }
+    auto const iter = matches->find(name);
+    return iter != matches->end() ? iter->second : std::pair<size_type, size_type>{-1, 0};
   }
 
   get_schema_fn schema_fn;
@@ -2679,9 +2720,9 @@ aggregate_reader_metadata::select_columns(
       *use_names, filter_columns_names.has_value() ? *filter_columns_names : empty_names};
     for (auto const& used_column_names : column_names) {
       for (auto const& selected_path : used_column_names.get()) {
-        auto found_path = std::ranges::find_if(all_paths, [&](path_info& valid_path) {
-          return are_column_paths_equal(valid_path.full_path, selected_path, case_sensitive_names);
-        });
+        // Selected paths are resolved to the paths in the schema, so match them exactly
+        auto found_path = std::ranges::find_if(
+          all_paths, [&](path_info& valid_path) { return valid_path.full_path == selected_path; });
         // Ensure that selected path matches a path in all_paths
         CUDF_EXPECTS(
           found_path != all_paths.end() or ignore_missing_columns,

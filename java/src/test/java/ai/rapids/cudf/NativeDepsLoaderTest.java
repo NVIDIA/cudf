@@ -18,6 +18,10 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -167,5 +171,38 @@ class NativeDepsLoaderTest {
     } finally {
       Thread.interrupted();
     }
+  }
+
+  @Test
+  void shutdownAndAwait_boundsWaitForUninterruptibleTask() throws InterruptedException {
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    executor.execute(() -> {
+      started.countDown();
+      while (release.getCount() > 0) {
+        try {
+          release.await();
+        } catch (InterruptedException ignored) {
+          // Simulate work that does not respond to shutdownNow().
+        }
+      }
+    });
+    assertTrue(started.await(10, TimeUnit.SECONDS), "task did not start");
+    Thread.currentThread().interrupt();
+    long start = System.nanoTime();
+    try {
+      assertFalse(NativeDepsLoader.shutdownAndAwait(executor, 200),
+          "executor should still be running the uninterruptible task");
+      long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+      assertTrue(elapsedMs >= 200 && elapsedMs < 5_000,
+          "expected a bounded wait of about 200 ms, got " + elapsedMs + " ms");
+      assertTrue(Thread.currentThread().isInterrupted(),
+          "interrupted status should be restored");
+    } finally {
+      Thread.interrupted();
+      release.countDown();
+    }
+    assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
   }
 }

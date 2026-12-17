@@ -46,7 +46,7 @@ import java.util.zip.CRC32;
  */
 public class NativeDepsLoader {
   private static final int COPY_BUFFER_SIZE = 1024 * 1024;
-  private static final long EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS = 10;
+  private static final long EXECUTOR_SHUTDOWN_TIMEOUT_MS = 10_000;
   // Positional extraction uses one copy buffer per worker.
   private static final int MAX_CONCURRENT_CHUNK_READS =
       Math.max(1, Math.min(12, Runtime.getRuntime().availableProcessors()));
@@ -326,7 +326,7 @@ public class NativeDepsLoader {
         }
       }
     } finally {
-      shutdownAndAwait(executor);
+      shutdownAndAwait(executor, EXECUTOR_SHUTDOWN_TIMEOUT_MS);
     }
 
     if (libLogLoadTiming) {
@@ -513,13 +513,8 @@ public class NativeDepsLoader {
         try {
           Files.deleteIfExists(temporaryPath);
         } catch (IOException e) {
-          try {
-            Log.warn("Could not delete partial native dependency {}", temporaryPath, e);
-          } catch (LinkageError loggerUnavailable) {
-            // NativeDepUtil supports running with only the cuDF JAR on the class path.
-            System.err.println("Could not delete partial native dependency " + temporaryPath);
-            e.printStackTrace(System.err);
-          }
+          warnWithoutRequiringSlf4j(
+              "Could not delete partial native dependency " + temporaryPath, e);
         }
       }
     }
@@ -550,12 +545,13 @@ public class NativeDepsLoader {
 
   private static void extractChunkedResource(URL manifestResource, String mappedName, File loc)
       throws IOException {
-    extractChunkedResource(
-        manifestResource, mappedName, loc, MAX_CONCURRENT_CHUNK_READS);
+    extractChunkedResource(manifestResource, mappedName, loc, MAX_CONCURRENT_CHUNK_READS,
+        EXECUTOR_SHUTDOWN_TIMEOUT_MS);
   }
 
   static void extractChunkedResource(URL manifestResource, String mappedName, File loc,
-                                     int maxConcurrentReads) throws IOException {
+                                     int maxConcurrentReads, long shutdownTimeoutMs)
+      throws IOException {
     if (maxConcurrentReads <= 0) {
       throw new IllegalArgumentException("maxConcurrentReads must be positive");
     }
@@ -574,7 +570,7 @@ public class NativeDepsLoader {
         executor.shutdown();
         awaitChunks(chunkFutures, mappedName);
       } finally {
-        shutdownAndAwait(executor);
+        shutdownAndAwait(executor, shutdownTimeoutMs);
       }
     }
   }
@@ -624,26 +620,53 @@ public class NativeDepsLoader {
     }
   }
 
-  private static void shutdownAndAwait(ExecutorService executor) {
+  /**
+   * Stops the executor without starting queued tasks and waits at most {@code timeoutMs} for
+   * running tasks to stop. Callers run this in {@code finally} blocks, so it preserves the
+   * caller's interrupt status and does not throw over the original failure.
+   *
+   * @return true if the executor terminated within the timeout
+   */
+  static boolean shutdownAndAwait(ExecutorService executor, long timeoutMs) {
     executor.shutdownNow();
     boolean interrupted = Thread.interrupted();
-    long deadline = System.nanoTime() +
-        TimeUnit.SECONDS.toNanos(EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS);
-    long remainingNanos = deadline - System.nanoTime();
-    while (!executor.isTerminated() && remainingNanos > 0) {
-      try {
-        executor.awaitTermination(remainingNanos, TimeUnit.NANOSECONDS);
-      } catch (InterruptedException e) {
-        interrupted = true;
+    try {
+      long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+      long remainingNanos = deadline - System.nanoTime();
+      while (!executor.isTerminated() && remainingNanos > 0) {
+        try {
+          executor.awaitTermination(remainingNanos, TimeUnit.NANOSECONDS);
+        } catch (InterruptedException e) {
+          interrupted = true;
+        }
+        remainingNanos = deadline - System.nanoTime();
       }
-      remainingNanos = deadline - System.nanoTime();
+      if (executor.isTerminated()) {
+        return true;
+      }
+      warnWithoutRequiringSlf4j("Timed out after " + timeoutMs
+          + " ms waiting for native dependency tasks to stop", null);
+      return false;
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
     }
-    if (!executor.isTerminated()) {
-      Log.warn("Timed out after {} seconds waiting for native dependency tasks to stop",
-          EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS);
-    }
-    if (interrupted) {
-      Thread.currentThread().interrupt();
+  }
+
+  /**
+   * Logs a warning, falling back to stderr when SLF4J is absent. NativeDepUtil supports running
+   * with only the cuDF JAR on the class path, so a missing logger must not replace the failure
+   * that is being cleaned up after.
+   */
+  private static void warnWithoutRequiringSlf4j(String message, Throwable error) {
+    try {
+      Log.warn("{}", message, error);
+    } catch (LinkageError loggerUnavailable) {
+      System.err.println(message);
+      if (error != null) {
+        error.printStackTrace(System.err);
+      }
     }
   }
 

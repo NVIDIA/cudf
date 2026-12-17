@@ -483,6 +483,7 @@ std::unique_ptr<column> replace_string_parallel(strings_column_view const& input
     auto constexpr block_size = 256;
     auto const grid           = cudf::detail::grid_1d{strings_count, block_size};
     strings_children_kernel<<<grid.num_blocks, block_size, 0, stream.get()>>>(fn, strings_count);
+    CUDF_CUDA_TRY(cudaGetLastError());
   };
 
   // sizing pass: also records which rows contain a target

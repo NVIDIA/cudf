@@ -188,6 +188,7 @@ inline void copy_unchanged_rows(strings_column_view const& input,
       cudf::detail::grid_1d{static_cast<thread_index_type>(num_rows) * threads_per_row, block_size};
     kernel<<<grid.num_blocks, block_size, 0, stream.get()>>>(
       d_in_chars, d_in_offsets, d_changed, d_out_chars, d_out_offsets, num_rows);
+    CUDF_CUDA_TRY(cudaGetLastError());
   };
   switch (threads_per_row) {
     case 1: launch(copy_unchanged_rows_kernel<1>); break;

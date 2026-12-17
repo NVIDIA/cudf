@@ -76,7 +76,7 @@ template <typename T, typename UnaryOp>
   cudf::detail::futures_wait_guard tasks_guard{tasks};
   tasks.reserve(inputs.size());
 
-  std::transform(inputs.begin(), inputs.end(), std::back_inserter(tasks), [&op](T const& input) {
+  std::ranges::transform(inputs, std::back_inserter(tasks), [&op](T const& input) {
     return cudf::detail::host_worker_pool().submit_task(
       [&op, input_ptr = &input] { return op(*input_ptr); });
   });

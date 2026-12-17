@@ -38,6 +38,65 @@ struct dispatch_void_if_nested {
     cuda::std::conditional_t<t == type_id::STRUCT or t == type_id::LIST, void, id_to_type<t>>;
 };
 
+/**
+ * @brief Type dispatcher used by the row operators (lexicographic, equality, hashing).
+ *
+ * Dispatches the same types as `cudf::type_dispatcher`, with its own switch statement. The row
+ * operator kernels inline hundreds of these switches, and how each switch is lowered (compare tree
+ * and jump tables) affects the register usage of those kernels. Keeping a separate switch lets the
+ * row operators map type ids that they handle identically onto a single case before the switch,
+ * instead of adding labels to it.
+ *
+ * @tparam IdTypeMap Maps a `cudf::type_id` to its dispatched C++ type
+ * @param dtype The `cudf::data_type` whose `id()` determines which template is invoked
+ * @param f The callable whose `operator()` template is invoked
+ * @param args Parameter pack of arguments forwarded to the `operator()` invocation
+ * @return Whatever is returned by the callable's `operator()`
+ */
+template <template <cudf::type_id> typename IdTypeMap = id_to_type_impl,
+          typename Functor,
+          typename... Ts>
+__device__ __forceinline__ constexpr decltype(auto) row_type_dispatcher(cudf::data_type dtype,
+                                                                        Functor f,
+                                                                        Ts&&... args)
+{
+#define CUDF_ROW_DISPATCH_CASE(ID) \
+  case type_id::ID:                \
+    return f.template operator()<typename IdTypeMap<type_id::ID>::type>(std::forward<Ts>(args)...);
+  switch (dtype.id()) {
+    CUDF_ROW_DISPATCH_CASE(INT8)
+    CUDF_ROW_DISPATCH_CASE(INT16)
+    CUDF_ROW_DISPATCH_CASE(INT32)
+    CUDF_ROW_DISPATCH_CASE(INT64)
+    CUDF_ROW_DISPATCH_CASE(UINT8)
+    CUDF_ROW_DISPATCH_CASE(UINT16)
+    CUDF_ROW_DISPATCH_CASE(UINT32)
+    CUDF_ROW_DISPATCH_CASE(UINT64)
+    CUDF_ROW_DISPATCH_CASE(FLOAT32)
+    CUDF_ROW_DISPATCH_CASE(FLOAT64)
+    CUDF_ROW_DISPATCH_CASE(BOOL8)
+    CUDF_ROW_DISPATCH_CASE(TIMESTAMP_DAYS)
+    CUDF_ROW_DISPATCH_CASE(TIMESTAMP_SECONDS)
+    CUDF_ROW_DISPATCH_CASE(TIMESTAMP_MILLISECONDS)
+    CUDF_ROW_DISPATCH_CASE(TIMESTAMP_MICROSECONDS)
+    CUDF_ROW_DISPATCH_CASE(TIMESTAMP_NANOSECONDS)
+    CUDF_ROW_DISPATCH_CASE(DURATION_DAYS)
+    CUDF_ROW_DISPATCH_CASE(DURATION_SECONDS)
+    CUDF_ROW_DISPATCH_CASE(DURATION_MILLISECONDS)
+    CUDF_ROW_DISPATCH_CASE(DURATION_MICROSECONDS)
+    CUDF_ROW_DISPATCH_CASE(DURATION_NANOSECONDS)
+    CUDF_ROW_DISPATCH_CASE(DICTIONARY32)
+    CUDF_ROW_DISPATCH_CASE(STRING)
+    CUDF_ROW_DISPATCH_CASE(LIST)
+    CUDF_ROW_DISPATCH_CASE(DECIMAL32)
+    CUDF_ROW_DISPATCH_CASE(DECIMAL64)
+    CUDF_ROW_DISPATCH_CASE(DECIMAL128)
+    CUDF_ROW_DISPATCH_CASE(STRUCT)
+    default: CUDF_UNREACHABLE("Invalid type_id.");
+  }
+#undef CUDF_ROW_DISPATCH_CASE
+}
+
 namespace row {
 
 enum class lhs_index_type : size_type {};

@@ -440,9 +440,10 @@ std::tuple<std::unique_ptr<column>, int64_t, int64_t> copy_offsets_column(
  *
  * Arrow lets null lists and strings span child values. libcudf requires them to be empty,
  * so this function provides a mechanism to produce libcudf-compatible columns.
- * Purging the top-level column also purges its descendants. Columns with `EMPTY` descendants
- * keep their non-empty nulls until gather supports `EMPTY` columns, see
- * https://github.com/NVIDIA/cudf/issues/12477.
+ * Purging the top-level column also purges its descendants. Gather does not support `EMPTY`
+ * columns yet, see https://github.com/NVIDIA/cudf/issues/12477, so a struct with `EMPTY`
+ * descendants purges its other children around them, and other columns with `EMPTY` descendants
+ * keep their non-empty nulls.
  */
 std::unique_ptr<column> sanitize_nulls(std::unique_ptr<column>&& col,
                                        cuda::stream_ref stream,
@@ -466,12 +467,50 @@ std::unique_ptr<column> sanitize_nulls(std::unique_ptr<column>&& col,
     }
   };
 
+  if (not cudf::detail::has_nonempty_nulls(col->view(), stream, mr.as_temporary())) {
+    return std::move(col);
+  }
+
   // Purge only dirty columns that gather can handle
-  if (cudf::detail::has_nonempty_nulls(col->view(), stream, mr.as_temporary()) &&
-      not has_empty_type(has_empty_type, col->view())) {
+  if (not has_empty_type(has_empty_type, col->view())) {
     auto result = cudf::detail::purge_nonempty_nulls(col->view(), stream, mr);
     restore_masks(restore_masks, col->view(), *result);
     return result;
+  }
+
+  // A struct sets aside its children with `EMPTY` descendants, purges the others together as
+  // one struct, then puts the set aside children back in their slots
+  if (col->type().id() == type_id::STRUCT) {
+    auto const size       = col->size();
+    auto const null_count = col->null_count();
+    auto contents         = col->release();
+    std::vector<std::unique_ptr<column>> others;
+    for (auto& child : contents.children) {
+      if (child->type().id() == type_id::EMPTY) { continue; }
+      if (has_empty_type(has_empty_type, child->view())) {
+        child = sanitize_nulls(std::move(child), stream, mr);
+        continue;
+      }
+      others.push_back(std::move(child));
+    }
+    auto others_struct =
+      std::make_unique<column>(data_type{type_id::STRUCT},
+                               size,
+                               cuda::device_buffer<std::byte>{stream, mr.get_output_mr()},
+                               cudf::create_null_mask(0, mask_state::UNALLOCATED),
+                               0,
+                               std::move(others));
+    auto purged       = sanitize_nulls(std::move(others_struct), stream, mr)->release();
+    auto purged_child = purged.children.begin();
+    for (auto& child : contents.children) {
+      if (child == nullptr) { child = std::move(*purged_child++); }
+    }
+    return std::make_unique<column>(data_type{type_id::STRUCT},
+                                    size,
+                                    std::move(*contents.data),
+                                    std::move(*contents.null_mask),
+                                    null_count,
+                                    std::move(contents.children));
   }
   return std::move(col);
 }

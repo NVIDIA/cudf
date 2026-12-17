@@ -772,10 +772,11 @@ TEST_F(FromArrowHostDeviceTest, StructWithNullFieldNonEmptyNulls)
     ArrowArrayFinishBuilding(array.get(), NANOARROW_VALIDATION_LEVEL_NONE, nullptr));
   auto input = as_host_device_array(array);
 
-  // gather does not support EMPTY columns yet, so the import keeps the non-empty nulls of b
-  // instead of throwing
+  auto expected_b =
+    cudf::test::lists_column_wrapper<int64_t>({{1}, {}, {4}}, cudf::test::iterators::null_at(1));
   auto got = cudf::from_arrow_host_column(schema.get(), &input);
   EXPECT_EQ(got->view().child(0).type().id(), cudf::type_id::EMPTY);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_b, got->view().child(1));
 }
 
 TEST_F(FromArrowHostDeviceTest, FixedSizeListColumnSliced)

@@ -801,6 +801,10 @@ class _OutputPartitionBuffer:
         later calls.
         """
         stop = pid + 1
+        insert_context = self.ir_context.maybe_reservation_context(
+            ReservationSite.CHUNK_STORE_INSERT
+        )
+
         while not self.input_done and not any(
             pending_pid >= stop for pending_pid in self.pending
         ):
@@ -857,9 +861,7 @@ class _OutputPartitionBuffer:
                         self.pending,
                         piece_pid,
                         _copy_to_owned_chunk(piece, stream, self.context.br()),
-                        self.ir_context.maybe_reservation_context(
-                            ReservationSite.CHUNK_STORE_INSERT
-                        ),
+                        insert_context,
                     )
             del chunk, table, piece
         return self.pending.pop(pid, None)

@@ -130,7 +130,7 @@ class compressed_host_buffer_source final : public datasource {
     // The GZIP trailer only holds the size of the last member, so decompress to get the full size
     _decompressed_ch_buffer_size =
       _comptype == compression_type::GZIP
-        ? 0
+        ? cudf::io::detail::decompress(_comptype, ch_buffer).size()
         : cudf::io::detail::get_uncompressed_size(_comptype, ch_buffer);
     if (_decompressed_ch_buffer_size == 0) {
       _decompressed_buffer         = cudf::io::detail::decompress(_comptype, ch_buffer);

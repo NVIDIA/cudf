@@ -43,10 +43,12 @@ pytestmark = [
 def dask_client() -> Iterator[distributed.Client]:
     # Use for DaskEngine constructor tests to avoid re-creating the cluster
     # Otherwise, use session-scoped DaskEngine in conftest
+    # disabled dashboard for faster startup.
     with (
         distributed.LocalCluster(
             n_workers=1,
             threads_per_worker=1,
+            dashboard_address=None,
             silence_logs=logging.WARNING,
         ) as cluster,
         distributed.Client(cluster) as client,
@@ -99,9 +101,13 @@ def test_from_options(dask_client: distributed.Client) -> None:
 
 
 def test_yields_engine(dask_engine: DaskEngine) -> None:
-    """DaskEngine is a GPUEngine with at least one rank."""
+    """DaskEngine creates a GPUEngine and forwards scheduler options."""
     assert isinstance(dask_engine, pl.GPUEngine)
     assert dask_engine.nranks >= 1
+    cluster = dask_engine._dask_ctx.owned_cluster
+    assert cluster is not None
+    assert cluster.scheduler_spec is not None
+    assert cluster.scheduler_spec["options"]["dashboard"] is False
 
 
 def test_executor_options_forwarded(dask_engine: DaskEngine) -> None:

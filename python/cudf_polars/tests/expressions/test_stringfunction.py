@@ -1302,13 +1302,13 @@ def test_format_float_cast_is_unsupported(in_memory_engine: pl.GPUEngine):
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
-@pytest.mark.parametrize("executor", ["in-memory", "streaming"])
-def test_format_float_cast_output_and_filter(executor):
+def test_format_float_cast_output_and_filter_is_unsupported(
+    in_memory_engine: pl.GPUEngine,
+):
     lf = pl.LazyFrame({"a": pl.Series([1.1, 2.2], dtype=pl.Float32)})
     formatted = pl.format("p={}", pl.col("a").cast(pl.String))
     q = lf.select(formatted).filter(formatted == "p=1.1")
-    engine = pl.GPUEngine(executor=executor, raise_on_fail=False)
-    assert_gpu_result_equal(q, engine=engine)
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
 def test_format_unwrapped_implode_is_unsupported(in_memory_engine: pl.GPUEngine):

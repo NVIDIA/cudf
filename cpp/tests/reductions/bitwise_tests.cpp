@@ -225,12 +225,24 @@ TEST_F(BitwiseAggregationTest, DictionaryInput)
   auto const empty          = cudf::test::fixed_width_column_wrapper<int32_t>{};
   auto const empty_dict_col = cudf::dictionary::encode(empty);
 
+  // non-integral keys
+  auto const fkeys =
+    cudf::test::fixed_width_column_wrapper<float>{{1.5f, 2.5f, 1.5f}, {false, false, false}};
+  auto const float_null_dict_col  = cudf::dictionary::encode(fkeys);
+  auto const fempty               = cudf::test::fixed_width_column_wrapper<float>{};
+  auto const float_empty_dict_col = cudf::dictionary::encode(fempty);
+
   auto const output_type = cudf::data_type{cudf::type_id::INT32};
+  auto const float_type  = cudf::data_type{cudf::type_id::FLOAT32};
   for (auto const op : {cudf::bitwise_op::AND, cudf::bitwise_op::OR, cudf::bitwise_op::XOR}) {
     auto const agg = cudf::make_bitwise_aggregation<cudf::reduce_aggregation>(op);
     EXPECT_THROW(cudf::reduce(dict_col->view(), *agg, output_type), cudf::data_type_error);
     EXPECT_THROW(cudf::reduce(null_dict_col->view(), *agg, output_type), cudf::data_type_error);
     EXPECT_THROW(cudf::reduce(empty_dict_col->view(), *agg, output_type), cudf::data_type_error);
+    EXPECT_THROW(cudf::reduce(float_null_dict_col->view(), *agg, float_type),
+                 cudf::data_type_error);
+    EXPECT_THROW(cudf::reduce(float_empty_dict_col->view(), *agg, float_type),
+                 cudf::data_type_error);
   }
 }
 

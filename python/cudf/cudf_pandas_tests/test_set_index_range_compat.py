@@ -86,16 +86,10 @@ def test_partial_append_preserves_unselected_boolean_column(monkeypatch, size):
     pd.testing.assert_frame_equal(result._fsproxy_slow, expected)
 
 
-@pytest.mark.parametrize("op", [operator.and_, operator.or_, operator.xor])
-@pytest.mark.parametrize("dtype", [None, "bool", "boolean", "bool[pyarrow]"])
-def test_partial_append_boolean_logical_ops(monkeypatch, op, dtype):
+def _check_partial_append_boolean_op(monkeypatch, op, right):
     actual = xpd.DataFrame({"x": [1.0, 2.0], "y": [True, False]})
     left = pd.Series([True, False, np.nan], dtype=object, name="y")
-    if dtype is None:
-        right = other = True
-    else:
-        right = pd.Series([True, False, True], dtype=dtype)
-        other = xpd.Series(right)
+    other = xpd.Series(right) if isinstance(right, pd.Series) else right
     with monkeypatch.context() as context:
         context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
         actual.loc[2, "x"] = 3.0
@@ -103,6 +97,26 @@ def test_partial_append_boolean_logical_ops(monkeypatch, op, dtype):
         reverse = op(other, actual["y"])
     pd.testing.assert_series_equal(forward._fsproxy_slow, op(left, right))
     pd.testing.assert_series_equal(reverse._fsproxy_slow, op(right, left))
+
+
+@pytest.mark.parametrize("op", [operator.and_, operator.or_, operator.xor])
+@pytest.mark.parametrize("dtype", [None, "bool", "boolean", "bool[pyarrow]"])
+def test_partial_append_boolean_logical_ops(monkeypatch, op, dtype):
+    right = (
+        True if dtype is None else pd.Series([True, False, True], dtype=dtype)
+    )
+    _check_partial_append_boolean_op(monkeypatch, op, right)
+
+
+@pytest.mark.parametrize("op", [operator.eq, operator.ne])
+@pytest.mark.parametrize(
+    "dtype", ["boolean", "bool[pyarrow]", "Int64", "Float64", "int64[pyarrow]"]
+)
+def test_partial_append_boolean_comparison(monkeypatch, op, dtype):
+    # The two operands have missing values in different rows.
+    values = [True, None, False] if dtype.startswith("bool") else [1, None, 0]
+    right = pd.Series(values, dtype=dtype)
+    _check_partial_append_boolean_op(monkeypatch, op, right)
 
 
 @pytest.mark.parametrize("value", [np.nan, np.float32(np.nan)])

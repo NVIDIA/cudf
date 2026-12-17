@@ -145,3 +145,23 @@ def test_melt_falsy_var_name():
         df.to_pandas(), id_vars=["A"], value_vars=["B"], var_name=""
     )
     assert_eq(result, expected)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "rows", [slice(None), slice(1), slice(1, None), slice(0)]
+)
+def test_melt_expanded_boolean(reverse, rows):
+    frame = cudf.DataFrame({"x": [1.0], "flag": [True]})
+    frame.loc[1, "x"] = 2.0
+    frame["plain"] = [False, True]
+    source = pd.DataFrame(
+        {
+            "flag": pd.Series([True, np.nan], dtype=object),
+            "plain": [False, True],
+        }
+    )
+    names = ["flag", "plain"] if reverse else ["plain", "flag"]
+    expected = source.iloc[rows].melt(value_vars=names)
+    actual = frame.iloc[rows].melt(value_vars=names)
+    pd.testing.assert_frame_equal(actual.to_pandas(), expected)

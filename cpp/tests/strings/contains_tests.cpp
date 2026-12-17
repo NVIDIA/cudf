@@ -14,9 +14,12 @@
 #include <cudf/copying.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
+#include <cudf/lists/count_elements.hpp>
+#include <cudf/lists/lists_column_view.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/strings/contains.hpp>
 #include <cudf/strings/extract.hpp>
+#include <cudf/strings/findall.hpp>
 #include <cudf/strings/regex/regex_program.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -1800,4 +1803,59 @@ TEST_F(StringsContainsTests, SlicedWithNulls)
   results               = cudf::strings::matches_re(sv, *prog);
   auto expected_matches = cudf::test::fixed_width_column_wrapper<bool>({0, 1, 0, 0, 1, 0}, nulls);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_matches);
+}
+
+TEST_F(StringsContainsTests, CountLateMatchAfterLongPrefix)
+{
+  // Every 'a' is a candidate start for (a+b|c) that fails only at the 'c'. Finding the start of
+  // the match must not rescan the prefix once for each candidate.
+  auto const prefix = std::string(10000, 'a');
+  auto input        = cudf::test::strings_column_wrapper(
+    {prefix + "c", prefix + "b", prefix + "c" + prefix + "b", "c" + prefix, prefix});
+  auto sv       = cudf::strings_column_view(input);
+  auto prog     = cudf::strings::regex_program::create("(a+b|c)");
+  auto results  = cudf::strings::count_re(sv, *prog);
+  auto expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>({1, 1, 2, 1, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+}
+
+TEST_F(StringsContainsTests, CountMatchesFindall)
+{
+  // count_re uses the Glushkov engine for these patterns while findall uses the Thompson
+  // engine, so the number of matches found by each must agree. The inputs have many
+  // overlapping candidate starts that fail at different points. The long rows make the
+  // Glushkov start search switch to its cohort scan, and a.{9}b has more live starts than
+  // the cohort scan tracks at once.
+  auto const as = std::string(60, 'a');
+  auto input    = cudf::test::strings_column_wrapper({"aaab",
+                                                      "aaabaaab",
+                                                      "abaabaaab",
+                                                      "aaaaaaaaaaaab",
+                                                      as + "c" + as + "b",
+                                                      as + "bc" + as,
+                                                      "abcabcabd abcabd ababcabd",
+                                                      "xaxbxaxaxbb",
+                                                      "aaaaaaaaaaaaaaaaaaaaaaaab aaaaaaaaaab",
+                                                      "",
+                                                      "c"});
+  auto sv       = cudf::strings_column_view(input);
+
+  auto const patterns = std::vector<std::string>{"(a+b|c)",
+                                                 "((?:aa)+b|c)",
+                                                 "(a.{9}b|c)",
+                                                 "(a.{2}b)",
+                                                 "(abcabd)",
+                                                 "(ab|b)",
+                                                 "(xa|xb|axb)",
+                                                 "(a[ab]*b)",
+                                                 "(a{2,5}b)",
+                                                 "(a+c|a+b)"};
+  for (auto const& pattern : patterns) {
+    SCOPED_TRACE(pattern);
+    auto prog     = cudf::strings::regex_program::create(pattern);
+    auto results  = cudf::strings::count_re(sv, *prog);
+    auto matches  = cudf::strings::findall(sv, *prog);
+    auto expected = cudf::lists::count_elements(cudf::lists_column_view(matches->view()));
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, *expected);
+  }
 }

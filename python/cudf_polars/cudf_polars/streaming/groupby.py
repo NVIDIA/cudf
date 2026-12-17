@@ -35,6 +35,7 @@ from cudf_polars.streaming.dispatch import lower_ir_node
 from cudf_polars.streaming.shuffle import Shuffle
 from cudf_polars.streaming.utils import (
     _lower_ir_fallback,
+    _lower_ir_pwise,
 )
 
 if TYPE_CHECKING:
@@ -474,8 +475,6 @@ def _(
     # Extract child partitioning
     child, partition_info = rec(ir.children[0])
     if partition_info[child].compact:
-        from cudf_polars.streaming.parallel import _lower_ir_pwise
-
         return _lower_ir_pwise(ir, rec)
 
     # Check group-by keys

@@ -108,6 +108,39 @@ def _lower_ir_fallback(
     return new_node, partition_info
 
 
+def _lower_ir_pwise(
+    ir: IR, rec: LowerIRTransformer, *, preserve_partitioning: bool = False
+) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
+    # Lower a partition-wise (i.e. embarrassingly-parallel) IR node
+
+    # Lower children
+    children, _partition_info = zip(*(rec(c) for c in ir.children), strict=True)
+    partition_info = reduce(operator.or_, _partition_info)
+    counts = {partition_info[c].count for c in children}
+
+    # Check that child partitioning is supported
+    if len(counts) > 1:  # pragma: no cover
+        return _lower_ir_fallback(
+            ir,
+            rec,
+            msg=f"Class {type(ir)} does not support children with mismatched partition counts.",
+        )
+
+    # Preserve child partition_info if possible
+    if preserve_partitioning and len(children) == 1:
+        partition = partition_info[children[0]]
+    else:
+        partition = PartitionInfo(
+            count=max(counts),
+            compact=all(partition_info[c].compact for c in children),
+        )
+
+    # Return reconstructed node and partition-info dict
+    new_node = ir.reconstruct(children)
+    partition_info[new_node] = partition
+    return new_node, partition_info
+
+
 def _leaf_column_names(expr: Expr) -> tuple[str, ...]:
     """Find the leaf column names of an expression."""
     if expr.children:

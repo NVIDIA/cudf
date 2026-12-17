@@ -12,6 +12,7 @@ from cudf_polars.dsl.traversal import traversal
 from cudf_polars.streaming.dispatch import lower_ir_node
 from cudf_polars.streaming.utils import (
     _lower_ir_fallback,
+    _lower_ir_pwise,
 )
 
 if TYPE_CHECKING:
@@ -63,7 +64,5 @@ def _(
                 ),
             )
         )
-
-    from cudf_polars.streaming.parallel import _lower_ir_pwise
 
     return _lower_ir_pwise(ir, rec)

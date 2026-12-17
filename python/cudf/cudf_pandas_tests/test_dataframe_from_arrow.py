@@ -284,14 +284,15 @@ def test_from_arrow_restore_after_patch(monkeypatch, resolved):
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
 @pytest.mark.parametrize("label", ["a", 7])
-def test_from_arrow_first_column_label(label, monkeypatch):
+def test_from_arrow_column_label_promotion(label, monkeypatch):
     with disable_module_accelerator():
         table = pa.Table.from_pandas(pd.DataFrame())
         expected = pd.DataFrame.from_arrow(table)
-        expected[label] = []
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     actual = xpd.DataFrame.from_arrow(table)
-    actual[label] = []
-    assert actual._fsproxy_state is _State.FAST
-    with disable_module_accelerator():
-        pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
+    for key in (label, 7 if label == "a" else "a"):
+        actual[key] = []
+        assert actual._fsproxy_state is _State.FAST
+        with disable_module_accelerator():
+            expected[key] = []
+            pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)

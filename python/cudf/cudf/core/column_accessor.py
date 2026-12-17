@@ -500,14 +500,10 @@ class ColumnAccessor(MutableMapping):
             raise ValueError("All columns must be of equal length")
 
         if cudf.get_option("mode.pandas_compatible"):
-            if (
-                old_ncols == 0
-                and not self.multiindex
-                and self.label_dtype is not None
-            ):
-                # An empty typed axis can adopt a different dtype for its
-                # first label. Let pandas preserve or promote it as needed.
-                self.label_dtype = self.to_pandas_index.insert(0, name).dtype
+            if not self.multiindex and self.label_dtype is not None:
+                # Let pandas promote the column axis when a new label
+                # cannot be represented by its current dtype.
+                self.label_dtype = self.to_pandas_index.insert(loc, name).dtype
             else:
                 pd_idx1 = pd.Index(
                     [*list(self.names), name], dtype=self.label_dtype

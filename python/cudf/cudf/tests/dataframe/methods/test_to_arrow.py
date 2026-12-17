@@ -281,8 +281,9 @@ def test_from_arrow_empty_integer_columns(rows, label, dtype):
         pd.testing.assert_index_equal(
             result.columns, expected.columns, exact=True
         )
-        result[label] = expected[label] = list(range(rows))
-        pd.testing.assert_index_equal(
-            result.columns, expected.columns, exact=True
-        )
-        assert_eq(expected, result)
+        for key in (label, 7 if label == "a" else "a"):
+            result[key] = expected[key] = list(range(rows))
+            pd.testing.assert_index_equal(
+                result.columns, expected.columns, exact=True
+            )
+            assert_eq(expected, result)

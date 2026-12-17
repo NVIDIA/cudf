@@ -8,6 +8,7 @@
 #include <cudf/partitioning.hpp>
 #include <cudf/table/table.hpp>
 
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <rapidsmpf/error.hpp>
@@ -16,6 +17,7 @@
 #include <rapidsmpf/memory/packed_data.hpp>
 #include <rapidsmpf/shuffler/shuffler.hpp>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -34,6 +36,7 @@ namespace cudf_streaming {
  * @param stream CUDA stream used for device memory operations and kernel launches.
  * @param br Buffer resource for memory allocations.
  * @param allow_overbooking If true, allow overbooking (true by default)
+ * @param reservation_context Opaque telemetry context attached to the memory reservation request.
  * @return A vector of each partition and a table that owns the device memory.
  *
  * @throws std::out_of_range if index is `columns_to_hash` is invalid
@@ -50,7 +53,8 @@ partition_and_split(
   std::uint32_t seed,
   cuda::stream_ref stream,
   rapidsmpf::BufferResource* br,
-  rapidsmpf::AllowOverbooking allow_overbooking = rapidsmpf::AllowOverbooking::YES);
+  rapidsmpf::AllowOverbooking allow_overbooking     = rapidsmpf::AllowOverbooking::YES,
+  rapidsmpf::ReservationContext reservation_context = {});
 
 /**
  * @brief Peak device memory (in bytes) required by `partition_and_pack()`.
@@ -72,7 +76,7 @@ partition_and_split(
  */
 [[nodiscard]] std::size_t partition_and_pack_cost(cudf::table_view const& table,
                                                   cuda::stream_ref stream,
-                                                  rmm::device_async_resource_ref temp_mr);
+                                                  cuda::mr::device_resource_ref temp_mr);
 
 /**
  * @brief Partitions rows from the input table into multiple packed (serialized) tables.
@@ -165,7 +169,7 @@ partition_and_pack(cudf::table_view const& table,
  */
 [[nodiscard]] std::size_t split_and_pack_cost(cudf::table_view const& table,
                                               cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref temp_mr);
+                                              cuda::mr::device_resource_ref temp_mr);
 
 /**
  * @brief Splits rows from the input table into multiple packed (serialized) tables.

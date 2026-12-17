@@ -486,7 +486,8 @@ Stream validity is determined by overloading the definition of libcudf's default
 libcudf `cudf::get_default_stream` returns one of `rmm`'s default stream values (depending on
 whether or not libcudf is compiled with per thread default stream enabled). In the preload library,
 this function is redefined to instead return a new user-created stream managed using a
-function-local static `rmm::cuda_stream`. An invalid stream in this situation is defined as any of
+function-local static pointer to an intentionally leaked `cuda::stream`. An invalid stream in this
+situation is defined as any of
 CUDA's default stream values (cudaStreamLegacy, cudaStreamDefault, or cudaStreamPerThread), since
 any kernel that properly uses `cudf::get_default_stream` will now instead be using the custom stream
 created by the preload library.
@@ -523,10 +524,9 @@ the API's stream usage. These tests should be placed in the `cpp/tests/streams` 
 corresponding to the header containing the tested APIs, e.g. `cpp/tests/streams/copying_test.cpp`
 for all APIs declared in `cpp/include/cudf/copying.hpp`. These tests should contain a minimal
 invocation of the tested API with no additional assertions since they are solely designed to check
-stream usage. When adding these tests to `cpp/tests/CMakeLists.txt`, the `ConfigureTest` CMake
-function should be provided the arguments `STREAM_MODE testing`. This change is sufficient for
-CTest to set up the test to automatically load the preload library compiled in `testing` mode when
-running the test.
+stream usage. These tests should be declared in `cpp/tests/stream_tests.json` instead of
+`cpp/tests/tests.json`. This is sufficient for CTest to set up the test to automatically load the
+preload library compiled in `testing` mode when running the test.
 
 The rest of the test suite is configured to run with the preload library in `cudf` mode. As a
 result, all test runs with `ctest` will always include stream validation. Since this configuration

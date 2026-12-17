@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import itertools
-import math
 from typing import TYPE_CHECKING
 
 import polars as pl
@@ -28,15 +27,13 @@ from cudf_polars.dsl.expr import (
     UnaryFunction,
 )
 from cudf_polars.dsl.expressions.base import ExecutionContext, Expr
-from cudf_polars.dsl.ir import GroupBy, Select, Slice
+from cudf_polars.dsl.ir import GroupBy, Slice
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.dsl.utils.naming import unique_names
 from cudf_polars.streaming.base import PartitionInfo
 from cudf_polars.streaming.dispatch import lower_ir_node
-from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.shuffle import Shuffle
 from cudf_polars.streaming.utils import (
-    _dynamic_planning_on,
     _lower_ir_fallback,
 )
 
@@ -59,6 +56,8 @@ _GB_AGG_SUPPORTED = (
     "std",
     "var",
     "item",
+    "first",
+    "last",
     "first_non_null",
 )
 
@@ -69,6 +68,8 @@ _GB_AGG_REDUCTIONS = {
     "max": "max",
     "n_unique": "sum",
     "item": "item",
+    "first": "first",
+    "last": "last",
     "first_non_null": "first_non_null",
 }
 
@@ -92,9 +93,15 @@ class _StructCreate(Expr):
         # Strip null masks from all children.  MERGE_M2 uses count to decide
         # whether to read MEAN or M2: it skips rows where count=0, so the
         # underlying values at those positions are never used.
+        # libcudf ignores a struct child's own offset, so copy sliced children.
         return Column(
             plc.Column.struct_from_children(
-                [c.obj.with_mask(None, 0) for c in child_columns]
+                [
+                    (
+                        c.obj.copy(stream=df.stream) if c.obj.offset() != 0 else c.obj
+                    ).with_mask(None, 0)
+                    for c in child_columns
+                ]
             ),
             dtype=self.dtype,
         )
@@ -133,6 +140,15 @@ def _has_stable_sorted_agg(exprs: Iterable[NamedExpr]) -> bool:
     """Return True if any expression requires stable sorted aggregation."""
     return any(
         isinstance(expr, SortedAgg) and expr.options[0]
+        for ne in exprs
+        for expr in traversal([ne.value])
+    )
+
+
+def _has_order_sensitive_agg(exprs: Iterable[NamedExpr]) -> bool:
+    """Return True if reducing an aggregation must preserve input order."""
+    return any(
+        isinstance(expr, Agg) and expr.name in {"first", "last", "first_non_null"}
         for ne in exprs
         for expr in traversal([ne.value])
     )
@@ -458,15 +474,6 @@ def _(
     # Extract child partitioning
     child, partition_info = rec(ir.children[0])
 
-    config_options = rec.state["config_options"]
-    dynamic_planning = _dynamic_planning_on(config_options)
-
-    # Handle single-partition case
-    if partition_info[child].count == 1 and not dynamic_planning:
-        single_part_node = ir.reconstruct([child])
-        partition_info[single_part_node] = partition_info[child]
-        return single_part_node, partition_info
-
     # Check group-by keys
     if not all(
         expr.is_pointwise for expr in traversal([e.value for e in ir.keys])
@@ -477,43 +484,33 @@ def _(
             msg="group_by does not support multiple partitions for non-pointwise keys.",
         )
 
-    # Check if we are dealing with any high-cardinality columns
-    post_aggregation_count = 1  # Default tree reduction
-    shuffled = partition_info[child].partitioned_on == ir.keys
     child_count = partition_info[child].count
 
-    # Decompose the aggregation requests into three distinct phases
-    new_node: IR
     name_generator = unique_names(ir.schema.keys())
-    # Decompose the aggregation requests into three distinct phases
+    # Validate decomposition before deferring strategy selection to runtime.
     try:
-        selection_exprs, piecewise_exprs, reduction_exprs, need_preshuffle = combine(
+        *_, need_preshuffle = combine(
             *(
                 decompose(agg.name, agg.value, names=name_generator)
                 for agg in ir.agg_requests
             )
         )
     except NotImplementedError:
-        if shuffled:  # pragma: no cover
-            # Don't fallback if we are already shuffled.
-            # We can just preserve the child's partitioning
-            new_node = ir.reconstruct([child])
-            partition_info[new_node] = partition_info[child]
-            return new_node, partition_info
         return _lower_ir_fallback(
             ir, rec, msg="Failed to decompose groupby aggs for multiple partitions."
         )
 
     # Preshuffle ir.child if needed
     if need_preshuffle:
-        if _has_stable_sorted_agg(ir.agg_requests):
+        if _has_stable_sorted_agg(ir.agg_requests) or _has_order_sensitive_agg(
+            ir.agg_requests
+        ):
             return _lower_ir_fallback(
                 ir,
                 rec,
                 msg=(
-                    "Streaming group_by does not yet preserve input-order ties "
-                    "for sort_by(..., maintain_order=True) when another "
-                    "aggregation requires repartitioning."
+                    "Streaming group_by does not preserve input order when an "
+                    "order-sensitive aggregation requires repartitioning."
                 ),
             )
         child = Shuffle(
@@ -523,83 +520,11 @@ def _(
         )
         partition_info[child] = PartitionInfo(
             count=child_count,
-            partitioned_on=ir.keys,
         )
-        shuffled = True
 
-    # Check for dynamic planning
-    if dynamic_planning:  # pragma: no cover
-        # Dynamic planning: Just reconstruct the GroupBy.
-        # The runtime GroupBy node will handle decomposition and shuffle decisions.
-        dynamic_node = ir.reconstruct([child])
-        partition_info[dynamic_node] = PartitionInfo(
-            count=child_count,
-            partitioned_on=ir.keys,
-        )
-        return dynamic_node, partition_info
-
-    # Partition-wise groupby operation
-    pwise_schema = {k.name: k.value.dtype for k in ir.keys} | {
-        k.name: k.value.dtype for k in piecewise_exprs
-    }
-    gb_pwise = GroupBy(
-        pwise_schema,
-        ir.keys,
-        piecewise_exprs,
-        ir.maintain_order,
-        None,
-        child,
-    )
-    child_count = partition_info[child].count
-    partition_info[gb_pwise] = PartitionInfo(count=child_count)
-    grouped_keys = tuple(NamedExpr(k.name, Col(k.value.dtype, k.name)) for k in ir.keys)
-
-    # N-ary tree reduction
-    gb_inter: GroupBy | Repartition
-    reduction_schema = {k.name: k.value.dtype for k in grouped_keys} | {
-        k.name: k.value.dtype for k in reduction_exprs
-    }
-    n_ary = 32
-    count = child_count
-    gb_inter = gb_pwise
-    while count > post_aggregation_count:
-        gb_inter = Repartition(gb_inter.schema, gb_inter)
-        count = max(math.ceil(count / n_ary), post_aggregation_count)
-        partition_info[gb_inter] = PartitionInfo(count=count)
-        if count > post_aggregation_count:
-            gb_inter = GroupBy(
-                reduction_schema,
-                grouped_keys,
-                reduction_exprs,
-                ir.maintain_order,
-                None,
-                gb_inter,
-            )
-            partition_info[gb_inter] = PartitionInfo(count=count)
-
-    # Final aggregation
-    gb_reduce = GroupBy(
-        reduction_schema,
-        grouped_keys,
-        reduction_exprs,
-        ir.maintain_order,
-        ir.zlice,
-        gb_inter,
-    )
-    partition_info[gb_reduce] = PartitionInfo(count=post_aggregation_count)
-
-    # Final Select phase
-    new_node = Select(
-        ir.schema,
-        [
-            *(NamedExpr(k.name, Col(k.value.dtype, k.name)) for k in grouped_keys),
-            *selection_exprs,
-        ],
-        False,  # noqa: FBT003
-        gb_reduce,
-    )
+    # Runtime planning handles decomposition and shuffle decisions.
+    new_node = ir.reconstruct([child])
     partition_info[new_node] = PartitionInfo(
-        count=post_aggregation_count,
-        partitioned_on=grouped_keys,
+        count=child_count,
     )
     return new_node, partition_info

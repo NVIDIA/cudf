@@ -51,7 +51,7 @@ if TYPE_CHECKING:
 
 @functools.cache
 def get_np_td_unit_conversion(
-    reso: str, dtype: None | np.dtype
+    reso: str, dtype: np.dtype | None
 ) -> np.timedelta64:
     td = np.timedelta64(unit_to_nanoseconds_conversion[reso], "ns")
     if dtype is not None:
@@ -262,6 +262,32 @@ class TimeDeltaColumn(TemporalBaseColumn):
             )
         if isinstance(dtype, np.dtype) and dtype.kind == "U":
             dtype = np.dtype("object")
+        if isinstance(self.dtype, pd.ArrowDtype) and isinstance(
+            dtype, pd.StringDtype
+        ):
+            # pandas formats each Arrow duration as a Timedelta scalar, including
+            # the time on whole days and a positive time after a negative day.
+            ticks = self.as_numerical_column(self._UNDERLYING_DTYPE)
+            ticks = ticks.copy_if_else(
+                plc.Scalar.from_py(None, dtype=plc.DataType(plc.TypeId.INT64)),
+                ticks != pd.NaT.value,
+            )
+            ticks_per_day = (
+                unit_to_nanoseconds_conversion["D"]
+                // unit_to_nanoseconds_conversion[self.time_unit]
+            )
+            days = (ticks // ticks_per_day).as_string_column(dtype)
+            time_of_day = (ticks % ticks_per_day).as_timedelta_column(
+                self.dtype.numpy_dtype
+            )
+            clock = time_of_day._as_string_pandas_compat(
+                dtype,
+                "%H:%M:%S",
+                has_fraction=self.time_unit != "s",
+            )
+            return days.concatenate(
+                [clock], " days ", None
+            ).replace_with_backrefs(r"^(-\d+ days )", r"\1+")
         components = self.components
         has_hours = components["hours"].any()
         has_minutes = components["minutes"].any()
@@ -277,25 +303,18 @@ class TimeDeltaColumn(TemporalBaseColumn):
         has_fraction = has_millis or has_micros or has_nanos
         return self._as_string_pandas_compat(
             dtype,
-            has_subday=has_subday,
+            "%D days %H:%M:%S" if has_subday or has_fraction else "%D days",
             has_fraction=has_fraction,
-            has_nanos=has_nanos,
         )
 
     def _as_string_pandas_compat(
         self,
         dtype: DtypeObj,
+        fmt: str,
         *,
-        has_subday: bool,
         has_fraction: bool,
-        has_nanos: bool,
     ) -> StringColumn:
         """Convert to string using pandas-compatible formatting."""
-        if not (has_subday or has_fraction):
-            fmt = "%D days"
-        else:
-            fmt = "%D days %H:%M:%S"
-
         with self.access(mode="read", scope="internal"):
             # Determine which pylibcudf column to format: for ms we
             # cast to us so %S natively outputs 6 fractional digits.
@@ -313,23 +332,13 @@ class TimeDeltaColumn(TemporalBaseColumn):
             )
 
         if has_fraction:
-            if has_nanos:
+            if self.time_unit == "ns":
                 # Rows that are exact microseconds: strip the
                 # trailing "000" → 6 digits.
                 plc_result = plc.strings.replace_re.replace_with_backrefs(
                     plc_result,
                     plc.strings.regex_program.RegexProgram.create(
                         r"(\.\d{6})000$",
-                        plc.strings.regex_flags.RegexFlags.DEFAULT,
-                    ),
-                    r"\1",
-                )
-            elif self.time_unit == "ns":
-                # No actual nanos but stored as ns: trim 9 → 6.
-                plc_result = plc.strings.replace_re.replace_with_backrefs(
-                    plc_result,
-                    plc.strings.regex_program.RegexProgram.create(
-                        r"(\.\d{6})\d{3}$",
                         plc.strings.regex_flags.RegexFlags.DEFAULT,
                     ),
                     r"\1",

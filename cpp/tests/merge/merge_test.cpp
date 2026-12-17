@@ -13,7 +13,9 @@
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/merge.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
@@ -859,15 +861,15 @@ using cudf::test::iterators::nulls_at;
 
 TEST_F(MergeTest, Lists)
 {
-  auto col1 = lcw{lcw{1}, lcw{3}, lcw{5}, lcw{7}};
-  auto col2 = lcw{lcw{2}, lcw{4}, lcw{6}, lcw{8}};
+  auto col1 = lcw({{1}, {3}, {5}, {7}});
+  auto col2 = lcw({{2}, {4}, {6}, {8}});
 
   auto tbl1 = cudf::table_view{{col1}};
   auto tbl2 = cudf::table_view{{col2}};
 
   auto result = cudf::merge({tbl1, tbl2}, {0}, {cudf::order::ASCENDING});
 
-  auto expected_col = lcw{lcw{1}, lcw{2}, lcw{3}, lcw{4}, lcw{5}, lcw{6}, lcw{7}, lcw{8}};
+  auto expected_col = lcw({{1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}});
   auto expected_tbl = cudf::table_view{{expected_col}};
 
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected_tbl, *result);
@@ -875,23 +877,16 @@ TEST_F(MergeTest, Lists)
 
 TEST_F(MergeTest, NestedListsWithNulls)
 {
-  auto col1 = lcw{{lcw{lcw{1}}, lcw{lcw{3}}, lcw{lcw{5}}, lcw{lcw{7}}}, null_at(3)};
-  auto col2 = lcw{{lcw{lcw{2}}, lcw{lcw{4}}, lcw{lcw{6}}, lcw{lcw{8}}}, null_at(3)};
+  auto col1 = lcw{{{{1}}, {{3}}, {{5}}, {{7}}}, null_at(3)};
+  auto col2 = lcw{{{{2}}, {{4}}, {{6}}, {{8}}}, null_at(3)};
 
   auto tbl1 = cudf::table_view{{col1}};
   auto tbl2 = cudf::table_view{{col2}};
 
   auto result = cudf::merge({tbl1, tbl2}, {0}, {cudf::order::ASCENDING}, {cudf::null_order::AFTER});
 
-  auto expected_col = lcw{{lcw{lcw{1}},
-                           lcw{lcw{2}},
-                           lcw{lcw{3}},
-                           lcw{lcw{4}},
-                           lcw{lcw{5}},
-                           lcw{lcw{6}},
-                           lcw{lcw{7}},
-                           lcw{lcw{8}}},
-                          nulls_at({6, 7})};
+  auto expected_col =
+    lcw{{{{1}}, {{2}}, {{3}}, {{4}}, {{5}}, {{6}}, {{7}}, {{8}}}, nulls_at({6, 7})};
   auto expected_tbl = cudf::table_view{{expected_col}};
 
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected_tbl, *result);
@@ -913,7 +908,7 @@ TEST_F(MergeTest, NestedListsofStructs)
       cudf::test::fixed_width_column_wrapper<int32_t>{0, 3, 4, 6, 7}.release(),
       get_structs().release(),
       0,
-      {});
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   }();
 
   // [ {4}                ]
@@ -930,7 +925,7 @@ TEST_F(MergeTest, NestedListsofStructs)
       cudf::test::fixed_width_column_wrapper<int32_t>{0, 1, 2, 3, 4}.release(),
       get_structs().release(),
       0,
-      {});
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   }();
 
   auto tbl1 = cudf::table_view{{*col1}};
@@ -957,11 +952,87 @@ TEST_F(MergeTest, NestedListsofStructs)
       cudf::test::fixed_width_column_wrapper<int32_t>{0, 3, 4, 5, 6, 8, 9, 10, 11}.release(),
       get_structs().release(),
       0,
-      {});
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   }();
   auto expected_tbl = cudf::table_view{{*expected_col}};
 
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected_tbl, *result);
+}
+
+TEST_F(MergeTest, SlicedListsofStructsWithNulls)
+{
+  // https://github.com/NVIDIA/cudf/issues/25965
+  // [ null, null, [{1}], null, [{5}], [{7}] ] sliced into two sorted runs
+  auto const make_lists_of_structs = [](std::vector<int32_t> const& values,
+                                        std::vector<int32_t> const& offsets,
+                                        std::vector<bool> const& valids) {
+    auto child   = cudf::test::fixed_width_column_wrapper<int32_t>(values.begin(), values.end());
+    auto structs = cudf::test::structs_column_wrapper{{child}};
+    auto [null_mask, null_count] = cudf::test::detail::make_null_mask(valids.begin(), valids.end());
+    return cudf::make_lists_column(
+      static_cast<cudf::size_type>(valids.size()),
+      cudf::test::fixed_width_column_wrapper<int32_t>(offsets.begin(), offsets.end()).release(),
+      structs.release(),
+      null_count,
+      std::move(null_mask));
+  };
+
+  auto const full = make_lists_of_structs(
+    {1, 5, 7}, {0, 0, 0, 1, 1, 2, 3}, {false, false, true, false, true, true});
+  auto const runs = cudf::slice(full->view(), {0, 3, 3, 6});
+  auto const tbl1 = cudf::table_view{{runs[0]}};
+  auto const tbl2 = cudf::table_view{{runs[1]}};
+
+  auto result =
+    cudf::merge({tbl1, tbl2}, {0}, {cudf::order::ASCENDING}, {cudf::null_order::BEFORE});
+
+  auto const expected_col = make_lists_of_structs(
+    {1, 5, 7}, {0, 0, 0, 0, 1, 2, 3}, {false, false, false, true, true, true});
+  auto const expected_tbl = cudf::table_view{{*expected_col}};
+
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected_tbl, *result);
+}
+
+TEST_F(MergeTest, SlicedStructsAndListsOfListsOfStructsWithNulls)
+{
+  // NULL, [], [ {5} ], NULL, NULL, [ {3} ]
+  auto const make_lists_of_structs = [] {
+    auto child0                  = cudf::test::fixed_width_column_wrapper<int32_t>{5, 3};
+    auto const validity          = nulls_at({0, 3, 4});
+    auto [null_mask, null_count] = cudf::test::detail::make_null_mask(validity, validity + 6);
+    return cudf::make_lists_column(
+      6,
+      cudf::test::fixed_width_column_wrapper<int32_t>{0, 0, 0, 1, 1, 1, 2}.release(),
+      cudf::test::structs_column_wrapper{{child0}}.release(),
+      null_count,
+      std::move(null_mask));
+  };
+
+  // These rows, each one wrapped in a struct and in a list.
+  auto const structs_of_lists = [&] {
+    std::vector<std::unique_ptr<cudf::column>> children;
+    children.emplace_back(make_lists_of_structs());
+    return cudf::make_structs_column(
+      6, std::move(children), 0, cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  }();
+  auto const lists_of_lists = cudf::make_lists_column(
+    6,
+    cudf::test::fixed_width_column_wrapper<int32_t>{0, 1, 2, 3, 4, 5, 6}.release(),
+    make_lists_of_structs(),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+
+  std::vector<cudf::order> column_order{cudf::order::ASCENDING};
+  std::vector<cudf::null_order> null_precedence{cudf::null_order::BEFORE};
+
+  for (auto const& col : {structs_of_lists->view(), lists_of_lists->view()}) {
+    auto const tbl = cudf::table_view{{col}};
+
+    // Both halves are sorted, and the second one has a non-zero offset.
+    auto const result   = cudf::merge(cudf::split(tbl, {3}), {0}, column_order, null_precedence);
+    auto const expected = cudf::sort(tbl, column_order, null_precedence);
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*expected, *result);
+  }
 }
 
 template <typename T>

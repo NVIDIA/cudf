@@ -4,6 +4,7 @@
 from collections.abc import Iterable
 
 from cudf_streaming.table_chunk import TableChunk
+from rapidsmpf.memory.reservation_events import ReservationContext
 from rapidsmpf.streaming.chunks.partition import (
     PartitionMapChunk,
     PartitionVectorChunk,
@@ -18,6 +19,9 @@ def partition_and_pack(
     ch_out: Channel[PartitionMapChunk],
     columns_to_hash: Iterable[int],
     num_partitions: int,
+    seed: int = ...,
+    *,
+    reservation_context: ReservationContext | None = None,
 ) -> CppActor: ...
 def unpack_and_concat(
     ctx: Context,
@@ -25,4 +29,6 @@ def unpack_and_concat(
     | Channel[PartitionVectorChunk]
     | Channel[PartitionMapChunk | PartitionVectorChunk],
     ch_out: Channel[TableChunk],
+    *,
+    reservation_context: ReservationContext | None = None,
 ) -> CppActor: ...

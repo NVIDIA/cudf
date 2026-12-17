@@ -121,35 +121,6 @@ CUDF_HOST_DEVICE inline bool bit_value_or(bitmask_type const* bitmask,
   return bitmask != nullptr ? bit_is_set(bitmask, bit_index) : default_value;
 }
 
-/**
- * @brief Returns a bitmask word with the `n` least significant bits set.
- *
- * Behavior is undefined if `n < 0` or if `n >= size_in_bits<bitmask_type>()`
- *
- * @param n The number of least significant bits to set
- * @return A bitmask word with `n` least significant bits set
- */
-constexpr CUDF_HOST_DEVICE inline bitmask_type set_least_significant_bits(size_type n)
-{
-  assert(0 <= n && n < static_cast<size_type>(detail::size_in_bits<bitmask_type>()));
-  return ((bitmask_type{1} << n) - 1);
-}
-
-/**
- * @brief Returns a bitmask word with the `n` most significant bits set.
- *
- * Behavior is undefined if `n < 0` or if `n >= size_in_bits<bitmask_type>()`
- *
- * @param n The number of most significant bits to set
- * @return A bitmask word with `n` most significant bits set
- */
-constexpr CUDF_HOST_DEVICE inline bitmask_type set_most_significant_bits(size_type n)
-{
-  constexpr size_type word_size{detail::size_in_bits<bitmask_type>()};
-  assert(0 <= n && n < word_size);
-  return ~((bitmask_type{1} << (word_size - n)) - 1);
-}
-
 #ifdef __CUDACC__
 
 /**

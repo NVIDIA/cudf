@@ -4,7 +4,7 @@
  */
 
 #include "strings/count_matches.hpp"
-#include "strings/regex/regex_program_impl.h"
+#include "strings/regex/regex_program_impl.hpp"
 #include "strings/regex/utilities.cuh"
 
 #include <cudf/column/column.hpp>
@@ -20,8 +20,7 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/exec_policy.hpp>
-
+#include <cuda/buffer>
 #include <cuda/stream>
 
 namespace cudf {
@@ -107,7 +106,7 @@ struct one_capture_fn {
 std::unique_ptr<column> findall(strings_column_view const& input,
                                 regex_program const& prog,
                                 cuda::stream_ref stream,
-                                rmm::device_async_resource_ref mr)
+                                cudf::memory_resources mr)
 {
   auto const groups = prog.groups_count();
   CUDF_EXPECTS(groups <= 1, "findall does not support more than 1 capture group");
@@ -116,7 +115,7 @@ std::unique_ptr<column> findall(strings_column_view const& input,
     return cudf::lists::detail::make_empty_lists_column(input.parent().type());
   }
 
-  auto const d_strings = column_device_view::create(input.parent(), stream);
+  auto const d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
 
   // Builds the lists offsets column and the matches from a single, already-built
   // device regex program (avoids a redundant device program build for the count pass).
@@ -129,31 +128,34 @@ std::unique_ptr<column> findall(strings_column_view const& input,
                                               mr);
     auto const d_offsets = offsets->view().template data<size_type>();
 
-    rmm::device_uvector<string_index_pair> indices(total_matches, stream);
-    launch_for_each_kernel(make_functor(d_offsets, indices.data()), d_prog, input.size(), stream);
+    cuda::device_buffer<string_index_pair> indices(
+      stream, mr.get_temporary_mr(), total_matches, cuda::no_init);
+    launch_for_each_kernel(
+      make_functor(d_offsets, indices.data()), d_prog, input.size(), stream, mr.as_temporary());
     return std::pair(std::move(offsets), std::move(indices));
   };
 
   auto [offsets, indices] = [&]() {
     if (groups == 1) {
-      auto d_prog = regex_device_builder::create_prog_device(prog, stream);
+      auto d_prog = regex_device_builder::create_prog_device(prog, stream, mr.as_temporary());
       return build_matches(*d_prog, [&](size_type const* d_offsets, string_index_pair* d_indices) {
         return one_capture_fn{*d_strings, d_offsets, d_indices};
       });
     }
     if (regex_device_builder::glushkov_fast_path_supported(prog)) {
-      auto d_prog = regex_device_builder::create_gkprog_device(prog, stream);
+      auto d_prog = regex_device_builder::create_gkprog_device(prog, stream, mr.as_temporary());
       return build_matches(*d_prog, [&](size_type const* d_offsets, string_index_pair* d_indices) {
         return findall_fn{*d_strings, d_offsets, d_indices};
       });
     }
-    auto d_prog = regex_device_builder::create_prog_device(prog, stream);
+    auto d_prog = regex_device_builder::create_prog_device(prog, stream, mr.as_temporary());
     return build_matches(*d_prog, [&](size_type const* d_offsets, string_index_pair* d_indices) {
       return findall_fn{*d_strings, d_offsets, d_indices};
     });
   }();
 
-  auto strings_output = cudf::make_strings_column(indices, stream, mr);
+  auto strings_output = cudf::make_strings_column(
+    cudf::device_span<string_index_pair const>{indices.data(), indices.size()}, stream, mr);
 
   // Build the lists column from the offsets and the strings
   return make_lists_column(input.size(),
@@ -164,6 +166,12 @@ std::unique_ptr<column> findall(strings_column_view const& input,
 }
 
 namespace {
+/**
+ * @brief Returns the position of the first match in each row
+ *
+ * @tparam as_bytes True returns the byte offset of the match instead of its character position
+ */
+template <bool as_bytes>
 struct find_re_fn {
   column_device_view d_strings;
 
@@ -176,15 +184,17 @@ struct find_re_fn {
     auto const d_str = d_strings.element<string_view>(idx);
 
     auto const result = prog.template find(thread_idx, d_str, d_str.begin());
-    return result.has_value() ? result.value().first : -1;
+    if (!result.has_value()) { return -1; }
+    auto const position = result.value().first;
+    return as_bytes ? d_str.byte_offset(position) : position;
   }
 };
-}  // namespace
 
-std::unique_ptr<column> find_re(strings_column_view const& input,
-                                regex_program const& prog,
-                                cuda::stream_ref stream,
-                                rmm::device_async_resource_ref mr)
+template <bool as_bytes>
+std::unique_ptr<column> find_re_impl(strings_column_view const& input,
+                                     regex_program const& prog,
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
 {
   auto results = make_numeric_column(data_type{type_to_id<size_type>()},
                                      input.size(),
@@ -195,17 +205,44 @@ std::unique_ptr<column> find_re(strings_column_view const& input,
   if (input.is_empty()) { return results; }
 
   auto d_results       = results->mutable_view().data<size_type>();
-  auto const d_strings = column_device_view::create(input.parent(), stream);
+  auto const d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
 
   if (regex_device_builder::glushkov_fast_path_supported(prog)) {
-    auto d_prog = regex_device_builder::create_gkprog_device(prog, stream);
-    launch_transform_kernel(find_re_fn{*d_strings}, *d_prog, d_results, input.size(), stream);
+    auto d_prog = regex_device_builder::create_gkprog_device(prog, stream, mr.as_temporary());
+    launch_transform_kernel(find_re_fn<as_bytes>{*d_strings},
+                            *d_prog,
+                            d_results,
+                            input.size(),
+                            stream,
+                            mr.as_temporary());
   } else {
-    auto d_prog = regex_device_builder::create_prog_device(prog, stream);
-    launch_transform_kernel(find_re_fn{*d_strings}, *d_prog, d_results, input.size(), stream);
+    auto d_prog = regex_device_builder::create_prog_device(prog, stream, mr.as_temporary());
+    launch_transform_kernel(find_re_fn<as_bytes>{*d_strings},
+                            *d_prog,
+                            d_results,
+                            input.size(),
+                            stream,
+                            mr.as_temporary());
   }
 
   return results;
+}
+}  // namespace
+
+std::unique_ptr<column> find_re(strings_column_view const& input,
+                                regex_program const& prog,
+                                cuda::stream_ref stream,
+                                cudf::memory_resources mr)
+{
+  return find_re_impl<false>(input, prog, stream, mr);
+}
+
+std::unique_ptr<column> find_re_bytes(strings_column_view const& input,
+                                      regex_program const& prog,
+                                      cuda::stream_ref stream,
+                                      cudf::memory_resources mr)
+{
+  return find_re_impl<true>(input, prog, stream, mr);
 }
 }  // namespace detail
 
@@ -214,7 +251,7 @@ std::unique_ptr<column> find_re(strings_column_view const& input,
 std::unique_ptr<column> findall(strings_column_view const& input,
                                 regex_program const& prog,
                                 cuda::stream_ref stream,
-                                rmm::device_async_resource_ref mr)
+                                cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::findall(input, prog, stream, mr);
@@ -223,10 +260,19 @@ std::unique_ptr<column> findall(strings_column_view const& input,
 std::unique_ptr<column> find_re(strings_column_view const& input,
                                 regex_program const& prog,
                                 cuda::stream_ref stream,
-                                rmm::device_async_resource_ref mr)
+                                cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::find_re(input, prog, stream, mr);
+}
+
+std::unique_ptr<column> find_re_bytes(strings_column_view const& input,
+                                      regex_program const& prog,
+                                      cuda::stream_ref stream,
+                                      cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  return detail::find_re_bytes(input, prog, stream, mr);
 }
 
 }  // namespace strings

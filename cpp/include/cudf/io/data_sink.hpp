@@ -85,9 +85,8 @@ class data_sink {
   {
     std::vector<std::unique_ptr<data_sink>> sinks;
     sinks.reserve(args.size());
-    std::transform(args.cbegin(), args.cend(), std::back_inserter(sinks), [](auto const& arg) {
-      return data_sink::create(arg);
-    });
+    std::ranges::transform(
+      args, std::back_inserter(sinks), [](auto const& arg) { return data_sink::create(arg); });
     return sinks;
   }
 

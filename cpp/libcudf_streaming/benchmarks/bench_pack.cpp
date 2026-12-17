@@ -11,10 +11,11 @@
 #include <cudf/utilities/span.hpp>
 
 #include <rmm/cuda_device.hpp>
-#include <rmm/device_buffer.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
 
+#include <cuda/buffer>
+#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <benchmark/benchmark.h>
@@ -37,8 +38,8 @@ constexpr std::size_t MB = 1024 * 1024;
  */
 void run_pack(benchmark::State& state,
               std::size_t table_size_mb,
-              rmm::device_async_resource_ref table_mr,
-              rmm::device_async_resource_ref pack_mr,
+              cuda::mr::device_resource_ref table_mr,
+              cuda::mr::device_resource_ref pack_mr,
               cuda::stream_ref stream)
 {
   auto const table_size_bytes = table_size_mb * MB;
@@ -114,8 +115,8 @@ static void BM_Pack_pinned(benchmark::State& state)
 void run_chunked_pack(benchmark::State& state,
                       std::size_t bounce_buffer_size,
                       std::size_t table_size,
-                      rmm::device_async_resource_ref table_mr,
-                      rmm::device_async_resource_ref pack_mr,
+                      cuda::mr::device_resource_ref table_mr,
+                      cuda::mr::device_resource_ref pack_mr,
                       cuda::stream_ref stream)
 {
   // Calculate number of rows for a single-column table of the desired size
@@ -125,26 +126,26 @@ void run_chunked_pack(benchmark::State& state,
   // Create the chunked_pack instance to get total output size
   std::size_t total_size;
   {
-    cudf::chunked_pack packer(table.view(), bounce_buffer_size, stream, table_mr);
+    cudf::chunked_pack packer(
+      table.view(), bounce_buffer_size, stream, cudf::memory_resources{table_mr, table_mr});
     total_size = packer.get_total_contiguous_size();
   }
 
   // Allocate bounce buffer and destination buffer using the pack_mr
-  rmm::device_buffer bounce_buffer(bounce_buffer_size, stream, pack_mr);
-  rmm::device_buffer destination(total_size, stream, pack_mr);
+  cuda::device_buffer<std::uint8_t> bounce_buffer(
+    stream, pack_mr, bounce_buffer_size, cuda::no_init);
+  cuda::device_buffer<std::uint8_t> destination(stream, pack_mr, total_size, cuda::no_init);
 
   auto run_packer = [&] {
-    cudf::chunked_pack packer(table.view(), bounce_buffer_size, stream, pack_mr);
+    cudf::chunked_pack packer(
+      table.view(), bounce_buffer_size, stream, cudf::memory_resources{pack_mr, pack_mr});
 
     std::size_t offset = 0;
     while (packer.has_next()) {
-      auto const bytes_copied = packer.next(cudf::device_span<std::uint8_t>(
-        static_cast<std::uint8_t*>(bounce_buffer.data()), bounce_buffer_size));
-      RAPIDSMPF_CUDA_TRY(
-        rapidsmpf::cuda_memcpy_async(static_cast<std::uint8_t*>(destination.data()) + offset,
-                                     bounce_buffer.data(),
-                                     bytes_copied,
-                                     stream));
+      auto const bytes_copied =
+        packer.next(cudf::device_span<std::uint8_t>(bounce_buffer.data(), bounce_buffer_size));
+      RAPIDSMPF_CUDA_TRY(rapidsmpf::cuda_memcpy_async(
+        destination.data() + offset, bounce_buffer.data(), bytes_copied, stream));
       offset += bytes_copied;
     }
   };

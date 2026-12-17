@@ -9,9 +9,13 @@
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
+#include <cudf/utilities/error.hpp>
 
-#include <cub/cub.cuh>
+#include <cub/warp/warp_reduce.cuh>
 #include <cuda/stream>
+
+#include <limits>
+#include <stdexcept>
 
 namespace cudf::io::detail {
 constexpr int32_t batch_size    = (1 << 5);
@@ -713,9 +717,12 @@ void gpu_unsnap(device_span<device_span<uint8_t const> const> inputs,
                 cuda::stream_ref stream)
 {
   if (inputs.empty()) { return; }
+  CUDF_EXPECTS(inputs.size() <= static_cast<size_t>(std::numeric_limits<int32_t>::max()),
+               "Number of Snappy inputs exceeds the maximum grid size",
+               std::overflow_error);
 
-  dim3 dim_block(128, 1);           // 4 warps per stream, 1 stream per block
-  dim3 dim_grid(inputs.size(), 1);  // TODO: Check max grid dimensions vs max expected count
+  dim3 dim_block(128, 1);  // 4 warps per stream, 1 stream per block
+  dim3 dim_grid(inputs.size(), 1);
 
   unsnap_kernel_no_racecheck<128>
     <<<dim_grid, dim_block, 0, stream.get()>>>(inputs, outputs, results);
@@ -756,7 +763,7 @@ void get_snappy_uncompressed_size(device_span<device_span<uint8_t const> const> 
 
   int threads_per_block = 128;
   auto const num_blocks =
-    cudf::util::div_rounding_up_safe<size_t>(inputs.size(), threads_per_block);
+    cudf::detail::div_rounding_up_safe<size_t>(inputs.size(), threads_per_block);
 
   get_snappy_uncompressed_size_kernel<<<num_blocks, threads_per_block, 0, stream.get()>>>(
     inputs, uncompressed_sizes);

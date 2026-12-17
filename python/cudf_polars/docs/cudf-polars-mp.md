@@ -9,15 +9,14 @@ such as shuffles, all-gathers, and joins to produce a globally correct result.
 The entry point in all cases is the Polars `GPUEngine` with `executor="streaming"`.
 The `cluster` option selects the execution model:
 
-| `cluster`       | Description                                          | Status            |
-| --------------- | ---------------------------------------------------- | ----------------- |
-| `"single"`      | Single-GPU, in-process execution                     | Stable (legacy)   |
-| `"distributed"` | Multi-GPU via [Dask Distributed][dask-distributed]   | Stable (legacy)   |
-| `"ray"`         | Multi-GPU via [Ray][ray-docs] actors                 | Preview (new API) |
-| `"dask"`        | Multi-GPU via [Dask Distributed][dask-distributed]   | Preview (new API) |
-| `"spmd"`        | Multi-GPU via [SPMD][spmd-wiki] launched with `rrun` | Preview (new API) |
+| `cluster`             | Description                                          |
+| --------------------- | ---------------------------------------------------- |
+| `"default_singleton"` | Single-GPU, in-process execution                     |
+| `"ray"`               | Multi-GPU via [Ray][ray-docs] actors                 |
+| `"dask"`              | Multi-GPU via [Dask Distributed][dask-distributed]   |
+| `"spmd"`              | Multi-GPU via [SPMD][spmd-wiki] launched with `rrun` |
 
-Three preview execution modes are available:
+Three multi-GPU execution modes are available:
 
 * **Ray mode** — a single-client model where a driver program coordinates GPU
   workers implemented as Ray actors.
@@ -90,10 +89,12 @@ with SPMDEngine.from_options(opts) as engine:
 raise `TypeError`; `None` values are treated as `UNSPECIFIED`:
 
 ```python
-opts = StreamingOptions.from_dict({
-    "num_streaming_threads": 8,
-    "fallback_mode": "silent",
-})
+opts = StreamingOptions.from_dict(
+    {
+        "num_streaming_threads": 8,
+        "fallback_mode": "silent",
+    }
+)
 ```
 
 ### Memory resource configuration
@@ -386,7 +387,7 @@ Conceptually the system looks like this:
 
 `DaskEngine` is imported from `cudf_polars.engine.dask`. On construction it:
 
-1. If `dask_client` is `None`, creates a `distributed.LocalCluster` (one worker per visible GPU) and a `distributed.Client`
+1. If `dask_client` is `None`, creates a `distributed.SpecCluster` (one worker per visible GPU) and a `distributed.Client`
 2. Bootstraps a UCXX communicator across all workers
 
 `DaskEngine` is a `StreamingEngine` subclass (and therefore a `pl.GPUEngine`) that can be used directly or as a context manager.
@@ -411,6 +412,23 @@ The context manager yields a `DaskEngine` with:
 
 * `engine.nranks` — number of Dask workers at bootstrap time
 * `engine.gather_cluster_info()` — cluster diagnostics
+
+To configure the cluster (e.g. to disable the Dask dashboard) on the engine-owned scheduler,
+use the `scheduler_options` keyword:
+
+```python
+with DaskEngine(
+    scheduler_options={
+        "cls": "distributed.Scheduler",
+        "options": {"dashboard": False},
+    },
+) as engine:
+    ...
+```
+
+Both `DaskEngine` and `DaskEngine.from_options()` pass `scheduler_options` to
+`distributed.SpecCluster` as its `scheduler` specification.
+When you pass an existing `dask_client`, configure its scheduler separately.
 
 ### Dask lifecycle
 
@@ -675,7 +693,7 @@ with SPMDEngine() as engine:
 # The collective IDs go out of sync → deadlock.
 with SPMDEngine() as engine:
     df = pl.scan_parquet("/data/*.parquet")
-    if engine.rank == 0:        # DON'T DO THIS
+    if engine.rank == 0:  # DON'T DO THIS
         df = df.group_by("customer_id").agg(pl.col("amount").sum())
     result = df.collect(engine=engine)
 ```
@@ -779,6 +797,6 @@ argument; user-supplied keys are merged with reserved entries set by `SPMDEngine
 [spmd-wiki]: https://en.wikipedia.org/wiki/Single_program,_multiple_data
 [ray-docs]: https://docs.ray.io/en/latest/
 [ray-actors]: https://docs.ray.io/en/latest/ray-core/actors.html
-[rapidsmpf-communicator]: https://docs.rapids.ai/api/rapidsmpf/stable/glossary/#term-Communicator
-[rapidsmpf-context]: https://docs.rapids.ai/api/rapidsmpf/stable/glossary/#term-Context
+[rapidsmpf-communicator]: https://docs.nvidia.com/rapidsmpf/latest/glossary/#term-Communicator
+[rapidsmpf-context]: https://docs.nvidia.com/rapidsmpf/latest/glossary/#term-Context
 [polars-gpuengine]: https://docs.pola.rs/api/python/stable/reference/api/polars.GPUEngine.html

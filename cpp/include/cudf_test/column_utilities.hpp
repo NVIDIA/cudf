@@ -13,6 +13,7 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/export.hpp>
@@ -109,7 +110,9 @@ bool expect_columns_equal(cudf::column_view const& lhs,
 /**
  * @brief Verifies the element-wise equivalence of two columns.
  *
- * Uses machine epsilon to compare floating point types.
+ * Compares floating point types by ULP (units in the last place) distance:
+ * the number of representable floating-point values between the two operands.
+ * Signed zeros compare equal, as do NaNs; infinity is one ULP beyond the largest finite value.
  * Treats null elements as equivalent.
  *
  * @note This function should not be used directly. Use `CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT`
@@ -196,7 +199,7 @@ bool validate_host_masks(std::vector<bitmask_type> const& expected_mask,
  * @return std::pair<thrust::host_vector<T>, std::vector<bitmask_type>> first is the
  *  `column_view`'s data, and second is the column's bitmask.
  */
-template <typename T, std::enable_if_t<not cudf::is_fixed_point<T>()>* = nullptr>
+template <typename T>
 std::pair<thrust::host_vector<T>, std::vector<bitmask_type>> to_host(
   column_view c,
   cuda::stream_ref stream   = cudf::test::get_default_stream(),
@@ -207,7 +210,7 @@ std::pair<thrust::host_vector<T>, std::vector<bitmask_type>> to_host(
   return {std::move(host_data), bitmask_to_host(c, stream, mr)};
 }
 
-// This signature is identical to the above overload apart from SFINAE so
+// This signature is identical to the above overload apart from constraints so
 // doxygen sees it as a duplicate.
 //! @cond Doxygen_Suppress
 /**
@@ -223,7 +226,7 @@ std::pair<thrust::host_vector<T>, std::vector<bitmask_type>> to_host(
  * @return std::pair<thrust::host_vector<T>, std::vector<bitmask_type>> first is the
  *  `column_view`'s data, and second is the column's bitmask.
  */
-template <typename T, std::enable_if_t<cudf::is_fixed_point<T>()>* = nullptr>
+template <cudf::concepts::fixed_point T>
 CUDF_EXPORT std::pair<thrust::host_vector<T>, std::vector<bitmask_type>> to_host(
   column_view c,
   cuda::stream_ref stream   = cudf::test::get_default_stream(),

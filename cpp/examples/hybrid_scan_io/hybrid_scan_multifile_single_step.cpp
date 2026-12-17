@@ -16,6 +16,9 @@
 #include <rmm/cuda_stream_pool.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
+#include <cuda/memory_resource>
+
+#include <cassert>
 #include <ranges>
 #include <stdexcept>
 #include <string>
@@ -41,7 +44,7 @@ struct hybrid_scan_single_step_fn {
   bool const use_page_index;
   bool const verbose;
   rmm::cuda_stream_pool const& stream_pool;
-  rmm::device_async_resource_ref mr;
+  cuda::mr::device_resource_ref mr;
 
   void operator()(int tid)
   {
@@ -60,7 +63,8 @@ struct hybrid_scan_single_step_fn {
           input_sources[source_idx], {}, filters, false, stream, mr);
       }
     }
-    stream.synchronize_no_throw();
+    [[maybe_unused]] auto const status = cudaStreamSynchronize(stream.get());
+    assert(status == cudaSuccess);
     if (verbose) {
       std::cout << "Thread " << tid << " ";
       timer.print_elapsed_millis();

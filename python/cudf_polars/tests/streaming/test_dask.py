@@ -6,7 +6,8 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import TYPE_CHECKING
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
@@ -24,7 +25,7 @@ try:
 except ImportError:
     pytest.skip("distributed not installed", allow_module_level=True)
 
-from cudf_polars.engine.dask import DaskEngine
+from cudf_polars.engine.dask import DaskEngine, _shutdown_dask
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -42,15 +43,49 @@ pytestmark = [
 def dask_client() -> Iterator[distributed.Client]:
     # Use for DaskEngine constructor tests to avoid re-creating the cluster
     # Otherwise, use session-scoped DaskEngine in conftest
+    # disabled dashboard for faster startup.
     with (
         distributed.LocalCluster(
             n_workers=1,
             threads_per_worker=1,
+            dashboard_address=None,
             silence_logs=logging.WARNING,
         ) as cluster,
         distributed.Client(cluster) as client,
     ):
         yield client
+
+
+def test_shutdown_dask_runs_all_steps_in_order() -> None:
+    """A failed cleanup step must not prevent later resources from closing."""
+    events: list[str] = []
+
+    def run(func: Any) -> None:
+        events.append(func.func.__name__)
+
+    client = SimpleNamespace(run=run)
+
+    def quent_close() -> None:
+        events.append("quent")
+        raise RuntimeError("Quent close failed")
+
+    owned_client = SimpleNamespace(close=lambda: events.append("client"))
+    owned_cluster = SimpleNamespace(close=lambda: events.append("cluster"))
+    with pytest.raises(ExceptionGroup, match="Dask engine shutdown failed"):
+        _shutdown_dask(
+            cast("Any", client),
+            "test",
+            quent_close,
+            cast("Any", owned_client),
+            cast("Any", owned_cluster),
+        )
+
+    assert events == [
+        "quent",
+        "_teardown_worker",
+        "client",
+        "cluster",
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -66,9 +101,13 @@ def test_from_options(dask_client: distributed.Client) -> None:
 
 
 def test_yields_engine(dask_engine: DaskEngine) -> None:
-    """DaskEngine is a GPUEngine with at least one rank."""
+    """DaskEngine creates a GPUEngine and forwards scheduler options."""
     assert isinstance(dask_engine, pl.GPUEngine)
     assert dask_engine.nranks >= 1
+    cluster = dask_engine._dask_ctx.owned_cluster
+    assert cluster is not None
+    assert cluster.scheduler_spec is not None
+    assert cluster.scheduler_spec["options"]["dashboard"] is False
 
 
 def test_executor_options_forwarded(dask_engine: DaskEngine) -> None:
@@ -123,6 +162,7 @@ def reset_engine(dask_client: distributed.Client) -> Iterator[DaskEngine]:
     """
     with DaskEngine(
         executor_options={"max_rows_per_partition": 10},
+        engine_options={"allow_gpu_sharing": True},
         dask_client=dask_client,
     ) as e:
         yield e
@@ -142,6 +182,7 @@ def test_reset_keeps_workers_alive(reset_engine: DaskEngine) -> None:
     )
     pids_after = sorted(reset_engine._run(os.getpid))
 
+    assert reset_engine._allow_gpu_sharing is True
     # Same worker addresses …
     assert workers_before == workers_after
     # … and the workers are running in the same OS processes.
@@ -157,6 +198,23 @@ def test_reset_updates_executor_options(reset_engine: DaskEngine) -> None:
     # Reserved keys are still injected by ``_reset``.
     assert opts["cluster"] == "dask"
     assert isinstance(opts["dask_context"], DaskContext)
+
+
+def test_reset_rejected_options_leave_engine_unchanged(
+    reset_engine: DaskEngine, clean_rapidsmpf_env: pytest.MonkeyPatch
+) -> None:
+    """A ``_reset`` that rejects the rapidsmpf options changes nothing."""
+    config_before = dict(reset_engine.config)
+    options_before = reset_engine.rapidsmpf_options.get_strings()
+    clean_rapidsmpf_env.setenv("RAPIDSMPF_NOT_A_REAL_OPTION", "x")
+    clean_rapidsmpf_env.setenv("CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE", "raise")
+
+    with pytest.raises(ValueError, match="RAPIDSMPF_NOT_A_REAL_OPTION"):
+        reset_engine._reset(engine_options={"allow_gpu_sharing": False})
+
+    assert reset_engine._allow_gpu_sharing is True
+    assert reset_engine.config == config_before
+    assert reset_engine.rapidsmpf_options.get_strings() == options_before
 
 
 def test_reset_collects_after_options_change(reset_engine: DaskEngine) -> None:

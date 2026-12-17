@@ -8,6 +8,7 @@ import pytest
 
 import cudf
 from cudf.testing import assert_eq
+from cudf.testing._utils import ignore_inplace_warning
 
 
 def test_dataframe_empty_sort_index():
@@ -20,6 +21,7 @@ def test_dataframe_empty_sort_index():
     assert_eq(expect, got, check_index_type=True)
 
 
+@ignore_inplace_warning("DataFrame.sort_index")
 @pytest.mark.parametrize(
     "index",
     [
@@ -49,7 +51,6 @@ def test_dataframe_sort_index(
         axis=axis,
         ascending=ascending,
         ignore_index=ignore_index,
-        inplace=inplace,
         na_position=na_position,
     )
     got = gdf.sort_index(
@@ -62,7 +63,8 @@ def test_dataframe_sort_index(
     # As of pandas 3.0, pandas sometimes returns a RangeIndex
     # instead of an Index[int64]
     if inplace is True:
-        assert_eq(pdf, gdf)
+        assert got is None
+        assert_eq(expected, gdf)
     else:
         assert_eq(expected, got)
 
@@ -85,7 +87,6 @@ def _assert_dataframe_multiindex_sort_index(
         axis=axis,
         level=level,
         ascending=ascending,
-        inplace=inplace,
         na_position=na_position,
         ignore_index=ignore_index,
     )
@@ -99,64 +100,47 @@ def _assert_dataframe_multiindex_sort_index(
     )
 
     if inplace is True:
-        assert expected is None
         assert got is None
-        assert_eq(pdf, gdf)
+        assert_eq(expected, gdf)
     else:
         assert_eq(expected, got)
 
 
+@ignore_inplace_warning("DataFrame.sort_index")
 @pytest.mark.parametrize(
-    "level, ascending, na_position",
+    "axis, level, ascending, ignore_index, inplace, na_position",
     [
-        (None, True, "last"),
-        (None, False, "last"),
-        (0, True, "first"),
-        (0, False, "last"),
-        ("b", False, "first"),
-        (1, True, "last"),
-        (1, False, "last"),
-        (["b"], False, "first"),
-        ("a", False, "last"),
-        (["a", "b"], True, "last"),
-        (["b", "a"], False, "last"),
-        ([0, 1], False, "last"),
-        ([1, 0], True, "last"),
-        ([0, 2], False, "first"),
+        (0, None, True, False, False, "last"),
+        (0, None, False, False, False, "last"),
+        (0, 0, True, False, False, "first"),
+        (0, 0, False, False, False, "last"),
+        (0, "b", False, False, False, "first"),
+        (0, 1, True, False, False, "last"),
+        (0, 1, False, False, False, "last"),
+        (0, ["b"], False, False, False, "first"),
+        (0, "a", False, False, False, "last"),
+        (0, ["a", "b"], True, False, False, "last"),
+        (0, ["b", "a"], False, False, False, "last"),
+        (0, [0, 1], False, False, False, "last"),
+        (0, [1, 0], True, False, False, "last"),
+        (0, [0, 2], False, False, False, "first"),
+        (0, [1, 0], False, True, True, "first"),
+        (0, [1, 0], False, False, True, "first"),
+        (0, [1, 0], False, True, False, "first"),
+        (0, [1, 0], False, False, False, "first"),
+        ("index", [0, 2], False, False, False, "first"),
     ],
 )
-def test_dataframe_multiindex_sort_index(level, ascending, na_position):
+def test_dataframe_multiindex_sort_index(
+    axis, level, ascending, ignore_index, inplace, na_position
+):
     _assert_dataframe_multiindex_sort_index(
-        axis=0,
+        axis=axis,
         level=level,
         ascending=ascending,
-        inplace=False,
-        ignore_index=False,
-        na_position=na_position,
-    )
-
-
-@pytest.mark.parametrize("inplace", [True, False])
-@pytest.mark.parametrize("ignore_index", [True, False])
-def test_dataframe_multiindex_sort_index_lifecycle(inplace, ignore_index):
-    _assert_dataframe_multiindex_sort_index(
-        axis=0,
-        level=[1, 0],
-        ascending=False,
         inplace=inplace,
         ignore_index=ignore_index,
-        na_position="first",
-    )
-
-
-def test_dataframe_multiindex_sort_index_axis_alias():
-    _assert_dataframe_multiindex_sort_index(
-        axis="index",
-        level=[0, 2],
-        ascending=False,
-        inplace=False,
-        ignore_index=False,
-        na_position="first",
+        na_position=na_position,
     )
 
 

@@ -8,6 +8,7 @@ from libc.stdint cimport int32_t, int64_t, uint8_t
 
 from libcpp cimport bool
 from libcpp.memory cimport unique_ptr, make_unique
+from libcpp.optional cimport optional
 from libcpp.string cimport string
 from libcpp.utility cimport move
 from libcpp.vector cimport vector
@@ -43,6 +44,7 @@ from pylibcudf.libcudf.io.parquet_schema cimport FileMetaData as cpp_FileMetaDat
 from pylibcudf.libcudf.io.types cimport (
     compression_type,
     dictionary_policy as dictionary_policy_t,
+    overflow_policy,
     partition_info,
     statistics_freq,
     table_with_metadata,
@@ -112,6 +114,16 @@ cdef vector[cpp_FileMetaData*] _parquet_metadata_ptrs(
         )
 
     return metadata_ptrs
+
+
+cdef vector[string] _encode_dict32_encoded_columns(list col_names) except *:
+    cdef vector[string] vec
+    vec.reserve(len(col_names))
+    for name in col_names:
+        if not isinstance(name, str):
+            raise TypeError("Dictionary32 column names must be strings")
+        vec.push_back(name.encode())
+    return vec
 
 
 cdef class ParquetReaderOptions:
@@ -297,6 +309,7 @@ cdef class ParquetReaderOptions:
         None
         """
         self.c_obj.set_filter(<expression &>dereference(filter.c_obj))
+        self._filter = filter
 
     cpdef void set_source(self, SourceInfo src):
         """
@@ -372,6 +385,103 @@ cdef class ParquetReaderOptions:
             Whether the source index column is prepended
         """
         return self.c_obj.is_enabled_prepend_source_index_column()
+
+    cpdef void set_dict32_encoded_columns(self, list col_names: list[str]):
+        """
+        Sets names of top-level string columns to read as DICTIONARY32 columns.
+
+        An empty list reads all flat string columns as DICTIONARY32 columns.
+        Reading raises a ``TypeError`` if a name matches a selected column
+        that is not a flat string column. Names that do not match a column
+        selected for output, including a column used only by the filter, are
+        ignored unless ``ignore_missing_columns`` is set to ``False``, in
+        which case reading raises a ``ValueError``.
+
+        Parameters
+        ----------
+        col_names : list[str]
+            Names of top-level string columns, or an empty list for all flat
+            string columns
+
+        Raises
+        ------
+        TypeError
+            If any name is not a string.
+
+        Returns
+        -------
+        None
+        """
+        self.c_obj.set_dict32_encoded_columns(_encode_dict32_encoded_columns(col_names))
+
+    cpdef list get_dict32_encoded_columns(self):
+        """
+        Returns configured names of columns to read as DICTIONARY32 columns.
+
+        The names are returned as set, including names that do not match an
+        output column or that match a non-string or nested column.
+
+        Returns
+        -------
+        list[str] | None
+            Configured names of columns to read as DICTIONARY32 columns. An
+            empty list means all flat string columns, and ``None`` means no
+            columns.
+        """
+        cdef optional[vector[string]] names = (
+            self.c_obj.get_dict32_encoded_columns()
+        )
+        if not names.has_value():
+            return None
+        return [name.decode() for name in names.value()]
+
+    cpdef void set_timestamp_type(self, DataType type_):
+        """
+        Sets the timestamp type to which all timestamp columns are cast.
+
+        Parameters
+        ----------
+        type_ : DataType
+            The timestamp type to cast all timestamp columns to
+
+        Returns
+        -------
+        None
+        """
+        self.c_obj.set_timestamp_type(type_.c_obj)
+
+    cpdef overflow_policy get_timestamp_overflow_policy(self):
+        """
+        Returns the policy for timestamps that overflow the output timestamp type.
+
+        Returns
+        -------
+        OverflowPolicy
+            The timestamp overflow policy
+        """
+        return self.c_obj.get_timestamp_overflow_policy()
+
+    cpdef void set_timestamp_overflow_policy(
+        self, overflow_policy policy
+    ):
+        """
+        Sets the policy for timestamps that overflow the output timestamp type.
+
+        Applies to INT64 timestamps upscaled to a finer unit and INT96
+        timestamps converted to the output unit (nanoseconds by default).
+
+        Parameters
+        ----------
+        policy : OverflowPolicy
+            ``WRAP`` wraps overflowing values around (default), ``SATURATE``
+            clamps them to the minimum or maximum output value, and ``THROW``
+            throws when an overflowing value is read.
+
+        Returns
+        -------
+        None
+        """
+        self.c_obj.set_timestamp_overflow_policy(policy)
 
 cdef class ParquetReaderOptionsBuilder:
     """Builder to build options for ``read_parquet``."""
@@ -473,6 +583,7 @@ cdef class ParquetReaderOptionsBuilder:
         ParquetReaderOptionsBuilder
         """
         self.c_obj.filter(<expression &>dereference(filter.c_obj))
+        self._filter = filter
         return self
 
     cpdef ParquetReaderOptionsBuilder columns(self, list col_names: list[str]):
@@ -603,6 +714,37 @@ cdef class ParquetReaderOptionsBuilder:
         self.c_obj.prepend_source_index_column(val)
         return self
 
+    cpdef ParquetReaderOptionsBuilder dict32_encoded_columns(
+        self, list col_names: list[str]
+    ):
+        """
+        Sets names of top-level string columns to read as DICTIONARY32 columns.
+
+        An empty list reads all flat string columns as DICTIONARY32 columns.
+        Reading raises a ``TypeError`` if a name matches a selected column
+        that is not a flat string column. Names that do not match a column
+        selected for output, including a column used only by the filter, are
+        ignored unless ``ignore_missing_columns`` is set to ``False``, in
+        which case reading raises a ``ValueError``.
+
+        Parameters
+        ----------
+        col_names : list[str]
+            Names of top-level string columns, or an empty list for all flat
+            string columns
+
+        Raises
+        ------
+        TypeError
+            If any name is not a string.
+
+        Returns
+        -------
+        ParquetReaderOptionsBuilder
+        """
+        self.c_obj.dict32_encoded_columns(_encode_dict32_encoded_columns(col_names))
+        return self
+
     cpdef ParquetReaderOptionsBuilder decimal_width(self, type_id width):
         """
         Sets the decimal width used to cast all decimal columns.
@@ -620,6 +762,45 @@ cdef class ParquetReaderOptionsBuilder:
         self.c_obj.decimal_width(width)
         return self
 
+    cpdef ParquetReaderOptionsBuilder timestamp_type(self, DataType type_):
+        """
+        Sets the timestamp type to which all timestamp columns are cast.
+
+        Parameters
+        ----------
+        type_ : DataType
+            The timestamp type to cast all timestamp columns to
+
+        Returns
+        -------
+        ParquetReaderOptionsBuilder
+        """
+        self.c_obj.timestamp_type(type_.c_obj)
+        return self
+
+    cpdef ParquetReaderOptionsBuilder timestamp_overflow_policy(
+        self, overflow_policy policy
+    ):
+        """
+        Sets the policy for timestamps that overflow the output timestamp type.
+
+        Applies to INT64 timestamps upscaled to a finer unit and INT96
+        timestamps converted to the output unit (nanoseconds by default).
+
+        Parameters
+        ----------
+        policy : OverflowPolicy
+            ``WRAP`` wraps overflowing values around (default), ``SATURATE``
+            clamps them to the minimum or maximum output value, and ``THROW``
+            throws when an overflowing value is read.
+
+        Returns
+        -------
+        ParquetReaderOptionsBuilder
+        """
+        self.c_obj.timestamp_overflow_policy(policy)
+        return self
+
     cpdef ParquetReaderOptions build(self):
         """Create a ParquetReaderOptions object"""
         cdef ParquetReaderOptions parquet_options = ParquetReaderOptions.__new__(
@@ -627,6 +808,7 @@ cdef class ParquetReaderOptionsBuilder:
         )
         parquet_options.c_obj = move(self.c_obj.build())
         parquet_options.source = self.source
+        parquet_options._filter = self._filter
         return parquet_options
 
 
@@ -665,6 +847,7 @@ cdef class ChunkedParquetReader:
     ):
         self._stream = _get_stream(stream)
         self.mr = _get_memory_resource(mr)
+        self._filter = options._filter
         cdef vector[unique_ptr[datasource]] sources
         cdef vector[cpp_FileMetaData] c_metadatas
         cdef vector[cpp_FileMetaData*] metadata_ptrs
@@ -1074,6 +1257,30 @@ cdef class ChunkedParquetWriterOptionsBuilder:
         ChunkedParquetWriterOptionsBuilder
         """
         self.c_obj.max_dictionary_size(val)
+        return self
+
+    cpdef ChunkedParquetWriterOptionsBuilder utc_timestamps(self, bool enabled):
+        """
+        Set to true if timestamps are to be annotated as UTC
+        (``isAdjustedToUTC=true``).
+
+        The same flag applies to durations written with the Parquet ``TIME``
+        logical type. When the arrow schema is written, it also sets the
+        timestamp timezone in that schema (``"UTC"`` or none); durations other
+        than days are then written as unannotated ``INT64`` and are unaffected.
+        Only the metadata is affected; values are written as-is and are not
+        converted.
+
+        Parameters
+        ----------
+        enabled : bool
+            Boolean value to enable/disable annotating timestamps as UTC.
+
+        Returns
+        -------
+        ChunkedParquetWriterOptionsBuilder
+        """
+        self.c_obj.utc_timestamps(enabled)
         return self
 
     cpdef ChunkedParquetWriterOptionsBuilder write_arrow_schema(self, bool enabled):

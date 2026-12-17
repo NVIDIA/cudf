@@ -445,7 +445,11 @@ For reports that implicate both cudf-polars and libcudf, explicit evidence
 in the problem description can resolve a title match. A predicate on a
 column cudf-polars generates after reading points to cudf-polars. A
 fixed-width native result that wraps and is forwarded unchanged points to
-libcudf.
+libcudf. A concrete native failure and a description of Python exception
+mapping can also identify libcudf when the Python components are callers.
+If only a Python import points to a component, an explicit pull request
+follow-up can supply stronger evidence when its complete file list contains
+only libcudf implementation changes and tests.
 
 Suggested contacts must belong to a relevant codeowner team. Configure
 volunteers under `triage_duty` in [policy.json](policy.json) as component-to-login

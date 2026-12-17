@@ -120,6 +120,10 @@ build_example() {
   local revision=$1
   local vortex_src="$PWD/build/vortex-$revision"
   local -x CARGO_TARGET_DIR="$vortex_src/target"
+
+  # Keep concurrent runs from relinking build/vortex between column scans.
+  exec 9<.
+  flock 9
   if [[ ! -f $CARGO_TARGET_DIR/release/libvortex_cuda_ffi.so ]]; then
     build_vortex "$revision" "$vortex_src"
     echo 'Building the C++ example...'

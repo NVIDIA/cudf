@@ -49,6 +49,9 @@ def test_expanded_boolean_nan_replacement():
         series.loc[[0, 1]] = series.iloc[::-1].reset_index(drop=True)
         assert series.to_arrow().to_pylist() == [None, True]
         series.loc[[0, 1]] = [False, np.nan]
+        other = series.iloc[::-1].reset_index(drop=True)
+        replaced = series.where([False, False], other)
+        assert replaced.to_arrow().to_pylist() == [None, False]
         series.loc[2] = np.nan
         assert series.to_arrow().to_pylist() == [False, None, None]
 

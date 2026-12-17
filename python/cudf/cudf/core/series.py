@@ -1607,10 +1607,15 @@ class Series(SingleColumnFrame, IndexedFrame):
     def _concat(cls, objs, axis: Axis = 0, index: bool = True) -> Self:
         # Concatenate index if not provided
         if index is True:
-            if isinstance(objs[0].index, cudf.MultiIndex):
-                result_index = cudf.MultiIndex._concat([o.index for o in objs])
+            indexes = [o.index for o in objs]
+            # An empty flat index contributes no labels and must not
+            # select the flat concat path for nonempty MultiIndexes.
+            if len({idx.nlevels for idx in indexes}) > 1:
+                indexes = [idx for idx in indexes if len(idx)] or indexes
+            if isinstance(indexes[0], cudf.MultiIndex):
+                result_index = cudf.MultiIndex._concat(indexes)
             else:
-                result_index = Index._concat([o.index for o in objs])
+                result_index = Index._concat(indexes)
         elif index is False:
             result_index = None
         else:
@@ -1622,12 +1627,21 @@ class Series(SingleColumnFrame, IndexedFrame):
         else:
             name = None
 
-        # Even an empty object-backed boolean contributes to the result
-        # dtype. Combining it with non-booleans requires object storage.
+        # An empty object-backed boolean affects pandas dtype inference.
+        # Native cuDF can keep non-boolean values in their original storage.
         object_bool = next(
             (obj.dtype for obj in objs if obj._column._is_pandas_object),
             None,
         )
+        if object_bool is not None and not cudf.get_option(
+            "mode.pandas_compatible"
+        ):
+            nonempty = [obj for obj in objs if len(obj)]
+            if nonempty and all(obj.dtype.kind != "b" for obj in nonempty):
+                objs = [
+                    obj for obj in objs if not obj._column._is_pandas_object
+                ]
+                object_bool = None
         if object_bool is None and len(objs) > 1:
             dtype_mismatch = False
             for obj in objs[1:]:

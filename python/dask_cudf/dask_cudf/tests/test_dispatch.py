@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2021-2024, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from datetime import datetime
@@ -91,6 +91,18 @@ def test_deterministic_tokenize(index):
     df2 = df.set_index(["B", "C"], drop=False)
     assert tokenize(df) != tokenize(df2)
     assert tokenize(df2) == tokenize(df2)
+
+
+def test_tokenize_range_index_storage():
+    frames = [cudf.DataFrame({"value": [1, 2, 3]})]
+    for dtype in ("int32", "int64"):
+        frame = cudf.DataFrame(
+            {"key": np.arange(3, dtype=dtype), "value": [1, 2, 3]}
+        ).set_index("key")
+        frame.index.name = None
+        frames.append(frame)
+    assert len({tokenize(frame.index) for frame in frames}) == len(frames)
+    assert len({tokenize(frame) for frame in frames}) == len(frames)
 
 
 def test_deterministic_tokenize_multiindex():

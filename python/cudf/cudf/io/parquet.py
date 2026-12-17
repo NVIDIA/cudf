@@ -1647,6 +1647,12 @@ def to_parquet(
 ):
     """{docstring}"""
 
+    # Inferred ranges represent signed integer keys. Store the original
+    # column so partitioning and filtering preserve its labels and dtype.
+    idx = df.index
+    if index is not False and isinstance(idx, RangeIndex) and idx._is_inferred:
+        df = DataFrame._from_data(df._data, index=idx._as_int_index())
+
     if engine == "cudf":
         if kwargs:
             raise ValueError(

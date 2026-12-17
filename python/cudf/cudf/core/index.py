@@ -3489,7 +3489,14 @@ class RangeIndex(Index):
 
     @_warn_no_dask_cudf
     def __dask_tokenize__(self):
-        return (type(self), self.start, self.stop, self.step)
+        return (
+            type(self),
+            self.start,
+            self.stop,
+            self.step,
+            self.dtype.str,
+            self._is_inferred,
+        )
 
 
 _PERIODS_PER_DAY = {

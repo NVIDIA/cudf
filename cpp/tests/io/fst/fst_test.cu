@@ -10,8 +10,10 @@
 
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/cudf_gtest.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/testing_main.hpp>
 
+#include <cudf/io/config_utils.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/strings/repeat_strings.hpp>
 #include <cudf/types.hpp>
@@ -167,6 +169,7 @@ TEST_F(FstTest, GroundTruth)
     input.size(), stream_view, cudf::get_current_device_resource_ref());
 
   // Run algorithm
+  cudf::test::memory_resource_test_harness construction;
   auto parser = cudf::io::fst::detail::make_fst(
     cudf::io::fst::detail::make_symbol_group_lut(pda_sgs),
     cudf::io::fst::detail::make_transition_table(pda_state_tt),
@@ -174,9 +177,12 @@ TEST_F(FstTest, GroundTruth)
                                                   min_translated_out,
                                                   max_translated_out>(pda_out_tt),
     stream,
-    cudf::get_current_device_resource_ref());
+    construction.resources());
+  auto const lookup_bytes = construction.temporary_mr().get_bytes_counter();
+  EXPECT_EQ(lookup_bytes.value > 0, not cudf::io::integrated_memory_optimization::is_enabled());
 
   // Allocate device-side temporary storage & run algorithm
+  cudf::test::memory_resource_test_harness transduction;
   parser.Transduce(d_input.data(),
                    static_cast<SymbolOffsetT>(d_input.size()),
                    output_gpu.device_ptr(),
@@ -184,7 +190,11 @@ TEST_F(FstTest, GroundTruth)
                    output_gpu_size.device_ptr(),
                    start_state,
                    stream.get(),
-                   cudf::get_current_device_resource_ref());
+                   transduction.resources());
+  EXPECT_EQ(construction.temporary_mr().get_bytes_counter().total, lookup_bytes.total);
+  EXPECT_EQ(construction.output_mr().get_bytes_counter().total, 0);
+  transduction.expect_resource_usage(
+    0, {.temporary = cudf::test::temporary_allocation_expectation::SOME}, stream_view);
 
   // Async copy results from device to host
   output_gpu.device_to_host_async(stream_view);

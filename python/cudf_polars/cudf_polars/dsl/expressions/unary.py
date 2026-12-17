@@ -18,6 +18,7 @@ from cudf_polars.dsl.expressions.base import ExecutionContext, Expr
 from cudf_polars.dsl.expressions.literal import Literal, LiteralColumn
 from cudf_polars.dsl.utils.reshape import broadcast
 from cudf_polars.utils import dtypes, sorting
+from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -349,7 +350,6 @@ class UnaryFunction(Expr):
             "as_struct",
             "clip",
             "fill_null",
-            "fill_null_with_strategy",
             "hash",
             "mask_nans",
             "reinterpret",
@@ -370,7 +370,10 @@ class UnaryFunction(Expr):
         self.name = name
         self.options = options
         self.children = children
-        self.is_pointwise = self.name in UnaryFunction._pointwise_fns
+        self.is_pointwise = self.name in UnaryFunction._pointwise_fns or (
+            self.name == "fill_null_with_strategy"
+            and (self.options[0] in {"zero", "one"} or self.options[1] == 0)
+        )
 
         if self.name not in UnaryFunction._supported_fns:
             raise NotImplementedError(f"Unary function {name=}")  # pragma: no cover
@@ -512,7 +515,8 @@ class UnaryFunction(Expr):
         if isinstance(k_expr, Literal):
             return UnaryFunction._validate_top_k(k_expr.value)
         k_col = k_expr.evaluate(df, context=context)
-        if k_col.size != 1:
+        # Polars 2.2 validates that k is a scalar
+        if POLARS_VERSION_LT_22 and k_col.size != 1:  # pragma: no cover
             raise ComputeError(
                 f"got {k_col.size} values for 'k' in top_k, expected exactly one"
             )
@@ -814,7 +818,7 @@ class UnaryFunction(Expr):
             column = self.children[0].evaluate(df, context=context)
             obj = column.obj
             if column.dtype != self.dtype:
-                obj = plc.unary.bit_cast(obj, self.dtype.plc_type, stream=df.stream)
+                obj = plc.unary.bit_cast(obj, self.dtype.plc_type)
             return Column(
                 obj,
                 dtype=self.dtype,
@@ -846,14 +850,15 @@ class UnaryFunction(Expr):
         if self.name == "entropy":
             base, normalize = self.options
             column = self.children[0].evaluate(df, context=context)
-            if (
-                column.size == 0
-                or column.null_count == column.size
-                or (column.size == 1 and normalize)
+            if column.null_count == column.size or (
+                POLARS_VERSION_LT_22 and column.size == 1 and normalize
             ):
+                entropy = math.nan if normalize and not POLARS_VERSION_LT_22 else 0.0
                 return Column(
                     plc.Column.from_scalar(
-                        plc.Scalar.from_py(0.0, self.dtype.plc_type, stream=df.stream),
+                        plc.Scalar.from_py(
+                            entropy, self.dtype.plc_type, stream=df.stream
+                        ),
                         1,
                         stream=df.stream,
                     ),
@@ -900,6 +905,39 @@ class UnaryFunction(Expr):
             terms = plc.transform.compute_column(
                 plc.Table([pk]), expression, stream=df.stream
             )
+            if not POLARS_VERSION_LT_22:
+                # Polars 2.2 defines 0 * log(0) as zero.
+                zero = plc.Scalar.from_py(0.0, self.dtype.plc_type, stream=df.stream)
+                zero_probability = plc.transform.compute_column(
+                    plc.Table([pk]),
+                    plc.expressions.Operation(
+                        plc.expressions.ASTOperator.EQUAL,
+                        col_ref,
+                        plc.expressions.Literal(zero),
+                    ),
+                    stream=df.stream,
+                )
+                terms = plc.copying.copy_if_else(
+                    zero, terms, zero_probability, stream=df.stream
+                )
+                if normalize:
+                    # A negative weight can become positive or underflow to zero
+                    # when divided by the total. Its term must still be NaN.
+                    negative_weight = plc.binaryop.binary_operation(
+                        pk,
+                        zero,
+                        plc.binaryop.BinaryOperator.LESS,
+                        plc.DataType(plc.TypeId.BOOL8),
+                        stream=df.stream,
+                    )
+                    terms = plc.copying.copy_if_else(
+                        plc.Scalar.from_py(
+                            math.nan, self.dtype.plc_type, stream=df.stream
+                        ),
+                        terms,
+                        negative_weight,
+                        stream=df.stream,
+                    )
             return Column(
                 plc.Column.from_scalar(
                     plc.reduce.reduce(

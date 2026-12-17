@@ -129,21 +129,43 @@ with ThreadPoolExecutor() as pool:
 result = await ir_context.to_thread(ir.do_evaluate, *args, context=ir_context)
 ```
 
-#### Keep message sequence numbers
+#### Preserve emission order and partition alignment
 
-Actors that buffer or replay messages must keep the input
-`sequence_number`; use `replay_buffered_channel`. Two-input chunkwise
-actors must assert that both channels end together and that paired
-sequence numbers match. More than one producer into a channel needs a
-`Lineariser`.
+Message sequence numbers have no global meaning in cudf-polars. Consumers
+process chunks in emission order, and paired inputs do not need equal sequence
+numbers. Actors that buffer or replay data must preserve emission order.
+Forwarding partitioning metadata requires preserving the corresponding partition
+boundaries and order. Rechunking may require updating that metadata.
+
+Paired chunkwise actors must receive corresponding partitions in the same order
+and check that both channels end together. Multiple concurrent producers need a
+`Lineariser` to establish emission order. Its sequence numbers serve that local
+ordering protocol, not a global partition identity.
 
 ```python
-# Bad: renumbers, so downstream order-sensitive actors reorder rows
-for i, msg in enumerate(buffered):
-    await ch_out.send(Message(i, msg.payload))
+# Bad: concatenating hash partitions destroys their boundaries, while the
+# forwarded metadata still promises separate hash partitions.
+merged = await concat_batch(chunks, context, schema, ir_context, site=site)
+await send_metadata(ch_out, context, input_metadata)
+await send_chunk(
+    context,
+    ch_out,
+    merged,
+    0,
+    reservation_context=channel_reservation_context,
+)
 
-# Good
-assert left.sequence_number == right.sequence_number
+# Good: forward one chunk per input partition in the original order.
+# Renumbering is fine: sequence numbers are local to this output channel.
+await send_metadata(ch_out, context, input_metadata)
+for i, chunk in enumerate(chunks):
+    await send_chunk(
+        context,
+        ch_out,
+        chunk,
+        i,
+        reservation_context=channel_reservation_context,
+    )
 ```
 
 #### Reuse shared streaming helpers
@@ -444,8 +466,8 @@ operation needs it:
   empty output chunk would lose the scalar result. `chunkwise_evaluate`
   supports this through `handle_empty_input=True`.
 - **A protocol requires a data item for a partition, sequence slot, or
-  completion result.** For example, paired chunkwise joins require matching
-  partition sequence numbers, and sink actors emit an empty result chunk on
+  completion result.** For example, paired chunkwise joins require corresponding
+  partitions in matching emission order, and sink actors emit an empty result chunk on
   completion. Preserve the specific protocol; do not apply its requirement
   to unrelated channels.
 - **Materialization needs the schema after receiving no data.** An AllGather

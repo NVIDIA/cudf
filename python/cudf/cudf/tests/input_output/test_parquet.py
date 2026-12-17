@@ -658,8 +658,9 @@ def test_parquet_named_ranges_across_files(
 @pytest.mark.parametrize("skip_rows", [0, 1])
 @pytest.mark.parametrize("shorter", [False, True])
 @pytest.mark.parametrize("nrows", [None, 1])
+@pytest.mark.parametrize("columns", [None, []])
 def test_parquet_single_stale_range(
-    tmp_path, low_memory, skip_rows, shorter, nrows
+    tmp_path, low_memory, skip_rows, shorter, nrows, columns
 ):
     frame = pd.DataFrame(
         {"x": range(4)}, index=pd.RangeIndex(10, 18, 2, name="k")
@@ -678,8 +679,59 @@ def test_parquet_single_stale_range(
         frame.reset_index(drop=True).iloc[skip_rows : len(table)].iloc[:nrows]
     )
     with cudf.option_context("io.parquet.low_memory", low_memory):
-        result = cudf.read_parquet(path, skip_rows=skip_rows, nrows=nrows)
-    assert_eq(expected, result)
+        result = cudf.read_parquet(
+            path, columns=columns, skip_rows=skip_rows, nrows=nrows
+        )
+    if columns is None:
+        assert_eq(expected, result)
+    elif PYARROW_GE_26:
+        assert result.shape[1] == 0
+        assert_eq(expected.index, result.index)
+    else:
+        assert result.shape == (0, 0)
+
+
+def test_parquet_metadata_only_range(tmp_path):
+    frame = pd.DataFrame(index=pd.RangeIndex(10, 16, 2, name="k"))
+    path = tmp_path / "no_fields.parquet"
+    frame.to_parquet(path)
+    result = cudf.read_parquet(path, skip_rows=1, nrows=1)
+    assert_eq(frame.index[1:2], result.index)
+
+
+@pytest.mark.parametrize("columns", [None, []])
+@pytest.mark.parametrize("companion", ["valid", "absent", "no_index"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_parquet_malformed_range_across_files(
+    tmp_path, columns, companion, reverse
+):
+    frame = pd.DataFrame({"x": [1, 2]}, index=pd.RangeIndex(10, 12, name="k"))
+    table = pa.Table.from_pandas(frame)
+    metadata = table.schema.pandas_metadata
+    metadata["index_columns"][0]["step"] = 0
+    paths = [tmp_path / "bad.parquet", tmp_path / "other.parquet"]
+    pq.write_table(
+        table.replace_schema_metadata(
+            {b"pandas": json.dumps(metadata).encode()}
+        ),
+        paths[0],
+    )
+    if companion == "absent":
+        table = table.replace_schema_metadata(None)
+    elif companion == "no_index":
+        table = pa.Table.from_pandas(frame, preserve_index=False)
+    pq.write_table(table, paths[1])
+    if reverse:
+        paths.reverse()
+    result = cudf.read_parquet(paths, columns=columns, skip_rows=1, nrows=2)
+    if columns is None:
+        expected = pd.concat([frame, frame], ignore_index=True).iloc[1:3]
+        assert_eq(expected, result)
+    elif PYARROW_GE_26:
+        assert result.shape[1] == 0
+        assert_eq(pd.RangeIndex(1, 3), result.index)
+    else:
+        assert result.shape == (0, 0)
 
 
 @pytest.mark.parametrize("nrows", [None, 3])

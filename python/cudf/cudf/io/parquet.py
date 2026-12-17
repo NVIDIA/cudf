@@ -764,11 +764,12 @@ def _parse_metadata(meta) -> tuple[bool, Any, np.dtype | None]:
     if "index_columns" in meta and len(meta["index_columns"]) > 0:
         file_index_cols = meta["index_columns"]
 
-        if (
-            isinstance(file_index_cols[0], dict)
-            and file_index_cols[0]["kind"] == "range"
-        ):
-            file_is_range_index = True
+        if isinstance(file_index_cols[0], dict):
+            if file_index_cols[0].get("kind") == "range":
+                file_is_range_index = True
+            else:
+                # Unknown descriptors are not physical field names.
+                file_index_cols = None
     if "column_indexes" in meta and len(meta["column_indexes"]) == 1:
         file_column_dtype = np.dtype(meta["column_indexes"][0]["numpy_type"])
     return file_is_range_index, file_index_cols, file_column_dtype
@@ -2773,6 +2774,22 @@ def _num_rows(
     return num_rows if nrows < 0 else min(num_rows, nrows)
 
 
+def _parquet_range_index(info) -> RangeIndex | None:
+    # A malformed optional descriptor must not prevent reading the data.
+    try:
+        labels = range(info["start"], info["stop"], info["step"])
+        if len(labels):
+            bounds = np.iinfo(np.int64)
+            if (
+                min(labels[0], labels[-1]) < bounds.min
+                or max(labels[0], labels[-1]) > bounds.max
+            ):
+                return None
+        return RangeIndex(labels, name=info["name"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
 def _process_metadata(
     df: DataFrame,
     names: Sequence[Hashable],
@@ -2787,40 +2804,22 @@ def _process_metadata(
     skip_rows: int = 0,
 ) -> DataFrame:
     index_col = None
-    is_range_index = True
     column_index_type = None
     index_col_names = None
     meta = None
-    ranges = {}
+    descriptors = {}
     for i, single_file in enumerate(per_file_user_data):
         if b"pandas" not in single_file:
             continue
         json_str = single_file[b"pandas"].decode("utf-8")
         meta = json.loads(json_str)
-        file_is_range_index, index_col, column_index_type = _parse_metadata(
-            meta
+        file_is_range_index, file_index_col, column_index_type = (
+            _parse_metadata(meta)
         )
-        is_range_index &= file_is_range_index
-        if file_is_range_index and (
-            (row_groups is None and len(per_file_user_data) == 1)
-            or (
-                use_pandas_metadata
-                and (
-                    (len(per_file_user_data) == 1 and not filtered_row_groups)
-                    or index_col[0]["name"] is not None
-                )
-            )
-        ):
-            info = index_col[0]
-            ranges[i] = RangeIndex(
-                info["start"], info["stop"], info["step"], name=info["name"]
-            )
-
-        if (
-            not file_is_range_index
-            and index_col is not None
-            and index_col_names is None
-        ):
+        if file_is_range_index:
+            descriptors[i] = file_index_col[0]
+        elif file_index_col is not None and index_col_names is None:
+            index_col = file_index_col
             index_col_names = {}
             for idx_col in index_col:
                 for c in meta["columns"]:
@@ -2849,10 +2848,27 @@ def _process_metadata(
                 df._data[col] = df._data[col].astype(np.dtype("object"))
 
     # Set the index column
-    if index_col is not None and len(index_col) > 0:
-        if is_range_index:
+    if descriptors or index_col:
+        if descriptors:
             if not allow_range_index:
                 return df
+
+            # Whole reads require a range in every file. Explicit row groups
+            # can fall back to positions separately in each file.
+            num_files = len(per_file_user_data)
+            single_range = num_files == 1 and (
+                row_groups is None
+                or (use_pandas_metadata and not filtered_row_groups)
+            )
+            ranges = {}
+            if row_groups is not None or len(descriptors) == num_files:
+                for i, info in descriptors.items():
+                    if single_range or (
+                        use_pandas_metadata and info.get("name") is not None
+                    ):
+                        labels = _parquet_range_index(info)
+                        if labels is not None:
+                            ranges[i] = labels
 
             if row_groups is not None:
                 import pyarrow.parquet as pq
@@ -2887,35 +2903,39 @@ def _process_metadata(
                     idx = concat(filtered_idx)
                 else:
                     idx = Index._from_column(column_empty(0))
-            elif len(ranges) == len(per_file_user_data) == 1 and (
-                nrows < 0 or not names
-            ):
-                # A bounded read can hide stale metadata if both slices
-                # have nrows rows. Validate those reads against footers below.
-                idx = ranges[0][
-                    skip_rows : skip_rows + nrows if nrows > -1 else None
-                ]
-                # Slicing or concatenating Arrow tables can leave stale
-                # range metadata. A zero-column table has no decoded length.
-                if names and len(idx) != len(df):
+            elif num_files == 1 and ranges and names and nrows < 0:
+                # Only an unbounded, nonempty projection can validate a
+                # single range against the decoded row count.
+                idx = ranges[0][skip_rows:]
+                if len(idx) != len(df):
                     idx = RangeIndex(skip_rows, skip_rows + len(df))
             else:
                 # The reader reports counts for the first chunk's selected
                 # rows. Partial reads need the full lengths from footers.
-                complete = len(ranges) == len(per_file_user_data)
-                empty_projection = not names and PYARROW_GE_26
-                if complete and (
-                    empty_projection
-                    or skip_rows
-                    or nrows >= 0
-                    or sum(rows_per_file) != len(df)
-                ):
-                    rows_per_file = [
-                        f.num_rows
-                        for f in plc.io.parquet_metadata.read_parquet_footers(
-                            plc.io.SourceInfo(filepaths_or_buffers)
-                        )
-                    ]
+                complete = len(ranges) == num_files
+                partial = (
+                    skip_rows or nrows >= 0 or sum(rows_per_file) != len(df)
+                )
+                if not names or (complete and partial):
+                    footers = plc.io.parquet_metadata.read_parquet_footers(
+                        plc.io.SourceInfo(filepaths_or_buffers)
+                    )
+                    rows_per_file = [f.num_rows for f in footers]
+                    # A fieldless file stores its row count only in the range.
+                    if (
+                        num_files == 1
+                        and complete
+                        and not rows_per_file[0]
+                        and len(footers[0].schema) == 1
+                    ):
+                        rows_per_file[0] = len(ranges[0])
+
+                start = skip_rows
+                stop = start + len(df)
+                if not names:
+                    stop = sum(rows_per_file)
+                    if nrows >= 0:
+                        stop = min(stop, start + nrows)
 
                 # Stale lengths in separate fragments can cancel out.
                 if (
@@ -2925,14 +2945,6 @@ def _process_metadata(
                     # Slice before concatenating to avoid materializing labels
                     # for rows outside the requested window.
                     parts = []
-                    start = skip_rows
-                    # A zero-column table cannot report its selected length.
-                    if empty_projection:
-                        stop = (
-                            sum(rows_per_file) if nrows < 0 else start + nrows
-                        )
-                    else:
-                        stop = start + len(df)
                     for labels in ranges.values():
                         part = labels[start:stop]
                         if len(part):
@@ -2943,10 +2955,10 @@ def _process_metadata(
                         start = max(0, start - len(labels))
                     idx = concat(parts) if parts else ranges[0][:0]
                 else:
-                    idx = RangeIndex(skip_rows, skip_rows + len(df))
+                    idx = RangeIndex(start, stop)
 
             df.index = idx
-        elif set(index_col).issubset(names):
+        elif index_col is not None and set(index_col).issubset(names):
             index_data = df[index_col]
             actual_index_names = iter(index_col_names.values())
             if index_data._num_columns == 1:

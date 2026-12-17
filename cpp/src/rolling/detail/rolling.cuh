@@ -36,7 +36,6 @@
 #include <cuda/stream>
 
 #include <memory>
-#include <stdexcept>
 
 namespace cudf {
 
@@ -107,16 +106,14 @@ template <>
 inline std::vector<std::unique_ptr<aggregation>> rolling_preprocessor::operator()<aggregation::MIN>(
   data_type col_type, aggregation const&) const
 {
-  return preprocess_minmax(
-    col_type, [] { return make_argmin_aggregation(); }, [] { return make_min_aggregation(); });
+  return preprocess_minmax(col_type, make_argmin_aggregation<>, make_min_aggregation<>);
 }
 
 template <>
 inline std::vector<std::unique_ptr<aggregation>> rolling_preprocessor::operator()<aggregation::MAX>(
   data_type col_type, aggregation const&) const
 {
-  return preprocess_minmax(
-    col_type, [] { return make_argmax_aggregation(); }, [] { return make_max_aggregation(); });
+  return preprocess_minmax(col_type, make_argmax_aggregation<>, make_max_aggregation<>);
 }
 
 // COLLECT_LIST, COLLECT_SET, and NTH_ELEMENT aggregations do not perform a rolling operation.
@@ -405,33 +402,20 @@ __launch_bounds__(block_size) CUDF_KERNEL
   if (threadIdx.x == 0) { atomicAdd(output_valid_count, block_valid_count); }
 }
 
-// Pairs whose kernel is bitwise identical to that of a narrower type are forwarded to it so that
-// gpu_rolling is instantiated once per storage type rather than once per logical type. COUNT_* and
-// ROW_NUMBER never read input values. Chrono/decimal ops are forwarded to their rep only when the
-// result type is the input type, which excludes ops whose rep accumulator would widen (e.g.
-// int32_t SUM -> int64_t for duration_D and decimal32).
-template <typename InputType, aggregation::Kind op>
-constexpr bool should_forward_rolling()
-{
-  constexpr bool forward_count = (op == aggregation::COUNT_VALID || op == aggregation::COUNT_ALL ||
-                                  op == aggregation::ROW_NUMBER) &&
-                                 !std::is_same_v<InputType, int8_t>;
-  constexpr bool forward_chrono =
-    cudf::concepts::chrono<InputType> && op != aggregation::MEAN &&
-    !(op == aggregation::SUM && std::is_same_v<InputType, duration_D>);
-  constexpr bool forward_decimal =
-    (std::is_same_v<InputType, numeric::decimal32> ||
-     std::is_same_v<InputType, numeric::decimal64>) &&
-    (op == aggregation::MIN || op == aggregation::MAX || op == aggregation::LEAD ||
-     op == aggregation::LAG ||
-     (op == aggregation::SUM && std::is_same_v<InputType, numeric::decimal64>));
-  return forward_count || forward_chrono || forward_decimal;
-}
-
 /**
  * @brief Type/aggregation dispatched functor for launching the gpu rolling window
  *        kernel.
  */
+// COUNT_VALID, COUNT_ALL, and ROW_NUMBER only inspect validity bitmasks and window bounds, never
+// element values; forward all input types to int8_t to avoid duplicate kernel instantiations.
+template <typename InputType, aggregation::Kind op>
+constexpr bool should_forward_rolling()
+{
+  return (op == aggregation::COUNT_VALID || op == aggregation::COUNT_ALL ||
+          op == aggregation::ROW_NUMBER) &&
+         !std::is_same_v<InputType, int8_t>;
+}
+
 template <typename InputType>
 struct rolling_window_launcher {
   template <aggregation::Kind op,
@@ -448,40 +432,14 @@ struct rolling_window_launcher {
     requires(corresponding_rolling_operator<InputType, op>::type::is_supported() and
              should_forward_rolling<InputType, op>())
   {
-    if constexpr (op == aggregation::COUNT_VALID || op == aggregation::COUNT_ALL ||
-                  op == aggregation::ROW_NUMBER) {
-      return rolling_window_launcher<int8_t>{}.template operator()<op>(input,
-                                                                       default_outputs,
-                                                                       preceding_window_begin,
-                                                                       following_window_begin,
-                                                                       min_periods,
-                                                                       agg,
-                                                                       stream,
-                                                                       mr);
-    } else {
-      static_assert(std::is_same_v<target_type_t<InputType, op>, InputType>);
-      using Rep           = typename InputType::rep;
-      auto const rep_type = data_type{type_to_id<Rep>()};
-      // default_outputs may be an untyped column_view{}, which bit_cast rejects.
-      auto const as_rep = [rep_type](column_view const& col) {
-        return col.is_empty() ? column_view{rep_type, 0, nullptr, nullptr, 0}
-                              : cudf::bit_cast(col, rep_type);
-      };
-      auto rep_out = rolling_window_launcher<Rep>{}.template operator()<op>(as_rep(input),
-                                                                            as_rep(default_outputs),
-                                                                            preceding_window_begin,
-                                                                            following_window_begin,
-                                                                            min_periods,
-                                                                            agg,
-                                                                            stream,
-                                                                            mr);
-      // Re-label the rep result in place; input.type() carries the decimal scale.
-      auto const size       = rep_out->size();
-      auto const null_count = rep_out->null_count();
-      auto contents         = rep_out->release();
-      return std::make_unique<column>(
-        input.type(), size, std::move(*contents.data), std::move(*contents.null_mask), null_count);
-    }
+    return rolling_window_launcher<int8_t>{}.template operator()<op>(input,
+                                                                     default_outputs,
+                                                                     preceding_window_begin,
+                                                                     following_window_begin,
+                                                                     min_periods,
+                                                                     agg,
+                                                                     stream,
+                                                                     mr);
   }
 
   template <aggregation::Kind op,
@@ -491,8 +449,8 @@ struct rolling_window_launcher {
                                      column_view const& default_outputs,
                                      PrecedingWindowIterator preceding_window_begin,
                                      FollowingWindowIterator following_window_begin,
-                                     int min_periods,
-                                     [[maybe_unused]] rolling_aggregation const& agg,
+                                     size_type min_periods,
+                                     rolling_aggregation const& agg,
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr)
     requires(corresponding_rolling_operator<InputType, op>::type::is_supported() and
@@ -646,10 +604,6 @@ std::unique_ptr<column> rolling_window(column_view const& input,
 {
   static_assert(warp_size == cudf::detail::size_in_bits<cudf::bitmask_type>(),
                 "bitmask_type size does not match CUDA warp size");
-
-  CUDF_EXPECTS(cudf::detail::get_nan_semantics(agg) != nan_semantics::TOTALLY_ORDERED,
-               "Rolling windows do not yet support nan_semantics::TOTALLY_ORDERED.",
-               std::invalid_argument);
 
   if (input.is_empty()) { return cudf::detail::empty_output_for_rolling_aggregation(input, agg); }
 

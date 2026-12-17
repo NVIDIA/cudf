@@ -3010,6 +3010,26 @@ class RangeIndex(Index):
             locs[valid] = len(self) - 1 - locs[valid]
         return locs
 
+    @copy_docstring(Index.take)
+    def take(
+        self, indices, axis=0, allow_fill: bool = True, fill_value=None
+    ) -> Self:
+        result = super().take(
+            indices, axis=axis, allow_fill=allow_fill, fill_value=fill_value
+        )
+        if len(result) == 1 and not result._column.has_nulls():
+            start = int(result[0])
+            taken = type(self)(
+                start, start + self.step, self.step, name=self.name
+            )
+        else:
+            taken = cast("Self", self._try_reconstruct_range_index(result))
+        if isinstance(taken, RangeIndex):
+            # A later change to the default width must not recast the gather.
+            taken._materialized_dtype = result.dtype
+            taken._is_inferred = self._is_inferred
+        return taken
+
     @_performance_tracking
     def get_loc(self, key) -> int:
         if not is_scalar(key):
@@ -6023,8 +6043,10 @@ def _concat_range_index(indexes: list[RangeIndex]) -> Index:
         if step is not None:
             next_ = obj[-1] + step
 
-    stop = non_empty_indexes[-1].stop if next_ is None else next_
-    return RangeIndex(start, stop, step)
+    if next_ is None:
+        # A lone singleton has no second label to infer the step from.
+        return non_empty_indexes[0].copy()
+    return RangeIndex(start, next_, step)
 
 
 @_performance_tracking

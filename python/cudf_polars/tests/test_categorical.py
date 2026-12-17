@@ -4,9 +4,14 @@
 from __future__ import annotations
 
 import io
+import subprocess
+import sys
 import uuid
 import weakref
+from typing import TYPE_CHECKING, Any
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import polars as pl
@@ -17,6 +22,8 @@ import pylibcudf as plc
 from cudf_polars.containers import Column, DataFrame, DataType
 from cudf_polars.dsl.translate import Translator
 from cudf_polars.engine.options import StreamingOptions
+from cudf_polars.streaming import io as streaming_io
+from cudf_polars.streaming.io import ParquetSourceInfo
 from cudf_polars.testing.asserts import (
     assert_gpu_result_equal,
     assert_ir_translation_raises,
@@ -24,6 +31,9 @@ from cudf_polars.testing.asserts import (
 from cudf_polars.utils.cuda_stream import get_cuda_stream
 from cudf_polars.utils.dtypes import make_all_null_column, make_empty_column
 from cudf_polars.utils.versions import POLARS_VERSION_LT_21
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @pytest.fixture
@@ -348,10 +358,251 @@ def test_enum_literal_select_folded_to_scan(in_memory_engine):
     assert_gpu_result_equal(q, engine=in_memory_engine)
 
 
-def test_scan_parquet_raises(categorical_frame, in_memory_engine, tmp_path):
+@pytest.mark.parametrize("nulls", ["none", "some", "all", "empty"])
+def test_scan_parquet(categorical_frame, engine, tmp_path):
     path = tmp_path / "categorical.parquet"
     categorical_frame.collect().write_parquet(path)
-    q = pl.scan_parquet(path)
+    assert_gpu_result_equal(pl.scan_parquet(path), engine=engine)
+
+
+def test_scan_parquet_row_groups(categorical_frame, engine, tmp_path):
+    path = tmp_path / "categorical.parquet"
+    categorical_frame.collect().write_parquet(path, row_group_size=3)
+    assert_gpu_result_equal(pl.scan_parquet(path), engine=engine)
+
+
+def test_scan_parquet_files_with_different_dictionaries(engine, tmp_path):
+    dtype = pl.Categorical()
+    pl.DataFrame({"a": pl.Series(["x", None], dtype=dtype)}).write_parquet(
+        tmp_path / "0.parquet"
+    )
+    pl.DataFrame({"a": pl.Series(["z", "y", "x"], dtype=dtype)}).write_parquet(
+        tmp_path / "1.parquet"
+    )
+    assert_gpu_result_equal(pl.scan_parquet(tmp_path), engine=engine)
+
+
+def test_scan_parquet_pyarrow_dictionary(engine, tmp_path):
+    path = tmp_path / "dictionary.parquet"
+    pq.write_table(
+        pa.table({"a": pa.array(["x", None, "y", "x"]).dictionary_encode()}), path
+    )
+    assert_gpu_result_equal(pl.scan_parquet(path), engine=engine)
+
+
+def test_scan_parquet_projection(categorical_frame, engine, tmp_path):
+    path = tmp_path / "categorical.parquet"
+    categorical_frame.collect().write_parquet(path)
+    q = pl.scan_parquet(path).select("int", "cat")
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "make_query",
+    [
+        pytest.param(lambda q: q.filter(pl.col("int") > 4), id="pushed"),
+        pytest.param(
+            lambda q: q.filter((pl.col("int") > 2) & (pl.col("int").abs() % 2 == 0)),
+            id="residual",
+        ),
+        pytest.param(
+            lambda q: q.with_row_index().filter(pl.col("int") > 4), id="row_index"
+        ),
+    ],
+)
+def test_scan_parquet_filter(categorical_frame, engine, tmp_path, make_query):
+    path = tmp_path / "categorical.parquet"
+    categorical_frame.collect().write_parquet(path)
+    assert_gpu_result_equal(make_query(pl.scan_parquet(path)), engine=engine)
+
+
+def test_scan_parquet_chunked_read_limits(categorical_frame, tmp_path):
+    engine = pl.GPUEngine(
+        executor="in-memory",
+        raise_on_fail=True,
+        parquet_options={"chunk_read_limit": 1, "pass_read_limit": 1},
+    )
+    path = tmp_path / "categorical.parquet"
+    categorical_frame.collect().write_parquet(path, row_group_size=3)
+    assert_gpu_result_equal(pl.scan_parquet(path), engine=engine)
+
+
+@pytest.fixture
+def hybrid_scan_calls(monkeypatch: pytest.MonkeyPatch) -> list[None]:
+    calls: list[None] = []
+    hybrid_scan_columns = streaming_io._hybrid_scan_columns
+
+    def counting_hybrid_scan_columns(*args: Any, **kwargs: Any) -> Any:
+        calls.append(None)
+        return hybrid_scan_columns(*args, **kwargs)
+
+    monkeypatch.setattr(
+        streaming_io, "_hybrid_scan_columns", counting_hybrid_scan_columns
+    )
+    return calls
+
+
+@pytest.fixture
+def hybrid_engine(spmd_engine_factory) -> pl.GPUEngine:
+    return spmd_engine_factory(
+        StreamingOptions(
+            target_partition_size=1_000_000,
+            parquet_options={"use_hybrid_scan": True, "prefetch_file_metadata": True},
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        pytest.param(pl.col("int") > 4, id="pushed"),
+        pytest.param(
+            (pl.col("int") > 2) & (pl.col("int").abs() % 2 == 0), id="residual"
+        ),
+        pytest.param(pl.col("int") > 100, id="all_pruned"),
+    ],
+)
+def test_scan_parquet_hybrid(
+    categorical_frame, hybrid_engine, hybrid_scan_calls, tmp_path, predicate
+):
+    path = tmp_path / "categorical.parquet"
+    categorical_frame.collect().write_parquet(path, row_group_size=3)
+    q = pl.scan_parquet(path).filter(predicate)
+
+    assert_gpu_result_equal(q, engine=hybrid_engine)
+    assert hybrid_scan_calls
+
+
+@pytest.mark.parametrize(
+    "hive_dtype",
+    [pl.Categorical(), pl.Enum(["p", "q"])],
+    ids=["categorical", "enum"],
+)
+@pytest.mark.parametrize("keys", [["p"], ["p", "q"]], ids=["one_value", "two_values"])
+def test_scan_parquet_hive_categorical(engine, tmp_path, hive_dtype, keys):
+    for key in keys:
+        (tmp_path / f"k={key}").mkdir()
+        pl.DataFrame(
+            {"a": pl.Series(["x", None], dtype=pl.Categorical()), "b": [1, 2]}
+        ).write_parquet(tmp_path / f"k={key}" / "0.parquet")
+    q = pl.scan_parquet(tmp_path, hive_schema={"k": hive_dtype})
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_scan_parquet_hive_categorical_with_schema(engine, tmp_path):
+    (tmp_path / "k=p").mkdir()
+    pl.DataFrame({"b": [1, 2]}).write_parquet(tmp_path / "k=p" / "0.parquet")
+    q = pl.scan_parquet(
+        tmp_path, schema={"b": pl.Int64()}, hive_schema={"k": pl.Categorical()}
+    )
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def _write_named_categorical(path: Path) -> None:
+    name = f"scan_{uuid.uuid4().hex}"
+    script = (
+        "import sys\n"
+        "import polars as pl\n"
+        "path, name = sys.argv[1:]\n"
+        "pl.DataFrame({\n"
+        "    'int': list(range(10)),\n"
+        "    'cat': pl.Series(\n"
+        "        ['keep'] * 5 + ['dropped'] * 5,\n"
+        "        dtype=pl.Categorical(pl.Categories(name)),\n"
+        "    ),\n"
+        "}).write_parquet(path)\n"
+    )
+    subprocess.run([sys.executable, "-c", script, str(path), name], check=True)
+
+
+def _in_categories(categories: pl.Categories, value: str) -> bool:
+    try:
+        categories[value]
+    except KeyError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize(
+    "make_query",
+    [
+        pytest.param(lambda q: q.filter(pl.col("int") < 5), id="pushed"),
+        pytest.param(
+            lambda q: q.filter((pl.col("int") >= 0) & (pl.col("int").abs() < 5)),
+            id="residual",
+        ),
+        pytest.param(
+            lambda q: q.with_row_index().filter(pl.col("int") < 5), id="row_index"
+        ),
+    ],
+)
+@pytest.mark.parametrize("chunked", [True, False], ids=["chunked", "not_chunked"])
+def test_scan_parquet_filter_does_not_grow_named_mapping(tmp_path, make_query, chunked):
+    engine = pl.GPUEngine(
+        executor="in-memory", raise_on_fail=True, parquet_options={"chunked": chunked}
+    )
+    path = tmp_path / "named.parquet"
+    _write_named_categorical(path)
+
+    result = make_query(pl.scan_parquet(path)).collect(engine=engine)
+
+    assert not _in_categories(result["cat"].dtype.categories, "dropped")
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        pytest.param(pl.col("int") < 5, id="pushed"),
+        pytest.param((pl.col("int") >= 0) & (pl.col("int").abs() < 5), id="residual"),
+    ],
+)
+def test_scan_parquet_hybrid_does_not_grow_named_mapping(
+    hybrid_engine, hybrid_scan_calls, tmp_path, predicate
+):
+    path = tmp_path / "named.parquet"
+    _write_named_categorical(path)
+
+    result = pl.scan_parquet(path).filter(predicate).collect(engine=hybrid_engine)
+
+    assert hybrid_scan_calls
+    assert not _in_categories(result["cat"].dtype.categories, "dropped")
+
+
+def test_parquet_source_info_samples_categorical_as_dictionary(tmp_path):
+    path = tmp_path / "categorical.parquet"
+    pl.DataFrame(
+        {"cat": pl.Series(["a", "b"] * 500, dtype=pl.Categorical())}
+    ).write_parquet(path)
+
+    source = ParquetSourceInfo.from_paths(
+        (str(path),),
+        frozenset({"cat"}),
+        (("cat", DataType(pl.Categorical())),),
+        max_footer_samples=1,
+        max_row_group_samples=1,
+    )
+
+    assert source.column_storage_size("cat") == 1_000 * 4 + 3 * 4 + 2
+
+
+def test_scan_parquet_schema_override_raises(in_memory_engine, tmp_path):
+    path = tmp_path / "categorical.parquet"
+    pl.DataFrame({"a": pl.Series(["x"], dtype=pl.Categorical())}).write_parquet(path)
+    q = pl.scan_parquet(path, schema={"a": pl.Categorical()})
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
+def test_scan_csv_raises(in_memory_engine, tmp_path):
+    path = tmp_path / "categorical.csv"
+    path.write_text("a\nx\n")
+    q = pl.scan_csv(path, schema={"a": pl.Categorical()})
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
+def test_scan_ndjson_raises(in_memory_engine, tmp_path):
+    path = tmp_path / "categorical.ndjson"
+    path.write_text('{"a": "x"}\n')
+    q = pl.scan_ndjson(path, schema={"a": pl.Categorical()})
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 

@@ -194,6 +194,8 @@ def test_parquet_source_info_uses_decoded_dtype_floor(
         _metadata: object,
         target_cols: list[str],
         _max_row_group_samples: int,
+        *,
+        dict32_columns: list[str],
     ) -> dict[str, int]:
         sampled_cols.extend(target_cols)
         return {}

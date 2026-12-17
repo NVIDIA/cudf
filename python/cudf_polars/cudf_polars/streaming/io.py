@@ -29,6 +29,7 @@ from cudf_polars.dsl.ir import (
     Sink,
     _prepare_parquet_predicate,
     apply_predicate,
+    remove_unused_keys,
 )
 from cudf_polars.dsl.to_ast import to_parquet_filter
 from cudf_polars.dsl.tracing import nvtx_annotate_cudf_polars
@@ -278,6 +279,7 @@ def _hybrid_scan_columns(
     paths: list[str],
     column_names: list[str] | None,
     requested_columns: Sequence[str],
+    dict32_columns: Sequence[str],
     plc_filter: plc_expr.Expression,
     row_group_indices: list[int],
     stream: Stream,
@@ -303,6 +305,8 @@ def _hybrid_scan_columns(
         options = cached_info.default_reader_options()
         if column_names is not None:
             options.set_column_names(column_names)
+        if dict32_columns:
+            options.set_dict32_encoded_columns(list(dict32_columns))
         options.set_filter(plc_filter)
 
         reader = cached_info.hybrid_scan_reader(options)
@@ -395,6 +399,7 @@ def _read_with_hybrid_scan(
         paths,
         with_columns,
         requested_columns,
+        [name for name in requested_columns if schema[name].is_categorical],
         plc_filter,
         row_group_indices,
         stream,
@@ -801,6 +806,7 @@ class ParquetScanTask(ScanTask):
                         paths,
                         column_names,
                         column_names,
+                        (),
                         plc_filter,
                         row_group_indices,
                         stream,
@@ -863,11 +869,18 @@ class ParquetScanTask(ScanTask):
                     ).select(list(base_scan.schema))
                 # TODO: Evaluate conjuncts that only reference hive columns once
                 # per file, skipping the read when they are false.
-                return apply_predicate(
-                    df,
-                    NamedExpr(base_scan.predicate.name, residual)
-                    if residual is not None
-                    else None,
+                return remove_unused_keys(
+                    apply_predicate(
+                        df,
+                        NamedExpr(base_scan.predicate.name, residual)
+                        if residual is not None
+                        else None,
+                    ),
+                    [
+                        name
+                        for name, dtype in file_schema.items()
+                        if dtype.is_categorical
+                    ],
                 )
 
         nvtx_message = (
@@ -1317,6 +1330,8 @@ def _sample_rg_sizes(
     metadata: ParquetMetadata,
     target_cols: list[str],
     max_row_group_samples: int,
+    *,
+    dict32_columns: Sequence[str],
 ) -> dict[str, int]:
     """Return mean uncompressed bytes per row-group for each column in target_cols."""
     sample_paths = metadata.sample_paths
@@ -1342,6 +1357,8 @@ def _sample_rg_sizes(
         plc.io.SourceInfo(list(samples))
     ).build()
     options.set_column_names(target_cols)
+    if dict32_columns:
+        options.set_dict32_encoded_columns(list(dict32_columns))
     options.set_row_groups(list(samples.values()))
     stream = get_cuda_stream()
     tbl_w_meta = plc.io.parquet.read_parquet(options, stream=stream)
@@ -1445,7 +1462,14 @@ class ParquetSourceInfo:
                 per_file_means[col] = max(footer_mean, decoded_floor)
 
         if sample_cols:
-            rg_sizes = _sample_rg_sizes(metadata, sample_cols, max_row_group_samples)
+            rg_sizes = _sample_rg_sizes(
+                metadata,
+                sample_cols,
+                max_row_group_samples,
+                dict32_columns=[
+                    col for col in sample_cols if schema_map[col].is_categorical
+                ],
+            )
             mean_rg_count = (
                 statistics.mean(metadata.num_row_groups_per_file)
                 if metadata.num_row_groups_per_file

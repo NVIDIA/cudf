@@ -270,6 +270,26 @@ def apply_predicate(df: DataFrame, predicate: expr.NamedExpr | None) -> DataFram
     return df.filter(mask)
 
 
+def remove_unused_keys(df: DataFrame, names: Sequence[str]) -> DataFrame:
+    """Drop the dictionary keys that no row uses from the named columns of ``df``."""
+    if not names:
+        return df
+    return df.with_columns(
+        (
+            Column(
+                plc.dictionary.update_keys.remove_unused_keys(
+                    df.column_map[name].obj, stream=df.stream
+                ),
+                dtype=df.column_map[name].dtype,
+                name=name,
+            )
+            for name in names
+        ),
+        replace_only=True,
+        stream=df.stream,
+    )
+
+
 def concatenate_chunks(
     dfs: Sequence[DataFrame], *, context: IRExecutionContext
 ) -> DataFrame:
@@ -1227,6 +1247,7 @@ class Scan(IR):
         # e.g. scan_parquet vs scan_delta/iceberg can apply the
         # predicate differently to the read.
         effective_predicate = predicate
+        dict32_columns: tuple[str, ...] = ()
         if typ == "csv":
 
             def read_csv_header(
@@ -1449,6 +1470,11 @@ class Scan(IR):
                 if with_columns is None or not hive_names
                 else [name for name in with_columns if name not in hive_names]
             )
+            dict32_columns = tuple(
+                name
+                for name in (schema if file_columns is None else file_columns)
+                if name not in hive_names and schema[name].is_categorical
+            )
             rows_per_path = None
             if hive_parts is not None and file_columns == []:
                 rows_per_path = cls._parquet_rows_per_path(
@@ -1488,6 +1514,8 @@ class Scan(IR):
 
             if file_columns is not None:
                 parquet_reader_options.set_column_names(file_columns)
+            if dict32_columns:
+                parquet_reader_options.set_dict32_encoded_columns(list(dict32_columns))
             if prepend_source_index:
                 parquet_reader_options.enable_prepend_source_index_column(val=True)
             if filters is not None:
@@ -1606,7 +1634,7 @@ class Scan(IR):
                     ]
                 )
             if filters is not None and effective_predicate is None:
-                return df
+                return remove_unused_keys(df, dict32_columns)
         elif typ == "ndjson":
 
             def _json_dtype(name: str, dtype: DataType) -> plc.io.json.NameAndType:
@@ -1687,7 +1715,8 @@ class Scan(IR):
         assert all(
             c.obj.type() == schema[name].plc_type for name, c in df.column_map.items()
         )
-        return apply_predicate(df, effective_predicate)
+        df = apply_predicate(df, effective_predicate)
+        return df if predicate is None else remove_unused_keys(df, dict32_columns)
 
 
 class CallbackSink(IR):

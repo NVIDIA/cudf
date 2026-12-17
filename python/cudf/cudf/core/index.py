@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import itertools
 import operator
@@ -31,6 +32,7 @@ from cudf.api.types import (
 )
 from cudf.core._internals import copying, sorting
 from cudf.core.accessors import StringMethods
+from cudf.core.buffer import SpillableBuffer
 from cudf.core.column import (
     CategoricalColumn,
     ColumnBase,
@@ -106,6 +108,11 @@ def _get_result_name(
     left_name: Hashable, right_name: Hashable
 ) -> Hashable | None:
     return left_name if _is_same_name(left_name, right_name) else None
+
+
+@cupy.fuse()
+def _has_constant_step(left, middle, right):
+    return cupy.all(right - middle == middle - left)
 
 
 def _tag_levels(names: list[Hashable]) -> list[tuple[Hashable, int]]:
@@ -211,6 +218,29 @@ def _index_from_data(data: MutableMapping, name: Any = no_default):
     else:
         index_class_type = cudf.MultiIndex
     return index_class_type._from_data(data, name)
+
+
+@contextlib.contextmanager
+def _range_index_view(column: ColumnBase) -> Generator[cupy.ndarray]:
+    """Read numeric data without exporting the buffer or casting nulls to float."""
+    dtype = getattr(column.dtype, "numpy_dtype", column.dtype)
+    with column.access(mode="read", scope="internal"):
+        data = column.data
+        assert data is not None
+        memory = cupy.cuda.UnownedMemory(data.ptr, data.size, data)
+        view = cupy.ndarray(
+            len(column),
+            dtype=dtype,
+            memptr=cupy.cuda.MemoryPointer(
+                memory, column.offset * dtype.itemsize
+            ),
+        )
+        try:
+            yield view
+        finally:
+            # Spilling may free the allocation on a different stream.
+            if isinstance(data, SpillableBuffer):
+                cupy.cuda.get_current_stream().synchronize()
 
 
 def validate_range_arg(arg, arg_name: Literal["start", "stop", "step"]) -> int:
@@ -2482,6 +2512,9 @@ class RangeIndex(Index):
     """
 
     _range: range
+    _materialized_dtype: np.dtype | None = None
+    # A set_index key must retain its original physical type on disk.
+    _is_inferred: bool = False
 
     @_performance_tracking
     def __init__(
@@ -2504,6 +2537,9 @@ class RangeIndex(Index):
             self._range = start
         elif isinstance(start, (pd.RangeIndex, RangeIndex)):
             self._range = range(start.start, start.stop, start.step)
+            if isinstance(start, RangeIndex):
+                self._materialized_dtype = start._materialized_dtype
+                self._is_inferred = start._is_inferred
             if name is None:
                 self._name = start.name
         else:
@@ -2651,7 +2687,7 @@ class RangeIndex(Index):
 
         name = self.name if name is None else name
 
-        return RangeIndex(self._range, name=name)
+        return RangeIndex(self, name=name)
 
     @_performance_tracking
     def astype(self, dtype: Dtype, copy: bool = True) -> Self:
@@ -2702,7 +2738,10 @@ class RangeIndex(Index):
         if index is Ellipsis:
             index = slice(None)
         if isinstance(index, slice):
-            return type(self)(self._range[index], name=self.name)
+            result = type(self)(self._range[index], name=self.name)
+            result._materialized_dtype = self._materialized_dtype
+            result._is_inferred = self._is_inferred
+            return result
         elif is_integer(index):
             new_key = int(index)
             try:
@@ -2762,6 +2801,7 @@ class RangeIndex(Index):
 
         header["name"] = self.name
         header["dtype"] = self.dtype.str
+        header["is_inferred"] = self._is_inferred
         header["frame_count"] = 0
         return header, frames
 
@@ -2773,10 +2813,10 @@ class RangeIndex(Index):
         start = h["start"]
         stop = h["stop"]
         step = h.get("step", 1)
-        dtype = np.dtype(header["dtype"])
-        return RangeIndex(
-            start=start, stop=stop, step=step, dtype=dtype, name=name
-        )
+        result = cls(start=start, stop=stop, step=step, name=name)
+        result._materialized_dtype = np.dtype(header["dtype"])
+        result._is_inferred = header.get("is_inferred", False)
+        return result
 
     @property
     @_performance_tracking
@@ -2786,8 +2826,11 @@ class RangeIndex(Index):
 
         By default the dtype is 64 bit signed integer. This is configurable
         via `default_integer_bitwidth` as 32 bit in `cudf.options` when all
-        labels fit in 32 bits.
+        labels fit in 32 bits. Ranges inferred by `set_index` retain the
+        original signed integer dtype when materialized in cuDF.
         """
+        if self._materialized_dtype is not None:
+            return self._materialized_dtype
         dtype = _maybe_convert_to_default_type(np.dtype(np.int64))
         if dtype == np.dtype(np.int32) and self._range:
             limits = np.iinfo(np.int32)
@@ -3112,28 +3155,44 @@ class RangeIndex(Index):
             super().difference(other, sort=sort)
         )
 
-    def _try_reconstruct_range_index(self, index: Index) -> Self | Index:
-        if isinstance(index, RangeIndex) or index.dtype.kind not in "iu":
+    @classmethod
+    def _try_reconstruct_range_index(cls, index: Index) -> Self | Index:
+        if (
+            isinstance(index, RangeIndex)
+            or index.dtype.kind not in "iu"
+            or index._column.has_nulls()
+        ):
             return index
-        # Evenly spaced values can return a
-        # RangeIndex instead of a materialized Index.
-        if not index._column.has_nulls():
-            if len(index) > 1:
-                uniques = cupy.unique(cupy.diff(index.values))
-                if len(uniques) == 1 and (diff := uniques[0].get()) != 0:
-                    new_range = range(index[0], index[-1] + diff, diff)
-                    return type(self)(new_range, name=index.name)
-            elif index.dtype == np.dtype(np.int64):
-                # 0- and 1-element results are always representable as a
-                # range, but only when int64: a narrower dtype means the
-                # result was deliberately materialized (e.g. under
-                # default_integer_bitwidth) and must be preserved.
+        if len(index) < 2:
+            # Preserve deliberately materialized narrower dtypes.
+            if index.dtype == np.dtype(np.int64):
                 if len(index) == 0:
-                    return type(self)(range(0), name=index.name)
+                    return cls(range(0), name=index.name)
                 start = int(index[0])
                 if start < np.iinfo(np.int64).max:
-                    return type(self)(range(start, start + 1), name=index.name)
-        return index
+                    return cls(range(start, start + 1), name=index.name)
+            return index
+
+        with _range_index_view(index._column) as values:
+            # Use Python integers so the step and endpoints cannot wrap.
+            start, second = values[:2].get().tolist()
+            step = second - start
+            stop = start + len(index) * step
+            limits = np.iinfo(np.int64)
+            if not step or not all(
+                limits.min <= value <= limits.max
+                for value in (start, step, stop)
+            ):
+                return index
+            # Equal differences in a narrow dtype can hide a wrapped sequence.
+            bounds = np.iinfo(values.dtype)
+            if not bounds.min <= stop - step <= bounds.max:
+                return index
+            if len(index) > 2 and not _has_constant_step(
+                values[:-2], values[1:-1], values[2:]
+            ):
+                return index
+        return cls(range(start, stop, step), name=index.name)
 
     def sort_values(
         self,

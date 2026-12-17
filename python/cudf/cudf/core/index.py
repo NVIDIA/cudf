@@ -3850,8 +3850,6 @@ class DatetimeIndex(Index):
 
     def _frequency_deltas(self, column):
         n = len(column)
-        if n < 2:
-            return []
         with column.access(mode="read", scope="internal"):
             # The two adjacent views avoid allocating a shifted column.
             before, after = plc.copying.slice(
@@ -3878,32 +3876,31 @@ class DatetimeIndex(Index):
         if self._freq is not None:
             return self._freq
 
+        # A single interval cannot establish a calendar frequency.
+        if len(self) < 3:
+            return None
         uniques_host = self._frequency_deltas(self._column)
         if not uniques_host or None in uniques_host:
             return None
-        week = pd.Timedelta(weeks=1)
-        if (
-            self.tz is not None
-            and len(self) >= 3
-            and (len(uniques_host) > 1 or not uniques_host[0] % week)
+        day = pd.Timedelta(days=1)
+        if self.tz is not None and (
+            len(uniques_host) > 1 or not uniques_host[0] % day
         ):
-            # Weekly labels keep their local wall time through DST. A
-            # constant UTC interval alone cannot establish the weekday.
+            # Calendar days and weeks keep local wall time through DST.
+            # A scalar shift can make those intervals irregular.
             local = self._frequency_deltas(self._column._local_time)
-            if len(local) == 1 and local[0] and not local[0] % week:
+            if not local or None in local:
+                return None
+            if all(delta and not delta % day for delta in local):
                 uniques_host = local
-            elif len(uniques_host) == 1:
-                # pandas checks the smallest local delta for a calendar
-                # rule before considering elapsed hours.
-                if (
-                    not local
-                    or None in local
-                    or not min(local) % pd.Timedelta(days=1)
-                ):
-                    return None
+            elif len(uniques_host) == 1 and min(local) % day:
+                # pandas tries calendar rules when the smallest local
+                # interval is a whole day, then uses UTC for elapsed hours.
                 return pd.offsets.Hour(
                     uniques_host[0] // pd.Timedelta(hours=1)
                 )
+            else:
+                return None
 
         if len(uniques_host) == 1:
             # base case of a fixed frequency
@@ -3918,9 +3915,8 @@ class DatetimeIndex(Index):
                 raise NotImplementedError("Can't infer anchored year start")
             # Infer the weekday from the shifted values, since scalar
             # arithmetic can move a weekly series to a different day.
+            week = pd.Timedelta(weeks=1)
             if freq and freq % week == pd.Timedelta(0):
-                if len(self) < 3:
-                    return None
                 return pd.offsets.Week(
                     n=int(freq // week),
                     weekday=pd.Timestamp(self[0]).weekday(),

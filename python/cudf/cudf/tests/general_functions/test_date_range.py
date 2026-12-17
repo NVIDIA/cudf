@@ -484,25 +484,37 @@ def test_date_range_invalid_naive_endpoint(start, reason, bounds):
             make_range(**kwargs)
 
 
-@pytest.mark.parametrize("freq", ["W", "2W"])
-def test_shifted_weekly_frequency_across_dst(freq):
+@pytest.mark.parametrize(
+    "start,freq,periods",
+    [
+        ("2024-03-30", "D", 3),
+        ("2024-10-26", "2D", 3),
+        ("2024-04-02", "-1D", 3),
+        ("2024-03-31", "D", 2),
+        ("2024-03-24", "W", 3),
+        ("2024-03-24", "2W", 3),
+    ],
+)
+@pytest.mark.parametrize("hours", [0, 24])
+def test_shifted_calendar_frequency_across_dst(start, freq, periods, hours):
     kwargs = {
-        "start": "2024-03-24",
-        "periods": 3,
+        "start": start,
+        "periods": periods,
         "freq": freq,
         "tz": "Europe/London",
     }
-    expected = pd.date_range(**kwargs) + pd.Timedelta(0)
-    actual = cudf.date_range(**kwargs) + pd.Timedelta(0)
+    delta = pd.Timedelta(hours=hours)
+    expected = pd.date_range(**kwargs) + delta
+    actual = cudf.date_range(**kwargs) + delta
     assert actual.freq == expected.freq
     assert (
         actual.inferred_freq == pd.DatetimeIndex(expected, freq="infer").freq
     )
 
 
-@pytest.mark.parametrize("start", ["2024-03-24 23:30", "2024-10-20 00:30"])
-@pytest.mark.parametrize("freq", ["168h", "336h"])
-def test_elapsed_weeks_crossing_dst(start, freq):
+@pytest.mark.parametrize("start", ["2024-03-30 23:30", "2024-10-26 00:30"])
+@pytest.mark.parametrize("freq", ["24h", "48h", "168h", "336h"])
+def test_elapsed_intervals_crossing_dst(start, freq):
     dates = pd.date_range(start, periods=3, freq=freq, tz="Europe/London")
     # Discard the source rule so inference only sees the timestamp values.
     values = pd.DatetimeIndex(dates.tolist())

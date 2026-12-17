@@ -2127,7 +2127,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/multi/test_integrity.py::test_labels_dtypes": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_integrity.py::test_metadata_immutable": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_isin.py::test_isin_level_kwarg": "TODO: Add a reason for failure",
-    "tests/indexes/multi/test_missing.py::test_dropna": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_missing.py::test_nulls": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_names.py::test_copy_names": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_names.py::test_setting_names_from_levels_raises": "TODO: Add a reason for failure",

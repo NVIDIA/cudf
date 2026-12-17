@@ -356,6 +356,14 @@ def test_series_unstack_string_missing(dtype):
     tm.assert_frame_equal(ps.unstack(), xpd.Series(ps).unstack())
 
 
+@pytest.mark.parametrize("labels", [[1, 2, np.nan], [1.0, 2.0, np.nan]])
+def test_series_unstack_missing_index_label(labels):
+    arrays = [["x", "x", "y"], ["a", "b", "a"], labels]
+    ps = pd.Series([1, 2, 3], index=pd.MultiIndex.from_arrays(arrays))
+    s = xpd.Series([1, 2, 3], index=xpd.MultiIndex.from_arrays(arrays))
+    tm.assert_frame_equal(ps.unstack(0), s.unstack(0))
+
+
 def test_df_from_series(series):
     psr, sr = series
     tm.assert_frame_equal(pd.DataFrame(psr), xpd.DataFrame(sr))

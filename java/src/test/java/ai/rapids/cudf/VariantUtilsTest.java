@@ -2887,12 +2887,13 @@ public class VariantUtilsTest extends CudfTestBase {
   @Test
   void multiFieldTypedFloatBoolDecimal128AndNanoseconds() {
     VariantEncoder encoder = new VariantEncoder("f", "g", "b", "m", "n");
-    String[] paths = {"$.f", "$.g", "$.b", "$.m", "$.n"};
+    String[] paths = {"$.f", "$.g", "$.b", "$.m", "$.m", "$.n"};
     DType[] types = {
         DType.FLOAT32,
         DType.FLOAT64,
         DType.BOOL8,
         DType.create(DType.DTypeEnum.DECIMAL128, -2),
+        DType.create(DType.DTypeEnum.DECIMAL128, 2),
         DType.TIMESTAMP_NANOSECONDS};
     try (ColumnVector variant = ColumnVector.fromStructs(
              VARIANT_TYPE,
@@ -2924,6 +2925,9 @@ public class VariantUtilsTest extends CudfTestBase {
              // Hundredths, truncated toward zero.
              ColumnVector.decimalFromBigInt(-2, new BigInteger("1234567890123456789012"),
                  BigInteger.valueOf(-56), null, null),
+             // Hundreds, truncated toward zero.
+             ColumnVector.decimalFromBigInt(2, new BigInteger("123456789012345678"),
+                 BigInteger.ZERO, null, null),
              ColumnVector.timestampNanoSecondsFromBoxedLongs(
                  1700000000000000123L, -1L, null, null)});
          ColumnVector expectedStatus = statuses(VariantOperationStatus.SUCCESS,
@@ -3064,44 +3068,56 @@ public class VariantUtilsTest extends CudfTestBase {
   @Test
   void multiFieldResultsCloseIndependently() {
     String[] paths = {"x", "y", "z"};
+    DType[] types = {DType.INT32, DType.STRING, DType.INT32};
     try (ColumnVector variant = makeXyzVariantColumn();
          ColumnVector expectedX = ColumnVector.fromLists(
              BINARY_TYPE, VariantEncoder.int32(7), VariantEncoder.int32(42), null);
          ColumnVector expectedY = ColumnVector.fromLists(
              BINARY_TYPE, VariantEncoder.string("hi"), null, VariantEncoder.string("zzz"));
+         ColumnVector expectedTypedX = ColumnVector.fromBoxedInts(7, 42, null);
+         ColumnVector expectedTypedY = ColumnVector.fromStrings("hi", null, "zzz");
          ColumnVector expectedXStatus = statuses(VariantOperationStatus.SUCCESS,
              VariantOperationStatus.SUCCESS, VariantOperationStatus.MISSING_PATH)) {
-      VariantOperationResult[] results =
-          VariantUtils.getVariantFieldValuesWithStatus(variant, paths);
-      ColumnVector retainedValue = results[0].getValue().incRefCount();
-      ColumnVector retainedStatus = results[0].getStatus().incRefCount();
-      try {
-        results[2].close();
-        assertColumnsAreEqual(expectedY, results[1].getValue());
-        results[1].close();
-        results[1].close();
-        assertColumnsAreEqual(expectedX, results[0].getValue());
-        results[0].close();
-        results[0].close();
-        assertEquals(1, retainedValue.getRefCount());
-        assertEquals(1, retainedStatus.getRefCount());
-        assertColumnsAreEqual(expectedX, retainedValue);
-        assertStatusColumnsAreEqual(expectedXStatus, retainedStatus);
-      } finally {
-        retainedValue.close();
-        retainedStatus.close();
-        for (VariantOperationResult result : results) {
-          result.close();
-        }
-      }
+      assertResultsCloseIndependently(
+          VariantUtils.getVariantFieldValuesWithStatus(variant, paths),
+          VariantUtils.getVariantFieldValues(variant, paths),
+          expectedX, expectedY, expectedXStatus);
+      assertResultsCloseIndependently(
+          VariantUtils.extractVariantFieldsWithStatus(variant, paths, types),
+          VariantUtils.extractVariantFields(variant, paths, types),
+          expectedTypedX, expectedTypedY, expectedXStatus);
+    }
+  }
 
-      try (CloseableArray<ColumnVector> values =
-               CloseableArray.wrap(VariantUtils.getVariantFieldValues(variant, paths))) {
-        values.closeAt(2);
-        assertColumnsAreEqual(expectedY, values.get(1));
-        values.closeAt(1);
-        assertColumnsAreEqual(expectedX, values.get(0));
-      }
+  /**
+   * Closes the batch outputs one at a time, out of order and twice, and checks that the outputs
+   * still open, and the retained columns of the first result, are unaffected. Takes ownership of
+   * {@code results} and {@code values}.
+   */
+  private static void assertResultsCloseIndependently(VariantOperationResult[] results,
+      ColumnVector[] values, ColumnVector expectedX, ColumnVector expectedY,
+      ColumnVector expectedXStatus) {
+    // Closing a result again at the end is a no-op.
+    try (CloseableArray<VariantOperationResult> resultsToClose = CloseableArray.wrap(results);
+         CloseableArray<ColumnVector> valuesToClose = CloseableArray.wrap(values);
+         ColumnVector retainedValue = results[0].getValue().incRefCount();
+         ColumnVector retainedStatus = results[0].getStatus().incRefCount()) {
+      results[2].close();
+      assertColumnsAreEqual(expectedY, results[1].getValue());
+      results[1].close();
+      results[1].close();
+      assertColumnsAreEqual(expectedX, results[0].getValue());
+      results[0].close();
+      results[0].close();
+      assertEquals(1, retainedValue.getRefCount());
+      assertEquals(1, retainedStatus.getRefCount());
+      assertColumnsAreEqual(expectedX, retainedValue);
+      assertStatusColumnsAreEqual(expectedXStatus, retainedStatus);
+
+      valuesToClose.closeAt(2);
+      assertColumnsAreEqual(expectedY, valuesToClose.get(1));
+      valuesToClose.closeAt(1);
+      assertColumnsAreEqual(expectedX, valuesToClose.get(0));
     }
   }
 }

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2018-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2018-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 
@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import cudf
-from cudf.testing import assert_groupby_results_equal
+from cudf.testing import assert_eq, assert_groupby_results_equal
 
 
 @pytest.mark.parametrize("normalize", [True, False])
@@ -36,6 +36,13 @@ def test_group_by_value_counts(normalize, sort, ascending, dropna, as_index):
         as_index=as_index,
         by=["gender", "education", "country"],
     )
+
+
+def test_group_by_value_counts_key_dtype(as_index):
+    df = cudf.DataFrame({"k": np.array([0, 2, 4, 4], dtype="int32")})
+    expected = df.to_pandas().groupby("k", as_index=as_index, sort=True)
+    actual = df.groupby("k", as_index=as_index, sort=True)
+    assert_eq(expected.value_counts(), actual.value_counts())
 
 
 def test_group_by_value_counts_subset():

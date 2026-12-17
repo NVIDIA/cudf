@@ -3657,6 +3657,24 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         """
 
         inplace = self._check_inplace_deprecation(inplace, "set_index")
+        return self._set_index(
+            keys,
+            drop=drop,
+            append=append,
+            inplace=inplace,
+            verify_integrity=verify_integrity,
+        )
+
+    def _set_index(
+        self,
+        keys,
+        *,
+        drop: bool = True,
+        append: bool = False,
+        inplace: bool = False,
+        verify_integrity: bool = False,
+    ) -> Self | None:
+        """Set an index from stored columns without public API warnings."""
         if not isinstance(keys, list):
             keys = [keys]
         if len(keys) == 0:
@@ -6456,7 +6474,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         # https://github.com/apache/arrow/issues/15178
                         out = out.set_index(idx)
                 else:
-                    out = out.set_index(index_col)
+                    out._set_index(index_col, inplace=True)
             if (
                 len(out.index.names) == 1
                 and out.index.names[0] == "__index_level_0__"
@@ -6714,7 +6732,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             index=new_index,
         )
         if is_scalar(index) and index is not None:
-            df = df.set_index(index)
+            df._set_index(index, inplace=True)
         return df
 
     @_performance_tracking
@@ -9216,7 +9234,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             result = result.sort_values(
                 [cnt_col, seq_col], ascending=[ascending, True]
             )
-        result = result.set_index(columns)[cnt_col]
+        result._set_index(columns, inplace=True)
+        result = result[cnt_col]
         if normalize:
             result = result / result._column.sum()
         # Pandas always returns MultiIndex even if only one column.

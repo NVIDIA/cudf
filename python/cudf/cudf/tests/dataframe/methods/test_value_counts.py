@@ -1,5 +1,6 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+import numpy as np
 import pytest
 
 import cudf
@@ -15,7 +16,10 @@ def test_value_counts_no_subset():
 @pytest.mark.parametrize(
     "data",
     [
-        {"num_legs": [2, 4, 4, 6], "num_wings": [2, 0, 0, 0]},
+        {
+            "num_legs": np.array([2, 4, 4, 6], dtype="int32"),
+            "num_wings": [2, 0, 0, 0],
+        },
         {
             "first_name": ["John", "Anne", "John", "Beth"],
             "middle_name": ["Smith", None, None, "Louise"],

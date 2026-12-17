@@ -4245,7 +4245,7 @@ class DataFrameGroupBy(GroupBy, GetAttrGetItemMixin):
             ].transform("sum")
             result[cnt_col] = (result[cnt_col] / group_size).fillna(0.0)
 
-        result = result.set_index(keys)[cnt_col]
+        result = result._set_index(keys)[cnt_col]
         result.name = name
 
         if not self._as_index:

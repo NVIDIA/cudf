@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import operator
 import warnings
 
 import numpy as np
@@ -305,6 +306,59 @@ def test_loc_boolean_column_stays_object_after_fill(monkeypatch):
                 )
             assert_eq(actual._fsproxy_wrapped, expected)
     assert_eq(actual._fsproxy_slow, expected)
+
+
+def _expand_boolean_row(monkeypatch, size=2):
+    expected = pd.DataFrame({"x": [1.0, 2.0], "y": [True, False]}).iloc[:size]
+    actual = xpd.DataFrame(expected.copy())
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    with warnings.catch_warnings(record=True) as reference:
+        warnings.simplefilter("always")
+        expected.loc[size, "x"] = 3.0
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        actual.loc[size, "x"] = 3.0
+    assert [str(w.message) for w in caught] == [
+        str(w.message) for w in reference
+    ]
+    return expected, actual
+
+
+def test_loc_empty_unassigned_boolean(monkeypatch):
+    expected, actual = _expand_boolean_row(monkeypatch, size=0)
+    assert actual["y"].dtype == expected["y"].dtype
+    pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
+
+
+@pytest.mark.parametrize("op", [operator.and_, operator.or_, operator.xor])
+@pytest.mark.parametrize("dtype", [None, "bool", "boolean", "bool[pyarrow]"])
+def test_loc_expanded_boolean_logical_ops(monkeypatch, op, dtype):
+    expected, actual = _expand_boolean_row(monkeypatch)
+    if dtype is None:
+        right = other = True
+    else:
+        right = pd.Series([True, False, True], dtype=dtype)
+        other = xpd.Series(right)
+    forward = op(actual["y"], other)
+    reverse = op(other, actual["y"])
+    pd.testing.assert_series_equal(
+        forward._fsproxy_slow, op(expected["y"], right)
+    )
+    pd.testing.assert_series_equal(
+        reverse._fsproxy_slow, op(right, expected["y"])
+    )
+
+
+@pytest.mark.parametrize("value", [np.nan, np.float32(np.nan)])
+def test_loc_expanded_boolean_missing_assignment(monkeypatch, value):
+    expected, actual = _expand_boolean_row(monkeypatch)
+    for frame in (expected, actual):
+        frame.loc[1, "y"] = value
+    masked = actual.y.where(actual.x > 1, value)
+    pd.testing.assert_series_equal(
+        masked._fsproxy_slow, expected.y.where(expected.x > 1, value)
+    )
+    pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
 
 
 @pytest.mark.parametrize("filled", [False, True])

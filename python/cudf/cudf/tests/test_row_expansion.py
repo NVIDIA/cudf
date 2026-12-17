@@ -552,6 +552,19 @@ def test_loc_expanded_boolean_frame_concat(left, right):
         assert_eq(actual.astype("bool"), expected.astype("bool"))
 
 
+def test_loc_expanded_boolean_in_frame_constructor():
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"a": [1, 2]})
+        frame.loc[0, "flag"] = True
+        rows = [
+            cudf.Series([False], index=[1], name="plain"),
+            frame["flag"].iloc[1:],
+        ]
+        expected = pd.DataFrame([s.to_pandas() for s in rows])
+        actual = cudf.DataFrame(rows)
+        pd.testing.assert_frame_equal(actual.to_pandas(), expected)
+
+
 def test_loc_empty_interval_row():
     expected = pd.DataFrame(columns=["span"])
     actual = cudf.DataFrame(columns=["span"])

@@ -463,12 +463,16 @@ class _FrameIndexer:
         )
 
     def _append_missing(self, col, name=None):
-        if (
-            self._cast_warnings is not None
-            and col._pandas_dtype == np.dtype("bool")
-            and cudf.get_option("mode.pandas_compatible")
+        if col._pandas_dtype == np.dtype("bool") and cudf.get_option(
+            "mode.pandas_compatible"
         ):
-            self._cast_warnings[name] = (col.dtype, np.dtype("object"))
+            # With no prior boolean values, pandas 3.1 infers float from NaN.
+            empty = PANDAS_GE_31 and not len(col)
+            dtype = np.dtype("float64" if empty else "object")
+            if self._cast_warnings is not None:
+                self._cast_warnings[name] = (col.dtype, dtype)
+            if empty:
+                return column_empty(1, dtype=dtype)
         return self._promote_expanding_bool(
             col.append(column_empty(1, dtype=col.dtype))
         )

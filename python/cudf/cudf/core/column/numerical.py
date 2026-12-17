@@ -298,6 +298,12 @@ class NumericalColumn(NumericalBaseColumn):
 
     def _cast_setitem_value(self, value: Any) -> plc.Scalar | ColumnBase:
         if is_scalar(value):
+            if (
+                self._is_pandas_object
+                and isinstance(value, (float, np.floating))
+                and np.isnan(value)
+            ):
+                value = None
             nan_value = isinstance(value, float) and np.isnan(value)
             pandas_compatible = cudf.get_option("mode.pandas_compatible")
             # Only treat ``np.nan`` as null in pandas-compatible mode. In
@@ -311,7 +317,7 @@ class NumericalColumn(NumericalBaseColumn):
                 or value is None
                 or (nan_value and pandas_compatible)
             ):
-                if self.dtype.kind == "b" and pandas_compatible:
+                if self._pandas_dtype.kind == "b" and pandas_compatible:
                     # pandas raises TypeError when setting a null into bool
                     # because bool dtype cannot hold NA without dtype change.
                     raise TypeError(
@@ -412,6 +418,8 @@ class NumericalColumn(NumericalBaseColumn):
             "__eq__",
             "__ne__",
         }
+        logical_ops = {"__and__", "__or__", "__xor__"}
+        object_logical = False
         if (
             op not in cmp_ops
             and op not in {"NULL_EQUALS", "NULL_NOT_EQUALS"}
@@ -421,10 +429,25 @@ class NumericalColumn(NumericalBaseColumn):
                 and other._is_pandas_object
             )
         ):
-            # Python object arithmetic (e.g. True + True == 2) cannot use
-            # a boolean result buffer. Let pandas determine the result.
-            raise NotImplementedError("Arithmetic requires object storage")
-        out_dtype = None
+            peer = other if self._is_pandas_object else self
+            if self._check_reflected_op(op)[1] not in logical_ops or (
+                isinstance(peer, ColumnBase)
+                and peer.dtype.kind != "b"
+                and is_pandas_nullable_extension_dtype(peer.dtype)
+            ):
+                # Python object arithmetic (e.g. True + True == 2) cannot
+                # use a boolean result buffer.
+                raise NotImplementedError("Arithmetic requires object storage")
+            object_logical = True
+            if isinstance(other, (float, np.floating)) and np.isnan(other):
+                other = None
+            elif isinstance(other, np.bool_) or (
+                isinstance(other, (int, np.integer)) and self.has_nulls()
+            ):
+                # With a missing element pandas retries scalar operations
+                # using the truth value of the scalar.
+                other = bool(other)
+        out_dtype = np.dtype(np.bool_) if object_logical else None
         if op in {"__truediv__", "__rtruediv__"}:
             # Division with integer types results in a suitable float.
             if truediv_type := int_float_dtype_mapping.get(
@@ -624,7 +647,7 @@ class NumericalColumn(NumericalBaseColumn):
             ):
                 out_dtype = pd.ArrowDtype(pa.int64())
 
-        if op in {"__and__", "__or__", "__xor__"}:
+        if op in logical_ops:
             if self.dtype.kind == "f" or other_cudf_dtype.kind == "f":
                 raise TypeError(
                     f"Operation 'bitwise {op[2:-2]}' not supported between "
@@ -635,7 +658,7 @@ class NumericalColumn(NumericalBaseColumn):
                 # Retain nullable Boolean dtype regardless of operand order.
                 bool_dtype = self.dtype
                 if (
-                    op in {"__and__", "__or__"}
+                    (object_logical or op in {"__and__", "__or__"})
                     and not is_pandas_nullable_extension_dtype(self.dtype)
                     and is_pandas_nullable_extension_dtype(other_cudf_dtype)
                 ):
@@ -694,6 +717,20 @@ class NumericalColumn(NumericalBaseColumn):
                 lhs = lhs.nans_to_nulls()
             if rhs_dtype.kind == "f" and isinstance(rhs, NumericalColumn):
                 rhs = rhs.nans_to_nulls()
+        if (
+            object_logical
+            and isinstance(lhs, ColumnBase)
+            and isinstance(rhs, ColumnBase)
+        ):
+            # BooleanArray converts object NaN to bool(NaN). Arrow keeps
+            # the mask. NumPy fills missing right operands before the op.
+            if isinstance(out_dtype, pd.BooleanDtype):
+                if lhs._is_pandas_object:
+                    lhs = lhs.fillna(True)
+                else:
+                    rhs = rhs.fillna(True)
+            elif isinstance(out_dtype, np.dtype) and rhs._is_pandas_object:
+                rhs = rhs.fillna(False)
         lhs_binaryop: plc.Scalar | ColumnBase = (
             pa_scalar_to_plc_scalar(lhs) if isinstance(lhs, pa.Scalar) else lhs
         )
@@ -702,6 +739,8 @@ class NumericalColumn(NumericalBaseColumn):
         )
 
         res = binaryop.binaryop(lhs_binaryop, rhs_binaryop, op, out_dtype)
+        if object_logical and isinstance(out_dtype, np.dtype):
+            return res.fillna(False)
         if (
             is_pandas_nullable_extension_dtype(out_dtype)
             and out_dtype.kind == "f"

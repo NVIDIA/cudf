@@ -3183,7 +3183,11 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                         f"{type(other).__name__} to {self.dtype}"
                     )
 
-            if is_na_like(other):
+            if is_na_like(other) or (
+                self._is_pandas_object
+                and isinstance(other, (float, np.floating))
+                and np.isnan(other)
+            ):
                 is_nat = other is pd.NaT or (
                     isinstance(other, (np.datetime64, np.timedelta64))
                     and np.isnat(other)
@@ -3202,6 +3206,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                     cudf.get_option("mode.pandas_compatible")
                     and not is_pandas_nullable_extension_dtype(self.dtype)
                     and self.dtype.kind not in {"i", "f", "u"}
+                    and not self._is_pandas_object
                 ):
                     raise MixedTypeError(
                         "Cannot use None or np.nan with non-Pandas nullable dtypes."

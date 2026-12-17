@@ -1149,7 +1149,7 @@ def read_parquet(
     # will be dropped almost immediately after IO. However,
     # we do NEED these columns for accurate filtering.
     projected_columns = None
-    if ast_filter is None and columns and filters:
+    if ast_filter is None and columns is not None and filters:
         projected_columns = columns
         columns = sorted(
             set(v[0] for v in itertools.chain.from_iterable(filters))
@@ -1181,8 +1181,11 @@ def read_parquet(
     col_names = {_key(name): name for name in df._column_names}
 
     # Apply filters row-wise (if any are defined), and return
-    if ast_filter is None:
-        if not case_sensitive_names and filters:
+    if ast_filter is None and filters:
+        for name in df.index.names:
+            if isinstance(name, str):
+                col_names.setdefault(_key(name), name)
+        if not case_sensitive_names:
             filters = [
                 [
                     (col_names[_key(col)], op, val)
@@ -1192,14 +1195,12 @@ def read_parquet(
             ]
         df = _apply_post_filters(df, filters)
 
-    if projected_columns:
-        # Elements of `projected_columns` may now be in the index.
-        # We must filter these names from our projection. For structs,
-        # only the top-level name needs remapping via col_names
-        projected_columns = [
+    if projected_columns is not None:
+        # The index is already included. Project only the data fields.
+        fields = (
             col_names[_key(col.split(".")[0])] for col in projected_columns
-        ]
-        return df[projected_columns]
+        )
+        return df[[name for name in fields if name in df._data]]
     return df
 
 
@@ -1275,6 +1276,15 @@ def _apply_post_filters(
         "is not": partial(_handle_is, negate=True),
     }
 
+    def filter_column(name: str) -> Series:
+        if name in df._data:
+            return df[name]
+        # Metadata may have promoted a physical field to the index after
+        # row-group pruning. The surviving groups still need row filtering.
+        if name in df.index.names:
+            return df.index.get_level_values(name).to_series(index=df.index)
+        raise ValueError(f"Missing Parquet filter column {name!r}")
+
     # Can re-set the index before returning if we filter
     # out rows from a DataFrame with a default RangeIndex
     # (to reduce memory usage)
@@ -1287,7 +1297,7 @@ def _apply_post_filters(
                 reduce(
                     operator.and_,
                     (
-                        handlers[op](df[column], value)
+                        handlers[op](filter_column(column), value)
                         for (column, op, value) in expr
                     ),
                 )
@@ -1437,18 +1447,22 @@ def _compatible_partition_indexes(indexes):
     for level in zip(*(idx._columns for idx in indexes), strict=True):
         columns = [col for col in level if col.valid_count]
         dtypes = [col.dtype for col in columns]
-        if all(isinstance(dtype, CategoricalDtype) for dtype in dtypes) or all(
-            is_dtype_equal(dtype, dtypes[0]) for dtype in dtypes
-        ):
+        if all(isinstance(dtype, CategoricalDtype) for dtype in dtypes):
+            # Concat unions the category values without promoting their dtype.
+            types = [dtype.categories.dtype for dtype in dtypes]
+            if not all(is_dtype_equal(dtype, types[0]) for dtype in types):
+                return False
+            continue
+        if all(is_dtype_equal(dtype, dtypes[0]) for dtype in dtypes):
             continue
         if not all(is_dtype_obj_numeric(dtype) for dtype in dtypes):
             return False
-        kinds = {dtype.kind for dtype in dtypes}
-        if len(kinds) == 1:
-            continue
-        if "b" in kinds and get_option("mode.pandas_compatible"):
+        try:
+            common = find_common_type(dtypes)
+        except NotImplementedError:
+            # Concat cannot represent these labels in a common dtype.
             return False
-        if find_common_type(dtypes).kind != "f":
+        if common.kind != "f":
             continue
         # Mixed signed and unsigned integers can also promote to float64.
         # Only 64-bit integers can exceed its exact integer range.
@@ -2826,10 +2840,10 @@ def _process_metadata(
     index_col = None
     range_descriptors = {}
     column_index_type = None
-    index_col_names = None
+    index_col_names = {}
     meta = None
     file_start = 0
-    skipped_first_index = False
+    first_index = None
     for i, single_file in enumerate(per_file_user_data):
         if i and rows_per_file:
             file_start += rows_per_file[i - 1]
@@ -2854,7 +2868,9 @@ def _process_metadata(
                 and (fieldless_files is None or i in fieldless_files)
             ):
                 rows_per_file[i] = len(labels)
-        elif file_index_col is not None and index_col_names is None:
+        elif "index_columns" in meta:
+            if i == 0:
+                first_index = file_index_col
             # Keep the index schema on empty reads. Otherwise only a file
             # contributing rows can turn a data column into an index.
             if row_groups is not None:
@@ -2869,14 +2885,19 @@ def _process_metadata(
                     and (nrows < 0 or file_start < skip_rows + nrows)
                 )
             if len(df) and not selected:
-                skipped_first_index |= i == 0
                 continue
-            index_col = file_index_col
-            index_col_names = {}
-            for idx_col in index_col:
-                for c in meta["columns"]:
-                    if c["field_name"] == idx_col:
-                        index_col_names[idx_col] = c["name"]
+            # An explicit empty index_columns list makes the fields data
+            # columns. Keep them as data if the selected files disagree.
+            if index_col is None:
+                index_col = meta["index_columns"]
+                index_col_names = {
+                    idx_col: c["name"]
+                    for idx_col in index_col
+                    for c in meta["columns"]
+                    if c["field_name"] == idx_col
+                }
+            elif index_col != meta["index_columns"]:
+                index_col = []
 
     if meta is not None:
         # Book keep each column metadata as the order
@@ -2901,11 +2922,11 @@ def _process_metadata(
                 df._data[col] = df._data[col].astype(np.dtype("object"))
 
     # An available index field takes precedence over another file's range.
-    has_index = index_col is not None and set(index_col).issubset(names)
+    has_index = bool(index_col and set(index_col).issubset(names))
     if (
-        skipped_first_index
+        first_index
         and use_pandas_metadata
-        and not has_index
+        and first_index != index_col
         and columns is not None
     ):
         # libcudf prepends the first file's index fields to the projection.
@@ -2916,6 +2937,8 @@ def _process_metadata(
             col if col in available else col.partition(".")[0]
             for col in map(key, columns)
         )
+        if has_index and index_col is not None:
+            requested.update(dict.fromkeys(map(key, index_col)))
         names = [available[col] for col in requested if col in available]
         df = df[names] if names else DataFrame()
 

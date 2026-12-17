@@ -260,3 +260,16 @@ def test_index_only_parquet_bytes():
     assert isinstance(data, bytes)
     table = pq.read_table(pa.BufferReader(data))
     assert table.column("row").to_pylist() == [4, 5]
+
+
+def test_index_only_parquet_spark_name():
+    from io import BytesIO
+
+    from cudf.pandas.module_accelerator import disable_module_accelerator
+
+    frame = pd.DataFrame(index=pd.Index([4, 5], name="row id"))
+    data = frame.to_parquet(None, engine="pyarrow", flavor="spark")
+    with disable_module_accelerator():
+        result = pd._fsproxy_slow.read_parquet(BytesIO(data), engine="pyarrow")
+    assert result.index.name == "row id"
+    assert result.index.tolist() == [4, 5]

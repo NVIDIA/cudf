@@ -298,6 +298,9 @@ partition_cols : list, optional, default None
     Buffers and existing files use single-file writes. When replacing
     local files, coordinate writes and permission changes externally.
     The final permission check and atomic rename are separate operations.
+    For index-only writes, ``metadata_collector`` is unavailable during
+    fsspec transactions. Single-file writes append metadata after publishing
+    the file. A collector error leaves the written file in place.
     Dataset options such as ``basename_template`` require a directory path.
     At least one physical index field must remain outside the partition keys.
 partition_file_name : str, optional, default None

@@ -1731,14 +1731,23 @@ def _existing_parquet_index_fields(
     )
     names = metadata["index_columns"]
     sizes = _parquet_partition_sizes(df, names, partitioning)
+    template = options.get("basename_template")
     if (
-        partitioning
-        and not df._num_columns
-        and options.get("max_open_files") == 0
+        not df._num_columns
+        and isinstance(template, str)
+        and template.startswith((".", "_"))
+        and any(not prefix for _, prefix in sizes)
     ):
-        # Arrow 26 can crash on an unlimited (zero) file limit. One open
-        # writer per partition avoids eviction without passing zero.
-        options["max_open_files"] = len(sizes)
+        raise _UnsafeWriteError(
+            "basename_template would create a hidden Parquet fragment"
+        )
+    # Rolled-over files can occupy slots until Arrow finishes closing
+    # them. Budget for every file needed without eviction. Passing an
+    # unlimited (zero) limit can crash Arrow 26.
+    rows_per_file = options.get("max_rows_per_file") or len(df)
+    required_files = sum(math.ceil(n / rows_per_file) for n in sizes.values())
+    if not df._num_columns and options.get("max_open_files") == 0:
+        options["max_open_files"] = required_files
     replaced = {directory for directory, _ in sizes} if delete else set()
     if (
         path is None
@@ -1746,13 +1755,11 @@ def _existing_parquet_index_fields(
         or options.get("existing_data_behavior") == "error"
     ):
         return None
-    template = options.get("basename_template")
     if template:
         before, _, after = template.partition("{i}")
         numbered = re.compile(
             rf"{re.escape(before)}(0|[1-9][0-9]*){re.escape(after)}\Z"
         )
-        rows_per_file = options.get("max_rows_per_file") or len(df)
         open_files = options.get("max_open_files")
         if open_files is None:
             open_files = 1024  # pyarrow.dataset.write_dataset default
@@ -1776,7 +1783,11 @@ def _existing_parquet_index_fields(
             if number * rows_per_file < rows:
                 # Even without eviction Arrow must replace this fragment.
                 continue
-            if 0 < open_files < len(sizes) and number < rows:
+            if (
+                len(sizes) > 1
+                and 0 < open_files < required_files
+                and number < rows
+            ):
                 # Reopening an evicted partition advances the file number
                 # even when the previous file did not reach its row limit.
                 raise _UnsafeWriteError(
@@ -1809,7 +1820,7 @@ def _existing_parquet_index_fields(
     return existing
 
 
-def _index_only_parquet_table(df, index, partition_fields):
+def _index_only_parquet_table(df, index, partition_fields, flavor):
     if len(df) and index is False:
         raise _UnsafeWriteError(
             "Cannot preserve rows without a physical field"
@@ -1835,6 +1846,13 @@ def _index_only_parquet_table(df, index, partition_fields):
                     # Arrow drops generated-looking names that match the field.
                     re.fullmatch(r"__index_level_\d+__", name)
                     or json.dumps(name, ensure_ascii=False)[1:-1] != name
+                    # Arrow's Spark flavor sanitizes field names without
+                    # updating the corresponding pandas index descriptor.
+                    or (
+                        flavor
+                        and "spark" in flavor
+                        and re.search(r"[ ,;{}()\n\t=]", name)
+                    )
                 )
             )
         ):
@@ -1887,7 +1905,9 @@ def _parquet_index_table(
     table = (
         df.to_arrow(preserve_index=index)
         if df._num_columns
-        else _index_only_parquet_table(df, index, fields)
+        else _index_only_parquet_table(
+            df, index, fields, options.get("flavor")
+        )
     )
     metadata = table.schema.pandas_metadata
     names = metadata["index_columns"]
@@ -2063,6 +2083,33 @@ def _write_empty_parquet_fragment(table, path, filesystem, *args, **kwargs):
         if staged is not None:
             with suppress(OSError):
                 filesystem.delete_file(staged)
+
+
+def _parquet_file_backend(filesystem, path):
+    """Resolve Arrow wrappers to honor fsspec transactions and stage local files."""
+    from pyarrow import fs
+
+    while isinstance(filesystem, fs.SubTreeFileSystem):
+        if isinstance(path, str):
+            path = posixpath.join(
+                filesystem.base_path, filesystem.normalize_path(path)
+            )
+        filesystem = filesystem.base_fs
+    if isinstance(filesystem, fs.PyFileSystem) and isinstance(
+        filesystem.handler, fs.FSSpecHandler
+    ):
+        filesystem = filesystem.handler.fs
+        if isinstance(path, str):
+            path = filesystem._strip_protocol(path)
+    return filesystem, path
+
+
+def _open_parquet_output(filesystem, path):
+    from pyarrow import fs
+
+    if isinstance(filesystem, fs.FileSystem):
+        return filesystem.open_output_stream(path, compression=None)
+    return filesystem.open(path, "wb")
 
 
 def _publish_local_parquet(staged, path):
@@ -2334,25 +2381,27 @@ def to_parquet(
                         (schema.metadata or {}) | pa_table.schema.metadata
                     )
                 )
+            backend, target = _parquet_file_backend(filesystem, path)
+            in_transaction = getattr(backend, "_intrans", False)
+            collector = kwargs.get("metadata_collector")
+            if index_only and in_transaction and collector is not None:
+                raise _UnsafeWriteError(
+                    "metadata_collector cannot track fsspec transaction commits"
+                )
             if single_file:
-                # Resolve nested Arrow wrappers for native local staging.
-                # Keep caller-owned fsspec backends and their transactions.
-                while isinstance(path, str) and isinstance(
-                    filesystem, fs.SubTreeFileSystem
-                ):
-                    path = posixpath.join(
-                        filesystem.base_path, filesystem.normalize_path(path)
-                    )
-                    filesystem = filesystem.base_fs
+                filesystem, path = backend, target
                 kwargs["compression"] = compression
                 return_bytes = path is None
                 if return_bytes:
                     path = io.BytesIO()
                 try:
-                    collector = kwargs.get("metadata_collector")
                     if collector is not None:
                         # Validate the collector before publishing the file.
                         append_metadata = collector.append
+                        if not callable(append_metadata):
+                            raise TypeError(
+                                "metadata_collector.append must be callable"
+                            )
                         kwargs["metadata_collector"] = []
                     if new_dataset:
                         # Arrow's dataset writer skips empty tables. Seed a
@@ -2376,47 +2425,53 @@ def to_parquet(
                         else:
                             filesystem.makedirs(path, exist_ok=True)
                         path = posixpath.join(path, basename)
-                        if isinstance(
-                            filesystem, fs.PyFileSystem
-                        ) and isinstance(filesystem.handler, fs.FSSpecHandler):
-                            # Honor a transaction on the wrapped filesystem.
-                            filesystem = filesystem.handler.fs
-                    if new_dataset and not getattr(
-                        filesystem, "_intrans", False
-                    ):
+                    if new_dataset and not in_transaction:
                         _write_empty_parquet_fragment(
                             pa_table, path, filesystem, *args, **kwargs
                         )
-                    elif file and isinstance(filesystem, fs.LocalFileSystem):
+                    elif (
+                        file
+                        and not in_transaction
+                        and (
+                            isinstance(filesystem, fs.LocalFileSystem)
+                            or ioutils._is_local_filesystem(filesystem)
+                        )
+                    ):
                         # Stage beside the actual target, preserving symlinks.
                         path = os.path.realpath(path, strict=True)
                         with tempfile.TemporaryDirectory(
                             dir=os.path.dirname(path) or "."
                         ) as folder:
                             staged = os.path.join(folder, "part.parquet")
-                            pq.write_table(pa_table, staged, *args, **kwargs)
+                            with _open_parquet_output(
+                                filesystem, staged
+                            ) as output:
+                                pq.write_table(
+                                    pa_table, output, *args, **kwargs
+                                )
                             _publish_local_parquet(staged, path)
                     elif file or new_dataset:
                         # A caller-supplied filesystem owns its transaction,
                         # even when it ultimately writes to a local path.
                         sink = pa.BufferOutputStream()
                         pq.write_table(pa_table, sink, *args, **kwargs)
-                        with (
-                            filesystem.open_output_stream(
-                                path, compression=None
-                            )
-                            if isinstance(filesystem, fs.FileSystem)
-                            else filesystem.open(path, "wb")
-                        ) as output:
+                        with _open_parquet_output(filesystem, path) as output:
                             output.write(sink.getvalue())
                     else:
                         kwargs["filesystem"] = filesystem
                         pq.write_table(pa_table, path, *args, **kwargs)
                     if collector is not None:
                         for metadata in kwargs["metadata_collector"]:
-                            if new_dataset:
-                                metadata.set_file_path(basename)
-                            append_metadata(metadata)
+                            try:
+                                if new_dataset:
+                                    metadata.set_file_path(basename)
+                                append_metadata(metadata)
+                            except Exception as err:
+                                err.add_note(
+                                    "The Parquet file was written successfully. "
+                                    "Metadata collection failed."
+                                )
+                                raise
                 except Exception as err:
                     # A pandas retry opens the destination before validating
                     # writer options and can truncate a previously valid file.

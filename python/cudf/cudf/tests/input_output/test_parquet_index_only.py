@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 from io import BytesIO
+from types import SimpleNamespace
 
 import pandas as pd
 import pyarrow as pa
@@ -119,6 +120,7 @@ def test_pyarrow_empty_columns_shared_schema_writes_file(tmp_path):
         ({"root_path": "unused"}, ValueError),
         ({"invalid_writer_option": 7}, TypeError),
         ({"metadata_collector": ()}, AttributeError),
+        ({"metadata_collector": SimpleNamespace(append=None)}, TypeError),
         ({"index": False}, ValueError),
         ({"compression": "not_a_codec"}, pa.ArrowException),
     ],
@@ -780,24 +782,32 @@ def test_index_only_unicode_schema_projection(tmp_path):
     assert cudf.read_parquet(tmp_path, columns=[]).index.name == "café"
 
 
-@pytest.mark.parametrize("subtree", [None, "uri", "nested"])
+@pytest.mark.parametrize(
+    "backend", [None, "uri", "nested", "fsspec", "wrapped"]
+)
 def test_index_only_failed_replace_keeps_original(
-    tmp_path, monkeypatch, subtree
+    tmp_path, monkeypatch, backend
 ):
     import pyarrow.fs as fs
 
     path = tmp_path / "existing.parquet"
     filesystem = None
     target = path
-    if subtree == "uri":
+    if backend == "uri":
         filesystem = tmp_path.as_uri()
         target = path.name
-    elif subtree == "nested":
+    elif backend == "nested":
         parent = fs.SubTreeFileSystem(
             str(tmp_path.parent), fs.LocalFileSystem()
         )
         filesystem = fs.SubTreeFileSystem(tmp_path.name, parent)
         target = "/" + path.name
+    elif backend in {"fsspec", "wrapped"}:
+        import fsspec
+
+        filesystem = fsspec.filesystem("file", skip_instance_cache=True)
+        if backend == "wrapped":
+            filesystem = fs.PyFileSystem(fs.FSSpecHandler(filesystem))
     path.write_bytes(b"original")
 
     def fail(src, dst):
@@ -1053,9 +1063,12 @@ def test_index_only_file_policy_change(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("flavor", ["hive", "filename"])
-@pytest.mark.parametrize("open_files", [0, 1, 2])
+@pytest.mark.parametrize(
+    "rollover,open_files",
+    [(False, 0), (False, 1), (False, 2), (True, 0), (True, 2), (True, 3)],
+)
 def test_index_only_reopened_partition_preserves_survivor(
-    tmp_path, flavor, open_files
+    tmp_path, flavor, rollover, open_files
 ):
     def frame(parts, rows):
         return cudf.DataFrame(
@@ -1078,13 +1091,17 @@ def test_index_only_reopened_partition_preserves_survivor(
     survivor = old.rename(old.with_name(old.name.replace("part-0", "part-1")))
     before = survivor.read_bytes()
 
-    # When only one file can stay open, the middle batch evicts part 7.
+    # A middle batch can evict part 7, even with two slots when part 8
+    # rolls over before Arrow finishes closing its first file.
     n = 32768
-    data = frame([7] * n + [8] * n + [7] * n, range(3 * n))
+    parts = [7] * n + [8] * (3 * n if rollover else n) + [7] * n
+    if rollover:
+        options.update(max_rows_per_file=2 * n, row_group_size=n)
+    data = frame(parts, range(len(parts)))
     options.update(
         max_open_files=open_files, basename_template="part-{i}.parquet"
     )
-    if open_files == 1:
+    if open_files == (2 if rollover else 1):
         with pytest.raises(ValueError, match="surviving fragment"):
             data.to_parquet(tmp_path, **options)
         assert list(tmp_path.rglob("*.parquet")) == [survivor]
@@ -1119,3 +1136,91 @@ def test_index_only_empty_dataset_competing_initializer(tmp_path, monkeypatch):
         )
     assert metadata == []
     assert list(tmp_path.iterdir()) == [other]
+
+
+@pytest.mark.parametrize(
+    "template", ["_part-{i}.parquet", ".part-{i}.parquet"]
+)
+def test_index_only_hidden_basename(tmp_path, template):
+    frame = cudf.DataFrame(index=cudf.Index([1, 2], name="row"))
+    options = dict(engine="pyarrow", basename_template=template)
+    with pytest.raises(ValueError, match="hidden"):
+        frame.to_parquet(tmp_path, **options)
+    assert not list(tmp_path.iterdir())
+
+    # The filename partition prefix makes the final basename visible.
+    frame.index = cudf.MultiIndex.from_arrays(
+        [[7, 7], [1, 2]], names=["part", "row"]
+    )
+    partitioning = ds.partitioning(
+        pa.schema([("part", pa.int64())]), flavor="filename"
+    )
+    frame.to_parquet(tmp_path, partitioning=partitioning, **options)
+    assert pq.read_table(tmp_path, partitioning=partitioning).num_rows == 2
+
+
+@pytest.mark.parametrize("target", ["buffer", "local", "memory"])
+def test_index_only_spark_name(tmp_path, target):
+    import fsspec
+
+    fs = None
+    path = tmp_path / "existing.parquet"
+    if target == "buffer":
+        path = BytesIO()
+    elif target == "local":
+        path.touch()
+    else:
+        fs = fsspec.filesystem("memory")
+        path = str(path)
+        fs.touch(path)
+    expected = pd.DataFrame(index=pd.Index([7, 8], name="row id"))
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(expected).to_parquet(
+            path, engine="pyarrow", flavor="spark", filesystem=fs
+        )
+    table = pq.read_table(path, filesystem=fs)
+    assert table.column_names == table.schema.pandas_metadata["index_columns"]
+    pd.testing.assert_frame_equal(table.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("existing", [True, False])
+def test_index_only_transaction_rejects_collector(tmp_path, wrapped, existing):
+    import fsspec
+    import pyarrow.fs as pafs
+
+    fs = fsspec.filesystem("file", skip_instance_cache=True)
+    destination = pafs.PyFileSystem(pafs.FSSpecHandler(fs)) if wrapped else fs
+    path = tmp_path / "output"
+    if existing:
+        path.write_bytes(b"original")
+    frame = cudf.DataFrame(index=cudf.RangeIndex(2 if existing else 0))
+    metadata = []
+    with fs.transaction:
+        with pytest.raises(ValueError, match="metadata_collector"):
+            frame.to_parquet(
+                path,
+                engine="pyarrow",
+                filesystem=destination,
+                metadata_collector=metadata,
+            )
+    assert not metadata
+    if existing:
+        assert path.read_bytes() == b"original"
+    else:
+        assert not path.exists()
+
+
+def test_index_only_failed_metadata_append(tmp_path):
+    class Collector:
+        def append(self, item):
+            raise RuntimeError("append failed")
+
+    path = tmp_path / "existing.parquet"
+    path.write_bytes(b"original")
+    frame = cudf.DataFrame(index=cudf.RangeIndex(2))
+    with pytest.raises(RuntimeError, match="Parquet file was written"):
+        frame.to_parquet(
+            path, engine="pyarrow", metadata_collector=Collector()
+        )
+    assert pq.read_table(path).num_rows == 2

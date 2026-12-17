@@ -42,18 +42,11 @@ def record_reservation_events(
     A list that is filled with the recorded reservation events on exit.
     """
     events: list[ReservationEvent] = []
-    if hasattr(br, "start_memory_event_recording"):
-        br.start_memory_event_recording()
-        try:
-            yield events
-        finally:
-            events.extend(br.stop_memory_event_recording().reservation_events)
-    else:
-        br.start_reservation_event_recording()
-        try:
-            yield events
-        finally:
-            events.extend(br.stop_reservation_event_recording().events)
+    br.start_memory_event_recording()
+    try:
+        yield events
+    finally:
+        events.extend(br.stop_memory_event_recording().reservation_events)
 
 
 def assert_eq(

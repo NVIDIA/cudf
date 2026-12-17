@@ -56,14 +56,12 @@ std::unique_ptr<column> decode(dictionary_column_view const& source,
   // rows cannot gather arbitrarily large garbage strings/lists.
   std::unique_ptr<table> table_result;
   if (!source.has_nulls() || is_fixed_width(source.keys().type())) {
-    auto const policy =
-      source.has_nulls() ? out_of_bounds_policy::NULLIFY : out_of_bounds_policy::DONT_CHECK;
     // gather rejects maps with nulls, so drop the mask (reapplied to the output below)
     auto const gather_map =
       column_view(indices.type(), indices.size(), indices.head(), nullptr, 0, indices.offset());
     table_result = cudf::detail::gather(table_view{{source.keys()}},
                                         gather_map,
-                                        policy,
+                                        cudf::out_of_bounds_policy::NULLIFY,
                                         cudf::negative_index_policy::NOT_ALLOWED,
                                         stream,
                                         mr);

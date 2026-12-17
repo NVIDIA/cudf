@@ -1407,7 +1407,7 @@ _resampler_getitem = _FunctionProxy(
 def _DataFrameResampler_getitem(self, key):
     if (
         PANDAS_GE_31
-        and isinstance(key, tuple)
+        and isinstance(key, (tuple, list))
         and cudf.get_option("mode.pandas_compatible")
     ):
         # Like pandas, select the components even if the tuple is a label.
@@ -1416,6 +1416,7 @@ def _DataFrameResampler_getitem(self, key):
         if (
             isinstance(source, cudf.core.resample.DataFrameResampler)
             and not self._fsproxy_parents_changed()
+            and (isinstance(key, tuple) or source.obj._data.multiindex)
         ):
             # Validate the components even for a partial MultiIndex key
             # before a backend retry can log the labels and exception.

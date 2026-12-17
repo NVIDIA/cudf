@@ -1091,6 +1091,16 @@ class GroupBy(Serializable, Reducible, Scannable):
             col_aggregations = []
             for agg in aggs:
                 str_agg = str(agg)
+                # Check shortened masks before rejecting categorical columns.
+                if self.grouping._masked_sizes is not None and str_agg in {
+                    "first",
+                    "last",
+                }:
+                    self.grouping._validate_masked_first_last(
+                        col.dtype,
+                        str_agg,
+                        skipna=getattr(agg, "_skipna", True),
+                    )
                 if _is_unsupported_agg_for_type(col.dtype, str_agg):
                     raise TypeError(
                         f"{col.dtype} type does not support {agg} operations"

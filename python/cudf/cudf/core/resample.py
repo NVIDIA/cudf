@@ -249,6 +249,18 @@ class _ResampleGrouping(_Grouping):
         )
         return selected, result
 
+    def _validate_masked_first_last(self, dtype, op, *, skipna):
+        # Only pandas' Arrow and string kernels accept compacted values.
+        if not isinstance(dtype, (pd.ArrowDtype, pd.StringDtype)):
+            raise AssertionError("len(index) != len(labels)")
+        # Without null skipping pandas takes the original bin endpoints.
+        if (
+            not skipna
+            and self._last_bin_counts is not None
+            and (op == "last" or self._last_bin_counts[0] <= 0)
+        ):
+            raise IndexError("Bin endpoint beyond the selected rows")
+
     def _validate_masked_reductions(self, columns, aggregations):
         if self._last_bin_counts is None:
             return

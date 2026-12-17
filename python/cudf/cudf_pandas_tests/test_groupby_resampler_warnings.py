@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import warnings
+from contextlib import nullcontext
 
 import numpy as np
 import pandas as xpd
@@ -236,7 +237,12 @@ def test_resampler_boolean_row_subset_keeps_bins(box, mask, op, monkeypatch):
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
-def test_resampler_tuple_prefix_validated_before_dispatch(monkeypatch):
+@pytest.mark.parametrize("key", [("a", "b"), ["a"]])
+@pytest.mark.parametrize("strict", [False, True])
+def test_resampler_prefix_validated_before_dispatch(monkeypatch, key, strict):
+    from cudf.pandas import _logger
+
+    logged = []
     columns = pd.MultiIndex.from_tuples([("a", "b", "x"), ("a", "b", "y")])
     dates = pd.date_range("2024-01-01", periods=2).to_numpy()
     errors = []
@@ -247,13 +253,20 @@ def test_resampler_tuple_prefix_validated_before_dispatch(monkeypatch):
         grouped = source.resample("2D")
         with (
             monkeypatch.context() as context,
-            pytest.warns(pd.errors.Pandas4Warning, match="tuple"),
+            pytest.warns(pd.errors.Pandas4Warning, match="tuple")
+            if isinstance(key, tuple)
+            else nullcontext(),
             pytest.raises(TypeError) as error,
         ):
-            context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-            grouped[("a", "b")]
+            context.setattr(
+                _logger, "log_fallback", lambda *args: logged.append(args)
+            )
+            context.setenv("LOG_FAST_FALLBACK", "1")
+            context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", str(int(strict)))
+            grouped[key]
         errors.append(str(error.value))
     assert errors[0] == errors[1]
+    assert not logged
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
@@ -270,4 +283,22 @@ def test_masked_resampler_null_scan(monkeypatch, op):
     with monkeypatch.context() as context:
         context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
         result = scan(xpd)
+    assert_eq(expected, result._fsproxy_slow)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize("op", ["first", "last"])
+@pytest.mark.parametrize(
+    "dtype", ["int64[pyarrow]", "string[python]", "string[pyarrow]"]
+)
+def test_masked_resampler_first_last_extensions(monkeypatch, op, dtype):
+    index = pd.date_range("2026-01-01", periods=3, freq="h").to_numpy()
+
+    data = {True: [1, 2, 3], False: [4, 5, 6]}
+    frame = pd.DataFrame(data, dtype=dtype, index=index)
+    expected = getattr(frame.iloc[:2].resample("D"), op)()
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        source = xpd.DataFrame(data, dtype=dtype, index=index)
+        result = getattr(source.resample("D")[[True, True, False]], op)()
     assert_eq(expected, result._fsproxy_slow)

@@ -783,6 +783,13 @@ def test_resampler_short_mask_missing_values(op, retained):
     [
         ("int64", "var", ValueError),
         ("float64", "std", ValueError),
+        ("float64", "first", AssertionError),
+        ("float64", "last", AssertionError),
+        ("int32", "last", AssertionError),
+        ("Int64", "first", AssertionError),
+        ("category", "last", AssertionError),
+        ("datetime64[us]", "first", AssertionError),
+        ("timedelta64[us]", "last", AssertionError),
         ("Int64", "sum", ValueError),
         ("int64[pyarrow]", "prod", ValueError),
         ("datetime64[us]", "var", TypeError),
@@ -809,6 +816,22 @@ def test_masked_resample_length_check(dtype, op, error):
             )
             with pytest.raises(error, match=message):
                 getattr(selected, op)()
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize("op, rule", [("first", "2h"), ("last", "D")])
+@pytest.mark.parametrize("dtype", ["int64[pyarrow]", "string[python]"])
+def test_masked_resample_first_last_missing_endpoint(dtype, op, rule):
+    frame = pd.DataFrame(
+        {True: [1, 2, 3], False: [4, 5, 6]},
+        dtype=dtype,
+        index=pd.date_range("2026-01-01", periods=3, freq="h").to_numpy(),
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        for obj in (frame, cudf.from_pandas(frame)):
+            selected = obj.resample(rule)[[True, True, False]]
+            with pytest.raises(IndexError):
+                getattr(selected, op)(skipna=False)
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")

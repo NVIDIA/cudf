@@ -199,7 +199,7 @@ class WorkerResources:
                 if target_rank != rank
             },
             spill_channel_ids={
-                (source, target): uuid.uuid5(namespace, f"spill:{source}->{target}")
+                (source, target): uuid.uuid5(namespace, f"spill:{source}→{target}")
                 for i, source in enumerate(spill_tiers)
                 for j, target in enumerate(spill_tiers)
                 if i < j or (source != "device" and target == "device")

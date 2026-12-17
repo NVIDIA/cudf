@@ -619,6 +619,35 @@ def test_parquet_partitioned_range_index(tmp_path, index, inferred):
         assert "k" not in part.column_names
 
 
+@pytest.mark.parametrize("index", [None, False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_parquet_partitioned_signed_keys(tmp_path, index, reverse):
+    batches = [
+        pd.DataFrame(
+            {"k": np.array(keys, dtype="int32"), "p": [0, 1, 1], "x": values}
+        )
+        for keys, values in [
+            ([100, 102, 104], [1, 2, 3]),
+            ([201, 202, 204], [4, 5, 6]),
+        ]
+    ]
+    if reverse:
+        batches.reverse()
+    for batch in batches:
+        table = cudf.from_pandas(batch).set_index("k")
+        table.to_parquet(str(tmp_path), partition_cols=["p"], index=index)
+    first, second = (tmp_path / "p=1").glob("*.parquet")
+    assert pq.read_schema(first) == pq.read_schema(second)
+    result = cudf.read_parquet(str(tmp_path))[["x"]].sort_values("x")
+    expected = pd.concat(batches).sort_values("x")
+    if index is False:
+        result = result.reset_index(drop=True)
+        expected = expected.reset_index(drop=True)
+    else:
+        expected = expected.set_index("k")
+    assert_eq(expected[["x"]], result)
+
+
 @pytest.mark.parametrize("operation", ["direct", "concat", "extend"])
 def test_parquet_inferred_range_filters(tmp_path, operation):
     keys = np.array([100, 102, 104], dtype="int32")
@@ -4722,17 +4751,21 @@ def test_parquet_writer_schema_nullability(data, force_nullable_schema):
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("columns", [None, ["x"], ["x", "k"], []])
-def test_parquet_filter_on_stored_index(tmp_path, reverse, columns):
+@pytest.mark.parametrize("name", ["k", None])
+def test_parquet_filter_on_stored_index(tmp_path, reverse, columns, name):
     paths = [tmp_path / "physical.parquet", tmp_path / "plain.parquet"]
-    indexed = pd.DataFrame({"x": [1, 2], "k": [3, 4]}).set_index("k")
+    indexed = pd.DataFrame({"x": [1, 2]}, index=pd.Index([3, 4], name=name))
     indexed.to_parquet(paths[0], index=True)
-    pd.DataFrame({"x": [5, 6], "k": [7, 8]}).to_parquet(paths[1], index=False)
+    key = name or "__index_level_0__"
+    if columns == ["x", "k"]:
+        columns = ["x", key]
+    pd.DataFrame({"x": [5, 6], key: [7, 8]}).to_parquet(paths[1], index=False)
     if reverse:
         paths.reverse()
     # The unindexed file is pruned, but one row in the indexed file
     # must still be filtered out.
     result = cudf.read_parquet(
-        paths, columns=columns, filters=[("k", "==", 3)]
+        paths, columns=columns, filters=[(key, "==", 3)]
     )
     assert_eq(indexed.iloc[:1].index, result.index)
     if columns == []:

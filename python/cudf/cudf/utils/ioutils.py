@@ -275,10 +275,12 @@ index : bool, default None
     If ``True``, include the dataframe's index(es) in the file output.
     If ``False``, they will not be written to the file.
     With ``None``, the cuDF writer stores an explicit ``RangeIndex`` as
-    metadata and other indexes as columns for a single file. A
-    ``RangeIndex`` inferred from evenly spaced signed integer keys is
-    written as a column, even with ``partition_cols``. For other indexes,
-    specify ``index=True`` to preserve labels across partitions.
+    metadata and other indexes as columns for a single file. Signed integer
+    keys, including those inferred as a ``RangeIndex``, are written as a
+    column even with ``partition_cols``. For explicit ranges and other
+    indexes, specify ``index=True`` to preserve labels across partitions.
+    When adding files to an older dataset that omitted the index, use
+    ``index=False`` to match its schema.
 partition_cols : list, optional, default None
     Column names by which to partition the dataset
     Columns are partitioned in the order they are given.

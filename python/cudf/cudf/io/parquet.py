@@ -1147,7 +1147,11 @@ def read_parquet(
             | set(columns)
         )
 
-    # Convert parquet data to a cudf.DataFrame
+    # Keep physical fields until row filtering is complete. A stored
+    # index can have a different logical name, or no name at all.
+    deferred_indexes: list[set[str]] | None = (
+        [] if ast_filter is None and filters else None
+    )
     df = _parquet_to_frame(
         filepaths_or_buffers,
         engine,
@@ -1164,6 +1168,7 @@ def read_parquet(
         ignore_missing_columns=ignore_missing_columns,
         case_sensitive_names=case_sensitive_names,
         filters=ast_filter,
+        deferred_indexes=deferred_indexes,
         filtered_row_groups=filters is not None and row_groups is not None,
         **kwargs,
     )
@@ -1185,6 +1190,11 @@ def read_parquet(
                 for conjunction in filters
             ]
         df = _apply_post_filters(df, filters)
+        if deferred_indexes:
+            # Across Hive partitions, retain fields used as data anywhere.
+            fields_to_drop = set.intersection(*deferred_indexes)
+            if fields_to_drop:
+                df = df.drop(columns=list(fields_to_drop))
 
     if projected_columns is not None:
         # The index is already included. Project only the data fields.
@@ -1426,6 +1436,7 @@ def _read_parquet(
     ignore_missing_columns: bool = True,
     case_sensitive_names: bool = True,
     filters: plc_expr.Expression | None = None,
+    deferred_indexes: list[set[str]] | None = None,
     filtered_row_groups: bool = False,
     *args,
     **kwargs,
@@ -1523,6 +1534,7 @@ def _read_parquet(
                 use_pandas_metadata,
                 columns=columns,
                 case_sensitive_names=case_sensitive_names,
+                deferred_indexes=deferred_indexes,
                 filtered_row_groups=filtered_row_groups,
                 nrows=nrows,
                 skip_rows=skip_rows,
@@ -1574,6 +1586,7 @@ def _read_parquet(
                 use_pandas_metadata,
                 columns=columns,
                 case_sensitive_names=case_sensitive_names,
+                deferred_indexes=deferred_indexes,
                 filtered_row_groups=filtered_row_groups,
                 nrows=nrows,
                 skip_rows=skip_rows,
@@ -1662,7 +1675,6 @@ def to_parquet(
     idx = df.index
     if index is not False and isinstance(idx, RangeIndex) and idx._is_inferred:
         df = DataFrame._from_data(df._data, index=idx._as_int_index())
-        index = True
 
     if engine == "cudf":
         if kwargs:
@@ -1685,6 +1697,14 @@ def to_parquet(
                     )
 
         if partition_cols:
+            # Grouping drops the index unless explicitly preserved. Keep the
+            # same schema for evenly and unevenly spaced signed keys.
+            if (
+                index is None
+                and not isinstance(df.index, RangeIndex)
+                and df.index.dtype.kind == "i"
+            ):
+                index = True
             if metadata_file_path is not None:
                 warnings.warn(
                     "metadata_file_path will be ignored/overwritten when "
@@ -2815,6 +2835,7 @@ def _process_metadata(
     use_pandas_metadata: bool,
     *,
     columns: Sequence[str] | None,
+    deferred_indexes: list[set[str]] | None,
     case_sensitive_names: bool,
     filtered_row_groups: bool = False,
     nrows: int = -1,
@@ -2881,6 +2902,10 @@ def _process_metadata(
 
     # An available index field takes precedence over another file's range.
     has_physical_index = bool(index_col and set(index_col).issubset(names))
+    if deferred_indexes is not None:
+        deferred_indexes.append(
+            set(index_col or ()) if has_physical_index else set()
+        )
     if (
         first_index
         and use_pandas_metadata
@@ -3024,7 +3049,8 @@ def _process_metadata(
                 idx = MultiIndex.from_frame(
                     index_data, names=list(actual_index_names)
                 )
-            df = df.drop(columns=index_col)
+            if deferred_indexes is None:
+                df = df.drop(columns=index_col)
             df.index = idx
         else:
             if use_pandas_metadata:

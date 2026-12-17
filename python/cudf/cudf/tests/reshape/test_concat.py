@@ -665,7 +665,7 @@ def test_concat_empty_expanded_boolean_with_integers(
 def test_concat_empty_flat_index_with_expanded_boolean(
     expanded_boolean_series, reverse
 ):
-    values = expanded_boolean_series
+    values = expanded_boolean_series.copy()
     values.index = cudf.MultiIndex.from_tuples(
         [(10, 20), (10, 40)], names=["a", "b"]
     )

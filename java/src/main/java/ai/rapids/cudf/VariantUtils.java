@@ -423,6 +423,15 @@ public class VariantUtils {
    * prior status to {@link #castVariantValueWithStatus(ColumnView, DType, ColumnView)}. The status
    * columns, one byte per (path, row) pair, are allocated before extraction starts.
    *
+   * <p>Statuses equal those of {@link #getVariantFieldValueWithStatus(ColumnView, String)}
+   * with one known exception in libcudf
+   * (<a href="https://github.com/NVIDIA/cudf/issues/26172">cudf#26172</a>): when the batch shares
+   * a prefix made only of array-index steps, such as {@code $[0]}, a row holds an encoded Variant
+   * null at that prefix, and the row's metadata is malformed, a path whose next step below the
+   * null is a field name, such as {@code $[0].b}, reports
+   * {@link VariantOperationStatus#MALFORMED_VARIANT} where the single-path call reports
+   * {@link VariantOperationStatus#MISSING_PATH}. Values are not affected.
+   *
    * <p>This API mirrors an experimental libcudf API and is subject to change.
    *
    * @param variantStruct Variant materialization
@@ -486,6 +495,11 @@ public class VariantUtils {
    * <p>Values match {@link #extractVariantFields(ColumnView, String[], DType[])}, and each status
    * has the same meaning as in {@link #extractVariantFieldWithStatus(ColumnView, String, DType)}.
    * The status columns, one byte per (path, row) pair, are allocated before extraction starts.
+   *
+   * <p>Statuses equal those of {@link #extractVariantFieldWithStatus(ColumnView, String, DType)},
+   * with the known libcudf exception described on
+   * {@link #getVariantFieldValuesWithStatus(ColumnView, String[])}
+   * (<a href="https://github.com/NVIDIA/cudf/issues/26172">cudf#26172</a>).
    *
    * <p>This API mirrors an experimental libcudf API and is subject to change.
    *

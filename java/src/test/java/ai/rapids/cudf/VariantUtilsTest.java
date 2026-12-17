@@ -64,9 +64,14 @@ public class VariantUtilsTest extends CudfTestBase {
   }
 
   private static void assertStatusColumnsAreEqual(ColumnView expected, ColumnView actual) {
-    assertColumnsAreEqual(expected, actual);
+    assertStatusColumnsAreEqual(expected, actual, "status");
+  }
+
+  private static void assertStatusColumnsAreEqual(
+      ColumnView expected, ColumnView actual, String message) {
+    assertColumnsAreEqual(expected, actual, message);
     // Logical equality and null count alone do not exclude an allocated all-valid mask.
-    assertNull(actual.getValid());
+    assertNull(actual.getValid(), message);
   }
 
   private static final class ScopedExecutor implements AutoCloseable {
@@ -2301,8 +2306,11 @@ public class VariantUtilsTest extends CudfTestBase {
 
   /**
    * Check that the multi-path APIs agree with one single-path call per path. Both run the same
-   * libcudf code, so this only verifies the binding: result count, ordering, value/status
+   * libcudf kernel, so this only verifies the binding: result count, ordering, value/status
    * pairing, and per-element target types. Pass null targetTypes to check the raw APIs.
+   * The batch splits paths at shared prefixes, so statuses can still differ in the case
+   * documented on the batched with-status methods (cudf#26172); callers must not pass inputs that
+   * hit it (see multiFieldVariantNullPrefixKnownStatusDifference).
    */
   private static void assertMultiMatchesSingle(
       ColumnView variant, String[] paths, DType[] targetTypes) {
@@ -2967,6 +2975,130 @@ public class VariantUtilsTest extends CudfTestBase {
                  raw.get(i).getValue(), types[i], raw.get(i).getStatus())) {
           assertColumnsAreEqual(fused.get(i).getValue(), staged.getValue(), paths[i]);
           assertStatusColumnsAreEqual(fused.get(i).getStatus(), staged.getStatus());
+        }
+      }
+    }
+  }
+
+  @Test
+  void multiFieldPathsBelowVariantNullAreMissing() {
+    // With valid metadata, a batch that shares a prefix holding an encoded Variant null reports
+    // VARIANT_NULL at the null and MISSING_PATH for every path below it, as the single-path
+    // calls do. Covers an array-element prefix and an object-field prefix.
+    VariantEncoder encoder = new VariantEncoder("a", "b");
+    assertPathsBelowVariantNullAreMissing(encoder.metadata(),
+        VariantEncoder.array(VariantEncoder.nullValue()), "$[0]", "$[0].b", "$[0][0]");
+    assertPathsBelowVariantNullAreMissing(encoder.metadata(),
+        encoder.object(fields(field("a", VariantEncoder.nullValue()))),
+        "$.a", "$.a.b", "$.a[0]");
+  }
+
+  /** {@code paths[0]} ends at an encoded Variant null; the other paths continue below it. */
+  private static void assertPathsBelowVariantNullAreMissing(
+      List<Byte> metadata, List<Byte> value, String... paths) {
+    DType[] types = new DType[paths.length];
+    Arrays.fill(types, DType.INT32);
+    try (ColumnVector variant = ColumnVector.fromStructs(VARIANT_TYPE, variant(metadata, value));
+         CloseableArray<VariantOperationResult> raw =
+             CloseableArray.wrap(VariantUtils.getVariantFieldValuesWithStatus(variant, paths));
+         CloseableArray<VariantOperationResult> typed = CloseableArray.wrap(
+             VariantUtils.extractVariantFieldsWithStatus(variant, paths, types));
+         ColumnVector rawNull = ColumnVector.fromLists(BINARY_TYPE, VariantEncoder.nullValue());
+         ColumnVector rawMissing = ColumnVector.fromLists(BINARY_TYPE, (List<Byte>) null);
+         ColumnVector typedNull = ColumnVector.fromBoxedInts((Integer) null);
+         ColumnVector variantNull = statuses(VariantOperationStatus.VARIANT_NULL);
+         ColumnVector missing = statuses(VariantOperationStatus.MISSING_PATH)) {
+      for (int i = 0; i < paths.length; i++) {
+        String name = Arrays.toString(paths) + " " + paths[i];
+        ColumnVector expectedStatus = i == 0 ? variantNull : missing;
+        assertColumnsAreEqual(i == 0 ? rawNull : rawMissing, raw.get(i).getValue(), name);
+        assertStatusColumnsAreEqual(expectedStatus, raw.get(i).getStatus(), name);
+        assertColumnsAreEqual(typedNull, typed.get(i).getValue(), name);
+        assertStatusColumnsAreEqual(expectedStatus, typed.get(i).getStatus(), name);
+      }
+      assertSampledMultiMatchesSingle(variant, paths, null);
+      assertSampledMultiMatchesSingle(variant, paths, types);
+    }
+  }
+
+  /**
+   * Pins the known status difference documented on the batched with-status methods (cudf#26172)
+   * and its boundaries. When libcudf fixes it, the batch reports MISSING_PATH for "$[0].b" too:
+   * update this test, the Javadoc of getVariantFieldValuesWithStatus and
+   * extractVariantFieldsWithStatus, and the comment on assertMultiMatchesSingle.
+   */
+  @Test
+  void multiFieldVariantNullPrefixKnownStatusDifference() {
+    byte variantNull = statusId(VariantOperationStatus.VARIANT_NULL);
+    byte missing = statusId(VariantOperationStatus.MISSING_PATH);
+    byte malformed = statusId(VariantOperationStatus.MALFORMED_VARIANT);
+    // One-row columns whose metadata has an unsupported version, so any field-name step that
+    // reads it reports MALFORMED_VARIANT.
+    List<Byte> badMetadata = bytes(0x02, 0x00, 0x00);
+    List<Byte> objectWithNull =
+        new VariantEncoder("a").object(fields(field("a", VariantEncoder.nullValue())));
+    try (ColumnVector arrayOfNull = ColumnVector.fromStructs(VARIANT_TYPE,
+             variant(badMetadata, VariantEncoder.array(VariantEncoder.nullValue())));
+         ColumnVector objectOfNull = ColumnVector.fromStructs(VARIANT_TYPE,
+             variant(badMetadata, objectWithNull))) {
+      // A shared index-only prefix, requested or not: the batch reads the metadata below the
+      // null; the single-path call stops at it. Each pair is {batch status, single status}.
+      assertBatchAndSingleStatuses(arrayOfNull, new String[] {"$[0]", "$[0].b"},
+          new byte[] {variantNull, variantNull}, new byte[] {malformed, missing});
+      assertBatchAndSingleStatuses(arrayOfNull, new String[] {"$[0][0]", "$[0].b"},
+          new byte[] {missing, missing}, new byte[] {malformed, missing});
+      // No shared prefix: the batch matches.
+      assertBatchAndSingleStatuses(arrayOfNull, new String[] {"$[0].b"},
+          new byte[] {missing, missing});
+      // A field step in the prefix reads the metadata in both, so both are malformed.
+      assertBatchAndSingleStatuses(objectOfNull, new String[] {"$.a", "$.a.b"},
+          new byte[] {malformed, malformed}, new byte[] {malformed, malformed});
+    }
+  }
+
+  /**
+   * For a one-row column, checks that every batched variant returns the single-path values for
+   * each path, and that the raw and typed (INT32) statuses equal {@code expected[i]}, given as
+   * {batch status, single-path status}.
+   */
+  private static void assertBatchAndSingleStatuses(
+      ColumnView variant, String[] paths, byte[]... expected) {
+    assertEquals(paths.length, expected.length, "one expected pair per path");
+    DType[] types = new DType[paths.length];
+    Arrays.fill(types, DType.INT32);
+    try (CloseableArray<ColumnVector> rawValues =
+             CloseableArray.wrap(VariantUtils.getVariantFieldValues(variant, paths));
+         CloseableArray<ColumnVector> typedValues =
+             CloseableArray.wrap(VariantUtils.extractVariantFields(variant, paths, types));
+         CloseableArray<VariantOperationResult> raw =
+             CloseableArray.wrap(VariantUtils.getVariantFieldValuesWithStatus(variant, paths));
+         CloseableArray<VariantOperationResult> typed = CloseableArray.wrap(
+             VariantUtils.extractVariantFieldsWithStatus(variant, paths, types))) {
+      for (int i = 0; i < paths.length; i++) {
+        String name = Arrays.toString(paths) + " " + paths[i];
+        try (VariantOperationResult rawSingle =
+                 VariantUtils.getVariantFieldValueWithStatus(variant, paths[i]);
+             VariantOperationResult typedSingle =
+                 VariantUtils.extractVariantFieldWithStatus(variant, paths[i], DType.INT32);
+             HostColumnVector rawStatus = raw.get(i).getStatus().copyToHost();
+             HostColumnVector rawSingleStatus = rawSingle.getStatus().copyToHost();
+             HostColumnVector typedStatus = typed.get(i).getStatus().copyToHost();
+             HostColumnVector typedSingleStatus = typedSingle.getStatus().copyToHost()) {
+          assertColumnsAreEqual(rawSingle.getValue(), rawValues.get(i), name);
+          assertColumnsAreEqual(rawSingle.getValue(), raw.get(i).getValue(), name);
+          assertColumnsAreEqual(typedSingle.getValue(), typedValues.get(i), name);
+          assertColumnsAreEqual(typedSingle.getValue(), typed.get(i).getValue(), name);
+          assertArrayEquals(expected[i], new byte[] {rawStatus.getByte(0),
+              rawSingleStatus.getByte(0)}, "raw " + name);
+          assertArrayEquals(expected[i], new byte[] {typedStatus.getByte(0),
+              typedSingleStatus.getByte(0)}, "typed " + name);
+          // None of these paths succeeds, so every typed value is null, and so is every raw value
+          // except the encoded null itself.
+          assertEquals(1, typed.get(i).getValue().getNullCount(), "typed " + name);
+          boolean atNull = rawStatus.getByte(0) == statusId(VariantOperationStatus.VARIANT_NULL);
+          assertEquals(atNull ? 0 : 1, raw.get(i).getValue().getNullCount(), "raw " + name);
+          assertNull(raw.get(i).getStatus().getValid(), "raw " + name);
+          assertNull(typed.get(i).getStatus().getValid(), "typed " + name);
         }
       }
     }

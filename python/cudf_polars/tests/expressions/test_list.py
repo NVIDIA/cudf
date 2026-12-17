@@ -202,6 +202,22 @@ def test_as_list_rejects_duration_coercion(in_memory_engine: pl.GPUEngine) -> No
     )
 
 
+@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
+@pytest.mark.parametrize("timestamp_dtype", [pl.Date, pl.Datetime("ms")])
+def test_as_list_rejects_duration_timestamp_coercion(
+    in_memory_engine: pl.GPUEngine, timestamp_dtype: pl.DataType
+) -> None:
+    lf = pl.LazyFrame(
+        {
+            "a": pl.Series([0], dtype=pl.Int32).cast(timestamp_dtype),
+            "b": pl.Series([-1], dtype=pl.Duration("us")),
+        }
+    )
+    assert_ir_translation_raises(
+        lf.select(pl.list("a", "b")), in_memory_engine, NotImplementedError
+    )
+
+
 @pytest.mark.parametrize("inner", [pl.Int64, pl.String])
 def test_list_len(engine: pl.GPUEngine, inner: pl.DataType) -> None:
     lf = pl.LazyFrame(

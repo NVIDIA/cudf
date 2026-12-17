@@ -405,11 +405,16 @@ class UnaryFunction(Expr):
                     raise NotImplementedError(
                         "as_list does not support decimal scale increases"
                     )
-                if isinstance(source_polars_dtype, pl.Duration) and isinstance(
-                    target_polars_dtype, pl.Duration
+                if (
+                    plc.traits.is_duration(child.dtype.plc_type)
+                    and plc.traits.is_chrono(inner_dtype.plc_type)
+                ) or (
+                    plc.traits.is_chrono(child.dtype.plc_type)
+                    and plc.traits.is_duration(inner_dtype.plc_type)
                 ):
                     raise NotImplementedError(
-                        "as_list does not support duration coercion"
+                        "as_list does not support duration coercion from "
+                        f"{child.dtype.id().name} to {inner_dtype.id().name}"
                     )
                 if plc.traits.is_nested(child.dtype.plc_type) or plc.traits.is_nested(
                     inner_dtype.plc_type

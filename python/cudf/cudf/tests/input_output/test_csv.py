@@ -1736,6 +1736,11 @@ def test_csv_writer_invalid_options_preserve_destination(
 )
 @pytest.mark.parametrize("terminator", ["\n", "|"])
 def test_csv_timestamp_literal_null_replacement(na_rep, terminator):
+    if "\r" in na_rep:
+        stream = StringIO()
+        csv.writer(stream, lineterminator=terminator).writerow([na_rep])
+        if not stream.getvalue().startswith('"'):
+            pytest.skip("This Python csv.writer leaves bare CR unquoted")
     source = pd.DataFrame(
         {"when": pd.Series([pd.NaT], dtype="datetime64[s]"), "id": [7]}
     )
@@ -2002,6 +2007,7 @@ def test_csv_writer_timezone_categorical_replacement(as_index, na_rep, tz):
         ("zoned", "+", "\n", ""),
         ("category", " ", "\n", ""),
         ("missing", ",", "\n", "NA,NA"),
+        ("other", ",", "\n", "NA,NA"),
     ],
 )
 def test_csv_unquoted_datetime_fields_preserve_destination(
@@ -2021,6 +2027,9 @@ def test_csv_unquoted_datetime_fields_preserve_destination(
     elif placement == "category":
         times = pd.Categorical(times)
     pdf = pd.DataFrame({"t": times, "x": [1, 2, 3]})
+    if placement == "other":
+        pdf["t"] = times.fillna(pd.Timestamp("2025-01-03"))
+        pdf["x"] = pd.array([1, 2, None], dtype="Int64")
     if placement in ("index", "multiindex"):
         pdf = pdf.set_index(["t", "x"] if placement == "multiindex" else "t")
     options = dict(
@@ -3001,6 +3010,29 @@ def test_categorical_timestamp_fill_precision(
             assert str(actual.value) == str(error)
         else:
             assert gdf.to_csv(na_rep=na_rep) == expected
+
+
+@pytest.mark.parametrize(
+    "dtype, na_rep, quoting",
+    [
+        ("timestamp[ns][pyarrow]", "", csv.QUOTE_NONE),
+        ("datetime64[s]", "2500-01-01", csv.QUOTE_MINIMAL),
+    ],
+)
+def test_csv_single_categorical_timestamp_replacement(dtype, na_rep, quoting):
+    values = pd.array([pd.Timestamp("2025-01-01"), None], dtype=dtype)
+    source = pd.DataFrame({"t": pd.Categorical(values)})
+    options = dict(index=False, quoting=quoting, na_rep=na_rep)
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.from_pandas(source)
+        try:
+            expected = source.to_csv(**options)
+        except (csv.Error, TypeError) as error:
+            with pytest.raises(type(error)) as caught:
+                frame.to_csv(**options)
+            assert str(caught.value) == str(error)
+        else:
+            assert frame.to_csv(**options) == expected
 
 
 def test_csv_ignored_arrow_categorical_index():

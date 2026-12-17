@@ -515,21 +515,14 @@ def to_csv(
             )
             for col in output_columns
         )
-        if format_datetimes and len(output_columns) == 1 and na_rep == "":
-            # A record containing one empty field must include quote marks.
-            if quoting == csv.QUOTE_NONE:
-                if output_columns[0].null_count:
-                    raise csv.Error("single empty field record must be quoted")
-            else:
-                writer_na_rep = '""'
-        elif (
-            format_datetimes
-            and quoting == csv.QUOTE_MINIMAL
-            and na_rep
-            and not {sep, '"', "\r", "\n", *lineterminator}.isdisjoint(na_rep)
-        ):
+        if format_datetimes and quoting == csv.QUOTE_MINIMAL:
             # libcudf inserts null replacements after quoting string fields.
-            writer_na_rep = '"' + na_rep.replace('"', '""') + '"'
+            if len(output_columns) == 1 and na_rep == "":
+                writer_na_rep = '""'
+            elif not {sep, '"', "\r", "\n", *lineterminator}.isdisjoint(
+                na_rep
+            ):
+                writer_na_rep = '"' + na_rep.replace('"', '""') + '"'
         if chunksize is None and format_datetimes:
             # pandas formats each chunk separately, choosing fractional
             # precision from the timestamps in that chunk.
@@ -662,7 +655,7 @@ def _csv_categorical_values(col, *, na_rep, format_datetimes, is_level=False):
         replacement = pd.array([], dtype=dtype).take(
             [-1], allow_fill=True, fill_value=na_rep
         )[0]
-    except TypeError:
+    except (TypeError, pd.errors.OutOfBoundsDatetime):
         if not isinstance(dtype, np.dtype):
             raise
         # Literal text makes pandas format naive timestamps as scalars.
@@ -700,16 +693,16 @@ def _validate_unquoted_datetimes(
     # Ordinary CSV delimiters never need a second formatting pass.
     timestamp_chars = special.intersection("0123456789- :.+")
     columns = [*(table.index._columns if index else ()), *table._columns]
-    positions = [
-        i
-        for i, col in enumerate(columns)
-        if isinstance(col, (DatetimeColumn, CategoricalColumn))
-    ]
-    if special.intersection(na_rep) and any(
-        columns[i].null_count for i in positions
-    ):
+    if len(columns) == 1 and na_rep == "" and columns[0].null_count:
+        raise csv.Error("single empty field record must be quoted")
+    if special.intersection(na_rep) and any(col.null_count for col in columns):
         raise csv.Error("need to escape, but no escapechar set")
     if timestamp_chars:
+        positions = [
+            i
+            for i, col in enumerate(columns)
+            if isinstance(col, (DatetimeColumn, CategoricalColumn))
+        ]
         # Use the same chunk/level precision as the writer. A collision in
         # a later chunk must be detected before the destination is opened.
         for chunk in _csv_column_chunks(table, index, rows_per_chunk, True):

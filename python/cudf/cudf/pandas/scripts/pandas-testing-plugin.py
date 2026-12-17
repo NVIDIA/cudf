@@ -423,7 +423,6 @@ NODEIDS_THAT_FAIL = {
     "tests/arrays/arrow/test_ops.py::test_mul_numpy_nullable_with_pyarrow_float": "TODO: Fails starting with pandas version 3.1.1 (existing nullable NumPy versus Arrow float comparison returns pandas boolean instead of Arrow bool, also on unchanged main with pandas 3.0.6)"
     if PANDAS_GE_31
     else None,
-    "tests/arrays/arrow/test_ops.py::test_ops_with_nan_is_na[False]": "TODO: Fails starting with pandas version 3.1.1 (existing Arrow operation null-mask, dtype metadata, or validation limitation, also in 3.0.6)",
     "tests/arrays/arrow/test_ops.py::test_pow_missing_operand": "TODO: Fails starting with pandas version 3.1.1 (existing Arrow operation null-mask, dtype metadata, or validation limitation, also in 3.0.6)",
     "tests/arrays/arrow/test_string.py::test_arrow_string_addition_mixed_string_types": "TODO: Fails starting with pandas version 3.1.1 (existing Arrow operation null-mask, dtype metadata, or validation limitation, also in 3.0.6)",
     "tests/arrays/arrow/test_string.py::test_str_repeat_unsupported": "TODO: Fails starting with pandas version 3.1.1 (existing Arrow operation null-mask, dtype metadata, or validation limitation, also in 3.0.6)",
@@ -439,13 +438,9 @@ NODEIDS_THAT_FAIL = {
     "tests/arrays/floating/test_astype.py::test_astype_copy": "TODO: Add a reason for failure",
     "tests/arrays/floating/test_comparison.py::TestComparisonOps::test_ufunc_with_out[Float32Dtype]": "TODO: Add a reason for failure",
     "tests/arrays/floating/test_comparison.py::TestComparisonOps::test_ufunc_with_out[Float64Dtype]": "TODO: Add a reason for failure",
-    "tests/arrays/floating/test_construction.py::test_from_arrow_nan_vs_none[False]": "TODO: Fails starting with pandas version 3.1.1 (existing dtype promotion, object replacement, or nullable NaN representation limitation, also in 3.0.6)",
     "tests/arrays/floating/test_construction.py::test_to_array_none_is_nan[False-a2-b2]": "AssertionError: ExtensionArray NA mask are different",
     "tests/arrays/floating/test_construction.py::test_to_array_none_is_nan[False-a3-b3]": "AssertionError: ExtensionArray NA mask are different",
     "tests/arrays/floating/test_construction.py::test_to_array_none_is_nan[False-a4-b4]": "AssertionError: ExtensionArray NA mask are different",
-    "tests/arrays/floating/test_function.py::test_fillna_div_by_zero_int64[False]": "TODO: Fails starting with pandas version 3.1.1 (existing dtype promotion, object replacement, or nullable NaN representation limitation, also in 3.0.6)",
-    "tests/arrays/floating/test_function.py::test_isna_with_nan_value[False]": "TODO: Fails starting with pandas version 3.1.1 (existing dtype promotion, object replacement, or nullable NaN representation limitation, also in 3.0.6)",
-    "tests/arrays/floating/test_function.py::test_nunique_div_by_zero[False]": "TODO: Fails starting with pandas version 3.1.1 (existing dtype promotion, object replacement, or nullable NaN representation limitation, also in 3.0.6)",
     "tests/arrays/floating/test_repr.py::test_frame_repr[Float32Dtype]": "AssertionError: assert '            ...  0.100000001' == '      A\n0  <NA>\n1   0.1'",
     "tests/arrays/floating/test_to_numpy.py::test_to_numpy_copy": "TODO: Add a reason for failure",
     "tests/arrays/integer/test_arithmetic.py::test_values_multiplying_large_series_by_NA": "TODO: Add a reason for failure",
@@ -501,9 +496,7 @@ NODEIDS_THAT_FAIL = {
     "tests/arrays/sparse/test_constructors.py::TestConstructors::test_constructor_copy": "TODO: Add a reason for failure",
     "tests/arrays/string_/test_string_arrow.py::test_pickle_roundtrip[na_value0]": "https://github.com/NVIDIA/cudf/issues/18659#issuecomment-3710985854",
     "tests/arrays/string_/test_string_arrow.py::test_pickle_roundtrip[nan]": "https://github.com/NVIDIA/cudf/issues/18659#issuecomment-3710985854",
-    "tests/arrays/test_datetimelike.py::test_searchsorted_datetimelike_with_listlike_invalid_dtype[arg0-values1]": "TODO: Add a reason for failure"
-    if not PANDAS_GE_31
-    else None,
+    "tests/arrays/test_datetimelike.py::test_searchsorted_datetimelike_with_listlike_invalid_dtype[arg0-values1]": "TODO: Add a reason for failure",
     "tests/arrays/test_datetimes.py::TestDatetimeArray::test_astype_to_same": "TODO: Add a reason for failure",
     "tests/arrays/test_datetimes.py::TestDatetimeArray::test_date_range_lowercase_frequency_deprecated": "AssertionError: Index are different",
     "tests/base/test_conversion.py::test_array[index-arr3-_left]": "TODO: Add a reason for failure",
@@ -680,12 +673,8 @@ NODEIDS_THAT_FAIL = {
     "tests/copy_view/test_methods.py::test_align_with_series_copy_false": "TODO: Add a reason for failure",
     "tests/copy_view/test_methods.py::test_assign_drop_duplicates[assign]": "TODO: Add a reason for failure",
     "tests/copy_view/test_methods.py::test_assign_drop_duplicates[drop_duplicates]": "TODO: Add a reason for failure",
-    "tests/copy_view/test_methods.py::test_between_time[obj0]": None
-    if PANDAS_GE_31
-    else "TODO: Add a reason for failure",
-    "tests/copy_view/test_methods.py::test_between_time[obj1]": None
-    if PANDAS_GE_31
-    else "TODO: Add a reason for failure",
+    "tests/copy_view/test_methods.py::test_between_time[obj0]": "TODO: Add a reason for failure",
+    "tests/copy_view/test_methods.py::test_between_time[obj1]": "DataFrame.values creates independent host arrays for cuDF data, so pandas cannot observe shared memory.",
     "tests/copy_view/test_methods.py::test_chained_methods[reset_index]": "TODO: Add a reason for failure",
     "tests/copy_view/test_methods.py::test_chained_where_mask[mask]": "TODO: Add a reason for failure",
     "tests/copy_view/test_methods.py::test_chained_where_mask[where]": "TODO: Add a reason for failure",
@@ -851,9 +840,7 @@ NODEIDS_THAT_FAIL = {
     "tests/dtypes/test_dtypes.py::TestCategoricalDtypeParametrized::test_nan_invalid": "TODO: Add a reason for failure",
     "tests/dtypes/test_dtypes.py::TestCategoricalDtypeParametrized::test_non_unique_invalid": "TODO: Add a reason for failure",
     "tests/dtypes/test_inference.py::TestTypeInference::test_categorical": "AssertionError: assert 'string' == 'categorical'",
-    "tests/dtypes/test_inference.py::TestTypeInference::test_date": None
-    if PANDAS_GE_31
-    else "TODO: Add a reason for failure",
+    "tests/dtypes/test_inference.py::TestTypeInference::test_date": "TODO: Add a reason for failure",
     "tests/extension/decimal/test_decimal.py::TestDecimalArray::test_direct_arith_with_ndframe_returns_not_implemented[__eq__-Index]": "TODO: Add a reason for failure",
     "tests/extension/decimal/test_decimal.py::TestDecimalArray::test_direct_arith_with_ndframe_returns_not_implemented[__ge__-Index]": "TODO: Add a reason for failure",
     "tests/extension/decimal/test_decimal.py::TestDecimalArray::test_direct_arith_with_ndframe_returns_not_implemented[__gt__-Index]": "TODO: Add a reason for failure",
@@ -965,9 +952,7 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-uint8-True]": "Failed: DID NOT RAISE <class 'TypeError'>"
     if not PANDAS_GE_31
     else None,
-    "tests/extension/test_arrow.py::TestArrowArray::test_setitem_with_expansion_row[string]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different"
-    if not PANDAS_GE_31
-    else None,
+    "tests/extension/test_arrow.py::TestArrowArray::test_setitem_with_expansion_row[string]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different",
     "tests/extension/test_arrow.py::TestArrowArray::test_unstack[decimal128(7, 3)-frame-index1]": "AssertionError: DataFrame.iloc[:, 1] (column name='('A', 'B')') are different",
     "tests/extension/test_arrow.py::TestArrowArray::test_unstack[decimal128(7, 3)-frame-index2]": "AssertionError: DataFrame.iloc[:, 1] (column name='('A', 'B')') are different",
     "tests/extension/test_arrow.py::TestArrowArray::test_unstack[decimal128(7, 3)-frame-index3]": "AssertionError: DataFrame.iloc[:, 0] (column name='('A', 'A')') are different",
@@ -1073,7 +1058,6 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_interval.py::TestIntervalArray::test_EA_types[python]": "TODO: Add a reason for failure",
     "tests/extension/test_interval.py::TestIntervalArray::test_astype_own_type[False]": "TODO: Add a reason for failure",
     "tests/extension/test_interval.py::TestIntervalArray::test_in_numeric_groupby": "TODO: Add a reason for failure",
-    "tests/extension/test_interval.py::TestIntervalArray::test_is_monotonic_increasing": "TODO: Fails starting with pandas version 3.1.1 (existing repeated Interval monotonicity limitation, also in 3.0.6)",
     "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[cumprod-UInt16Dtype-False]": "TODO: Add a reason for failure",
     "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[cumprod-UInt16Dtype-True]": "TODO: Add a reason for failure",
     "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[cumprod-UInt32Dtype-False]": "TODO: Add a reason for failure",
@@ -1436,18 +1420,10 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_string.py::TestStringArray::test_compare_scalar[ne-string=string[python]-True]": "TODO: Fails starting with pandas version 3.1.1 (existing empty nullable-string comparison result dtype loss, also in 3.0.6)"
     if PANDAS_GE_31
     else None,
-    "tests/extension/test_string.py::TestStringArray::test_setitem_with_expansion_row[string=str[python]-False]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different"
-    if not PANDAS_GE_31
-    else None,
-    "tests/extension/test_string.py::TestStringArray::test_setitem_with_expansion_row[string=str[python]-True]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different"
-    if not PANDAS_GE_31
-    else None,
-    "tests/extension/test_string.py::TestStringArray::test_setitem_with_expansion_row[string=string[python]-False]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different"
-    if not PANDAS_GE_31
-    else None,
-    "tests/extension/test_string.py::TestStringArray::test_setitem_with_expansion_row[string=string[python]-True]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different"
-    if not PANDAS_GE_31
-    else None,
+    "tests/extension/test_string.py::TestStringArray::test_setitem_with_expansion_row[string=str[python]-False]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different",
+    "tests/extension/test_string.py::TestStringArray::test_setitem_with_expansion_row[string=str[python]-True]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different",
+    "tests/extension/test_string.py::TestStringArray::test_setitem_with_expansion_row[string=string[python]-False]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different",
+    "tests/extension/test_string.py::TestStringArray::test_setitem_with_expansion_row[string=string[python]-True]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different",
     "tests/extension/test_string.py::TestStringArray::test_unstack[string=str[pyarrow]-False-frame-index1]": "AssertionError: DataFrame.iloc[:, 1] (column name='('A', 'B')') are different",
     "tests/extension/test_string.py::TestStringArray::test_unstack[string=str[pyarrow]-False-frame-index2]": "AssertionError: DataFrame.iloc[:, 1] (column name='('A', 'B')') are different",
     "tests/extension/test_string.py::TestStringArray::test_unstack[string=str[pyarrow]-False-frame-index3]": "AssertionError: DataFrame.iloc[:, 0] (column name='('A', 'A')') are different",
@@ -1482,9 +1458,7 @@ NODEIDS_THAT_FAIL = {
     if not PANDAS_GE_31
     else None,
     "tests/frame/indexing/test_insert.py::TestDataFrameInsert::test_insert": "TODO: Add a reason for failure",
-    "tests/frame/indexing/test_insert.py::TestDataFrameInsert::test_insert_delete_mixed_multiindex_columns": None
-    if PANDAS_GE_31
-    else "AssertionError: DataFrame.columns level [1] are different",
+    "tests/frame/indexing/test_insert.py::TestDataFrameInsert::test_insert_delete_mixed_multiindex_columns": "AssertionError: DataFrame.columns level [1] are different",
     "tests/frame/indexing/test_mask.py::TestDataFrameMask::test_mask_inplace": "assert None is              0            1            2\n0  0.189053382          NaN          NaN\n1          NaN  1....",
     "tests/frame/indexing/test_setitem.py::TestDataFrameSetItem::test_setitem_list_missing_columns[columns3-box3-expected3]": "TODO: Add a reason for failure",
     "tests/frame/indexing/test_setitem.py::TestDataFrameSetItemWithExpansion::test_setitem_listlike_views": "TODO: Add a reason for failure",
@@ -1828,7 +1802,6 @@ NODEIDS_THAT_FAIL = {
     "tests/generic/test_generic.py::TestNDFrame::test_transpose_frame": "TODO: Add a reason for failure",
     "tests/generic/test_series.py::TestSeries::test_metadata_propagation_indiv": "TODO: Add a reason for failure",
     "tests/groupby/aggregate/test_aggregate.py::test_agg_relabel_with_name_match_listlike_aggfunc": "TODO: Fails starting with pandas version 3.1.1 (existing grouping, index representation, or concatenation metadata limitation, also in 3.0.6)",
-    "tests/groupby/aggregate/test_aggregate.py::test_agg_relabel_with_name_match_named_columns": "TODO: Fails starting with pandas version 3.1.1 (existing grouping, index representation, or concatenation metadata limitation, also in 3.0.6)",
     "tests/groupby/aggregate/test_aggregate.py::test_agg_str_with_kwarg_axis_1_raises[count]": "TODO: Add a reason for failure",
     "tests/groupby/aggregate/test_aggregate.py::test_agg_str_with_kwarg_axis_1_raises[first]": "TODO: Add a reason for failure",
     "tests/groupby/aggregate/test_aggregate.py::test_agg_str_with_kwarg_axis_1_raises[idxmax]": "TODO: Add a reason for failure",
@@ -1977,54 +1950,6 @@ NODEIDS_THAT_FAIL = {
     "tests/groupby/test_missing.py::test_indices_with_missing": "TODO: Add a reason for failure",
     "tests/groupby/test_reductions.py::test_basic_aggregations[float32]": "AssertionError: Attributes of Series are different",
     "tests/groupby/test_reductions.py::test_basic_aggregations[int32]": "AssertionError: Attributes of Series are different",
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-False-kurt]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-False-mean]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-False-prod]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-False-sem]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-False-skew]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-False-std]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-False-sum]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-False-var]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-True-kurt]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-True-mean]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-True-prod]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-True-sem]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-True-skew]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-True-std]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-True-sum]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-True-var]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
     "tests/groupby/test_reductions.py::test_groupby_sum_mincount_boolean[0]": "TODO: Add a reason for failure",
     "tests/groupby/test_reductions.py::test_mean_numeric_only_validates_bool": "Failed: DID NOT RAISE <class 'ValueError'>",
     "tests/groupby/test_reductions.py::test_multifunc_skipna[True-prod-values3-float64-float64]": "cudf returns NA for an all-null prod; pandas returns the empty-product identity 1.0 (min_count/empty-reduction semantics, not skipna)",
@@ -2040,12 +1965,8 @@ NODEIDS_THAT_FAIL = {
     if PANDAS_GE_31
     else None,
     "tests/indexes/base_class/test_reshape.py::TestReshape::test_insert_missing[Decimal]": "TODO: Add a reason for failure",
-    "tests/indexes/categorical/test_astype.py::TestAstype::test_categorical_date_roundtrip[False]": None
-    if PANDAS_GE_31
-    else "TODO: Add a reason for failure",
-    "tests/indexes/categorical/test_astype.py::TestAstype::test_categorical_date_roundtrip[True]": None
-    if PANDAS_GE_31
-    else "TODO: Add a reason for failure",
+    "tests/indexes/categorical/test_astype.py::TestAstype::test_categorical_date_roundtrip[False]": "TODO: Add a reason for failure",
+    "tests/indexes/categorical/test_astype.py::TestAstype::test_categorical_date_roundtrip[True]": "TODO: Add a reason for failure",
     "tests/indexes/categorical/test_category.py::TestCategoricalIndex2::test_remove_maintains_order": "TODO: Add a reason for failure",
     "tests/indexes/categorical/test_category.py::TestCategoricalIndex::test_is_monotonic[data0-non_lexsorted_data0]": "TODO: Add a reason for failure",
     "tests/indexes/categorical/test_category.py::TestCategoricalIndex::test_is_monotonic[data1-non_lexsorted_data1]": "TODO: Add a reason for failure",
@@ -2075,9 +1996,7 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/datetimes/methods/test_factorize.py::TestDatetimeIndexFactorize::test_factorize_dst[series]": "AssertionError: numpy array are different",
     "tests/indexes/datetimes/methods/test_factorize.py::TestDatetimeIndexFactorize::test_factorize_tz['US/Eastern'-index]": "AssertionError: numpy array are different",
     "tests/indexes/datetimes/methods/test_factorize.py::TestDatetimeIndexFactorize::test_factorize_tz['US/Eastern'-series]": "AssertionError: numpy array are different",
-    "tests/indexes/datetimes/methods/test_insert.py::TestInsert::test_insert_empty_preserves_freq[None]": None
-    if PANDAS_GE_31
-    else "AssertionError: assert <Week: weekday=None> is None",
+    "tests/indexes/datetimes/methods/test_insert.py::TestInsert::test_insert_empty_preserves_freq[None]": "AssertionError: assert <Week: weekday=None> is None",
     "tests/indexes/datetimes/methods/test_isocalendar.py::test_dti_timestamp_isocalendar_fields": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/methods/test_shift.py::TestDatetimeIndexShift::test_dti_shift_across_dst[ms]": "AssertionError: Series.index are different",
     "tests/indexes/datetimes/methods/test_shift.py::TestDatetimeIndexShift::test_dti_shift_across_dst[ns]": "AssertionError: Series.index are different",
@@ -2093,12 +2012,6 @@ NODEIDS_THAT_FAIL = {
     else None,
     "tests/indexes/datetimes/methods/test_tz_localize.py::TestTZLocalize::test_dti_tz_localize_nonexistent_raise_coerce": "Failed: DID NOT RAISE <class 'ValueError'>",
     "tests/indexes/datetimes/methods/test_tz_localize.py::TestTZLocalize::test_dti_tz_localize_utc_conversion[tz2]": "Failed: DID NOT RAISE <class 'ValueError'>",
-    "tests/indexes/datetimes/methods/test_tz_localize.py::test_dti_tz_localize_non_tick_freq_invalidated_by_nat[2020-03-28 01:30-kwargs1]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone localization retains frequency metadata despite NaT, also in 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/indexes/datetimes/methods/test_tz_localize.py::test_dti_tz_localize_non_tick_freq_invalidated_by_nat[2020-10-24 01:30-kwargs0]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone localization retains frequency metadata despite NaT, also in 3.0.6)"
-    if PANDAS_GE_31
-    else None,
     "tests/indexes/datetimes/methods/test_unique.py::test_index_unique2": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_constructors.py::TestDatetimeIndex::test_constructor_coverage": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_constructors.py::TestDatetimeIndex::test_constructor_datetime64_tzformat[W-SUN]": "TODO: Add a reason for failure",
@@ -2138,29 +2051,15 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_date_range_convenience_periods[us]": "AssertionError: Index are different",
     "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_date_range_depr_lowercase_frequency[2W-2w]": "AssertionError: Index are different",
     "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_date_range_depr_lowercase_frequency[2W-WED-2w-wed]": "AssertionError: Index are different",
-    "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_date_range_end_off_offset_periods[W-MON-3-expected1]": "TODO: Fails starting with pandas version 3.1.1 (existing anchored weekly date_range end alignment, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_date_range_end_off_offset_periods[W-SUN-3-expected0]": "TODO: Fails starting with pandas version 3.1.1 (existing anchored weekly date_range end alignment, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
     "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_date_range_nat": "Failed: DID NOT RAISE <class 'ValueError'>",
     "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_freq_dateoffset_with_relateivedelta_nanos": "AssertionError: Index are different",
     "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_range_tz_dateutil": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_range_tz_pytz": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_date_range.py::TestGenRangeGeneration::test_precision_finer_than_offset": "TODO: Add a reason for failure",
-    "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation[ms]": None
-    if PANDAS_GE_31
-    else "assert 'DatetimeInde...US/Eastern]')' == 'DatetimeInde...', freq=None)'",
-    "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation[ns]": None
-    if PANDAS_GE_31
-    else "assert 'DatetimeInde...US/Eastern]')' == 'DatetimeInde...', freq=None)'",
-    "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation[s]": None
-    if PANDAS_GE_31
-    else "assert 'DatetimeInde...US/Eastern]')' == 'DatetimeInde...', freq=None)'",
-    "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation[us]": None
-    if PANDAS_GE_31
-    else "assert 'DatetimeInde...US/Eastern]')' == 'DatetimeInde...', freq=None)'",
+    "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation[ms]": "assert 'DatetimeInde...US/Eastern]')' == 'DatetimeInde...', freq=None)'",
+    "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation[ns]": "assert 'DatetimeInde...US/Eastern]')' == 'DatetimeInde...', freq=None)'",
+    "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation[s]": "assert 'DatetimeInde...US/Eastern]')' == 'DatetimeInde...', freq=None)'",
+    "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation[us]": "assert 'DatetimeInde...US/Eastern]')' == 'DatetimeInde...', freq=None)'",
     "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation_to_series[ms]": "AssertionError: assert '0    2011-01..., US/Eastern]' == '0   2011-01-..., US/Eastern]'",
     "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation_to_series[ns]": "AssertionError: assert '0    2011-01..., US/Eastern]' == '0   2011-01-..., US/Eastern]'",
     "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation_to_series[s]": "AssertionError: assert '0    2011-01..., US/Eastern]' == '0   2011-01-..., US/Eastern]'",
@@ -2269,12 +2168,8 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/multi/test_indexing.py::TestGetIndexer::test_get_indexer_methods": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_indexing.py::TestGetIndexer::test_get_indexer_nan": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_indexing.py::TestGetIndexer::test_get_indexer_three_or_more_levels": "TODO: Add a reason for failure",
-    "tests/indexes/multi/test_indexing.py::TestGetLoc::test_get_loc_past_lexsort_depth[False]": "assert 0 == slice(0, 1, None)"
-    if not PANDAS_GE_31
-    else None,
-    "tests/indexes/multi/test_indexing.py::TestGetLoc::test_get_loc_past_lexsort_depth[True]": "assert 0 == slice(0, 1, None)"
-    if not PANDAS_GE_31
-    else None,
+    "tests/indexes/multi/test_indexing.py::TestGetLoc::test_get_loc_past_lexsort_depth[False]": "assert 0 == slice(0, 1, None)",
+    "tests/indexes/multi/test_indexing.py::TestGetLoc::test_get_loc_past_lexsort_depth[True]": "assert 0 == slice(0, 1, None)",
     "tests/indexes/multi/test_indexing.py::test_get_indexer_for_multiindex_with_nans[Decimal]": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_indexing.py::test_get_indexer_for_multiindex_with_nans[NAType]": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_indexing.py::test_get_indexer_for_multiindex_with_nans[NaTType]": "TODO: Add a reason for failure",
@@ -2431,7 +2326,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/test_common.py::TestCommon::test_to_frame[uint8-new_name]": "TODO: Add a reason for failure",
     "tests/indexes/test_common.py::test_ndarray_compat_properties[multi]": "TODO: Add a reason for failure",
     "tests/indexes/test_common.py::test_ndarray_compat_properties[tuples]": "TODO: Add a reason for failure",
-    "tests/indexes/test_index_new.py::TestIndexConstructorInference::test_constructor_preserves_byteorder": "TODO: Fails starting with pandas version 3.1.1 (existing non-native byteorder normalization on GPU, also in 3.0.6)",
     "tests/indexes/test_indexing.py::TestGetIndexer::test_get_indexer_base[multi]": "TODO: Add a reason for failure",
     "tests/indexes/test_indexing.py::TestGetIndexer::test_get_indexer_base[tuples]": "TODO: Add a reason for failure",
     "tests/indexes/test_indexing.py::TestTake::test_take_indexer_type": "TODO: Add a reason for failure",
@@ -2460,9 +2354,7 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/timedeltas/test_formats.py::TestTimedeltaIndexRendering::test_representation[__str__]": "TODO: Add a reason for failure",
     "tests/indexes/timedeltas/test_indexing.py::TestContains::test_contains": "TODO: Add a reason for failure",
     "tests/indexes/timedeltas/test_indexing.py::TestWhere::test_where_invalid_dtypes": "TODO: Add a reason for failure",
-    "tests/indexes/timedeltas/test_searchsorted.py::TestSearchSorted::test_searchsorted_invalid_argument_dtype[arg0]": "TODO: Add a reason for failure"
-    if not PANDAS_GE_31
-    else None,
+    "tests/indexes/timedeltas/test_searchsorted.py::TestSearchSorted::test_searchsorted_invalid_argument_dtype[arg0]": "TODO: Add a reason for failure",
     "tests/indexes/timedeltas/test_setops.py::TestTimedeltaIndex::test_intersection_non_monotonic[None-rng2-expected2]": "TODO: Add a reason for failure",
     "tests/indexes/timedeltas/test_setops.py::TestTimedeltaIndex::test_union_freq_infer": "TODO: Add a reason for failure",
     "tests/indexing/interval/test_interval.py::TestIntervalIndexInsideMultiIndex::test_reindex_behavior_with_interval_index[1010]": "TODO: Add a reason for failure",
@@ -2482,7 +2374,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexing/multiindex/test_setitem.py::TestMultiIndexSetItem::test_loc_getitem_setitem_slice_integers[Series]": "TODO: Add a reason for failure",
     "tests/indexing/multiindex/test_setitem.py::TestMultiIndexSetItem::test_set_column_scalar_with_loc": "TODO: Add a reason for failure",
     "tests/indexing/multiindex/test_setitem.py::TestMultiIndexSetItem::test_setitem_multiindex": "TypeError: Invalid value '2' for dtype 'str'. Value should be a string or missing value, got 'int' instead.",
-    "tests/indexing/multiindex/test_setitem.py::test_assign_multiindex_columns_existing_key_no_warning": "TODO: Fails starting with pandas version 3.1.1 (existing MultiIndex column scalar-key assignment adds an extra padded column, also in 3.0.6)",
     "tests/indexing/multiindex/test_setitem.py::test_frame_setitem_view_direct": "TODO: Add a reason for failure",
     "tests/indexing/multiindex/test_setitem.py::test_loc_scalar_setitem_scalar_column_multiindex_columns": "TODO: Fails starting with pandas version 3.1.1 (existing scalar access returns a Series for a scalar-padded MultiIndex column, also in 3.0.6)",
     "tests/indexing/multiindex/test_slice.py::TestMultiIndexSlicers::test_per_axis_per_level_getitem": "TODO: Add a reason for failure",
@@ -2508,9 +2399,7 @@ NODEIDS_THAT_FAIL = {
     "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series[object-datetime64[ns]-series]": "AssertionError: Series are different",
     "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series[object-timedelta64[us]-series]": "AssertionError: Series are different",
     "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series[timedelta64-datetime64[ns]-series]": "AssertionError: Series are different",
-    "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series_datetime_datetime[series-datetime64[ns]-datetime64[ns, US/Eastern]]": "AssertionError: Series are different"
-    if not PANDAS_GE_31
-    else None,
+    "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series_datetime_datetime[series-datetime64[ns]-datetime64[ns, US/Eastern]]": "AssertionError: Series are different",
     "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series_datetime_tz[series-datetime64[ns, US/Eastern]-float64]": "AssertionError: Series are different",
     "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series_datetime_tz[series-datetime64[ns, US/Eastern]-int64]": "AssertionError: Series are different",
     "tests/indexing/test_coercion.py::TestReplaceSeriesCoercion::test_replace_series_datetime_tz[series-datetime64[ns, US/Eastern]-object]": "AssertionError: Series are different",
@@ -2522,36 +2411,24 @@ NODEIDS_THAT_FAIL = {
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key0-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key1-M8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key1-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
-    "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key10-M8[ns, UTC]]": "TODO: Fails starting with pandas version 3.1.1 (existing iloc broadcasting, shape validation, or fallback assignment limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key10-M8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key10-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
-    "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key10-period[D]]": "TODO: Fails starting with pandas version 3.1.1 (existing iloc broadcasting, shape validation, or fallback assignment limitation, also in 3.0.6)",
-    "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key11-M8[ns, UTC]]": "TODO: Fails starting with pandas version 3.1.1 (existing iloc broadcasting, shape validation, or fallback assignment limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key11-M8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key11-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
-    "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key11-period[D]]": "TODO: Fails starting with pandas version 3.1.1 (existing iloc broadcasting, shape validation, or fallback assignment limitation, also in 3.0.6)",
-    "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key12-M8[ns, UTC]]": "TODO: Fails starting with pandas version 3.1.1 (existing iloc broadcasting, shape validation, or fallback assignment limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key12-M8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key12-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
-    "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key12-period[D]]": "TODO: Fails starting with pandas version 3.1.1 (existing iloc broadcasting, shape validation, or fallback assignment limitation, also in 3.0.6)",
-    "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key13-M8[ns, UTC]]": "TODO: Fails starting with pandas version 3.1.1 (existing iloc broadcasting, shape validation, or fallback assignment limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key13-M8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key13-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
-    "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key13-period[D]]": "TODO: Fails starting with pandas version 3.1.1 (existing iloc broadcasting, shape validation, or fallback assignment limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key14-M8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key14-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key15-M8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key15-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key16-M8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key16-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
-    "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key17-M8[ns, UTC]]": "TODO: Fails starting with pandas version 3.1.1 (existing iloc broadcasting, shape validation, or fallback assignment limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key17-M8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key17-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
-    "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key17-period[D]]": "TODO: Fails starting with pandas version 3.1.1 (existing iloc broadcasting, shape validation, or fallback assignment limitation, also in 3.0.6)",
-    "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key18-M8[ns, UTC]]": "TODO: Fails starting with pandas version 3.1.1 (existing iloc broadcasting, shape validation, or fallback assignment limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key18-M8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key18-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
-    "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key18-period[D]]": "TODO: Fails starting with pandas version 3.1.1 (existing iloc broadcasting, shape validation, or fallback assignment limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key19-M8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key19-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key2-M8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
@@ -2576,10 +2453,8 @@ NODEIDS_THAT_FAIL = {
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key26-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key27-M8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key27-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
-    "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key28-M8[ns, UTC]]": "TODO: Fails starting with pandas version 3.1.1 (existing iloc broadcasting, shape validation, or fallback assignment limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key28-M8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key28-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
-    "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key28-period[D]]": "TODO: Fails starting with pandas version 3.1.1 (existing iloc broadcasting, shape validation, or fallback assignment limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key29-M8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key29-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key3-M8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
@@ -2608,14 +2483,10 @@ NODEIDS_THAT_FAIL = {
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key5-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key6-M8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key6-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
-    "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key7-M8[ns, UTC]]": "TODO: Fails starting with pandas version 3.1.1 (existing iloc broadcasting, shape validation, or fallback assignment limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key7-M8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key7-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
-    "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key7-period[D]]": "TODO: Fails starting with pandas version 3.1.1 (existing iloc broadcasting, shape validation, or fallback assignment limitation, also in 3.0.6)",
-    "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key8-M8[ns, UTC]]": "TODO: Fails starting with pandas version 3.1.1 (existing iloc broadcasting, shape validation, or fallback assignment limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key8-M8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key8-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
-    "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key8-period[D]]": "TODO: Fails starting with pandas version 3.1.1 (existing iloc broadcasting, shape validation, or fallback assignment limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key9-M8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestILocSetItem2DDatetimelikeBlock::test_matches_numeric[key9-m8[s]]": "TODO: Fails starting with pandas version 3.1.1 (existing NumPy/CuPy datetimelike view conversion limitation, also in 3.0.6)",
     "tests/indexing/test_iloc.py::TestiLocBaseIndependent::test_identity_slice_returns_new_object": "TODO: Add a reason for failure",
@@ -2670,7 +2541,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexing/test_loc.py::TestLocSetitemWithExpansion::test_loc_setitem_datetime_keys_cast[np.datetime64]": 'AssertionError: Column name="one" are different',
     "tests/indexing/test_loc.py::TestLocSetitemWithExpansion::test_loc_setitem_datetime_keys_cast[to_datetime64]": 'AssertionError: Column name="one" are different',
     "tests/indexing/test_loc.py::TestLocSetitemWithExpansion::test_loc_setitem_datetime_keys_cast[to_pydatetime]": 'AssertionError: Column name="one" are different',
-    "tests/indexing/test_loc.py::TestLocSetitemWithExpansion::test_loc_setitem_datetimeindex_str_column_name_in_index": "TODO: Fails starting with pandas version 3.1.1 (existing loc indexing, tuple representation, or expansion dtype limitation, also in 3.0.6)",
     "tests/indexing/test_loc.py::TestLocSetitemWithExpansion::test_loc_setitem_with_expansion_nonunique_index[bool-dtype-False]": "TODO: Add a reason for failure",
     "tests/indexing/test_loc.py::TestLocSetitemWithExpansion::test_loc_setitem_with_expansion_nonunique_index[bool-dtype-True]": "TODO: Add a reason for failure",
     "tests/indexing/test_loc.py::TestLocSetitemWithExpansion::test_loc_setitem_with_expansion_nonunique_index[nullable_bool-False]": "TODO: Add a reason for failure",
@@ -2699,12 +2569,9 @@ NODEIDS_THAT_FAIL = {
     "tests/indexing/test_loc.py::TestLocSetitemWithExpansion::test_loc_setitem_with_expansion_nonunique_index[string-python-True]": 'AssertionError: Column name="0" are different'
     if not PANDAS_GE_31
     else None,
-    "tests/indexing/test_loc.py::TestLocSetitemWithExpansion::test_loc_setitem_with_expansion_series_cannot_hold[Int64-item1]": "TODO: Fails starting with pandas version 3.1.1 (existing loc indexing, tuple representation, or expansion dtype limitation, also in 3.0.6)",
-    "tests/indexing/test_loc.py::TestLocSetitemWithExpansion::test_loc_setitem_with_expansion_series_cannot_hold[boolean-item2]": "TODO: Fails starting with pandas version 3.1.1 (existing loc indexing, tuple representation, or expansion dtype limitation, also in 3.0.6)",
     "tests/indexing/test_loc.py::test_loc_getitem_multiindex_tuple_level": "AssertionError: DataFrame Expected type <class 'pandas.DataFrame'>, found <class 'pandas.Series'> instead"
     if not PANDAS_GE_31
     else None,
-    "tests/indexing/test_loc.py::test_loc_setitem_expansion_placeholder_column_no_warning": "TODO: Fails starting with pandas version 3.1.1 (existing loc indexing, tuple representation, or expansion dtype limitation, also in 3.0.6)",
     "tests/indexing/test_loc.py::test_loc_setitem_int_row_length_mismatch_message": "TODO: Fails starting with pandas version 3.1.1 (existing loc indexing, tuple representation, or expansion dtype limitation, also in 3.0.6)",
     "tests/indexing/test_na_indexing.py::test_series_mask_boolean[True-list-mask0-values0-object]": "TODO: Add a reason for failure",
     "tests/indexing/test_na_indexing.py::test_series_mask_boolean[True-list-mask1-values0-object]": "TODO: Add a reason for failure",
@@ -2833,12 +2700,6 @@ NODEIDS_THAT_FAIL = {
     "tests/io/json/test_pandas.py::TestPandasContainer::test_index_false_to_json_table[data3]": "TODO: Add a reason for failure",
     "tests/io/json/test_pandas.py::TestPandasContainer::test_index_false_to_json_table[data4]": "TODO: Add a reason for failure",
     "tests/io/json/test_pandas.py::TestPandasContainer::test_index_false_to_json_table[data5]": "TODO: Add a reason for failure",
-    "tests/io/json/test_pandas.py::TestPandasContainer::test_tz_aware_sub_minute_offset[Asia/Tokyo]": "TODO: Fails starting with pandas version 3.1.1 (existing historical timezone astype(object) changes values before JSON serialization, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/io/json/test_pandas.py::TestPandasContainer::test_tz_aware_sub_minute_offset[US/Pacific]": "TODO: Fails starting with pandas version 3.1.1 (existing historical timezone astype(object) changes values before JSON serialization, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
     "tests/io/json/test_readlines.py::test_chunksize_is_incremental": "TODO: Add a reason for failure",
     "tests/io/json/test_readlines.py::test_to_json_append_output_different_columns": "TODO: Add a reason for failure",
     "tests/io/json/test_readlines.py::test_to_json_append_output_different_columns_reordered": "TODO: Add a reason for failure",
@@ -2947,9 +2808,6 @@ NODEIDS_THAT_FAIL = {
     "tests/plotting/test_datetimelike.py::TestTSPlot::test_from_resampling_area_line_mixed_high_to_low[area-line]": "ValueError: You must pass a freq argument as current index has none.",
     "tests/plotting/test_datetimelike.py::TestTSPlot::test_from_resampling_area_line_mixed_high_to_low[line-area]": "ValueError: You must pass a freq argument as current index has none.",
     "tests/plotting/test_datetimelike.py::TestTSPlot::test_from_weekly_resampling": "ValueError: You must pass a freq argument as current index has none.",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_datetime_frame[W]": "TODO: Fails starting with pandas version 3.1.1 (existing weekly date_range ignores the Sunday anchor and produces Friday values, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
     "tests/plotting/test_datetimelike.py::TestTSPlot::test_to_weekly_resampling": "AssertionError: assert <Week: weekday=4> == <DateOffset: weeks=1>",
     "tests/reductions/test_reductions.py::TestIndexReductions::test_min_max_multiindex_result_type[False-max]": "TODO: Fails starting with pandas version 3.1.1 (existing MultiIndex reduction tuple dimensionality loss, also in 3.0.6)",
     "tests/reductions/test_reductions.py::TestIndexReductions::test_min_max_multiindex_result_type[False-min]": "TODO: Fails starting with pandas version 3.1.1 (existing MultiIndex reduction tuple dimensionality loss, also in 3.0.6)",
@@ -2958,6 +2816,9 @@ NODEIDS_THAT_FAIL = {
     "tests/reductions/test_reductions.py::TestSeriesReductions::test_any_all_object_dtype_missing[any-data0]": "cudf cannot distinguish None (falsy) from np.nan (truthy) in object-dtype data; both become nulls, and the NaN-truthy semantics win",
     "tests/reductions/test_reductions.py::TestSeriesReductions::test_any_all_object_dtype_missing[any-data1]": "cudf cannot distinguish None (falsy) from np.nan (truthy) in object-dtype data; both become nulls, and the NaN-truthy semantics win",
     "tests/reductions/test_reductions.py::TestSeriesReductions::test_minmax_object_skipna_false_no_na[data1]": "TODO: Fails starting with pandas version 3.1.1 (existing object tuple to list representation loss before reduction, also in 3.0.6)",
+    "tests/reductions/test_reductions.py::TestSeriesReductions::test_minmax_object_tzaware_with_nat": "TODO: Fails starting with pandas version 3.1.1 (cuDF preserves the time zone when concatenating an all-null naive datetime column, while pandas returns object dtype)"
+    if PANDAS_GE_31
+    else None,
     "tests/reductions/test_reductions.py::TestSeriesReductions::test_sum_overflow_float[float32-False]": "libcudf's parallel tree reduction accumulates float32 sums in a different order than numpy's pairwise summation, so low-order bits differ (cudf's result is closer to the exact sum)",
     "tests/reductions/test_reductions.py::TestSeriesReductions::test_sum_overflow_float[float32-True]": "libcudf's parallel tree reduction accumulates float32 sums in a different order than numpy's pairwise summation, so low-order bits differ (cudf's result is closer to the exact sum)",
     "tests/reductions/test_stat_reductions.py::TestDatetimeLikeStatReductions::test_dt64_mean['Asia/Tokyo'-index]": "AssertionError: assert Timestamp('2001-01-05 15:00:00') == Timestamp('2001-01-06 00:00:00+0900', tz='Asia/Tokyo')",
@@ -3080,10 +2941,6 @@ NODEIDS_THAT_FAIL = {
     "tests/reshape/concat/test_concat.py::test_concat_ignore_empty_object_float[object-float64]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='foo') are different",
     "tests/reshape/concat/test_concat.py::test_concat_ignore_empty_object_float[object-int64]": "TODO: Add a reason for failure",
     "tests/reshape/concat/test_datetimes.py::test_concat_float_datetime64": "TODO: Add a reason for failure",
-    "tests/reshape/concat/test_datetimes.py::test_concat_non_ns_datetime_axis1[ms]": "TODO: Fails starting with pandas version 3.1.1 (existing grouping, index representation, or concatenation metadata limitation, also in 3.0.6)",
-    "tests/reshape/concat/test_datetimes.py::test_concat_non_ns_datetime_axis1[ns]": "TODO: Fails starting with pandas version 3.1.1 (existing grouping, index representation, or concatenation metadata limitation, also in 3.0.6)",
-    "tests/reshape/concat/test_datetimes.py::test_concat_non_ns_datetime_axis1[s]": "TODO: Fails starting with pandas version 3.1.1 (existing grouping, index representation, or concatenation metadata limitation, also in 3.0.6)",
-    "tests/reshape/concat/test_datetimes.py::test_concat_non_ns_datetime_axis1[us]": "TODO: Fails starting with pandas version 3.1.1 (existing grouping, index representation, or concatenation metadata limitation, also in 3.0.6)",
     "tests/reshape/concat/test_empty.py::TestEmptyConcat::test_concat_empty_dataframe_dtypes": "TODO: Add a reason for failure",
     "tests/reshape/concat/test_empty.py::TestEmptyConcat::test_concat_empty_df_object_dtype": "TODO: Add a reason for failure",
     "tests/reshape/concat/test_empty.py::TestEmptyConcat::test_concat_empty_series": "TODO: Add a reason for failure",
@@ -3198,13 +3055,9 @@ NODEIDS_THAT_FAIL = {
     "tests/reshape/merge/test_multi.py::TestMergeMulti::test_left_join_multi_index[False-True]": "TODO: Add a reason for failure",
     "tests/reshape/merge/test_multi.py::TestMergeMulti::test_left_join_multi_index[True-False]": "AssertionError: DataFrame.iloc[:, 4] (column name='5th') are different",
     "tests/reshape/merge/test_multi.py::TestMergeMulti::test_left_join_multi_index[True-True]": "TODO: Add a reason for failure",
-    "tests/reshape/merge/test_multi.py::test_merge_multi_datetime_nat_fused_sort": "TODO: Fails starting with pandas version 3.1.1 (existing grouping, index representation, or concatenation metadata limitation, also in 3.0.6)",
     "tests/reshape/test_crosstab.py::TestCrosstab::test_crosstab_duplicate_names": "TODO: Add a reason for failure",
     "tests/reshape/test_crosstab.py::TestCrosstab::test_crosstab_no_overlap": "TODO: Add a reason for failure",
-    "tests/reshape/test_crosstab.py::TestCrosstab::test_crosstab_with_categorial_columns": "TODO: Add a reason for failure"
-    if not PANDAS_GE_31
-    else None,
-    "tests/reshape/test_crosstab.py::TestCrosstab::test_crosstab_with_categorical_columns": "TODO: Fails starting with pandas version 3.1.1 (existing grouping, index representation, or concatenation metadata limitation, also in 3.0.6)",
+    "tests/reshape/test_crosstab.py::TestCrosstab::test_crosstab_with_categorial_columns": "TODO: Add a reason for failure",
     "tests/reshape/test_cut.py::test_bins[array]": "TODO: Add a reason for failure",
     "tests/reshape/test_cut.py::test_bins[list]": "TODO: Add a reason for failure",
     "tests/reshape/test_cut.py::test_bins_from_interval_index": "TODO: Add a reason for failure",
@@ -3265,9 +3118,7 @@ NODEIDS_THAT_FAIL = {
     "tests/reshape/test_melt.py::TestMelt::test_melt_mixed_int_str_id_vars": "AssertionError: Attributes of DataFrame.iloc[:, 2] (column name='variable') are different",
     "tests/reshape/test_melt.py::TestMelt::test_multiindex": "TODO: Add a reason for failure",
     "tests/reshape/test_melt.py::TestMelt::test_vars_work_with_multiindex": "TODO: Add a reason for failure",
-    "tests/reshape/test_melt.py::TestWideToLong::test_raise_of_column_name_value": "TODO: Add a reason for failure"
-    if not PANDAS_GE_31
-    else None,
+    "tests/reshape/test_melt.py::TestWideToLong::test_raise_of_column_name_value": "TODO: Add a reason for failure",
     "tests/reshape/test_pivot.py::TestPivot::test_pivot_index_is_none": "AssertionError: DataFrame.index are different",
     "tests/reshape/test_pivot.py::TestPivotTable::test_categorical_pivot_index_ordering[False]": "TODO: Add a reason for failure",
     "tests/reshape/test_pivot.py::TestPivotTable::test_pivot_datetime_tz": "ValueError: Length of names must match number of levels in MultiIndex.",
@@ -3696,10 +3547,6 @@ NODEIDS_THAT_FAIL = {
     "tests/series/methods/test_sort_index.py::TestSeriesSortIndexKey::test_sort_index_na_position_key[None]": "AssertionError: Series.index are different",
     "tests/series/methods/test_truncate.py::TestTruncate::test_truncate_datetimeindex_tz": "AssertionError: Series.index are different",
     "tests/series/methods/test_tz_localize.py::TestTZLocalize::test_series_tz_localize_ambiguous_bool": "Failed: DID NOT RAISE <class 'ValueError'>",
-    "tests/series/methods/test_tz_localize.py::TestTZLocalize::test_tz_localize_nonexistent_timedelta[Europe/Warsaw-ms-offset1]": "TODO: Fails starting with pandas version 3.1.1 (existing DatetimeIndex frequency metadata mismatch in timezone conversion, also in 3.0.6)",
-    "tests/series/methods/test_tz_localize.py::TestTZLocalize::test_tz_localize_nonexistent_timedelta[Europe/Warsaw-ns-offset1]": "TODO: Fails starting with pandas version 3.1.1 (existing DatetimeIndex frequency metadata mismatch in timezone conversion, also in 3.0.6)",
-    "tests/series/methods/test_tz_localize.py::TestTZLocalize::test_tz_localize_nonexistent_timedelta[Europe/Warsaw-s-offset1]": "TODO: Fails starting with pandas version 3.1.1 (existing DatetimeIndex frequency metadata mismatch in timezone conversion, also in 3.0.6)",
-    "tests/series/methods/test_tz_localize.py::TestTZLocalize::test_tz_localize_nonexistent_timedelta[Europe/Warsaw-us-offset1]": "TODO: Fails starting with pandas version 3.1.1 (existing DatetimeIndex frequency metadata mismatch in timezone conversion, also in 3.0.6)",
     "tests/series/test_api.py::TestSeriesMisc::test_index_tab_completion[index0]": "TODO: Add a reason for failure",
     "tests/series/test_api.py::TestSeriesMisc::test_index_tab_completion[index10]": "TODO: Add a reason for failure",
     "tests/series/test_api.py::TestSeriesMisc::test_index_tab_completion[index11]": "TODO: Add a reason for failure",
@@ -3952,9 +3799,7 @@ NODEIDS_THAT_FAIL = {
     "tests/tools/test_to_datetime.py::TestToDatetimeDataFrame::test_dataframe_nan_year_does_not_mask_oob_hour": "TODO: Fails starting with pandas version 3.1.1 (existing datetime overflow validation or subnanosecond resolution limitation, also in 3.0.6)",
     "tests/tools/test_to_datetime.py::TestToDatetimeDataFrame::test_dataframe_str_dtype[False]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetimeDataFrame::test_dataframe_str_dtype[True]": "TODO: Add a reason for failure",
-    "tests/tools/test_to_datetime.py::TestToDatetimeMisc::test_to_datetime_barely_out_of_bounds": "TODO: Add a reason for failure"
-    if not PANDAS_GE_31
-    else None,
+    "tests/tools/test_to_datetime.py::TestToDatetimeMisc::test_to_datetime_barely_out_of_bounds": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetimeMisc::test_to_datetime_iso8601_exact_fails[2012-01-01 10-%Y-%m-%d]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetimeMisc::test_to_datetime_iso8601_exact_fails[2012-01-01 10:00-%Y-%m-%d %H]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetimeMisc::test_to_datetime_iso8601_exact_fails[2012-01-01 10:00:00-%Y-%m-%d %H:%M]": "TODO: Add a reason for failure",
@@ -3965,9 +3810,7 @@ NODEIDS_THAT_FAIL = {
     "tests/tools/test_to_datetime.py::TestToDatetimeUnit::test_round_float_to_datetime_oob_object_path[s]": "TODO: Fails starting with pandas version 3.1.1 (existing datetime overflow validation or subnanosecond resolution limitation, also in 3.0.6)",
     "tests/tools/test_to_datetime.py::TestToDatetimeUnit::test_to_datetime_unit[float]": "AssertionError: Attributes of Series are different",
     "tests/tools/test_to_datetime.py::TestToDatetimeUnit::test_to_datetime_unit_fractional_seconds": "TODO: Add a reason for failure",
-    "tests/tools/test_to_datetime.py::TestToDatetimeUnit::test_to_datetime_unit_invalid[111111111111111]": "Failed: DID NOT RAISE <class 'ValueError'>"
-    if not PANDAS_GE_31
-    else None,
+    "tests/tools/test_to_datetime.py::TestToDatetimeUnit::test_to_datetime_unit_invalid[111111111111111]": "Failed: DID NOT RAISE <class 'ValueError'>",
     "tests/tools/test_to_datetime.py::TestToDatetimeUnit::test_unit_rounding[False]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetimeUnit::test_unit_rounding[True]": "TODO: Add a reason for failure",
     "tests/tools/test_to_numeric.py::test_timedelta_pyarrow": "TODO: Fails starting with pandas version 3.1.1 (existing Arrow timedelta to_numeric result dtype loss, also in 3.0.6)",
@@ -3975,51 +3818,7 @@ NODEIDS_THAT_FAIL = {
     "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz['Asia/Tokyo'-ns-YS-JAN-dates0]": "AssertionError: assert <DateOffset: days=365> == 'YS-JAN'",
     "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz['Asia/Tokyo'-s-YS-JAN-dates0]": "AssertionError: assert <DateOffset: days=365> == 'YS-JAN'",
     "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz['Asia/Tokyo'-us-YS-JAN-dates0]": "AssertionError: assert <DateOffset: days=365> == 'YS-JAN'",
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-10min-date_pair0]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-10min-date_pair1]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-3600000000001ns-date_pair0]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-3600000000001ns-date_pair1]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-3600000001us-date_pair0]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-3600000001us-date_pair1]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-3600001ms-date_pair0]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-3600001ms-date_pair1]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-3601s-date_pair0]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-3601s-date_pair1]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-3h-date_pair0]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-3h-date_pair1]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-h-date_pair0]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-h-date_pair1]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition_custom": "AssertionError: assert <DateOffset: hours=3> is None"
-    if not PANDAS_GE_31
-    else None,
+    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition_custom": "AssertionError: assert <DateOffset: hours=3> is None",
     "tests/tseries/holiday/test_calendar.py::test_calendar_2031": "TODO: Add a reason for failure",
     "tests/tseries/holiday/test_federal.py::test_memorial_day": "TODO: Add a reason for failure",
     "tests/tseries/holiday/test_federal.py::test_no_mlk_before_1986": "TODO: Add a reason for failure",
@@ -4032,7 +3831,6 @@ NODEIDS_THAT_FAIL = {
     "tests/tseries/offsets/test_year.py::test_add_out_of_pydatetime_range": "TODO: Add a reason for failure",
     "tests/util/test_assert_frame_equal.py::test_allows_duplicate_labels": "TODO: Add a reason for failure",
     "tests/util/test_assert_frame_equal.py::test_assert_frame_equal_check_freq_categorical_index": "TODO: Fails starting with pandas version 3.1.1 (existing datetime frequency metadata loss during GPU conversion, also in 3.0.6)",
-    "tests/util/test_assert_frame_equal.py::test_assert_frame_equal_check_freq_columns": "TODO: Fails starting with pandas version 3.1.1 (existing datetime frequency metadata loss during GPU conversion, also in 3.0.6)",
     "tests/util/test_assert_frame_equal.py::test_assert_frame_equal_check_freq_multiindex_level": "TODO: Fails starting with pandas version 3.1.1 (existing datetime frequency metadata loss during GPU conversion, also in 3.0.6)",
     "tests/util/test_assert_frame_equal.py::test_assert_frame_equal_int_near_bounds": "TODO: Fails starting with pandas version 3.1.1 (existing default integer comparison or nested-array representation limitation, also in 3.0.6)",
     "tests/util/test_assert_frame_equal.py::test_assert_frame_equal_nested_arraylike_type_mismatch_check_exact[extensionarray-vs-ndarray]": "TODO: Fails starting with pandas version 3.1.1 (existing default integer comparison or nested-array representation limitation, also in 3.0.6)",
@@ -5312,6 +5110,7 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/copy_view/test_methods.py::test_reset_index_series_drop[index0]": "Tests private pandas APIs, for example the _mgr attribute",
     "tests/copy_view/test_methods.py::test_reset_index_series_drop[index1]": "Tests private pandas APIs, for example the _mgr attribute",
     "tests/copy_view/test_methods.py::test_unstack_multiblock": "Tests private pandas APIs, for example host buffer sharing through get_array and the _references attribute",
+    "tests/copy_view/test_methods.py::test_unstack_multiblock_ndarray_backed_ea[col0]": "Tests private pandas APIs, specifically host buffer sharing through _get_column_array on timezone-aware data",
     "tests/copy_view/test_methods.py::test_xs[mixed-block-0-0]": "Tests private pandas APIs, for example the _mgr attribute",
     "tests/copy_view/test_methods.py::test_xs[mixed-block-1-a]": "Tests private pandas APIs, for example the _mgr attribute",
     "tests/copy_view/test_methods.py::test_xs[single-block-0-0]": "Tests private pandas APIs, for example the _mgr attribute",

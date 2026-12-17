@@ -135,6 +135,11 @@
         "column/factories_test.cpp"
       ]
     },
+    "FEATHER_TEST": {
+      "srcs": [
+        "io/feather_test.cpp"
+      ]
+    },
     "FILEPATH_SOURCE_TEST": {
       "srcs": [
         "io/filepath_source_test.cpp"

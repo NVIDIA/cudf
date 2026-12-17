@@ -74,8 +74,9 @@ repos:
         args: ["-fallback-style=none", "-style=file", "-i"]
         exclude: |
           (?x)^(
-            ^cpp/src/io/parquet/ipc/Schema_generated.h|
-            ^cpp/src/io/parquet/ipc/Message_generated.h|
+            ^cpp/src/io/arrow_ipc/Schema_generated.h|
+            ^cpp/src/io/arrow_ipc/Message_generated.h|
+            ^cpp/src/io/arrow_ipc/File_generated.h|
             ^cpp/include/cudf_test/cxxopts.hpp
           )
   - repo: https://github.com/sirosen/texthooks
@@ -84,8 +85,9 @@ repos:
       - id: fix-smartquotes
         exclude: |
           (?x)^(
-            ^cpp/src/io/parquet/ipc/Schema_generated.h|
-            ^cpp/src/io/parquet/ipc/Message_generated.h|
+            ^cpp/src/io/arrow_ipc/Schema_generated.h|
+            ^cpp/src/io/arrow_ipc/Message_generated.h|
+            ^cpp/src/io/arrow_ipc/File_generated.h|
             ^cpp/include/cudf_test/cxxopts.hpp|
             ^python/cudf/cudf/tests/data/text/vocab.txt|
             ^python/cudf/cudf/tests/text/test_text_methods.py
@@ -271,7 +273,7 @@ repos:
             setup[.]cfg$|
             ^cpp/src/text/detail/codepoint_metadata[.]ah$|
             ^cpp/src/strings/regex/regex[.]inl$|
-            ^cpp/src/io/parquet/ipc/schema/.*[.]fbs$|
+            ^cpp/src/io/arrow_ipc/schema/.*[.]fbs$|
             ^java/pom[.]xml$|
             ^java/buildscripts/build-info$|
             ^java/ci/Dockerfile[.]rocky$|
@@ -285,8 +287,9 @@ repos:
         exclude: |
           (?x)^(
             cpp/include/cudf_test/cxxopts[.]hpp$|
-            cpp/src/io/parquet/ipc/Message_generated[.]h$|
-            cpp/src/io/parquet/ipc/Schema_generated[.]h$|
+            cpp/src/io/arrow_ipc/File_generated[.]h$|
+            cpp/src/io/arrow_ipc/Message_generated[.]h$|
+            cpp/src/io/arrow_ipc/Schema_generated[.]h$|
             cpp/src/io/comp/brotli_dict[.]cpp$|
             cpp/src/io/comp/brotli_dict[.]hpp$|
             cpp/src/io/comp/brotli_tables[.]hpp$|

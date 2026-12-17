@@ -1,5 +1,5 @@
 //
-// SPDX-FileCopyrightText: Copyright (c) 2024, NVIDIA CORPORATION.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -27,7 +27,7 @@
 
 include "Schema.fbs";
 
-namespace cudf.io.parquet.flatbuf;
+namespace cudf.io.arrow_ipc.flatbuf;
 
 /// ----------------------------------------------------------------------
 /// Data structures for describing a table row batch (a collection of
@@ -152,11 +152,13 @@ table DictionaryBatch {
 /// which may include experimental metadata types. For maximum compatibility,
 /// it is best to send data using RecordBatch
 union MessageHeader {
-  Schema
+  Schema,
+  DictionaryBatch,
+  RecordBatch
 }
 
 table Message {
-  version: cudf.io.parquet.flatbuf.MetadataVersion;
+  version: cudf.io.arrow_ipc.flatbuf.MetadataVersion;
   header: MessageHeader;
   bodyLength: long;
   custom_metadata: [ KeyValue ];

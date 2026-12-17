@@ -10,10 +10,10 @@
 
 #include "arrow_schema_writer.hpp"
 
+#include "io/arrow_ipc/Message_generated.h"
+#include "io/arrow_ipc/Schema_generated.h"
 #include "io/parquet/parquet_common.hpp"
 #include "io/utilities/base64_utilities.hpp"
-#include "ipc/Message_generated.h"
-#include "ipc/Schema_generated.h"
 #include "writer_impl_helpers.hpp"
 
 #include <cudf/utilities/concepts.hpp>
@@ -32,7 +32,7 @@ using namespace cudf::io::detail;
 namespace {
 
 // Copied over from arrow source for better code readability
-namespace flatbuf       = cudf::io::parquet::flatbuf;
+namespace flatbuf       = cudf::io::arrow_ipc::flatbuf;
 using FlatBufferBuilder = flatbuffers::FlatBufferBuilder;
 using DictionaryOffset  = flatbuffers::Offset<flatbuf::DictionaryEncoding>;
 using FieldOffset       = flatbuffers::Offset<flatbuf::Field>;

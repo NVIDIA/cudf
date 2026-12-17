@@ -7,10 +7,10 @@
 
 #include "column_path_helpers.hpp"
 #include "compact_protocol_reader.hpp"
+#include "io/arrow_ipc/Message_generated.h"
+#include "io/arrow_ipc/Schema_generated.h"
 #include "io/utilities/base64_utilities.hpp"
 #include "io/utilities/row_selection.hpp"
-#include "ipc/Message_generated.h"
-#include "ipc/Schema_generated.h"
 #include "parquet_common.hpp"
 #include "row_group_stats_helpers.hpp"
 #include "synthetic_column_helpers.hpp"
@@ -88,7 +88,7 @@ size_type find_colchunk_iter_offset(RowGroup const& row_group,
   return std::distance(row_group.columns.begin(), colchunk_iter);
 }
 
-namespace flatbuf = cudf::io::parquet::flatbuf;
+namespace flatbuf = cudf::io::arrow_ipc::flatbuf;
 
 namespace {
 

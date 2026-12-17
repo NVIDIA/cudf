@@ -183,10 +183,17 @@ target_compile_definitions(
 )
 
 # Include directories
+target_include_directories(FEATHER_TEST PRIVATE "$<BUILD_INTERFACE:${CUDF_SOURCE_DIR}/src>")
+target_include_directories(
+  STREAM_IO_FEATHER_TEST PRIVATE "$<BUILD_INTERFACE:${CUDF_SOURCE_DIR}/src>"
+                                 "${CMAKE_CURRENT_SOURCE_DIR}/io"
+)
 target_include_directories(JIT_PARSER_TEST PRIVATE "$<BUILD_INTERFACE:${CUDF_SOURCE_DIR}/src>")
 
 # Link libraries
 target_link_libraries(DATA_CHUNK_SOURCE_TEST PRIVATE ZLIB::ZLIB)
+target_link_libraries(FEATHER_TEST PRIVATE flatbuffers)
+target_link_libraries(STREAM_IO_FEATHER_TEST PRIVATE flatbuffers)
 if(TARGET DOCS_TEST)
   target_link_libraries(DOCS_TEST PRIVATE rtcx::rtcx)
 endif()

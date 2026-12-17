@@ -16,11 +16,13 @@
 #include <cudf/io/detail/avro.hpp>
 #include <cudf/io/detail/codec.hpp>
 #include <cudf/io/detail/csv.hpp>
+#include <cudf/io/detail/feather.hpp>
 #include <cudf/io/detail/json.hpp>
 #include <cudf/io/detail/orc.hpp>
 #include <cudf/io/detail/parquet.hpp>
 #include <cudf/io/detail/utils.hpp>
 #include <cudf/io/experimental/cudftable.hpp>
+#include <cudf/io/feather.hpp>
 #include <cudf/io/json.hpp>
 #include <cudf/io/orc.hpp>
 #include <cudf/io/orc_metadata.hpp>
@@ -1377,4 +1379,21 @@ packed_table read_cudftable(cudftable_reader_options const& options,
 }
 
 }  // namespace experimental
+feather_reader_options_builder feather_reader_options::builder(source_info src)
+{
+  return feather_reader_options_builder(std::move(src));
+}
+
+/**
+ * @copydoc cudf::io::read_feather
+ */
+table_with_metadata read_feather(feather_reader_options const& options,
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+
+  return cudf::io::feather::detail::read_feather(options, stream, mr);
+}
+
 }  // namespace cudf::io

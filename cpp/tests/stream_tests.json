@@ -60,6 +60,11 @@
         "streams/io/csv_test.cpp"
       ]
     },
+    "STREAM_IO_FEATHER_TEST": {
+      "srcs": [
+        "streams/io/feather_test.cpp"
+      ]
+    },
     "STREAM_IO_HYBRID_SCAN_TEST": {
       "srcs": [
         "streams/io/experimental/hybrid_scan_test.cpp"

@@ -297,7 +297,8 @@ size_t decompress_gzip(host_span<uint8_t const> src, host_span<uint8_t> dst)
   CUDF_EXPECTS(ParseGZArchive(&gz, src.data(), src.size()), "Failed to parse GZIP header");
 
   size_t total_out = 0;
-  for (bool has_member = true; has_member;) {
+  bool has_member  = true;
+  while (has_member) {
     auto const [bytes_read, bytes_written] =
       decompress_zlib({gz.comp_data, gz.comp_len}, dst.subspan(total_out, dst.size() - total_out));
     total_out += bytes_written;

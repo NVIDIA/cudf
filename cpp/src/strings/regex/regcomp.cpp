@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "strings/regex/regcomp.h"
+#include "strings/regex/regcomp.hpp"
 
 #include <cudf/strings/detail/utf8.hpp>
 #include <cudf/utilities/error.hpp>
@@ -15,7 +15,9 @@
 #include <cctype>
 #include <clocale>
 #include <cwctype>
+#include <limits>
 #include <numeric>
+#include <ranges>
 #include <stack>
 #include <string>
 #include <tuple>
@@ -73,9 +75,8 @@ std::array<char, 33> const escapable_chars{
 std::vector<char32_t> string_to_char32_vector(std::string_view pattern)
 {
   auto size             = static_cast<size_type>(pattern.size());
-  size_type const count = std::count_if(pattern.cbegin(), pattern.cend(), [](char ch) {
-    return is_begin_utf8_char(static_cast<uint8_t>(ch));
-  });
+  size_type const count = std::ranges::count_if(
+    pattern, [](char ch) { return is_begin_utf8_char(static_cast<uint8_t>(ch)); });
   std::vector<char32_t> result(count + 1);
   char32_t* output_ptr  = result.data();
   char const* input_ptr = pattern.data();
@@ -167,7 +168,8 @@ class regex_parser {
   char32_t const* const _pattern_begin;
   char32_t const* _expr_ptr;
   bool _lex_done{false};
-  regex_flags const _flags;
+  regex_flags _flags;                    // current flags; may be modified by inline flags
+  std::stack<regex_flags> _flags_stack;  // flags to restore at the end of each group
   capture_groups const _capture;
 
   int32_t _id_cclass_w{-1};  // alphanumeric [a-zA-Z0-9_]
@@ -215,6 +217,13 @@ class regex_parser {
    */
   char32_t handle_hex()
   {
+    auto const is_hex_digit = [](char32_t c) {
+      return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    };
+    // checking each digit in order also stops at the pattern's null terminator
+    CUDF_EXPECTS(is_hex_digit(_expr_ptr[0]) && is_hex_digit(_expr_ptr[1]),
+                 "invalid regex pattern: incomplete hex escape at position " +
+                   std::to_string(_expr_ptr - _pattern_begin - 2));
     std::string hex(1, static_cast<char>(*_expr_ptr++));
     hex.append(1, static_cast<char>(*_expr_ptr++));
     return static_cast<char32_t>(std::stol(hex, nullptr, 16));  // 16 = hex
@@ -233,7 +242,13 @@ class regex_parser {
 
     auto c = *_expr_ptr++;
     if (c == '\\') {
-      c = *_expr_ptr++;
+      c = *_expr_ptr;
+      // a trailing backslash must not move past the null terminator
+      if (c == 0) {
+        _lex_done = true;
+      } else {
+        ++_expr_ptr;
+      }
       return {true, c};
     }
 
@@ -253,13 +268,15 @@ class regex_parser {
     }
   }
 
-  // for \s and \S
+  // for \s and its complement \S: [\t\n\x0B\f\r ]
   void add_ascii_space_class(std::vector<reclass_range>& ranges, bool negated = false)
   {
     if (!negated) {
-      ranges.push_back({'\t', ' '});
+      ranges.push_back({'\t', '\r'});
+      ranges.push_back({' ', ' '});
     } else {
       ranges.push_back({0, '\t' - 1});
+      ranges.push_back({'\r' + 1, ' ' - 1});
       ranges.push_back({' ' + 1, MAX_REGEX_CHAR});
     }
   }
@@ -274,16 +291,57 @@ class regex_parser {
       ranges.push_back({'_', '_'});
     } else {
       ranges.back().last = 'A' - 1;
-      ranges.push_back({'Z' + 1, 'a' - 1});  // {'_'-1, '_' + 1}
+      ranges.push_back({'Z' + 1, '_' - 1});
+      ranges.push_back({'_' + 1, 'a' - 1});
       ranges.push_back({'z' + 1, MAX_REGEX_CHAR});
     }
   }
 
+  /**
+   * @brief Returns the opposite case of the given code point or the code point if it has no case
+   */
+  static uint32_t swap_case_codepoint(uint32_t codepoint)
+  {
+    static auto const lc = std::locale("C.UTF-8");  // always available
+    auto const cp        = static_cast<wchar_t>(codepoint);
+    return static_cast<uint32_t>(std::isupper(cp, lc) ? std::tolower(cp, lc)
+                                                      : std::toupper(cp, lc));
+  }
+
   char32_t swap_case(char32_t chr)
   {
-    auto const cp = static_cast<wchar_t>(utf8_to_codepoint(chr));
-    auto const lc = std::locale("C.UTF-8");  // always available
-    return codepoint_to_utf8(std::isupper(cp, lc) ? std::tolower(cp, lc) : std::toupper(cp, lc));
+    return codepoint_to_utf8(swap_case_codepoint(utf8_to_codepoint(chr)));
+  }
+
+  /**
+   * @brief Adds ranges for the opposite case of each character in the given range
+   *
+   * Each character is swapped individually since the opposite case characters of
+   * a range are not necessarily a contiguous range themselves.
+   *
+   * @param range Range of UTF-8 encoded characters
+   * @param ranges Output ranges to append to
+   */
+  static void add_swapped_case_ranges(reclass_range const range, std::vector<reclass_range>& ranges)
+  {
+    auto const first = utf8_to_codepoint(range.first);
+    auto const last  = utf8_to_codepoint(range.last);
+    std::vector<uint32_t> swapped;
+    for (auto cp = first; cp <= last; ++cp) {
+      auto const swap_cp = swap_case_codepoint(cp);
+      if (swap_cp != cp) { swapped.push_back(swap_cp); }
+    }
+    std::ranges::sort(swapped);
+    // combine consecutive code points into ranges
+    for (std::size_t idx = 0; idx < swapped.size();) {
+      auto end = idx + 1;
+      while (end < swapped.size() && swapped[end] <= swapped[end - 1] + 1) {
+        ++end;
+      }
+      ranges.push_back(
+        reclass_range{codepoint_to_utf8(swapped[idx]), codepoint_to_utf8(swapped[end - 1])});
+      idx = end;
+    }
   }
 
   int32_t build_cclass()
@@ -304,7 +362,7 @@ class regex_parser {
     auto count_char = 0;
     while (true) {
       count_char++;
-      if (chr == 0) { return 0; }  // malformed '[]'
+      CUDF_EXPECTS(chr != 0, "invalid regex pattern: unterminated character class");
       if (is_quoted) {
         switch (chr) {
           case 'n': chr = '\n'; break;
@@ -358,8 +416,8 @@ class regex_parser {
       // and treats the '-' as a literal value in this cclass in this case.
       if (!is_quoted && chr == '-' && !literals.empty()) {
         auto [q, n_chr] = next_char();
-        if (n_chr == 0) { return 0; }  // malformed: '[x-'
-        if (!q && n_chr == ']') {      // handles: '[x-]'
+        CUDF_EXPECTS(n_chr != 0, "invalid regex pattern: unterminated character class");
+        if (!q && n_chr == ']') {  // handles: '[x-]'
           literals.push_back(chr);
           literals.push_back(0);
           break;
@@ -380,7 +438,8 @@ class regex_parser {
     }
 
     // transform pairs of literals to ranges
-    auto const counter = cuda::counting_iterator<std::size_t>{0};
+    auto const literal_ranges_begin = ranges.size();
+    auto const counter              = cuda::counting_iterator<std::size_t>{0};
     std::transform(counter,
                    counter + (literals.size() / 2),
                    std::back_inserter(ranges),
@@ -394,18 +453,14 @@ class regex_parser {
                      return reclass_range{lhs, rhs};
                    });
     if (is_ignorecase(_flags)) {
-      // add the swapped case ranges
-      std::transform(counter,
-                     counter + (literals.size() / 2),
-                     std::back_inserter(ranges),
-                     [&literals, this](auto idx) {
-                       auto const swap1 = swap_case(literals[idx * 2]);
-                       auto const swap2 = swap_case(literals[idx * 2 + 1]);
-                       return reclass_range{swap1, swap2};
-                     });
+      // add the swapped case ranges for each of the literal ranges
+      auto const literal_ranges_end = ranges.size();
+      for (auto idx = literal_ranges_begin; idx < literal_ranges_end; ++idx) {
+        add_swapped_case_ranges(ranges[idx], ranges);
+      }
     }
     // sort the ranges to help with detecting overlapping entries
-    std::sort(ranges.begin(), ranges.end(), [](auto l, auto r) {
+    std::ranges::sort(ranges, [](auto l, auto r) {
       return l.first == r.first ? l.last < r.last : l.first < r.first;
     });
     // combine overlapping entries: [a-f][c-g] => [a-g]
@@ -419,17 +474,86 @@ class regex_parser {
       }
     }
     // remove any duplicates
-    auto const end = std::unique(
-      ranges.rbegin(), ranges.rend(), [](auto l, auto r) { return l.first == r.first; });
-    ranges.erase(ranges.begin(), ranges.begin() + std::distance(end, ranges.rend()));
+    auto const duplicates =
+      std::ranges::unique(std::views::reverse(ranges), {}, &reclass_range::first);
+    ranges.erase(ranges.begin(), ranges.begin() + std::ranges::distance(duplicates));
 
     _cclass_id = _prog.add_class(reclass{builtins, std::move(ranges)});
     return type;
   }
 
-  int32_t lex(int32_t dot_type)
+  /**
+   * @brief Result of parsing inline flags
+   */
+  struct inline_flags_result {
+    regex_flags on{regex_flags::DEFAULT};   ///< flags to turn on
+    regex_flags off{regex_flags::DEFAULT};  ///< flags to turn off
+    char32_t term{0};  ///< terminating character (')' or ':') or 0 if no inline flags found
+
+    /// @return The given flags with these inline flags applied
+    [[nodiscard]] regex_flags apply(regex_flags flags) const
+    {
+      return static_cast<regex_flags>((flags | on) & ~static_cast<uint32_t>(off));
+    }
+  };
+
+  /**
+   * @brief Parses inline flags `(?ims-ims)` or `(?ims-ims:` at the current expression position
+   *
+   * The current position is expected to be just after the '('.
+   * Only the IGNORECASE (i), MULTILINE (m), and DOTALL (s) flags are supported.
+   * Flags after a '-' are turned off. At least one flag must be specified
+   * and a '-' must be followed by at least one flag.
+   * If found, the expression position is moved past the closing ')' or ':'.
+   *
+   * @return The flags to turn on and off and the terminating character
+   */
+  inline_flags_result parse_inline_flags()
+  {
+    if (*_expr_ptr != '?') { return {}; }
+    auto ptr     = _expr_ptr + 1;
+    uint32_t on  = regex_flags::DEFAULT;
+    uint32_t off = regex_flags::DEFAULT;
+    bool negate  = false;
+    bool pending = true;  // true until a flag is found after the start or the '-'
+    for (; *ptr != 0; ++ptr) {
+      uint32_t flag = 0;
+      switch (*ptr) {
+        case 'i': flag = regex_flags::IGNORECASE; break;
+        case 'm': flag = regex_flags::MULTILINE; break;
+        case 's': flag = regex_flags::DOTALL; break;
+        case '-':
+          if (negate) { return {}; }  // only one '-' is allowed
+          negate  = true;
+          pending = true;
+          continue;
+      }
+      if (flag == 0) { break; }
+      (negate ? off : on) |= flag;
+      pending = false;
+    }
+    if (pending || (*ptr != ')' && *ptr != ':')) { return {}; }
+    _expr_ptr = ptr + 1;
+    return {static_cast<regex_flags>(on), static_cast<regex_flags>(off), *ptr};
+  }
+
+  int32_t lex()
   {
     _chr = 0;
+
+    // consume any flag-only groups: (?i) applies to the remainder of the enclosing group
+    bool found_flags = false;
+    while (!_lex_done && *_expr_ptr == '(') {
+      auto const expr_ptr_save = _expr_ptr++;
+      auto const inline_flags  = parse_inline_flags();
+      if (inline_flags.term != ')') {
+        _expr_ptr = expr_ptr_save;  // not a flag-only group
+        break;
+      }
+      _flags = inline_flags.apply(_flags);
+      _prog.add_flags(inline_flags.on);
+      found_flags = true;
+    }
 
     auto [is_quoted, chr] = next_char();
     if (is_quoted) {
@@ -492,8 +616,8 @@ class regex_parser {
           } else {
             if (_id_cclass_s < 0) { _id_cclass_s = _prog.add_class(cclass_s); }
             _cclass_id = _id_cclass_s;
-            return NCCLASS;
           }
+          return NCCLASS;
         }
         case 'd': {
           if (is_ascii(_flags)) {
@@ -521,21 +645,25 @@ class regex_parser {
           }
           return NCCLASS;
         }
-        case 'b': return BOW;
-        case 'B': return NBOW;
+        case 'b':
+        case 'B': {
+          // non-zero indicates only ASCII characters are word characters
+          _chr = is_ascii(_flags) ? 1 : 0;
+          return chr == 'b' ? BOW : NBOW;
+        }
         case 'A': {
           _chr = chr;
           return BOL;
         }
-        case 'Z': {
-          _chr = chr;
+        case 'Z':
+        case 'z': {
+          _chr = 'Z';  // \z is an alias of \Z
           return EOL;
         }
         default: {
           // let valid escapable chars fall through as literal CHAR
-          if (chr &&
-              (std::find(escapable_chars.begin(), escapable_chars.end(), static_cast<char>(chr)) !=
-               escapable_chars.end())) {
+          if (chr && (std::ranges::find(escapable_chars, static_cast<char>(chr)) !=
+                      escapable_chars.end())) {
             break;
           }
           // anything else is a bad escape so throw an error
@@ -550,7 +678,16 @@ class regex_parser {
     // handle regex characters
     switch (chr) {
       case 0: return END;
-      case '(':
+      case '(': {
+        // flags set inside this group are restored at its closing ')'
+        _flags_stack.push(_flags);
+        // flag-only groups (?i) are consumed above so only the scoped (?i:...) is found here
+        auto const inline_flags = parse_inline_flags();
+        if (inline_flags.term == ':') {
+          _flags = inline_flags.apply(_flags);
+          _prog.add_flags(inline_flags.on);
+          return LBRA_NC;
+        }
         if (*_expr_ptr == '?' && *(_expr_ptr + 1) == ':')  // non-capturing group
         {
           _expr_ptr += 2;
@@ -558,7 +695,15 @@ class regex_parser {
         }
         return (_capture == capture_groups::NON_CAPTURE) ? static_cast<int32_t>(LBRA_NC)
                                                          : static_cast<int32_t>(LBRA);
-      case ')': return RBRA;
+      }
+      case ')':
+        // every '(' that opens a group pushes onto _flags_stack
+        CUDF_EXPECTS(!_flags_stack.empty(),
+                     "invalid regex pattern: unmatched right parenthesis at position " +
+                       std::to_string(_expr_ptr - _pattern_begin - 1));
+        _flags = _flags_stack.top();
+        _flags_stack.pop();
+        return RBRA;
       case '^': {
         if (is_ext_newline(_flags)) {
           _chr = is_multiline(_flags) ? 'S' : 'N';
@@ -578,12 +723,11 @@ class regex_parser {
       case '[': return build_cclass();
       case '.': {
         _chr = is_ext_newline(_flags) ? 'N' : chr;
-        return dot_type;
+        return is_dotall(_flags) ? ANYNL : ANY;
       }
     }
 
-    if (std::find(quantifiers.begin(), quantifiers.end(), static_cast<char>(chr)) ==
-        quantifiers.end()) {
+    if (std::ranges::find(quantifiers, static_cast<char>(chr)) == quantifiers.end()) {
       if (is_ignorecase(_flags)) {
         auto const swap_chr = swap_case(chr);
         _cclass_id =
@@ -594,6 +738,9 @@ class regex_parser {
       return CHAR;
     }
 
+    // handle alternation instruction; an alternative may be empty (e.g. `|a`)
+    if (chr == '|') return OR;
+
     // The quantifiers require at least one "real" previous item.
     // We are throwing errors for invalid quantifiers.
     // Another option is to just return CHAR silently here which effectively
@@ -602,19 +749,17 @@ class regex_parser {
     // are treated as regex expressions and sometimes they are not.
     CUDF_EXPECTS(!_items.empty(), "invalid regex pattern: nothing to repeat at position 0");
 
-    // handle alternation instruction
-    if (chr == '|') return OR;
-
     // Check that the previous item can be used with quantifiers.
     // If the previous item is a capture group, we need to check items inside the
     // capture group can be used with quantifiers too.
     // (Note that capture groups can be nested).
-    auto previous_type = _items.back().type;
+    // a flag-only group (?i) cannot be quantified
+    auto previous_type = found_flags ? static_cast<int32_t>(END) : _items.back().type;
     if (previous_type == RBRA) {  // previous item is a capture group
       // look for matching LBRA
       auto nested_count = 1;
       auto lbra_itr =
-        std::find_if(_items.rbegin(), _items.rend(), [nested_count](auto const& item) mutable {
+        std::ranges::find_if(std::views::reverse(_items), [nested_count](auto const& item) mutable {
           auto const is_closing = (item.type == RBRA);
           auto const is_opening = (item.type == LBRA || item.type == LBRA_NC);
           nested_count += is_closing - is_opening;
@@ -631,9 +776,8 @@ class regex_parser {
       previous_type = (first_valid == lbra_itr) ? (--lbra_itr)->type : first_valid->type;
     }
 
-    if (std::find(valid_preceding_inst_types.begin(),
-                  valid_preceding_inst_types.end(),
-                  previous_type) == valid_preceding_inst_types.end()) {
+    if (std::ranges::find(valid_preceding_inst_types, previous_type) ==
+        valid_preceding_inst_types.end()) {
       CUDF_FAIL("invalid regex pattern: nothing to repeat at position " +
                 std::to_string(_expr_ptr - _pattern_begin - 1));
     }
@@ -660,21 +804,17 @@ class regex_parser {
         return PLUS;
       case '{':  // counted repetition: {n,m}
       {
-        if (!std::isdigit(*_expr_ptr)) { break; }
+        // std::isdigit is undefined for values outside of unsigned char (e.g. UTF-8 characters)
+        auto const is_digit = [](char32_t c) { return c >= '0' && c <= '9'; };
+        if (!is_digit(*_expr_ptr)) { break; }
 
-        // transform char32 to char until null, delimiter, non-digit or end is reached;
+        // transform char32 digits to char until a non-digit (including null) or end is reached;
         // returns the number of chars read/transformed
-        auto transform_until = [](char32_t const* input,
-                                  char32_t const* end,
-                                  char* output,
-                                  std::string_view const delimiters) -> int32_t {
+        auto transform_digits =
+          [is_digit](char32_t const* input, char32_t const* end, char* output) -> int32_t {
           int32_t count = 0;
-          while (*input != 0 && input < end) {
-            auto const ch = static_cast<char>(*input++);
-            // if ch not a digit or ch is a delimiter, we are done
-            if (!std::isdigit(ch) || delimiters.find(ch) != delimiters.npos) { break; }
-            output[count] = ch;
-            ++count;
+          while (input < end && is_digit(*input)) {
+            output[count++] = static_cast<char>(*input++);
           }
           output[count] = 0;  // null-terminate (for the atoi call)
           return count;
@@ -685,7 +825,7 @@ class regex_parser {
         std::array<char, max_read + 1> buffer = {0};  //(max_read + 1);
 
         // get left-side (n) value => min_count
-        auto bytes_read = transform_until(_expr_ptr, _expr_ptr + max_read, buffer.data(), "},");
+        auto bytes_read = transform_digits(_expr_ptr, _expr_ptr + max_read, buffer.data());
         if (_expr_ptr[bytes_read] != '}' && _expr_ptr[bytes_read] != ',') {
           break;  // re-interpret as CHAR
         }
@@ -701,7 +841,7 @@ class regex_parser {
         // get optional right-side (m) value => max_count
         _max_count = _min_count;
         if (*_expr_ptr++ == ',') {
-          bytes_read = transform_until(_expr_ptr, _expr_ptr + max_read, buffer.data(), "}");
+          bytes_read = transform_digits(_expr_ptr, _expr_ptr + max_read, buffer.data());
           if (_expr_ptr[bytes_read] != '}') {
             _expr_ptr = expr_ptr_save;  // abort, rollback and
             break;                      // re-interpret as CHAR
@@ -737,13 +877,60 @@ class regex_parser {
     std::stack<int> lbra_stack;
     auto repeat_start_index = -1;
 
-    for (auto const item : in) {
-      if (item.type != COUNTED && item.type != COUNTED_LAZY) {
+    // Nested counted quantifiers multiply the number of expanded items so the instruction
+    // limit is checked before expanding to avoid large host memory allocations.
+    // Every item other than a group bracket compiles to at least one instruction
+    // in the final program and each capture group compiles to two (LBRA and RBRA)
+    // so their count is a lower bound for the instruction count.
+    // Non-capturing group brackets are removed from the final program. They are bounded
+    // as well since a range with no other items is not repeated more than once.
+    constexpr int64_t max_insts = std::numeric_limits<int16_t>::max();
+    int64_t insts_count         = 0;  // lower bound of the instructions for the items in out
+    auto is_bracket = [](int32_t type) { return type == LBRA || type == LBRA_NC || type == RBRA; };
+    // instructions for an item: 2 for a capture group's LBRA to include its RBRA
+    auto item_insts = [is_bracket](int32_t type) -> int64_t {
+      return (type == LBRA) ? 2 : (is_bracket(type) ? 0 : 1);
+    };
+    auto is_counted = [](int32_t type) { return type == COUNTED || type == COUNTED_LAZY; };
+
+    // index of the matching RBRA for each group opening bracket in the input
+    std::vector<std::size_t> rbra_index(in.size(), in.size());
+    {
+      std::vector<std::size_t> open_groups;  // used as a stack
+      open_groups.reserve(in.size());
+      for (std::size_t idx = 0; idx < in.size(); ++idx) {
+        auto const type = in[idx].type;
+        if ((type == LBRA) || (type == LBRA_NC)) {
+          open_groups.push_back(idx);
+        } else if ((type == RBRA) && !open_groups.empty()) {
+          rbra_index[open_groups.back()] = idx;
+          open_groups.pop_back();
+        }
+      }
+    }
+
+    for (std::size_t idx = 0; idx < in.size(); ++idx) {
+      auto const item = in[idx];
+      // A group repeated zero times (e.g. `(...){0}`) is removed from the output,
+      // so it is skipped here instead of expanding any counted quantifiers inside it.
+      if ((item.type == LBRA) || (item.type == LBRA_NC)) {
+        auto const end_idx = rbra_index[idx];
+        if (((end_idx + 1) < in.size()) && is_counted(in[end_idx + 1].type) &&
+            (in[end_idx + 1].d.count.n == 0) && (in[end_idx + 1].d.count.m == 0)) {
+          // same state as expanding and then erasing the group
+          repeat_start_index = static_cast<int>(out.size());
+          idx                = end_idx + 1;
+          continue;
+        }
+      }
+      if (!is_counted(item.type)) {
         out.push_back(item);
+        insts_count += item_insts(item.type);
         if (item.type == LBRA || item.type == LBRA_NC) {
           lbra_stack.push(out.size() - 1);
           repeat_start_index = -1;
         } else if (item.type == RBRA) {
+          CUDF_EXPECTS(!lbra_stack.empty(), "invalid regex pattern: unmatched right parenthesis");
           repeat_start_index = lbra_stack.top();
           lbra_stack.pop();
         } else if ((item.type & ITEM_MASK) != OPERATOR_MASK) {
@@ -760,9 +947,41 @@ class regex_parser {
         auto const end   = out.end();
 
         // count range values
-        auto const n = item.d.count.n;  // minimum count
-        auto const m = item.d.count.m;  // maximum count
+        int n = item.d.count.n;  // minimum count
+        int m = item.d.count.m;  // maximum count
         assert(n >= 0 && "invalid repeat count value n");
+
+        // compute the size of the expansion before building it
+        int64_t const range_insts = std::transform_reduce(
+          begin, end, int64_t{0}, std::plus<>{}, [item_insts](auto const& itm) {
+            return item_insts(itm.type);
+          });
+        // A capture group repeated more than once has all but its last minimum copy
+        // changed to non-capturing (see below), so those copies have 2 fewer instructions.
+        bool const outer_converted = (n > 1) && ((*begin).type == LBRA);
+        // A range of only group brackets can be left after an inner `{0}` removes its
+        // contents (e.g. `(?:a{0}){999}`). It only matches an empty string so repeating it
+        // more than once has no effect: `{n,m}` is the same as `{1}` for n>0, or `{0,1}`.
+        // This also keeps the brackets from growing without increasing insts_count.
+        // It is not done if a copy would add a capture group, which changes the group count.
+        if (!((n == 0) && (m == 0)) &&
+            ((range_insts == 0) || (outer_converted && (range_insts == 2) && (m == n || m < 0)))) {
+          n = std::min(n, 1);
+          m = 1;
+        }
+        // number of optional repeats: each adds a copy along with a QUEST item
+        int64_t const optional = (m >= 0) ? std::max(m - n, 0) : 0;
+        // number of copies of the range replacing the current one
+        int64_t const copies = n + optional + ((m < 0) && (n == 0));
+        // the QUEST items or the single PLUS/STAR item
+        int64_t const extra_insts = (m >= 0) ? optional : 1;
+        // the first n-1 copies of a repeated capture group are non-capturing
+        int64_t const converted_insts = ((n > 1) && ((*begin).type == LBRA)) ? (2 * (n - 1)) : 0;
+        insts_count += ((copies - 1) * range_insts) + extra_insts - converted_insts;
+        CUDF_EXPECTS(insts_count <= max_insts,
+                     "regex pattern compiles to too many instructions; maximum supported is " +
+                       std::to_string(max_insts));
+
         std::vector<regex_parser::Item> repeat_copy(begin, end);
         // zero-repeat edge-case: need to erase the previous items
         if (n == 0) { out.erase(begin, end); }
@@ -816,10 +1035,8 @@ class regex_parser {
                reprog& prog)
     : _prog(prog), _pattern_begin(pattern), _expr_ptr(pattern), _flags(flags), _capture(capture)
   {
-    auto const dot_type = is_dotall(_flags) ? ANYNL : ANY;
-
     int32_t type = 0;
-    while ((type = lex(dot_type)) != END) {
+    while ((type = lex()) != END) {
       auto const item = [type, chr = _chr, cid = _cclass_id, n = _min_count, m = _max_count] {
         if (type == CCLASS || type == NCCLASS) return Item{type, cid};
         if (type == COUNTED || type == COUNTED_LAZY) return Item{type, n, m};
@@ -983,9 +1200,9 @@ class regex_compiler {
 
   void handle_operator(int token, int subid = 0)
   {
-    if (token == RBRA && --_bracket_count < 0) {
-      // unmatched right paren
-      return;
+    if (token == RBRA) {
+      --_bracket_count;
+      CUDF_EXPECTS(_bracket_count >= 0, "invalid regex pattern: unmatched right parenthesis");
     }
     if (token == LBRA) {
       _bracket_count++;
@@ -996,8 +1213,7 @@ class regex_compiler {
     if (token != RBRA) { push_operator(token, subid); }
 
     static std::vector<int> const tokens{STAR, STAR_LAZY, QUEST, QUEST_LAZY, PLUS, PLUS_LAZY, RBRA};
-    _last_was_and =
-      std::any_of(tokens.cbegin(), tokens.cend(), [token](auto t) { return t == token; });
+    _last_was_and = std::ranges::any_of(tokens, [token](auto t) { return t == token; });
   }
 
   void handle_operand(int token, int subid = 0, char32_t yy = 0, int class_id = 0)
@@ -1009,7 +1225,7 @@ class regex_compiler {
       _prog.inst_at(inst_id).u1.cls_id = class_id;
     } else if (token == CHAR) {
       _prog.inst_at(inst_id).u1.c = yy;
-    } else if (token == BOL || token == EOL || token == ANY) {
+    } else if (token == BOL || token == EOL || token == ANY || token == BOW || token == NBOW) {
       _prog.inst_at(inst_id).u1.c = yy;
     }
     push_and(inst_id, inst_id);
@@ -1043,12 +1259,19 @@ class regex_compiler {
         token      = LBRA;
       }
 
+      // An empty alternative (e.g. `a|`, `(a|)`, or `(|a)`) has no operand.
+      // Add an empty one so the OR uses the correct operands in the correct order.
+      if ((token == OR || token == RBRA) && !_last_was_and) { handle_operand(NOP, push_subid); }
+
       if ((token & ITEM_MASK) == OPERATOR_MASK) {
         handle_operator(token, push_subid);
       } else {
         handle_operand(token, push_subid, item.d.chr, item.d.cclass_id);
       }
     }
+
+    // The last alternative may be empty (e.g. `a|`)
+    if (!items.empty() && !_last_was_and) { handle_operand(NOP, push_subid); }
 
     // Close with a low priority operator
     eval_until(START);
@@ -1074,12 +1297,20 @@ reprog reprog::create_from(std::string_view pattern,
   reprog rtn(flags);
   auto pattern32 = string_to_char32_vector(pattern);
   regex_compiler const compiler(pattern32.data(), flags, capture, rtn);
+  // The device executor (relist in regex.inl) stores instruction ids and
+  // active-state counts as int16_t to minimize per-thread working memory.
+  CUDF_EXPECTS(rtn.insts_count() <= std::numeric_limits<int16_t>::max(),
+               "regex pattern compiles to too many instructions (" +
+                 std::to_string(rtn.insts_count()) + "); maximum supported is " +
+                 std::to_string(std::numeric_limits<int16_t>::max()));
   // for debugging, it can be helpful to call rtn.print() here to dump
   // out the instructions that have been created from the given pattern
   return rtn;
 }
 
 reprog::reprog(regex_flags flags) : _flags{flags} {}
+
+void reprog::add_flags(regex_flags flags) { _flags = static_cast<regex_flags>(_flags | flags); }
 
 void reprog::optimize() { collapse_nops(); }
 
@@ -1088,7 +1319,7 @@ void reprog::finalize() { build_start_ids(); }
 void reprog::collapse_nops()
 {
   // treat non-capturing LBRAs/RBRAs as NOP
-  std::transform(_insts.begin(), _insts.end(), _insts.begin(), [](auto inst) {
+  std::ranges::transform(_insts, _insts.begin(), [](auto inst) {
     if ((inst.type == LBRA || inst.type == RBRA) && (inst.u1.subid < 1)) { inst.type = NOP; }
     return inst;
   });
@@ -1102,7 +1333,7 @@ void reprog::collapse_nops()
   };
 
   // create new routes around NOP chains
-  std::transform(_insts.begin(), _insts.end(), _insts.begin(), [find_next_op](auto inst) {
+  std::ranges::transform(_insts, _insts.begin(), [find_next_op](auto inst) {
     if (inst.type != NOP) {
       inst.u2.next_id = find_next_op(inst.u2.next_id);
       if (inst.type == OR) { inst.u1.right_id = find_next_op(inst.u1.right_id); }
@@ -1122,11 +1353,11 @@ void reprog::collapse_nops()
     });
 
   // remove the NOP instructions
-  auto end = std::remove_if(_insts.begin(), _insts.end(), [](auto i) { return i.type == NOP; });
-  _insts.resize(std::distance(_insts.begin(), end));
+  auto const nops = std::ranges::remove_if(_insts, [](auto i) { return i.type == NOP; });
+  _insts.erase(nops.begin(), nops.end());
 
   // fix up the ids on the remaining instructions using the id_map
-  std::transform(_insts.begin(), _insts.end(), _insts.begin(), [id_map](auto inst) {
+  std::ranges::transform(_insts, _insts.begin(), [id_map](auto inst) {
     inst.u2.next_id = id_map[inst.u2.next_id];
     if (inst.type == OR) { inst.u1.right_id = id_map[inst.u1.right_id]; }
     return inst;
@@ -1140,17 +1371,20 @@ void reprog::collapse_nops()
 void reprog::build_start_ids()
 {
   _startinst_ids.clear();
+  // each instruction is only expanded once; paths through OR instructions
+  // may converge (e.g. `(?:|)(?:|)`) and would otherwise be expanded repeatedly
+  std::vector<bool> visited(_insts.size(), false);
   std::stack<int> ids;
   ids.push(_startinst_id);
   while (!ids.empty()) {
     int const id = ids.top();
     ids.pop();
+    if (visited[id]) { continue; }
+    visited[id]        = true;
     reinst const& inst = _insts[id];
     if (inst.type == OR) {
-      if (inst.u2.left_id != id)  // prevents infinite while-loop here
-        ids.push(inst.u2.left_id);
-      if (inst.u1.right_id != id)  // prevents infinite while-loop here
-        ids.push(inst.u1.right_id);
+      ids.push(inst.u2.left_id);
+      ids.push(inst.u1.right_id);
     } else {
       _startinst_ids.push_back(id);
     }
@@ -1159,7 +1393,7 @@ void reprog::build_start_ids()
 }
 
 /**
- * @brief Check a specific instruction for errors.
+ * @brief Check regex instruction set for any errors.
  *
  * Currently this is checking for an infinite-loop condition as documented in this issue:
  * https://github.com/NVIDIA/cudf/issues/10006
@@ -1174,48 +1408,58 @@ void reprog::build_start_ids()
  *   5:     END
  * ```
  *
- * Following the example above, the instruction at `id==1` (OR)
- * is being checked. If the instruction path returns to `id==1`
- * without including the `0==CHAR` or `5==END` as in this example,
+ * Following the example above, if the instruction path from the OR at `id==1`
+ * returns to `id==1` without including the `0==CHAR` or `5==END` as in this example,
  * then this would cause the runtime to go into an infinite-loop.
  *
  * It appears this example pattern is not valid. But Python interprets
  * its behavior similarly to pattern `(A*)`. Handling this in the same
  * way does not look feasible with the current implementation.
  *
+ * The OR instructions connected through only capture group and zero-width assertion
+ * instructions (e.g. `^` and `\b`) form a graph and any cycle in this graph is an error.
+ * The cycles are found with a single depth-first search so paths that converge
+ * (e.g. `(?:|)(?:|)`) are only visited once.
+ *
  * @throw cudf::logic_error if instruction logic error is found
- *
- * @param id Instruction to check if repeated.
- * @param next_id Next instruction to process.
- */
-void reprog::check_for_errors(int32_t id, int32_t next_id)
-{
-  auto inst = inst_at(next_id);
-  while (inst.type == LBRA || inst.type == RBRA) {
-    next_id = inst.u2.next_id;
-    inst    = inst_at(next_id);
-  }
-  if (inst.type == OR) {
-    CUDF_EXPECTS(next_id != id, "Unsupported regex pattern");
-    check_for_errors(id, inst.u2.left_id);
-    check_for_errors(id, inst.u1.right_id);
-  }
-}
-
-/**
- * @brief Check regex instruction set for any errors.
- *
- * Currently, this checks for OR instructions that eventually point back to themselves with only
- * intervening capture group instructions between causing an infinite-loop during runtime
- * evaluation.
  */
 void reprog::check_for_errors()
 {
-  for (auto id = 0; id < insts_count(); ++id) {
-    auto const inst = inst_at(id);
-    if (inst.type == OR) {
-      check_for_errors(id, inst.u2.left_id);
-      check_for_errors(id, inst.u1.right_id);
+  auto const count = insts_count();
+  // returns the OR instruction reached from id through only capture group and
+  // zero-width assertion instructions or -1
+  auto next_or = [this](int32_t id) {
+    auto inst = inst_at(id);
+    while (inst.type == LBRA || inst.type == RBRA || inst.type == BOL || inst.type == EOL ||
+           inst.type == BOW || inst.type == NBOW) {
+      id   = inst.u2.next_id;
+      inst = inst_at(id);
+    }
+    return inst.type == OR ? id : -1;
+  };
+
+  enum class state : uint8_t { UNVISITED, ACTIVE, DONE };
+  std::vector<state> states(count, state::UNVISITED);
+  std::stack<std::pair<int32_t, int32_t>> path;  // (OR instruction id, next branch to visit)
+  for (auto root = 0; root < count; ++root) {
+    if (inst_at(root).type != OR || states[root] != state::UNVISITED) { continue; }
+    states[root] = state::ACTIVE;
+    path.emplace(root, 0);
+    while (!path.empty()) {
+      auto& [id, branch] = path.top();
+      if (branch == 2) {
+        states[id] = state::DONE;
+        path.pop();
+        continue;
+      }
+      auto const inst = inst_at(id);
+      auto const next = next_or(branch++ == 0 ? inst.u2.left_id : inst.u1.right_id);
+      if (next < 0) { continue; }
+      CUDF_EXPECTS(states[next] != state::ACTIVE, "Unsupported regex pattern");
+      if (states[next] == state::UNVISITED) {
+        states[next] = state::ACTIVE;
+        path.emplace(next, 0);
+      }
     }
   }
 }
@@ -1343,8 +1587,8 @@ void reprog::print() const
       }
       case CCLASS: printf(" CCLASS cls=%d , next=%d", inst.u1.cls_id, inst.u2.next_id); break;
       case NCCLASS: printf("NCCLASS cls=%d, next=%d", inst.u1.cls_id, inst.u2.next_id); break;
-      case BOW: printf("    BOW next=%d", inst.u2.next_id); break;
-      case NBOW: printf("   NBOW next=%d", inst.u2.next_id); break;
+      case BOW: printf("    BOW%s next=%d", inst.u1.c ? " (ascii)" : "", inst.u2.next_id); break;
+      case NBOW: printf("   NBOW%s next=%d", inst.u1.c ? " (ascii)" : "", inst.u2.next_id); break;
       case END: printf("    END"); break;
     }
     printf("\n");

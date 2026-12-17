@@ -7,6 +7,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/strings/convert/convert_floats.hpp>
 #include <cudf/strings/detail/convert/string_to_float.cuh>
 #include <cudf/strings/detail/converters.hpp>
@@ -15,12 +16,11 @@
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
-#include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
-#include <rmm/exec_policy.hpp>
-
+#include <cuda/buffer>
 #include <cuda/iterator>
+#include <cuda/std/concepts>
 #include <cuda/stream>
 #include <thrust/transform.h>
 
@@ -56,14 +56,14 @@ struct string_to_float_fn {
  * The output_column is expected to be one of the float types only.
  */
 struct dispatch_to_floats_fn {
-  template <typename FloatType>
+  template <cuda::std::floating_point FloatType>
   void operator()(column_device_view const& strings_column,
                   mutable_column_view& output_column,
-                  cuda::stream_ref stream) const
-    requires(std::is_floating_point_v<FloatType>)
+                  cuda::stream_ref stream,
+                  cudf::memory_resources mr) const
   {
     auto d_results = output_column.data<FloatType>();
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       cuda::counting_iterator<size_type>{0},
                       cuda::counting_iterator<size_type>{strings_column.size()},
                       d_results,
@@ -71,8 +71,10 @@ struct dispatch_to_floats_fn {
   }
   // non-integral types throw an exception
   template <typename T>
-  void operator()(column_device_view const&, mutable_column_view&, cuda::stream_ref) const
-    requires(not std::is_floating_point_v<T>)
+  void operator()(column_device_view const&,
+                  mutable_column_view&,
+                  cuda::stream_ref,
+                  cudf::memory_resources) const
   {
     CUDF_FAIL("Output for to_floats must be a float type.");
   }
@@ -84,14 +86,13 @@ struct dispatch_to_floats_fn {
 std::unique_ptr<column> to_floats(strings_column_view const& input,
                                   data_type output_type,
                                   cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr)
+                                  cudf::memory_resources mr)
 {
   size_type strings_count = input.size();
   if (strings_count == 0) {
-    return make_numeric_column(
-      output_type, 0, mask_state::UNALLOCATED, stream, cudf::get_current_device_resource_ref());
+    return make_numeric_column(output_type, 0, mask_state::UNALLOCATED, stream, mr);
   }
-  auto strings_column = column_device_view::create(input.parent(), stream);
+  auto strings_column = column_device_view::create(input.parent(), stream, mr.as_temporary());
   auto d_strings      = *strings_column;
   // create float output column copying the strings null-mask
   auto results      = make_numeric_column(output_type,
@@ -102,7 +103,7 @@ std::unique_ptr<column> to_floats(strings_column_view const& input,
                                      mr);
   auto results_view = results->mutable_view();
   // fill output column with floats
-  type_dispatcher(output_type, dispatch_to_floats_fn{}, d_strings, results_view, stream);
+  type_dispatcher(output_type, dispatch_to_floats_fn{}, d_strings, results_view, stream, mr);
   results->set_null_count(input.null_count());
   return results;
 }
@@ -114,7 +115,7 @@ std::unique_ptr<column> to_floats(strings_column_view const& input,
 std::unique_ptr<column> to_floats(strings_column_view const& input,
                                   data_type output_type,
                                   cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr)
+                                  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::to_floats(input, output_type, stream, mr);
@@ -383,25 +384,25 @@ struct from_floats_fn {
  * The template function declaration ensures only float types are allowed.
  */
 struct dispatch_from_floats_fn {
-  template <typename FloatType>
+  template <cuda::std::floating_point FloatType>
   std::unique_ptr<column> operator()(column_view const& floats,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr) const
-    requires(std::is_floating_point_v<FloatType>)
+                                     cudf::memory_resources mr) const
   {
     size_type strings_count = floats.size();
-    auto column             = column_device_view::create(floats, stream);
+    auto column             = column_device_view::create(floats, stream, mr.as_temporary());
     auto d_column           = *column;
 
     // copy the null mask
-    rmm::device_buffer null_mask = cudf::detail::copy_bitmask(floats, stream, mr);
+    cuda::device_buffer<cudf::bitmask_type> null_mask =
+      cudf::detail::copy_bitmask(floats, stream, mr);
 
     auto [offsets, chars] =
       make_strings_children(from_floats_fn<FloatType>{d_column}, strings_count, stream, mr);
 
     return make_strings_column(strings_count,
                                std::move(offsets),
-                               chars.release(),
+                               std::move(chars),
                                floats.null_count(),
                                std::move(null_mask));
   }
@@ -410,8 +411,7 @@ struct dispatch_from_floats_fn {
   template <typename T>
   std::unique_ptr<column> operator()(column_view const&,
                                      cuda::stream_ref,
-                                     rmm::device_async_resource_ref) const
-    requires(not std::is_floating_point_v<T>)
+                                     cudf::memory_resources) const
   {
     CUDF_FAIL("Values for from_floats function must be a float type.");
   }
@@ -422,7 +422,7 @@ struct dispatch_from_floats_fn {
 // This will convert all float column types into a strings column.
 std::unique_ptr<column> from_floats(column_view const& floats,
                                     cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
+                                    cudf::memory_resources mr)
 {
   size_type strings_count = floats.size();
   if (strings_count == 0) return make_empty_column(type_id::STRING);
@@ -435,7 +435,7 @@ std::unique_ptr<column> from_floats(column_view const& floats,
 // external API
 std::unique_ptr<column> from_floats(column_view const& floats,
                                     cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
+                                    cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::from_floats(floats, stream, mr);
@@ -444,9 +444,9 @@ std::unique_ptr<column> from_floats(column_view const& floats,
 namespace detail {
 std::unique_ptr<column> is_float(strings_column_view const& input,
                                  cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cudf::memory_resources mr)
 {
-  auto strings_column = column_device_view::create(input.parent(), stream);
+  auto strings_column = column_device_view::create(input.parent(), stream, mr.as_temporary());
   auto d_column       = *strings_column;
   // create output column
   auto results   = make_numeric_column(data_type{type_id::BOOL8},
@@ -457,7 +457,7 @@ std::unique_ptr<column> is_float(strings_column_view const& input,
                                      mr);
   auto d_results = results->mutable_view().data<bool>();
   // check strings for valid float chars
-  thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     cuda::counting_iterator<size_type>{0},
                     cuda::counting_iterator<size_type>{input.size()},
                     d_results,
@@ -474,7 +474,7 @@ std::unique_ptr<column> is_float(strings_column_view const& input,
 // external API
 std::unique_ptr<column> is_float(strings_column_view const& input,
                                  cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::is_float(input, stream, mr);

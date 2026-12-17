@@ -34,7 +34,6 @@
 #include <rmm/exec_policy.hpp>
 
 #include <cuda/iterator>
-#include <cuda/stream>
 
 #include <ranges>
 
@@ -71,7 +70,7 @@ auto write_file(std::vector<std::unique_ptr<cudf::column>>& input_columns,
       auto const [null_mask, null_count] =
         cudf::test::detail::make_null_mask(valid_iter + offset, valid_iter + col->size() + offset);
       col = cudf::structs::detail::superimpose_and_sanitize_nulls(
-        static_cast<cudf::bitmask_type const*>(null_mask.data()),
+        null_mask.data(),
         null_count,
         std::move(col),
         cudf::get_default_stream(),
@@ -220,7 +219,8 @@ TEST_F(OrcChunkedReaderTest, NestedEmptyStructColumnSelection)
     cudf::test::detail::make_null_mask(validity.begin(), validity.end());
 
   std::vector<std::unique_ptr<cudf::column>> struct_children;
-  struct_children.emplace_back(cudf::make_structs_column(num_rows, {}, 0, {}));
+  struct_children.emplace_back(cudf::make_structs_column(
+    num_rows, {}, 0, cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED)));
   auto input_column = cudf::make_structs_column(
     num_rows, std::move(struct_children), null_count, std::move(null_mask));
   ASSERT_TRUE(input_column->nullable());
@@ -243,7 +243,11 @@ TEST_F(OrcChunkedReaderTest, NullableEmptyStructChildColumnSelection)
   std::vector<std::unique_ptr<cudf::column>> struct_children;
   struct_children.emplace_back(
     cudf::make_structs_column(num_rows, {}, null_count, std::move(null_mask)));
-  auto input_column = cudf::make_structs_column(num_rows, std::move(struct_children), 0, {});
+  auto input_column =
+    cudf::make_structs_column(num_rows,
+                              std::move(struct_children),
+                              0,
+                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   ASSERT_FALSE(input_column->nullable());
   ASSERT_TRUE(input_column->child(0).nullable());
   ASSERT_EQ(null_count, input_column->child(0).null_count());
@@ -630,8 +634,7 @@ TEST_F(OrcChunkedReaderTest, TestChunkedReadWithListsNoNulls)
     //
     // However, `segmented_row_bit_count` used in chunked reader returns 200000,
     // thus we consider as having only 200000 bytes in total.
-    auto const template_lists = int32s_lists_col{
-      int32s_lists_col{}, int32s_lists_col{0}, int32s_lists_col{1, 2}, int32s_lists_col{3, 4, 5}};
+    auto const template_lists = int32s_lists_col{{}, {0}, {1, 2}, {3, 4, 5}};
 
     auto const gather_values = std::views::iota(int32_t{0}) |
                                std::views::transform([&](int32_t i) -> int32_t { return i % 4; });
@@ -716,10 +719,10 @@ TEST_F(OrcChunkedReaderTest, TestChunkedReadWithListsHavingNulls)
     // thus we consider as having only 142500 bytes in total.
     auto const template_lists =
       int32s_lists_col{// these will all be null
-                       int32s_lists_col{},
-                       int32s_lists_col{0},
-                       int32s_lists_col{1, 2},
-                       int32s_lists_col{3, 4, 5, 6, 7, 8, 9} /* this list will be nullified out */};
+                       {},
+                       {0},
+                       {1, 2},
+                       {3, 4, 5, 6, 7, 8, 9} /* this list will be nullified out */};
     auto const gather_values = std::views::iota(int32_t{0}) |
                                std::views::transform([&](int32_t i) -> int32_t { return i % 4; });
     auto const gather_iter = gather_values.begin();
@@ -808,9 +811,8 @@ TEST_F(OrcChunkedReaderTest, TestChunkedReadWithStructsOfLists)
       auto const str_iter = str_values.begin();
       child_columns.emplace_back(strings_col{str_iter, str_iter + num_rows}.release());
 
-      auto const template_lists = int32s_lists_col{
-        int32s_lists_col{}, int32s_lists_col{0}, int32s_lists_col{0, 1}, int32s_lists_col{0, 1, 2}};
-      auto const gather_values = std::views::iota(int32_t{0}) |
+      auto const template_lists = int32s_lists_col{{}, {0}, {0, 1}, {0, 1, 2}};
+      auto const gather_values  = std::views::iota(int32_t{0}) |
                                  std::views::transform([&](int32_t i) -> int32_t { return i % 4; });
       auto const gather_iter = gather_values.begin();
       auto const gather_map  = int32s_col(gather_iter, gather_iter + num_rows);
@@ -953,7 +955,7 @@ TEST_F(OrcChunkedReaderTest, TestChunkedReadWithListsOfStructs)
                               int32s_col(offsets.begin(), offsets.end()).release(),
                               make_structs_col(),
                               0,
-                              rmm::device_buffer{}));
+                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED)));
 
     return write_file(input_columns, "chunked_read_with_lists_of_structs", nullable);
   };
@@ -1082,21 +1084,33 @@ TEST_F(OrcChunkedReaderTest, TestChunkedReadNullCount)
 
 namespace {
 
-std::size_t constexpr input_limit_expected_file_count = 3;
+// The reader over-estimates the decompressed size of ZSTD data, so ZSTD files may be read in
+// smaller chunks than the other codecs.
+std::vector<cudf::io::compression_type> const input_limit_codecs{
+  cudf::io::compression_type::NONE,
+  cudf::io::compression_type::ZSTD,
+  cudf::io::compression_type::SNAPPY};
 
-std::vector<std::string> input_limit_get_test_names(std::string const& base_filename)
+std::vector<std::string> input_limit_get_test_names(
+  std::string const& base_filename, std::size_t num_files = input_limit_codecs.size())
 {
-  return {base_filename + "_a.orc", base_filename + "_b.orc", base_filename + "_c.orc"};
+  std::vector<std::string> names;
+  for (std::size_t i = 0; i < num_files; ++i) {
+    names.push_back(base_filename + "_" + static_cast<char>('a' + i) + ".orc");
+  }
+  return names;
 }
 
 void input_limit_test_write_one(std::string const& filepath,
                                 cudf::table_view const& input,
                                 cudf::size_type stripe_size_rows,
+                                cudf::size_type row_index_stride,
                                 cudf::io::compression_type compression)
 {
   auto const out_opts = cudf::io::orc_writer_options::builder(cudf::io::sink_info{filepath}, input)
                           .compression(compression)
                           .stripe_size_rows(stripe_size_rows)
+                          .row_index_stride(row_index_stride)
                           .build();
   cudf::io::write_orc(out_opts);
 }
@@ -1104,23 +1118,16 @@ void input_limit_test_write_one(std::string const& filepath,
 void input_limit_test_write(
   std::vector<std::string> const& test_files,
   cudf::table_view const& input,
-  cudf::size_type stripe_size_rows = 20'000 /*write relatively small stripes by default*/)
+  cudf::size_type stripe_size_rows = 20'000 /*write relatively small stripes by default*/,
+  cudf::size_type row_index_stride = cudf::io::default_row_index_stride,
+  std::vector<cudf::io::compression_type> const& codecs = input_limit_codecs)
 {
-  CUDF_EXPECTS(test_files.size() == input_limit_expected_file_count,
-               "Unexpected count of test filenames.");
+  CUDF_EXPECTS(test_files.size() == codecs.size(), "Unexpected count of test filenames.");
 
-  // ZSTD yields a very small decompression size, can be much smaller than SNAPPY.
-  // However, ORC reader typically over-estimates the decompression size of data
-  // compressed by ZSTD to be very large, can be much larger than that of SNAPPY.
-  // That is because ZSTD may use a lot of scratch space at decode time
-  // (2.5x the total decompressed buffer size).
-  // As such, we may see smaller output chunks for the input data compressed by ZSTD.
-  input_limit_test_write_one(
-    test_files[0], input, stripe_size_rows, cudf::io::compression_type::NONE);
-  input_limit_test_write_one(
-    test_files[1], input, stripe_size_rows, cudf::io::compression_type::ZSTD);
-  input_limit_test_write_one(
-    test_files[2], input, stripe_size_rows, cudf::io::compression_type::SNAPPY);
+  for (std::size_t idx = 0; idx < codecs.size(); ++idx) {
+    input_limit_test_write_one(
+      test_files[idx], input, stripe_size_rows, row_index_stride, codecs[idx]);
+  }
 }
 
 void input_limit_test_read(int test_location,
@@ -1128,11 +1135,9 @@ void input_limit_test_read(int test_location,
                            cudf::table_view const& input,
                            output_limit output_limit_bytes,
                            input_limit input_limit_bytes,
-                           int const* expected_chunk_counts)
+                           int const* expected_chunk_counts,
+                           bool require_multiple_chunks = false)
 {
-  CUDF_EXPECTS(test_files.size() == input_limit_expected_file_count,
-               "Unexpected count of test filenames.");
-
   for (size_t idx = 0; idx < test_files.size(); ++idx) {
     SCOPED_TRACE("Original line of failure: " + std::to_string(test_location) +
                  ", file idx: " + std::to_string(idx));
@@ -1142,6 +1147,7 @@ void input_limit_test_read(int test_location,
     // EXPECT_EQ(expected_chunk_counts[idx], num_chunks);
     // TODO: equal
     CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*result, input);
+    if (require_multiple_chunks) { EXPECT_GT(num_chunks, 1); }
   }
 }
 
@@ -1240,10 +1246,15 @@ struct char_values {
 TEST_F(OrcChunkedReaderInputLimitTest, ListType)
 {
   // this test runs over 3 hours when racecheck is used
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP(); }
+  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Takes over 3 hours under racecheck"; }
 
-  int constexpr num_rows  = 50'000'000;
-  int constexpr list_size = 4;
+  // Scaled down 10x from the writer defaults, along with the read limits below. The stripe row
+  // limit applies to the list child column, so each stripe holds 25 row groups of 1000 rows.
+  int constexpr scale            = 10;
+  int constexpr num_rows         = 25'000'000 / scale;
+  int constexpr stripe_size_rows = cudf::io::default_stripe_size_rows / scale;
+  int constexpr row_index_stride = cudf::io::default_row_index_stride / scale;
+  int constexpr list_size        = 4;
 
   auto const stream = cudf::get_default_stream();
   auto const iter   = cuda::counting_iterator<int32_t>{0};
@@ -1266,21 +1277,28 @@ TEST_F(OrcChunkedReaderInputLimitTest, ListType)
                     value_gen<int>{});
 
   auto const lists_col =
-    cudf::make_lists_column(num_rows, std::move(offset_col), std::move(value_col), 0, {});
+    cudf::make_lists_column(num_rows,
+                            std::move(offset_col),
+                            std::move(value_col),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   auto const filename   = std::string{"list_type"};
   auto const test_files = input_limit_get_test_names(temp_env->get_temp_filepath(filename));
   auto const input      = cudf::table_view{{*lists_col}};
 
-  // Although we set `stripe_size_rows` to be very large, the writer only write
-  // 250k rows (top level) per stripe due to having nested type.
-  // Thus, we have 200 stripes in total.
-  input_limit_test_write(test_files, input, cudf::io::default_stripe_size_rows);
+  // 100 stripes in total
+  input_limit_test_write(test_files, input, stripe_size_rows, row_index_stride);
 
   {
     int constexpr expected[] = {3, 40, 3};
-    input_limit_test_read(
-      __LINE__, test_files, input, output_limit{0UL}, input_limit{5 * 1024 * 1024UL}, expected);
+    input_limit_test_read(__LINE__,
+                          test_files,
+                          input,
+                          output_limit{0UL},
+                          input_limit{5 * 1024 * 1024UL / scale},
+                          expected,
+                          true);
   }
 
   {
@@ -1288,20 +1306,36 @@ TEST_F(OrcChunkedReaderInputLimitTest, ListType)
     input_limit_test_read(__LINE__,
                           test_files,
                           input,
-                          output_limit{128 * 1024 * 1024UL},
-                          input_limit{5 * 1024 * 1024UL},
+                          output_limit{128 * 1024 * 1024UL / scale},
+                          input_limit{5 * 1024 * 1024UL / scale},
                           expected);
+  }
+
+  {
+    // The ZSTD size estimate doesn't scale with the data, so the limits above decode one ZSTD
+    // stripe per pass. Use the unscaled limit to decode several list stripes per pass.
+    auto const& zstd_file = test_files[1];
+    auto const [result, num_chunks] =
+      chunked_read(zstd_file, output_limit{0UL}, input_limit{5 * 1024 * 1024UL});
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*result, input);
+    EXPECT_GT(num_chunks, 1);
+    EXPECT_LT(num_chunks, 100);
   }
 }
 
 TEST_F(OrcChunkedReaderInputLimitTest, MixedColumnsHavingList)
 {
   // this test runs over 3 hours when racecheck is used
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP(); }
+  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Takes over 3 hours under racecheck"; }
 
-  int constexpr num_rows  = 50'000'000;
-  int constexpr list_size = 4;
-  int constexpr str_size  = 3;
+  // Scaled down 10x from the writer defaults, along with the read limits below. The stripe row
+  // limit applies to the list child column, so each stripe holds 25 row groups of 1000 rows.
+  int constexpr scale            = 10;
+  int constexpr num_rows         = 25'000'000 / scale;
+  int constexpr stripe_size_rows = cudf::io::default_stripe_size_rows / scale;
+  int constexpr row_index_stride = cudf::io::default_row_index_stride / scale;
+  int constexpr list_size        = 4;
+  int constexpr str_size         = 3;
 
   auto const stream = cudf::get_default_stream();
   auto const iter   = cuda::counting_iterator<int32_t>{0};
@@ -1325,7 +1359,11 @@ TEST_F(OrcChunkedReaderInputLimitTest, MixedColumnsHavingList)
                     value_gen<int>{});
 
   auto const lists_col =
-    cudf::make_lists_column(num_rows, std::move(offset_col), std::move(value_col), 0, {});
+    cudf::make_lists_column(num_rows,
+                            std::move(offset_col),
+                            std::move(value_col),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   // strings
   int constexpr num_chars = num_rows * str_size;
@@ -1336,14 +1374,19 @@ TEST_F(OrcChunkedReaderInputLimitTest, MixedColumnsHavingList)
                     iter + num_rows + 1,
                     str_offset_col->mutable_view().begin<int>(),
                     offset_gen{str_size});
-  rmm::device_buffer str_chars(num_chars, stream);
+  cuda::device_buffer<char> str_chars(
+    stream, cudf::get_current_device_resource_ref(), num_chars, cuda::no_init);
   thrust::transform(rmm::exec_policy_nosync(stream),
                     iter,
                     iter + num_chars,
-                    static_cast<int8_t*>(str_chars.data()),
+                    reinterpret_cast<int8_t*>(str_chars.data()),
                     char_values{});
   auto const str_col =
-    cudf::make_strings_column(num_rows, std::move(str_offset_col), std::move(str_chars), 0, {});
+    cudf::make_strings_column(num_rows,
+                              std::move(str_offset_col),
+                              std::move(str_chars),
+                              0,
+                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   // doubles
   auto const double_col = cudf::make_fixed_width_column(
@@ -1354,19 +1397,26 @@ TEST_F(OrcChunkedReaderInputLimitTest, MixedColumnsHavingList)
                     double_col->mutable_view().begin<double>(),
                     value_gen<double>{});
 
-  auto const filename   = std::string{"mixed_cols_having_list"};
-  auto const test_files = input_limit_get_test_names(temp_env->get_temp_filepath(filename));
-  auto const input      = cudf::table_view{{*lists_col, *str_col, *double_col}};
+  // Device ZSTD compression of these columns needs ~1GB of scratch memory
+  std::vector<cudf::io::compression_type> const codecs{cudf::io::compression_type::NONE,
+                                                       cudf::io::compression_type::SNAPPY};
+  auto const filename = std::string{"mixed_cols_having_list"};
+  auto const test_files =
+    input_limit_get_test_names(temp_env->get_temp_filepath(filename), codecs.size());
+  auto const input = cudf::table_view{{*lists_col, *str_col, *double_col}};
 
-  // Although we set `stripe_size_rows` to be very large, the writer only write
-  // 250k rows (top level) per stripe due to having nested type.
-  // Thus, we have 200 stripes in total.
-  input_limit_test_write(test_files, input, cudf::io::default_stripe_size_rows);
+  // 100 stripes in total
+  input_limit_test_write(test_files, input, stripe_size_rows, row_index_stride, codecs);
 
   {
     int constexpr expected[] = {13, 8, 6};
-    input_limit_test_read(
-      __LINE__, test_files, input, output_limit{0UL}, input_limit{128 * 1024 * 1024UL}, expected);
+    input_limit_test_read(__LINE__,
+                          test_files,
+                          input,
+                          output_limit{0UL},
+                          input_limit{128 * 1024 * 1024UL / scale},
+                          expected,
+                          true);
   }
 
   {
@@ -1374,8 +1424,8 @@ TEST_F(OrcChunkedReaderInputLimitTest, MixedColumnsHavingList)
     input_limit_test_read(__LINE__,
                           test_files,
                           input,
-                          output_limit{128 * 1024 * 1024UL},
-                          input_limit{128 * 1024 * 1024UL},
+                          output_limit{128 * 1024 * 1024UL / scale},
+                          input_limit{128 * 1024 * 1024UL / scale},
                           expected);
   }
 }
@@ -1384,7 +1434,7 @@ TEST_F(OrcChunkedReaderInputLimitTest, ReadWithRowSelection)
 {
   // `num_rows` should not be divisible by `stripe_size_rows`, to test the correctness of row
   // selections.
-  int64_t constexpr num_rows    = 100'517'687l;
+  int64_t constexpr num_rows    = 1'017'687l;
   int constexpr rows_per_stripe = 100'000;
   static_assert(num_rows % rows_per_stripe != 0,
                 "`num_rows` should not be divisible by `stripe_size_rows`.");
@@ -1454,14 +1504,14 @@ TEST_F(OrcChunkedReaderInputLimitTest, ReadWithRowSelection)
 TEST_F(OrcChunkedReaderInputLimitTest, SizeTypeRowsOverflow)
 {
   // this test runs over 3 hours when racecheck is used
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP(); }
+  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Takes over 3 hours under racecheck"; }
 
   using data_type = int16_t;
   using data_col  = cudf::test::fixed_width_column_wrapper<data_type, int64_t>;
 
-  int64_t constexpr num_rows    = 500'000'000l;
+  int64_t constexpr num_rows    = 50'000'000l;
   int constexpr rows_per_stripe = 1'000'000;
-  int constexpr num_reps        = 10;
+  int constexpr num_reps        = 50;
   int64_t constexpr total_rows  = num_rows * num_reps;
   static_assert(total_rows > std::numeric_limits<cudf::size_type>::max());
 

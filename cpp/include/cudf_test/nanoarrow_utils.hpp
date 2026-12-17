@@ -13,18 +13,17 @@
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
-#include <cudf/utilities/traits.hpp>
 #include <cudf/wrappers/durations.hpp>
 
+#include <cuda/std/concepts>
 #include <cuda/stream>
 
 #include <nanoarrow/nanoarrow.hpp>
 #include <nanoarrow/nanoarrow_device.h>
-
-#include <concepts>
 
 struct generated_test_data {
   generated_test_data(cudf::size_type length)
@@ -37,17 +36,15 @@ struct generated_test_data {
   {
     auto validity_generator = []() { return rand() % 7 != 0; };
 
-    std::generate(int64_data.begin(), int64_data.end(), []() { return rand() % 500000; });
+    std::ranges::generate(int64_data, []() { return rand() % 500000; });
     std::generate(bool_data.begin(), bool_data.end(), validity_generator);
-    std::generate(
-      string_data.begin(), string_data.end(), []() { return rand() % 7 != 0 ? "CUDF" : "Rocks"; });
-    std::generate(validity.begin(), validity.end(), validity_generator);
+    std::ranges::generate(string_data, []() { return rand() % 7 != 0 ? "CUDF" : "Rocks"; });
+    std::ranges::generate(validity, validity_generator);
     std::generate(bool_validity.begin(), bool_validity.end(), validity_generator);
 
-    std::transform(bool_validity.cbegin(),
-                   bool_validity.cend(),
-                   std::back_inserter(bool_data_validity),
-                   [](auto val) { return static_cast<uint8_t>(val); });
+    std::ranges::transform(bool_validity, std::back_inserter(bool_data_validity), [](auto val) {
+      return static_cast<uint8_t>(val);
+    });
     list_validity = bool_data_validity;
 
     constexpr cudf::size_type length_of_individual_list = 3;
@@ -57,9 +54,8 @@ struct generated_test_data {
     }
     list_int64_data.resize(list_offsets.back());
     list_int64_data_validity.resize(list_int64_data.size());
-    std::generate(list_int64_data.begin(), list_int64_data.end(), []() { return rand() % 500000; });
-    std::generate(
-      list_int64_data_validity.begin(), list_int64_data_validity.end(), validity_generator);
+    std::ranges::generate(list_int64_data, []() { return rand() % 500000; });
+    std::ranges::generate(list_int64_data_validity, validity_generator);
   }
 
   std::vector<int64_t> int64_data;
@@ -149,13 +145,13 @@ static ArrowBufferAllocator noop_alloc = (struct ArrowBufferAllocator){
 
 // populate an ArrowArray with pointers to the raw device buffers of a cudf::column_view
 // and use the no-op alloc so that the ArrowArray doesn't presume ownership of the data
-template <typename T>
+template <cudf::concepts::fixed_width T>
 void populate_from_col(
   ArrowArray* arr,
   cudf::column_view view,
   [[maybe_unused]] cuda::stream_ref stream   = cudf::get_default_stream(),
   [[maybe_unused]] cudf::memory_resources mr = cudf::get_current_device_resource_ref())
-  requires(cudf::is_fixed_width<T>() && !cudf::is_boolean<T>())
+  requires(not cudf::concepts::boolean<T>)
 {
   arr->length     = view.size();
   arr->null_count = view.null_count();
@@ -172,12 +168,11 @@ void populate_from_col(
 // populate an ArrowArray from a boolean cudf column. Since Arrow and cudf
 // still represent boolean arrays differently, we have to use bools_to_mask
 // and give the ArrowArray object ownership of the device data.
-template <typename T>
+template <cudf::concepts::boolean T>
 void populate_from_col(ArrowArray* arr,
                        cudf::column_view view,
                        cuda::stream_ref stream   = cudf::get_default_stream(),
                        cudf::memory_resources mr = cudf::get_current_device_resource_ref())
-  requires(cudf::is_boolean<T>())
 {
   arr->length     = view.size();
   arr->null_count = view.null_count();
@@ -194,10 +189,11 @@ void populate_from_col(ArrowArray* arr,
     ArrowArrayBuffer(arr, 1),
     ArrowBufferDeallocator(
       [](ArrowBufferAllocator* alloc, uint8_t*, int64_t) {
-        auto buf = reinterpret_cast<std::unique_ptr<rmm::device_buffer>*>(alloc->private_data);
+        auto buf = reinterpret_cast<std::unique_ptr<cuda::device_buffer<cudf::bitmask_type>>*>(
+          alloc->private_data);
         delete buf;
       },
-      new std::unique_ptr<rmm::device_buffer>(std::move(bitmask.first)))));
+      new std::unique_ptr<cuda::device_buffer<cudf::bitmask_type>>(std::move(bitmask.first)))));
   ArrowArrayBuffer(arr, 1)->size_bytes = cudf::bitmask_allocation_size_bytes(view.size());
   ArrowArrayBuffer(arr, 1)->data       = ptr;
 }
@@ -205,12 +201,11 @@ void populate_from_col(ArrowArray* arr,
 // populate an ArrowArray with the string data buffers of a cudf column_view
 // using no-op allocator so the ArrowArray knows it doesn't have ownership
 // of the device buffers.
-template <typename T>
+template <cudf::concepts::string_view T>
 void populate_from_col(ArrowArray* arr,
                        cudf::column_view view,
                        cuda::stream_ref stream   = cudf::get_default_stream(),
                        cudf::memory_resources mr = cudf::get_current_device_resource_ref())
-  requires(std::same_as<T, cudf::string_view>)
 {
   arr->length     = view.size();
   arr->null_count = view.null_count();
@@ -289,6 +284,7 @@ DEFINE_NANOARROW_STORAGE(int32_t, INT32);
 DEFINE_NANOARROW_STORAGE(int64_t, INT64);
 DEFINE_NANOARROW_STORAGE(uint8_t, UINT8);
 DEFINE_NANOARROW_STORAGE(uint16_t, UINT16);
+DEFINE_NANOARROW_STORAGE(uint32_t, UINT32);
 DEFINE_NANOARROW_STORAGE(uint64_t, UINT64);
 DEFINE_NANOARROW_STORAGE(bool, BOOL);
 DEFINE_NANOARROW_STORAGE(cudf::duration_D, INT32);
@@ -318,10 +314,10 @@ struct nanoarrow_decimal_type<__int128_t> {
   static constexpr ArrowType type = NANOARROW_TYPE_DECIMAL128;
 };
 
-template <typename T>
+template <cudf::concepts::fixed_width T>
 nanoarrow::UniqueArray get_nanoarrow_array(std::vector<T> const& data,
                                            std::vector<uint8_t> const& mask = {})
-  requires(cudf::is_fixed_width<T>() && !cudf::is_boolean<T>())
+  requires(not cudf::concepts::boolean<T>)
 {
   nanoarrow::UniqueArray tmp;
   NANOARROW_THROW_NOT_OK(ArrowArrayInitFromType(tmp.get(), nanoarrow_storage_type<T>::type));
@@ -349,10 +345,9 @@ nanoarrow::UniqueArray get_nanoarrow_array(std::vector<T> const& data,
   return tmp;
 }
 
-template <typename T>
+template <cudf::concepts::boolean T>
 nanoarrow::UniqueArray get_nanoarrow_array(std::vector<bool> const& data,
                                            std::vector<bool> const& mask = {})
-  requires(cudf::is_boolean<T>())
 {
   nanoarrow::UniqueArray tmp;
   NANOARROW_THROW_NOT_OK(ArrowArrayInitFromType(tmp.get(), NANOARROW_TYPE_BOOL));
@@ -396,10 +391,9 @@ nanoarrow::UniqueArray get_nanoarrow_array(std::initializer_list<T> elements,
   return get_nanoarrow_array<T>(data, mask);
 }
 
-template <typename T>
+template <cudf::concepts::string_view T>
 nanoarrow::UniqueArray get_nanoarrow_array(std::vector<std::string> const& data,
                                            std::vector<uint8_t> const& mask = {})
-  requires(std::same_as<T, cudf::string_view>)
 {
   nanoarrow::UniqueArray tmp;
   NANOARROW_THROW_NOT_OK(ArrowArrayInitFromType(tmp.get(), NANOARROW_TYPE_STRING));
@@ -511,7 +505,8 @@ void slice_host_nanoarrow(ArrowArray* arr, int64_t start, int64_t end);
 
 template <typename T>
 std::size_t get_decimal_precision()
-  requires(std::same_as<T, int32_t> || std::same_as<T, int64_t> || std::same_as<T, __int128_t>)
+  requires(cuda::std::same_as<T, int32_t> or cuda::std::same_as<T, int64_t> or
+           cuda::std::same_as<T, __int128_t>)
 {
   return std::numeric_limits<T>::digits10;
 }

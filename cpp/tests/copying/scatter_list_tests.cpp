@@ -11,6 +11,7 @@
 
 #include <cudf/column/column_view.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 
@@ -75,6 +76,86 @@ TYPED_TEST(TypedScatterListsTest, SlicedInputLists)
     cudf::test::lists_column_wrapper<T, int32_t>{{8, 8, 8}, {2, 2}, {9, 9, 9, 9}, {4, 4}, {5, 5}});
 }
 
+TYPED_TEST(TypedScatterListsTest, SlicedInputListsOfLists)
+{
+  using T = TypeParam;
+
+  auto src_list_column =
+    cudf::test::lists_column_wrapper<T, int32_t>{
+      {{{0, 0}, {9, 9}}, {{1, 1}, {8, 8}}, {{2, 2}, {7, 7}}, {{3, 3}, {6, 6}}},
+      cudf::test::iterators::null_at(2)}
+      .release();
+  auto src_sliced = cudf::slice(src_list_column->view(), {1, 4}).front();
+
+  auto target_list_column = cudf::test::lists_column_wrapper<T, int32_t>{{{9, 9}, {8, 8}, {7, 7}},
+                                                                         {{6, 6}, {5, 5}, {4, 4}},
+                                                                         {{3, 3}, {2, 2}, {1, 1}},
+                                                                         {{9, 9}, {8, 8}, {7, 7}},
+                                                                         {{6, 6}, {5, 5}, {4, 4}},
+                                                                         {{3, 3}, {2, 2}, {1, 1}}};
+
+  auto scatter_map = cudf::test::fixed_width_column_wrapper<cudf::size_type>{2, 0};
+
+  auto ret = cudf::scatter(
+    cudf::table_view({src_sliced}), scatter_map, cudf::table_view({target_list_column}));
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    cudf::test::lists_column_wrapper<T, int32_t>{{{},
+                                                  {{6, 6}, {5, 5}, {4, 4}},
+                                                  {{1, 1}, {8, 8}},
+                                                  {{9, 9}, {8, 8}, {7, 7}},
+                                                  {{6, 6}, {5, 5}, {4, 4}},
+                                                  {{3, 3}, {2, 2}, {1, 1}}},
+                                                 cudf::test::iterators::null_at(0)},
+    ret->get_column(0));
+}
+
+TYPED_TEST(TypedScatterListsTest, SlicedInputListsOfStructs)
+{
+  using T               = TypeParam;
+  using offsets_column  = cudf::test::fixed_width_column_wrapper<cudf::size_type>;
+  using numerics_column = cudf::test::fixed_width_column_wrapper<T>;
+
+  auto src_numerics = numerics_column{0, 1, 2, 3};
+  auto src_structs  = cudf::test::structs_column_wrapper{{src_numerics}};
+  auto src_validity = cudf::test::iterators::null_at(2);
+  auto [src_mask, src_null_count] =
+    cudf::test::detail::make_null_mask(src_validity, src_validity + 3);
+  auto src_list_column = cudf::make_lists_column(3,
+                                                 offsets_column{0, 2, 4, 4}.release(),
+                                                 src_structs.release(),
+                                                 src_null_count,
+                                                 std::move(src_mask));
+  auto src_sliced      = cudf::slice(src_list_column->view(), {1, 3}).front();
+
+  auto tgt_numerics = numerics_column{0, 1, 2, 3, 4};
+  auto tgt_structs  = cudf::test::structs_column_wrapper{{tgt_numerics}};
+  auto target_list_column =
+    cudf::make_lists_column(5,
+                            offsets_column{0, 1, 2, 3, 4, 5}.release(),
+                            tgt_structs.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+
+  auto scatter_map = cudf::test::fixed_width_column_wrapper<cudf::size_type>{2, 0};
+
+  auto ret = cudf::scatter(
+    cudf::table_view({src_sliced}), scatter_map, cudf::table_view({target_list_column->view()}));
+
+  auto expected_numerics = numerics_column{1, 2, 3, 3, 4};
+  auto expected_structs  = cudf::test::structs_column_wrapper{{expected_numerics}};
+  auto expected_validity = cudf::test::iterators::null_at(0);
+  auto [expected_mask, expected_null_count] =
+    cudf::test::detail::make_null_mask(expected_validity, expected_validity + 5);
+  auto expected = cudf::make_lists_column(5,
+                                          offsets_column{0, 0, 1, 3, 4, 5}.release(),
+                                          expected_structs.release(),
+                                          expected_null_count,
+                                          std::move(expected_mask));
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected->view(), ret->get_column(0));
+}
+
 TYPED_TEST(TypedScatterListsTest, EmptyListsOfFixedWidth)
 {
   using T = TypeParam;
@@ -89,7 +170,7 @@ TYPED_TEST(TypedScatterListsTest, EmptyListsOfFixedWidth)
                             cudf::test::fixed_width_column_wrapper<int32_t>{0, 4, 7, 7}.release(),
                             src_child.release(),
                             0,
-                            {});
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   auto target_list_column = cudf::test::lists_column_wrapper<T, int32_t>{
     {0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}, {6, 6}};
@@ -107,7 +188,7 @@ TYPED_TEST(TypedScatterListsTest, EmptyListsOfFixedWidth)
     cudf::test::fixed_width_column_wrapper<int32_t>{0, 3, 5, 9, 11, 13, 13, 15}.release(),
     expected_child_ints.release(),
     0,
-    {});
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_lists_column->view(), ret->get_column(0));
 }
@@ -125,7 +206,7 @@ TYPED_TEST(TypedScatterListsTest, EmptyListsOfNullableFixedWidth)
                             cudf::test::fixed_width_column_wrapper<int32_t>{0, 4, 7, 7}.release(),
                             src_child.release(),
                             0,
-                            {});
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   auto target_list_column = cudf::test::lists_column_wrapper<T, int32_t>{
     {0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}, {6, 6}};
@@ -143,7 +224,7 @@ TYPED_TEST(TypedScatterListsTest, EmptyListsOfNullableFixedWidth)
     cudf::test::fixed_width_column_wrapper<int32_t>{0, 3, 5, 9, 11, 13, 13, 15}.release(),
     expected_child_ints.release(),
     0,
-    {});
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_lists_column->view(), ret->get_column(0));
 }
@@ -217,6 +298,37 @@ TEST_F(ScatterListsTest, ListsOfStrings)
     ret->get_column(0));
 }
 
+TEST_F(ScatterListsTest, SlicedInputListsOfStrings)
+{
+  auto src_list_column =
+    cudf::test::lists_column_wrapper<cudf::string_view>{
+      {{"zero"}, {"one", "one", "one"}, {"two", "two"}, {"three", "three", "three", "three"}},
+      cudf::test::iterators::null_at(2)}
+      .release();
+  auto src_sliced = cudf::slice(src_list_column->view(), {1, 4}).front();
+
+  auto target_list_column =
+    cudf::test::lists_column_wrapper<cudf::string_view>{{"a", "a", "a", "a", "a"},
+                                                        {"b", "b", "b", "b", "b"},
+                                                        {"c", "c", "c", "c", "c"},
+                                                        {"d", "d", "d", "d", "d"},
+                                                        {"e", "e", "e", "e", "e"}};
+
+  auto scatter_map = cudf::test::fixed_width_column_wrapper<int32_t>{2, 0};
+
+  auto ret = cudf::scatter(
+    cudf::table_view({src_sliced}), scatter_map, cudf::table_view({target_list_column}));
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    cudf::test::lists_column_wrapper<cudf::string_view>{{{},
+                                                         {"b", "b", "b", "b", "b"},
+                                                         {"one", "one", "one"},
+                                                         {"d", "d", "d", "d", "d"},
+                                                         {"e", "e", "e", "e", "e"}},
+                                                        cudf::test::iterators::null_at(0)},
+    ret->get_column(0));
+}
+
 TEST_F(ScatterListsTest, ListsOfNullableStrings)
 {
   auto src_strings_column =
@@ -228,7 +340,7 @@ TEST_F(ScatterListsTest, ListsOfNullableStrings)
                             cudf::test::fixed_width_column_wrapper<int32_t>{0, 5, 7}.release(),
                             src_strings_column.release(),
                             0,
-                            {});
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   auto target_list_column = cudf::test::lists_column_wrapper<cudf::string_view>{{"zero"},
                                                                                 {"one", "one"},
@@ -266,7 +378,7 @@ TEST_F(ScatterListsTest, ListsOfNullableStrings)
     cudf::test::fixed_width_column_wrapper<int32_t>{0, 2, 4, 9, 11, 13, 15}.release(),
     expected_strings.release(),
     0,
-    {});
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_lists->view(), ret->get_column(0));
 }
@@ -282,7 +394,7 @@ TEST_F(ScatterListsTest, EmptyListsOfNullableStrings)
                             cudf::test::fixed_width_column_wrapper<int32_t>{0, 5, 5, 7}.release(),
                             src_strings_column.release(),
                             0,
-                            {});
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   auto target_list_column = cudf::test::lists_column_wrapper<cudf::string_view>{{"zero"},
                                                                                 {"one", "one"},
@@ -318,7 +430,7 @@ TEST_F(ScatterListsTest, EmptyListsOfNullableStrings)
     cudf::test::fixed_width_column_wrapper<int32_t>{0, 2, 4, 9, 11, 11, 13}.release(),
     expected_strings.release(),
     0,
-    {});
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_lists->view(), ret->get_column(0));
 }
@@ -492,7 +604,11 @@ TYPED_TEST(TypedScatterListsTest, ListsOfStructs)
   auto source_structs = cudf::test::structs_column_wrapper{{source_numerics, source_strings}};
 
   auto source_lists =
-    cudf::make_lists_column(2, offsets_column{0, 4, 7}.release(), source_structs.release(), 0, {});
+    cudf::make_lists_column(2,
+                            offsets_column{0, 4, 7}.release(),
+                            source_structs.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   // clang-format off
   auto target_ints    = numerics_column{
@@ -516,8 +632,12 @@ TYPED_TEST(TypedScatterListsTest, ListsOfStructs)
 
   auto target_structs = cudf::test::structs_column_wrapper{{target_ints, target_strings}};
 
-  auto target_lists = cudf::make_lists_column(
-    6, offsets_column{0, 2, 4, 6, 8, 10, 12}.release(), target_structs.release(), 0, {});
+  auto target_lists =
+    cudf::make_lists_column(6,
+                            offsets_column{0, 2, 4, 6, 8, 10, 12}.release(),
+                            target_structs.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   auto scatter_map = offsets_column{2, 0};
 
@@ -545,8 +665,12 @@ TYPED_TEST(TypedScatterListsTest, ListsOfStructs)
 
   auto expected_structs = cudf::test::structs_column_wrapper{{expected_numerics, expected_strings}};
 
-  auto expected_lists = cudf::make_lists_column(
-    6, offsets_column{0, 3, 5, 9, 11, 13, 15}.release(), expected_structs.release(), 0, {});
+  auto expected_lists =
+    cudf::make_lists_column(6,
+                            offsets_column{0, 3, 5, 9, 11, 13, 15}.release(),
+                            expected_structs.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_lists->view(), scatter_result->get_column(0));
 }
@@ -578,7 +702,11 @@ TYPED_TEST(TypedScatterListsTest, ListsOfStructsWithNullMembers)
   auto source_structs = cudf::test::structs_column_wrapper{{source_numerics, source_strings}};
 
   auto source_lists =
-    cudf::make_lists_column(2, offsets_column{0, 4, 7}.release(), source_structs.release(), 0, {});
+    cudf::make_lists_column(2,
+                            offsets_column{0, 4, 7}.release(),
+                            source_structs.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   // clang-format off
   auto target_ints    = numerics_column{
@@ -602,8 +730,12 @@ TYPED_TEST(TypedScatterListsTest, ListsOfStructsWithNullMembers)
 
   auto target_structs = cudf::test::structs_column_wrapper{{target_ints, target_strings}};
 
-  auto target_lists = cudf::make_lists_column(
-    6, offsets_column{0, 2, 4, 6, 8, 10, 12}.release(), target_structs.release(), 0, {});
+  auto target_lists =
+    cudf::make_lists_column(6,
+                            offsets_column{0, 2, 4, 6, 8, 10, 12}.release(),
+                            target_structs.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   // clang-format on
 
   auto scatter_map = offsets_column{2, 0};
@@ -640,8 +772,12 @@ TYPED_TEST(TypedScatterListsTest, ListsOfStructsWithNullMembers)
 
   auto expected_structs = cudf::test::structs_column_wrapper{{expected_numerics, expected_strings}};
 
-  auto expected_lists = cudf::make_lists_column(
-    6, offsets_column{0, 3, 5, 9, 11, 13, 15}.release(), expected_structs.release(), 0, {});
+  auto expected_lists =
+    cudf::make_lists_column(6,
+                            offsets_column{0, 3, 5, 9, 11, 13, 15}.release(),
+                            expected_structs.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_lists->view(), scatter_result->get_column(0));
 }
@@ -674,7 +810,11 @@ TYPED_TEST(TypedScatterListsTest, ListsOfNullStructs)
                                                            cudf::test::iterators::null_at(1)};
 
   auto source_lists =
-    cudf::make_lists_column(2, offsets_column{0, 4, 7}.release(), source_structs.release(), 0, {});
+    cudf::make_lists_column(2,
+                            offsets_column{0, 4, 7}.release(),
+                            source_structs.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   // clang-format off
   auto target_ints    = numerics_column{
@@ -698,8 +838,12 @@ TYPED_TEST(TypedScatterListsTest, ListsOfNullStructs)
 
   auto target_structs = cudf::test::structs_column_wrapper{{target_ints, target_strings}};
 
-  auto target_lists = cudf::make_lists_column(
-    6, offsets_column{0, 2, 4, 6, 8, 10, 12}.release(), target_structs.release(), 0, {});
+  auto target_lists =
+    cudf::make_lists_column(6,
+                            offsets_column{0, 2, 4, 6, 8, 10, 12}.release(),
+                            target_structs.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   auto scatter_map = offsets_column{2, 0};
 
@@ -736,8 +880,12 @@ TYPED_TEST(TypedScatterListsTest, ListsOfNullStructs)
   auto expected_structs = cudf::test::structs_column_wrapper{{expected_numerics, expected_strings},
                                                              cudf::test::iterators::null_at(6)};
 
-  auto expected_lists = cudf::make_lists_column(
-    6, offsets_column{0, 3, 5, 9, 11, 13, 15}.release(), expected_structs.release(), 0, {});
+  auto expected_lists =
+    cudf::make_lists_column(6,
+                            offsets_column{0, 3, 5, 9, 11, 13, 15}.release(),
+                            expected_structs.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_lists->view(), scatter_result->get_column(0));
 }
@@ -769,8 +917,12 @@ TYPED_TEST(TypedScatterListsTest, EmptyListsOfStructs)
   auto source_structs = cudf::test::structs_column_wrapper{{source_numerics, source_strings},
                                                            cudf::test::iterators::null_at(1)};
 
-  auto source_lists = cudf::make_lists_column(
-    3, offsets_column{0, 4, 7, 7}.release(), source_structs.release(), 0, {});
+  auto source_lists =
+    cudf::make_lists_column(3,
+                            offsets_column{0, 4, 7, 7}.release(),
+                            source_structs.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   // clang-format off
   auto target_ints    = numerics_column{
@@ -794,8 +946,12 @@ TYPED_TEST(TypedScatterListsTest, EmptyListsOfStructs)
 
   auto target_structs = cudf::test::structs_column_wrapper{{target_ints, target_strings}};
 
-  auto target_lists = cudf::make_lists_column(
-    6, offsets_column{0, 2, 4, 6, 8, 10, 12}.release(), target_structs.release(), 0, {});
+  auto target_lists =
+    cudf::make_lists_column(6,
+                            offsets_column{0, 2, 4, 6, 8, 10, 12}.release(),
+                            target_structs.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   auto scatter_map = offsets_column{2, 0, 4};
 
@@ -830,8 +986,12 @@ TYPED_TEST(TypedScatterListsTest, EmptyListsOfStructs)
   auto expected_structs = cudf::test::structs_column_wrapper{{expected_numerics, expected_strings},
                                                              cudf::test::iterators::null_at(6)};
 
-  auto expected_lists = cudf::make_lists_column(
-    6, offsets_column{0, 3, 5, 9, 11, 11, 13}.release(), expected_structs.release(), 0, {});
+  auto expected_lists =
+    cudf::make_lists_column(6,
+                            offsets_column{0, 3, 5, 9, 11, 11, 13}.release(),
+                            expected_structs.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_lists->view(), scatter_result->get_column(0));
 }
@@ -894,8 +1054,12 @@ TYPED_TEST(TypedScatterListsTest, NullListsOfStructs)
 
   auto target_structs = cudf::test::structs_column_wrapper{{target_ints, target_strings}};
 
-  auto target_lists = cudf::make_lists_column(
-    6, offsets_column{0, 2, 4, 6, 8, 10, 12}.release(), target_structs.release(), 0, {});
+  auto target_lists =
+    cudf::make_lists_column(6,
+                            offsets_column{0, 2, 4, 6, 8, 10, 12}.release(),
+                            target_structs.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   auto scatter_map = offsets_column{2, 0, 4};
 

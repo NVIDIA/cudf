@@ -59,6 +59,7 @@ def df():
         pl.col("a").ne_missing(pl.lit(None, dtype=pl.Int64)),
         [pl.col("a") * 2, pl.col("b") + pl.col("a")],
         pl.col("d").not_(),
+        pl.col("d") ^ (pl.col("b") > 2),
     ],
 )
 def test_compute_column(expr, df):
@@ -69,7 +70,7 @@ def test_compute_column(expr, df):
 
     assert isinstance(ir, ir_nodes.Select)
     table = ir.children[0].evaluate(
-        cache={}, timer=None, context=IRExecutionContext(get_cuda_stream=lambda: stream)
+        cache={}, context=IRExecutionContext(get_cuda_stream=lambda: stream)
     )
     name_to_index = {c.name: i for i, c in enumerate(table.columns)}
 
@@ -97,6 +98,32 @@ def test_compute_column(expr, df):
     assert_frame_equal(expect, got)
 
 
+def test_boolean_xor_is_converted_to_ast():
+    stream = get_cuda_stream()
+    q = pl.LazyFrame({"a": [True, False], "b": [True, True]}).select(
+        pl.col("a") ^ pl.col("b")
+    )
+    ir = Translator(q._ldf.visit(), pl.GPUEngine()).translate_ir()
+    assert isinstance(ir, ir_nodes.Select)
+    (named,) = ir.exprs
+    with_colrefs = insert_colrefs(
+        named.value,
+        table_ref=plc.expressions.TableReference.LEFT,
+        name_to_index={"a": 0, "b": 1},
+    )
+    assert to_ast(with_colrefs, stream=stream) is not None
+    # Integer XOR is still supported.
+    q = pl.LazyFrame({"a": [1, 2], "b": [3, 3]}).select(pl.col("a") ^ pl.col("b"))
+    ir = Translator(q._ldf.visit(), pl.GPUEngine()).translate_ir()
+    (named,) = ir.exprs
+    with_colrefs = insert_colrefs(
+        named.value,
+        table_ref=plc.expressions.TableReference.LEFT,
+        name_to_index={"a": 0, "b": 1},
+    )
+    assert to_ast(with_colrefs, stream=stream) is not None
+
+
 def test_invalid_colref_construction_raises():
     literal = expr_nodes.Literal(DataType(pl.datatypes.Int8()), 1)
     with pytest.raises(TypeError):
@@ -122,20 +149,8 @@ def test_to_parquet_filter_with_colref_raises():
 
 
 @pytest.mark.parametrize(
-    "name",
-    [
-        expr_nodes.BooleanFunction.Name.IsNull,
-        expr_nodes.BooleanFunction.Name.IsNotNull,
-    ],
+    "dtype", [pl.Int64(), pl.Struct({"a": pl.Int64}), pl.List(pl.Int64)]
 )
-def test_to_parquet_filter_null_checks_on_column(name):
-    col = expr_nodes.Col(DataType(pl.datatypes.Int64()), "a")
-    fn = expr_nodes.BooleanFunction(DataType(pl.datatypes.Boolean()), name, (), col)
-    filter_expr, residual = to_parquet_filter(fn, stream=get_cuda_stream())
-    assert filter_expr is not None
-    assert residual is None
-
-
 @pytest.mark.parametrize(
     "name",
     [
@@ -143,13 +158,11 @@ def test_to_parquet_filter_null_checks_on_column(name):
         expr_nodes.BooleanFunction.Name.IsNotNull,
     ],
 )
-def test_to_parquet_filter_null_checks_on_nested_column_not_pushed(name):
-    # See https://github.com/NVIDIA/cudf/issues/23397
-    struct_dtype = DataType(pl.Struct({"a": pl.Int64}))
-    col = expr_nodes.Col(struct_dtype, "s")
+def test_to_parquet_filter_null_checks_on_column(name, dtype):
+    col = expr_nodes.Col(DataType(dtype), "a")
     fn = expr_nodes.BooleanFunction(DataType(pl.datatypes.Boolean()), name, (), col)
     filter_expr, residual = to_parquet_filter(fn, stream=get_cuda_stream())
-    assert filter_expr is None
+    assert filter_expr is not None
     assert residual is None
 
 

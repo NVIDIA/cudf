@@ -5,7 +5,14 @@
 
 #include "multi_host_buffer_source.hpp"
 
+#include <cudf/detail/utilities/cuda_memcpy.hpp>
+#include <cudf/logger.hpp>
+#include <cudf/utilities/memory_resource.hpp>
+
+#include <cuda/buffer>
+
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <sstream>
 #include <vector>
@@ -87,15 +94,16 @@ size_t multi_host_buffer_source::host_read(size_t offset, size_t size, uint8_t* 
 std::unique_ptr<cudf::io::datasource::buffer> multi_host_buffer_source::device_read(
   size_t offset, size_t size, cuda::stream_ref stream)
 {
-  rmm::device_buffer buf(size, stream);
-  auto dst        = static_cast<uint8_t*>(buf.data());
+  cuda::device_buffer<uint8_t> buf(
+    stream, cudf::get_current_device_resource_ref(), size, cuda::no_init);
+  auto dst        = buf.data();
   auto bytes_read = device_read(offset, size, dst, stream);
   if (bytes_read != size) {
     std::stringstream ss;
     ss << "Expected device read of " << size << " found " << bytes_read;
     throw std::logic_error(ss.str());
   }
-  return std::make_unique<owning_buffer<rmm::device_buffer>>(std::move(buf));
+  return std::make_unique<owning_buffer<cuda::device_buffer<uint8_t>>>(std::move(buf));
 }
 
 size_t multi_host_buffer_source::device_read(size_t offset,
@@ -107,18 +115,44 @@ size_t multi_host_buffer_source::device_read(size_t offset,
   if (offset < 0 || offset >= offsets_.back()) { throw std::runtime_error("bad offset"); }
   if (offset + size > offsets_.back()) { throw std::runtime_error("read past end of file"); }
   auto buffer_index = locate_offset_index(offset);
-  auto bytes_left   = size;
+  if (offset + size <= offsets_[buffer_index + 1]) {
+    auto const src = addrs_[buffer_index] + (offset - offsets_[buffer_index]);
+    CUDF_CUDA_TRY(cudf::detail::memcpy_async(dst, src, size, stream));
+    return size;
+  }
+  std::vector<void*> dsts;
+  std::vector<void const*> srcs;
+  std::vector<std::size_t> sizes;
+  auto bytes_left = size;
   while (bytes_left > 0) {
-    auto next_offset   = offsets_[buffer_index + 1];
-    auto buffer_left   = next_offset - offset;
-    auto buffer_offset = offset - offsets_[buffer_index];
-    auto src           = addrs_[buffer_index] + buffer_offset;
-    auto copy_size     = std::min(buffer_left, bytes_left);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(dst, src, copy_size, cudaMemcpyDefault, stream.get()));
+    auto const next_offset   = offsets_[buffer_index + 1];
+    auto const buffer_left   = next_offset - offset;
+    auto const buffer_offset = offset - offsets_[buffer_index];
+    auto const src           = addrs_[buffer_index] + buffer_offset;
+    auto const copy_size     = std::min(buffer_left, bytes_left);
+    if (copy_size > 0) {
+      dsts.push_back(dst);
+      srcs.push_back(src);
+      sizes.push_back(copy_size);
+    }
     offset += copy_size;
     dst += copy_size;
     bytes_left -= copy_size;
     ++buffer_index;
+  }
+  if (!dsts.empty()) {
+    auto const copy_status =
+      cudf::detail::memcpy_batch_async(dsts.data(), srcs.data(), sizes.data(), dsts.size(), stream);
+    if (copy_status != cudaSuccess) {
+      // Drain earlier copies on the stream before unwinding to the caller.
+      auto const sync_status = cudaStreamSynchronize(stream.get());
+      if (sync_status != cudaSuccess) {
+        cudaGetLastError();
+        CUDF_LOG_ERROR("Failed to wait for copies after a copy error: %s",
+                       cudaGetErrorString(sync_status));
+      }
+      CUDF_CUDA_TRY(copy_status);
+    }
   }
   return size;
 }

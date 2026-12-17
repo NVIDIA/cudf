@@ -10,8 +10,9 @@
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_view.hpp>
+#include <cudf/detail/operators/casts.cuh>
+#include <cudf/detail/utilities/assert.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
-#include <cudf/fixed_point/conv.hpp>
 #include <cudf/unary.hpp>
 
 #include <rmm/exec_policy.hpp>
@@ -35,6 +36,8 @@ CUDF_HOST_DEVICE constexpr bool is_bool_result()
  * @brief Type casts each element of the column to `CastType`
  *
  */
+// get_common_type never selects a floating common type for fixed-point inputs,
+// so fixed-to-floating conversions cannot be reached by this input accessor.
 template <typename CastType>
 struct type_casted_accessor {
   template <typename Element>
@@ -44,12 +47,11 @@ struct type_casted_accessor {
   {
     if constexpr (column_device_view::has_element_accessor<Element>()) {
       auto const element = col.element<Element>(is_scalar ? 0 : i);
-      if constexpr (cuda::std::is_convertible_v<Element, CastType>) {
-        return static_cast<CastType>(element);
-      } else if constexpr (is_fixed_point<Element>() && cuda::std::is_floating_point_v<CastType>) {
-        return convert_fixed_to_floating<CastType>(element);
+      if constexpr (cuda::std::is_convertible_v<Element, CastType> ||
+                    (is_fixed_point<Element>() && cuda::std::is_floating_point_v<CastType>)) {
+        return cudf::detail::ops::cast<CastType>(element);
       } else if constexpr (is_fixed_point<CastType>() && cuda::std::is_floating_point_v<Element>) {
-        return convert_floating_to_fixed<CastType>(element, numeric::scale_type{0});
+        return cudf::detail::ops::cast<CastType>(element, numeric::scale_type{0});
       }
     }
     return {};
@@ -69,24 +71,48 @@ struct typed_casted_writer {
   {
     if constexpr (mutable_column_device_view::has_element_accessor<Element>() and
                   cuda::std::is_constructible_v<Element, FromType>) {
-      col.element<Element>(i) = static_cast<Element>(val);
+      col.element<Element>(i) = cudf::detail::ops::cast<Element>(val);
     } else if constexpr (is_fixed_point<Element>()) {
       auto const scale = numeric::scale_type{col.type().scale()};
       if constexpr (is_fixed_point<FromType>()) {
-        col.data<typename Element::rep>()[i] = val.rescaled(scale).value();
-      } else if constexpr (cuda::std::is_constructible_v<Element, FromType>) {
-        col.data<typename Element::rep>()[i] = Element{val, scale}.value();
-      } else if constexpr (cuda::std::is_floating_point_v<FromType>) {
         col.data<typename Element::rep>()[i] =
-          convert_floating_to_fixed<Element>(val, scale).value();
+          cudf::detail::ops::rescale(val, static_cast<int32_t>(scale)).value();
+      } else if constexpr (cuda::std::is_constructible_v<Element, FromType> ||
+                           cuda::std::is_floating_point_v<FromType>) {
+        col.data<typename Element::rep>()[i] = cudf::detail::ops::cast<Element>(val, scale).value();
       }
     } else if constexpr (cuda::std::is_floating_point_v<Element> and is_fixed_point<FromType>()) {
-      col.data<Element>()[i] = convert_fixed_to_floating<Element>(val);
+      col.data<Element>()[i] = cudf::detail::ops::cast<Element>(val);
     }
   }
 };
 
+/**
+ * @brief Constructs `BinaryOperator` with `semantics` if it compares floating-point values,
+ * otherwise default constructs it
+ */
+template <typename BinaryOperator>
+__device__ inline BinaryOperator make_binary_operator(nan_semantics semantics)
+{
+  if constexpr (requires(nan_semantics s) { BinaryOperator{s}; }) {
+    return BinaryOperator{semantics};
+  } else {
+    return BinaryOperator{};
+  }
+}
+
 // Functors to launch only defined operations.
+
+// Host fixed-point validation rejects these operations before kernel launch,
+// even when conversion operators make the functor invocable.
+template <typename BinaryOperator, typename TypeLhs, typename TypeRhs>
+inline constexpr bool is_unsupported_fixed_point_op =
+  (is_fixed_point<TypeLhs>() or is_fixed_point<TypeRhs>()) and
+  (cuda::std::is_same_v<BinaryOperator, ops::LogicalAnd> or
+   cuda::std::is_same_v<BinaryOperator, ops::LogicalOr> or
+   cuda::std::is_same_v<BinaryOperator, ops::NullLogicalAnd> or
+   cuda::std::is_same_v<BinaryOperator, ops::NullLogicalOr> or
+   cuda::std::is_same_v<BinaryOperator, ops::TrueDiv>);
 
 /**
  * @brief Functor to launch only defined operations with common type.
@@ -100,32 +126,42 @@ struct ops_wrapper {
   column_device_view const& rhs;
   bool const& is_lhs_scalar;
   bool const& is_rhs_scalar;
+  nan_semantics semantics;
+  // With bit_width, nvcc 13.3 can outline decimal128 conversions and add local memory setup
+  // before type dispatch, slowing float ADD. Keep this wrapper inline to avoid that setup.
   template <typename TypeCommon>
-  __device__ void operator()(size_type i)
+  __forceinline__ __device__ void operator()(size_type i)
   {
-    if constexpr (cuda::std::is_invocable_v<BinaryOperator, TypeCommon, TypeCommon>) {
-      TypeCommon x =
-        type_dispatcher(lhs.type(), type_casted_accessor<TypeCommon>{}, i, lhs, is_lhs_scalar);
-      TypeCommon y =
-        type_dispatcher(rhs.type(), type_casted_accessor<TypeCommon>{}, i, rhs, is_rhs_scalar);
+    if constexpr (not is_unsupported_fixed_point_op<BinaryOperator, TypeCommon, TypeCommon> and
+                  cuda::std::is_invocable_v<BinaryOperator, TypeCommon, TypeCommon>) {
+      using accessor = type_casted_accessor<TypeCommon>;
+      TypeCommon x   = type_dispatcher(lhs.type(), accessor{}, i, lhs, is_lhs_scalar);
+      TypeCommon y   = type_dispatcher(rhs.type(), accessor{}, i, rhs, is_rhs_scalar);
+      if constexpr (cuda::std::is_same_v<BinaryOperator, ops::TrueDiv> and
+                    cuda::std::is_same_v<TypeCommon, float>) {
+        // TrueDiv divides in double. When the result is stored as float anyway, a float division
+        // is bit-identical (double rounding is innocuous for division because 53 >= 2 * 24 + 2)
+        // and avoids the low-throughput fp64 division sequence.
+        if (out.type().id() == type_id::FLOAT32) {
+          out.element<float>(i) = x / y;
+          return;
+        }
+      }
       auto result = [&]() {
-        if constexpr (cuda::std::is_same_v<BinaryOperator, ops::NullEquals> or
-                      cuda::std::is_same_v<BinaryOperator, ops::NullNotEquals> or
-                      cuda::std::is_same_v<BinaryOperator, ops::NullLogicalAnd> or
-                      cuda::std::is_same_v<BinaryOperator, ops::NullLogicalOr> or
-                      cuda::std::is_same_v<BinaryOperator, ops::NullMax> or
-                      cuda::std::is_same_v<BinaryOperator, ops::NullMin>) {
+        if constexpr (ops::null_aware_operator<BinaryOperator>) {
           bool output_valid = false;
-          auto result       = BinaryOperator{}.template operator()<TypeCommon, TypeCommon>(
-            x,
-            y,
-            lhs.is_valid(is_lhs_scalar ? 0 : i),
-            rhs.is_valid(is_rhs_scalar ? 0 : i),
-            output_valid);
+          auto result =
+            make_binary_operator<BinaryOperator>(semantics)
+              .template operator()<TypeCommon, TypeCommon>(x,
+                                                           y,
+                                                           lhs.is_valid(is_lhs_scalar ? 0 : i),
+                                                           rhs.is_valid(is_rhs_scalar ? 0 : i),
+                                                           output_valid);
           if (out.nullable() && !output_valid) out.set_null(i);
           return result;
         } else {
-          return BinaryOperator{}.template operator()<TypeCommon, TypeCommon>(x, y);
+          return make_binary_operator<BinaryOperator>(semantics)
+            .template operator()<TypeCommon, TypeCommon>(x, y);
         }
         // To suppress nvcc warning
         return cuda::std::invoke_result_t<BinaryOperator, TypeCommon, TypeCommon>{};
@@ -134,6 +170,8 @@ struct ops_wrapper {
         out.element<decltype(result)>(i) = result;
       else
         type_dispatcher(out.type(), typed_casted_writer<decltype(result)>{}, i, out, result);
+    } else if constexpr (is_unsupported_fixed_point_op<BinaryOperator, TypeCommon, TypeCommon>) {
+      cudf_assert(false && "Unsupported fixed-point operation passed host validation");
     }
     (void)i;
   }
@@ -151,31 +189,30 @@ struct ops2_wrapper {
   column_device_view const& rhs;
   bool const& is_lhs_scalar;
   bool const& is_rhs_scalar;
+  nan_semantics semantics;
   template <typename TypeLhs, typename TypeRhs>
   __device__ void operator()(size_type i)
   {
-    if constexpr (!has_common_type_v<TypeLhs, TypeRhs> and
+    if constexpr (not is_unsupported_fixed_point_op<BinaryOperator, TypeLhs, TypeRhs> and
+                  not has_common_type_v<TypeLhs, TypeRhs> and
                   cuda::std::is_invocable_v<BinaryOperator, TypeLhs, TypeRhs>) {
       TypeLhs x   = lhs.element<TypeLhs>(is_lhs_scalar ? 0 : i);
       TypeRhs y   = rhs.element<TypeRhs>(is_rhs_scalar ? 0 : i);
       auto result = [&]() {
-        if constexpr (cuda::std::is_same_v<BinaryOperator, ops::NullEquals> or
-                      cuda::std::is_same_v<BinaryOperator, ops::NullNotEquals> or
-                      cuda::std::is_same_v<BinaryOperator, ops::NullLogicalAnd> or
-                      cuda::std::is_same_v<BinaryOperator, ops::NullLogicalOr> or
-                      cuda::std::is_same_v<BinaryOperator, ops::NullMax> or
-                      cuda::std::is_same_v<BinaryOperator, ops::NullMin>) {
+        if constexpr (ops::null_aware_operator<BinaryOperator>) {
           bool output_valid = false;
-          auto result       = BinaryOperator{}.template operator()<TypeLhs, TypeRhs>(
-            x,
-            y,
-            lhs.is_valid(is_lhs_scalar ? 0 : i),
-            rhs.is_valid(is_rhs_scalar ? 0 : i),
-            output_valid);
+          auto result =
+            make_binary_operator<BinaryOperator>(semantics).template operator()<TypeLhs, TypeRhs>(
+              x,
+              y,
+              lhs.is_valid(is_lhs_scalar ? 0 : i),
+              rhs.is_valid(is_rhs_scalar ? 0 : i),
+              output_valid);
           if (out.nullable() && !output_valid) out.set_null(i);
           return result;
         } else {
-          return BinaryOperator{}.template operator()<TypeLhs, TypeRhs>(x, y);
+          return make_binary_operator<BinaryOperator>(semantics)
+            .template operator()<TypeLhs, TypeRhs>(x, y);
         }
         // To suppress nvcc warning
         return cuda::std::invoke_result_t<BinaryOperator, TypeLhs, TypeRhs>{};
@@ -184,6 +221,8 @@ struct ops2_wrapper {
         out.element<decltype(result)>(i) = result;
       else
         type_dispatcher(out.type(), typed_casted_writer<decltype(result)>{}, i, out, result);
+    } else if constexpr (is_unsupported_fixed_point_op<BinaryOperator, TypeLhs, TypeRhs>) {
+      cudf_assert(false && "Unsupported fixed-point operation passed host validation");
     }
     (void)i;
   }
@@ -204,12 +243,14 @@ struct binary_op_device_dispatcher {
   column_device_view rhs;
   bool is_lhs_scalar;
   bool is_rhs_scalar;
+  nan_semantics semantics;
 
   __forceinline__ __device__ void operator()(size_type i)
   {
-    type_dispatcher(common_data_type,
-                    ops_wrapper<BinaryOperator>{out, lhs, rhs, is_lhs_scalar, is_rhs_scalar},
-                    i);
+    type_dispatcher(
+      common_data_type,
+      ops_wrapper<BinaryOperator>{out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics},
+      i);
   }
 };
 
@@ -227,13 +268,14 @@ struct binary_op_double_device_dispatcher {
   column_device_view rhs;
   bool is_lhs_scalar;
   bool is_rhs_scalar;
+  nan_semantics semantics;
 
   __forceinline__ __device__ void operator()(size_type i)
   {
     double_type_dispatcher(
       lhs.type(),
       rhs.type(),
-      ops2_wrapper<BinaryOperator>{out, lhs, rhs, is_lhs_scalar, is_rhs_scalar},
+      ops2_wrapper<BinaryOperator>{out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics},
       i);
   }
 };
@@ -244,9 +286,10 @@ void apply_binary_op(mutable_column_view& out,
                      column_view const& rhs,
                      bool is_lhs_scalar,
                      bool is_rhs_scalar,
+                     nan_semantics semantics,
                      cuda::stream_ref stream)
 {
-  auto common_dtype = get_common_type(out.type(), lhs.type(), rhs.type());
+  auto common_dtype = detail::get_common_type(out.type(), lhs.type(), rhs.type());
 
   auto lhsd = column_device_view::create(lhs, stream);
   auto rhsd = column_device_view::create(rhs, stream);
@@ -254,18 +297,19 @@ void apply_binary_op(mutable_column_view& out,
   // Create binop functor instance
   if (common_dtype) {
     // Execute it on every element
-    thrust::for_each_n(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                       cuda::counting_iterator<size_type>{0},
-                       out.size(),
-                       binary_op_device_dispatcher<BinaryOperator>{
-                         *common_dtype, *outd, *lhsd, *rhsd, is_lhs_scalar, is_rhs_scalar});
+    thrust::for_each_n(
+      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      cuda::counting_iterator<size_type>{0},
+      out.size(),
+      binary_op_device_dispatcher<BinaryOperator>{
+        *common_dtype, *outd, *lhsd, *rhsd, is_lhs_scalar, is_rhs_scalar, semantics});
   } else {
     // Execute it on every element
     thrust::for_each_n(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
                        cuda::counting_iterator<size_type>{0},
                        out.size(),
                        binary_op_double_device_dispatcher<BinaryOperator>{
-                         *outd, *lhsd, *rhsd, is_lhs_scalar, is_rhs_scalar});
+                         *outd, *lhsd, *rhsd, is_lhs_scalar, is_rhs_scalar, semantics});
   }
 }
 

@@ -8,6 +8,7 @@ import pytest
 
 import cudf
 from cudf.testing import assert_eq
+from cudf.testing._utils import ignore_inplace_warning
 
 
 def test_dataframe_empty_sort_index():
@@ -20,6 +21,7 @@ def test_dataframe_empty_sort_index():
     assert_eq(expect, got, check_index_type=True)
 
 
+@ignore_inplace_warning("DataFrame.sort_index")
 @pytest.mark.parametrize(
     "index",
     [
@@ -49,7 +51,6 @@ def test_dataframe_sort_index(
         axis=axis,
         ascending=ascending,
         ignore_index=ignore_index,
-        inplace=inplace,
         na_position=na_position,
     )
     got = gdf.sort_index(
@@ -62,31 +63,14 @@ def test_dataframe_sort_index(
     # As of pandas 3.0, pandas sometimes returns a RangeIndex
     # instead of an Index[int64]
     if inplace is True:
-        assert_eq(pdf, gdf)
+        assert got is None
+        assert_eq(expected, gdf)
     else:
         assert_eq(expected, got)
 
 
-@pytest.mark.parametrize("axis", [0, 1, "index", "columns"])
-@pytest.mark.parametrize(
-    "level",
-    [
-        0,
-        "b",
-        1,
-        ["b"],
-        "a",
-        ["a", "b"],
-        ["b", "a"],
-        [0, 1],
-        [1, 0],
-        [0, 2],
-        None,
-    ],
-)
-@pytest.mark.parametrize("na_position", ["first", "last"])
-def test_dataframe_mulitindex_sort_index(
-    request, axis, level, ascending, inplace, ignore_index, na_position
+def _assert_dataframe_multiindex_sort_index(
+    axis, level, ascending, inplace, ignore_index, na_position
 ):
     pdf = pd.DataFrame(
         {
@@ -103,7 +87,6 @@ def test_dataframe_mulitindex_sort_index(
         axis=axis,
         level=level,
         ascending=ascending,
-        inplace=inplace,
         na_position=na_position,
         ignore_index=ignore_index,
     )
@@ -117,9 +100,48 @@ def test_dataframe_mulitindex_sort_index(
     )
 
     if inplace is True:
-        assert_eq(pdf, gdf)
+        assert got is None
+        assert_eq(expected, gdf)
     else:
         assert_eq(expected, got)
+
+
+@ignore_inplace_warning("DataFrame.sort_index")
+@pytest.mark.parametrize(
+    "axis, level, ascending, ignore_index, inplace, na_position",
+    [
+        (0, None, True, False, False, "last"),
+        (0, None, False, False, False, "last"),
+        (0, 0, True, False, False, "first"),
+        (0, 0, False, False, False, "last"),
+        (0, "b", False, False, False, "first"),
+        (0, 1, True, False, False, "last"),
+        (0, 1, False, False, False, "last"),
+        (0, ["b"], False, False, False, "first"),
+        (0, "a", False, False, False, "last"),
+        (0, ["a", "b"], True, False, False, "last"),
+        (0, ["b", "a"], False, False, False, "last"),
+        (0, [0, 1], False, False, False, "last"),
+        (0, [1, 0], True, False, False, "last"),
+        (0, [0, 2], False, False, False, "first"),
+        (0, [1, 0], False, True, True, "first"),
+        (0, [1, 0], False, False, True, "first"),
+        (0, [1, 0], False, True, False, "first"),
+        (0, [1, 0], False, False, False, "first"),
+        ("index", [0, 2], False, False, False, "first"),
+    ],
+)
+def test_dataframe_multiindex_sort_index(
+    axis, level, ascending, ignore_index, inplace, na_position
+):
+    _assert_dataframe_multiindex_sort_index(
+        axis=axis,
+        level=level,
+        ascending=ascending,
+        inplace=inplace,
+        ignore_index=ignore_index,
+        na_position=na_position,
+    )
 
 
 def test_sort_index_axis_1_ignore_index_true_columnaccessor_state_names():

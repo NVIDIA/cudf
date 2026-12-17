@@ -229,6 +229,42 @@ TEST_F(StringsDatetimeTest, ToTimestampYear)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, is_expected);
 }
 
+TEST_F(StringsDatetimeTest, ToTimestampNegativeYear)
+{
+  cudf::test::strings_column_wrapper input{"-1970-02-01 00:00:00",
+                                           "-0001-12-31 23:59:59",
+                                           "-0044-03-15 12:30:00",
+                                           "-9999-01-01 00:00:00",
+                                           "0000-02-29 00:00:00",
+                                           "-0004-02-29 06:00:00",
+                                           "1970-01-01 00:00:00"};
+  auto const sv     = cudf::strings_column_view(input);
+  auto const format = std::string("%Y-%m-%d %H:%M:%S");
+
+  auto results =
+    cudf::strings::to_timestamps(sv, cudf::data_type{cudf::type_id::TIMESTAMP_SECONDS}, format);
+  auto expected = cudf::test::fixed_width_column_wrapper<cudf::timestamp_s, cudf::timestamp_s::rep>{
+    -124331673600L, -62167219201L, -63549315000L, -377705116800L, -62162121600L, -62288330400L, 0L};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+
+  results = cudf::strings::to_timestamps(
+    sv, cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, std::string("%Y-%m-%d"));
+  auto expected_days =
+    cudf::test::fixed_width_column_wrapper<cudf::timestamp_D, cudf::timestamp_D::rep>{
+      -1439024, -719529, -735525, -4371587, -719469, -720930, 0};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_days);
+
+  results          = cudf::strings::is_timestamp(sv, format);
+  auto is_expected = cudf::test::fixed_width_column_wrapper<bool>({1, 1, 1, 1, 1, 1, 1});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, is_expected);
+
+  cudf::test::strings_column_wrapper invalid{
+    "-", "--1970-02-01", "-1970-02-29", "+1970-02-01", "-abcd-02-01", "-0003-02-29", "-0004-02-29"};
+  results     = cudf::strings::is_timestamp(cudf::strings_column_view(invalid), "%Y-%m-%d");
+  is_expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 0, 0, 0, 0, 1});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, is_expected);
+}
+
 TEST_F(StringsDatetimeTest, ToTimestampWeeks)
 {
   cudf::test::strings_column_wrapper input{
@@ -593,6 +629,53 @@ TEST_F(StringsDatetimeTest, FromTimestampAllSpecifiers)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
 }
 
+TEST_F(StringsDatetimeTest, FromTimestampNegativeYear)
+{
+  cudf::test::fixed_width_column_wrapper<cudf::timestamp_s, cudf::timestamp_s::rep> input{
+    -124331673600L,  // -1970-02-01
+    -62167219201L,   // -0001-12-31
+    -63549315000L,   // -0044-03-15
+    -62167219200L,   //  0000-01-01
+    -62198755200L,   // -0001-01-01
+    -62135596800L,   //  0001-01-01
+    -1L,
+    1719709323L};
+
+  auto results = cudf::strings::from_timestamps(input, "%Y-%m-%d %H:%M:%S %y %V %G");
+
+  cudf::test::strings_column_wrapper expected({"-1970-02-01 00:00:00 30 05 -1970",
+                                               "-0001-12-31 23:59:59 99 52 -0001",
+                                               "-0044-03-15 12:30:00 56 11 -0044",
+                                               "0000-01-01 00:00:00 00 52 -0001",
+                                               "-0001-01-01 00:00:00 99 53 -0002",
+                                               "0001-01-01 00:00:00 01 01 0001",
+                                               "1969-12-31 23:59:59 69 01 1970",
+                                               "2024-06-30 01:02:03 24 26 2024"});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+
+  cudf::test::fixed_width_column_wrapper<cudf::timestamp_D, cudf::timestamp_D::rep> input_days{
+    -1439024, -719529, -735525, -719528, 0};
+  results  = cudf::strings::from_timestamps(input_days, "%Y-%m-%d");
+  expected = cudf::test::strings_column_wrapper(
+    {"-1970-02-01", "-0001-12-31", "-0044-03-15", "0000-01-01", "1970-01-01"});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+}
+
+TEST_F(StringsDatetimeTest, FromTimestampYearOutOfRange)
+{
+  // years beyond the cuda::std::chrono::year range may wrap to the opposite sign;
+  // the output is undefined but must not be larger than the computed size
+  cudf::test::fixed_width_column_wrapper<cudf::timestamp_D, cudf::timestamp_D::rep> input{
+    14000000, -14000000};
+  auto results = cudf::strings::from_timestamps(input, "%Y %G");
+  auto const h = cudf::test::to_host<std::string>(*results).first;
+  for (auto const& str : h) {
+    EXPECT_EQ(str.size(), 9);
+    EXPECT_EQ(str[4], ' ');
+    EXPECT_EQ(str.find('-'), std::string::npos);
+  }
+}
+
 TEST_F(StringsDatetimeTest, ZeroSizeStringsColumn)
 {
   auto const zero_size_column = cudf::make_empty_column(cudf::type_id::TIMESTAMP_SECONDS)->view();
@@ -643,4 +726,121 @@ TEST_F(StringsDatetimeTest, IsTimestampLiteralOverrun)
   auto result   = cudf::strings::is_timestamp(sv, format);
   auto expected = cudf::test::fixed_width_column_wrapper<bool>({0});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->view(), expected);
+}
+
+TEST_F(StringsDatetimeTest, ToTimestampAmPmOrder)
+{
+  // The %p applies to the %I hour wherever it is in the format,
+  // like POSIX strptime, std::chrono::parse and Python strptime.
+  auto const type = cudf::data_type{cudf::type_id::TIMESTAMP_SECONDS};
+  using expected_t =
+    cudf::test::fixed_width_column_wrapper<cudf::timestamp_s, cudf::timestamp_s::rep>;
+
+  auto input = cudf::test::strings_column_wrapper{"2024-01-01 PM 03:30", "2024-01-01 AM 12:30"};
+  auto results =
+    cudf::strings::to_timestamps(cudf::strings_column_view(input), type, "%Y-%m-%d %p %I:%M");
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_t({1704123000, 1704069000}));
+  results = cudf::strings::is_timestamp(cudf::strings_column_view(input), "%Y-%m-%d %p %I:%M");
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, cudf::test::fixed_width_column_wrapper<bool>({1, 1}));
+
+  // the last %I hour is used
+  input = cudf::test::strings_column_wrapper{"2024-01-01 03:30 PM 03", "2024-01-01 12:30 PM 03"};
+  results =
+    cudf::strings::to_timestamps(cudf::strings_column_view(input), type, "%Y-%m-%d %I:%M %p %I");
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_t({1704123000, 1704123000}));
+
+  // %I without %p is AM
+  input   = cudf::test::strings_column_wrapper{"2024-01-01 03:30", "2024-01-01 12:30"};
+  results = cudf::strings::to_timestamps(cudf::strings_column_view(input), type, "%Y-%m-%d %I:%M");
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_t({1704079800, 1704069000}));
+
+  // %p does not change an %H hour
+  input = cudf::test::strings_column_wrapper{"2024-01-01 03:30 PM", "2024-01-01 12:30 AM"};
+  results =
+    cudf::strings::to_timestamps(cudf::strings_column_view(input), type, "%Y-%m-%d %H:%M %p");
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_t({1704079800, 1704112200}));
+  results = cudf::strings::is_timestamp(cudf::strings_column_view(input), "%Y-%m-%d %H:%M %p");
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, cudf::test::fixed_width_column_wrapper<bool>({1, 1}));
+}
+
+TEST_F(StringsDatetimeTest, ToTimestampAmPmCase)
+{
+  auto input = cudf::test::strings_column_wrapper{
+    "2024-01-01 03:30 pM", "2024-01-01 03:30 Am", "2024-01-01 12:30 aM", "2024-01-01 03:30 Xm"};
+  auto const sv = cudf::strings_column_view(input);
+  auto results  = cudf::strings::to_timestamps(
+    sv, cudf::data_type{cudf::type_id::TIMESTAMP_SECONDS}, "%Y-%m-%d %I:%M %p");
+  auto expected = cudf::test::fixed_width_column_wrapper<cudf::timestamp_s, cudf::timestamp_s::rep>(
+    {1704123000, 1704079800, 1704069000, 1704079800});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+
+  results = cudf::strings::is_timestamp(sv, "%Y-%m-%d %I:%M %p");
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results,
+                                 cudf::test::fixed_width_column_wrapper<bool>({1, 1, 1, 0}));
+
+  // %p is truncated: the timestamp value is undefined but must not read past the string
+  input   = cudf::test::strings_column_wrapper{"2024-01-01 03:30 ", "2024-01-01 03:30 P"};
+  results = cudf::strings::is_timestamp(cudf::strings_column_view(input), "%Y-%m-%d %I:%M %p");
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, cudf::test::fixed_width_column_wrapper<bool>({0, 0}));
+  EXPECT_NO_THROW(cudf::strings::to_timestamps(cudf::strings_column_view(input),
+                                               cudf::data_type{cudf::type_id::TIMESTAMP_SECONDS},
+                                               "%Y-%m-%d %I:%M %p"));
+}
+
+TEST_F(StringsDatetimeTest, ToTimestampDayOfYear)
+{
+  auto input =
+    cudf::test::strings_column_wrapper{"2024-032 10", "2024-001 00", "2023-365 00", "2024-366 00"};
+  auto results  = cudf::strings::to_timestamps(cudf::strings_column_view(input),
+                                              cudf::data_type{cudf::type_id::TIMESTAMP_SECONDS},
+                                              "%Y-%j %H");
+  auto expected = cudf::test::fixed_width_column_wrapper<cudf::timestamp_s, cudf::timestamp_s::rep>(
+    {1706781600, 1704067200, 1703980800, 1735603200});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+
+  results = cudf::strings::to_timestamps(
+    cudf::strings_column_view(input), cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, "%Y-%j %H");
+  auto expected_days =
+    cudf::test::fixed_width_column_wrapper<cudf::timestamp_D, cudf::timestamp_D::rep>(
+      {19754, 19723, 19722, 20088});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_days);
+
+  // Day 366 of a non-leap year rolls over to the next year, like POSIX and Python strptime
+  input   = cudf::test::strings_column_wrapper{"2023-366", "2024-000", "2024-367"};
+  results = cudf::strings::is_timestamp(cudf::strings_column_view(input), "%Y-%j");
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, cudf::test::fixed_width_column_wrapper<bool>({1, 0, 0}));
+  // %j takes precedence over %m/%d, which are only range checked, like Python strptime
+  input = cudf::test::strings_column_wrapper{"2023-02-29 001", "2023-13-01 001", "2023-02-32 001"};
+  results = cudf::strings::is_timestamp(cudf::strings_column_view(input), "%Y-%m-%d %j");
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, cudf::test::fixed_width_column_wrapper<bool>({1, 0, 0}));
+  input   = cudf::test::strings_column_wrapper{"2023-02-29 001"};
+  results = cudf::strings::to_timestamps(cudf::strings_column_view(input),
+                                         cudf::data_type{cudf::type_id::TIMESTAMP_DAYS},
+                                         "%Y-%m-%d %j");
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *results,
+    cudf::test::fixed_width_column_wrapper<cudf::timestamp_D, cudf::timestamp_D::rep>({19358}));
+
+  input   = cudf::test::strings_column_wrapper{"2023-366"};
+  results = cudf::strings::to_timestamps(
+    cudf::strings_column_view(input), cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, "%Y-%j");
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *results,
+    cudf::test::fixed_width_column_wrapper<cudf::timestamp_D, cudf::timestamp_D::rep>({19723}));
+}
+
+TEST_F(StringsDatetimeTest, ToTimestampWeekLiteral)
+{
+  // A literal 'W' in the format is not the %W specifier
+  auto input   = cudf::test::strings_column_wrapper{"2024W02-1"};
+  auto results = cudf::strings::to_timestamps(
+    cudf::strings_column_view(input), cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, "%YW%U-%u");
+  // Python: datetime.strptime("2024 02 1", "%Y %U %u") -> 2024-01-15
+  // A Monday-based week (%W) would give 2024-01-08 instead.
+  auto expected =
+    cudf::test::fixed_width_column_wrapper<cudf::timestamp_D, cudf::timestamp_D::rep>({19737});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+
+  results = cudf::strings::is_timestamp(cudf::strings_column_view(input), "%YW%U-%u");
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, cudf::test::fixed_width_column_wrapper<bool>({1}));
 }

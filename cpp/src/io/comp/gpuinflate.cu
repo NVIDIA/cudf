@@ -38,13 +38,17 @@ Mark Adler    madler@alumni.caltech.edu
 #include "io/utilities/block_utils.cuh"
 
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
+#include <cudf/utilities/bit.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
-
+#include <cuda/buffer>
+#include <cuda/cmath>
 #include <cuda/iterator>
-#include <cuda/std/algorithm>
+#include <cuda/memory>
+#include <cuda/std/algorithm.max.h>
+#include <cuda/std/bit>
 #include <cuda/std/cmath>
 #include <cuda/std/tuple>
 #include <cuda/stream>
@@ -79,6 +83,15 @@ struct lut_arr {
   int32_t lenlut[1 << log2_len_lut];    ///< LUT for length decoding
   int32_t distlut[1 << log2_dist_lut];  ///< LUT for fast distance decoding
 };
+
+/// DEFLATE's end-of-block symbol. Literals are below it, and a queued match stores its length above
+/// it.
+constexpr int end_of_block = 256;
+/// A queued match keeps its distance in the bits above this shift
+constexpr int match_dist_shift = 16;
+
+/// Number of bits in each word of the bit buffer
+constexpr uint32_t bitbuf_word_bits = cudf::detail::size_in_bits<uint32_t>();
 
 /// 4 batches of 32 symbols
 constexpr int log2_batch_count = 2;  // 1..5
@@ -124,7 +137,7 @@ inline __device__ volatile uint32_t* prefetch_addr32(prefetch_queue_s volatile& 
 struct inflate_state_s {
   // output state
   uint8_t* out;      ///< output buffer
-  uint8_t* outbase;  ///< start of output buffer
+  uint8_t* outbase;  ///< start of the output that matches may copy from
   uint8_t* outend;   ///< end of output buffer
   // Input state
   uint8_t const* cur;  ///< input buffer
@@ -182,12 +195,12 @@ inline __device__ uint32_t nextbits32(inflate_state_s* s)
 inline __device__ void skipbits(inflate_state_s* s, uint32_t n)
 {
   uint32_t bitpos = s->bitpos + n;
-  if (bitpos >= 32) {
+  if (bitpos >= bitbuf_word_bits) {
     auto cur    = s->cur + 8;
     s->bitbuf.x = s->bitbuf.y;
     s->bitbuf.y = (cur < s->end) ? *reinterpret_cast<uint32_t const*>(cur) : 0;
     s->cur      = cur - 4;
-    bitpos &= 0x1f;
+    bitpos &= bitbuf_word_bits - 1;
   }
   s->bitpos = bitpos;
 }
@@ -231,11 +244,11 @@ __device__ int decode(inflate_state_s* s, int16_t const* counts, int16_t const* 
   unsigned int code;   // len bits being decoded
   unsigned int first;  // first code of length len
   unsigned int count;  // number of codes of length len
-  uint32_t next32r = __brev(nextbits32(s));
+  uint32_t next32r = cuda::std::bit_reverse(nextbits32(s));
 
   first = 0;
   for (len = 1; len <= max_bits; len++) {
-    code  = (next32r >> (32 - len)) - first;
+    code  = (next32r >> (bitbuf_word_bits - len)) - first;
     count = counts[len];
     if (code < count)  // if length len, return symbol
     {
@@ -372,7 +385,7 @@ __device__ int init_dynamic(inflate_state_s* s)
   }
 
   // check for end-of-block code -- there better be one!
-  if (lengths[256] == 0) return -9;
+  if (lengths[end_of_block] == 0) return -9;
 
   // build huffman table for literal/length codes
   err = construct(s, s->lencnt, s->lensym, lengths, nlen);
@@ -419,7 +432,7 @@ __device__ int init_fixed(inflate_state_s* s)
   // literal/length table
   for (symbol = 0; symbol < 144; symbol++)
     lengths[symbol] = 8;
-  for (; symbol < 256; symbol++)
+  for (; symbol < end_of_block; symbol++)
     lengths[symbol] = 9;
   for (; symbol < 280; symbol++)
     lengths[symbol] = 7;
@@ -555,13 +568,13 @@ __device__ void decode_symbols(inflate_state_s* s)
         sym = ((sym >> 5) & 0x3ff) + ((next32 >> (sym >> 24)) & ((sym >> 16) & 0x1f));
       } else {
         // Slow length path
-        uint32_t next32r       = __brev(next32);
+        uint32_t next32r       = cuda::std::bit_reverse(next32);
         int16_t const* symbols = &s->lensym[s->index_slow_len];
         unsigned int first     = s->first_slow_len;
         int lext;
 #pragma unroll 1
         for (len = log2_len_lut + 1; len <= max_bits; len++) {
-          unsigned int code  = (next32r >> (32 - len)) - first;
+          unsigned int code  = (next32r >> (bitbuf_word_bits - len)) - first;
           unsigned int count = s->lencnt[len];
           if (code < count)  // if length len, return symbol
           {
@@ -574,21 +587,21 @@ __device__ void decode_symbols(inflate_state_s* s)
         }
         if (len > max_bits) {
           s->err = -10;
-          sym    = 256;
+          sym    = end_of_block;
           len    = 0;
         }
-        if (sym > 256) {
-          sym -= 257;
+        if (sym > end_of_block) {
+          sym -= end_of_block + 1;
           lext = g_lext[sym];
-          sym  = 256 + g_lens[sym] + bfe(next32, len, lext);
+          sym  = end_of_block + g_lens[sym] + bfe(next32, len, lext);
           len += lext;
         }
       }
-      if (sym > 256) {
+      if (sym > end_of_block) {
         int dist, dext;
         // skipbits(s, len) inlined - no limit check
         bitpos += len;
-        if (bitpos >= 32) {
+        if (bitpos >= bitbuf_word_bits) {
           bitbuf.x = bitbuf.y;
 #if ENABLE_PREFETCH
           bitbuf.y = *prefetch_addr32(s->pref, cur + 8);
@@ -598,7 +611,7 @@ __device__ void decode_symbols(inflate_state_s* s)
           bitbuf.y = (cur < end) ? *(uint32_t const*)cur : 0;
           cur -= 4;
 #endif
-          bitpos &= 0x1f;
+          bitpos &= bitbuf_word_bits - 1;
         }
         // get distance
         next32 = __funnelshift_rc(bitbuf.x, bitbuf.y, bitpos);  // nextbits32(s);
@@ -607,15 +620,15 @@ __device__ void decode_symbols(inflate_state_s* s)
           len  = dist & 0x1f;
           dext = bfe(dist, 20, 5);
           dist = bfe(dist, 5, 15);
-          sym |= (dist + bfe(next32, len, dext)) << 16;
+          sym |= (dist + bfe(next32, len, dext)) << match_dist_shift;
           len += dext;
         } else {
-          uint32_t next32r       = __brev(next32);
+          uint32_t next32r       = cuda::std::bit_reverse(next32);
           int16_t const* symbols = &s->distsym[s->index_slow_dist];
           unsigned int first     = s->first_slow_dist;
 #pragma unroll 1
           for (len = log2_dist_lut + 1; len <= max_bits; len++) {
-            unsigned int code  = (next32r >> (32 - len)) - first;
+            unsigned int code  = (next32r >> (bitbuf_word_bits - len)) - first;
             unsigned int count = s->distcnt[len];
             if (code < count)  // if length len, return symbol
             {
@@ -628,11 +641,11 @@ __device__ void decode_symbols(inflate_state_s* s)
           }
           if (len > max_bits) {
             s->err = -10;
-            sym    = 256;
+            sym    = end_of_block;
             len    = 0;
           } else {
             dext = g_dext[dist];
-            sym |= (g_dists[dist] + bfe(next32, len, dext)) << 16;
+            sym |= (g_dists[dist] + bfe(next32, len, dext)) << match_dist_shift;
             len += dext;
           }
         }
@@ -640,7 +653,7 @@ __device__ void decode_symbols(inflate_state_s* s)
       // skipbits(s, len) inlined with added error check for reading past the end of the input
       // buffer
       bitpos += len;
-      if (bitpos >= 32) {
+      if (bitpos >= bitbuf_word_bits) {
         bitbuf.x = bitbuf.y;
 #if ENABLE_PREFETCH
         bitbuf.y = *prefetch_addr32(s->pref, cur + 8);
@@ -655,13 +668,13 @@ __device__ void decode_symbols(inflate_state_s* s)
           cur -= 4;
           if (cur > end) {
             s->err = 1;
-            sym    = 256;
+            sym    = end_of_block;
           }
         }
 #endif
-        bitpos &= 0x1f;
+        bitpos &= bitbuf_word_bits - 1;
       }
-      if (sym == 256) break;
+      if (sym == end_of_block) break;
       b[batch_len++] = sym;
     } while (batch_len < batch_size - 1);
     s->x.batch_len[batch] = batch_len;
@@ -669,7 +682,7 @@ __device__ void decode_symbols(inflate_state_s* s)
     ((volatile inflate_state_s*)s)->cur = cur;
 #endif
     if (batch_len != 0) batch = (batch + 1) & (batch_count - 1);
-  } while (sym != 256);
+  } while (sym != end_of_block);
 
   while (s->x.batch_len[batch] != 0) {}
   s->x.batch_len[batch] = -1;
@@ -693,15 +706,16 @@ __device__ void init_length_lut(inflate_state_s* s, int t)
     int16_t const* symbols = s->lensym;
     int sym                = -10 << 5;
     unsigned int first     = 0;
-    unsigned int rbits     = __brev(bits) >> (32 - log2_len_lut);
+    unsigned int rbits     = cuda::std::bit_reverse(bits) >> (bitbuf_word_bits - log2_len_lut);
     for (unsigned int len = 1; len <= log2_len_lut; len++) {
       unsigned int code  = (rbits >> (log2_len_lut - len)) - first;
       unsigned int count = cnt[len];
       if (code < count) {
         sym = symbols[code];
-        if (sym > 256) {
-          int lext = g_lext[sym - 257];
-          sym = (256 + g_lens[sym - 257]) | (((1 << lext) - 1) << (16 - 5)) | (len << (24 - 5));
+        if (sym > end_of_block) {
+          int lext = g_lext[sym - end_of_block - 1];
+          sym = (end_of_block + g_lens[sym - end_of_block - 1]) | (((1 << lext) - 1) << (16 - 5)) |
+                (len << (24 - 5));
           len += lext;
         }
         sym = (sym << 5) | len;
@@ -741,7 +755,7 @@ __device__ void init_distance_lut(inflate_state_s* s, int t)
     int16_t const* symbols = s->distsym;
     int sym                = 0;
     unsigned int first     = 0;
-    unsigned int rbits     = __brev(bits) >> (32 - log2_dist_lut);
+    unsigned int rbits     = cuda::std::bit_reverse(bits) >> (bitbuf_word_bits - log2_dist_lut);
     for (unsigned int len = 1; len <= log2_dist_lut; len++) {
       unsigned int code  = (rbits >> (log2_dist_lut - len)) - first;
       unsigned int count = cnt[len];
@@ -780,6 +794,7 @@ __device__ void process_symbols(inflate_state_s* s, int t)
   uint8_t const* outend  = s->outend;
   uint8_t const* outbase = s->outbase;
   int batch              = 0;
+  bool invalid_dist      = false;
 
   do {
     uint32_t volatile* b = &s->x.u.symqueue[batch * batch_size];
@@ -790,11 +805,13 @@ __device__ void process_symbols(inflate_state_s* s, int t)
     batch_len = shuffle(batch_len);
     if (batch_len < 0) { break; }
 
-    auto const symt     = (t < batch_len) ? b[t] : 256;
-    auto const lit_mask = ballot(symt >= 256);
-    auto pos            = min((__ffs(lit_mask) - 1) & 0xff, 32);
+    auto const symt     = (t < batch_len) ? b[t] : end_of_block;
+    auto const lit_mask = ballot(symt >= end_of_block);
+    auto pos            = cuda::std::countr_zero(lit_mask);
 
     if (t == 0) { s->x.batch_len[batch] = 0; }
+    // After an invalid match the remaining batches are only drained, so that WARP0 can finish
+    if (invalid_dist) { pos = batch_len = 0; }
 
     if (t < pos && out + t < outend) { out[t] = symt; }
     out += pos;
@@ -803,20 +820,26 @@ __device__ void process_symbols(inflate_state_s* s, int t)
       int dist, len, symbol;
 
       // Process a non-literal symbol
-      symbol = shuffle(symt, pos);
-      len    = max((symbol & 0xffff) - 256, 0);  // max should be unnecessary, but just in case
-      dist   = symbol >> 16;
-      for (int i = t; i < len; i += 32) {
+      auto const match = shuffle(symt, pos);
+      // max should be unnecessary, but just in case
+      len  = max(static_cast<int>(match & ((1u << match_dist_shift) - 1)) - end_of_block, 0);
+      dist = match >> match_dist_shift;
+      // A match can't reach before the start of the current member's output
+      if (dist > out - outbase) {
+        invalid_dist = true;
+        break;
+      }
+      for (int i = t; i < len; i += cudf::detail::warp_size) {
         uint8_t const* src = out + ((i >= dist) ? (i % dist) : i) - dist;
-        if (out + i < outend and src >= outbase) { out[i] = *src; }
+        if (out + i < outend) { out[i] = *src; }
       }
       out += len;
       pos++;
       batch_len--;
       // Process subsequent literals, if any
       if (!((lit_mask >> pos) & 1)) {
-        len    = min((__ffs(lit_mask >> pos) - 1) & 0xff, batch_len);
-        symbol = shuffle(symt, (pos + t) & 0x1f);
+        len    = min(cuda::std::countr_zero(lit_mask >> pos), batch_len);
+        symbol = shuffle(symt, pos + t);
         if (t < len && out + t < outend) { out[t] = symbol; }
         out += len;
         pos += len;
@@ -826,7 +849,27 @@ __device__ void process_symbols(inflate_state_s* s, int t)
     batch = (batch + 1) & (batch_count - 1);
   } while (true);
 
-  if (t == 0) { s->out = out; }
+  if (t == 0) {
+    if (invalid_dist) { s->err = -10; }
+    s->out = out;
+  }
+}
+
+/**
+ * @brief Points the bit reader at the first byte of a compressed stream
+ *
+ * @param state Decoder state
+ * @param p Start of the compressed data
+ * @param end End of the compressed data
+ */
+__device__ void init_bit_reader(inflate_state_s* state, uint8_t const* p, uint8_t const* end)
+{
+  auto const aligned = cuda::align_down(p, sizeof(uint32_t));
+  state->end         = end;
+  state->cur         = aligned;
+  state->bitbuf.x    = (aligned < end) ? *reinterpret_cast<uint32_t const*>(aligned) : 0;
+  state->bitbuf.y    = (aligned + 4 < end) ? *reinterpret_cast<uint32_t const*>(aligned + 4) : 0;
+  state->bitpos      = static_cast<uint32_t>(p - aligned) * 8;
 }
 
 /**
@@ -926,15 +969,8 @@ __device__ void copy_stored(inflate_state_s* s, int t)
   __syncthreads();
   if (t == 0) {
     // Reset bitstream to end of block
-    auto p            = cur + len;
-    auto prefix_bytes = (uint32_t)(((size_t)p) & 3);
-    p -= prefix_bytes;
-    s->cur      = p;
-    s->bitbuf.x = (p < s->end) ? *reinterpret_cast<uint32_t const*>(p) : 0;
-    p += 4;
-    s->bitbuf.y = (p < s->end) ? *reinterpret_cast<uint32_t const*>(p) : 0;
-    s->bitpos   = prefix_bytes * 8;
-    s->out      = out;
+    init_bit_reader(s, cur + len, s->end);
+    s->out = out;
   }
 }
 
@@ -949,16 +985,20 @@ __device__ void init_prefetcher(inflate_state_s* s, int t)
 
 __device__ void prefetch_warp(inflate_state_s volatile* s, int t)
 {
-  uint8_t const* cur_p = s->pref.cur_p;
-  uint8_t const* end   = s->end;
+  // Each lane prefetches one word
+  constexpr int word_size = sizeof(uint32_t);
+  uint8_t const* cur_p    = s->pref.cur_p;
+  uint8_t const* end      = s->end;
   while (shuffle((t == 0) ? s->pref.run : 0)) {
     auto cur_lo = (int32_t)(size_t)cur_p;
     int do_pref =
-      shuffle((t == 0) ? (cur_lo - *(int32_t volatile*)&s->cur < prefetch_size - 32 * 4 - 4) : 0);
+      shuffle((t == 0) ? (cur_lo - *(int32_t volatile*)&s->cur <
+                          prefetch_size - cudf::detail::warp_size * word_size - word_size)
+                       : 0);
     if (do_pref) {
-      uint8_t const* p             = cur_p + 4 * t;
+      uint8_t const* p             = cur_p + word_size * t;
       *prefetch_addr32(s->pref, p) = (p < end) ? *reinterpret_cast<uint32_t const*>(p) : 0;
-      cur_p += 4 * 32;
+      cur_p += word_size * cudf::detail::warp_size;
       __threadfence_block();
       __syncwarp();
       if (!t) {
@@ -987,7 +1027,7 @@ __device__ int parse_gzip_header(uint8_t const* src, size_t src_size)
       if (flags & detail::GZIPHeaderFlag::fextra)  // Extra fields present
       {
         int xlen = src[hdr_len] | (src[hdr_len + 1] << 8);
-        hdr_len += xlen;
+        hdr_len += 2 + xlen;
         if (hdr_len >= src_size) return -1;
       }
       if (flags & detail::GZIPHeaderFlag::fname)  // Original file name present
@@ -1008,10 +1048,32 @@ __device__ int parse_gzip_header(uint8_t const* src, size_t src_size)
       {
         hdr_len += 2;
       }
-      if (hdr_len + 8 >= src_size) hdr_len = -1;
+      if (hdr_len + gzip_trailer_size >= src_size) hdr_len = -1;
     }
   }
   return hdr_len;
+}
+
+/**
+ * @brief Moves the decoder to the next member of a multi-member GZIP stream, if there is one
+ *
+ * @param state Decoder state, positioned right after the last block of a member
+ * @param stream_end End of the whole GZIP stream including the trailer of the last member
+ * @return True if a next member was found and the decoder now points at its first block
+ */
+__device__ bool start_next_gzip_member(inflate_state_s* state, uint8_t const* stream_end)
+{
+  // Once the output has overflowed, later members can't fit either
+  if (state->out > state->outend) { return false; }
+  // Skip the rest of the last byte and the member's trailer
+  auto const next_member = state->cur + cuda::ceil_div(state->bitpos, 8u) + gzip_trailer_size;
+  if (next_member >= stream_end) { return false; }
+  auto const hdr_len = parse_gzip_header(next_member, stream_end - next_member);
+  if (hdr_len < 0) { return false; }
+  init_bit_reader(state, next_member + hdr_len, stream_end - gzip_trailer_size);
+  // Matches in the next member can only refer to its own output
+  state->outbase = state->out;
+  return true;
 }
 
 /**
@@ -1036,6 +1098,8 @@ CUDF_KERNEL void __launch_bounds__(block_size)
 
   int t                  = threadIdx.x;
   int z                  = blockIdx.x;
+  auto const warp_id     = t / cudf::detail::warp_size;
+  auto const lane_id     = t % cudf::detail::warp_size;
   inflate_state_s* state = &state_g;
 
   if (!t) {
@@ -1045,7 +1109,8 @@ CUDF_KERNEL void __launch_bounds__(block_size)
     state->err = 0;
     if (parse_hdr == gzip_header_included::YES) {
       int hdr_len = parse_gzip_header(p, src_size);
-      src_size    = (src_size >= 8) ? src_size - 8 : 0;  // ignore footer
+      src_size =
+        (src_size >= gzip_trailer_size) ? src_size - gzip_trailer_size : 0;  // ignore footer
       if (hdr_len >= 0) {
         p += hdr_len;
         src_size -= hdr_len;
@@ -1054,17 +1119,10 @@ CUDF_KERNEL void __launch_bounds__(block_size)
       }
     }
     // Initialize shared state
-    state->out              = outputs[z].data();
-    state->outbase          = state->out;
-    state->outend           = state->out + outputs[z].size();
-    state->end              = p + src_size;
-    auto const prefix_bytes = (uint32_t)(((size_t)p) & 3);
-    p -= prefix_bytes;
-    state->cur      = p;
-    state->bitbuf.x = (p < state->end) ? *reinterpret_cast<uint32_t const*>(p) : 0;
-    p += 4;
-    state->bitbuf.y = (p < state->end) ? *reinterpret_cast<uint32_t const*>(p) : 0;
-    state->bitpos   = prefix_bytes * 8;
+    state->out     = outputs[z].data();
+    state->outbase = state->out;
+    state->outend  = state->out + outputs[z].size();
+    init_bit_reader(state, p, p + src_size);
   }
   __syncthreads();
   // Main loop decoding blocks
@@ -1099,7 +1157,7 @@ CUDF_KERNEL void __launch_bounds__(block_size)
       if (t < batch_count) { state->x.batch_len[t] = 0; }
       __syncthreads();
       // decode data until end-of-block code
-      if (t < 1 * 32) {
+      if (warp_id == 0) {
         // WARP0: decode variable-length symbols
         if (!t) {
           // Thread0: decode symbols (single threaded)
@@ -1108,20 +1166,32 @@ CUDF_KERNEL void __launch_bounds__(block_size)
           state->pref.run = 0;
 #endif
         }
-      } else if (t < 2 * 32) {
+      } else if (warp_id == 1) {
         // WARP1: perform LZ77 using length and distance codes from WARP0
-        process_symbols(state, t & 0x1f);
+        process_symbols(state, lane_id);
       }
 #if ENABLE_PREFETCH
-      else if (t < 3 * 32) {
+      else if (warp_id == 2) {
         // WARP2: Prefetcher: prefetch data for WARP0
-        prefetch_warp(state, t & 0x1f);
+        prefetch_warp(state, lane_id);
       }
 #endif
       // else WARP3: idle
     } else if (!state->err && state->btype == 0) {
       // Uncompressed block (block-wide memcpy)
       copy_stored(state, t);
+    }
+    // Every warp must see an error set while decoding the block before the loop checks it
+    __syncthreads();
+    if (parse_hdr == gzip_header_included::YES) {
+      // A GZIP stream may hold several members, each decoded into the next part of the output.
+      // Only thread 0 reads the flag before the barrier, because it may change it.
+      if (!t) {
+        if (!state->err and state->blast) {
+          state->blast = !start_next_gzip_member(state, inputs[z].data() + inputs[z].size());
+        }
+      }
+      __syncthreads();
     }
     if (state->blast) break;
   }
@@ -1135,7 +1205,7 @@ CUDF_KERNEL void __launch_bounds__(block_size)
       // Output buffer too small
       state->err = 1;
     }
-    results[z].bytes_written = state->out - state->outbase;
+    results[z].bytes_written = state->out - outputs[z].data();
     results[z].status        = [&]() {
       switch (state->err) {
         case 0: return codec_status::SUCCESS;
@@ -1201,17 +1271,18 @@ sorted_codec_parameters sort_tasks(device_span<device_span<uint8_t const> const>
                                    device_span<device_span<uint8_t> const> outputs,
                                    task_type task_type,
                                    cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr)
+                                   cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  rmm::device_uvector<std::size_t> order(inputs.size(), stream, mr);
-  thrust::sequence(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                   order.begin(),
-                   order.end());
+  auto const output_mr = mr.get_output_mr();
+  auto const temp_mr   = mr.get_temporary_mr();
+  cuda::device_buffer<std::size_t> order(stream, output_mr, inputs.size(), cuda::no_init);
+  thrust::sequence(
+    cudf::detail::exec_policy_nosync(stream, mr), order.data(), (order.data() + order.size()));
 
   // Precompute costs to avoid repeated computation during sorting
-  rmm::device_uvector<double> costs(inputs.size(), stream, mr);
-  thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  cuda::device_buffer<double> costs(stream, temp_mr, inputs.size(), cuda::no_init);
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     cuda::make_zip_iterator(inputs.begin(), outputs.begin()),
                     cuda::make_zip_iterator(inputs.end(), outputs.end()),
                     costs.begin(),
@@ -1221,22 +1292,24 @@ sorted_codec_parameters sort_tasks(device_span<device_span<uint8_t const> const>
                       return cost_model::task_device_cost(input.size(), output.size(), task_type);
                     });
 
-  thrust::sort(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::sort(cudf::detail::exec_policy_nosync(stream, mr),
                order.begin(),
                order.end(),
                [costs = costs.data()] __device__(std::size_t a, std::size_t b) {
                  return costs[a] > costs[b];
                });
 
-  auto sorted_inputs = rmm::device_uvector<device_span<uint8_t const>>(inputs.size(), stream, mr);
-  thrust::gather(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  cuda::device_buffer<device_span<uint8_t const>> sorted_inputs(
+    stream, output_mr, inputs.size(), cuda::no_init);
+  thrust::gather(cudf::detail::exec_policy_nosync(stream, mr),
                  order.begin(),
                  order.end(),
                  inputs.begin(),
                  sorted_inputs.begin());
 
-  auto sorted_outputs = rmm::device_uvector<device_span<uint8_t>>(outputs.size(), stream, mr);
-  thrust::gather(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  cuda::device_buffer<device_span<uint8_t>> sorted_outputs(
+    stream, output_mr, outputs.size(), cuda::no_init);
+  thrust::gather(cudf::detail::exec_policy_nosync(stream, mr),
                  order.begin(),
                  order.end(),
                  outputs.begin(),
@@ -1320,7 +1393,7 @@ sorted_codec_parameters sort_decompression_tasks(
   device_span<device_span<uint8_t const> const> inputs,
   device_span<device_span<uint8_t> const> outputs,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   return sort_tasks(inputs, outputs, task_type::DECOMPRESSION, stream, mr);
 }
@@ -1328,7 +1401,7 @@ sorted_codec_parameters sort_decompression_tasks(
 sorted_codec_parameters sort_compression_tasks(device_span<device_span<uint8_t const> const> inputs,
                                                device_span<device_span<uint8_t> const> outputs,
                                                cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+                                               cudf::memory_resources mr)
 {
   return sort_tasks(inputs, outputs, task_type::COMPRESSION, stream, mr);
 }
@@ -1336,9 +1409,10 @@ sorted_codec_parameters sort_compression_tasks(device_span<device_span<uint8_t c
 void copy_results_to_original_order(device_span<codec_exec_result const> sorted_results,
                                     device_span<codec_exec_result> original_results,
                                     device_span<std::size_t const> order,
-                                    cuda::stream_ref stream)
+                                    cuda::stream_ref stream,
+                                    cudf::memory_resources mr)
 {
-  thrust::scatter(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::scatter(cudf::detail::exec_policy_nosync(stream, mr),
                   sorted_results.begin(),
                   sorted_results.end(),
                   order.begin(),

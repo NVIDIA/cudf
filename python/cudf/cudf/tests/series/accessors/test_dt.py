@@ -452,6 +452,55 @@ def test_is_quarter_end(dtype):
     assert_eq(expect, got)
 
 
+@pytest.mark.parametrize("attr", ["is_quarter_start", "is_quarter_end"])
+@pytest.mark.parametrize("dtype", _DT_DTYPES)
+def test_quarter_boundaries_null_propagation(attr, dtype):
+    data = [None, "2024-01-01", "2024-02-01", "2024-03-31", None]
+    ps = pd.Series(data, dtype=dtype)
+    gs = cudf.from_pandas(ps)
+
+    expected = getattr(ps.dt, attr)
+    actual = getattr(gs.dt, attr)
+
+    assert_eq(expected, actual)
+    expected_mask = (
+        [True, False, False, False, True]
+        if isinstance(dtype, pd.ArrowDtype)
+        else [False] * len(data)
+    )
+    assert actual.to_pandas().isna().tolist() == expected_mask
+
+
+@pytest.mark.parametrize("attr", ["is_quarter_start", "is_quarter_end"])
+@pytest.mark.parametrize("dtype", _DT_DTYPES)
+@pytest.mark.parametrize(
+    "start, stop", [(1, 8), (3, 11), (4, 6), (7, 14), (8, 9), (9, 15)]
+)
+def test_quarter_boundaries_sliced_null_mask(attr, dtype, start, stop):
+    data = [
+        None,
+        "2024-01-01",
+        "2024-01-20",
+        None,
+        "2024-03-31",
+        "2024-04-01",
+        None,
+        "2024-06-30",
+        "2024-07-01",
+        None,
+        "2024-09-30",
+        "2024-10-01",
+        None,
+        "2024-12-31",
+        None,
+    ]
+    ps = pd.Series(data, dtype=dtype).iloc[start:stop]
+    gs = cudf.Series(data, dtype=dtype).iloc[start:stop]
+
+    assert gs._column.offset > 0
+    assert_eq(getattr(ps.dt, attr), getattr(gs.dt, attr))
+
+
 @pytest.mark.parametrize(
     "dtype",
     ["datetime64[s]", pd.ArrowDtype(pa.timestamp("s"))],
@@ -862,13 +911,13 @@ def test_convert_arrow_dtype(unit, to_tz):
     ps = pd.Series(
         ["2023-01-01 03:00", None, "2023-06-15 12:00"],
         dtype=pd.ArrowDtype(pa.timestamp(unit)),
-    ).dt.tz_localize("US/Pacific")
+    ).dt.tz_localize("America/Los_Angeles")
     gs = cudf.from_pandas(
         pd.Series(
             ["2023-01-01 03:00", None, "2023-06-15 12:00"],
             dtype=pd.ArrowDtype(pa.timestamp(unit)),
         )
-    ).dt.tz_localize("US/Pacific")
+    ).dt.tz_localize("America/Los_Angeles")
 
     expect = ps.dt.tz_convert(to_tz)
     got = gs.dt.tz_convert(to_tz)
@@ -885,8 +934,8 @@ def test_localize_arrow_dtype(unit):
     )
     gs = cudf.from_pandas(ps)
 
-    expect = ps.dt.tz_localize("US/Pacific")
-    got = gs.dt.tz_localize("US/Pacific")
+    expect = ps.dt.tz_localize("America/Los_Angeles")
+    got = gs.dt.tz_localize("America/Los_Angeles")
     assert_eq(expect, got)
 
 

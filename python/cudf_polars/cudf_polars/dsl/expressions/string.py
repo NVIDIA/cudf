@@ -12,31 +12,78 @@ from datetime import datetime
 from enum import IntEnum, auto
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from polars import Struct as pl_Struct  # noqa: TC002 (used in runtime cast())
-from polars.exceptions import InvalidOperationError
+from polars import (
+    String as pl_String,
+    Struct as pl_Struct,  # noqa: TC002 (used in runtime cast())
+)
+from polars.exceptions import InvalidOperationError, ShapeError
 
 import pylibcudf as plc
 
 from cudf_polars.containers import Column
+from cudf_polars.containers.column import with_mask_from
 from cudf_polars.dsl.expressions.base import ExecutionContext, Expr
 from cudf_polars.dsl.expressions.literal import Literal, LiteralColumn
 from cudf_polars.dsl.utils.reshape import broadcast
-from cudf_polars.utils.dtypes import make_empty_column
-from cudf_polars.utils.versions import (
-    POLARS_VERSION_LT_136,
-    POLARS_VERSION_LT_138,
-)
+from cudf_polars.utils.dtypes import make_all_null_column, make_empty_column
 
 if TYPE_CHECKING:
     from typing import Self
 
-    from polars import polars  # type: ignore[attr-defined]
+    from polars import _plr as polars
 
     from cudf_polars.containers import DataFrame, DataType
 
 __all__ = ["StringFunction"]
 
 JsonDecodeType = list[tuple[str, plc.DataType, "JsonDecodeType"]]
+
+
+def _has_unsupported_extract_all_syntax(pattern: str) -> bool:
+    """Return True if *pattern* uses regex syntax unsupported by libcudf findall."""
+    if "\x00" in pattern:
+        return True
+    in_class = False
+    class_start = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 < n:
+                nxt = pattern[i + 1]
+                # \b/\B can match empty without matching ""; \Z and octal escapes
+                # are rejected by Rust regex; \N/\U/\u/\v/\x are unsupported or
+                # misparsed in libcudf.
+                if nxt in ("b", "B", "Z", "N", "U", "u", "v", "x") or "0" <= nxt <= "7":
+                    return True
+            i += 2
+            class_start = False
+            continue
+        if in_class:
+            if ch == "]" and not class_start:
+                in_class = False
+            elif ch == "[" or (
+                ch in ("&", "-", "~", "|") and i + 1 < n and pattern[i + 1] == ch
+            ):
+                # Rust nested/POSIX character classes and set operators (also
+                # avoids Python re FutureWarning without mutating global filters).
+                return True
+            elif ch == "-" and not class_start and i + 1 < n and pattern[i + 1] == "\\":
+                # libcudf build_cclass does not decode escapes on range RHS.
+                return True
+            else:
+                class_start = False
+        elif ch == "[":
+            in_class = True
+            class_start = True
+            if i + 1 < n and pattern[i + 1] == "^":
+                i += 1
+        elif ch == "$":
+            # libcudf non-multiline '$' also matches before a trailing '\n'.
+            return True
+        i += 1
+    return False
 
 
 def _dtypes_for_json_decode(dtype: DataType) -> JsonDecodeType:
@@ -71,7 +118,10 @@ class StringFunction(Expr):
         Extract = auto()
         ExtractAll = auto()
         ExtractGroups = auto()
+        ExtractMany = auto()
         Find = auto()
+        FindMany = auto()
+        Format = auto()
         Head = auto()
         HexDecode = auto()
         HexEncode = auto()
@@ -104,6 +154,10 @@ class StringFunction(Expr):
         ToInteger = auto()
         Uppercase = auto()
         ZFill = auto()
+        # Serialized plans carry these numbers, so new members go at the end
+        # to keep the numbers of existing ones unchanged.
+        FormatWithSpecs = auto()
+        FromCodePoint = auto()
 
         @classmethod
         def from_polars(cls, obj: polars._expr_nodes.StringFunction) -> Self:
@@ -126,6 +180,7 @@ class StringFunction(Expr):
         Name.EndsWith,
         Name.EscapeRegex,
         Name.Extract,
+        Name.ExtractAll,
         Name.ExtractGroups,
         Name.Find,
         Name.Head,
@@ -213,6 +268,15 @@ class StringFunction(Expr):
                         self._invalid_regex = True
                     else:
                         self._regex_program = self._create_regex_program(pattern)
+        elif self.name is StringFunction.Name.ContainsAny:
+            patterns = self.children[1]
+            if patterns.dtype.id() != plc.TypeId.STRING and not (
+                isinstance(patterns, LiteralColumn)
+                and patterns.value.dtype == pl_String
+            ):
+                raise NotImplementedError(
+                    "contains_any requires string patterns or a literal list of strings"
+                )
         elif self.name is StringFunction.Name.EscapeRegex:
             self._regex_program = self._create_regex_program(self._ESCAPE_REGEX_PATTERN)
         elif self.name is StringFunction.Name.Extract:
@@ -226,6 +290,36 @@ class StringFunction(Expr):
                 # (the entire match).
                 pattern = f"({pattern})"
             self._regex_program = self._create_regex_program(pattern)
+        elif self.name is StringFunction.Name.ExtractAll:
+            if (
+                not isinstance(self.children[1], Literal)
+                or self.children[0].dtype.id() != plc.TypeId.STRING
+                or self.children[1].dtype.id() != plc.TypeId.STRING
+            ):
+                raise NotImplementedError(
+                    "extract_all only supports a scalar string pattern on string input"
+                )
+            pattern = self.children[1].value
+            if pattern is not None:
+                if _has_unsupported_extract_all_syntax(pattern):
+                    raise NotImplementedError(
+                        f"Unsupported regex {pattern} for GPU engine."
+                    )
+                try:
+                    compiled = re.compile(pattern)
+                except re.error as e:
+                    raise NotImplementedError(
+                        f"Unsupported regex {pattern} for GPU engine."
+                    ) from e
+                if compiled.groups > 0:
+                    raise NotImplementedError(
+                        "Regex patterns with capture groups are not supported for extract_all"
+                    )
+                if compiled.search("") is not None:
+                    raise NotImplementedError(
+                        "Regex patterns matching empty strings are not supported for extract_all"
+                    )
+                self._regex_program = self._create_regex_program(pattern)
         elif self.name is StringFunction.Name.ExtractGroups:
             (_, pattern) = self.options
             self._regex_program = self._create_regex_program(pattern)
@@ -262,14 +356,11 @@ class StringFunction(Expr):
                     "libcudf replace does not support empty strings"
                 )
         elif self.name is StringFunction.Name.ReplaceMany:
-            if POLARS_VERSION_LT_136:
-                (ascii_case_insensitive,) = self.options  # pragma: no cover
-            else:
-                ascii_case_insensitive, leftmost = self.options
-                if leftmost:
-                    raise NotImplementedError(
-                        "leftmost=True not implemented for replace_many"
-                    )
+            ascii_case_insensitive, leftmost = self.options
+            if leftmost:
+                raise NotImplementedError(
+                    "leftmost=True not implemented for replace_many"
+                )
             if ascii_case_insensitive:
                 raise NotImplementedError(
                     "ascii_case_insensitive not implemented for replace_many"
@@ -289,17 +380,23 @@ class StringFunction(Expr):
                     "for empty strings"
                 )
         elif self.name is StringFunction.Name.Slice:
-            if not all(isinstance(child, Literal) for child in self.children[1:]):
+            offsets = [
+                child for child in self.children[1:] if isinstance(child, Literal)
+            ]
+            if len(offsets) != len(self.children) - 1:
                 raise NotImplementedError(
                     "Slice only supports literal start and stop values"
+                )
+            if any(isinstance(child.value, float) for child in offsets):
+                raise NotImplementedError(
+                    "Slice does not support float literal start and stop values"
                 )
         elif self.name is StringFunction.Name.SplitExact:
             (_, inclusive) = self.options
             if inclusive:
                 raise NotImplementedError(f"{inclusive=} is not supported for split")
-        elif not POLARS_VERSION_LT_138 and self.name is StringFunction.Name.SplitRegex:
+        elif self.name is StringFunction.Name.SplitRegex:
             # See https://github.com/pola-rs/polars/pull/26060
-            # SplitRegex introduced in polars>=1.38, but we don't support it yet
             raise NotImplementedError(
                 "String split with regex (literal=False) is not supported."
             )
@@ -311,6 +408,13 @@ class StringFunction(Expr):
                 raise NotImplementedError("Strptime cache is a CPU feature")
             if not exact:
                 raise NotImplementedError("Strptime does not support exact=False")
+            if format is not None and re.search(r"(?<!%)(?:%%)*%#", format):
+                # libcudf rejects chrono's "#" flag (e.g. "%#z") at evaluation
+                # time, which is too late to fall back to the CPU. Escaped
+                # "%%" pairs are skipped, so "%%#z" (a literal "%#z") is fine.
+                raise NotImplementedError(
+                    f"Strptime format {format!r} uses the unsupported '#' flag"
+                )
         elif self.name in {
             StringFunction.Name.StripChars,
             StringFunction.Name.StripCharsStart,
@@ -355,17 +459,19 @@ class StringFunction(Expr):
                 ).astype(self.dtype, stream=df.stream)
                 for child in self.children
             ]
+            check_output_size = len(self.options) == 3 and self.options[2]
+            non_unit_sizes = [c.size for c in columns if c.size != 1]
+            if check_output_size and len(set(non_unit_sizes)) > 1:
+                raise ShapeError("format operands have mismatched lengths")
             if len(columns) == 1:
                 return columns[0]
-
-            non_unit_sizes = [c.size for c in columns if c.size != 1]
             broadcasted = broadcast(
                 *columns,
                 target_length=max(non_unit_sizes) if non_unit_sizes else None,
                 stream=df.stream,
             )
 
-            delimiter, ignore_nulls = self.options
+            delimiter, ignore_nulls = self.options[:2]
 
             return Column(
                 plc.strings.combine.concatenate(
@@ -497,10 +603,7 @@ class StringFunction(Expr):
                     column.size,
                     stream=df.stream,
                 )
-                if column.obj.null_mask():
-                    result = result.with_mask(
-                        column.obj.null_mask(), column.obj.null_count()
-                    )
+                result = with_mask_from(result, column, df.stream)
                 return Column(result, dtype=self.dtype)
             else:
                 return Column(
@@ -514,14 +617,6 @@ class StringFunction(Expr):
             child, arg = self.children
             plc_column = child.evaluate(df, context=context).obj
             plc_targets = arg.evaluate(df, context=context).obj
-            if plc_column.size() == 0:
-                # contains_multiple launches a kernel with grid_1d sized
-                # against the input rows, which asserts num_blocks > 0.
-                # Skip the kernel call on empty input.
-                return Column(
-                    make_empty_column(self.dtype, df.stream),
-                    dtype=self.dtype,
-                )
             if ascii_case_insensitive:
                 plc_column = plc.strings.case.to_lower(plc_column, stream=df.stream)
                 plc_targets = plc.strings.case.to_lower(plc_targets, stream=df.stream)
@@ -565,6 +660,21 @@ class StringFunction(Expr):
                 ),
                 dtype=self.dtype,
             )
+        elif self.name is StringFunction.Name.ExtractAll:
+            child, expr = self.children
+            assert isinstance(expr, Literal)
+            column = child.evaluate(df, context=context)
+            if expr.value is None:
+                return Column(
+                    make_all_null_column(self.dtype, column.size, df.stream),
+                    dtype=self.dtype,
+                )
+            return Column(
+                plc.strings.findall.findall(
+                    column.obj, self._regex_program, stream=df.stream
+                ),
+                dtype=self.dtype,
+            )
         elif self.name is StringFunction.Name.ExtractGroups:
             plc_column = self.children[0].evaluate(df, context=context).obj
             plc_table = plc.strings.extract.extract(
@@ -577,9 +687,8 @@ class StringFunction(Expr):
         elif self.name is StringFunction.Name.Find:
             literal, _ = self.options
             (child, expr) = self.children
-            plc_column = child.evaluate(df, context=context).obj
-            input_null_mask = plc_column.null_mask()
-            input_null_count = plc_column.null_count()
+            column = child.evaluate(df, context=context)
+            plc_column = column.obj
             if literal:
                 assert isinstance(expr, Literal)
                 plc_column = plc.strings.find.find(
@@ -602,8 +711,9 @@ class StringFunction(Expr):
                     plc_column.size(),
                     stream=df.stream,
                 )
-                plc_column = plc_column.with_mask(input_null_mask, input_null_count)
-                return Column(plc_column, dtype=self.dtype)
+                return Column(
+                    with_mask_from(plc_column, column, df.stream), dtype=self.dtype
+                )
             else:
                 plc_column = plc.strings.findall.find_re(
                     plc_column, self._regex_program, stream=df.stream
@@ -764,12 +874,8 @@ class StringFunction(Expr):
             return Column(
                 plc.strings.slice.slice_strings(
                     column.obj,
-                    plc.Scalar.from_py(
-                        start, plc.DataType(plc.TypeId.INT32), stream=df.stream
-                    ),
-                    plc.Scalar.from_py(
-                        stop, plc.DataType(plc.TypeId.INT32), stream=df.stream
-                    ),
+                    start,
+                    stop,
                     stream=df.stream,
                 ),
                 dtype=self.dtype,
@@ -852,12 +958,8 @@ class StringFunction(Expr):
             mask = find(plc_column, target, stream=df.stream)
             sliced = plc.strings.slice.slice_strings(
                 plc_column,
-                plc.Scalar.from_py(
-                    start, plc.DataType(plc.TypeId.INT32), stream=df.stream
-                ),
-                plc.Scalar.from_py(
-                    end, plc.DataType(plc.TypeId.INT32), stream=df.stream
-                ),
+                start,
+                end,
                 stream=df.stream,
             )
             return Column(
@@ -1005,10 +1107,7 @@ class StringFunction(Expr):
                     column.size,
                     stream=df.stream,
                 )
-                if column.obj.null_mask():
-                    result = result.with_mask(
-                        column.obj.null_mask(), column.obj.null_count()
-                    )
+                result = with_mask_from(result, column, df.stream)
                 return Column(result, self.dtype)
 
             if self.name is StringFunction.Name.Tail:
@@ -1020,12 +1119,8 @@ class StringFunction(Expr):
             return Column(
                 plc.strings.slice.slice_strings(
                     column.obj,
-                    plc.Scalar.from_py(
-                        start, plc.DataType(plc.TypeId.INT32), stream=df.stream
-                    ),
-                    plc.Scalar.from_py(
-                        stop, plc.DataType(plc.TypeId.INT32), stream=df.stream
-                    ),
+                    start,
+                    stop,
                     stream=df.stream,
                 ),
                 self.dtype,
@@ -1046,6 +1141,16 @@ class StringFunction(Expr):
             )
         elif self.name is StringFunction.Name.EndsWith:
             column, suffix = columns
+            if suffix.is_scalar and suffix.null_count:
+                # libcudf requires a valid target; a null suffix matches nothing
+                return Column(
+                    plc.Column.from_scalar(
+                        plc.Scalar.from_py(None, self.dtype.plc_type, stream=df.stream),
+                        column.size,
+                        stream=df.stream,
+                    ),
+                    dtype=self.dtype,
+                )
             return Column(
                 plc.strings.find.ends_with(
                     column.obj,
@@ -1058,6 +1163,16 @@ class StringFunction(Expr):
             )
         elif self.name is StringFunction.Name.StartsWith:
             column, prefix = columns
+            if prefix.is_scalar and prefix.null_count:
+                # libcudf requires a valid target; a null prefix matches nothing
+                return Column(
+                    plc.Column.from_scalar(
+                        plc.Scalar.from_py(None, self.dtype.plc_type, stream=df.stream),
+                        column.size,
+                        stream=df.stream,
+                    ),
+                    dtype=self.dtype,
+                )
             return Column(
                 plc.strings.find.starts_with(
                     column.obj,

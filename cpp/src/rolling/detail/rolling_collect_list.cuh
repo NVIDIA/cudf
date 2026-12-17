@@ -8,16 +8,14 @@
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/gather.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/valid_if.cuh>
 #include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/exec_policy.hpp>
-
 #include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/stream>
-#include <thrust/extrema.h>
 #include <thrust/transform.h>
 
 namespace cudf {
@@ -39,16 +37,13 @@ std::unique_ptr<column> create_collect_offsets(size_type input_size,
                                                FollowingIter following_begin,
                                                size_type min_periods,
                                                cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+                                               cudf::memory_resources mr)
 {
   // Materialize offsets column.
   auto static constexpr size_data_type = data_type{type_to_id<size_type>()};
-  auto sizes                           = make_fixed_width_column(size_data_type,
-                                       input_size,
-                                       mask_state::UNALLOCATED,
-                                       stream,
-                                       cudf::get_current_device_resource_ref());
-  auto mutable_sizes                   = sizes->mutable_view();
+  auto sizes                           = make_fixed_width_column(
+    size_data_type, input_size, mask_state::UNALLOCATED, stream, mr.as_temporary());
+  auto mutable_sizes = sizes->mutable_view();
 
   // Consider the following preceding/following values:
   //    preceding = [1,2,2,2,2]
@@ -60,7 +55,7 @@ std::unique_ptr<column> create_collect_offsets(size_type input_size,
   // But if min_periods=3, rows at indices 0 and 4 have too few observations, and must return
   // null. The sizes at these positions must be 0, i.e.
   //  prec + foll = [0,3,3,3,0]
-  thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     preceding_begin,
                     preceding_begin + input_size,
                     following_begin,
@@ -91,7 +86,8 @@ std::unique_ptr<column> create_collect_offsets(size_type input_size,
  *  Mapping back to `input`    == [0,1,0,1,2,1,2,3,2,3,4,3,4]
  */
 std::unique_ptr<column> get_list_child_to_list_row_mapping(cudf::column_view const& offsets,
-                                                           cuda::stream_ref stream);
+                                                           cuda::stream_ref stream,
+                                                           cudf::memory_resources mr);
 
 /**
  * @brief Create gather map to generate the child column of the result of
@@ -101,15 +97,16 @@ template <typename PrecedingIter>
 std::unique_ptr<column> create_collect_gather_map(column_view const& child_offsets,
                                                   column_view const& per_row_mapping,
                                                   PrecedingIter preceding_iter,
-                                                  cuda::stream_ref stream)
+                                                  cuda::stream_ref stream,
+                                                  cudf::memory_resources mr)
 {
   auto gather_map = make_fixed_width_column(data_type{type_to_id<size_type>()},
                                             per_row_mapping.size(),
                                             mask_state::UNALLOCATED,
                                             stream,
-                                            cudf::get_current_device_resource_ref());
+                                            mr.get_output_mr());
   thrust::transform(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    cudf::detail::exec_policy_nosync(stream, mr),
     cuda::counting_iterator<size_type>{0},
     cuda::counting_iterator<size_type>{per_row_mapping.size()},
     gather_map->mutable_view().template begin<size_type>(),
@@ -133,7 +130,8 @@ std::unique_ptr<column> create_collect_gather_map(column_view const& child_offse
  */
 size_type count_child_nulls(column_view const& input,
                             std::unique_ptr<column> const& gather_map,
-                            cuda::stream_ref stream);
+                            cuda::stream_ref stream,
+                            cudf::memory_resources mr);
 
 /**
  * @brief Purge entries for null inputs from gather_map, and adjust offsets.
@@ -144,7 +142,7 @@ std::pair<std::unique_ptr<column>, std::unique_ptr<column>> purge_null_entries(
   column_view const& offsets,
   size_type num_child_nulls,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);
 
 template <typename PrecedingIter, typename FollowingIter>
 std::unique_ptr<column> rolling_collect_list(column_view const& input,
@@ -154,7 +152,7 @@ std::unique_ptr<column> rolling_collect_list(column_view const& input,
                                              size_type min_periods,
                                              null_policy null_handling,
                                              cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr)
+                                             cudf::memory_resources mr)
 {
   CUDF_EXPECTS(default_outputs.is_empty(),
                "COLLECT_LIST window function does not support default values.");
@@ -167,16 +165,17 @@ std::unique_ptr<column> rolling_collect_list(column_view const& input,
 
   // Map each element of the collect() result's child column
   // to the index where it appears in the input.
-  auto per_row_mapping = get_list_child_to_list_row_mapping(offsets->view(), stream);
+  auto per_row_mapping =
+    get_list_child_to_list_row_mapping(offsets->view(), stream, mr.as_temporary());
 
   // Generate gather map to produce the collect() result's child column.
-  auto gather_map =
-    create_collect_gather_map(offsets->view(), per_row_mapping->view(), preceding_begin, stream);
+  auto gather_map = create_collect_gather_map(
+    offsets->view(), per_row_mapping->view(), preceding_begin, stream, mr.as_temporary());
 
   // If gather_map collects null elements, and null_policy == EXCLUDE,
   // those elements must be filtered out, and offsets recomputed.
   if (null_handling == null_policy::EXCLUDE && input.has_nulls()) {
-    auto num_child_nulls = count_child_nulls(input, gather_map, stream);
+    auto num_child_nulls = count_child_nulls(input, gather_map, stream, mr);
     if (num_child_nulls != 0) {
       std::tie(gather_map, offsets) =
         purge_null_entries(input, *gather_map, *offsets, num_child_nulls, stream, mr);

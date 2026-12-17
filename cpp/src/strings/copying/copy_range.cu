@@ -5,6 +5,7 @@
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/detail/offsets_iterator_factory.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/valid_if.cuh>
 #include <cudf/strings/detail/copy_range.hpp>
 #include <cudf/strings/detail/strings_children.cuh>
@@ -13,8 +14,7 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/exec_policy.hpp>
-
+#include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/stream>
 #include <thrust/for_each.h>
@@ -49,7 +49,7 @@ std::unique_ptr<column> copy_range(strings_column_view const& source,
                                    size_type source_end,
                                    size_type target_begin,
                                    cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr)
+                                   cudf::memory_resources mr)
 {
   auto target_end = target_begin + (source_end - source_begin);
   CUDF_EXPECTS(
@@ -58,15 +58,15 @@ std::unique_ptr<column> copy_range(strings_column_view const& source,
     std::invalid_argument);
 
   if (target_end == target_begin) { return std::make_unique<column>(target.parent(), stream, mr); }
-  auto source_device_view = column_device_view::create(source.parent(), stream);
+  auto source_device_view = column_device_view::create(source.parent(), stream, mr.as_temporary());
   auto d_source           = *source_device_view;
-  auto target_device_view = column_device_view::create(target.parent(), stream);
+  auto target_device_view = column_device_view::create(target.parent(), stream, mr.as_temporary());
   auto d_target           = *target_device_view;
 
   // create null mask
   auto [null_mask, null_count] = [&] {
     if (!target.parent().nullable() && !source.parent().nullable()) {
-      return std::pair(rmm::device_buffer{}, 0);
+      return std::pair(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0);
     }
     return cudf::detail::valid_if(
       cuda::counting_iterator<size_type>{0},
@@ -88,10 +88,11 @@ std::unique_ptr<column> copy_range(strings_column_view const& source,
   auto d_offsets = cudf::detail::offsetalator_factory::make_input_iterator(offsets_column->view());
 
   // create chars
-  auto chars_data = rmm::device_uvector<char>(chars_bytes, stream, mr);
-  auto d_chars    = chars_data.data();
+  auto chars_data =
+    cuda::device_buffer<char>(stream, mr.get_output_mr(), chars_bytes, cuda::no_init);
+  auto d_chars = chars_data.data();
   thrust::for_each(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    cudf::detail::exec_policy_nosync(stream, mr),
     cuda::counting_iterator<cudf::size_type>{0},
     cuda::counting_iterator{target.size()},
     [d_source, d_target, source_begin, target_begin, target_end, d_offsets, d_chars] __device__(
@@ -106,7 +107,7 @@ std::unique_ptr<column> copy_range(strings_column_view const& source,
 
   return make_strings_column(target.size(),
                              std::move(offsets_column),
-                             chars_data.release(),
+                             std::move(chars_data),
                              null_count,
                              std::move(null_mask));
 }

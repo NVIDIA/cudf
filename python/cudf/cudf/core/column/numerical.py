@@ -84,6 +84,13 @@ def _is_valid_and_not_nan_plc(plc_column: plc.Column) -> plc.Column:
     )
 
 
+def _masked_floats_to_strings(column: plc.Column) -> plc.Column:
+    # libcudf spells special values "NaN" and "Inf". pandas uses lowercase.
+    return plc.strings.case.to_lower(
+        plc.strings.convert.convert_floats.from_floats(column)
+    )
+
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
@@ -934,12 +941,15 @@ class NumericalColumn(NumericalBaseColumn):
         elif self.dtype.kind in {"i", "u"}:
             conv_func = plc.strings.convert.convert_integers.from_integers
         elif self.dtype.kind == "f":
+            conv_func = plc.strings.convert.convert_floats.from_floats
             if cudf.get_option(
                 "mode.pandas_compatible"
             ) and is_pandas_nullable_extension_dtype(dtype):
-                # In pandas compatibility mode, we convert nans to nulls
-                col = self.nans_to_nulls()
-            conv_func = plc.strings.convert.convert_floats.from_floats
+                if isinstance(self.dtype, (pd.Float32Dtype, pd.Float64Dtype)):
+                    # Only the mask marks missing values in a FloatingArray.
+                    conv_func = _masked_floats_to_strings
+                else:
+                    col = self.nans_to_nulls()
         else:
             raise ValueError(f"No string conversion from type {self.dtype}")
 

@@ -4053,7 +4053,8 @@ def test_parquet_fieldless_range(tmp_path, low_memory, columns, window):
     paths = [tmp_path / "a.parquet", tmp_path / "b.parquet"]
     pd.DataFrame(index=first).to_parquet(paths[0])
     pd.DataFrame(index=second).to_parquet(paths[1])
-    kwargs = {"skip_rows": 2, "nrows": 2} if window else {}
+    # Select three rows across the gap to require a materialized index.
+    kwargs = {"skip_rows": 2, "nrows": 3} if window else {}
     with cudf.option_context("io.parquet.low_memory", low_memory):
         result = cudf.read_parquet(paths, columns=columns, **kwargs)
     if columns is not None and not PYARROW_GE_26:
@@ -4061,7 +4062,7 @@ def test_parquet_fieldless_range(tmp_path, low_memory, columns, window):
     else:
         expected = first.append(second)
         assert result.shape[1] == 0
-        assert_eq(expected[2:4] if window else expected, result.index)
+        assert_eq(expected[2:5] if window else expected, result.index)
 
 
 def test_parquet_empty_projection_with_stale_fieldless_metadata(tmp_path):
@@ -4839,17 +4840,21 @@ def test_parquet_writer_schema_nullability(data, force_nullable_schema):
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("columns", [None, ["x"], ["x", "k"], []])
-def test_parquet_filter_on_stored_index(tmp_path, reverse, columns):
+@pytest.mark.parametrize("name", ["k", None])
+def test_parquet_filter_on_stored_index(tmp_path, reverse, columns, name):
     paths = [tmp_path / "physical.parquet", tmp_path / "plain.parquet"]
-    indexed = pd.DataFrame({"x": [1, 2], "k": [3, 4]}).set_index("k")
+    indexed = pd.DataFrame({"x": [1, 2]}, index=pd.Index([3, 4], name=name))
     indexed.to_parquet(paths[0], index=True)
-    pd.DataFrame({"x": [5, 6], "k": [7, 8]}).to_parquet(paths[1], index=False)
+    key = name or "__index_level_0__"
+    if columns == ["x", "k"]:
+        columns = ["x", key]
+    pd.DataFrame({"x": [5, 6], key: [7, 8]}).to_parquet(paths[1], index=False)
     if reverse:
         paths.reverse()
     # The unindexed file is pruned, but one row in the indexed file
     # must still be filtered out.
     result = cudf.read_parquet(
-        paths, columns=columns, filters=[("k", "==", 3)]
+        paths, columns=columns, filters=[(key, "==", 3)]
     )
     assert_eq(indexed.iloc[:1].index, result.index)
     if columns == []:

@@ -1156,7 +1156,11 @@ def read_parquet(
             | set(columns)
         )
 
-    # Convert parquet data to a cudf.DataFrame
+    # Keep physical fields until row filtering is complete. A stored
+    # index can have a different logical name, or no name at all.
+    deferred_indexes: list[set[str]] | None = (
+        [] if ast_filter is None and filters else None
+    )
     df = _parquet_to_frame(
         filepaths_or_buffers,
         engine,
@@ -1173,6 +1177,7 @@ def read_parquet(
         ignore_missing_columns=ignore_missing_columns,
         case_sensitive_names=case_sensitive_names,
         filters=ast_filter,
+        deferred_indexes=deferred_indexes,
         filtered_row_groups=filters is not None and row_groups is not None,
         **kwargs,
     )
@@ -1194,6 +1199,11 @@ def read_parquet(
                 for conjunction in filters
             ]
         df = _apply_post_filters(df, filters)
+        if deferred_indexes:
+            # Across Hive partitions, retain fields used as data anywhere.
+            fields_to_drop = set.intersection(*deferred_indexes)
+            if fields_to_drop:
+                df = df.drop(columns=list(fields_to_drop))
 
     if projected_columns is not None:
         # The index is already included. Project only the data fields.
@@ -1487,6 +1497,7 @@ def _read_parquet(
     ignore_missing_columns: bool = True,
     case_sensitive_names: bool = True,
     filters: plc_expr.Expression | None = None,
+    deferred_indexes: list[set[str]] | None = None,
     filtered_row_groups: bool = False,
     partition_offset: int | None = None,
     *args,
@@ -1605,6 +1616,7 @@ def _read_parquet(
             rows_per_group,
             use_pandas_metadata,
             filtered=filters is not None,
+            deferred_indexes=deferred_indexes,
             filtered_row_groups=filtered_row_groups,
             columns=columns,
             case_sensitive_names=case_sensitive_names,
@@ -2831,6 +2843,7 @@ def _process_metadata(
     filtered: bool,
     filtered_row_groups: bool,
     columns: Sequence[str] | None,
+    deferred_indexes: list[set[str]] | None,
     case_sensitive_names: bool,
     fieldless_files: set[int] | None,
     partition_offset: int | None = None,
@@ -2923,6 +2936,8 @@ def _process_metadata(
 
     # An available index field takes precedence over another file's range.
     has_index = bool(index_col and set(index_col).issubset(names))
+    if deferred_indexes is not None:
+        deferred_indexes.append(set(index_col or ()) if has_index else set())
     if (
         first_index
         and use_pandas_metadata
@@ -2975,7 +2990,8 @@ def _process_metadata(
                 idx = MultiIndex.from_frame(
                     index_data, names=list(actual_index_names)
                 )
-            df = df.drop(columns=index_col)
+            if deferred_indexes is None:
+                df = df.drop(columns=index_col)
             df.index = idx
             recover_empty_rows = False
         else:

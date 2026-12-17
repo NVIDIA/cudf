@@ -29,8 +29,8 @@ Times average five warm reads. Omit `--compare` to time only Vortex.
 
 ## Read your own Vortex files
 
-Pass one file, a list of files or a shell pattern. The script times each file
-separately. Use `--columns` to read the same columns from every file.
+Use files written with GPU-compatible encodings. Each file is timed separately.
+Put `--columns` last to select the same columns from every file.
 
 ```bash
 ./cpp/examples/vortex/run.sh --scan orders.vortex

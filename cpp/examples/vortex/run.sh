@@ -155,7 +155,6 @@ prepare_lineitem() (
 
 # Time one lineitem column, or the full table if no column is specified.
 scan_lineitem() {
-  printf '%-16s ' "${1:-All columns}"
   if [[ $compare == true ]]; then
     build/vortex --compare "$lineitem_parquet" "$lineitem_file" "$@"
   else
@@ -175,9 +174,11 @@ run_ndsh() {
 
   prepare_lineitem
   echo "NDS-H SF$scale_factor lineitem: GPU read times"
+  printf '%-16s ' 'All columns'
   scan_lineitem
   for column in "${columns[@]}"; do
-    scan_lineitem "$column"
+    printf '%-16s ' "$column"
+    scan_lineitem --columns "$column"
   done
 }
 
@@ -197,6 +198,7 @@ main() {
         shift
         ;;
       -h|--help) usage; exit 0 ;;
+      --columns) args+=("$@"); break ;;
       *) args+=("$1") ;;
     esac
     shift

@@ -226,29 +226,6 @@ void time_scan(vx_session const* session,
     parquet_ms / table_ms);
 }
 
-// Scan each file in the same GPU session, applying the same column selection.
-//
-// File paths come first. Use --columns to disambiguate a column ending in .vortex.
-void scan_files(std::span<char const* const> args, std::optional<fs::path> parquet = std::nullopt)
-{
-  std::size_t file_count = 1;
-  while (!parquet && file_count < args.size() &&
-         std::string_view{args[file_count]}.ends_with(".vortex")) {
-    ++file_count;
-  }
-  auto names = args.subspan(file_count);
-  if (!names.empty() && std::string_view{names.front()} == "--columns") {
-    names = names.subspan(1);
-    if (names.empty()) { throw std::invalid_argument("--columns requires a column name"); }
-  }
-
-  auto const session = setup_gpu();
-  for (auto const* path : args.first(file_count)) {
-    if (file_count > 1) { std::cout << path << ": "; }
-    time_scan(session.get(), path, names, parquet);
-  }
-}
-
 // Keep partial writes and round-trip files private.
 struct staged_file {
   // Create a unique directory so the writer can safely truncate its file.
@@ -294,56 +271,80 @@ double write_table(vx_session const* session, fs::path const& path, named_table 
 // Publish the completed file without overwriting an existing destination.
 //
 // Stage beside the destination so an atomic hard link can publish the file.
-void convert_parquet(fs::path const& input, fs::path const& output)
+void convert_parquet(vx_session const* session, fs::path const& input, fs::path const& output)
 {
   if (output.extension() != ".vortex" || fs::exists(fs::symlink_status(output))) {
     throw std::invalid_argument("Output must be a new .vortex file: " + output.string());
   }
-  auto const session = setup_writer();
-  auto const table   = read_parquet_table(parquet_options(input));
+  auto const table = read_parquet_table(parquet_options(input));
 
   staged_file const staged{output.parent_path()};
-  auto const write_ms = write_table(session.get(), staged.path, table);
+  auto const write_ms = write_table(session, staged.path, table);
   fs::create_hard_link(staged.path, output);
   std::cout << std::format("Wrote {} in {:.3f} ms\n", output.string(), write_ms);
 }
 
 // Write a temporary Vortex file and check it against the input on the GPU.
-void round_trip(fs::path const& input)
+void round_trip(vx_session const* session, fs::path const& input)
 {
   bool const is_parquet = input.extension() == ".parquet";
   if (!is_parquet && input.extension() != ".vortex") {
     throw std::invalid_argument("Expected a .parquet or .vortex input file: " + input.string());
   }
-  auto const session = setup_writer();
-  auto const table   = is_parquet ? read_parquet_table(parquet_options(input))
-                                  : read_vortex_table(session.get(), input);
-
+  auto const table =
+    is_parquet ? read_parquet_table(parquet_options(input)) : read_vortex_table(session, input);
   staged_file const staged{fs::temp_directory_path()};
-  auto const write_ms = write_table(session.get(), staged.path, table);
+  auto const write_ms = write_table(session, staged.path, table);
   auto const start    = clock_type::now();
-  verify(session.get(), staged.path, table);
+  verify(session, staged.path, table);
   auto const check_ms = milliseconds(clock_type::now() - start).count();
   std::cout << std::format("Verified {}. Write: {:.3f} ms; GPU scan + check: {:.3f} ms\n",
                            table_shape(table.data->num_rows(), table.data->num_columns()),
                            write_ms,
                            check_ms);
 }
+
 }  // namespace
 
 // Convert, round-trip, scan or compare files.
 int main(int argc, char** argv)
 {
-  std::string_view const action = argc > 1 ? argv[1] : "";
   try {
-    if (action == "--convert" && argc == 4) {
-      convert_parquet(argv[2], argv[3]);
-    } else if (action == "--roundtrip" && argc == 3) {
-      round_trip(argv[2]);
-    } else if (action == "--scan" && argc >= 3) {
-      scan_files({argv + 2, argv + argc});
-    } else if (action == "--compare" && argc >= 4) {
-      scan_files({argv + 3, argv + argc}, argv[2]);
+    std::string_view const action = argc > 1 ? argv[1] : "";
+    bool const writing            = action == "--convert" || action == "--roundtrip";
+    std::vector<char const*> files;
+    std::span<char const* const> columns;
+    for (int i = 2; i < argc; ++i) {
+      std::string_view const arg = argv[i];
+      if (arg == "--columns") {
+        columns = {argv + i + 1, argv + argc};
+        if (columns.empty()) { throw std::invalid_argument("--columns requires a column name"); }
+        break;
+      } else if (arg.starts_with("--")) {
+        throw std::invalid_argument(std::format("Unknown option: {}", arg));
+      } else {
+        files.push_back(argv[i]);
+      }
+    }
+
+    if (writing && !columns.empty()) {
+      throw std::invalid_argument("--columns is for --scan or --compare");
+    }
+
+    // Start the runtime only after validating the command.
+    auto make_session = [&] { return writing ? setup_writer() : setup_gpu(); };
+    if (action == "--convert" && files.size() == 2) {
+      convert_parquet(make_session().get(), files[0], files[1]);
+    } else if (action == "--roundtrip" && files.size() == 1) {
+      round_trip(make_session().get(), files[0]);
+    } else if (action == "--compare" && files.size() == 2) {
+      time_scan(make_session().get(), files[1], columns, files[0]);
+    } else if (action == "--scan" && !files.empty()) {
+      auto const session = make_session();
+      for (auto const* file : files) {
+        if (files.size() > 1) { std::cout << file << ": "; }
+        time_scan(session.get(), file, columns, std::nullopt);
+      }
     } else {
       std::cerr << "Usage: vortex --convert INPUT.parquet NEW_OUTPUT.vortex\n"
                    "       vortex --roundtrip INPUT.{parquet,vortex}\n"
@@ -351,6 +352,7 @@ int main(int argc, char** argv)
                    "       vortex --compare INPUT.parquet INPUT.vortex [--columns COLUMN ...]\n";
       return action == "--help" || action == "-h" ? EXIT_SUCCESS : EXIT_FAILURE;
     }
+
     return EXIT_SUCCESS;
   } catch (std::exception const& error) {
     std::cerr << "vortex: " << error.what() << '\n';

@@ -8,17 +8,21 @@ import dataclasses
 import uuid
 from typing import TYPE_CHECKING, Any
 
-from rapidsmpf.streaming.core.leaf_actor import pull_from_channel
-
+from cudf_polars.dsl.ir import IR
 from cudf_polars.dsl.traversal import (
     CachingVisitor,
     collect_refcount,
     reverse_post_traversal,
 )
-from cudf_polars.streaming.actor_graph.dispatch import FanoutInfo, ir_context_for_node
+from cudf_polars.streaming.actor_graph.dispatch import (
+    FanoutInfo,
+    generate_ir_sub_network,
+    ir_context_for_node,
+)
 from cudf_polars.streaming.actor_graph.nodes import (
+    CollectedOutput,
+    collect_node,
     generate_ir_sub_network_wrapper,
-    metadata_drain_node,
 )
 from cudf_polars.streaming.partitioning_requests import collect_partitioning_requests
 from cudf_polars.utils.config import SPMDContext
@@ -29,14 +33,11 @@ if TYPE_CHECKING:
     import polars as pl
 
     from cudf_streaming.channel_metadata import ChannelMetadata
-    from cudf_streaming.table_chunk import TableChunk
     from rapidsmpf.communicator.communicator import Communicator
-    from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
-    from rapidsmpf.streaming.core.leaf_actor import DeferredMessages
 
     import cudf_polars.quent._context
-    from cudf_polars.dsl.ir import IR, IRExecutionContext
+    from cudf_polars.dsl.ir import IRExecutionContext
     from cudf_polars.streaming.actor_graph.dispatch import (
         GenState,
         SubNetGenerator,
@@ -138,21 +139,29 @@ def evaluate_logical_plan(
     return result, metadata_collector
 
 
-def determine_fanout_nodes(ir: IR) -> dict[IR, FanoutInfo]:
+def determine_fanout_nodes(ir: IR, *, nranks: int) -> dict[IR, FanoutInfo]:
     """
     Use bounded fanout only when every branch can drain independently.
 
-    Every downstream path must reach a reliable drainer before a multi-input
-    actor or the root output. Unary actors propagate downstream requirements
-    without introducing a new requirement of their own.
+    Every downstream path must reach a reliable drainer through unary actors.
+    For multiple ranks, the intermediate operations must use default actors,
+    because custom actors may introduce inter-rank dependencies.
     """
     unbounded = {ir}
+    default_handler = generate_ir_sub_network.dispatch(IR)
     # Visit every consumer before its producer, including shared subgraphs.
     for node in reverse_post_traversal([ir]):
         if node.drains_input_first:
             # This actor drains input even while its output remains unread.
             continue
-        if node in unbounded or len(node.children) != 1:
+        if (
+            node in unbounded
+            or len(node.children) != 1
+            or (
+                nranks > 1
+                and generate_ir_sub_network.dispatch(type(node)) is not default_handler
+            )
+        ):
             unbounded.update(node.children)
     return {
         node: FanoutInfo(count, node in unbounded)
@@ -171,11 +180,10 @@ def generate_network(
     *,
     ir_context: IRExecutionContext,
     collective_id_map: dict[IR, list[int]],
-    metadata_collector: list[ChannelMetadata] | None,
     quent_operator_map: dict[IR, uuid.UUID] | None = None,
     quent_query_worker_state: cudf_polars.quent._context.QuentQueryWorkerState
     | None = None,
-) -> tuple[list[Any], DeferredMessages]:
+) -> tuple[list[Any], CollectedOutput]:
     """
     Translate the IR graph to a RapidsMPF streaming network.
 
@@ -197,10 +205,6 @@ def generate_network(
         The execution context for the IR node.
     collective_id_map
         The mapping of IR nodes to lists of collective IDs.
-    metadata_collector
-        The list to collect the final metadata.
-        This list will be mutated when the network is executed.
-        If None, metadata will not be collected.
     quent_operator_map
         Mapping from IR nodes to their Quent operators, or ``None`` when tracing
         is disabled.
@@ -210,10 +214,10 @@ def generate_network(
 
     Returns
     -------
-    The network nodes and output hook.
+    The network nodes and their output.
     """
     # Determine which nodes need fanout
-    fanout_nodes = determine_fanout_nodes(ir)
+    fanout_nodes = determine_fanout_nodes(ir, nranks=comm.nranks)
 
     # Collect partitioning requests any optimizations might consume them
     dynamic_planning = config_options.executor.dynamic_planning
@@ -241,24 +245,19 @@ def generate_network(
     nodes_dict, channels = mapper(ir)
     ch_out = channels[ir].reserve_output_slot()
 
-    # Add node to drain metadata before pull_from_channel
-    # (since pull_from_channel doesn't handle metadata messages).
-    # Trace this sender as a separate actor on the root operator.
-    ch_final_data: Channel[TableChunk] = context.create_channel()
-    drain_node = metadata_drain_node(
+    # Collect the output into a DataFrame inside the network.
+    # Trace this collector as a separate actor on the root operator.
+    result = CollectedOutput()
+    output_node = collect_node(
         context,
         ir_context_for_node(mapper, ir),
+        ir,
         ch_out,
-        ch_final_data,
-        metadata_collector,
+        result,
     )
-
-    # Add final node to pull from the output data channel
-    output_node, output = pull_from_channel(context, ch_in=ch_final_data)
 
     # Flatten the nodes dictionary into a list for run_actor_network
     nodes: list[Any] = [node for node_list in nodes_dict.values() for node in node_list]
-    nodes.extend([drain_node, output_node])
+    nodes.append(output_node)
 
-    # Return network and output hook
-    return nodes, output
+    return nodes, result

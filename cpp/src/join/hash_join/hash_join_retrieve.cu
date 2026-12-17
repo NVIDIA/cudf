@@ -13,8 +13,6 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
-
 #include <cuda/buffer>
 #include <cuda/std/cstdint>
 
@@ -26,8 +24,8 @@ namespace cudf::detail {
 
 template <typename Hasher>
 template <join_kind Join>
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 hash_join<Hasher>::join_retrieve(cudf::table_view const& left,
                                  std::optional<std::size_t> output_size,
                                  cuda::stream_ref stream,
@@ -48,8 +46,8 @@ hash_join<Hasher>::join_retrieve(cudf::table_view const& left,
     if (is_trivial_join(left, _right, Join)) {
       validate_output_size(0);
       return std::pair(
-        std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()),
-        std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()));
+        std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()),
+        std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()));
     }
   } else {
     if (_is_empty) {
@@ -60,8 +58,8 @@ hash_join<Hasher>::join_retrieve(cudf::table_view const& left,
     if (is_trivial_join(left, _right, Join)) {
       validate_output_size(0);
       return std::pair(
-        std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()),
-        std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()));
+        std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()),
+        std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()));
     }
   }
 
@@ -121,31 +119,28 @@ hash_join<Hasher>::join_retrieve(cudf::table_view const& left,
   }();
 
   if constexpr (Join == join_kind::FULL_JOIN) {
-    return detail::finalize_full_join(std::move(join_indices),
-                                      left.num_rows(),
-                                      _right.num_rows(),
-                                      stream,
-                                      mr,
-                                      unmatched_right_rows);
+    auto const match_total = join_indices.first->size() - unmatched_right_rows.value();
+    detail::append_full_join_complement(join_indices, match_total, _right.num_rows(), stream, mr);
+    return join_indices;
   } else {
     return join_indices;
   }
 }
 
-template std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                   std::unique_ptr<rmm::device_uvector<size_type>>>
+template std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                   std::unique_ptr<cuda::device_buffer<size_type>>>
 hash_join<hash_join_hasher>::join_retrieve<join_kind::INNER_JOIN>(cudf::table_view const&,
                                                                   std::optional<std::size_t>,
                                                                   cuda::stream_ref,
                                                                   cudf::memory_resources) const;
-template std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                   std::unique_ptr<rmm::device_uvector<size_type>>>
+template std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                   std::unique_ptr<cuda::device_buffer<size_type>>>
 hash_join<hash_join_hasher>::join_retrieve<join_kind::LEFT_JOIN>(cudf::table_view const&,
                                                                  std::optional<std::size_t>,
                                                                  cuda::stream_ref,
                                                                  cudf::memory_resources) const;
-template std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                   std::unique_ptr<rmm::device_uvector<size_type>>>
+template std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                   std::unique_ptr<cuda::device_buffer<size_type>>>
 hash_join<hash_join_hasher>::join_retrieve<join_kind::FULL_JOIN>(cudf::table_view const&,
                                                                  std::optional<std::size_t>,
                                                                  cuda::stream_ref,

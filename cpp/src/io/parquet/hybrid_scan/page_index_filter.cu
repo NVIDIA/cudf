@@ -95,6 +95,9 @@ struct page_stats_caster : public stats_caster_base {
         auto const mapped_schema_idx = schema_indices_per_source[src_idx];
         auto const [ts_scale, is_narrowing_column] =
           compute_conversion_info<T>(per_file_metadata[src_idx]->schema[mapped_schema_idx]);
+        // Min/max of a column with an UNDEFINED logical type can't be interpreted, so ignore them
+        auto const ignore_undefined_logical_type = parquet::detail::is_undefined_logical_type(
+          per_file_metadata[src_idx]->schema[mapped_schema_idx]);
 
         // For all column chunks in this source
         auto const& rg_indices = row_group_indices[src_idx];
@@ -152,8 +155,8 @@ struct page_stats_caster : public stats_caster_base {
             cuda::counting_iterator<std::size_t>{0},
             cuda::counting_iterator{num_pages_in_colchunk},
             [&](auto page_idx) {
-              auto const& min_value      = column_index.min_values[page_idx];
-              auto const& max_value      = column_index.max_values[page_idx];
+              auto const min_value = std::span<uint8_t const>{column_index.min_values[page_idx]};
+              auto const max_value = std::span<uint8_t const>{column_index.max_values[page_idx]};
               auto const column_page_idx = page_offset_in_colchunk + page_idx;
               // Check if the page is completely null
               if (column_index.null_pages[page_idx]) {
@@ -165,8 +168,9 @@ struct page_stats_caster : public stats_caster_base {
               }
 
               // Also ignore INT96 min/max that cannot bound the converted values
-              if (ignore_int96_min_max or
-                  int96_minmax_unusable<T>(colchunk.meta_data.type, min_value, max_value)) {
+              if (ignore_int96_min_max or ignore_undefined_logical_type or
+                  timestamp_minmax_unusable<T>(
+                    colchunk.meta_data.type, ts_scale, min_value, max_value)) {
                 host_column<T>::set_min_max(
                   min, max, column_page_idx, std::nullopt, std::nullopt, false, {});
               } else {
@@ -380,10 +384,8 @@ thrust::host_vector<bool> aggregate_reader_metadata::compute_data_page_mask(
 
   // Collect column schema indices from the input columns.
   auto column_schema_indices = std::vector<size_type>(input_columns.size());
-  std::transform(
-    input_columns.begin(), input_columns.end(), column_schema_indices.begin(), [](auto const& col) {
-      return col.schema_idx;
-    });
+  std::ranges::transform(
+    input_columns, column_schema_indices.begin(), &input_column_info::schema_idx);
 
   // Mapping a row mask to data pages only requires page row locations from the offset index.
   auto const has_offset_index =

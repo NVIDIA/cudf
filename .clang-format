@@ -83,7 +83,7 @@ IncludeCategories:
     Priority:        3
   - Regex:           '^<cudf/' # cuDF includes
     Priority:        4
-  - Regex:           '^<(nvtext|cudf_kafka|cudf_streaming)' # other libcudf includes
+  - Regex:           '^<(nvtext|cudf_streaming)' # other libcudf includes
     Priority:        5
   - Regex:           '^<(cugraph|cuml|raft|kvikio)' # Other RAPIDS includes
     Priority:        6

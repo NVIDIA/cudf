@@ -274,7 +274,7 @@ class _FrameIndexer:
     def __init__(self, frame):
         self._frame = frame
 
-    def append_new_row(self, key, value, columns_df=None, column=None):
+    def append_new_row(self, key, value, columns_df=None):
         idx = self._frame.index
 
         # Normalize key for tuple/list or int
@@ -309,28 +309,26 @@ class _FrameIndexer:
             new_index_col = _append_new_row(idx._column, key_val)
             idx_copy = cudf.Index._from_column(new_index_col, name=idx.name)
 
-        # Append value(s) to column(s) without mutating the existing
-        # column object. Column objects can be shared between Series
-        # and DataFrame views, so in-place mutation would corrupt views.
-        # Bypass ColumnAccessor's length-validation by writing to the
-        # underlying mapping directly; both `nrows` and the cached
-        # `columns` tuple are invalidated so the frame's view of its
-        # columns reflects the new lengths.
-        old_ncols = len(self._frame._data)
-        if columns_df is not None:
-            for col in columns_df._column_names:
-                self._frame._data._data[col] = _append_new_row(
-                    self._frame._data[col], value
+        # Grow every column before replacing the frame. A partial .loc
+        # assignment leaves missing values in the unselected columns.
+        data = self._frame._data
+        if columns_df is None:
+            columns = [_append_new_row(self._frame._column, value)]
+        else:
+            columns = []
+            for name, col in data.items():
+                selected = name in columns_df._data
+                if (
+                    not selected
+                    and col.dtype == np.dtype("bool")
+                    and cudf.get_option("mode.pandas_compatible")
+                ):
+                    # pandas promotes a NumPy bool column on partial expansion.
+                    raise MixedTypeError("Cannot append a missing boolean")
+                columns.append(
+                    _append_new_row(col, value if selected else None)
                 )
-        elif column is not None:
-            new_col = _append_new_row(self._frame._column, value)
-            self._frame._data._data[self._frame.name] = new_col
-
-        try:
-            del self._frame._data.nrows
-        except AttributeError:
-            pass
-        self._frame._data._clear_cache(old_ncols, len(self._frame._data))
+        self._frame._data = data._from_columns_like_self(columns)
         self._frame._index = idx_copy
 
 

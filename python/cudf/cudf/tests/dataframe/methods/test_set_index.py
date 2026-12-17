@@ -325,6 +325,17 @@ def test_set_index_empty_range_insert():
     assert_eq(result, expected)
 
 
+@pytest.mark.parametrize("size", [0, 2])
+def test_range_index_partial_row_append(size):
+    pdf = pd.DataFrame({"x": np.arange(size, dtype=float), "y": 2.0})
+    result = cudf.from_pandas(pdf)
+    view = result["x"]
+    result.loc[size, "x"] = 1.0
+    pdf.loc[size, "x"] = 1.0
+    assert_eq(result, pdf)
+    assert_eq(view, pdf["x"].iloc[:-1])
+
+
 def test_set_index_range_outer_merge():
     left = pd.DataFrame({"key": [1, 2], "a": [1.0, 2.0]})
     right = pd.DataFrame({"key": [2.0, 3.5], "b": [3.0, 4.0]})

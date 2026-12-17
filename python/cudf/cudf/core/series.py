@@ -344,7 +344,7 @@ class _SeriesLocIndexer(_FrameIndexer):
                 and not isinstance(self._frame.index, cudf.MultiIndex)
                 and is_scalar(value)
             ):
-                self.append_new_row(key, value, column=True)
+                self.append_new_row(key, value)
                 return
             else:
                 raise e

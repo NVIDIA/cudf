@@ -46,3 +46,11 @@ def test_set_index_boolean_target():
     expected = pd.DataFrame(data).set_index("key").index.get_indexer(target)
     actual = xpd.DataFrame(data).set_index("key").index.get_indexer(target)
     assert_eq(expected, actual)
+
+
+def test_partial_append_preserves_unselected_boolean_column():
+    expected = pd.DataFrame({"x": [1.0], "y": [True]})
+    result = xpd.DataFrame(expected.copy())
+    expected.loc[1, "x"] = 2.0
+    result.loc[1, "x"] = 2.0
+    pd.testing.assert_frame_equal(result._fsproxy_slow, expected)

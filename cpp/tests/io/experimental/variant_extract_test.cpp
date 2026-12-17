@@ -3444,6 +3444,27 @@ TEST_F(GetVariantFieldsStatusTest, FailedPrefixReasonReachesItsWholeSubtree)
   expect_path_statuses(paths, status, {{ST_VNULL}, {ST_MISSING}, {ST_MISSING}, {ST_MISSING}});
 }
 
+TEST_F(GetVariantFieldsStatusTest, VariantNullPrefixStopsBeforeMetadata)
+{
+  // The value is the array [null] and the metadata is malformed. On its own, "$[0].b" stops at the
+  // null as missing_path before it reads the metadata, so it must do the same when "$[0]" in the
+  // same batch resolves that null as its terminal value
+  std::vector<uint8_t> const bad_meta = {0x02, 0x00, 0x00};  // version 2 is unsupported
+  auto const element                  = enc_null();
+  std::vector<uint8_t> val{0x03, 0x01, 0x00, 0x01};  // array header, 1 element, offsets {0, 1}
+  val.insert(val.end(), element.begin(), element.end());
+  auto const col    = wrap_single_variant(bad_meta, val);
+  auto const stream = cudf::test::get_default_stream();
+
+  std::vector<std::string_view> const paths{"$[0]", "$[0].b", "$[0][0]"};
+  status_buffers status{paths.size(), cudf::column_view{col}.size()};
+  auto const got = expns::get_variant_fields(col, paths, status.views, stream, cmr());
+
+  ASSERT_EQ(got->num_columns(), 3);
+  expect_path_statuses(paths, status, {{ST_VNULL}, {ST_MISSING}, {ST_MISSING}});
+  expect_matches_looped_get(col, {"$[0]", "$[0].b", "$[0][0]"});
+}
+
 TEST_F(GetVariantFieldsStatusTest, StatusColumnCountMismatchThrows)
 {
   auto const col = make_xyz_three_row_variant();

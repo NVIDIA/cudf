@@ -2947,6 +2947,24 @@ public class VariantUtilsTest extends CudfTestBase {
   }
 
   @Test
+  void multiFieldVariantNullPrefixStopsBeforeMetadata() {
+    // The value is [null] and the metadata has an unsupported version. On its own, "$[0].b" stops
+    // at the null as MISSING_PATH before it reads the metadata; batching it with "$[0]" must not
+    // change that
+    String[] paths = {"$[0]", "$[0].b"};
+    try (ColumnVector variant = ColumnVector.fromStructs(VARIANT_TYPE,
+             variant(bytes(0x02, 0x00, 0x00), VariantEncoder.array(VariantEncoder.nullValue())));
+         CloseableArray<VariantOperationResult> results =
+             CloseableArray.wrap(VariantUtils.getVariantFieldValuesWithStatus(variant, paths));
+         ColumnVector variantNull = statuses(VariantOperationStatus.VARIANT_NULL);
+         ColumnVector missing = statuses(VariantOperationStatus.MISSING_PATH)) {
+      assertStatusColumnsAreEqual(variantNull, results.get(0).getStatus());
+      assertStatusColumnsAreEqual(missing, results.get(1).getStatus());
+      assertMultiMatchesSingle(variant, paths, null);
+    }
+  }
+
+  @Test
   void multiFieldStatusFeedsCastWithPriorStatus() {
     String[] paths = {"x", "y", "z", "$.x", "y"};
     DType[] types = {DType.INT32, DType.STRING, DType.INT32, DType.INT64, DType.INT32};

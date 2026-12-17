@@ -533,8 +533,8 @@ class streaming_groupby {
    * source object must not be mutated concurrently.
    * Both objects must have been constructed with compatible aggregation requests,
    * and this object must have had at least one `aggregate()` call. Compatible requests have the
-   * same aggregation kinds and, for MIN and MAX, the same `nan_semantics`, even for input types
-   * where the setting does not change the result.
+   * same aggregation kinds on the same value columns and, for MIN and MAX, the same
+   * `nan_semantics`, even for input types where the setting does not change the result.
    *
    * @param other The streaming_groupby whose partial state to merge
    * @param stream CUDA stream used for device memory operations and kernel launches

@@ -82,9 +82,12 @@ constexpr size_t max_simple_cluster_usage = 256 * 1024 * 1024;
 // thrust zip iterators for output.
 using centroid = cuda::std::tuple<double, double, bool>;
 
-// Read an arithmetic or fixed-point element as double via grid-uniform runtime dispatch.
-// Separating fixed_point from arithmetic keeps 128-bit decimal conversion code out of the
-// arithmetic ReduceByKey kernel's register footprint (2 kernels instead of 28).
+// Device-side type_dispatcher is used here instead of host-side type dispatch around
+// compute_tdigests: col.type() is uniform across the entire grid (zero warp divergence),
+// compute_tdigests is dominated by downstream double-precision sorting and centroid merging,
+// and moving dispatch into the load functor collapses 28 CUB ReduceByKey instantiations to 2
+// (~12 MiB .nv_fatbin reduction). Separating fixed_point from arithmetic keeps 128-bit decimal
+// conversion code out of the arithmetic kernel's register footprint.
 template <bool IsFixedPoint>
 struct read_as_double_fn {
   column_device_view const& col;

@@ -198,6 +198,10 @@ use_pandas_metadata : boolean, default True
     columns are also loaded. If Hive partitions have incompatible index
     types or different numbers of index levels, cuDF uses a positional
     index for the combined result.
+
+    Older cuDF Hive files can store grouping offsets as ordinary RangeIndex
+    labels. These can overlap with positions assigned to files without an
+    index. Use ``reset_index(drop=True)`` after reading for unique row positions.
 bytes_per_thread : int, default None
     Determines the number of bytes to be allocated per thread to read the
     files in parallel. When there is a file of large size, we get slightly

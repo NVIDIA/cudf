@@ -698,9 +698,8 @@ void host_decompress(compression_type compression,
   for (size_t i = 0; i < num_chunks; ++i) {
     auto const cur_stream = streams[i % streams.size()];
     auto task = [d_in = h_inputs[i], d_out = h_outputs[i], cur_stream, compression]() -> size_t {
-      auto h_in = cudf::detail::make_pinned_vector_async<uint8_t>(d_in, cur_stream);
-
-      auto h_out             = cudf::detail::make_pinned_vector<uint8_t>(d_out.size(), cur_stream);
+      auto h_out = cudf::detail::make_pinned_vector_async<uint8_t>(d_out.size(), cur_stream);
+      auto h_in  = cudf::detail::make_pinned_vector<uint8_t>(d_in, cur_stream);
       auto const uncomp_size = decompress(compression, h_in, h_out);
       h_in.clear();  // Free pinned memory as soon as possible
 

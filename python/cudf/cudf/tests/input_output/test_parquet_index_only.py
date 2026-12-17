@@ -1037,12 +1037,64 @@ def test_index_only_transaction_ambiguous_label(
             )
     assert not list(path.iterdir())
 
-    schema = pq.read_schema(BytesIO(batch.to_parquet(None, engine="pyarrow")))
+    if explicit:
+        schema = pq.read_schema(
+            BytesIO(batch.to_parquet(None, engine="pyarrow"))
+        )
     with fs.transaction:
         batch.to_parquet(
             path, engine="pyarrow", filesystem=destination, schema=schema
         )
     assert pq.read_table(path).to_pandas().index.name == batch.index.name
+
+
+def test_index_only_transaction_index_type(tmp_path, transaction_filesystem):
+    fs, destination = transaction_filesystem
+    path = tmp_path / "out"
+
+    def write(directory, part, value, dtype):
+        frame = cudf.DataFrame(
+            index=cudf.Index([value], dtype=dtype, name="row")
+        )
+        frame.to_parquet(
+            directory,
+            engine="pyarrow",
+            filesystem=destination,
+            basename_template=f"{part}-{{i}}.parquet",
+        )
+
+    with pytest.raises(ValueError, match="index type"), fs.transaction:
+        write(path, "a", 1, "int8")
+        write(path, "b", 12345, "int64")
+    assert not list(path.iterdir())
+
+    # Aborting releases the pending schema. Other paths are independent.
+    with fs.transaction:
+        write(path, "a", 1, "int64")
+        write(path, "b", 12345, "int64")
+        write(tmp_path / "other", "a", 1, "int8")
+    assert pq.read_table(path).to_pandas().index.tolist() == [1, 12345]
+
+
+def test_index_only_transaction_timestamp_unit(
+    tmp_path, transaction_filesystem
+):
+    fs, destination = transaction_filesystem
+    frame = cudf.DataFrame(
+        index=cudf.DatetimeIndex(
+            ["2026-01-01"], dtype="datetime64[ns]", name="row"
+        )
+    )
+    with pytest.raises(ValueError, match="index type"), fs.transaction:
+        for unit in ["ms", "us"]:
+            frame.to_parquet(
+                tmp_path,
+                engine="pyarrow",
+                filesystem=destination,
+                coerce_timestamps=unit,
+                basename_template=f"{unit}-{{i}}.parquet",
+            )
+    assert not list(tmp_path.iterdir())
 
 
 def test_index_only_transaction_delete_matching(
@@ -1111,7 +1163,8 @@ def test_index_only_file_transaction(tmp_path):
     assert pq.read_table(path).to_pandas().index.tolist() == [4, 5]
 
 
-def test_index_only_failed_remote_publication(tmp_path, monkeypatch):
+@pytest.mark.parametrize("action", ["open", "write", "close"])
+def test_index_only_failed_remote_publication(tmp_path, monkeypatch, action):
     import fsspec
 
     fs = fsspec.filesystem("memory")
@@ -1123,15 +1176,31 @@ def test_index_only_failed_remote_publication(tmp_path, monkeypatch):
         engine="pyarrow", filesystem=fs, metadata_collector=metadata
     )
 
-    def fail(*args, **kwargs):
-        raise OSError("open failed")
+    original_open = fs.open
+
+    def open_file(*args, **kwargs):
+        if action == "open":
+            raise OSError("open failed")
+        stream = original_open(*args, **kwargs)
+        method = getattr(stream, action)
+
+        def fail(*args, **kwargs):
+            if action == "write":
+                method(b"PAR1")
+            else:
+                method()
+            raise OSError(f"{action} failed")
+
+        patch.setattr(stream, action, fail)
+        return stream
 
     with monkeypatch.context() as patch:
-        patch.setattr(fs, "open", fail)
-        with pytest.raises(OSError, match="open failed"):
+        patch.setattr(fs, "open", open_file)
+        with pytest.raises(OSError, match=f"{action} failed"):
             frame.to_parquet(path, **options)
     assert metadata == []
     assert fs.cat_file(path) == b"original"
+    assert fs.ls(f"/{tmp_path.name}", detail=False) == [path]
     frame.to_parquet(path, **options)
     assert len(metadata) == 1
     assert metadata[0].num_rows == 2

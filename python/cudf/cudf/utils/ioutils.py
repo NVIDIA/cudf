@@ -401,19 +401,22 @@ options use Arrow's dataset writer, which emits no fragment for empty
 input. Appending requires a compatible physical index. An empty batch
 written with ``index=False`` does not establish one.
 
-On remote storage, failed cleanup can leave a hidden object with prefix
-``.cudf-parquet-`` containing the schema and frame attributes. Storage
-permissions and lifecycle rules still apply. For local file replacement,
-coordinate writes and permission changes externally. The final permission
-check and atomic rename are separate operations. Atomic replacement
-refuses files with multiple hard links. Pass an open file to write in
-place through all links.
+Outside a transaction, remote replacements and initial empty fragments
+are staged before copying to the destination. The backend determines
+whether that final copy is atomic. Failed cleanup can leave a hidden
+object with prefix ``.cudf-parquet-`` containing the index, schema and
+frame attributes. Storage permissions and lifecycle rules still apply.
+
+For local file replacement, coordinate writes and permission changes
+externally. The final permission check and atomic rename are separate
+operations. Atomic replacement refuses files with multiple hard links.
+Pass an open file to write in place through all links.
 
 Within an fsspec transaction, use one schema with the same index labels,
-field names and types for all batches. Pending fragments are invisible
-to other writes. When initializing a dataset, supply a ``schema`` with
-pandas index metadata if a named index level differs from its physical
-field name. Transactions cannot track
+field names and types for all batches. cuDF checks pending index-only
+writes made sequentially in one process through the same transaction
+and dataset path. Other writers cannot see pending fragments. Let a
+failed write abort the transaction. Transactions cannot track
 ``metadata_collector`` or roll back partition deletion with
 ``existing_data_behavior="delete_matching"``. These options raise before
 writing.

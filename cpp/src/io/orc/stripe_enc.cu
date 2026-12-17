@@ -560,6 +560,10 @@ static __device__ uint32_t IntegerRLE(
 /**
  * @brief Store a group of strings as a single concatenated string
  *
+ * Threads copy long strings in groups, so each thread may read the `strenc->str_data` entries
+ * of other threads in its group. Callers can write those entries right before the call without a
+ * barrier, because the block scan here synchronizes the block before any copy.
+ *
  * @param[in] dst destination buffer
  * @param[in] strenc string encoder state
  * @param[in] len(t) string length (per thread)
@@ -575,34 +579,21 @@ static __device__ uint32_t store_string_data(
   uint32_t pos;
   uint32_t char_count;
   cub::BlockScan<uint32_t, block_size>(scan_storage).ExclusiveSum(len, pos, char_count);
-  constexpr uint32_t cooperative_min_bytes = 128;
-  constexpr int lanes_per_copy             = 8;
-  constexpr uint32_t word_bytes            = sizeof(uint64_t);
-  uint32_t const lane                      = static_cast<uint32_t>(t) % lanes_per_copy;
-  int const first_thread                   = t - static_cast<int>(lane);
-  int const first_lane                     = first_thread % 32;
-  uint32_t const copy_mask                 = ((1u << lanes_per_copy) - 1) << first_lane;
-  uint32_t long_strings                    = ballot(len >= cooperative_min_bytes) & copy_mask;
+  constexpr uint32_t cooperative_min_bytes = 16;
+  constexpr uint32_t copy_group_size       = 8;
   if (len != 0 && len < cooperative_min_bytes) { memcpy(dst + pos, strenc->str_data[t], len); }
 
-  // Each subgroup copies its long strings cooperatively. Align the output for word stores.
+  // Each group of threads copies its long strings together
+  auto const copy_group =
+    cooperative_groups::tiled_partition<copy_group_size>(cooperative_groups::this_thread_block());
+  auto long_strings = copy_group.ballot(len >= cooperative_min_bytes);
   while (long_strings != 0) {
-    int const source_lane = __ffs(long_strings) - 1;
-    auto const length     = __shfl_sync(copy_mask, len, source_lane);
-    auto* output          = dst + __shfl_sync(copy_mask, pos, source_lane);
-    auto const* input     = strenc->str_data[first_thread + source_lane - first_lane];
-    auto const prefix =
-      static_cast<uint32_t>(-reinterpret_cast<uintptr_t>(output) & (word_bytes - 1));
-    if (lane < prefix) { output[lane] = input[lane]; }
-    auto const words   = (length - prefix) / word_bytes;
-    auto* output_words = reinterpret_cast<uint64_t*>(output + prefix);
-    for (uint32_t word = lane; word < words; word += lanes_per_copy) {
-      uint64_t value;
-      memcpy(&value, input + prefix + word * word_bytes, word_bytes);
-      output_words[word] = value;
-    }
-    auto const tail = prefix + words * word_bytes + lane;
-    if (tail < length) { output[tail] = input[tail]; }
+    auto const source = __ffs(long_strings) - 1;
+    memcpy_block<copy_group_size, false, uint64_t>(
+      dst + copy_group.shfl(pos, source),
+      strenc->str_data[t - copy_group.thread_rank() + source],
+      copy_group.shfl(len, source),
+      copy_group);
     long_strings &= long_strings - 1;
   }
   return char_count;

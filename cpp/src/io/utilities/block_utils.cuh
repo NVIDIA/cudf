@@ -78,46 +78,43 @@ inline __device__ T unaligned_load(uint8_t const* p)
   return value;
 }
 
-template <uint32_t nthreads, bool sync_before_store>
-inline __device__ void memcpy_block(void* dstv,
-                                    void const* srcv,
-                                    uint32_t len,
-                                    cooperative_groups::thread_block const& block)
+template <uint32_t nthreads, bool sync_before_store, typename word_type = uint32_t, typename Group>
+inline __device__ void memcpy_block(void* dstv, void const* srcv, uint32_t len, Group const& group)
 {
-  static_assert(
-    nthreads >= sizeof(uint32_t),
-    "The kernel block size (nthreads) must be greater than or equal to the size of uint32_t");
-  auto const t    = block.thread_rank();
+  static_assert(nthreads >= sizeof(word_type),
+                "The group size (nthreads) must be greater than or equal to the word size");
+  auto const t    = group.thread_rank();
   auto* dst       = static_cast<uint8_t*>(dstv);
   auto const* src = static_cast<uint8_t const*>(srcv);
-  // Align output to 32-bit
-  auto const dst_align_bytes = static_cast<uint32_t>(0x3 & -reinterpret_cast<intptr_t>(dst));
+  // Align output to the word size
+  auto const dst_align_bytes =
+    static_cast<uint32_t>((sizeof(word_type) - 1) & -reinterpret_cast<intptr_t>(dst));
   if (dst_align_bytes != 0) {
     auto const align_len = cuda::std::min<uint32_t>(dst_align_bytes, len);
     uint8_t byte;
     if (t < align_len) { byte = src[t]; }
-    if constexpr (sync_before_store) { block.sync(); }
+    if constexpr (sync_before_store) { group.sync(); }
     if (t < align_len) { dst[t] = byte; }
     src += align_len;
     dst += align_len;
     len -= align_len;
   }
-  // Copy 32-bit chunks
-  while (len >= sizeof(uint32_t)) {
-    auto const copy_cnt = cuda::std::min<uint32_t>(len / sizeof(uint32_t), nthreads);
-    uint32_t value;
-    if (t < copy_cnt) { value = unaligned_load<uint32_t>(src + (t * sizeof(uint32_t))); }
-    if constexpr (sync_before_store) { block.sync(); }
-    if (t < copy_cnt) { reinterpret_cast<uint32_t*>(dst)[t] = value; }
-    src += copy_cnt * sizeof(uint32_t);
-    dst += copy_cnt * sizeof(uint32_t);
-    len -= copy_cnt * sizeof(uint32_t);
+  // Copy word-sized chunks
+  while (len >= sizeof(word_type)) {
+    auto const copy_cnt = cuda::std::min<uint32_t>(len / sizeof(word_type), nthreads);
+    word_type value;
+    if (t < copy_cnt) { value = unaligned_load<word_type>(src + (t * sizeof(word_type))); }
+    if constexpr (sync_before_store) { group.sync(); }
+    if (t < copy_cnt) { reinterpret_cast<word_type*>(dst)[t] = value; }
+    src += copy_cnt * sizeof(word_type);
+    dst += copy_cnt * sizeof(word_type);
+    len -= copy_cnt * sizeof(word_type);
   }
   // Copy the remaining bytes
   if (len != 0) {
     uint8_t byte;
     if (t < len) { byte = src[t]; }
-    if constexpr (sync_before_store) { block.sync(); }
+    if constexpr (sync_before_store) { group.sync(); }
     if (t < len) { dst[t] = byte; }
   }
 }

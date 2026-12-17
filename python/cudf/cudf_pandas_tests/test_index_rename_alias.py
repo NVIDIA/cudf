@@ -19,11 +19,13 @@ if not LOADED:
 pd = xpd._fsproxy_slow
 
 
-def test_unbound_rename_truthy_inplace(monkeypatch):
-    actual = xpd.RangeIndex(3)
+@pytest.mark.parametrize("module", [xpd, cudf])
+def test_unbound_rename_truthy_inplace(monkeypatch, module):
+    # A callback can receive the native method after proxy conversion.
+    actual = module.RangeIndex(3)
     with monkeypatch.context() as context:
         context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-        assert xpd.RangeIndex.rename(actual, "changed", inplace=1) is None
+        assert module.RangeIndex.rename(actual, "changed", inplace=1) is None
     assert actual.name == "changed"
 
 

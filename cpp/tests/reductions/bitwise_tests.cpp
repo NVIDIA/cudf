@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -9,6 +9,7 @@
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/aggregation.hpp>
+#include <cudf/dictionary/encode.hpp>
 #include <cudf/reduction.hpp>
 
 template <typename T>
@@ -211,6 +212,26 @@ TEST_F(BitwiseAggregationTest, InvalidInputType)
                std::invalid_argument);
   EXPECT_THROW(cudf::reduce(string_col, *agg_xor, cudf::data_type{cudf::type_to_id<int32_t>()}),
                std::invalid_argument);
+}
+
+TEST_F(BitwiseAggregationTest, DictionaryInput)
+{
+  auto const keys     = cudf::test::fixed_width_column_wrapper<int32_t>{5, 3, 5, 6, 3, 5};
+  auto const dict_col = cudf::dictionary::encode(keys);
+
+  auto const nulls =
+    cudf::test::fixed_width_column_wrapper<int32_t>{{0, 0, 0}, {false, false, false}};
+  auto const null_dict_col  = cudf::dictionary::encode(nulls);
+  auto const empty          = cudf::test::fixed_width_column_wrapper<int32_t>{};
+  auto const empty_dict_col = cudf::dictionary::encode(empty);
+
+  auto const output_type = cudf::data_type{cudf::type_id::INT32};
+  for (auto const op : {cudf::bitwise_op::AND, cudf::bitwise_op::OR, cudf::bitwise_op::XOR}) {
+    auto const agg = cudf::make_bitwise_aggregation<cudf::reduce_aggregation>(op);
+    EXPECT_THROW(cudf::reduce(dict_col->view(), *agg, output_type), cudf::data_type_error);
+    EXPECT_THROW(cudf::reduce(null_dict_col->view(), *agg, output_type), cudf::data_type_error);
+    EXPECT_THROW(cudf::reduce(empty_dict_col->view(), *agg, output_type), cudf::data_type_error);
+  }
 }
 
 // Test with all null values

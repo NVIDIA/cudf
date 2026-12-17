@@ -346,6 +346,14 @@ struct reduction_function<Source, cudf::aggregation::BITWISE_AGG> : public base_
     auto bitwise_agg = static_cast<cudf::detail::bitwise_aggregation const&>(params.agg);
     return bitwise_reduction(bitwise_agg.bit_op, params.col, params.stream, params.mr);
   }
+
+  [[nodiscard]] std::unique_ptr<scalar> reduce_no_data(reduction_parameters const& params) const
+  {
+    CUDF_EXPECTS(!cudf::is_dictionary(params.col.type()),
+                 "Bitwise reductions are not supported for dictionary columns",
+                 cudf::data_type_error);
+    return base_reduction_function::reduce_no_data(params);
+  }
 };
 
 template <typename Source>

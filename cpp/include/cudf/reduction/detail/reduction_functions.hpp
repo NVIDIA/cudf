@@ -416,6 +416,8 @@ std::unique_ptr<scalar> merge_sets(lists_column_view const& col,
 /**
  * @brief Performs bitwise reduction on the input column, ignoring nulls.
  *
+ * @throw cudf::data_type_error if `col` is a dictionary column
+ *
  * @param bit_op Bitwise operation to perform on the input
  * @param col input column to perform bitwise reduction on
  * @param stream CUDA stream used for device memory operations and kernel launches

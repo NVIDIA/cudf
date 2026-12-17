@@ -237,9 +237,20 @@ def test_resampler_boolean_row_subset_keeps_bins(box, mask, op, monkeypatch):
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
-@pytest.mark.parametrize("key", [("a", "b"), ["a"]])
+@pytest.mark.parametrize(
+    "key,error_type",
+    [
+        (("a", "b"), TypeError),
+        (["a"], TypeError),
+        (np.array(["a"]), TypeError),
+        ("Index", KeyError),
+        ("Series", TypeError),
+    ],
+)
 @pytest.mark.parametrize("strict", [False, True])
-def test_resampler_prefix_validated_before_dispatch(monkeypatch, key, strict):
+def test_resampler_prefix_validated_before_dispatch(
+    monkeypatch, key, error_type, strict
+):
     from cudf.pandas import _logger
 
     logged = []
@@ -251,19 +262,20 @@ def test_resampler_prefix_validated_before_dispatch(monkeypatch, key, strict):
             [[1, 2], [3, 4]], columns=columns, index=dates
         )
         grouped = source.resample("2D")
+        labels = getattr(module, key)(["a"]) if isinstance(key, str) else key
         with (
             monkeypatch.context() as context,
             pytest.warns(pd.errors.Pandas4Warning, match="tuple")
             if isinstance(key, tuple)
             else nullcontext(),
-            pytest.raises(TypeError) as error,
+            pytest.raises(error_type) as error,
         ):
             context.setattr(
                 _logger, "log_fallback", lambda *args: logged.append(args)
             )
             context.setenv("LOG_FAST_FALLBACK", "1")
             context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", str(int(strict)))
-            grouped[key]
+            grouped[labels]
         errors.append(str(error.value))
     assert errors[0] == errors[1]
     assert not logged

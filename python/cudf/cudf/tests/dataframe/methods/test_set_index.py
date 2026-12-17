@@ -232,6 +232,40 @@ def test_set_index_range_level(append):
     assert result.index.get_level_values(0).dtype == frame["k"].dtype
 
 
+@pytest.mark.parametrize(
+    "start, step, dtype",
+    [(0, 1, "int32"), (2**31 - 2, 1, "int64"), (1 - 2**31, -1, "int64")],
+)
+def test_set_index_extend_range(start, step, dtype):
+    keys = np.array([start, start + step], dtype="int32")
+    df = cudf.DataFrame({"k": keys, "v": [0, 1]}).set_index("k")
+    df.loc[start + 2 * step] = 2
+    assert df.index.dtype == np.dtype(dtype)
+    assert_eq(df.index, pd.RangeIndex(start, start + 3 * step, step, name="k"))
+
+
+@pytest.mark.parametrize("limit, step", [(2**63 - 1, 1), (-(2**63), -1)])
+def test_set_index_extend_range_overflow(limit, step):
+    keys = [limit - 2 * step, limit - step]
+    df = cudf.DataFrame({"k": keys, "v": [0, 1]}).set_index("k")
+    df.loc[limit] = 2
+    before = df.copy()
+    with pytest.raises(
+        OverflowError, match="RangeIndex cannot be represented as int64"
+    ):
+        df.loc[limit + step] = 3
+    assert_eq(df, before)
+
+
+def test_set_index_empty_range_insert():
+    pdf = pd.DataFrame({"key": [], "v": []}, dtype="int64")
+    result = cudf.from_pandas(pdf).set_index("key")
+    expected = pdf.set_index("key")
+    result.loc[4] = 42
+    expected.loc[4] = 42
+    assert_eq(result, expected)
+
+
 def test_set_index_append_keeps_multiindex():
     expected = pd.DataFrame(
         {"key": np.arange(3, dtype="int32"), "value": [4, 5, 6]}

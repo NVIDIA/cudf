@@ -1790,6 +1790,13 @@ class Index(SingleColumnFrame):
         else:
             name = None
 
+        if isinstance(result, RangeIndex) and any(
+            obj._is_inferred for obj in objs
+        ):
+            result._materialized_dtype = find_common_type(
+                [obj.dtype for obj in objs]
+            )
+            result._is_inferred = True
         result.name = name
         return result
 

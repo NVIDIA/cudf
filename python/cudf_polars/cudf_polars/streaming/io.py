@@ -79,7 +79,8 @@ def _(
     nrows = max(ir.df.shape()[0], 1)
     count = math.ceil(nrows / rows_per_partition)
 
-    return ir, {ir: PartitionInfo(count=count)}
+    compact = rec.state["nranks"] == 1 and nrows <= rows_per_partition
+    return ir, {ir: PartitionInfo(count=count, compact=compact)}
 
 
 def scan_partition_plan(

@@ -139,7 +139,7 @@ Environment variables follow these patterns:
 | `join_filter_pushdown`   | Configuration for join filter pushdown plan rewrites, dict or {class}`~cudf_polars.utils.config.JoinFilterPushdownOptions`. `None` disables.        | disabled     |
 | `sink_to_directory`      | Whether `.sink_*()` writes its output as a directory. The `spmd`, `ray`, and `dask` engines always use `True`; passing `False` raises `ValueError`. | `True`      |
 
-#### `fallback_mode`
+#### Notes on `fallback_mode`
 
 `warn` and `raise` apply during planning when an operation requires complete input
 and that input is not proven to be a single complete partition, even for small inputs.

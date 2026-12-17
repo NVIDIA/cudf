@@ -56,9 +56,11 @@ def test_select(df, engine):
 
 
 @pytest.mark.parametrize("fallback_mode", ["silent", "raise", "warn", "foo"])
-@pytest.mark.parametrize("max_rows_per_partition", [3, 100])
+@pytest.mark.parametrize(
+    "max_rows_per_partition, expect_fallback", [(3, True), (100, False)]
+)
 def test_select_reduce_fallback(
-    df, spmd_engine_factory, fallback_mode, max_rows_per_partition
+    df, spmd_engine_factory, fallback_mode, max_rows_per_partition, expect_fallback
 ):
     engine = spmd_engine_factory(
         StreamingOptions(
@@ -73,18 +75,15 @@ def test_select_reduce_fallback(
         (pl.col("a") * 2 + pl.col("b")).alias("d").median(),
     )
 
-    if fallback_mode == "silent":
-        ctx = contextlib.nullcontext()
-    elif fallback_mode == "raise":
-        ctx = pytest.raises(
-            NotImplementedError,
-            match=match,
-        )
-    elif fallback_mode == "foo":
+    if fallback_mode == "foo":
         ctx = pytest.raises(
             pl.exceptions.ComputeError,
             match="'foo' is not a valid StreamingFallbackMode",
         )
+    elif not expect_fallback or fallback_mode == "silent":
+        ctx = contextlib.nullcontext()
+    elif fallback_mode == "raise":
+        ctx = pytest.raises(NotImplementedError, match=match)
     else:
         ctx = pytest.warns(UserWarning, match=match)
     with ctx:

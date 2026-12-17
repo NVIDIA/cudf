@@ -74,7 +74,7 @@ def _lower_ir_fallback(
     *,
     msg: str | None = None,
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
-    # Catch-all lowering for operations that require complete inputs.
+    # Catch-all lowering for operations that require compact inputs.
     from cudf_polars.streaming.repartition import Repartition
     from cudf_polars.streaming.select import _inline_hstack_false
 

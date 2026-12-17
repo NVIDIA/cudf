@@ -1200,6 +1200,10 @@ class Series(SingleColumnFrame, IndexedFrame):
                 "index must be a MultiIndex to unstack, "
                 f"{type(self.index)} was passed"
             )
+        if not self.index.is_unique:
+            raise ValueError(
+                "Index contains duplicate entries, cannot reshape"
+            )
         result = self.to_frame().unstack(
             level=level, fill_value=fill_value, sort=sort
         )

@@ -145,3 +145,13 @@ def test_series_unstack_empty_level_is_a_noop(level, name):
     ps = pd.Series([1, 2, 3, 4], index=index, name=name)
     gs = cudf.from_pandas(ps)
     assert_eq(ps.unstack(level=level), gs.unstack(level=level))
+
+
+@pytest.mark.parametrize("key", ["a", None])
+def test_series_unstack_duplicate_entries(key):
+    index = pd.MultiIndex.from_tuples([("x", key), ("x", key), ("y", "b")])
+    ps = pd.Series([5, 12, 8], index=index)
+    gs = cudf.from_pandas(ps)
+    with pytest.raises(ValueError, match="Index contains duplicate entries"):
+        gs.unstack()
+    assert_eq(ps.unstack([]), gs.unstack([]))

@@ -2192,6 +2192,12 @@ class ParquetDatasetWriter:
         RangeIndex establishes an int64 width. Later labels must fit this
         width.
 
+        A default cuDF Hive read can reset an unnamed index when combining
+        partitions. Name the index before writing to retain both the labels
+        and partition columns. Reading with
+        ``dataset_kwargs={"partitioning": None}`` preserves unnamed labels
+        without reconstructing the directory partition columns.
+
         This writer does not inspect existing files. When adding files to
         a dataset, match its index columns and their physical types. Older
         files may omit an unnamed index even with ``index=True``. Write to
@@ -2777,11 +2783,10 @@ def _process_metadata(
                         index_col_names[idx_col] = c["name"]
 
     if meta is not None:
-        # Book keep each column metadata as the order
-        # of `meta["columns"]` and `column_names` are not
-        # guaranteed to be deterministic and same always.
+        # Physical fields are unique even when an index and data column
+        # share a logical name. Older pandas metadata may omit field_name.
         meta_data_per_column = {
-            col_meta["name"]: col_meta for col_meta in meta["columns"]
+            col.get("field_name", col["name"]): col for col in meta["columns"]
         }
 
         # update the decimal precision of each column

@@ -19,29 +19,12 @@ from cudf_polars.testing.asserts import (
 from cudf_polars.testing.engine_utils import is_streaming_engine
 from cudf_polars.utils.versions import POLARS_VERSION_LT_21, POLARS_VERSION_LT_22
 
+_DISTRIBUTED_AGGS = ("min", "max", "n_unique", "mean", "sum", "count")
+_SINGLE_PARTITION_AGGS = ("median", "first", "last", "std", "var")
+_CUMULATIVE_AGGS = ("cum_count", "cum_min", "cum_max", "cum_prod", "cum_sum")
 
-@pytest.fixture(
-    params=[
-        # regular aggs from Agg
-        "min",
-        "max",
-        "median",
-        "n_unique",
-        "first",
-        "last",
-        "mean",
-        "sum",
-        "count",
-        "std",
-        "var",
-        # scan aggs from UnaryFunction
-        "cum_count",
-        "cum_min",
-        "cum_max",
-        "cum_prod",
-        "cum_sum",
-    ]
-)
+
+@pytest.fixture(params=[*_DISTRIBUTED_AGGS, *_SINGLE_PARTITION_AGGS, *_CUMULATIVE_AGGS])
 def agg(request):
     return request.param
 
@@ -89,9 +72,15 @@ def decimal_df() -> pl.LazyFrame:
     )
 
 
-def test_agg(engine: pl.GPUEngine, df, agg):
-    expr = getattr(pl.col("a"), agg)()
-    q = df.select(expr)
+@pytest.mark.parametrize(
+    "aggs",
+    [_DISTRIBUTED_AGGS, _SINGLE_PARTITION_AGGS, _CUMULATIVE_AGGS],
+    ids=["distributed", "single_partition", "cumulative"],
+)
+def test_agg(engine: pl.GPUEngine, df, aggs):
+    # A reduction that needs one partition would make the whole projection
+    # fall back. Cumulative aggregations also have a different output length.
+    q = df.select(getattr(pl.col("a"), agg)().alias(agg) for agg in aggs)
     assert_gpu_result_equal(q, engine=engine, check_exact=False)
 
 
@@ -564,11 +553,12 @@ def test_cum_min_max_sorted_float_nan(
 
 
 @pytest.mark.parametrize("q", [0.5, pl.lit(0.5)])
-@pytest.mark.parametrize("interp", ["nearest", "higher", "lower", "midpoint", "linear"])
-def test_quantile(engine: pl.GPUEngine, df, q, interp):
-    expr = pl.col("a").quantile(q, interp)
-    q = df.select(expr)
-    assert_gpu_result_equal(q, engine=engine, check_exact=False)
+def test_quantile(engine: pl.GPUEngine, df, q):
+    result = df.select(
+        pl.col("a").quantile(q, interp).alias(interp)
+        for interp in ("nearest", "higher", "lower", "midpoint", "linear")
+    )
+    assert_gpu_result_equal(result, engine=engine, check_exact=False)
 
 
 def test_quantile_invalid_q(in_memory_engine: pl.GPUEngine, df):

@@ -19,11 +19,16 @@ if TYPE_CHECKING:
 class PartitionInfo:
     """Partitioning information."""
 
-    __slots__ = ("count", "io_plan")
+    __slots__ = ("compact", "count", "io_plan")
     count: int
     """Lowering-time chunk-count estimate, or one for a Repartition target.
 
     Actual chunk counts are communicated through runtime channel metadata.
+    """
+    compact: bool
+    """Whether output has at most one complete logical partition, ignoring replicas.
+
+    False means no guarantee. This must not depend on rank-local estimates.
     """
     io_plan: IOPartitionPlan | None
     """IO partitioning plan (Scan nodes only)."""
@@ -32,9 +37,11 @@ class PartitionInfo:
         self,
         count: int,
         *,
+        compact: bool = False,
         io_plan: IOPartitionPlan | None = None,
     ):
         self.count = count
+        self.compact = compact
         self.io_plan = io_plan
 
     def __rich_repr__(self) -> Generator[Any, None, None]:

@@ -2158,8 +2158,8 @@ TEST_F(HybridScanFiltersTest, FilterRowGroupsWithDictionaryInt96AndBool)
 {
   // Two row groups of INT96 timestamps (as written by Spark) on both sides of the epoch, with a
   // bool column. Row group 0 holds 10 timestamps at multiples of `step`, and row group 1 the same
-  // values shifted by one microsecond, so only the dictionaries can tell them apart. The writer
-  // stores INT96 with microsecond precision, so all values are whole microseconds.
+  // values shifted by one microsecond, so only the dictionaries can tell them apart. Spark writes
+  // INT96 with microsecond precision, so all values are whole microseconds.
   auto constexpr rows_per_row_group = 5000;
   auto constexpr step               = int64_t{1'000'007'000};
   auto const timestamps             = cudf::detail::make_counting_transform_iterator(0, [](auto i) {

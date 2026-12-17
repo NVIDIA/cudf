@@ -1386,6 +1386,8 @@ def _decoded_size_floor(dtype: DataType, nrows: int) -> int:
     if dtype.id() == plc.TypeId.STRING:
         # Decoded strings always have int32 offsets (4 bytes)
         return (nrows + 1) * 4 + nullmask
+    if dtype.id() == plc.TypeId.DICTIONARY32:
+        return nrows * 4 + nullmask
     if _is_fixed_width(dtype):
         return nrows * plc.types.size_of(plc_dtype) + nullmask
     return max(1, nrows)

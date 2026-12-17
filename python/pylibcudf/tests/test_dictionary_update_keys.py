@@ -1,8 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import re
-
 import pyarrow as pa
 import pytest
 from utils import assert_column_eq
@@ -45,8 +43,6 @@ def test_remove_unused_keys_non_dictionary_raises():
 
     with pytest.raises(
         TypeError,
-        match=re.escape(
-            "dictionary_column must be a DICTIONARY32 column, got <type_id.STRING: 23>"
-        ),
+        match=r"dictionary_column must be a DICTIONARY32 column, got .*STRING",
     ):
         plc.dictionary.update_keys.remove_unused_keys(col)

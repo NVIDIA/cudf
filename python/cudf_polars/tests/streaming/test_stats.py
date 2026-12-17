@@ -171,6 +171,8 @@ def test_parquet_source_info_uses_decoded_dtype_floor(
             "i64": 1,
             "dec32": 1,
             "s": 1,
+            "cat": 1,
+            "lst": 1,
             "already_large": 20_000,
         }
         num_row_groups_per_file = (1, 1)
@@ -210,6 +212,8 @@ def test_parquet_source_info_uses_decoded_dtype_floor(
                 "i64",
                 "dec32",
                 "s",
+                "cat",
+                "lst",
                 "already_large",
             }
         ),
@@ -217,6 +221,8 @@ def test_parquet_source_info_uses_decoded_dtype_floor(
             ("i64", DataType(pl.Int64())),
             ("dec32", cast("DataType", FakeDataType(plc.TypeId.DECIMAL32))),
             ("s", DataType(pl.String())),
+            ("cat", DataType(pl.Categorical())),
+            ("lst", DataType(pl.List(pl.Int64()))),
             ("already_large", DataType(pl.Int64())),
         ),
         max_footer_samples=2,
@@ -228,8 +234,27 @@ def test_parquet_source_info_uses_decoded_dtype_floor(
     assert source.column_storage_size("i64") == rows_per_file * 8 + nullmask
     assert source.column_storage_size("dec32") == rows_per_file * 4 + nullmask
     assert source.column_storage_size("s") == (rows_per_file + 1) * 4 + nullmask
+    assert source.column_storage_size("cat") == rows_per_file * 4 + nullmask
+    assert source.column_storage_size("lst") == rows_per_file
     assert source.column_storage_size("already_large") == 20_000
-    assert sampled_cols == ["s"]
+    assert sorted(sampled_cols) == ["cat", "lst", "s"]
+
+
+def test_parquet_source_info_samples_categorical_as_dictionary(tmp_path):
+    path = tmp_path / "categorical.parquet"
+    pl.DataFrame(
+        {"cat": pl.Series(["a" * 100, "b" * 100] * 500, dtype=pl.Categorical())}
+    ).write_parquet(path)
+
+    source = ParquetSourceInfo.from_paths(
+        (str(path),),
+        frozenset({"cat"}),
+        (("cat", DataType(pl.Categorical())),),
+        max_footer_samples=1,
+        max_row_group_samples=1,
+    )
+
+    assert source.column_storage_size("cat") == 1_000 * 4 + 3 * 4 + 2 * 100
 
 
 def test_dataframescan_stats_pickle(

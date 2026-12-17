@@ -23,7 +23,6 @@ from cudf_polars.containers import Column, DataFrame, DataType
 from cudf_polars.dsl.translate import Translator
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.streaming import io as streaming_io
-from cudf_polars.streaming.io import ParquetSourceInfo
 from cudf_polars.testing.asserts import (
     assert_gpu_result_equal,
     assert_ir_translation_raises,
@@ -566,23 +565,6 @@ def test_scan_parquet_hybrid_does_not_grow_named_mapping(
 
     assert hybrid_scan_calls
     assert not _in_categories(result["cat"].dtype.categories, "dropped")
-
-
-def test_parquet_source_info_samples_categorical_as_dictionary(tmp_path):
-    path = tmp_path / "categorical.parquet"
-    pl.DataFrame(
-        {"cat": pl.Series(["a", "b"] * 500, dtype=pl.Categorical())}
-    ).write_parquet(path)
-
-    source = ParquetSourceInfo.from_paths(
-        (str(path),),
-        frozenset({"cat"}),
-        (("cat", DataType(pl.Categorical())),),
-        max_footer_samples=1,
-        max_row_group_samples=1,
-    )
-
-    assert source.column_storage_size("cat") == 1_000 * 4 + 3 * 4 + 2
 
 
 def test_scan_parquet_schema_override_raises(in_memory_engine, tmp_path):

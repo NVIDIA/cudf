@@ -487,8 +487,19 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                     scatter_map = row_key_col
                 else:
                     scatter_map = _indices_from_labels(self._frame, row_key)
-                for col in columns_df._column_names:
-                    columns_df[col][scatter_map] = value._data.get(col, NA)
+                # Reject ambiguous source matches before modifying any
+                # destination columns. Exact NaN keys still take precedence.
+                replacements = [
+                    value._data.get(
+                        value._data._resolve_nan_key(col, for_update=True),
+                        NA,
+                    )
+                    for col in columns_df._column_names
+                ]
+                for col, replacement in zip(
+                    columns_df._column_names, replacements, strict=True
+                ):
+                    columns_df[col][scatter_map] = replacement
 
             else:
                 if not is_column_like(value):
@@ -4437,9 +4448,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
             * Not Supporting: level
 
-            Rename will not overwrite column names. If a list with
-            duplicates is passed, column names will be postfixed
-            with a number.
+            Column labels must be unique after renaming. Two NaN labels
+            count as duplicates even if neither label was renamed.
         """
         inplace = self._check_inplace_deprecation(inplace, "rename")
         if errors != "ignore":

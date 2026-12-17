@@ -301,3 +301,10 @@ def test_empty_multiindex_duplicate_nan_insert(key):
     with pytest.raises(ValueError, match="already exists"):
         frame.insert(0, key, [1])
     assert_eq(frame, expected)
+
+
+def test_rename_existing_duplicate_nan_columns():
+    frame = cudf.DataFrame({"a": [1], float("nan"): [2], float("nan"): [3]})
+    with pytest.raises(ValueError, match="Duplicate column names"):
+        frame.rename(columns={"a": "b"})
+    assert frame["a"].iloc[0] == 1

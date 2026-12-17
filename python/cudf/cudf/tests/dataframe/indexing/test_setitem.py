@@ -926,3 +926,21 @@ def test_loc_aligns_fresh_nan_replacement_column(rows):
     expected.loc[key] = replacement
     actual.loc[key] = cudf.from_pandas(replacement)
     assert_eq(actual, expected)
+
+
+def test_loc_ambiguous_nan_source_preserves_destination():
+    key = float("nan")
+    frame = cudf.DataFrame({"a": [1], key: [2]})
+    replacement = cudf.DataFrame({float("nan"): [3], float("nan"): [4]})
+    with pytest.raises(ValueError, match="ambiguous"):
+        frame.loc[[0], ["a", key]] = replacement
+    assert frame["a"].iloc[0] == 1
+    assert frame[key].iloc[0] == 2
+
+
+def test_loc_exact_nan_source_wins():
+    key = float("nan")
+    frame = cudf.DataFrame({"a": [1], key: [2]})
+    replacement = cudf.DataFrame({float("nan"): [3], key: [4]})
+    frame.loc[[0], [key]] = replacement
+    assert frame[key].iloc[0] == 4

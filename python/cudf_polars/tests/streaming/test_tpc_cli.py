@@ -6,14 +6,19 @@
 from __future__ import annotations
 
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar, Literal
+from unittest.mock import Mock
 
 import pytest
+
+import polars as pl
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+from cudf_polars.streaming.benchmarks import utils
 from cudf_polars.streaming.benchmarks.pdsds import PDSDSPolarsQueries
 from cudf_polars.streaming.benchmarks.pdsh import PDSHQueries
 from cudf_polars.streaming.benchmarks.utils import (
@@ -229,3 +234,102 @@ def test_run_config_checks_rapidsmpf_options_at_startup(
     vars(args).update({"query_set": PDSDSPolarsQueries.name})
     with pytest.raises(ValueError, match="RAPIDSMPF_NOT_A_REAL_OPTION"):
         RunConfig.from_args(args)
+
+
+@pytest.mark.parametrize(
+    "reference_fails, gpu_fails, io_mode, export",
+    [
+        (True, False, "lukewarm", False),
+        (True, True, "lukewarm", False),
+        (False, True, "lukewarm", False),
+        (False, False, "cold", False),
+        (False, False, "lukewarm", True),
+    ],
+)
+def test_run_polars_query_duckdb_reference(
+    *,
+    reference_fails: bool,
+    gpu_fails: bool,
+    io_mode: Literal["cold", "lukewarm"],
+    export: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    duckdb = pytest.importorskip("duckdb")
+    config = RunConfig(
+        engine_name="polars-cpu",
+        queries=[1],
+        query_set="pdsh",
+        dataset_path=tmp_path,
+        scale_factor=1,
+        suffix=".parquet",
+        frontend="polars-cpu",
+        iterations=2,
+        io_mode=io_mode,
+        validation_method=utils.ValidationMethod("duckdb", "polars", {}, None),
+        command_line="",
+        capture_env_vars="",
+    )
+    options = utils.RunOptions(output_expected_directory=tmp_path if export else None)
+    frame = pl.DataFrame({"value": [1]}, schema={"value": pl.Int64})
+    query = utils.QueryResult(frame.lazy(), sort_by=None)
+    sql = (
+        "SELECT * FROM missing_table"
+        if reference_fails
+        else "SELECT 1::BIGINT AS value"
+    )
+
+    class Benchmark:
+        EXPECTED_CASTS: ClassVar[dict[int, list[pl.Expr]]] = {}
+
+        duckdb_queries = SimpleNamespace(q1=lambda _: sql)
+
+    gpu = Mock()
+    gpu.side_effect = (
+        [RuntimeError("GPU iteration failed"), (frame, 0.0)] if gpu_fails else None
+    )
+    gpu.return_value = (frame, 0.0)
+    monkeypatch.setattr(utils, "execute_query", gpu)
+
+    with (
+        duckdb.connect(config={"threads": 1}) as connection,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        submit = executor.submit
+        resolution = Mock()
+
+        def submit_reference(fn, *args, **kwargs):
+            future = submit(fn, *args, **kwargs)
+            resolution.side_effect = future.result
+            monkeypatch.setattr(future, "result", resolution)
+            return future
+
+        monkeypatch.setattr(executor, "submit", submit_reference)
+
+        def run():
+            return utils.run_polars_query(
+                1,
+                query,
+                Benchmark,
+                config,
+                options,
+                None,
+                "float",
+                "date",
+                duckdb_connection=connection,
+                duckdb_executor=executor,
+            )
+
+        if reference_fails:
+            with pytest.raises(duckdb.CatalogException, match="missing_table"):
+                run()
+            assert gpu.call_count == 1
+        else:
+            result = run()
+            assert gpu.call_count == 2
+            assert result.iteration_failures == ([(1, 0)] if gpu_fails else [])
+            assert not result.validation_failed
+        if io_mode == "cold" or export:
+            resolution.assert_not_called()
+        else:
+            resolution.assert_called_once_with()

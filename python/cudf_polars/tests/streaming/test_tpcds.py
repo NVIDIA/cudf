@@ -171,6 +171,7 @@ def test_tpcds_query(
             warnings.filterwarnings(
                 "ignore", message=optional_warning, category=UserWarning
             )
+        duckdb_connection, duckdb_executor = tpcds_duckdb_connection
         qr = run_polars_query(
             q_id=q_id,
             query_result=query_result,
@@ -180,8 +181,8 @@ def test_tpcds_query(
             engine=tpc_spmd_engine,
             numeric_type=tpcds_numeric_type,
             date_type=tpcds_date_type,
-            duckdb_connection=tpcds_duckdb_connection[0],
-            duckdb_executor=tpcds_duckdb_connection[1],
+            duckdb_connection=duckdb_connection,
+            duckdb_executor=duckdb_executor,
         )
 
     if reason is not None:

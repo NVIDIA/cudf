@@ -122,8 +122,10 @@ def test_ir_execution_state_bind_actor() -> None:
 
 
 def test_unattributed_reservation_context() -> None:
-    context = IRExecutionContext()
-    assert context.maybe_reservation_context(ReservationSite.EVALUATE_MAIN) is None
+    assert (
+        IRExecutionContext().maybe_reservation_context(ReservationSite.EVALUATE_MAIN)
+        is None
+    )
 
 
 def test_reservation_site_values_are_unique_lowercase_dotted() -> None:

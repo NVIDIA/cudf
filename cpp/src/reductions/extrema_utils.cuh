@@ -237,7 +237,7 @@ class arg_minmax_dispatcher {
     // ARGMAX orders DESCENDING so that both kinds select via `thrust::min_element`. DESCENDING
     // also inverts null comparisons, so null_order::BEFORE places nulls after every valid row for
     // ARGMAX just as null_order::AFTER does for ARGMIN.
-    auto const col_orders = std::vector<order>{is_min_ ? order::ASCENDING : order::DESCENDING};
+    auto const col_orders = is_min_ ? std::vector<order>{} : std::vector<order>{order::DESCENDING};
     auto const null_orders =
       std::vector<null_order>{is_min_ ? null_order::AFTER : null_order::BEFORE};
     auto const comparator = cudf::detail::row::lexicographic::self_comparator{

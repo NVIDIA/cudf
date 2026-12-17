@@ -1147,15 +1147,11 @@ def read_parquet(
             | set(columns)
         )
 
-    # Keep physical fields until row filtering is complete. A stored
-    # index can have a different logical name, or no name at all.
-    post_filter_columns = None
-    if engine == "cudf" and ast_filter is None and filters:
-        # Reconstructed Hive keys are data even when a stored index has
-        # the same name. Each read adds the fields it uses as data.
-        post_filter_columns = {
-            name for keys in partition_keys or () for name, _ in keys
-        }
+    # Keep stored index fields available for row filtering, separate from
+    # the data columns assembled across partitions.
+    filter_indexes: list[dict[str, Series]] | None = (
+        [] if engine == "cudf" and ast_filter is None and filters else None
+    )
     df = _parquet_to_frame(
         filepaths_or_buffers,
         engine,
@@ -1172,7 +1168,7 @@ def read_parquet(
         ignore_missing_columns=ignore_missing_columns,
         case_sensitive_names=case_sensitive_names,
         filters=ast_filter,
-        post_filter_columns=post_filter_columns,
+        filter_indexes=filter_indexes,
         filtered_row_groups=filters is not None and row_groups is not None,
         **kwargs,
     )
@@ -1182,6 +1178,11 @@ def read_parquet(
 
     # Apply filters row-wise (if any are defined), and return
     if ast_filter is None and filters:
+        index_fields: dict[str, list[Series]] = {}
+        for fields in filter_indexes or ():
+            for name, series in fields.items():
+                index_fields.setdefault(name, []).append(series)
+                col_names.setdefault(_key(name), name)
         for name in df.index.names:
             if isinstance(name, str):
                 col_names.setdefault(_key(name), name)
@@ -1193,11 +1194,7 @@ def read_parquet(
                 ]
                 for conjunction in filters
             ]
-        df = _apply_post_filters(df, filters)
-        if post_filter_columns is not None:
-            fields_to_drop = set(df._column_names) - post_filter_columns
-            if fields_to_drop:
-                df = df.drop(columns=list(fields_to_drop))
+        df = _apply_post_filters(df, filters, index_fields)
 
     if projected_columns is not None:
         # The index is already included. Project only the data fields.
@@ -1238,7 +1235,9 @@ def _normalize_filters(filters: list | None) -> list[list[tuple]] | None:
 
 
 def _apply_post_filters(
-    df: DataFrame, filters: list[list[tuple]] | None
+    df: DataFrame,
+    filters: list[list[tuple]] | None,
+    index_fields: dict[str, list[Series]],
 ) -> DataFrame:
     """Apply DNF filters to an in-memory DataFrame
 
@@ -1281,6 +1280,17 @@ def _apply_post_filters(
     }
 
     def filter_column(name: str) -> Series:
+        if name in index_fields:
+            parts = index_fields[name]
+            values = (
+                concat(parts, ignore_index=True)
+                if len(parts) > 1
+                else parts[0]
+            )
+            if len(values) != len(df):
+                raise ValueError(f"Missing Parquet filter column {name!r}")
+            values.index = df.index
+            return values
         if name in df._data:
             return df[name]
         # Metadata may have promoted a physical field to the index after
@@ -1377,6 +1387,7 @@ def _parquet_to_frame(
         else:
             plan[tkeys] = ([path], None if rgs is None else [rgs])
 
+    filter_indexes = kwargs.get("filter_indexes")
     dfs = []
     for part_key, (key_paths, key_row_groups) in plan.items():
         # Add new DataFrame to our list
@@ -1417,6 +1428,17 @@ def _parquet_to_frame(
                 if partition_meta is not None:
                     col = col.astype(partition_meta[name].dtype)
             dfs[-1][name] = col
+            if filter_indexes:
+                filter_indexes[-1].pop(name, None)
+
+    # A field can be an index in one partition and data in another.
+    # Only the predicate sees the physical values from both partitions.
+    if filter_indexes:
+        fields = set().union(*filter_indexes)
+        for part, stored in zip(dfs, filter_indexes, strict=True):
+            for name in fields - stored.keys():
+                if name in part._data:
+                    stored[name] = part[name]
 
     if len(dfs) > 1:
         # Concatenate dfs and return.
@@ -1439,7 +1461,7 @@ def _read_parquet(
     ignore_missing_columns: bool = True,
     case_sensitive_names: bool = True,
     filters: plc_expr.Expression | None = None,
-    post_filter_columns: set[str] | None = None,
+    filter_indexes: list[dict[str, Series]] | None = None,
     filtered_row_groups: bool = False,
     *args,
     **kwargs,
@@ -1537,7 +1559,7 @@ def _read_parquet(
                 use_pandas_metadata,
                 columns=columns,
                 case_sensitive_names=case_sensitive_names,
-                post_filter_columns=post_filter_columns,
+                filter_indexes=filter_indexes,
                 filtered_row_groups=filtered_row_groups,
                 nrows=nrows,
                 skip_rows=skip_rows,
@@ -1589,7 +1611,7 @@ def _read_parquet(
                 use_pandas_metadata,
                 columns=columns,
                 case_sensitive_names=case_sensitive_names,
-                post_filter_columns=post_filter_columns,
+                filter_indexes=filter_indexes,
                 filtered_row_groups=filtered_row_groups,
                 nrows=nrows,
                 skip_rows=skip_rows,
@@ -2838,7 +2860,7 @@ def _process_metadata(
     use_pandas_metadata: bool,
     *,
     columns: Sequence[str] | None,
-    post_filter_columns: set[str] | None,
+    filter_indexes: list[dict[str, Series]] | None,
     case_sensitive_names: bool,
     filtered_row_groups: bool = False,
     nrows: int = -1,
@@ -2924,11 +2946,9 @@ def _process_metadata(
         names = [available[col] for col in requested if col in available]
         df = df[names] if names else DataFrame()
 
-    if post_filter_columns is not None:
+    if filter_indexes is not None:
         physical = index_col if has_physical_index and index_col else ()
-        post_filter_columns.update(
-            name for name in names if name not in physical
-        )
+        filter_indexes.append({key: df[key] for key in physical})
 
     if descriptors or index_col:
         if descriptors and not has_physical_index:
@@ -3054,8 +3074,7 @@ def _process_metadata(
                 idx = MultiIndex.from_frame(
                     index_data, names=list(actual_index_names)
                 )
-            if post_filter_columns is None:
-                df = df.drop(columns=index_col)
+            df = df.drop(columns=index_col)
             df.index = idx
         else:
             if use_pandas_metadata:

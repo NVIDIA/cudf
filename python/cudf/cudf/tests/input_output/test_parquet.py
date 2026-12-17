@@ -4774,8 +4774,11 @@ def test_parquet_filter_on_stored_index(tmp_path, reverse, columns, name):
         assert_eq(indexed.iloc[:1], result)
 
 
-@pytest.mark.parametrize("role", ["absent", "data", "index"])
-def test_parquet_filter_hive_stored_index(tmp_path, role):
+@pytest.mark.parametrize(
+    "role,by_key",
+    [("absent", False), ("data", False), ("data", True), ("index", False)],
+)
+def test_parquet_filter_hive_stored_index(tmp_path, role, by_key):
     first, second = tmp_path / "p=a", tmp_path / "p=b"
     first.mkdir()
     second.mkdir()
@@ -4788,11 +4791,13 @@ def test_parquet_filter_hive_stored_index(tmp_path, role):
         other[key] = [31, 41]
     other.to_parquet(second / "1.parquet", index=role == "index")
 
-    result = cudf.read_parquet(tmp_path, filters=[("x", "in", [2, 4])])
+    predicate = (key, "in", [20, 41]) if by_key else ("x", "in", [2, 4])
+    result = cudf.read_parquet(tmp_path, filters=[predicate])
     result = result.sort_values("x")
     assert result["x"].to_arrow().to_pylist() == [2, 4]
     if role == "data":
-        assert result[key].to_arrow().to_pylist() == [20, 41]
+        # The first label can select a row without becoming a data value.
+        assert result[key].to_arrow().to_pylist() == [None, 41]
     else:
         assert set(result.columns) == {"x", "p"}
 

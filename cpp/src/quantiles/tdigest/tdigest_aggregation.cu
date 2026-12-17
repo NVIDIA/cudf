@@ -82,33 +82,39 @@ constexpr size_t max_simple_cluster_usage = 256 * 1024 * 1024;
 // thrust zip iterators for output.
 using centroid = cuda::std::tuple<double, double, bool>;
 
-// Read a numeric or fixed-point element as double via grid-uniform runtime dispatch so
-// compute_tdigests instantiates one ReduceByKey kernel instead of one per input type.
+// Read an arithmetic or fixed-point element as double via grid-uniform runtime dispatch.
+// Separating fixed_point from arithmetic keeps 128-bit decimal conversion code out of the
+// arithmetic ReduceByKey kernel's register footprint (2 kernels instead of 28).
+template <bool IsFixedPoint>
 struct read_as_double_fn {
   column_device_view const& col;
   size_type index;
 
   template <typename T>
   __device__ double operator()() const
-    requires(cudf::concepts::arithmetic<T> or cudf::concepts::fixed_point<T>)
+    requires((IsFixedPoint and cudf::concepts::fixed_point<T>) or
+             (not IsFixedPoint and cudf::concepts::arithmetic<T>))
   {
     return convert_to_floating<double>(col.element<T>(index));
   }
 
   template <typename T>
   __device__ double operator()() const
-    requires(not cudf::concepts::arithmetic<T> and not cudf::concepts::fixed_point<T>)
+    requires(not((IsFixedPoint and cudf::concepts::fixed_point<T>) or
+                 (not IsFixedPoint and cudf::concepts::arithmetic<T>)))
   {
     return 0.0;
   }
 };
 
+template <bool IsFixedPoint>
 __device__ double read_element_as_double(column_device_view const& col, size_type index)
 {
-  return cudf::type_dispatcher(col.type(), read_as_double_fn{col, index});
+  return cudf::type_dispatcher(col.type(), read_as_double_fn<IsFixedPoint>{col, index});
 }
 
 // make a centroid from a scalar with a weight of 1.
+template <bool IsFixedPoint>
 struct make_centroid {
   column_device_view const col;
   bool const has_nulls;
@@ -116,7 +122,7 @@ struct make_centroid {
   centroid operator() __device__(size_type index) const
   {
     auto const is_valid = !has_nulls || col.is_valid(index);
-    auto const mean     = is_valid ? read_element_as_double(col, index) : 0.0;
+    auto const mean     = is_valid ? read_element_as_double<IsFixedPoint>(col, index) : 0.0;
     auto const weight   = is_valid ? 1.0 : 0.0;
     return {mean, weight, is_valid};
   }
@@ -1102,6 +1108,14 @@ std::unique_ptr<column> compute_tdigests(int delta,
                              mr);
 }
 
+__device__ double read_any_element_as_double(column_device_view const& col, size_type index)
+{
+  auto const id = col.type().id();
+  return (id == type_id::DECIMAL32 || id == type_id::DECIMAL64 || id == type_id::DECIMAL128)
+           ? read_element_as_double<true>(col, index)
+           : read_element_as_double<false>(col, index);
+}
+
 // return the min/max value of scalar inputs by group index
 struct get_scalar_minmax_grouped {
   column_device_view const col;
@@ -1113,8 +1127,8 @@ struct get_scalar_minmax_grouped {
     auto const valid_count = group_valid_counts[group_index];
     return valid_count > 0
              ? cuda::std::make_tuple(
-                 read_element_as_double(col, group_offsets[group_index]),
-                 read_element_as_double(col, group_offsets[group_index] + valid_count - 1))
+                 read_any_element_as_double(col, group_offsets[group_index]),
+                 read_any_element_as_double(col, group_offsets[group_index] + valid_count - 1))
              : cuda::std::make_tuple(0.0, 0.0);
   }
 };
@@ -1126,8 +1140,8 @@ struct get_scalar_minmax {
 
   __device__ cuda::std::tuple<double, double> operator()(size_type)
   {
-    return valid_count > 0 ? cuda::std::make_tuple(read_element_as_double(col, 0),
-                                                   read_element_as_double(col, valid_count - 1))
+    return valid_count > 0 ? cuda::std::make_tuple(read_any_element_as_double(col, 0),
+                                                   read_any_element_as_double(col, valid_count - 1))
                            : cuda::std::make_tuple(0.0, 0.0);
   }
 };
@@ -1194,22 +1208,25 @@ std::unique_ptr<column> compute_group_tdigest(column_view const& col,
                                                   max_col->mutable_view().begin<double>())),
     get_scalar_minmax_grouped{*d_col, group_offsets, group_valid_counts.data()});
 
-  // for simple input values, the "centroids" all have a weight of 1.
-  auto scalar_to_centroid =
-    cudf::detail::make_counting_transform_iterator(0, make_centroid{*d_col, col.has_nulls()});
+  auto const launch = [&]<bool IsFixedPoint>() {
+    auto scalar_to_centroid = cudf::detail::make_counting_transform_iterator(
+      0, make_centroid<IsFixedPoint>{*d_col, col.has_nulls()});
+    return compute_tdigests(delta,
+                            scalar_to_centroid,
+                            scalar_to_centroid + col.size(),
+                            cumulative_scalar_weight_grouped{cuda::std::span<size_type const>{
+                              group_offsets.begin(), group_offsets.size()}},
+                            std::move(min_col),
+                            std::move(max_col),
+                            cinfo,
+                            col.null_count() > 0,
+                            stream,
+                            mr);
+  };
 
   // generate the final tdigest
-  return compute_tdigests(delta,
-                          scalar_to_centroid,
-                          scalar_to_centroid + col.size(),
-                          cumulative_scalar_weight_grouped{cuda::std::span<size_type const>{
-                            group_offsets.begin(), group_offsets.size()}},
-                          std::move(min_col),
-                          std::move(max_col),
-                          cinfo,
-                          col.null_count() > 0,
-                          stream,
-                          mr);
+  return cudf::is_fixed_point(col.type()) ? launch.template operator()<true>()
+                                          : launch.template operator()<false>();
 }
 
 // this function assumes col is sorted in ascending order with nulls at the end
@@ -1264,23 +1281,25 @@ std::unique_ptr<scalar> compute_reduce_tdigest(column_view const& col,
                                                   max_col->mutable_view().begin<double>())),
     get_scalar_minmax{*d_col, valid_count});
 
-  // for simple input values, the "centroids" all have a weight of 1.
-  auto scalar_to_centroid =
-    cudf::detail::make_counting_transform_iterator(0, make_centroid{*d_col, false});
+  auto const launch = [&]<bool IsFixedPoint>() {
+    auto scalar_to_centroid =
+      cudf::detail::make_counting_transform_iterator(0, make_centroid<IsFixedPoint>{*d_col, false});
+    return compute_tdigests(delta,
+                            scalar_to_centroid,
+                            scalar_to_centroid + valid_count,
+                            cumulative_scalar_weight_grouped{},
+                            std::move(min_col),
+                            std::move(max_col),
+                            cinfo,
+                            false,
+                            stream,
+                            mr);
+  };
 
   // generate the final tdigest and wrap it in a struct_scalar
-  return to_tdigest_scalar(compute_tdigests(delta,
-                                            scalar_to_centroid,
-                                            scalar_to_centroid + valid_count,
-                                            cumulative_scalar_weight_grouped{},
-                                            std::move(min_col),
-                                            std::move(max_col),
-                                            cinfo,
-                                            false,
-                                            stream,
-                                            mr),
-                           stream,
-                           mr);
+  auto tdigest = cudf::is_fixed_point(col.type()) ? launch.template operator()<true>()
+                                                  : launch.template operator()<false>();
+  return to_tdigest_scalar(std::move(tdigest), stream, mr);
 }
 
 /**

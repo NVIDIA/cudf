@@ -402,3 +402,15 @@ def test_multiindex_getitem_per_level_lists(key):
     expected = pd.DataFrame(np.arange(18).reshape(3, 6), columns=columns)
     actual = cudf.from_pandas(expected)
     assert_eq(actual[key], expected[key])
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 compound column selectors"
+)
+def test_empty_multiindex_getitem_preserves_columns():
+    columns = pd.MultiIndex.from_product([["a"], [1, 2]])
+    expected = pd.DataFrame(columns=columns)
+    actual = cudf.from_pandas(expected)
+    key = ("a", [1, 2])
+    assert_eq(actual[key], expected[key])
+    assert_eq(actual, expected)

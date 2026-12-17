@@ -1760,6 +1760,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 if fixed_levels:
                     selected_columns = selected_columns.droplevel(fixed_levels)
                 result = self.iloc[:, positions]
+                # Selecting all columns on an empty frame can return self.
+                if result is self:
+                    result = self.copy(deep=False)
                 result.columns = selected_columns
                 return result
             if isinstance(arg, tuple) and any(

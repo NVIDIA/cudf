@@ -550,7 +550,7 @@ def _concat_impl(
 
     # If we get here, we are always concatenating along axis 0 (the rows).
     typ = type(objs[0])
-    if len({type(o) for o in objs}) > 1:
+    if not issubclass(typ, cudf.Index) and len({type(o) for o in objs}) > 1:
         _normalize_series_and_dataframe(objs, axis=axis)
         typ = cudf.DataFrame
 
@@ -599,7 +599,11 @@ def _concat_impl(
             return result
         else:
             return cudf.Series._concat(objs, axis=axis, index=not ignore_index)
-    elif typ is cudf.MultiIndex:
+    elif any(isinstance(o, cudf.MultiIndex) for o in objs):
+        if not all(isinstance(o, cudf.MultiIndex) for o in objs):
+            raise TypeError(
+                "Cannot concatenate a MultiIndex with a flat index"
+            )
         return cudf.MultiIndex._concat(objs)
     elif issubclass(typ, cudf.Index):
         return cudf.Index._concat(objs)

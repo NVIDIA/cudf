@@ -559,6 +559,21 @@ def test_loc_expanded_boolean_cast(copy, filled):
         assert_eq(actual, expected)
 
 
+@pytest.mark.parametrize("as_series", [False, True])
+def test_loc_expanded_boolean_equals(as_series):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"a": [1, 2]})
+        frame.loc[0, "flag"] = True
+        expanded = frame["flag" if as_series else ["flag"]].iloc[:1]
+        plain = expanded.astype(bool)
+        assert not expanded.equals(plain)
+        assert not plain.equals(expanded)
+        assert expanded.equals(expanded.copy())
+        assert expanded._columns[0].equals(
+            plain._columns[0], check_dtypes=False
+        )
+
+
 @pytest.mark.parametrize("dtype", ["bool", "boolean", "bool[pyarrow]"])
 @pytest.mark.parametrize("reverse", [True, False])
 @pytest.mark.parametrize(

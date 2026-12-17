@@ -370,13 +370,16 @@ def test_multiindex_value_counts_internal_keys(sort, prefix):
         )
 
 
-@pytest.mark.parametrize("as_frame", [False, True])
-def test_multiindex_list_expansion_checks_keys_before_writing(as_frame):
+@pytest.mark.parametrize(
+    "value", [9, [3, 4], [[3, 4]], pd.DataFrame([[3, 4]])]
+)
+def test_multiindex_list_expansion_checks_keys_before_writing(value):
     expected = pd.DataFrame(
         [[1, 2]], columns=pd.MultiIndex.from_tuples([("a", "x"), ("a", "y")])
     )
     actual = cudf.from_pandas(expected)
-    value = cudf.DataFrame([[3, 4]]) if as_frame else 9
+    if isinstance(value, pd.DataFrame):
+        value = cudf.from_pandas(value)
     keys = pd.Index([("a", "x"), ("new",)], tupleize_cols=False)
     with pytest.raises(ValueError, match="length equal to number of levels"):
         actual[keys] = value
@@ -401,13 +404,49 @@ def test_multiindex_empty_group_duplicate_series_index():
     assert_eq(actual, expected)
 
 
-def test_multiindex_list_expansion_with_group():
+@pytest.mark.parametrize(
+    "value",
+    [
+        9,
+        [10, 20],
+        (10, "x"),
+        np.array([10, 20]),
+        pd.Series([10, 20]),
+        [[10, 20.5], [30, 40.5]],
+        np.array([[10, 20], [30, 40]]),
+        pd.DataFrame([[10, 20], [30, 40]], index=[5, 4]),
+    ],
+)
+def test_multiindex_list_expansion_with_group(value):
     expected = pd.DataFrame(
-        [[1, 2]], columns=pd.MultiIndex.from_tuples([("a", "x"), ("a", "y")])
+        [[1, 2], [3, 4]],
+        columns=pd.MultiIndex.from_tuples([("a", "x"), ("a", "y")]),
+        index=[4, 5],
     )
     actual = cudf.from_pandas(expected)
-    value = pd.DataFrame([[3, 4]])
     keys = ["a", ("new", "z")]
     expected[keys] = value
-    actual[keys] = cudf.from_pandas(value)
+    if isinstance(value, (pd.Series, pd.DataFrame)):
+        value = cudf.from_pandas(value)
+    actual[keys] = value
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("value", [[10], [10, 20, 30], [[10], [20]]])
+def test_multiindex_list_expansion_width(value):
+    expected = pd.DataFrame({("a", "x"): [1, 2], ("a", "y"): [3, 4]})
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        with pytest.raises(
+            ValueError, match="Columns must be same length as key"
+        ):
+            frame[["a", ("new", "z")]] = value
+    assert_eq(actual, expected)
+
+
+def test_multiindex_list_expansion_empty_first_column():
+    expected = pd.DataFrame({("a", "x"): pd.Series(dtype="int64")})
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame[[("a", "x"), ("new", "z")]] = [[10, 20], [30, 40]]
     assert_eq(actual, expected)

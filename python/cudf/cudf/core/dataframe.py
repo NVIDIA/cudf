@@ -1977,7 +1977,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     # A later key or expansion warning may raise. Publish
                     # the replacements only after the full batch succeeds.
                     target = self.copy(deep=False)
-                is_array = isinstance(value, (cupy.ndarray, np.ndarray))
+                if target._data.multiindex:
+                    # Match pandas' common dtype across nested Python rows.
+                    if isinstance(value, (list, tuple)) and np.ndim(value) > 1:
+                        value = pd.DataFrame(value).to_numpy()
+                    # A vector supplies one scalar per key. Fetch all
+                    # scalars together instead of synchronizing per column.
+                    elif isinstance(value, cupy.ndarray) and value.ndim < 2:
+                        value = value.get()
+                    if isinstance(value, np.ndarray) and value.ndim == 0:
+                        value = value[()]
+                is_array = isinstance(value, (cupy.ndarray, np.ndarray)) and (
+                    not target._data.multiindex or value.ndim > 1
+                )
                 if is_array or isinstance(value, DataFrame):
                     if is_array:
                         value = cudf.DataFrame(value)
@@ -1988,9 +2000,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         mask=None,
                         ignore_index=is_array,
                     )
-                elif target._data.multiindex and is_scalar(value):
-                    for col in arg:
-                        target[col] = value
+                elif target._data.multiindex:
+                    scalar = is_scalar(value)
+                    if not scalar and len(value) != len(arg):
+                        raise ValueError("Columns must be same length as key")
+                    for i, col in enumerate(arg):
+                        target[col] = value if scalar else value[i]
                 else:
                     for col in arg:
                         if is_scalar(value):
@@ -9871,6 +9886,8 @@ def _setitem_with_dataframe(
         input_cols = input_df._column_names
 
     if len(input_cols) != replace_df._num_columns:
+        if input_df._data.multiindex:
+            raise ValueError("Columns must be same length as key")
         raise ValueError(
             "Number of Input Columns must be same replacement Dataframe"
         )
@@ -9883,19 +9900,19 @@ def _setitem_with_dataframe(
         replace_df = replace_df.reindex(input_df.index)
 
     for col_1, col_2 in zip(input_cols, replace_df._column_names, strict=True):
-        if col_1 in input_df._data:
+        if input_df._data.multiindex and mask is None:
+            # A partial label can name an existing group. Use the same
+            # resolution and expansion rules as direct column assignment.
+            input_df[col_1] = (
+                replace_df._data[col_2] if ignore_index else replace_df[col_2]
+            )
+        elif col_1 in input_df._data:
             if mask is not None:
                 input_df._data[col_1][mask] = as_column(replace_df[col_2])
             else:
                 input_df._data[col_1] = as_column(replace_df[col_2])
         elif mask is not None:
             raise ValueError("Can not insert new column with a bool mask")
-        elif input_df._data.multiindex:
-            # A partial label can name an existing group. Use the same
-            # resolution and expansion rules as direct column assignment.
-            input_df[col_1] = (
-                replace_df._data[col_2] if ignore_index else replace_df[col_2]
-            )
         else:
             input_df._insert(
                 loc=input_df._num_columns,

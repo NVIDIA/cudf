@@ -44,7 +44,7 @@ from cudf.core.multiindex import MultiIndex
 from cudf.core.reshape import concat
 from cudf.options import get_option
 from cudf.utils import ioutils
-from cudf.utils.dtypes import cudf_dtype_to_pa_type
+from cudf.utils.dtypes import cudf_dtype_from_pa_type, cudf_dtype_to_pa_type
 from cudf.utils.performance_tracking import _performance_tracking
 
 if TYPE_CHECKING:
@@ -847,13 +847,36 @@ def _process_dataset(
     ):
         # Skip dataset processing if we have no filters
         # or hive/directory partitioning to deal with.
-        return paths, row_groups, [], {}
+        return paths, row_groups, [], {}, None
 
     # Convert filters to ds.Expression
     if filters is not None:
         from pyarrow.parquet import filters_to_expression
 
-        filters = filters_to_expression(filters)
+        def predicate(name, op, value):
+            # PyArrow's tuple parser does not support is / is not.
+            if op in {"is", "is not"} and value is None:
+                missing = ds.field(name).is_null(nan_is_null=True)
+                return missing if op == "is" else ~missing
+            # A singleton null set has no value type for Arrow to match
+            # against strings. Membership here checks only physical nulls.
+            if (
+                op in {"in", "not in"}
+                and isinstance(value, (list, tuple, set))
+                and len(value) == 1
+                and next(iter(value)) is None
+            ):
+                missing = ds.field(name).is_null()
+                return missing if op == "in" else ~missing
+            return filters_to_expression([(name, op, value)])
+
+        filters = reduce(
+            operator.or_,
+            (
+                reduce(operator.and_, (predicate(*p) for p in clause))
+                for clause in filters
+            ),
+        )
 
     # Initialize ds.FilesystemDataset
     # TODO: Remove the if len(paths) workaround after following bug is fixed:
@@ -911,7 +934,7 @@ def _process_dataset(
     # If we do not have partitioned data and
     # are not filtering, we can return here
     if filters is None and not partition_categories:
-        return file_list, row_groups, [], {}
+        return file_list, row_groups, [], {}, None
 
     # Record initial row_groups input
     row_groups_map = {}
@@ -977,6 +1000,7 @@ def _process_dataset(
         row_groups,
         partition_keys,
         partition_categories if categorical_partitions else {},
+        dataset.schema,
     )
 
 
@@ -1058,12 +1082,14 @@ def read_parquet(
     # paths.
     partition_keys = []
     partition_categories = {}
+    dataset_schema = None
     if ast_filter is None and fs and paths:
         (
             paths,
             row_groups,
             partition_keys,
             partition_categories,
+            dataset_schema,
         ) = _process_dataset(
             paths=paths,
             fs=fs,
@@ -1140,12 +1166,12 @@ def read_parquet(
     # will be dropped almost immediately after IO. However,
     # we do NEED these columns for accurate filtering.
     projected_columns = None
-    if ast_filter is None and columns is not None and filters:
-        projected_columns = columns
-        columns = sorted(
-            set(v[0] for v in itertools.chain.from_iterable(filters))
-            | set(columns)
-        )
+    filter_names = set()
+    if ast_filter is None and filters:
+        filter_names = {v[0] for v in itertools.chain.from_iterable(filters)}
+        if columns is not None:
+            projected_columns = columns
+            columns = sorted(filter_names | set(columns))
 
     # Keep stored index fields available for row filtering, separate from
     # the data columns assembled across partitions.
@@ -1168,6 +1194,7 @@ def read_parquet(
         ignore_missing_columns=ignore_missing_columns,
         case_sensitive_names=case_sensitive_names,
         filters=ast_filter,
+        filter_names=filter_names,
         filter_indexes=filter_indexes,
         filtered_row_groups=filters is not None and row_groups is not None,
         **kwargs,
@@ -1186,6 +1213,25 @@ def read_parquet(
         for name in df.index.names:
             if isinstance(name, str):
                 col_names.setdefault(_key(name), name)
+        # Pruning can exclude every file that physically stores a field.
+        # The remaining rows still have a typed null in the dataset schema.
+        if dataset_schema is not None:
+            from cudf.core.series import Series
+
+            for field in filter_names:
+                if (
+                    _key(field) not in col_names
+                    and field in dataset_schema.names
+                ):
+                    dtype = cudf_dtype_from_pa_type(
+                        dataset_schema.field(field).type
+                    )
+                    index_fields[field] = [
+                        Series._from_column(
+                            column_empty(len(df), dtype), name=field
+                        )
+                    ]
+                    col_names[_key(field)] = field
         if not case_sensitive_names:
             filters = [
                 [
@@ -1309,20 +1355,19 @@ def _apply_post_filters(
         and df.index.step == 1
     )
 
-    try:
-        selection: Series = reduce(
-            operator.or_,
+    def match_clause(expr) -> Series:
+        matched = reduce(
+            operator.and_,
             (
-                reduce(
-                    operator.and_,
-                    (
-                        handlers[op](filter_column(column), value)
-                        for (column, op, value) in expr
-                    ),
-                )
-                for expr in filters
+                handlers[op](filter_column(column), value)
+                for column, op, value in expr
             ),
         )
+        # A null comparison must not mask a match in another OR clause.
+        return matched.fillna(False) if matched.has_nulls else matched
+
+    try:
+        selection = reduce(operator.or_, map(match_clause, filters))
         if reset_index:
             return df[selection].reset_index(drop=True)
         return df[selection]
@@ -1337,6 +1382,7 @@ def _apply_post_filters(
 def _parquet_to_frame(
     paths_or_buffers,
     *args,
+    filter_names,
     row_groups=None,
     partition_keys=None,
     partition_categories=None,
@@ -1434,11 +1480,23 @@ def _parquet_to_frame(
     # A field can be an index in one partition and data in another.
     # Only the predicate sees the physical values from both partitions.
     if filter_indexes:
-        fields = set().union(*filter_indexes)
+        key = str if case_sensitive_names else str.lower
+        needed = set(map(key, filter_names))
+        fields = {
+            name: col
+            for stored in filter_indexes
+            for name, col in stored.items()
+            if key(name) in needed
+        }
         for part, stored in zip(dfs, filter_indexes, strict=True):
-            for name in fields - stored.keys():
+            for name in fields.keys() - stored.keys():
                 if name in part._data:
                     stored[name] = part[name]
+                else:
+                    template = fields[name]
+                    stored[name] = template._from_column(
+                        column_empty(len(part), template.dtype), name=name
+                    )
 
     if len(dfs) > 1:
         # Concatenate dfs and return.

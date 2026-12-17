@@ -191,7 +191,10 @@ use_pandas_metadata : boolean, default True
     columns are also loaded. For files read together, a stored index column
     takes precedence over a RangeIndex. If another selected file explicitly
     declares no index or names different index columns, the fields remain
-    data columns.
+    data columns. Within one file list or Hive partition, this includes
+    values stored as index labels in some files. Writing the result with
+    ``index=False`` still exports these columns. Use consistent index
+    declarations or select the data columns to export explicitly.
 bytes_per_thread : int, default None
     Determines the number of bytes to be allocated per thread to read the
     files in parallel. When there is a file of large size, we get slightly

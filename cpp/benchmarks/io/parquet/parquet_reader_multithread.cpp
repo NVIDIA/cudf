@@ -5,6 +5,7 @@
 
 #include <benchmarks/common/generate_input.hpp>
 #include <benchmarks/common/memory_stats.hpp>
+#include <benchmarks/common/nvtx_ranges.hpp>
 #include <benchmarks/io/cuio_common.hpp>
 #include <benchmarks/io/nvbench_helpers.hpp>
 
@@ -13,8 +14,6 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/pinned_memory.hpp>
-
-#include <nvtx3/nvtx3.hpp>
 
 #include <BS_thread_pool.hpp>
 #include <nvbench/nvbench.cuh>
@@ -103,28 +102,30 @@ void BM_parquet_multithreaded_read_common(nvbench::state& state,
 
   auto mem_stats_logger = cudf::memory_stats_logger();
 
-  nvtx3::scoped_range const range{("(read) " + label).c_str()};
-  state.exec(nvbench::exec_tag::sync | nvbench::exec_tag::timer,
-             [&, num_files = num_files](nvbench::launch& launch, auto& timer) {
-               auto read_func = [&](int index) {
-                 auto const stream = streams[index % num_threads];
-                 cudf::io::parquet_reader_options read_opts =
-                   cudf::io::parquet_reader_options::builder(source_info_vector[index]);
-                 for (int i = 0; i < num_iterations; ++i) {
-                   cudf::io::read_parquet(
-                     read_opts, stream, cudf::get_current_device_resource_ref());
-                 }
-               };
+  {
+    cudf::benchmark::scoped_range const range{("(read) " + label).c_str()};
+    state.exec(nvbench::exec_tag::sync | nvbench::exec_tag::timer,
+               [&, num_files = num_files](nvbench::launch& launch, auto& timer) {
+                 auto read_func = [&](int index) {
+                   auto const stream = streams[index % num_threads];
+                   cudf::io::parquet_reader_options read_opts =
+                     cudf::io::parquet_reader_options::builder(source_info_vector[index]);
+                   for (int i = 0; i < num_iterations; ++i) {
+                     cudf::io::read_parquet(
+                       read_opts, stream, cudf::get_current_device_resource_ref());
+                   }
+                 };
 
-               threads.pause();
-               auto reads = threads.submit_sequence(decltype(num_files){0}, num_files, read_func);
-               timer.start();
-               threads.unpause();
-               threads.wait();
-               cudf::detail::join_streams(streams, cudf::get_default_stream());
-               timer.stop();
-               reads.get();
-             });
+                 threads.pause();
+                 auto reads = threads.submit_sequence(decltype(num_files){0}, num_files, read_func);
+                 timer.start();
+                 threads.unpause();
+                 threads.wait();
+                 cudf::detail::join_streams(streams, cudf::get_default_stream());
+                 timer.stop();
+                 reads.get();
+               });
+  }
 
   auto const time = state.get_summary("nv/cold/time/gpu/mean").get_float64("value");
   state.add_element_count(num_iterations * static_cast<double>(data_size) / time,
@@ -137,7 +138,7 @@ void BM_parquet_multithreaded_read_common(nvbench::state& state,
 void BM_parquet_multithreaded_read_mixed(nvbench::state& state)
 {
   auto label = get_label("mixed", state);
-  nvtx3::scoped_range const range{label.c_str()};
+  cudf::benchmark::scoped_range const range{label.c_str()};
   BM_parquet_multithreaded_read_common(
     state, {cudf::type_id::INT32, cudf::type_id::DECIMAL64, cudf::type_id::STRING}, label);
 }
@@ -145,21 +146,21 @@ void BM_parquet_multithreaded_read_mixed(nvbench::state& state)
 void BM_parquet_multithreaded_read_fixed_width(nvbench::state& state)
 {
   auto label = get_label("fixed width", state);
-  nvtx3::scoped_range const range{label.c_str()};
+  cudf::benchmark::scoped_range const range{label.c_str()};
   BM_parquet_multithreaded_read_common(state, {cudf::type_id::INT32}, label);
 }
 
 void BM_parquet_multithreaded_read_string(nvbench::state& state)
 {
   auto label = get_label("string", state);
-  nvtx3::scoped_range const range{label.c_str()};
+  cudf::benchmark::scoped_range const range{label.c_str()};
   BM_parquet_multithreaded_read_common(state, {cudf::type_id::STRING}, label);
 }
 
 void BM_parquet_multithreaded_read_list(nvbench::state& state)
 {
   auto label = get_label("list", state);
-  nvtx3::scoped_range const range{label.c_str()};
+  cudf::benchmark::scoped_range const range{label.c_str()};
   BM_parquet_multithreaded_read_common(state, {cudf::type_id::LIST}, label);
 }
 
@@ -186,39 +187,41 @@ void BM_parquet_multithreaded_read_chunked_common(nvbench::state& state,
 
   auto mem_stats_logger = cudf::memory_stats_logger();
 
-  nvtx3::scoped_range const range{("(read) " + label).c_str()};
   std::vector<cudf::io::table_with_metadata> chunks;
-  state.exec(nvbench::exec_tag::sync | nvbench::exec_tag::timer,
-             [&, num_files = num_files](nvbench::launch& launch, auto& timer) {
-               auto read_func = [&](int index) {
-                 auto const stream = streams[index % num_threads];
-                 cudf::io::parquet_reader_options read_opts =
-                   cudf::io::parquet_reader_options::builder(source_info_vector[index]);
-                 for (int i = 0; i < num_iterations; ++i) {
-                   // divide chunk limits by number of threads so the number of chunks produced is
-                   // the same for all cases. this seems better than the alternative, which is to
-                   // keep the limits the same. if we do that, as the number of threads goes up, the
-                   // number of chunks goes down - so are actually benchmarking the same thing in
-                   // that case?
-                   auto reader = cudf::io::chunked_parquet_reader(
-                     output_limit / num_threads, input_limit / num_threads, read_opts, stream);
+  {
+    cudf::benchmark::scoped_range const range{("(read) " + label).c_str()};
+    state.exec(nvbench::exec_tag::sync | nvbench::exec_tag::timer,
+               [&, num_files = num_files](nvbench::launch& launch, auto& timer) {
+                 auto read_func = [&](int index) {
+                   auto const stream = streams[index % num_threads];
+                   cudf::io::parquet_reader_options read_opts =
+                     cudf::io::parquet_reader_options::builder(source_info_vector[index]);
+                   for (int i = 0; i < num_iterations; ++i) {
+                     // divide chunk limits by number of threads so the number of chunks produced is
+                     // the same for all cases. this seems better than the alternative, which is to
+                     // keep the limits the same. if we do that, as the number of threads goes up,
+                     // the number of chunks goes down - so are actually benchmarking the same thing
+                     // in that case?
+                     auto reader = cudf::io::chunked_parquet_reader(
+                       output_limit / num_threads, input_limit / num_threads, read_opts, stream);
 
-                   // read all the chunks
-                   do {
-                     auto table = reader.read_chunk();
-                   } while (reader.has_next());
-                 }
-               };
+                     // read all the chunks
+                     do {
+                       auto table = reader.read_chunk();
+                     } while (reader.has_next());
+                   }
+                 };
 
-               threads.pause();
-               auto reads = threads.submit_sequence(decltype(num_files){0}, num_files, read_func);
-               timer.start();
-               threads.unpause();
-               threads.wait();
-               cudf::detail::join_streams(streams, cudf::get_default_stream());
-               timer.stop();
-               reads.get();
-             });
+                 threads.pause();
+                 auto reads = threads.submit_sequence(decltype(num_files){0}, num_files, read_func);
+                 timer.start();
+                 threads.unpause();
+                 threads.wait();
+                 cudf::detail::join_streams(streams, cudf::get_default_stream());
+                 timer.stop();
+                 reads.get();
+               });
+  }
 
   auto const time = state.get_summary("nv/cold/time/gpu/mean").get_float64("value");
   state.add_element_count(num_iterations * static_cast<double>(data_size) / time,
@@ -231,29 +234,29 @@ void BM_parquet_multithreaded_read_chunked_common(nvbench::state& state,
 void BM_parquet_multithreaded_read_chunked_mixed(nvbench::state& state)
 {
   auto label = get_label("mixed", state);
-  nvtx3::scoped_range const range{label.c_str()};
+  cudf::benchmark::scoped_range const range{label.c_str()};
   BM_parquet_multithreaded_read_chunked_common(
     state, {cudf::type_id::INT32, cudf::type_id::DECIMAL64, cudf::type_id::STRING}, label);
 }
 
 void BM_parquet_multithreaded_read_chunked_fixed_width(nvbench::state& state)
 {
-  auto label = get_label("mixed", state);
-  nvtx3::scoped_range const range{label.c_str()};
+  auto label = get_label("fixed width", state);
+  cudf::benchmark::scoped_range const range{label.c_str()};
   BM_parquet_multithreaded_read_chunked_common(state, {cudf::type_id::INT32}, label);
 }
 
 void BM_parquet_multithreaded_read_chunked_string(nvbench::state& state)
 {
   auto label = get_label("string", state);
-  nvtx3::scoped_range const range{label.c_str()};
+  cudf::benchmark::scoped_range const range{label.c_str()};
   BM_parquet_multithreaded_read_chunked_common(state, {cudf::type_id::STRING}, label);
 }
 
 void BM_parquet_multithreaded_read_chunked_list(nvbench::state& state)
 {
   auto label = get_label("list", state);
-  nvtx3::scoped_range const range{label.c_str()};
+  cudf::benchmark::scoped_range const range{label.c_str()};
   BM_parquet_multithreaded_read_chunked_common(state, {cudf::type_id::LIST}, label);
 }
 

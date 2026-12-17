@@ -208,6 +208,23 @@ public class ColumnVectorTest extends CudfTestBase {
   }
 
   @Test
+  void getColumnVectorsFromPointersFreesEveryColumnOnFailure() {
+    try (ColumnVector a = ColumnVector.fromInts(1, 2, 3);
+         ColumnVector b = ColumnVector.fromStrings("x", "y")) {
+      long before = Rmm.getTotalBytesAllocated();
+      // The zero handle makes wrapping the second column fail after the first is wrapped and
+      // while the third is still a raw handle.
+      long[] handles = {ColumnView.copyColumnViewToCV(a.getNativeView()), 0,
+          ColumnView.copyColumnViewToCV(b.getNativeView())};
+      assertTrue(Rmm.getTotalBytesAllocated() > before);
+      assertThrows(NullPointerException.class,
+          () -> ColumnVector.getColumnVectorsFromPointers(handles));
+      assertEquals(before, Rmm.getTotalBytesAllocated());
+      assertArrayEquals(new long[handles.length], handles);
+    }
+  }
+
+  @Test
   void testTransformVectorStringOutputUserDataScratch() {
     try (ColumnVector cv = digitsInput();
          ColumnVector result = transformWithUserDataScratch(cv, DIGITS_SCRATCH_UDF, false)) {

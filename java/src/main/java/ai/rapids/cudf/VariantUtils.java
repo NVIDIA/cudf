@@ -82,7 +82,9 @@ public class VariantUtils {
         try {
           column.close();
         } catch (Throwable failure) {
-          error.addSuppressed(failure);
+          if (failure != error) {
+            error.addSuppressed(failure);
+          }
         }
       }
     }
@@ -101,7 +103,7 @@ public class VariantUtils {
 
   /**
    * Wrap {@code numPaths} value handles followed by {@code numPaths} status handles into one
-   * result per path. On failure every column is closed exactly once before the exception
+   * result per path. On failure every native column is freed exactly once before the exception
    * propagates.
    */
   private static VariantOperationResult[] toResults(long[] columnHandles, int numPaths) {

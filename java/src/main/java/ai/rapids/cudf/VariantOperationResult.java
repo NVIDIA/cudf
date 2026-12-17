@@ -5,6 +5,8 @@
 
 package ai.rapids.cudf;
 
+import java.util.Objects;
+
 /**
  * Owning result of a status-aware Variant extraction or cast.
  *
@@ -27,10 +29,22 @@ public final class VariantOperationResult implements AutoCloseable {
   private ColumnVector[] columns;
 
   VariantOperationResult(long[] columnHandles) {
-    if (columnHandles == null || columnHandles.length != 2) {
-      throw new IllegalArgumentException("a Variant operation result must contain two columns");
+    Objects.requireNonNull(columnHandles, "columnHandles");
+    // Wrap first so that every column is freed even if the count is wrong.
+    ColumnVector[] wrapped = ColumnVector.getColumnVectorsFromPointers(columnHandles);
+    if (wrapped.length != 2) {
+      IllegalArgumentException error =
+          new IllegalArgumentException("a Variant operation result must contain two columns");
+      for (ColumnVector column : wrapped) {
+        try {
+          column.close();
+        } catch (Throwable failure) {
+          error.addSuppressed(failure);
+        }
+      }
+      throw error;
     }
-    columns = ColumnVector.getColumnVectorsFromPointers(columnHandles);
+    columns = wrapped;
   }
 
   /** Take ownership of {@code value} and {@code status}; the caller must not close them. */

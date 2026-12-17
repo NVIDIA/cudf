@@ -28,7 +28,6 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -37,10 +36,10 @@
 
 namespace {
 
-std::unique_ptr<cudf::column> make_status_column(cudf::size_type size,
-                                                 bool initialize_to_success,
-                                                 cuda::stream_ref stream,
-                                                 cuda::mr::device_resource_ref mr)
+[[nodiscard]] std::unique_ptr<cudf::column> make_status_column(cudf::size_type size,
+                                                               bool initialize_to_success,
+                                                               cuda::stream_ref stream,
+                                                               cuda::mr::device_resource_ref mr)
 {
   auto status_column = cudf::make_numeric_column(
     cudf::data_type{cudf::type_id::UINT8}, size, cudf::mask_state::UNALLOCATED, stream, mr);
@@ -52,9 +51,9 @@ std::unique_ptr<cudf::column> make_status_column(cudf::size_type size,
   return status_column;
 }
 
-jlongArray release_variant_result(JNIEnv* env,
-                                  std::unique_ptr<cudf::column> value,
-                                  std::unique_ptr<cudf::column> status)
+[[nodiscard]] jlongArray release_variant_result(JNIEnv* env,
+                                                std::unique_ptr<cudf::column> value,
+                                                std::unique_ptr<cudf::column> status)
 {
   cudf::jni::native_jlongArray result(env, 2);
   // Complete all fallible JNI allocation/acquisition before transferring either column.
@@ -67,7 +66,7 @@ jlongArray release_variant_result(JNIEnv* env,
 // Copies each path into native memory and releases its local reference before reading the
 // next, so a call holds as many JNI local references as a single-path call, whatever the number
 // of paths.
-std::vector<std::string> copy_paths(JNIEnv* env, jobjectArray j_paths)
+[[nodiscard]] std::vector<std::string> copy_paths(JNIEnv* env, jobjectArray j_paths)
 {
   auto const num_paths = env->GetArrayLength(j_paths);
   std::vector<std::string> paths;
@@ -85,29 +84,54 @@ std::vector<std::string> copy_paths(JNIEnv* env, jobjectArray j_paths)
   return paths;
 }
 
-// One independently owned status column per path, so that each result can be closed on its own.
-std::vector<std::unique_ptr<cudf::column>> make_status_columns(std::size_t num_paths,
-                                                               cudf::size_type size,
-                                                               cuda::stream_ref stream,
-                                                               cuda::mr::device_resource_ref mr)
+// The status columns of a batch call and the views libcudf writes them through. Each path has its
+// own column, so that each result can be closed on its own. The views alias the columns, so the
+// two are built and kept together.
+struct batch_statuses {
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  std::vector<cudf::mutable_column_view> views;
+};
+
+// Empty when `with_status` is false, so that libcudf writes no statuses.
+[[nodiscard]] batch_statuses make_batch_statuses(bool with_status,
+                                                 std::size_t num_paths,
+                                                 cudf::size_type size,
+                                                 cuda::stream_ref stream,
+                                                 cuda::mr::device_resource_ref mr)
 {
-  std::vector<std::unique_ptr<cudf::column>> statuses;
-  statuses.reserve(num_paths);
+  batch_statuses statuses;
+  if (!with_status) { return statuses; }
+  statuses.columns.reserve(num_paths);
+  statuses.views.reserve(num_paths);
   for (std::size_t i = 0; i < num_paths; ++i) {
-    statuses.push_back(make_status_column(size, false, stream, mr));
+    statuses.columns.push_back(make_status_column(size, false, stream, mr));
+    statuses.views.push_back(statuses.columns.back()->mutable_view());
   }
   return statuses;
 }
 
-std::vector<cudf::mutable_column_view> as_mutable_views(
-  std::vector<std::unique_ptr<cudf::column>>& columns)
+// Reads one target type per path. The Java arrays are only read, so on success they are released
+// with JNI_ABORT before any GPU work starts.
+[[nodiscard]] std::vector<cudf::data_type> read_target_types(JNIEnv* env,
+                                                             std::size_t num_paths,
+                                                             jintArray j_type_ids,
+                                                             jintArray j_scales)
 {
-  std::vector<cudf::mutable_column_view> views;
-  views.reserve(columns.size());
-  for (auto& column : columns) {
-    views.push_back(column->mutable_view());
+  cudf::jni::native_jintArray type_ids(env, j_type_ids);
+  cudf::jni::native_jintArray scales(env, j_scales);
+  // Java validates these lengths too; checking here fails before any device allocation.
+  CUDF_EXPECTS(static_cast<std::size_t>(type_ids.size()) == num_paths &&
+                 static_cast<std::size_t>(scales.size()) == num_paths,
+               "type ids and scales must have one element per path",
+               std::invalid_argument);
+  std::vector<cudf::data_type> types;
+  types.reserve(type_ids.size());
+  for (int i = 0; i < type_ids.size(); ++i) {
+    types.push_back(cudf::jni::make_data_type(type_ids[i], scales[i]));
   }
-  return views;
+  type_ids.cancel();
+  scales.cancel();
+  return types;
 }
 
 }  // namespace
@@ -280,15 +304,12 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_VariantUtils_getVariantFieldVal
     auto const& variant_struct = *reinterpret_cast<cudf::column_view const*>(variant_struct_handle);
     auto const path_strings    = copy_paths(env, j_paths);
     std::vector<std::string_view> const paths(path_strings.begin(), path_strings.end());
-    std::vector<std::unique_ptr<cudf::column>> statuses;
-    if (with_status) {
-      statuses = make_status_columns(paths.size(), variant_struct.size(), stream, mr);
-    }
-    auto const status_views = as_mutable_views(statuses);
-    auto values             = cudf::io::parquet::experimental::get_variant_fields(
-      variant_struct, paths, status_views, stream, mr);
+    auto statuses =
+      make_batch_statuses(with_status, paths.size(), variant_struct.size(), stream, mr);
+    auto values = cudf::io::parquet::experimental::get_variant_fields(
+      variant_struct, paths, statuses.views, stream, mr);
     // Returns the value handles in path order, followed by the status handles in path order.
-    return cudf::jni::convert_table_for_return(env, values, std::move(statuses));
+    return cudf::jni::convert_table_for_return(env, values, std::move(statuses.columns));
   }
   JNI_CATCH(env, nullptr);
 }
@@ -314,25 +335,13 @@ Java_ai_rapids_cudf_VariantUtils_extractVariantFields(JNIEnv* env,
     auto const& variant_struct = *reinterpret_cast<cudf::column_view const*>(variant_struct_handle);
     auto const path_strings    = copy_paths(env, j_paths);
     std::vector<std::string_view> const paths(path_strings.begin(), path_strings.end());
-    cudf::jni::native_jintArray type_ids(env, j_type_ids);
-    cudf::jni::native_jintArray scales(env, j_scales);
-    CUDF_EXPECTS(type_ids.size() == scales.size(),
-                 "type ids and scales must have the same length",
-                 std::invalid_argument);
-    std::vector<cudf::data_type> types;
-    types.reserve(type_ids.size());
-    for (int i = 0; i < type_ids.size(); ++i) {
-      types.push_back(cudf::jni::make_data_type(type_ids[i], scales[i]));
-    }
-    std::vector<std::unique_ptr<cudf::column>> statuses;
-    if (with_status) {
-      statuses = make_status_columns(paths.size(), variant_struct.size(), stream, mr);
-    }
-    auto const status_views = as_mutable_views(statuses);
-    auto values             = cudf::io::parquet::experimental::extract_variant_fields(
-      variant_struct, paths, types, status_views, stream, mr);
+    auto const types = read_target_types(env, paths.size(), j_type_ids, j_scales);
+    auto statuses =
+      make_batch_statuses(with_status, paths.size(), variant_struct.size(), stream, mr);
+    auto values = cudf::io::parquet::experimental::extract_variant_fields(
+      variant_struct, paths, types, statuses.views, stream, mr);
     // Returns the value handles in path order, followed by the status handles in path order.
-    return cudf::jni::convert_table_for_return(env, values, std::move(statuses));
+    return cudf::jni::convert_table_for_return(env, values, std::move(statuses.columns));
   }
   JNI_CATCH(env, nullptr);
 }

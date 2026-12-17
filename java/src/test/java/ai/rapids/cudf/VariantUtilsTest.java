@@ -2303,6 +2303,24 @@ public class VariantUtilsTest extends CudfTestBase {
    */
   private static void assertMultiMatchesSingle(
       ColumnView variant, String[] paths, DType[] targetTypes) {
+    int[] all = new int[paths.length];
+    Arrays.setAll(all, i -> i);
+    assertMultiMatchesSingle(variant, paths, targetTypes, all);
+  }
+
+  /**
+   * Parity at the first, middle and last path, for tests that already check every output
+   * explicitly; this avoids two single-path native calls per remaining path.
+   */
+  private static void assertSampledMultiMatchesSingle(
+      ColumnView variant, String[] paths, DType[] targetTypes) {
+    assertMultiMatchesSingle(
+        variant, paths, targetTypes, 0, paths.length / 2, paths.length - 1);
+  }
+
+  /** Compares the batched results at {@code indexes} with the matching single-path calls. */
+  private static void assertMultiMatchesSingle(
+      ColumnView variant, String[] paths, DType[] targetTypes, int... indexes) {
     boolean typed = targetTypes != null;
     try (CloseableArray<ColumnVector> values = CloseableArray.wrap(typed
              ? VariantUtils.extractVariantFields(variant, paths, targetTypes)
@@ -2312,7 +2330,7 @@ public class VariantUtilsTest extends CudfTestBase {
              : VariantUtils.getVariantFieldValuesWithStatus(variant, paths))) {
       assertEquals(paths.length, values.size());
       assertEquals(paths.length, results.size());
-      for (int i = 0; i < paths.length; i++) {
+      for (int i : indexes) {
         String name = "paths[" + i + "] = " + paths[i];
         try (ColumnVector expectedValue = typed
                  ? VariantUtils.extractVariantField(variant, paths[i], targetTypes[i])
@@ -2472,19 +2490,28 @@ public class VariantUtilsTest extends CudfTestBase {
   @Test
   void multiFieldDuplicatePathsAreDistinctColumns() {
     String[] paths = {"$.x", "$.x", "x"};
+    DType[] types = {DType.INT32, DType.INT32, DType.INT32};
     try (ColumnVector variant = makeXyzVariantColumn();
          ColumnVector expectedValues = ColumnVector.fromLists(
              BINARY_TYPE, VariantEncoder.int32(7), VariantEncoder.int32(42), null);
+         ColumnVector expectedTyped = ColumnVector.fromBoxedInts(7, 42, null);
          ColumnVector expectedStatus = statuses(VariantOperationStatus.SUCCESS,
              VariantOperationStatus.SUCCESS, VariantOperationStatus.MISSING_PATH);
          CloseableArray<ColumnVector> values =
              CloseableArray.wrap(VariantUtils.getVariantFieldValues(variant, paths));
          CloseableArray<VariantOperationResult> results =
-             CloseableArray.wrap(VariantUtils.getVariantFieldValuesWithStatus(variant, paths))) {
+             CloseableArray.wrap(VariantUtils.getVariantFieldValuesWithStatus(variant, paths));
+         CloseableArray<ColumnVector> typed =
+             CloseableArray.wrap(VariantUtils.extractVariantFields(variant, paths, types));
+         CloseableArray<VariantOperationResult> typedResults = CloseableArray.wrap(
+             VariantUtils.extractVariantFieldsWithStatus(variant, paths, types))) {
       for (int i = 0; i < paths.length; i++) {
         assertColumnsAreEqual(expectedValues, values.get(i));
         assertColumnsAreEqual(expectedValues, results.get(i).getValue());
         assertStatusColumnsAreEqual(expectedStatus, results.get(i).getStatus());
+        assertColumnsAreEqual(expectedTyped, typed.get(i));
+        assertColumnsAreEqual(expectedTyped, typedResults.get(i).getValue());
+        assertStatusColumnsAreEqual(expectedStatus, typedResults.get(i).getStatus());
         for (int j = 0; j < i; j++) {
           assertNotSame(values.get(j), values.get(i));
           assertNotSame(results.get(j).getValue(), results.get(i).getValue());
@@ -2493,6 +2520,15 @@ public class VariantUtilsTest extends CudfTestBase {
           assertDistinctListBuffers(results.get(j).getValue(), results.get(i).getValue());
           assertNotEquals(results.get(j).getStatus().getData().getAddress(),
               results.get(i).getStatus().getData().getAddress());
+          assertNotSame(typed.get(j), typed.get(i));
+          assertNotSame(typedResults.get(j).getValue(), typedResults.get(i).getValue());
+          assertNotSame(typedResults.get(j).getStatus(), typedResults.get(i).getStatus());
+          assertNotEquals(typed.get(j).getData().getAddress(),
+              typed.get(i).getData().getAddress());
+          assertNotEquals(typedResults.get(j).getValue().getData().getAddress(),
+              typedResults.get(i).getValue().getData().getAddress());
+          assertNotEquals(typedResults.get(j).getStatus().getData().getAddress(),
+              typedResults.get(i).getStatus().getData().getAddress());
         }
       }
     }
@@ -2577,7 +2613,8 @@ public class VariantUtilsTest extends CudfTestBase {
           assertColumnsAreEqual(expectedValuesTyped, typed.get(i), paths[i]);
         }
       }
-      assertMultiMatchesSingle(variant, paths, null);
+      // Every output is checked above, so a few positions suffice to check parity.
+      assertSampledMultiMatchesSingle(variant, paths, null);
     }
   }
 
@@ -2618,8 +2655,8 @@ public class VariantUtilsTest extends CudfTestBase {
           assertStatusColumnsAreEqual(success, fusedStatus.get(i).getStatus());
         }
       }
-      assertMultiMatchesSingle(variant, paths, null);
-      assertMultiMatchesSingle(variant, paths, types);
+      assertSampledMultiMatchesSingle(variant, paths, null);
+      assertSampledMultiMatchesSingle(variant, paths, types);
     }
   }
 
@@ -2675,8 +2712,8 @@ public class VariantUtilsTest extends CudfTestBase {
         assertColumnsAreEqual(expectedFused.get(i), fused.get(i).getValue(), paths[i]);
         assertStatusColumnsAreEqual(expectedFusedStatus.get(i), fused.get(i).getStatus());
       }
-      assertMultiMatchesSingle(views.get(1), paths, null);
-      assertMultiMatchesSingle(views.get(1), paths, types);
+      assertSampledMultiMatchesSingle(views.get(1), paths, null);
+      assertSampledMultiMatchesSingle(views.get(1), paths, types);
     }
   }
 
@@ -2770,12 +2807,14 @@ public class VariantUtilsTest extends CudfTestBase {
   void multiFieldTypedPerElementTypesAndScales() {
     VariantEncoder encoder = new VariantEncoder("x", "y", "d", "t", "w");
     // Paths are read at several target types; integers decode from any encoded width.
-    String[] paths = {"$.x", "$.x", "$.x", "$.w", "$.w", "$.y", "$.y", "$.d", "$.d", "$.t"};
+    String[] paths =
+        {"$.x", "$.x", "$.x", "$.w", "$.w", "$.w", "$.y", "$.y", "$.d", "$.d", "$.t"};
     DType[] types = {
         DType.INT32,
         DType.INT64,
         DType.INT8,
         DType.INT8,
+        DType.INT16,
         DType.INT64,
         DType.STRING,
         DType.INT32,
@@ -2810,7 +2849,8 @@ public class VariantUtilsTest extends CudfTestBase {
              ColumnVector.fromBoxedBytes((byte) 7, (byte) -3, null, null),
              // INT16 300 does not fit INT8.
              ColumnVector.fromBoxedBytes(null, (byte) -5, null, null),
-             // INT8 -5 is sign-extended.
+             // INT8 -5 is sign-extended to INT16 and INT64.
+             ColumnVector.fromBoxedShorts((short) 300, (short) -5, null, null),
              ColumnVector.fromBoxedLongs(300L, -5L, null, null),
              ColumnVector.fromStrings("hi", "yo", null, null),
              // A string is not an integer.
@@ -2830,8 +2870,8 @@ public class VariantUtilsTest extends CudfTestBase {
              VariantOperationStatus.TYPE_MISMATCH, VariantOperationStatus.MISSING_PATH,
              VariantOperationStatus.ROW_NULL)) {
       ColumnVector[] expectedStatuses = {
-          decoded, decoded, decoded, overflow, decoded, decoded, mismatch, decoded, decoded,
-          decoded};
+          decoded, decoded, decoded, overflow, decoded, decoded, decoded, mismatch, decoded,
+          decoded, decoded};
       for (int i = 0; i < paths.length; i++) {
         String name = "paths[" + i + "] as " + types[i];
         assertEquals(types[i], values.get(i).getType(), name);
@@ -2840,7 +2880,64 @@ public class VariantUtilsTest extends CudfTestBase {
         assertColumnsAreEqual(expectedValues.get(i), results.get(i).getValue(), name);
         assertStatusColumnsAreEqual(expectedStatuses[i], results.get(i).getStatus());
       }
-      assertMultiMatchesSingle(variant, paths, types);
+      assertSampledMultiMatchesSingle(variant, paths, types);
+    }
+  }
+
+  @Test
+  void multiFieldTypedFloatBoolDecimal128AndNanoseconds() {
+    VariantEncoder encoder = new VariantEncoder("f", "g", "b", "m", "n");
+    String[] paths = {"$.f", "$.g", "$.b", "$.m", "$.n"};
+    DType[] types = {
+        DType.FLOAT32,
+        DType.FLOAT64,
+        DType.BOOL8,
+        DType.create(DType.DTypeEnum.DECIMAL128, -2),
+        DType.TIMESTAMP_NANOSECONDS};
+    try (ColumnVector variant = ColumnVector.fromStructs(
+             VARIANT_TYPE,
+             // m = 12345678901234567890.1234
+             variant(encoder.metadata(), encoder.object(fields(
+                 field("f", VariantEncoder.float32(1.5f)),
+                 field("g", VariantEncoder.float64(-2.25)),
+                 field("b", VariantEncoder.bool(true)),
+                 field("m", VariantEncoder.decimal16(
+                     new BigInteger("123456789012345678901234"), 4)),
+                 field("n", VariantEncoder.timestamp(1700000000000000123L, true, false))))),
+             // m = -0.5678
+             variant(encoder.metadata(), encoder.object(fields(
+                 field("f", VariantEncoder.float32(-0.5f)),
+                 field("g", VariantEncoder.float64(3.0e10)),
+                 field("b", VariantEncoder.bool(false)),
+                 field("m", VariantEncoder.decimal16(BigInteger.valueOf(-5678), 4)),
+                 field("n", VariantEncoder.timestamp(-1, true, true))))),
+             variant(encoder.metadata(), encoder.object(fields())),
+             null);
+         CloseableArray<ColumnVector> values =
+             CloseableArray.wrap(VariantUtils.extractVariantFields(variant, paths, types));
+         CloseableArray<VariantOperationResult> results = CloseableArray.wrap(
+             VariantUtils.extractVariantFieldsWithStatus(variant, paths, types));
+         CloseableArray<ColumnVector> expectedValues = CloseableArray.wrap(new ColumnVector[] {
+             ColumnVector.fromBoxedFloats(1.5f, -0.5f, null, null),
+             ColumnVector.fromBoxedDoubles(-2.25, 3.0e10, null, null),
+             ColumnVector.fromBoxedBooleans(true, false, null, null),
+             // Hundredths, truncated toward zero.
+             ColumnVector.decimalFromBigInt(-2, new BigInteger("1234567890123456789012"),
+                 BigInteger.valueOf(-56), null, null),
+             ColumnVector.timestampNanoSecondsFromBoxedLongs(
+                 1700000000000000123L, -1L, null, null)});
+         ColumnVector expectedStatus = statuses(VariantOperationStatus.SUCCESS,
+             VariantOperationStatus.SUCCESS, VariantOperationStatus.MISSING_PATH,
+             VariantOperationStatus.ROW_NULL)) {
+      for (int i = 0; i < paths.length; i++) {
+        String name = "paths[" + i + "] as " + types[i];
+        assertEquals(types[i], values.get(i).getType(), name);
+        assertEquals(types[i], results.get(i).getValue().getType(), name);
+        assertColumnsAreEqual(expectedValues.get(i), values.get(i), name);
+        assertColumnsAreEqual(expectedValues.get(i), results.get(i).getValue(), name);
+        assertStatusColumnsAreEqual(expectedStatus, results.get(i).getStatus());
+      }
+      assertSampledMultiMatchesSingle(variant, paths, types);
     }
   }
 
@@ -2870,6 +2967,7 @@ public class VariantUtilsTest extends CudfTestBase {
     String[] nullPath = {"x", null};
     DType[] nullType = {DType.INT32, null};
     DType[] shortTypes = {DType.INT32};
+    DType[] longTypes = {DType.INT32, DType.STRING, DType.INT32};
     DType[] unsupportedLast = {DType.INT32, DType.UINT32};
     try (ColumnVector variant = makeXyzVariantColumn()) {
       assertThrows(NullPointerException.class,
@@ -2910,10 +3008,15 @@ public class VariantUtilsTest extends CudfTestBase {
           () -> VariantUtils.extractVariantFieldsWithStatus(variant, paths, nullType))
           .getMessage());
 
-      assertThrows(IllegalArgumentException.class,
-          () -> VariantUtils.extractVariantFields(variant, paths, shortTypes));
-      assertThrows(IllegalArgumentException.class,
-          () -> VariantUtils.extractVariantFieldsWithStatus(variant, paths, shortTypes));
+      // Asserting the message makes sure the length check, not a later array access, rejects them.
+      for (DType[] wrongLength : new DType[][] {shortTypes, longTypes}) {
+        assertTrue(assertThrows(IllegalArgumentException.class,
+            () -> VariantUtils.extractVariantFields(variant, paths, wrongLength))
+            .getMessage().contains("does not match paths length"));
+        assertTrue(assertThrows(IllegalArgumentException.class,
+            () -> VariantUtils.extractVariantFieldsWithStatus(variant, paths, wrongLength))
+            .getMessage().contains("does not match paths length"));
+      }
       assertThrows(IllegalArgumentException.class,
           () -> VariantUtils.extractVariantFields(variant, paths, unsupportedLast));
       assertThrows(IllegalArgumentException.class,
@@ -2938,6 +3041,22 @@ public class VariantUtilsTest extends CudfTestBase {
           assertThrows(CudfException.class,
               () -> VariantUtils.extractVariantFieldsWithStatus(variant, paths, types));
         }
+      }
+    }
+  }
+
+  @Test
+  void operationResultFreesColumnsOnWrongCount() {
+    try (ColumnVector a = ColumnVector.fromInts(1, 2, 3)) {
+      long before = Rmm.getTotalBytesAllocated();
+      for (int count : new int[] {1, 3}) {
+        long[] handles = new long[count];
+        for (int i = 0; i < count; i++) {
+          handles[i] = ColumnView.copyColumnViewToCV(a.getNativeView());
+        }
+        assertTrue(Rmm.getTotalBytesAllocated() > before);
+        assertThrows(IllegalArgumentException.class, () -> new VariantOperationResult(handles));
+        assertEquals(before, Rmm.getTotalBytesAllocated(), count + " handles");
       }
     }
   }

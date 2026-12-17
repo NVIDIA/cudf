@@ -744,8 +744,9 @@ def test_read_parquet_page_size_mismatch(
     assert data[6] == 0x15
     assert data[7] < 0x7E
     data[7] += 2
+    source = io.BytesIO(data)
     options = plc.io.parquet.ParquetReaderOptions.builder(
-        plc.io.SourceInfo([io.BytesIO(data)])
+        plc.io.SourceInfo([source])
     ).build()
     with pytest.raises(RuntimeError, match="Error during decompression"):
         plc.io.parquet.read_parquet(options)

@@ -5773,6 +5773,19 @@ def test_read_parquet_case_insensitive_error():
         )
 
 
+@pytest.mark.parametrize("columns", [None, ["a"]])
+def test_read_parquet_case_insensitive_index_name(columns):
+    # pandas writes the index `A` after the column `a`
+    pdf = pd.DataFrame({"a": [1, 2]}, index=pd.Index([3, 4], name="A"))
+    buf = BytesIO()
+    pdf.to_parquet(buf)
+
+    result = cudf.read_parquet(
+        buf, columns=columns, case_sensitive_names=False
+    )
+    assert_eq(result, pdf)
+
+
 def test_read_parquet_case_insensitive_structs():
     struct_data = [
         {"a": 1, "b": {"a_a": 10, "b_b": 20}, "c": 2},

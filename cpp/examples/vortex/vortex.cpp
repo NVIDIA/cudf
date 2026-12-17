@@ -79,26 +79,20 @@ auto parquet_options(fs::path const& path, std::span<char const* const> names = 
   return options;
 }
 
-// Preserve the Parquet column names when writing or checking a Vortex file.
-std::vector<std::string> column_names(cudf::io::table_metadata const& metadata)
-{
-  std::vector<std::string> names;
-  for (auto const& column : metadata.schema_info) {
-    names.push_back(column.name);
-  }
-  return names;
-}
-
 struct named_table {
   std::unique_ptr<cudf::table> data;
   std::vector<std::string> names;
 };
 
-// Keep the Parquet schema names alongside the table for the Vortex writer.
-named_table read_parquet_table(fs::path const& path)
+// Keep the Parquet column names for writing and verification.
+named_table read_parquet_table(cudf::io::parquet_reader_options const& options)
 {
-  auto [data, metadata] = cudf::io::read_parquet(parquet_options(path));
-  return {std::move(data), column_names(metadata)};
+  auto [data, metadata] = cudf::io::read_parquet(options);
+  std::vector<std::string> names;
+  for (auto& column : metadata.schema_info) {
+    names.push_back(std::move(column.name));
+  }
+  return {std::move(data), std::move(names)};
 }
 
 // Copy directly from Vortex's buffers into one owning cuDF table.
@@ -130,12 +124,9 @@ named_table read_vortex_table(vx_session const* session,
 // Check that the Vortex file preserves column names, row order, values and nulls.
 //
 // Compare one batch at a time to avoid a second full table on the GPU.
-void verify(vx_session const* session,
-            fs::path const& path,
-            cudf::table_view reference,
-            std::vector<std::string> const& expected_names,
-            std::span<vx_view const> columns = {})
+void verify(vx_session const* session, fs::path const& path, named_table const& expected)
 {
+  auto const reference   = expected.data->view();
   cudf::size_type offset = 0;
 
   // Match each batch to the next unread rows of the input.
@@ -151,8 +142,8 @@ void verify(vx_session const* session,
     offset = end;
   };
 
-  auto const names = vortex_example::scan(session, path, check_batch, columns);
-  if (names != expected_names) { throw std::runtime_error("Column names differ"); }
+  auto const names = vortex_example::scan(session, path, check_batch);
+  if (names != expected.names) { throw std::runtime_error("Column names differ"); }
   if (offset != reference.num_rows()) { throw std::runtime_error("Missing rows at end of scan"); }
 }
 
@@ -209,15 +200,18 @@ void time_scan(vx_session const* session,
   // Reuse the same Parquet projection for verification and timing.
   auto const options = parquet_options(*parquet, names);
   auto read_parquet  = [&] { return cudf::io::read_parquet(options); };
+  auto read_table    = [&] { return read_vortex_table(session, path, columns); };
 
-  // Release the reference table before timing either reader.
+  // Release the Vortex batches before loading the reference table.
   {
-    auto const [data, metadata] = read_parquet();
-    verify(session, path, data->view(), column_names(metadata), columns);
+    auto const result   = read_table();
+    auto const expected = read_parquet_table(options);
+    if (expected.names != result.names ||
+        !cudf::tables_equal(
+          expected.data->view(), result.data->view(), cudf::null_equality::EQUAL)) {
+      throw std::runtime_error("Parquet and Vortex tables differ");
+    }
   }
-
-  // Include the cost of producing one owning table, as read_parquet does.
-  auto read_table = [&] { return read_vortex_table(session, path, columns); };
 
   auto const parquet_ms = mean_read_ms(read_parquet);
   auto const scan_ms    = mean_read_ms(scan_batches);
@@ -303,7 +297,7 @@ void convert_parquet(fs::path const& input, fs::path const& output)
     throw std::invalid_argument("Output must be a new .vortex file: " + output.string());
   }
   auto const session = setup_writer();
-  auto const table   = read_parquet_table(input);
+  auto const table   = read_parquet_table(parquet_options(input));
 
   staged_file const staged{output.parent_path()};
   auto const write_ms = write_table(session.get(), staged.path, table);
@@ -319,13 +313,13 @@ void round_trip(fs::path const& input)
     throw std::invalid_argument("Expected a .parquet or .vortex input file: " + input.string());
   }
   auto const session = setup_writer();
-  auto const table =
-    is_parquet ? read_parquet_table(input) : read_vortex_table(session.get(), input);
+  auto const table   = is_parquet ? read_parquet_table(parquet_options(input))
+                                  : read_vortex_table(session.get(), input);
 
   staged_file const staged{fs::temp_directory_path()};
   auto const write_ms = write_table(session.get(), staged.path, table);
   auto const start    = clock_type::now();
-  verify(session.get(), staged.path, table.data->view(), table.names);
+  verify(session.get(), staged.path, table);
   auto const check_ms = milliseconds(clock_type::now() - start).count();
   std::cout << std::format("Verified {}. Write: {:.3f} ms; GPU scan + check: {:.3f} ms\n",
                            table_shape(table.data->num_rows(), table.data->num_columns()),

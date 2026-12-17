@@ -500,7 +500,15 @@ class ColumnAccessor(MutableMapping):
             raise ValueError("All columns must be of equal length")
 
         if cudf.get_option("mode.pandas_compatible"):
-            try:
+            if (
+                old_ncols == 0
+                and not self.multiindex
+                and self.label_dtype is not None
+            ):
+                # An empty typed axis can adopt a different dtype for its
+                # first label. Let pandas preserve or promote it as needed.
+                self.label_dtype = self.to_pandas_index.insert(0, name).dtype
+            else:
                 pd_idx1 = pd.Index(
                     [*list(self.names), name], dtype=self.label_dtype
                 )
@@ -513,8 +521,6 @@ class ColumnAccessor(MutableMapping):
                     raise MixedTypeError(
                         "Cannot insert column with mixed types when label_dtype is set"
                     )
-            except Exception as e:
-                raise e
         else:
             self.label_dtype = None
         # TODO: we should move all insert logic here

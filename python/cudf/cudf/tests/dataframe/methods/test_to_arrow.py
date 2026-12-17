@@ -262,3 +262,27 @@ def test_from_arrow_metadata_only_range(source, offset):
     assert (
         exported.schema.pandas_metadata["index_columns"][0]["kind"] == "range"
     )
+
+
+@pytest.mark.parametrize("rows", [0, 2])
+@pytest.mark.parametrize("label", ["a", 7])
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+def test_from_arrow_empty_integer_columns(rows, label, dtype):
+    frame = pd.DataFrame(
+        index=pd.RangeIndex(rows), columns=pd.Index([], dtype=dtype)
+    )
+    table = pa.Table.from_pandas(frame)
+    expected = table.to_pandas()
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.DataFrame.from_arrow(table)
+        exported = result.to_arrow(preserve_index=True)
+        reference = pa.Table.from_pandas(expected, preserve_index=True)
+        assert exported.equals(reference)
+        pd.testing.assert_index_equal(
+            result.columns, expected.columns, exact=True
+        )
+        result[label] = expected[label] = list(range(rows))
+        pd.testing.assert_index_equal(
+            result.columns, expected.columns, exact=True
+        )
+        assert_eq(expected, result)

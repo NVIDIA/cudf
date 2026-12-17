@@ -278,7 +278,13 @@ def _supports_arrow_index_metadata(data, metadata):
     if (
         metadata.get("attributes")
         or len(axes) != 1
-        or axes[0].get("pandas_type") != "unicode"
+        or (
+            axes[0].get("pandas_type") != "unicode"
+            and not (
+                data.num_columns == 0
+                and cudf.api.types.is_integer_dtype(axes[0].get("pandas_type"))
+            )
+        )
         or len(columns) != data.num_columns
         or len(index) > 1
     ):

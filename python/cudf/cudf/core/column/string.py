@@ -453,8 +453,13 @@ class StringColumn(ColumnBase, Scannable):
             dtype.pyarrow_dtype.unit == "s"
             and not cudf.get_option("mode.pandas_compatible")
         )
-        width = 10 if native_seconds else 6
-        day_pattern = rf"[0-9]{{1,{width}}} days"
+        # %D reads up to 11 digits. Only significant digits count
+        # toward the int32 day or nanosecond limit.
+        day_pattern = (
+            r"0?[0-9]{1,10} days"
+            if native_seconds
+            else r"0{0,5}[0-9]{1,6} days"
+        )
         clock = (
             day_pattern
             + r" ([01]?[0-9]|2[0-4]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,9})?"
@@ -462,11 +467,10 @@ class StringColumn(ColumnBase, Scannable):
         # libcudf negates the entire clock, while pandas negates only days.
         negative = "-" + day_pattern + r" 00?:00:00(\.0{1,9})?"
         if not matches(f"({clock}|{negative}|NaT)"):
-            sign = "-?" if PANDAS_GE_31 else ""
-            if not matches(f"({sign}{day_pattern}|NaT)"):
+            if not matches(f"(-?{day_pattern}|NaT)"):
                 return None
             fmt = "%D days"
-        magnitude = self.replace_str("-", "")
+        magnitude = self.strip(plc.strings.side_type.SideType.LEFT, "-0")
         if native_seconds:
             # libcudf parses the unsigned magnitude into a signed int32.
             ten_digit_days = magnitude.slice_strings(10, 15) == " days"

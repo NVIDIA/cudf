@@ -140,6 +140,10 @@ def test_astype_ignore_preserves_copy_warning(valid, copy):
     "value, state",
     [
         ("1 days 1:02:03", _State.FAST),
+        ("0000001 days 00:00:00", _State.FAST),
+        ("00000106751 days 23:47:16", _State.FAST),
+        ("00000106751 days 23:47:17", _State.SLOW),
+        ("000000000001 days 00:00:00", _State.SLOW),
         ("99999 days 23:59:59", _State.FAST),
         ("100000 days 00:00:00", _State.FAST),
         ("106751 days 23:47:16", _State.FAST),
@@ -183,7 +187,7 @@ def test_duration_clock_boundaries(monkeypatch, unit, as_frame, value, state):
     "source_dtype", [object, "string[python]", "string[pyarrow]"]
 )
 @pytest.mark.parametrize(
-    "value", ["1 days", "1 days 1:02:03", "-1 days 23:59:59", "42"]
+    "value", ["1 days", "-1 days", "1 days 1:02:03", "-1 days 23:59:59", "42"]
 )
 @pytest.mark.parametrize("unit", ["s", "ns"])
 def test_arrow_duration_uses_source_dtype(
@@ -199,7 +203,7 @@ def test_arrow_duration_uses_source_dtype(
         source_dtype == "string[pyarrow]"
         or (source_dtype == "string[python]" and unit == "ns")
     ) and (
-        value in {"1 days", "1 days 1:02:03"}
+        value in {"1 days", "-1 days", "1 days 1:02:03"}
         or (PANDAS_GE_31 and value == "42")
     )
     with monkeypatch.context() as strict:
@@ -236,3 +240,11 @@ def test_empty_object_to_arrow_duration(monkeypatch, unit):
     assert result._fsproxy_state is _State.FAST
     with disable_module_accelerator():
         pd.testing.assert_series_equal(result._fsproxy_slow, expected)
+
+
+def test_astype_no_columns(monkeypatch):
+    frame = pd.DataFrame()
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    result = frame.astype("complex128")
+    assert result._fsproxy_state is _State.FAST
+    assert result.shape == (0, 0)

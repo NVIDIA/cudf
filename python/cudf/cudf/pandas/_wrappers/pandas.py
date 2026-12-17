@@ -225,7 +225,7 @@ _CategoricalAccessor = make_intermediate_proxy_type(
 
 
 def _fast_astype(frame, dtype, errors="raise"):
-    if not len(frame):
+    if not len(frame) and frame._num_columns:
         mapping = cudf.api.types.is_dict_like(dtype)
         # Empty columns bypass StringColumn.as_timedelta_column.
         targets = dtype.items() if mapping else ((None, dtype),)

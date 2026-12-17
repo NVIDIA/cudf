@@ -240,6 +240,39 @@ def test_timedelta_multiply_index_names(left, right, name):
     factors = pd.Series(2, index=right.rename(name), dtype="int64")
     expected = durations * factors
     result = cudf.from_pandas(durations) * cudf.from_pandas(factors)
+    with pd.option_context("future.infer_freq_returns_offset", True):
+        assert_eq(expected, result)
     assert result.index.name == expected.index.name
     if isinstance(left, pd.DatetimeIndex):
         assert result.index.freq == expected.index.freq
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 duration arithmetic")
+def test_timedelta_multiply_large_index_step():
+    dates = pd.date_range("1900-01-01", periods=3, freq="120000D", unit="us")
+    durations = pd.Series([1, 2], index=dates[:2], dtype="m8[ns]")
+    factors = pd.Series([3, 4], index=dates[1:])
+    result = cudf.from_pandas(durations) * cudf.from_pandas(factors)
+    expected = durations * factors
+    with pd.option_context("future.infer_freq_returns_offset", True):
+        assert_eq(result, expected)
+    assert result.index.freq == expected.index.freq == dates.freq
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 duration arithmetic")
+@pytest.mark.parametrize("freq", ["W-SUN", "ME", "YE"])
+@pytest.mark.parametrize("hour", [0, 12])
+def test_timedelta_multiply_calendar_index(freq, hour):
+    dates = pd.date_range("2026-01-04", periods=3, freq=freq)
+    middle = pd.date_range(
+        dates[1] + pd.Timedelta(hours=hour), periods=1, freq=freq
+    )
+    durations = pd.Series([1, 2, 3], index=dates, dtype="m8[ns]")
+    factors = pd.Series([2], index=middle)
+    result = cudf.from_pandas(durations).take([0, 2]) * cudf.from_pandas(
+        factors
+    )
+    with pd.option_context("future.infer_freq_returns_offset", True):
+        # pandas changes the frequency on take, while cuDF keeps it.
+        assert_eq(result, durations.take([0, 2]) * factors, check_freq=False)
+    assert result.index.freq == (None if hour else dates.freq)

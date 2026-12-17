@@ -88,6 +88,7 @@ from cudf.utils.dtypes import (
     np_dtypes_to_pandas_dtypes,
 )
 from cudf.utils.performance_tracking import _performance_tracking
+from cudf.utils.temporal import unit_to_nanoseconds_conversion
 from cudf.utils.utils import _warn_no_dask_cudf
 
 if TYPE_CHECKING:
@@ -266,6 +267,44 @@ def _unify_categorical_indexes(lhs_index, rhs_index):
         )
         return lhs_index.astype(common), rhs_index.astype(common)
     return lhs_index, rhs_index
+
+
+def _matches_duration_index_freq(
+    index: cudf.DatetimeIndex, freq: pd.tseries.offsets.BaseOffset
+) -> bool:
+    # A gather can leave stale metadata. Check every adjacent pair on
+    # device, using local wall times for calendar offsets across DST.
+    if index.tz is not None and not isinstance(freq, pd.offsets.Tick):
+        index = index.tz_localize(None)
+    labels = index._column
+    if labels.null_count:
+        return False
+    offset: np.timedelta64 | cudf.DateOffset
+    if isinstance(freq, (pd.offsets.Day, pd.offsets.Tick)):
+        # A valid step in the index unit can overflow int64 nanoseconds.
+        unit = cast("Literal['s', 'ms', 'us', 'ns']", index.unit)
+        step, remainder = divmod(
+            freq.nanos, unit_to_nanoseconds_conversion[unit]
+        )
+        if remainder or step > np.iinfo(np.int64).max:
+            return False
+        offset = np.timedelta64(step, unit)
+    elif isinstance(freq, pd.offsets.Week):
+        offset = cudf.DateOffset(weeks=freq.n)
+    elif isinstance(freq, (pd.offsets.MonthEnd, pd.offsets.YearEnd)):
+        # Shifting month ends to the first of the next month avoids
+        # clipping the day when moving between months of different lengths.
+        labels = labels + np.timedelta64(86400, "s")
+        months = 12 if isinstance(freq, pd.offsets.YearEnd) else 1
+        offset = cudf.DateOffset(months=freq.n * months)
+    elif type(freq) is pd.DateOffset:
+        offset = cudf.DateOffset(
+            **{k: v * freq.n for k, v in freq.kwds.items()}
+        )
+    else:
+        return False
+    expected = labels.slice(0, len(labels) - 1) + offset
+    return expected.equals(labels.slice(1, len(labels)))
 
 
 class _FrameIndexer:
@@ -5215,33 +5254,10 @@ class IndexedFrame(Frame):
             freq = index.freq if index.freq.n > 0 else -index.freq
             if index.freq != getattr(right, "freq", None):
                 freq = None
-            elif (
-                isinstance(freq, (pd.offsets.Day, pd.offsets.Tick))
-                and len(index) > 1
+            elif len(index) > 1 and not _matches_duration_index_freq(
+                index, freq
             ):
-                # A gather can leave stale metadata even on overlapping ranges.
-                # Check all steps on-device, using local days across DST.
-                dates = index
-                if isinstance(freq, pd.offsets.Day) and index.tz is not None:
-                    dates = index.tz_localize(None)
-                labels = dates._column
-                steps = labels.slice(1, len(index)) - labels.slice(
-                    0, len(index) - 1
-                )
-                if (
-                    steps.null_count
-                    or (steps != np.timedelta64(freq.nanos, "ns")).any()
-                ):
-                    freq = None
-            elif len(index) > 1:
-                try:
-                    if (
-                        not index.is_unique
-                        or index[0] + (len(index) - 1) * freq != index[-1]
-                    ):
-                        freq = None
-                except (OverflowError, pd.errors.OutOfBoundsDatetime):
-                    freq = None
+                freq = None
             index._freq = freq
 
         def unpack(frame, partner, columns, unmatched):

@@ -89,3 +89,30 @@ def test_datetime_csv_column_and_index_format(as_index, zone, monkeypatch):
     actual = xpd.DataFrame(frame)
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     assert actual.to_csv(na_rep="missing") == expected
+
+
+@pytest.mark.parametrize("buffer_type", [io.StringIO, io.BytesIO])
+def test_datetime_csv_stream_written_once(buffer_type, monkeypatch):
+    from cudf.core.column.datetime import DatetimeColumn
+
+    monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+    with disable_module_accelerator():
+        source = pd.DataFrame({"when": pd.date_range("2024-01-01", periods=2)})
+        expected = buffer_type()
+        source.to_csv(expected, index=False, chunksize=1)
+
+    # A fallback after the first chunk would append an extra CSV header.
+    render = DatetimeColumn.as_string_column
+    calls = 0
+
+    def fail_second_chunk(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise MemoryError("second chunk")
+        return render(self, *args, **kwargs)
+
+    monkeypatch.setattr(DatetimeColumn, "as_string_column", fail_second_chunk)
+    actual = buffer_type()
+    xpd.DataFrame(source).to_csv(actual, index=False, chunksize=1)
+    assert actual.getvalue() == expected.getvalue()

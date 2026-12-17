@@ -1383,6 +1383,10 @@ Notes
 - By default, timestamps include the clock time and a trailing ``Z``.
   With ``mode.pandas_compatible=True``, timezone-naive timestamps can be
   written as dates when every timestamp in the chunk falls at midnight.
+  Timezone-aware timestamps in this mode include numeric UTC offsets.
+  The cuDF CSV reader does not apply these offsets when decoding a
+  timestamp column. To recover the instants, read the values as strings
+  and use pandas ``to_datetime(values, format="mixed", utc=True)``.
 - An Arrow timestamp whose local time would overflow after applying
   its timezone offset raises ``pandas.errors.OutOfBoundsDatetime``.
   pandas 3.0 may wrap the timestamp instead.

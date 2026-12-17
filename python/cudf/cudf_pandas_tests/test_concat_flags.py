@@ -4,7 +4,7 @@
 from collections import deque
 
 import pandas as xpd
-import pandas._testing as tm
+import pandas.testing as tm
 import pytest
 
 from cudf.core._compat import PANDAS_GE_31

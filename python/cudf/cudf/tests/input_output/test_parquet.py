@@ -2139,6 +2139,69 @@ def test_parquet_writer_gpu_chunked_context(tmp_path, simple_pdf, simple_gdf):
     assert_eq(got, expect)
 
 
+@pytest.mark.parametrize("index", [None, True, False])
+@pytest.mark.parametrize("named", [True, False])
+def test_parquet_writer_chunked_range_index(index, named):
+    table = cudf.DataFrame({"x": [1, 2, 3]})
+    if named:
+        table["k"] = [100, 102, 104]
+        table = table.set_index("k")
+    buffer = BytesIO()
+    with ParquetWriter(buffer, index=index) as writer:
+        writer.write_table(table)
+        writer.write_table(table)
+    ignore_index = index is False or (index is None and not named)
+    expected = cudf.concat([table, table], ignore_index=ignore_index)
+    assert_eq(expected, cudf.read_parquet(buffer))
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("name, index", [("k", True), (None, None)])
+def test_parquet_writer_signed_key_dtype(reverse, name, index):
+    chunks = [
+        pd.DataFrame({"k": np.array(keys, dtype="int32"), "x": [0, 1, 2]})
+        for keys in ([100, 102, 104], [201, 202, 204])
+    ]
+    if reverse:
+        chunks.reverse()
+    buffer = BytesIO()
+    with ParquetWriter(buffer, index=index) as writer:
+        for chunk in chunks:
+            table = cudf.from_pandas(chunk).set_index("k")
+            table.index.name = name
+            writer.write_table(table)
+    expected = pd.concat(chunks).set_index("k").rename_axis(name)
+    assert_eq(expected, cudf.read_parquet(buffer))
+
+
+@pytest.mark.parametrize("keys", [[100, 102, 104], [201, 202, 204]])
+@pytest.mark.parametrize("chunked", [True, False])
+@pytest.mark.parametrize("name", [None, "__index_level_0__"])
+def test_parquet_generated_index_field_collision(keys, chunked, name):
+    data = {
+        "__index_level_0__": [
+            decimal.Decimal(v) for v in ("1.25", "4.67", "-2.03")
+        ],
+        "__index_level_1__": [4, 5, 6],
+    }
+    keys = np.array(keys, dtype="int32")
+    frame = cudf.DataFrame({"k": keys, **data}).set_index("k")
+    frame.index.name = name
+    buffer = BytesIO()
+    if chunked:
+        with ParquetWriter(buffer) as writer:
+            writer.write_table(frame)
+    else:
+        frame.to_parquet(buffer)
+    schema = pq.read_schema(buffer)
+    assert schema.pandas_metadata["index_columns"] == ["__index_level_2__"]
+    expected = pd.DataFrame(data, index=pd.Index(keys, name=name))
+    result = cudf.read_parquet(buffer)
+    assert result["__index_level_0__"].dtype.precision == 3
+    assert_eq(expected, result)
+    assert_eq(expected, pd.read_parquet(buffer, engine="pyarrow"))
+
+
 def test_parquet_write_bytes_io(simple_gdf):
     output = BytesIO()
     simple_gdf.to_parquet(output)

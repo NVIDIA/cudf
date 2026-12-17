@@ -319,6 +319,14 @@ def test_parquet_append_padded_index_collision(tmp_path, range_first, name):
     assert_eq(cudf.read_parquet(tmp_path).sort_index().index, expected.index)
 
 
+def _hive_partition_dir(key, value):
+    import pyarrow.dataset as ds
+
+    # Arrow builds differ in whether Hive field names are URI-escaped.
+    hive = ds.HivePartitioning(pa.schema([(key, pa.int64())]))
+    return hive.format(ds.field(key) == value)[0]
+
+
 @pytest.mark.parametrize("range_first", [True, False])
 @pytest.mark.parametrize("padded", [True, False])
 @pytest.mark.parametrize("field", ["__index_level_1__", "index"])
@@ -351,13 +359,15 @@ def test_append_partition_by_displaced_index(
             table[str(label)].to_pylist()
         )
     assert {k: sorted(v) for k, v in values.items()} == {
-        f"{key}=5": [10, 12],
-        f"{key}=7": [11, 13],
-        f"{key}=8": [14],
+        _hive_partition_dir(key, 5): [10, 12],
+        _hive_partition_dir(key, 7): [11, 13],
+        _hive_partition_dir(key, 8): [14],
     }
 
 
 def test_parquet_partition_by_padded_range_field(tmp_path):
+    import pyarrow.dataset as ds
+
     frame = pd.DataFrame(
         {("__index_level_0__", ""): [10, 11]},
         index=pd.RangeIndex(5, 9, 2, name="row"),
@@ -366,7 +376,11 @@ def test_parquet_partition_by_padded_range_field(tmp_path):
     cudf.from_pandas(frame).to_parquet(
         tmp_path, engine="pyarrow", partition_cols=[key]
     )
-    assert {p.name for p in tmp_path.iterdir()} == {f"{key}=5", f"{key}=7"}
+    assert {p.name for p in tmp_path.iterdir()} == {
+        _hive_partition_dir(key, value) for value in (5, 7)
+    }
+    dataset = ds.dataset(tmp_path, format="parquet", partitioning="hive")
+    assert sorted(dataset.to_table()[key].to_pylist()) == [5, 7]
 
 
 @pytest.mark.parametrize("name", ["row", None])

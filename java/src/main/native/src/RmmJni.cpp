@@ -6,6 +6,7 @@
 #include "cudf_jni_apis.hpp"
 #include "jni_cccl_any_resource.hpp"
 
+#include <cudf/detail/utilities/cuda.hpp>
 #include <cudf/logger.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -852,14 +853,25 @@ class pinned_fallback_host_memory_resource {
 
   void* allocate_sync(std::size_t bytes, std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT)
   {
-    return allocate(cuda::stream_ref{cudaStream_t{cudaStreamDefault}}, bytes, alignment);
+    if (bytes <= pool.pool_size()) {
+      try {
+        return pool.allocate_sync(bytes, alignment);
+      } catch (std::bad_alloc const&) {
+        // If the pool is exhausted, fall back to the upstream memory resource
+      }
+    }
+    return prior_cudf_pinned_mr().allocate_sync(bytes, alignment);
   }
 
   void deallocate_sync(void* ptr,
                        std::size_t bytes,
                        std::size_t alignment = rmm::CUDA_ALLOCATION_ALIGNMENT) noexcept
   {
-    deallocate(cuda::stream_ref{cudaStream_t{cudaStreamDefault}}, ptr, bytes, alignment);
+    if (bytes <= pool.pool_size() && ptr >= pool_begin && ptr < pool_end) {
+      pool.deallocate_sync(ptr, bytes, alignment);
+    } else {
+      prior_cudf_pinned_mr().deallocate_sync(ptr, bytes, alignment);
+    }
   }
 
   bool operator==(pinned_fallback_host_memory_resource const& other) const noexcept
@@ -900,6 +912,30 @@ static_assert(cuda::mr::resource_with<pinned_fallback_host_memory_resource,
 
 // we set this to our fallback resource if we have set it.
 std::unique_ptr<pinned_fallback_host_memory_resource> pinned_fallback_mr;
+
+// Test-only raw allocations have no Java buffer cleaner. Reserve the installed
+// resource from before allocation until rollback or the matching free.
+std::mutex fallback_mutex;
+jlong fallback_owner             = 0;
+std::size_t fallback_allocations = 0;
+
+auto reserve_fallback_allocation(JNIEnv* env)
+{
+  std::scoped_lock lock{fallback_mutex};
+  if (!pinned_fallback_mr) {
+    cudf::jni::throw_java_exception(
+      env, "java/lang/IllegalStateException", "No shared pinned memory pool is installed");
+  }
+  auto const resource = cudf::get_pinned_memory_resource();
+  ++fallback_allocations;
+  return resource;
+}
+
+void release_fallback_allocation()
+{
+  std::scoped_lock lock{fallback_mutex};
+  --fallback_allocations;
+}
 
 }  // anonymous namespace
 
@@ -1397,8 +1433,15 @@ JNIEXPORT void JNICALL Java_ai_rapids_cudf_Rmm_setCudfPinnedPoolMemoryResource(J
     auto pool = reinterpret_cast<rmm::mr::pool_memory_resource*>(pool_ptr);
     // create a pinned fallback pool that will allocate pinned memory
     // if the regular pinned pool is exhausted
-    pinned_fallback_mr.reset(new pinned_fallback_host_memory_resource(*pool));
-    prior_cudf_pinned_mr() = cudf::set_pinned_memory_resource(*pinned_fallback_mr);
+    auto fallback = std::make_unique<pinned_fallback_host_memory_resource>(*pool);
+    std::scoped_lock lock{fallback_mutex};
+    if (pinned_fallback_mr) {
+      JNI_THROW_NEW(
+        env, "java/lang/IllegalStateException", "Shared pinned pool already installed", );
+    }
+    prior_cudf_pinned_mr() = cudf::set_pinned_memory_resource(*fallback);
+    pinned_fallback_mr     = std::move(fallback);
+    fallback_owner         = pool_ptr;
   }
   JNI_CATCH(env, );
 }
@@ -1410,10 +1453,22 @@ JNIEXPORT void JNICALL Java_ai_rapids_cudf_Rmm_releasePinnedPoolMemoryResource(J
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    // set the cuio host memory resource to what it was before, or the same
-    // if we didn't overwrite it with setCudfPinnedPoolMemoryResource
-    cudf::set_pinned_memory_resource(prior_cudf_pinned_mr());
-    pinned_fallback_mr.reset();
+    std::unique_ptr<pinned_fallback_host_memory_resource> fallback;
+    {
+      std::scoped_lock lock{fallback_mutex};
+      // Releasing a private pool or a failed installation must not unset another pool.
+      if (pinned_fallback_mr && pool_ptr == fallback_owner) {
+        if (fallback_allocations != 0) {
+          JNI_THROW_NEW(env,
+                        "java/lang/IllegalStateException",
+                        "Pinned memory pool still has outstanding fallback allocations", );
+        }
+        cudf::set_pinned_memory_resource(prior_cudf_pinned_mr());
+        fallback       = std::move(pinned_fallback_mr);
+        fallback_owner = 0;
+      }
+    }
+    fallback.reset();
     cudf::jni::safe_delete<rmm::mr::pool_memory_resource>(pool_ptr);
   }
   JNI_CATCH(env, );
@@ -1427,15 +1482,31 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Rmm_allocFromPinnedPool(JNIEnv* env,
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    auto pool = reinterpret_cast<rmm::mr::pool_memory_resource*>(pool_ptr);
-    void* ret = pool->allocate(cudf::get_default_stream(), size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    auto pool         = reinterpret_cast<rmm::mr::pool_memory_resource*>(pool_ptr);
+    auto const stream = cudf::get_default_stream();
+    void* ret         = nullptr;
+    try {
+      ret = pool->allocate(stream, size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    } catch (std::bad_alloc const&) {
+      // The return value of -1 indicates that the allocation failed.
+      // This is different from the return value of 0, which indicates that the allocation succeeded
+      // but the returned pointer is null (such cases can be due to allocating 0 bytes).
+      return -1;
+    }
+    if (ret != nullptr) {
+      // The caller writes to the returned host pointer from the CPU, so any
+      // stream-ordered work that may still be using this allocation must
+      // complete before the pointer is handed out.
+      try {
+        cudf::detail::sync_stream(stream);
+      } catch (...) {
+        pool->deallocate(stream, ret, size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+        throw;
+      }
+    }
     return reinterpret_cast<jlong>(ret);
   }
-  JNI_CATCH_BEGIN(env, 0)
-  catch (...) { return -1; }  // Catch and suppress all exceptions.
-  // The return value of -1 indicates that the allocation failed.
-  // This is different from the return value of 0, which indicates that the allocation succeeded
-  // but the returned pointer is null (such cases can be due to allocating 0 bytes).
+  JNI_CATCH(env, -1);
 }
 
 JNIEXPORT void JNICALL Java_ai_rapids_cudf_Rmm_freeFromPinnedPool(
@@ -1459,8 +1530,18 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Rmm_allocFromFallbackPinnedPool(JNIE
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    void* ret = cudf::get_pinned_memory_resource().allocate(
-      cudf::get_default_stream(), size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    auto const stream = cudf::get_default_stream();
+    auto mr           = reserve_fallback_allocation(env);
+    void* ret         = nullptr;
+    try {
+      ret = mr.allocate(stream, size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+      if (ret != nullptr) { cudf::detail::sync_stream(stream); }
+    } catch (...) {
+      if (ret != nullptr) { mr.deallocate(stream, ret, size, rmm::CUDA_ALLOCATION_ALIGNMENT); }
+      release_fallback_allocation();
+      throw;
+    }
+    if (ret == nullptr) { release_fallback_allocation(); }
     return reinterpret_cast<jlong>(ret);
   }
   JNI_CATCH(env, 0);
@@ -1474,10 +1555,12 @@ JNIEXPORT void JNICALL Java_ai_rapids_cudf_Rmm_freeFromFallbackPinnedPool(JNIEnv
 {
   JNI_TRY
   {
+    if (ptr == 0) { return; }
     cudf::jni::auto_set_device(env);
     void* cptr = reinterpret_cast<void*>(ptr);
     cudf::get_pinned_memory_resource().deallocate(
       cudf::get_default_stream(), cptr, size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+    release_fallback_allocation();
   }
   JNI_CATCH(env, );
 }

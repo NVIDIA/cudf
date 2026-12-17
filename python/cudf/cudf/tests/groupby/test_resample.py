@@ -399,6 +399,29 @@ def test_resample_zoned_day_empty_bin_min_count(method, min_count):
     assert_eq(actual.reset_index(drop=True), expected.reset_index(drop=True))
 
 
+@pytest.mark.parametrize("frame", [False, True])
+@pytest.mark.parametrize("min_count", [0, 1, 2])
+@pytest.mark.parametrize("tz", [None, "US/Eastern"])
+def test_resample_string_sum_empty_bins(frame, min_count, tz):
+    index = pd.DatetimeIndex(
+        ["2024-11-02", "2024-11-04", "2024-11-04", "2024-11-05"],
+        name="when",
+        tz=tz,
+    )
+    source = pd.Series(["a", "b", "c", None], index=index, dtype="string")
+    if frame:
+        source = source.to_frame(name="text")
+
+    expected = source.resample("D").agg("sum", min_count=min_count)
+    actual = (
+        cudf.from_pandas(source).resample("D").agg("sum", min_count=min_count)
+    )
+    assert actual.index.freq == expected.index.freq
+    assert actual.index.name == expected.index.name
+    assert actual.index.to_arrow().equals(pa.Array.from_pandas(expected.index))
+    assert_eq(actual.reset_index(drop=True), expected.reset_index(drop=True))
+
+
 @pytest.mark.parametrize("method", ["sum", "prod"])
 @pytest.mark.parametrize("numeric", [True, False])
 def test_resample_numeric_only_min_count(method, numeric):

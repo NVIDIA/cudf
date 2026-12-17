@@ -67,15 +67,32 @@ class _Resampler(GroupBy):
         )
         return self._restore_freq(result)
 
+    def _string_sum(self, *, skipna: bool, min_count: int):
+        # String concatenation bypasses GroupBy.agg and its bin completion.
+        result = super()._string_sum(skipna=skipna, min_count=min_count)
+        if len(result) == len(self.grouping.bin_labels):
+            return self._restore_freq(result.sort_index())
+        result = self._align_to_bins(result)
+        if skipna and min_count <= 0:
+            # Even an all-null observed group already reduced to "".
+            result = result.fillna("")
+        return self._restore_freq(result)
+
+    def _align_to_bins(self, result: DataFrameOrSeries) -> DataFrameOrSeries:
+        return result._align_to_index(
+            self.grouping.bin_labels,
+            how="right",
+            sort=False,
+            allow_non_unique=True,
+        )
+
     def _complete_bins(self, result, kinds):
         if kinds is None:
             return result.sort_index()
 
         labels = self.grouping.bin_labels
         observed = result.index
-        result = result._align_to_index(
-            labels, how="right", sort=False, allow_non_unique=True
-        )
+        result = self._align_to_bins(result)
         # Use resolved aggregation kinds for callables and mixed results.
         # Only fill inserted bins. An observed sum may legitimately be NaN.
         keep = None
@@ -94,14 +111,7 @@ class _Resampler(GroupBy):
         return result
 
     def asfreq(self):
-        return self._restore_freq(
-            self.obj._align_to_index(
-                self.grouping.bin_labels,
-                how="right",
-                sort=False,
-                allow_non_unique=True,
-            )
-        )
+        return self._restore_freq(self._align_to_bins(self.obj))
 
     def size(self):
         # GroupBy.size bypasses _Resampler.agg and so doesn't pick up the
@@ -110,16 +120,7 @@ class _Resampler(GroupBy):
         # the freq.
         result = super().size()
         if len(self.grouping.bin_labels) != len(result):
-            result = (
-                result._align_to_index(
-                    self.grouping.bin_labels,
-                    how="right",
-                    sort=False,
-                    allow_non_unique=True,
-                )
-                .fillna(0)
-                .astype(result.dtype)
-            )
+            result = self._align_to_bins(result).fillna(0).astype(result.dtype)
         return self._restore_freq(result.sort_index())
 
     def _scan_fill(
@@ -140,14 +141,7 @@ class _Resampler(GroupBy):
 
         # filter the result to only include the values corresponding
         # to the bin labels:
-        return self._restore_freq(
-            filled._align_to_index(
-                self.grouping.bin_labels,
-                how="right",
-                sort=False,
-                allow_non_unique=True,
-            )
-        )
+        return self._restore_freq(self._align_to_bins(filled))
 
     def serialize(self):
         header, frames = super().serialize()

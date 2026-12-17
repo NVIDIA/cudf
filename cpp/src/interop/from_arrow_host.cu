@@ -438,7 +438,8 @@ std::tuple<std::unique_ptr<column>, int64_t, int64_t> copy_offsets_column(
 /**
  * @brief Purge non-empty nulls from a copied top-level column
  *
- * Arrow lets null lists and strings span child values, libcudf requires them to be empty.
+ * Arrow lets null lists and strings span child values. libcudf requires them to be empty,
+ * so this function provides a mechanism to produce libcudf-compatible columns.
  * Purging the top-level column also purges its descendants. Columns with `EMPTY` descendants
  * keep their non-empty nulls until gather supports `EMPTY` columns, see
  * https://github.com/NVIDIA/cudf/issues/12477.
@@ -454,10 +455,23 @@ std::unique_ptr<column> sanitize_nulls(std::unique_ptr<column>&& col,
              c.child_begin(), c.child_end(), [&](auto const& child) { return self(self, child); });
   };
 
+  // Gather drops all-valid masks of list children, so restore the nullability of the input
+  auto const restore_masks = [&](auto const& self, column_view const& in, column& out) -> void {
+    if (in.nullable() and not out.nullable()) {
+      out.set_null_mask(
+        cudf::detail::create_null_mask(out.size(), mask_state::ALL_VALID, stream, mr), 0);
+    }
+    for (size_type i = 0; i < out.num_children(); ++i) {
+      self(self, in.child(i), out.child(i));
+    }
+  };
+
   // Purge only dirty columns that gather can handle
   if (cudf::detail::has_nonempty_nulls(col->view(), stream, mr.as_temporary()) &&
       not has_empty_type(has_empty_type, col->view())) {
-    return cudf::detail::purge_nonempty_nulls(col->view(), stream, mr);
+    auto result = cudf::detail::purge_nonempty_nulls(col->view(), stream, mr);
+    restore_masks(restore_masks, col->view(), *result);
+    return result;
   }
   return std::move(col);
 }

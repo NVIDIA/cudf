@@ -1527,8 +1527,6 @@ def _translate_function(
             literal = text[previous_offset:].decode("utf-8")
             if literal:
                 segments.append(expr.Literal(string_dtype, literal))
-            if not segments:
-                segments.append(expr.Literal(string_dtype, ""))
             formatted_expr = expr.StringFunction(
                 dtype,
                 expr.StringFunction.Name.ConcatHorizontal,

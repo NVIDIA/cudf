@@ -265,6 +265,10 @@ returns. Constructed from one resource, it uses that resource for output and the
 resource, captured at construction, for temporaries. Constructed from two, it uses both and ignores
 global resource state. See [Memory Allocation](#memory-allocation) for how libcudf APIs route each.
 
+Keep each referenced resource alive until the last use of its ref. An object that owns an
+allocation must retain an owning copy of the resource for deallocation. For example,
+`cuda::device_buffer<T>` stores a `cuda::mr::any_device_resource` constructed from the ref.
+
 ### Current Device Memory Resource
 
 libcudf provides functions to access and set the current memory resource for each device in

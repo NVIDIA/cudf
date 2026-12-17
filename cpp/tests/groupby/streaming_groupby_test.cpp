@@ -36,9 +36,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <thread>
 #include <tuple>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 static std::vector<cudf::size_type> const KEY_COL{0};
@@ -759,6 +761,39 @@ TYPED_TEST(StreamingGroupbyFloatingPointTest, MergeAfterFailedFirstBatch)
   EXPECT_NO_THROW(fresh.merge(retried));
   auto [keys, results] = fresh.finalize();
   verify_against_groupby(keys, results, {batch, batch}, KEY_COL, requests);
+}
+
+TEST_F(StreamingGroupbyTest, MergeRejectsDifferentValueColumns)
+{
+  auto constexpr ordered = cudf::nan_semantics::TOTALLY_ORDERED;
+  cudf::test::fixed_width_column_wrapper<int32_t> keys{0, 1};
+  cudf::test::fixed_width_column_wrapper<double> a{1.0, 2.0};
+  cudf::test::fixed_width_column_wrapper<double> b{3.0, 4.0};
+  cudf::table_view const batch{{keys, a, b}};
+
+  auto make_groupby =
+    [&](std::vector<std::pair<cudf::size_type, cudf::nan_semantics>> const& mins) {
+      std::vector<cudf::groupby::streaming_aggregation_request> requests;
+      for (auto const& [column, semantics] : mins) {
+        requests.push_back(
+          make_req(column, cudf::make_min_aggregation<cudf::groupby_aggregation>(semantics)));
+      }
+      auto result = std::make_unique<cudf::groupby::streaming_groupby>(
+        KEY_COL, requests, DEFAULT_MAX_DISTINCT_KEYS);
+      result->aggregate(batch);
+      return result;
+    };
+  auto constexpr unordered = cudf::nan_semantics::UNORDERED;
+
+  // MIN of different columns
+  EXPECT_THROW(make_groupby({{1, unordered}})->merge(*make_groupby({{2, unordered}})),
+               std::invalid_argument);
+
+  // The kinds and NaN semantics of the deduplicated aggregations match, but the TOTALLY_ORDERED
+  // MIN is of column 1 in one object and of column 2 in the other
+  auto destination = make_groupby({{1, unordered}, {1, ordered}, {2, unordered}, {2, unordered}});
+  auto source      = make_groupby({{1, unordered}, {1, unordered}, {2, ordered}, {2, unordered}});
+  EXPECT_THROW(destination->merge(*source), std::invalid_argument);
 }
 
 TEST_F(StreamingGroupbyTest, RetryAfterMetadataAllocationFailure)

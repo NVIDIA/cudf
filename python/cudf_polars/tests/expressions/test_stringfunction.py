@@ -12,7 +12,6 @@ import pytest
 import polars as pl
 from polars import _plr as plrs
 
-import cudf_polars.dsl.expressions.string as string_module
 from cudf_polars import execute_with_cudf
 from cudf_polars.containers import DataType
 from cudf_polars.dsl.expressions.literal import Literal
@@ -1339,36 +1338,6 @@ def test_format_mismatched_lengths_raise_shape_error():
     in_memory_engine = pl.GPUEngine(executor="in-memory", raise_on_fail=False)
     with pytest.raises(pl.exceptions.ShapeError):
         q.collect(engine=in_memory_engine)
-
-
-def test_format_checks_output_byte_length(in_memory_engine: pl.GPUEngine, monkeypatch):
-    monkeypatch.setattr(string_module, "_MAX_STRING_BYTES", 4)
-    q = pl.LazyFrame({"a": ["ab", None]}).select(
-        pl.format("{}{}!", pl.col("a"), pl.col("a"))
-    )
-    with pytest.raises(OverflowError, match="supported byte length"):
-        q.collect(engine=in_memory_engine)
-
-
-def test_format_skips_byte_length_scan_when_buffer_bound_fits(
-    in_memory_engine: pl.GPUEngine, monkeypatch
-):
-    monkeypatch.setattr(string_module, "_MAX_STRING_BYTES", 1024)
-
-    def unexpected_byte_count(*args, **kwargs):
-        raise AssertionError("format should not scan row byte lengths")
-
-    monkeypatch.setattr(
-        string_module.plc.strings.attributes, "count_bytes", unexpected_byte_count
-    )
-    lf = pl.LazyFrame({"a": ["x", "y"], "b": ["one", "two"]})
-    assert_gpu_result_equal(
-        lf.select(pl.format("{}", pl.col("a"))), engine=in_memory_engine
-    )
-    assert_gpu_result_equal(
-        lf.select(pl.format("{}:{}", pl.col("a"), pl.col("b"))),
-        engine=in_memory_engine,
-    )
 
 
 def test_format_empty_string_lowering():

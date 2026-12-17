@@ -37,7 +37,6 @@ if TYPE_CHECKING:
 __all__ = ["StringFunction"]
 
 JsonDecodeType = list[tuple[str, plc.DataType, "JsonDecodeType"]]
-_MAX_STRING_BYTES = 2**31 - 1
 
 
 def _has_unsupported_extract_all_syntax(pattern: str) -> bool:
@@ -471,43 +470,6 @@ class StringFunction(Expr):
                 target_length=max(non_unit_sizes) if non_unit_sizes else None,
                 stream=df.stream,
             )
-
-            if (
-                check_output_size
-                and broadcasted
-                and broadcasted[0].size
-                and sum(col.obj.device_buffer_size() for col in broadcasted)
-                > _MAX_STRING_BYTES
-            ):
-                int64 = plc.DataType(plc.TypeId.INT64)
-                total = None
-                for column in broadcasted:
-                    length = plc.strings.attributes.count_bytes(
-                        column.obj, stream=df.stream
-                    )
-                    length = plc.unary.cast(length, int64, stream=df.stream)
-                    total = (
-                        length
-                        if total is None
-                        else plc.binaryop.binary_operation(
-                            total,
-                            length,
-                            plc.binaryop.BinaryOperator.ADD,
-                            int64,
-                            stream=df.stream,
-                        )
-                    )
-                assert total is not None
-                max_length = plc.reduce.reduce(
-                    total,
-                    plc.aggregation.max(),
-                    int64,
-                    stream=df.stream,
-                ).to_py(stream=df.stream)
-                if isinstance(max_length, int) and max_length > _MAX_STRING_BYTES:
-                    raise OverflowError(
-                        "formatted string exceeds the supported byte length"
-                    )
 
             delimiter, ignore_nulls = self.options[:2]
 

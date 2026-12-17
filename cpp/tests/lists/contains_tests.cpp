@@ -19,6 +19,8 @@
 
 #include <cuda/std/concepts>
 
+#include <vector>
+
 namespace {
 template <cudf::concepts::arithmetic T>
 auto create_scalar_search_key(T const& value)
@@ -1975,6 +1977,43 @@ TYPED_TEST(TypedListScalarContainsTest, SlicedKeysAndElements)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
 }
 
+TYPED_TEST(TypedListScalarContainsTest, SlicedKeysAcrossMaskWords)
+{
+  // Key slices start at offset 31 and span multiple null-mask words and thread blocks.
+  using T = TypeParam;
+
+  auto const elements =
+    cudf::test::fixed_width_column_wrapper<T, int32_t>{{1, X, 3, 5, 7}, null_at(1)};
+  auto const list = cudf::list_scalar(elements);
+
+  auto constexpr offset = cudf::size_type{31};
+  for (auto const num_keys : {33, 65, 1025}) {
+    auto const total = offset + num_keys + 2;
+    std::vector<int32_t> values(total);
+    std::vector<bool> validity(total);
+    for (auto i = 0; i < total; ++i) {
+      values[i]   = i % 10;
+      validity[i] = (i % 7) != 3;
+    }
+    auto const keys = cudf::test::fixed_width_column_wrapper<T, int32_t>(
+      values.begin(), values.end(), validity.begin());
+    auto const sliced_keys = cudf::slice(keys, {offset, offset + num_keys})[0];
+
+    std::vector<int32_t> expected_values(num_keys);
+    std::vector<bool> expected_validity(num_keys);
+    for (auto j = 0; j < num_keys; ++j) {
+      auto const v         = values[offset + j];
+      expected_values[j]   = (v == 1 || v == 3 || v == 5 || v == 7);
+      expected_validity[j] = validity[offset + j];
+    }
+    auto const expected =
+      bools_col(expected_values.begin(), expected_values.end(), expected_validity.begin());
+
+    auto const result = cudf::lists::contains(list, sliced_keys);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+  }
+}
+
 TYPED_TEST(TypedListScalarContainsTest, MatchesColumnOverload)
 {
   // Searching one list scalar for n keys should give the same result as searching
@@ -2031,16 +2070,16 @@ TEST_F(ContainsTest, ListScalarBoolKeys)
 TEST_F(ContainsTest, ListScalarStringKeys)
 {
   auto const elements =
-    cudf::test::strings_column_wrapper{{"apple", "", "X", "cherry"}, null_at(2)};
-  auto const keys =
-    cudf::test::strings_column_wrapper{{"cherry", "banana", "", "X", "apple", "Apple"}, null_at(3)};
+    cudf::test::strings_column_wrapper{{"apple", "", "X", "cherry", "é", "日本"}, null_at(2)};
+  auto const keys = cudf::test::strings_column_wrapper{
+    {"cherry", "banana", "", "X", "apple", "Apple", "é", "e", "É", "日本", "日"}, null_at(3)};
 
   auto const result   = cudf::lists::contains(cudf::list_scalar(elements), keys);
-  auto const expected = bools_col{{1, 0, 1, X, 1, 0}, null_at(3)};
+  auto const expected = bools_col{{1, 0, 1, X, 1, 0, 1, 0, 0, 1, 0}, null_at(3)};
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
 
   auto const null_result   = cudf::lists::contains(cudf::list_scalar(elements, false), keys);
-  auto const null_expected = bools_col{{X, X, X, X, X, X}, all_nulls()};
+  auto const null_expected = bools_col{{X, X, X, X, X, X, X, X, X, X, X}, all_nulls()};
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(null_expected, *null_result);
 }
 

@@ -1204,10 +1204,16 @@ class Series(SingleColumnFrame, IndexedFrame):
             raise ValueError(
                 "Index contains duplicate entries, cannot reshape"
             )
-        result = self.to_frame().unstack(
+        # A tuple Series name would add multiple column levels.
+        result = self.to_frame(name=0).unstack(
             level=level, fill_value=fill_value, sort=sort
         )
-        result.columns = result.columns.droplevel(0)
+        # droplevel(0) would match an index level named 0 before position 0.
+        columns = result._data.to_pandas_index
+        value_level = object()
+        result.columns = columns.set_names(
+            [value_level, *columns.names[1:]]
+        ).droplevel(value_level)
         return result
 
     @_performance_tracking

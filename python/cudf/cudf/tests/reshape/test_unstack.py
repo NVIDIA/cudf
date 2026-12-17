@@ -108,7 +108,7 @@ def test_unstack_index_invalid():
 
 
 @pytest.mark.parametrize("level", [-1, 0, 1, "foo", "bar"])
-@pytest.mark.parametrize("name", [None, "quux"])
+@pytest.mark.parametrize("name", [None, "quux", ("x", "y")])
 def test_series_unstack_multiindex(level, name):
     index = pd.MultiIndex.from_tuples(
         [
@@ -122,6 +122,16 @@ def test_series_unstack_multiindex(level, name):
     ps = pd.Series([1, 2, 3, 4], index=index, name=name)
     gs = cudf.from_pandas(ps)
     assert_eq(ps.unstack(level=level), gs.unstack(level=level))
+
+
+@pytest.mark.parametrize("level", [1, [1, 2]])
+def test_series_unstack_integer_level_name(level):
+    index = pd.MultiIndex.from_product(
+        [["x", "y"], ["a", "b"], [1, 2]], names=["row", 0, "n"]
+    )
+    ps = pd.Series(range(len(index)), index=index, name="v")
+    gs = cudf.from_pandas(ps)
+    assert_eq(ps.unstack(level), gs.unstack(level))
 
 
 def test_series_unstack_index_invalid():

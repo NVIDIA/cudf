@@ -657,12 +657,15 @@ class Frame(BinaryOperand, Scannable, Serializable):
         def to_array(
             col: ColumnBase, to_dtype: Dtype | None
         ) -> cupy.ndarray | np.ndarray:
-            if (
-                has_object_bool
-                and col._is_pandas_object
-                and (dtype is not None or na_value is not no_default)
+            if has_object_bool and (
+                (
+                    col._is_pandas_object
+                    and (dtype is not None or na_value is not no_default)
+                )
+                or (col.dtype.kind in "Mm" and is_numpy_object_dtype(to_dtype))
             ):
                 # pandas fills before casting a Series, but after casting a frame.
+                # Box temporal values before filling so NaT can become e.g. None.
                 values = col.to_pandas()
                 source = (
                     values if self.ndim == 1 else values.to_frame(index=False)
@@ -702,13 +705,6 @@ class Frame(BinaryOperand, Scannable, Serializable):
                 # below correctly boxes the host values as Python objects.
                 col = col.astype(cudf.dtype(to_dtype))
 
-            if (
-                has_object_bool
-                and col.dtype.kind in "Mm"
-                and is_numpy_object_dtype(to_dtype)
-            ):
-                # NumPy boxes nanosecond values as integers and NaT as None.
-                return col.to_pandas().to_numpy(dtype=object, copy=copy)
             array = get_array(col)
 
             if (

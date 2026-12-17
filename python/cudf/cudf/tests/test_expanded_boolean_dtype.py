@@ -52,6 +52,13 @@ def test_expanded_boolean_to_numpy_with_temporal(kind):
     assert result[1, 0] is pd.NaT
     assert result[0, 1] is True
     assert np.isnan(result[1, 1])
+    for value in (None, pd.NA, np.nan, -1, "missing"):
+        temporal, flag = frame.to_numpy(na_value=value)[1]
+        if value is None or value is pd.NA:
+            assert temporal is flag is value
+        else:
+            np.testing.assert_equal(temporal, value)
+            np.testing.assert_equal(flag, value)
 
 
 @pytest.mark.parametrize("reverse", [False, True])

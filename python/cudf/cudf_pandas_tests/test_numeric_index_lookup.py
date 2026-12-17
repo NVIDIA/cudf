@@ -49,3 +49,14 @@ def test_multiindex_get_locs_float32_fallback(monkeypatch):
     with pytest.raises(KeyError):
         series.loc[[1.1]]
     np.testing.assert_array_equal(actual.get_locs((slice(None), 1.1)), [0, 2])
+
+
+@pytest.mark.parametrize("values", [[], [1, 3]])
+def test_get_indexer_pd_na_target_error(values, monkeypatch):
+    monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+    for module in (pd, xpd):
+        index = module.Index(values, dtype="int64")
+        with pytest.raises(
+            TypeError, match="boolean value of NA is ambiguous"
+        ):
+            index.get_indexer([1, module.NA], method="pad")

@@ -177,3 +177,12 @@ def test_get_indexer_inexact_nan_target(method, dtype, nan_as_null):
     expected = source.get_indexer(target, method=method)
     actual = cudf.from_pandas(source).get_indexer(actual_target, method=method)
     np.testing.assert_array_equal(expected, cp.asnumpy(actual))
+
+
+@pytest.mark.parametrize("values", [[], [1, 3]])
+@pytest.mark.parametrize("target", [[1, pd.NA], (1, pd.NA)])
+def test_get_indexer_pd_na_inexact_target(values, target):
+    index = pd.Index(values, dtype="int64")
+    for obj in (index, cudf.from_pandas(index)):
+        with pytest.raises(TypeError):
+            obj.get_indexer(target, method="pad")

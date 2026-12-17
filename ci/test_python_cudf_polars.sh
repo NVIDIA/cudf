@@ -30,14 +30,63 @@ rapids-logger "Check GPU usage"
 nvidia-smi
 rapids-print-env
 
-rapids-logger "pytest cudf-polars"
-./ci/run_cudf_polars_pytests.sh \
-  --junitxml="${RAPIDS_TESTS_DIR}/junit-cudf-polars.xml" \
-  --numprocesses=4 \
-  --dist=worksteal \
-  --cov-config=./pyproject.toml \
-  --cov=cudf_polars \
-  --cov-fail-under=100 \
-  --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-polars-coverage.xml" \
-  --cov-report=term-missing:skip-covered \
+pytest_args=(
+  --junitxml="${RAPIDS_TESTS_DIR}/junit-cudf-polars.xml"
+  --numprocesses=4
+  --dist=worksteal
+  --cov-config=./pyproject.toml
+  --cov=cudf_polars
+  --cov-fail-under=100
+  --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-polars-coverage.xml"
+  --cov-report=term-missing:skip-covered
   --durations=50 --durations-min=1
+)
+
+if [[ ${CUDF_POLARS_TRACE_PAIR:-0} != 1 ]]; then
+    rapids-logger "pytest cudf-polars"
+    exec ./ci/run_cudf_polars_pytests.sh "${pytest_args[@]}"
+fi
+
+# Same installation and runner for both trials. Keep the host's caches in their
+# natural state, with fresh test files and processes for each invocation.
+unset POLARS_MAX_THREADS
+trace_root="${RAPIDS_ARTIFACTS_DIR}/cudf-polars-trace"
+mkdir -p "$trace_root"
+lscpu > "$trace_root/lscpu.txt"
+result=0
+for trial in 1 2; do
+    trace="$trace_root/trial-$trial"
+    mkdir -p "$trace"
+    trial_tmp=$(mktemp -d /tmp/cpt.XXXXXX)
+    args=("${pytest_args[@]}")
+    for i in "${!args[@]}"; do
+        case "${args[$i]}" in
+            --junitxml=*.xml|--cov-report=xml:*.xml)
+                args[$i]="${args[$i]%.xml}-trial-$trial.xml"
+                ;;
+        esac
+    done
+
+    nvidia-smi --query-gpu=timestamp,utilization.gpu,utilization.memory,clocks.sm,clocks.mem,power.draw,temperature.gpu,memory.used --format=csv,nounits --loop=2 > "$trace/gpu.csv" &
+    gpu_sampler=$!
+    rapids-logger "pytest cudf-polars trace trial $trial"
+    status=0
+    env TZ=UTC TMPDIR="$trial_tmp" RAY_TMPDIR="$trial_tmp" \
+        CUDF_POLARS_CI_TRACE="$trace" PYTHONPATH="$PWD/ci${PYTHONPATH:+:$PYTHONPATH}" \
+        ./ci/run_cudf_polars_pytests.sh "${args[@]}" \
+        --basetemp="$trial_tmp/pytest" -p cudf_polars_ci_trace || status=$?
+    kill "$gpu_sampler" 2>/dev/null || true
+    wait "$gpu_sampler" 2>/dev/null || true
+    printf 'cuDF-Polars trace trial %s exit: %s\n' "$trial" "$status"
+    if (( status != 0 )); then
+        result=$status
+    fi
+done
+
+# Keep a fallback in the job log in case the reusable workflow's artifact
+# uploader does not expose experiment files as GitHub Actions artifacts.
+tar -czf "$trace_root.tar.gz" -C "$trace_root" .
+base64 -w 6000 "$trace_root.tar.gz" | while IFS= read -r chunk || [[ -n "$chunk" ]]; do
+    printf 'CUDF_POLARS_TRACE %s\n' "$chunk"
+done
+exit "$result"

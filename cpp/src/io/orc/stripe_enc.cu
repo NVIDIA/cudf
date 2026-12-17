@@ -575,9 +575,36 @@ static __device__ uint32_t store_string_data(
   uint32_t pos;
   uint32_t char_count;
   cub::BlockScan<uint32_t, block_size>(scan_storage).ExclusiveSum(len, pos, char_count);
-  // TBD: Might be more efficient to loop over 4 strings and copy 8 consecutive character at a time
-  // rather than have each thread to a memcpy
-  if (len > 0) { memcpy(dst + pos, strenc->str_data[t], len); }
+  constexpr uint32_t cooperative_min_bytes = 128;
+  constexpr int lanes_per_copy             = 8;
+  constexpr uint32_t word_bytes            = sizeof(uint64_t);
+  uint32_t const lane                      = static_cast<uint32_t>(t) % lanes_per_copy;
+  int const first_thread                   = t - static_cast<int>(lane);
+  int const first_lane                     = first_thread % 32;
+  uint32_t const copy_mask                 = ((1u << lanes_per_copy) - 1) << first_lane;
+  uint32_t long_strings                    = ballot(len >= cooperative_min_bytes) & copy_mask;
+  if (len != 0 && len < cooperative_min_bytes) { memcpy(dst + pos, strenc->str_data[t], len); }
+
+  // Each subgroup copies its long strings cooperatively. Align the output for word stores.
+  while (long_strings != 0) {
+    int const source_lane = __ffs(long_strings) - 1;
+    auto const length     = __shfl_sync(copy_mask, len, source_lane);
+    auto* output          = dst + __shfl_sync(copy_mask, pos, source_lane);
+    auto const* input     = strenc->str_data[first_thread + source_lane - first_lane];
+    auto const prefix =
+      static_cast<uint32_t>(-reinterpret_cast<uintptr_t>(output) & (word_bytes - 1));
+    if (lane < prefix) { output[lane] = input[lane]; }
+    auto const words   = (length - prefix) / word_bytes;
+    auto* output_words = reinterpret_cast<uint64_t*>(output + prefix);
+    for (uint32_t word = lane; word < words; word += lanes_per_copy) {
+      uint64_t value;
+      memcpy(&value, input + prefix + word * word_bytes, word_bytes);
+      output_words[word] = value;
+    }
+    auto const tail = prefix + words * word_bytes + lane;
+    if (tail < length) { output[tail] = input[tail]; }
+    long_strings &= long_strings - 1;
+  }
   return char_count;
 }
 

@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import itertools
 import operator
 import warnings
 from collections import Counter
-from collections.abc import Hashable, MutableMapping
-from functools import cache, cached_property
+from collections.abc import Hashable, Iterator, MutableMapping
+from functools import cache, cached_property, wraps
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 import cupy
@@ -23,6 +24,7 @@ import pylibcudf as plc
 import cudf
 from cudf.api.extensions import no_default
 from cudf.api.types import (
+    infer_dtype,
     is_float,
     is_hashable,
     is_integer,
@@ -31,6 +33,7 @@ from cudf.api.types import (
 )
 from cudf.core._internals import copying, sorting
 from cudf.core.accessors import StringMethods
+from cudf.core.buffer import SpillableBuffer
 from cudf.core.column import (
     CategoricalColumn,
     ColumnBase,
@@ -182,6 +185,21 @@ def _lexsorted_equal_range(
     return cast("int", lower_bound), cast("int", upper_bound), sort_inds
 
 
+def _normalize_range_index_target(target):
+    # Preserve integer labels before as_column can narrow them to int32
+    # or convert them to float64 when a missing value is present.
+    if isinstance(target, Iterator):
+        target = list(target)
+    if isinstance(target, (list, tuple)) and infer_dtype(target) == "integer":
+        try:
+            target = pa.array(target, type=pa.int64(), from_pandas=True)
+        except OverflowError:
+            # Keep the Python integers exact. A common floating-point
+            # dtype for signed and unsigned labels would lose precision.
+            return target, True
+    return target, False
+
+
 def _index_from_data(data: MutableMapping, name: Any = no_default):
     """Construct an index of the appropriate type from some data."""
     if len(data) == 0:
@@ -213,6 +231,29 @@ def _index_from_data(data: MutableMapping, name: Any = no_default):
     return index_class_type._from_data(data, name)
 
 
+@contextlib.contextmanager
+def _range_index_view(column: ColumnBase) -> Generator[cupy.ndarray]:
+    """Read numeric data without exporting the buffer or casting nulls to float."""
+    dtype = getattr(column.dtype, "numpy_dtype", column.dtype)
+    with column.access(mode="read", scope="internal"):
+        data = column.data
+        assert data is not None
+        memory = cupy.cuda.UnownedMemory(data.ptr, data.size, data)
+        view = cupy.ndarray(
+            len(column),
+            dtype=dtype,
+            memptr=cupy.cuda.MemoryPointer(
+                memory, column.offset * dtype.itemsize
+            ),
+        )
+        try:
+            yield view
+        finally:
+            # Spilling may free the allocation on a different stream.
+            if isinstance(data, SpillableBuffer):
+                cupy.cuda.get_current_stream().synchronize()
+
+
 def validate_range_arg(arg, arg_name: Literal["start", "stop", "step"]) -> int:
     """Validate start/stop/step argument in RangeIndex.__init__"""
     if not is_integer(arg):
@@ -220,6 +261,45 @@ def validate_range_arg(arg, arg_name: Literal["start", "stop", "step"]) -> int:
             f"{arg_name} must be an integer, not {type(arg).__name__}"
         )
     return int(arg)
+
+
+@cupy.fuse()
+def _range_positions(target, first, last, step, origin, stride, bits):
+    if target.dtype.kind == "f":
+        # Check the signed bounds before casting, then subtract in integer
+        # arithmetic so a large start cannot round away a small difference.
+        integral = (
+            (target >= -(2.0**63))
+            & (target < 2.0**63)
+            & (target == cupy.trunc(target))
+        )
+        if target.dtype == cupy.float32:
+            # Float32 comparisons may flush subnormals to zero. Accept only
+            # a true signed zero when matching the zero label.
+            integral = integral & ((target != 0) | ((bits & 0x7FFFFFFF) == 0))
+        target = cupy.where(integral, target, 0).astype(cupy.int64)
+    else:
+        integral = True
+    # Unsigned offsets span the full int64 domain without rounding.
+    offsets = target.astype(cupy.uint64) - first.astype(cupy.uint64)
+    valid = (target >= first) & (target <= last) & (offsets % step == 0)
+    positions = origin + stride * (offsets // step).astype(cupy.int64)
+    return cupy.where(valid & integral, positions, -1)
+
+
+def _accept_legacy_range_indexer_args(func):
+    @wraps(func)
+    def wrapper(self, target, *args, **kwargs):
+        # RangeIndex used to accept limit before method. Disambiguate
+        # positional arguments before Python binds the keyword arguments.
+        if args and (args[0] is None or is_integer(args[0])):
+            if len(args) > 1 and (args[1] is None or isinstance(args[1], str)):
+                args = (args[1], args[0], *args[2:])
+            elif len(args) == 1 and "limit" not in kwargs:
+                args = (kwargs.pop("method", None), args[0])
+        return func(self, target, *args, **kwargs)
+
+    return wrapper
 
 
 class Index(SingleColumnFrame):
@@ -2930,8 +3010,28 @@ class RangeIndex(Index):
         )
 
     @_performance_tracking
-    def get_indexer(self, target, limit=None, method=None, tolerance=None):
+    @_accept_legacy_range_indexer_args
+    def get_indexer(self, target, method=None, limit=None, tolerance=None):
+        target, wide = _normalize_range_index_target(target)
+        if wide:
+            try:
+                target = pa.array(target, type=pa.uint64(), from_pandas=True)
+            except OverflowError:
+                if method is not None:
+                    raise
+                # No single Arrow integer type fits these host labels.
+                return cupy.asarray(
+                    [
+                        self._range.index(int(key))
+                        if is_integer(key) and int(key) in self._range
+                        else -1
+                        for key in target
+                    ],
+                    dtype=np.int64,
+                )
         target_col = as_column(target)
+        if method is None and target_col.dtype.kind == "b":
+            return cupy.full(len(target_col), -1, dtype=np.int64)
         if method is not None or not is_dtype_obj_numeric(
             target_col.dtype, include_decimal=False
         ):
@@ -2941,22 +3041,39 @@ class RangeIndex(Index):
                 target=target, limit=limit, method=method, tolerance=tolerance
             )
 
-        if self.step > 0:
-            start, stop, step = self.start, self.stop, self.step
-        else:
-            # Reversed
-            reverse = self._range[::-1]
-            start, stop, step = reverse.start, reverse.stop, reverse.step
+        if not len(self) or not len(target_col):
+            return cupy.full(len(target_col), -1, dtype=np.int64)
 
-        target_array = target_col.values
-        locs = target_array - start
-        valid = (locs % step == 0) & (locs >= 0) & (target_array < stop)
-        locs[~valid] = -1
-        locs[valid] = locs[valid] / step
-
-        if step != self.step:
-            # Reversed
-            locs[valid] = len(self) - 1 - locs[valid]
+        ascending = self.step > 0
+        bounds = self._range if ascending else self._range[::-1]
+        start, stop, step = bounds.start, bounds.stop, bounds.step
+        with _range_index_view(target_col) as values:
+            # Clip to representable labels before converting Python ints.
+            dtype = (
+                np.dtype("int64") if values.dtype.kind == "f" else values.dtype
+            )
+            limits = np.iinfo(dtype)
+            skipped = max(0, (limits.min - start + step - 1) // step)
+            first = start + skipped * step
+            last = min(stop - 1, limits.max)
+            if first > last:
+                return cupy.full(len(values), -1, dtype=np.int64)
+            if first + step > last:
+                # A singleton's step may not fit in uint64.
+                last, step = first, 1
+            locs = _range_positions(
+                values,
+                dtype.type(first),
+                dtype.type(last),
+                np.uint64(step),
+                np.int64(skipped if ascending else len(self) - 1 - skipped),
+                np.int64(1 if ascending else -1),
+                values.view(cupy.uint32)
+                if values.dtype == cupy.float32
+                else None,
+            )
+        if target_col.has_nulls():
+            locs[target_col.isnull().values] = -1
         return locs
 
     @_performance_tracking

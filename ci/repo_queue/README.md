@@ -437,12 +437,23 @@ work merged within 180 days before issue creation. The preview cites the
 matching PR and terms. If no strong match is found or the lookup is
 unavailable, the script explains the stable rotation fallback.
 
-Expert suggestions must belong to a relevant codeowner team. Configure
+When the problem description mentions both pylibcudf and libcudf, an explicit
+standalone libcudf reproduction points to the native component. Existing
+component labels and title evidence still take precedence for that rule.
+
+For reports that implicate both cudf-polars and libcudf, explicit evidence
+in the problem description can resolve a title match. A predicate on a
+column cudf-polars generates after reading points to cudf-polars. A
+fixed-width native result that wraps and is forwarded unchanged points to
+libcudf.
+
+Suggested contacts must belong to a relevant codeowner team. Configure
 volunteers under `triage_duty` in [policy.json](policy.json) as component-to-login
 lists (for example `{"Java": ["maintainer"], "repository": ["triager"]}`).
-The issue author is excluded. Without a configured roster the DM pilot keeps
-the codeowner rotation where available and uses the primary contact as the
-temporary fallback for unresolved cases. Existing assignees suppress a contact suggestion.
+The issue author is excluded. Duty contacts are eligible only if their
+membership in a relevant codeowner team can be verified. Otherwise the script
+uses codeowner rotation when available or leaves the suggestion blank for
+the DM recipient to confirm. Existing assignees suppress a contact suggestion.
 An existing component label together with an assignee suppresses the DM.
 
 Local previews use read-only GitHub calls and write the proposal to a private
@@ -456,17 +467,22 @@ The workflow does not label or assign the issue. A manual rerun can send
 another preview.
 
 The workflow reuses the tracking bot token and the Project GitHub token.
-The latter needs to be able to read the component codeowner rosters. If a
-roster lookup fails, the DM explains the lookup failure and uses triage duty.
+The Project token reads the component codeowner rosters and other repository
+data. The built-in workflow token supplies read-only PR search because GitHub
+rejects repository-scoped searches made with the Project token. Local runs use
+their existing GitHub CLI authentication for both. If a roster lookup fails,
+the DM explains the lookup failure and uses triage duty.
 
 When an evidence lookup fails in an issue-open run, the workflow logs the
-lookup stage and a fixed failure category, plus the GitHub core and search
-quota counters. It does not log queries, responses, or credentials. For a
-read-only check using the same Actions credential, manually run the issue
-triage workflow from the default branch. Leave the optional issue number blank
-for quotas only, or use an open issue number to check its lookups too. The
-manual check does not load the Slack token or send a DM. Quota reset times
-are Unix timestamps.
+lookup stage and a fixed failure category, plus the core quota for the Project
+token and the search quota for the workflow token. It does not log queries,
+responses, or credentials. For a read-only check using the same credentials,
+manually run the issue triage workflow from the default branch. Leave the
+optional issue number blank for quotas only, or pass an open issue number to
+replay its lookups even if a quota check fails. Quota errors identify the
+credential, and available counters are still reported. A quota-only check
+succeeds when core counters are available. The manual check does
+not load the Slack token or send a DM. Quota reset times are Unix timestamps.
 
 ## Repository-wide PR trial
 

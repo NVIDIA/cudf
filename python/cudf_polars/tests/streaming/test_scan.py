@@ -1062,6 +1062,19 @@ def _make_config(target: int) -> ConfigOptions:
     return ConfigOptions.from_polars_engine(engine)
 
 
+@pytest.mark.parametrize("n_paths", [1, 2])
+@pytest.mark.parametrize("nranks", [1, 2])
+def test_scan_compact(n_paths, nranks):
+    scan = _make_parquet_scan([f"f{i}" for i in range(n_paths)])
+    for rank in range(nranks):
+        lowering = lower_ir_graph(
+            scan, _make_config(100), StatsCollector(), rank=rank, nranks=nranks
+        )
+        assert lowering.partition_info[lowering.lowered].compact == (
+            nranks == 1 and n_paths == 1
+        )
+
+
 @pytest.mark.parametrize(
     "file_size,n_paths,expected_factor,expected_flavor",
     [

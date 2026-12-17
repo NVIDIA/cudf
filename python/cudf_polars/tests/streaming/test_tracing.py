@@ -25,7 +25,6 @@ from cudf_polars.streaming.actor_graph.tracing import (
     record_channel_metrics,
     send_chunk,
 )
-from cudf_polars.utils.versions import POLARS_VERSION_LT_138
 
 if TYPE_CHECKING:
     import pathlib
@@ -78,10 +77,14 @@ def test_send_chunk_traces_and_sends_message(
     ch_out = context.create_channel()
     tracer = ActorTracer()
 
-    async def send_and_recv():
+    async def send_and_recv() -> Message[TableChunk] | None:
         async with asyncio.TaskGroup() as tg:
             recv_task = tg.create_task(ch_out.recv(context))
-            tg.create_task(send_chunk(context, ch_out, chunk, 11, tracer=tracer))
+            tg.create_task(
+                send_chunk(
+                    context, ch_out, chunk, 11, tracer=tracer, reservation_context=None
+                )
+            )
         return recv_task.result()
 
     msg = asyncio.run(send_and_recv())
@@ -124,7 +127,7 @@ def test_lineariser_backpressures_each_producer(spmd_engine: SPMDEngine) -> None
                 output.append(ArbitraryChunk.from_message(msg).release())
 
         async with asyncio.TaskGroup() as tg:
-            tg.create_task(lineariser.drain())
+            tg.create_task(lineariser.drain(reservation_context=None))
             tg.create_task(producer(0, [0, 2, 4]))
             tg.create_task(producer(1, [1, 3, 5]))
             tg.create_task(consumer())
@@ -142,9 +145,6 @@ def test_lineariser_backpressures_each_producer(spmd_engine: SPMDEngine) -> None
     assert output == list(range(6))
 
 
-@pytest.mark.skipif(
-    POLARS_VERSION_LT_138, reason="set_sorted lowers to unsupported hint ir"
-)
 def test_parquet_scan_ordering_trace_from_set_sorted(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -224,21 +224,18 @@ def test_local_join_prefilter_trace_records_decision_and_effect(
             1,
             None,
         ),
+        (
+            "ordered-skip",
+            True,
+            1,
+            32 * 1024 * 1024,
+            "ordered_aligned",
+            "skip",
+            "target_not_redistributed",
+            None,
+            None,
+        ),
     ]
-    if not POLARS_VERSION_LT_138:
-        cases.append(
-            (
-                "ordered-skip",
-                True,
-                1,
-                32 * 1024 * 1024,
-                "ordered_aligned",
-                "skip",
-                "target_not_redistributed",
-                None,
-                None,
-            )
-        )
 
     domain_path = tmp_path / "domain.parquet"
     target_path = tmp_path / "target.parquet"

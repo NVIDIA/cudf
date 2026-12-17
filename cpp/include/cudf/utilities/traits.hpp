@@ -28,52 +28,22 @@ namespace CUDF_EXPORT cudf {
  */
 
 /**
- * @brief Utility metafunction that maps a sequence of any types to the type void.
- *
- * @deprecated Use `cuda::std::void_t` instead.
- */
-template <typename...>
-using void_t [[deprecated("Use cuda::std::void_t instead.")]] = void;
-
-/**
  * @brief Convenience macro for SFINAE as an unnamed template parameter.
  *
  * Example:
  * \code{cpp}
  * // This function will participate in overload resolution only if T is an integral type
- * template <typename T, CUDF_ENABLE_IF(std::is_integral_v<T> )>
+ * template <typename T, CUDF_ENABLE_IF(cuda::std::is_integral_v<T> )>
  * void foo();
  * \endcode
  *
+ * @deprecated Use C++20 concepts or `requires` clauses instead.
  */
-#define CUDF_ENABLE_IF(...) cuda::std::enable_if_t<(__VA_ARGS__)>* = nullptr
-
-/**
- * @brief Checks if two types are comparable using less operator (i.e. <).
- *
- * @deprecated Use `cuda::std::totally_ordered_with` instead.
- */
-template <typename L, typename R>
-using less_comparable [[deprecated("Use cuda::std::totally_ordered_with instead.")]] =
-  decltype(cuda::std::declval<L>() < cuda::std::declval<R>());
-
-/**
- * @brief Checks if two types are comparable using greater operator (i.e. >).
- *
- * @deprecated Use `cuda::std::totally_ordered_with` instead.
- */
-template <typename L, typename R>
-using greater_comparable [[deprecated("Use cuda::std::totally_ordered_with instead.")]] =
-  decltype(cuda::std::declval<L>() > cuda::std::declval<R>());
-
-/**
- * @brief Checks if two types are comparable using equality operator (i.e. ==).
- *
- * @deprecated Use `cuda::std::equality_comparable_with` instead.
- */
-template <typename L, typename R>
-using equality_comparable [[deprecated("Use cuda::std::equality_comparable_with instead.")]] =
-  decltype(cuda::std::declval<L>() == cuda::std::declval<R>());
+// A [[deprecated]] entity named in the expansion would not warn under GCC when cudf headers are
+// included as system headers, so the warning is emitted by the preprocessor instead
+#define CUDF_ENABLE_IF(...)                                                                  \
+  _Pragma("GCC warning \"CUDF_ENABLE_IF is deprecated. Use concepts or requires clauses.\"") \
+    cuda::std::enable_if_t<(__VA_ARGS__)>* = nullptr
 
 namespace detail {
 template <typename... Ts>
@@ -192,7 +162,7 @@ bool is_numeric(data_type type);
 template <typename T>
 constexpr inline bool is_index_type()
 {
-  return concepts::integral_not_bool<T>;
+  return concepts::index_type<T>;
 }
 
 /**
@@ -657,15 +627,6 @@ bool is_nested(data_type type);
  * @return `true` if the types are castable
  */
 bool is_bit_castable(data_type from, data_type to);
-
-/**
- * @brief Indicates whether `From` is implicitly convertible to `To`.
- *
- * @deprecated Use `cuda::std::is_convertible` instead.
- */
-template <typename From, typename To>
-struct [[deprecated("Use cuda::std::is_convertible instead.")]] is_convertible
-  : cuda::std::is_convertible<From, To> {};
 
 /** @} */
 

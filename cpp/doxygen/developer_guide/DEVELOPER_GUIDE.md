@@ -114,7 +114,7 @@ prefixed with an underscore.
 
 ```c++
 template <typename IteratorType>
-void algorithm_function(int x, cuda::stream_ref s, rmm::device_async_resource_ref mr)
+void algorithm_function(int x, cuda::stream_ref s, cuda::mr::device_resource_ref mr)
 {
   ...
 }
@@ -151,6 +151,12 @@ recommend watching Sean Parent's [C++ Seasoning talk](https://www.youtube.com/wa
 and we try to follow his rules: "No raw loops. No raw pointers. No raw synchronization primitives."
 
  * Prefer algorithms from STL and Thrust to raw loops.
+ * Prefer `std::ranges` algorithms over iterator-pair forms in host code, e.g.
+   `std::ranges::sort(v)` over `std::sort(v.begin(), v.end())`.
+ * Prefer passing a pointer to member over a lambda that only accesses a member, either as a
+   projection, `std::ranges::find(columns, idx, &ColumnChunk::schema_idx)`, or as the callable,
+   `std::ranges::any_of(cols, &column_view::nullable)`. Do not take the address of a standard
+   library member function, such as `&std::string::size`, as it may compile but is not portable.
  * Prefer libcudf and RMM [owning data structures and views](#libcudf-data-structures) to raw
    pointers and raw memory allocation.
  * libcudf doesn't have a lot of CPU-thread concurrency, but there is some. And currently libcudf
@@ -243,7 +249,7 @@ std::unique_ptr<table> sort(table_view const& input);
 ## Memory Resources
 
 libcudf allocates all device memory via RMM memory resources (MR) or CUDA MRs. Either type
-can be passed to libcudf functions via `rmm::device_async_resource_ref` parameters. See the
+can be passed to libcudf functions via `cuda::mr::device_resource_ref` parameters. See the
 [RMM documentation](https://github.com/rapidsai/rmm/blob/main/README.md) for details.
 
 ### Current Device Memory Resource
@@ -257,20 +263,13 @@ All memory resource parameters should be defaulted to use the return value of
 
 Memory resources are passed via resource ref parameters. A resource ref is a memory resource wrapper
 that enables consumers to specify properties of resources that they expect. These are defined
-in the `cuda::mr` namespace of libcu++, but RMM provides some convenience aliases in
-`rmm/resource_ref.hpp`.
- - `rmm::device_resource_ref` accepts a memory resource that provides synchronous allocation
+in the `cuda::mr` namespace of libcu++ and provided by `<cuda/memory_resource>`.
+ - `cuda::mr::device_resource_ref` accepts a memory resource that provides stream-ordered allocation
     of device-accessible memory.
- - `rmm::device_async_resource_ref` accepts a memory resource that provides stream-ordered allocation
-    of device-accessible memory.
- - `rmm::host_resource_ref` accepts a memory resource that provides synchronous allocation of host-
-    accessible memory.
- - `rmm::host_async_resource_ref` accepts a memory resource that provides stream-ordered allocation
+ - `cuda::mr::host_resource_ref` accepts a memory resource that provides stream-ordered allocation
     of host-accessible memory.
- - `rmm::host_device_resource_ref` accepts a memory resource that provides synchronous allocation of
-    host- and device-accessible memory.
- - `rmm::host_async_resource_ref` accepts a memory resource that provides stream-ordered allocation
-    of host- and device-accessible memory.
+ - `cuda::mr::host_device_resource_ref` accepts a memory resource that provides stream-ordered
+    allocation of host- and device-accessible memory.
 
 See the libcu++ [docs on `resource_ref`](https://nvidia.github.io/cccl/libcudacxx/extended_api/memory_resource/resource_ref.html)
 for more information.
@@ -398,6 +397,10 @@ Use `cudf::host_span<T>` only when one of the following applies:
 2. The function must accept a libcudf-specific container that `std::span` cannot be constructed
    from directly.
 
+`cudf::host_span` converts implicitly to `std::span`, which silently drops `is_device_accessible()`
+(e.g. a downstream host-device copy then takes the pageable path). Ensure the whole API chain where
+this property is useful takes `cudf::host_span` consistently.
+
 ## cudf::scalar
 
 A `cudf::scalar` is an object that can represent a singular, nullable value of any of the types
@@ -488,6 +491,20 @@ examples.
 - Integer overflow
 - Ensuring that outputs will not exceed the [`size_type`](#cudfsize_type) row count limit for a
   given set of inputs
+- Ensuring that the bytes in a `STRING` column are valid [UTF-8](#utf-8)
+
+Passing data that does not satisfy the requirements of its declared type results in
+**undefined behavior**. libcudf makes no guarantees about the results of any API given such input:
+it may produce incorrect results, produce different results across libcudf versions, raise an
+error, or behave in other unspecified ways. This applies to every API that accepts the data, not
+only APIs specific to that type.
+
+For example, a `STRING` column must contain only valid UTF-8 encoded data. Storing arbitrary binary
+(non-UTF-8) bytes in a `STRING` column is not supported, even though libcudf does not prevent
+constructing such a column. Using that column with any libcudf API, including the `cudf::strings`
+APIs as well as general APIs such as sort, groupby, join, hashing, or I/O, is undefined behavior.
+Any of these APIs may assume or rely on valid UTF-8 now or in the future. Applications that need to
+store arbitrary binary data should use a `LIST` column of `UINT8` elements instead.
 
 This policy describes libcudf's default behavior. Some APIs offer opt-in overflow-aware variants for
 callers that need strict semantics, such as the `SUM_OVERFLOW` aggregation, which reports
@@ -580,17 +597,17 @@ For example:
 // cpp/include/cudf/header.hpp
 void external_function(...,
   cuda::stream_ref stream      = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::mr::device_resource_ref mr = cudf::get_current_device_resource_ref());
 
 // cpp/include/cudf/detail/header.hpp
 namespace detail{
-void external_function(..., cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+void external_function(..., cuda::stream_ref stream, cuda::mr::device_resource_ref mr)
 } // namespace detail
 
 // cudf/src/implementation.cpp
 namespace detail{
 // Use the stream parameter in the detail implementation.
-void external_function(..., cuda::stream_ref stream, rmm::device_async_resource_ref mr){
+void external_function(..., cuda::stream_ref stream, cuda::mr::device_resource_ref mr){
   // Implementation uses the stream with async APIs.
   rmm::device_buffer buff(..., stream, mr);
   CUDF_CUDA_TRY(cudaMemcpyAsync(...,stream.value()));
@@ -599,7 +616,7 @@ void external_function(..., cuda::stream_ref stream, rmm::device_async_resource_
 }
 } // namespace detail
 
-void external_function(..., cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+void external_function(..., cuda::stream_ref stream, cuda::mr::device_resource_ref mr)
 {
   CUDF_FUNC_RANGE(); // Generates an NVTX range for the lifetime of this function.
   detail::external_function(..., stream, mr);
@@ -662,14 +679,15 @@ Prefer a trailing return type; it is the lightest and most readable. Fall back t
 
 ```c++
 // Fails: return type of a bare __device__ lambda is not visible to host code
-cudf::detail::copy_if(begin, end, output, [d] __device__(auto i) { return d[i] > 0; }, stream);
+cudf::detail::copy_if(begin, end, output, [d] __device__(auto i) { return d[i] > 0; }, stream, mr);
 
 // Preferred: trailing return type
-cudf::detail::copy_if(begin, end, output, [d] __device__(auto i) -> bool { return d[i] > 0; }, stream);
+cudf::detail::copy_if(
+  begin, end, output, [d] __device__(auto i) -> bool { return d[i] > 0; }, stream, mr);
 
 // Alternative: proclaim_return_type
 cudf::detail::copy_if(
-  begin, end, output, cuda::proclaim_return_type<bool>([d] __device__(auto i) { return d[i] > 0; }), stream);
+  begin, end, output, cuda::proclaim_return_type<bool>([d] __device__(auto i) { return d[i] > 0; }), stream, mr);
 ```
 
 ## Memory Allocation
@@ -680,7 +698,7 @@ how device memory is allocated.
 ### Output Memory
 
 Any libcudf API that allocates memory that is *returned* to a user must accept a
-`rmm::device_async_resource_ref` as the last parameter. Inside the API, this memory resource must
+`cuda::mr::device_resource_ref` as the last parameter. Inside the API, this memory resource must
 be used to allocate any memory for returned objects. It should therefore be passed into functions
 whose outputs will be returned. Example:
 
@@ -688,7 +706,7 @@ whose outputs will be returned. Example:
 // Returned `column` contains newly allocated memory,
 // therefore the API must accept a memory resource pointer
 std::unique_ptr<column> returns_output_memory(
-  ..., rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  ..., cuda::mr::device_resource_ref mr = cudf::get_current_device_resource_ref());
 
 // This API does not allocate any new *output* memory, therefore
 // a memory resource is unnecessary
@@ -709,7 +727,7 @@ obtained from `cudf::get_current_device_resource_ref()` for temporary memory all
 
 ```c++
 rmm::device_buffer some_function(
-  ..., rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref()) {
+  ..., cuda::mr::device_resource_ref mr = cudf::get_current_device_resource_ref()) {
     rmm::device_buffer returned_buffer(..., mr); // Returned buffer uses the passed in MR
     ...
     rmm::device_buffer temporary_buffer(...); // Temporary buffer uses default MR
@@ -725,7 +743,7 @@ use memory resources for device memory allocation with automated lifetime manage
 
 #### rmm::device_buffer
 Allocates a specified number of bytes of untyped, uninitialized device memory using a
-memory resource. If no `rmm::device_async_resource_ref` is explicitly provided, it uses
+memory resource. If no `cuda::mr::device_resource_ref` is explicitly provided, it uses
 `cudf::get_current_device_resource_ref()`.
 
 `rmm::device_buffer` is movable and copyable on a stream. A copy performs a deep copy of the
@@ -1316,8 +1334,8 @@ is one of the primary challenges a libcudf developer faces. Sometimes we develop
 gradual support for more data types to make this easier. Typically we start with fixed-width data
 types such as numeric types and timestamps/durations, adding support for nested types later.
 
-Enabling an algorithm differently for different types uses either template specialization or SFINAE,
-as discussed in [Specializing Type-Dispatched Code Paths](#specializing-type-dispatched-code-paths).
+Enabling an algorithm differently for different types uses either template specialization or
+concepts, as discussed in [Specializing Type-Dispatched Code Paths](#specializing-type-dispatched-code-paths).
 
 ## Comparing Data Types
 
@@ -1412,33 +1430,51 @@ template <>
 void type_printer::operator()<double>() { std::cout << "double\n"; }
 ```
 
-The second method is to use [SFINAE](https://en.cppreference.com/cpp/language/sfinae) with
-`std::enable_if_t`. This is useful to partially specialize for a set of types with a common trait.
-The following example functor prints `integral` or `floating point` for integral or floating point
-types, respectively.
+The second method is to constrain the `operator()` templates with C++20
+[concepts](https://en.cppreference.com/cpp/language/constraints). This is useful to specialize for a
+set of types with a common property. The following example functor prints `integral` or
+`floating point` for integral or floating point types, respectively.
 
 ```c++
 struct integral_or_floating_point {
-template <typename ColumnType,
-          std::enable_if_t<not std::is_integral<ColumnType>::value and
-                           not std::is_floating_point<ColumnType>::value>* = nullptr>
-void operator()() { std::cout << "neither integral nor floating point\n"; }
+  template <typename ColumnType>
+  void operator()() { std::cout << "neither integral nor floating point\n"; }
 
-template <typename ColumnType,
-          std::enable_if_t<std::is_integral<ColumnType>::value>* = nullptr>
-void operator()() { std::cout << "integral\n"; }
+  template <cuda::std::integral ColumnType>
+  void operator()() { std::cout << "integral\n"; }
 
-template < typename ColumnType,
-           std::enable_if_t<std::is_floating_point<ColumnType>::value>* = nullptr>
-void operator()() { std::cout << "floating point\n"; }
+  template <cuda::std::floating_point ColumnType>
+  void operator()() { std::cout << "floating point\n"; }
 };
 ```
 
-For more info on SFINAE with `std::enable_if`, [see this post](https://eli.thegreenplace.net/2014/sfinae-and-enable_if).
+When several overloads are viable, the compiler picks the most constrained one, so the fallback
+overload needs no constraint. When a single concept is not enough, constrain the template parameter
+with the main concept and put the rest in a `requires` clause:
 
-There are a number of traits defined in `include/cudf/utilities/traits.hpp` that are useful for
-partial specialization of dispatched function objects. For example `is_numeric<T>()` can be used to
-specialize for any numeric type.
+```c++
+template <cudf::concepts::fixed_width ColumnType>
+  requires(not cudf::concepts::chrono<ColumnType>)
+void operator()() { std::cout << "fixed-width, but not a timestamp or duration\n"; }
+```
+
+A disjunction cannot be split this way, so it goes entirely in the `requires` clause:
+
+```c++
+template <typename ColumnType>
+  requires(cudf::concepts::chrono<ColumnType> or cudf::concepts::fixed_point<ColumnType>)
+void operator()() { std::cout << "timestamp, duration, or fixed-point\n"; }
+```
+
+Do not use `std::enable_if_t` in new code. `CUDF_ENABLE_IF` is deprecated.
+
+The concepts in `include/cudf/utilities/concepts.hpp` (namespace `cudf::concepts`) mirror the type
+traits in `include/cudf/utilities/traits.hpp`. Use the standard concepts, such as `cuda::std::integral` and `cuda::std::floating_point`, where libcudf does not define its
+own. Use the `cuda::std` concepts rather than their `std` counterparts; `std::integral` and the
+other integral concepts disagree with `cuda::std` on `__int128_t` and are rejected by pre-commit.
+Prefer concepts over the `is_*<T>()` trait functions in constraints;
+[partial ordering of constraints](https://en.cppreference.com/cpp/language/constraints#Partial_ordering_of_constraints)
+only works with concepts.
 
 # Variable-Size and Nested Data Types
 
@@ -1676,7 +1712,6 @@ within the string.
 
 #### UTF-8
 
-The libcudf strings column only supports UTF-8 encoding for strings data.
 [UTF-8](https://en.wikipedia.org/wiki/UTF-8) is a variable-length character encoding wherein each
 character can be 1-4 bytes. This means the length of a string is not the same as its size in bytes.
 For this reason, it is recommended to use the `cudf::string_view` class to access these characters for
@@ -1684,6 +1719,12 @@ most operations.
 
 The `cudf/strings/detail/utf8.hpp` header also includes some utility methods for reading and writing
 (`to_char_utf8/from_char_utf8`) individual UTF-8 characters to/from byte arrays.
+
+See [Unicode Limitations](../unicode.md) for limits on the Unicode support in libcudf strings
+functions such as character type testing and case conversion.
+
+The libcudf strings column only supports UTF-8 encoding for strings data. Passing a strings column
+containing invalid UTF-8 to any libcudf API is [undefined behavior](#libcudf-does-not-introspect-data).
 
 ### cudf::lists_column_view and cudf::lists_view
 
@@ -1714,6 +1755,13 @@ Use `cudf::empty_like()` to create an empty column from an existing `cudf::colum
 
 cuIO is a component of libcudf that provides GPU-accelerated reading and writing of data file
 formats commonly used in data analytics, including CSV, Parquet, ORC, Avro, and JSON_Lines.
+
+libcudf does not have a binary data type, so as a convenience the Parquet and ORC readers read
+`BINARY` columns, and the Avro reader reads `bytes` columns, as `STRING` columns but the result
+could be [undefined behavior when calling other libcudf APIs](#libcudf-does-not-introspect-data).
+The Parquet reader can instead read these columns as `LIST<UINT8>` by setting
+`cudf::io::reader_column_schema::set_convert_binary_to_strings(false)`, subject to the
+[`size_type`](#cudfsize_type) limit on total bytes.
 
 // TODO: add more detail and move to a separate file.
 

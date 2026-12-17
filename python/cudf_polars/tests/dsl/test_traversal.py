@@ -21,6 +21,7 @@ from cudf_polars.dsl.traversal import (
     make_recursive,
     post_traversal,
     reuse_if_unchanged,
+    reverse_post_traversal,
     traversal,
 )
 from cudf_polars.typing import GenericTransformer
@@ -99,6 +100,22 @@ def test_post_traversal_multi():
     ]
 
 
+def test_reverse_post_traversal_shared_child():
+    dt = DataType(pl.Int8())
+    shared = expr.Col(dt, "shared")
+    left = expr.BinOp(dt, plc.binaryop.BinaryOperator.ADD, shared, shared)
+    right = expr.BinOp(dt, plc.binaryop.BinaryOperator.MUL, shared, shared)
+    root = expr.BinOp(dt, plc.binaryop.BinaryOperator.ADD, left, right)
+
+    nodes = list(reverse_post_traversal([root]))
+    assert len(nodes) == len(set(nodes)) == 4
+    positions = {node: index for index, node in enumerate(nodes)}
+    for parent in nodes:
+        for child in parent.children:
+            assert positions[parent] < positions[child]
+    assert list(reverse_post_traversal([])) == []
+
+
 def rename(e, rec):
     mapping = rec.state["mapping"]
     if isinstance(e, expr.Col) and e.name in mapping:
@@ -175,7 +192,6 @@ def test_rewrite_ir_node():
 
     result = new.evaluate(
         cache={},
-        timer=None,
         context=IRExecutionContext(),
     ).to_polars()
 
@@ -211,7 +227,6 @@ def test_rewrite_scan_node(tmp_path):
 
     result = new.evaluate(
         cache={},
-        timer=None,
         context=IRExecutionContext(),
     ).to_polars()
 
@@ -288,7 +303,6 @@ def test_rewrite_names_and_ops():
 
     got = new_ir.evaluate(
         cache={},
-        timer=None,
         context=IRExecutionContext(),
     ).to_polars()
 

@@ -6,7 +6,10 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, cast
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
+from packaging.version import parse
 
 import polars as pl
 
@@ -49,7 +52,6 @@ from cudf_polars.utils.config import (
     MaxConcurrentIOTasks,
     ParquetOptions,
 )
-from cudf_polars.utils.versions import POLARS_VERSION_LT_142
 
 if TYPE_CHECKING:
     import concurrent.futures
@@ -61,6 +63,8 @@ if TYPE_CHECKING:
 
     import cudf_polars.engine.core
     from cudf_polars.engine.core import StreamingEngine
+
+PYARROW_VERSION_LT_24 = parse(pa.__version__) < parse("24")
 
 
 @pytest.fixture(scope="module")
@@ -254,8 +258,8 @@ def test_cached_parquet_info_hybrid_scan_reader_lazy(tmp_path, df) -> None:
 @pytest.mark.parametrize(
     "paths,expected",
     [
-        ([], 2),
-        (["file.parquet"], 2),
+        ([], 4),
+        (["file.parquet"], 4),
         (["file.parquet", "s3://bucket/file.parquet"], 8),
         (["s3://bucket/file.parquet"], 8),
     ],
@@ -294,7 +298,7 @@ def test_resolve_max_concurrent_io_tasks_local_remote_policy(
 def test_resolve_max_concurrent_io_tasks_partial_override() -> None:
     max_concurrent_io_tasks = MaxConcurrentIOTasks(remote=7)
     assert (
-        resolve_max_concurrent_io_tasks(max_concurrent_io_tasks, ["file.parquet"]) == 2
+        resolve_max_concurrent_io_tasks(max_concurrent_io_tasks, ["file.parquet"]) == 4
     )
     assert (
         resolve_max_concurrent_io_tasks(
@@ -751,6 +755,28 @@ def test_split_scan_hybrid(
     assert_gpu_result_equal(q, engine=streaming_engine)
 
 
+@pytest.mark.skipif(
+    PYARROW_VERSION_LT_24, reason="pyarrow writes Parquet bloom filters from 24.0"
+)
+def test_hybrid_scan_bloom_filters(
+    tmp_path: Path, streaming_engine_factory: Callable[..., StreamingEngine]
+) -> None:
+    streaming_engine = streaming_engine_factory(
+        StreamingOptions(parquet_options={"use_hybrid_scan": True})
+    )
+    source = tmp_path / "bloom.parquet"
+    pq.write_table(
+        pa.table({"y": [f"v{i}" for i in range(1_000)]}),
+        source,
+        row_group_size=250,
+        bloom_filter_options={"y": {"ndv": 1_000, "fpp": 0.0001}},
+    )
+    # Stats keep only the last row group, which holds "v990". A misread bloom
+    # filter would prune it too and return no rows.
+    q = pl.scan_parquet(source).filter(pl.col("y") == "v990")
+    assert_gpu_result_equal(q, engine=streaming_engine)
+
+
 def test_scan_path_mismatch_raises() -> None:
     # This isn't reachable by polars' public API, so we test it directly.
     scan = _make_parquet_scan(
@@ -776,6 +802,7 @@ def test_scan_path_mismatch_raises() -> None:
             scan.parquet_options,
             scan.hive_parts,
             [],
+            None,
             context=ctx,
         )
 
@@ -813,6 +840,7 @@ def test_parquet_split_task_fetches_missing_metadata(tmp_path: Path) -> None:
         2,
         scan.parquet_options,
         scan.hive_parts,
+        scan.lake_options,
         context=IRExecutionContext(),
     )
 
@@ -1062,12 +1090,6 @@ def test_scan_partition_plan_nearest(
     assert plan.flavor == expected_flavor
 
 
-requires_hive_ir = pytest.mark.skipif(
-    POLARS_VERSION_LT_142,
-    reason="hive::HivePartitionedDf not exposed in the logical plan before 1.42",
-)
-
-
 @pytest.fixture
 def hive_root(tmp_path: Path) -> Path:
     """Hive dataset with several row groups per file, to allow file splitting."""
@@ -1081,7 +1103,6 @@ def hive_root(tmp_path: Path) -> Path:
     return root
 
 
-@requires_hive_ir
 @pytest.mark.parametrize("target_partition_size", [1_000, 1_000_000])
 @pytest.mark.parametrize("use_hybrid_scan", [True, False])
 @pytest.mark.parametrize(
@@ -1113,7 +1134,6 @@ def test_hive_partitioned_streaming_scan(
     assert_gpu_result_equal(q, engine=streaming_engine, check_row_order=False)
 
 
-@requires_hive_ir
 def test_hive_partitioned_split_tasks_slice_partitions(
     hive_root: Path, streaming_engine: StreamingEngine
 ) -> None:
@@ -1146,7 +1166,6 @@ def test_hive_partitioned_split_tasks_slice_partitions(
     ]
 
 
-@requires_hive_ir
 def test_hive_partitioned_fused_tasks_slice_partitions(
     hive_root: Path, streaming_engine: StreamingEngine
 ) -> None:
@@ -1169,7 +1188,6 @@ def test_hive_partitioned_fused_tasks_slice_partitions(
     assert [parts.df.rows() for parts in hive_parts] == [[(0,), (1,)], [(2,)]]
 
 
-@requires_hive_ir
 @pytest.mark.parametrize("target_partition_size", [1_000, 1_000_000])
 def test_hive_only_projection_with_prefetched_metadata(
     hive_root: Path,

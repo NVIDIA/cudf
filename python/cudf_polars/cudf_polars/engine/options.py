@@ -10,11 +10,13 @@ import dataclasses
 import json
 import os
 import textwrap
-from typing import TYPE_CHECKING, Any, Literal
+import warnings
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import kvikio
 
-from rapidsmpf.config import Options
+from rapidsmpf.config import Options, get_environment_variables
+from rapidsmpf.config_defaults import DEFAULTS as _RAPIDSMPF_DEFAULTS
 from rapidsmpf.utils.string import parse_boolean
 
 from cudf_polars.engine.hardware_binding import (
@@ -22,17 +24,17 @@ from cudf_polars.engine.hardware_binding import (
 )
 from cudf_polars.utils.config import (
     UNSPECIFIED,
-    DynamicPlanningOptions,
     MaxConcurrentIOTasks,
     MemoryResourceConfig,
     Unspecified,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from cudf_polars.quent import QuentConfig
     from cudf_polars.utils.config import (
+        DynamicPlanningOptions,
         JoinFilterPushdownOptions,
         ParquetOptions,
     )
@@ -46,10 +48,6 @@ __all__: list[str] = [
 
 def _parse_remote_io_backend(value: str) -> kvikio.RemoteIOBackend:
     return kvikio.RemoteIOBackend[value.upper()]
-
-
-def _parse_reactor_dispatch(value: str) -> kvikio.RemoteReactorDispatch:
-    return kvikio.RemoteReactorDispatch[value.upper()]
 
 
 def _opt(
@@ -71,7 +69,8 @@ def _opt(
         :class:`StreamingOptions` is instantiated without an explicit value for
         this field, the factory reads the environment variable (if set) on the constructing
         process.  ``None`` means no environment variable; the field defaults to
-        *default*.
+        *default*. As in rapidsmpf, the part of a ``RAPIDSMPF_*`` name after
+        the prefix is case-insensitive.
     coerce
         Callable used to convert the raw env-var string to the field's type.
         Defaults to ``str`` (no conversion).
@@ -83,7 +82,11 @@ def _opt(
 
     def _default() -> Any:
         if env_var:
-            raw = os.environ.get(env_var)
+            if env_var.startswith("RAPIDSMPF_"):
+                key = env_var.removeprefix("RAPIDSMPF_").lower()
+                raw = _read_rapidsmpf_env().get(key)
+            else:
+                raw = os.environ.get(env_var)
             if raw is not None:
                 return coerce(raw)
         return default
@@ -111,6 +114,100 @@ def _category_opts(
     return result
 
 
+_UNKNOWN_RAPIDSMPF_ENV_MODE_VAR = "CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE"
+_UnknownRapidsmpfEnvMode = Literal["warn", "forward", "raise", "drop"]
+_UNKNOWN_RAPIDSMPF_ENV_MODES = get_args(_UnknownRapidsmpfEnvMode)
+
+
+def _read_rapidsmpf_env() -> dict[str, str]:
+    """
+    Read the ``RAPIDSMPF_*`` environment variables.
+
+    Like in rapidsmpf, the option names are case-insensitive: the part of a
+    variable name after the prefix is trimmed and lower cased.
+
+    Returns
+    -------
+    Mapping of option name to value.
+
+    Raises
+    ------
+    ValueError
+        If two variables map to the same option name.
+    """
+    ret: dict[str, str] = {}
+    names: dict[str, str] = {}
+    for suffix, value in get_environment_variables().items():
+        key = suffix.strip().lower()
+        name = f"RAPIDSMPF_{suffix}"
+        if key in ret:
+            raise ValueError(
+                f"{names[key]} and {name} both set the rapidsmpf option {key!r}"
+            )
+        ret[key] = value
+        names[key] = name
+    return ret
+
+
+def _read_extra_rapidsmpf_options() -> dict[str, str] | Unspecified:
+    """Read the ``RAPIDSMPF_*`` variables that no other field reads."""
+    field_keys = {
+        f.metadata["env_var"].removeprefix("RAPIDSMPF_").lower()
+        for f in dataclasses.fields(StreamingOptions)
+        if (f.metadata.get("env_var") or "").startswith("RAPIDSMPF_")
+    }
+    extra = {k: v for k, v in _read_rapidsmpf_env().items() if k not in field_keys}
+    return extra or UNSPECIFIED
+
+
+def _forward_rapidsmpf_env(
+    env: Mapping[str, str],
+    *,
+    mode: str | None = None,
+) -> dict[str, str]:
+    """
+    Return the rapidsmpf options to forward to rapidsmpf.
+
+    Parameters
+    ----------
+    env
+        Mapping of rapidsmpf option name to value, such as the result of
+        :func:`_read_rapidsmpf_env`.
+    mode
+        The policy for variables whose option name is not in
+        ``rapidsmpf.config_defaults.DEFAULTS``. ``None`` reads
+        ``CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE``, defaulting to ``"raise"``.
+
+    Returns
+    -------
+    Mapping of lower case option name to value.
+    """
+    if mode is None:
+        mode = os.environ.get(_UNKNOWN_RAPIDSMPF_ENV_MODE_VAR, "raise")
+    if mode not in _UNKNOWN_RAPIDSMPF_ENV_MODES:
+        raise ValueError(
+            f"unknown_rapidsmpf_env_mode must be one of "
+            f"{_UNKNOWN_RAPIDSMPF_ENV_MODES}, got {mode!r}"
+        )
+    ret: dict[str, str] = {}
+    for key, value in env.items():
+        if key not in _RAPIDSMPF_DEFAULTS:
+            msg = (
+                f"RAPIDSMPF_{key.upper()} is not a rapidsmpf option known to the "
+                "installed rapidsmpf. Check the spelling or the rapidsmpf version. "
+                "Set unknown_rapidsmpf_env_mode (env: "
+                f"{_UNKNOWN_RAPIDSMPF_ENV_MODE_VAR}) to change how it is handled."
+            )
+            if mode == "raise":
+                raise ValueError(msg)
+            if mode == "drop":
+                continue
+            if mode == "warn":
+                warnings.warn(msg, UserWarning, stacklevel=3)
+        ret[key] = value
+    return ret
+
+
 def _parse_memory_resource_config(value: str) -> MemoryResourceConfig:
     """Argparse ``type`` callback: parse a JSON string into a :class:`MemoryResourceConfig`."""
     return MemoryResourceConfig(**json.loads(value))
@@ -125,7 +222,7 @@ def _parse_hardware_binding(value: str) -> HardwareBindingPolicy:
     return HardwareBindingPolicy(**json.loads(value))
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(kw_only=True)
 class StreamingOptions:
     """
     High-level configuration for the cudf-polars streaming executor and RapidsMPF.
@@ -135,17 +232,19 @@ class StreamingOptions:
       - **Executor**: query execution and partitioning behavior.
       - **Engine**: Polars integration, IO configuration, hardware binding.
 
-    All fields default to :data:`UNSPECIFIED` and follow this precedence:
-      1. Explicit value.
-      2. Environment variable.
-      3. Built-in default.
+    All fields are keyword-only. They default to :data:`UNSPECIFIED` and follow
+    this precedence:
+
+    1. Explicit value.
+    2. Environment variable.
+    3. Built-in default.
 
     Parameters
     ----------
     num_streaming_threads
         Threads used to execute coroutines.
         Env: ``RAPIDSMPF_NUM_STREAMING_THREADS``.
-        Default: ``1``.
+        Default: ``4``.
         Category: rapidsmpf.
     num_streams
         CUDA streams for concurrent GPU execution.
@@ -168,15 +267,28 @@ class StreamingOptions:
         Env: ``RAPIDSMPF_MEMORY_RESERVE_TIMEOUT``.
         Default: ``"100ms"``.
         Category: rapidsmpf.
+    memory_reserve_spill_on_timeout
+        When a memory reservation reaches ``memory_reserve_timeout``, ask the
+        spill thread for room for it before forcing progress.
+        Env: ``RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT``.
+        Default: ``False``.
+        Category: rapidsmpf.
     allow_overbooking_by_default
         Allow overallocation in reservation APIs.
         Env: ``RAPIDSMPF_ALLOW_OVERBOOKING_BY_DEFAULT``.
         Default: ``True``.
         Category: rapidsmpf.
+    max_reservation_events
+        Maximum reservation-event records retained between drains while
+        recording. Additional events are dropped and counted.
+        Env: ``RAPIDSMPF_MAX_RESERVATION_EVENTS``.
+        Default: ``1000000``.
+        Category: rapidsmpf.
     pinned_memory
         Enable pinned host memory.
         Env: ``RAPIDSMPF_PINNED_MEMORY``.
-        Default: ``True``.
+        Default: ``True`` if the system supports pinned memory resources,
+        otherwise ``False``.
         Category: rapidsmpf.
     pinned_initial_pool_size
         Initial pinned memory pool size (bytes).
@@ -213,12 +325,17 @@ class StreamingOptions:
         Env: ``RAPIDSMPF_DISK_SPILL_DIR``.
         Default: disabled.
         Category: rapidsmpf.
-    unbounded_file_read_cache
+    experimental_unbounded_file_read_cache
         Cache file-read results in the Context's message storage.
         Accepts a memory type (``"host"``, ``"pinned"``, ``"device"``) or
-        ``"disabled"``. Primarily for benchmarking. Each file slice must be
-        read with identical parameters (see rapidsmpf docs).
-        Env: ``RAPIDSMPF_UNBOUNDED_FILE_READ_CACHE``.
+        ``"disabled"``. The first read of a file slice is cached in the given
+        memory type and later reads of the exact same slice reuse the copy.
+        The cache is unbounded and lives as long as the Engine. Primarily for
+        benchmarking. Each file slice must always be read with identical
+        parameters, such as filters and schemas. This is not validated, and
+        differing parameters may return incorrect data.
+        Experimental: may be changed or removed without a deprecation period.
+        Env: ``CUDF_POLARS__EXPERIMENTAL_UNBOUNDED_FILE_READ_CACHE``.
         Default: ``"disabled"``.
         Category: rapidsmpf.
     ucxx_progress_mode
@@ -227,10 +344,41 @@ class StreamingOptions:
         Env: ``RAPIDSMPF_UCXX_PROGRESS_MODE``.
         Default: ``"thread-blocking"``.
         Category: rapidsmpf.
+    extra_rapidsmpf_options
+        Mapping of rapidsmpf option name to value, for options that have no
+        other field. Option names are case-insensitive. The other fields take
+        precedence over it.
+        Env: ``RAPIDSMPF_*`` variables that no other field reads.
+        Default: no extra options.
+        Category: rapidsmpf.
+    unknown_rapidsmpf_env_mode
+        Policy for ``extra_rapidsmpf_options`` that rapidsmpf does not
+        recognize:
+
+        - ``"raise"``: raise :exc:`ValueError`.
+        - ``"warn"``: forward them with a warning.
+        - ``"forward"``: forward them without a warning.
+        - ``"drop"``: leave them out.
+
+        This option itself is not forwarded.
+        Env: ``CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE``.
+        Default: ``"raise"``.
+        Category: rapidsmpf.
     num_py_executors
         Workers for the internal Python ``ThreadPoolExecutor``.
         Env: ``CUDF_POLARS__EXECUTOR__NUM_PY_EXECUTORS``.
         Default: ``8``.
+        Category: executor.
+    kvikio_nthreads
+        Number of threads in kvikio's thread pool. The pool serves local file
+        I/O under both backends, and remote I/O under ``EASY_THREADPOOL``.
+        With ``EASY_THREADPOOL`` and local files, consider setting this too:
+        the default of 256 is sized for cloud object stores, where each thread
+        waits on one network request. Local reads need far fewer threads;
+        the ``MULTI_POLL`` default of 16 is a good starting point.
+        Env: ``CUDF_POLARS__EXECUTOR__KVIKIO_NTHREADS``, then ``KVIKIO_NTHREADS``.
+        Default: ``16`` for the ``MULTI_POLL`` backend, ``256`` for
+        ``EASY_THREADPOOL``.
         Category: executor.
     kvikio_statistics
         Collect KvikIO I/O statistics, reachable through
@@ -262,12 +410,6 @@ class StreamingOptions:
         Env: ``CUDF_POLARS__EXECUTOR__KVIKIO_REACTOR_COUNT``.
         Default: ``24``.
         Category: executor.
-    kvikio_reactor_dispatch
-        How sub-ranges of one read are distributed across reactor threads under
-        the ``MULTI_POLL`` remote I/O backend.
-        Env: ``CUDF_POLARS__EXECUTOR__KVIKIO_REACTOR_DISPATCH``.
-        Default: ``kvikio.RemoteReactorDispatch.PER_CHUNK``.
-        Category: executor.
     kvikio_request_ceiling
         Maximum number of concurrent in-flight requests across all reactor
         threads under the ``MULTI_POLL`` remote I/O backend. 0 means unlimited.
@@ -287,13 +429,20 @@ class StreamingOptions:
         Env: ``CUDF_POLARS__EXECUTOR__FALLBACK_MODE``.
         Default: ``"warn"``.
         Category: executor.
+    rank_local_cpu_compute
+        When to evaluate operations on the CPU with Polars (``"never"``,
+        ``"on_oom"``, ``"always"``).
+        Env: ``CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE``.
+        Default: ``"never"``.
+        Category: executor.
     max_rows_per_partition
         Maximum rows per partition.
         Env: ``CUDF_POLARS__EXECUTOR__MAX_ROWS_PER_PARTITION``.
         Default: ``1_000_000``.
         Category: executor.
     broadcast_limit
-        Maximum byte size for broadcast joins.
+        Byte threshold that may guide broadcast strategy selection using
+        estimated sizes. Not a memory cap.
         Env: ``CUDF_POLARS__EXECUTOR__BROADCAST_LIMIT``.
         Default: ``"auto"``.
         Category: executor.
@@ -303,10 +452,12 @@ class StreamingOptions:
         Default: auto.
         Category: executor.
     dynamic_planning
-        Dynamic planning config, dict or
-        :class:`~cudf_polars.utils.config.DynamicPlanningOptions`. ``None`` disables.
-        Env: ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING``.
-        Default: enabled.
+        Runtime planning config, dict or
+        :class:`~cudf_polars.utils.config.DynamicPlanningOptions`.
+        ``from_dict`` treats ``None`` as unspecified, as for other fields.
+        Env: ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__SAMPLE_BYTE_COUNT``
+        and ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__INFER_ORDERING``.
+        Default: auto.
         Category: executor.
     join_filter_pushdown
         Config for join filter pushdown optimizations, dict or
@@ -380,8 +531,14 @@ class StreamingOptions:
     memory_reserve_timeout: str | Unspecified = _opt(
         "rapidsmpf", "RAPIDSMPF_MEMORY_RESERVE_TIMEOUT"
     )
+    memory_reserve_spill_on_timeout: bool | Unspecified = _opt(
+        "rapidsmpf", "RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT", parse_boolean
+    )
     allow_overbooking_by_default: bool | Unspecified = _opt(
         "rapidsmpf", "RAPIDSMPF_ALLOW_OVERBOOKING_BY_DEFAULT", parse_boolean
+    )
+    max_reservation_events: int | Unspecified = _opt(
+        "rapidsmpf", "RAPIDSMPF_MAX_RESERVATION_EVENTS", int
     )
     pinned_memory: bool | Unspecified = _opt(
         "rapidsmpf", "RAPIDSMPF_PINNED_MEMORY", parse_boolean
@@ -402,12 +559,19 @@ class StreamingOptions:
         "rapidsmpf", "RAPIDSMPF_PERIODIC_SPILL_CHECK"
     )
     disk_spill_dir: str | Unspecified = _opt("rapidsmpf", "RAPIDSMPF_DISK_SPILL_DIR")
-    unbounded_file_read_cache: str | Unspecified = _opt(
-        "rapidsmpf", "RAPIDSMPF_UNBOUNDED_FILE_READ_CACHE"
+    experimental_unbounded_file_read_cache: str | Unspecified = _opt(
+        "rapidsmpf", "CUDF_POLARS__EXPERIMENTAL_UNBOUNDED_FILE_READ_CACHE"
     )
     ucxx_progress_mode: (
         Literal["polling", "thread-blocking", "thread-polling"] | Unspecified
     ) = _opt("rapidsmpf", "RAPIDSMPF_UCXX_PROGRESS_MODE")
+    extra_rapidsmpf_options: dict[str, str] | Unspecified = dataclasses.field(
+        default_factory=_read_extra_rapidsmpf_options,
+        metadata={"category": "rapidsmpf", "env_var": None},
+    )
+    unknown_rapidsmpf_env_mode: (
+        Literal["warn", "forward", "raise", "drop"] | Unspecified
+    ) = _opt("rapidsmpf", _UNKNOWN_RAPIDSMPF_ENV_MODE_VAR)
     # ---- Executor ----
     num_py_executors: int | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__NUM_PY_EXECUTORS", int
@@ -432,11 +596,6 @@ class StreamingOptions:
     kvikio_reactor_count: int | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__KVIKIO_REACTOR_COUNT", int
     )
-    kvikio_reactor_dispatch: kvikio.RemoteReactorDispatch | Unspecified = _opt(
-        "executor",
-        "CUDF_POLARS__EXECUTOR__KVIKIO_REACTOR_DISPATCH",
-        _parse_reactor_dispatch,
-    )
     kvikio_request_ceiling: int | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__KVIKIO_REQUEST_CEILING", int
     )
@@ -448,6 +607,9 @@ class StreamingOptions:
     fallback_mode: str | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__FALLBACK_MODE"
     )
+    rank_local_cpu_compute: str | Unspecified = _opt(
+        "executor", "CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE"
+    )
     max_rows_per_partition: int | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__MAX_ROWS_PER_PARTITION", int
     )
@@ -457,11 +619,11 @@ class StreamingOptions:
     target_partition_size: int | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__TARGET_PARTITION_SIZE", int
     )
-    dynamic_planning: dict[str, Any] | DynamicPlanningOptions | None | Unspecified = (
+    dynamic_planning: dict[str, Any] | DynamicPlanningOptions | Unspecified | None = (
         _opt("executor")
     )
     join_filter_pushdown: (
-        dict[str, Any] | JoinFilterPushdownOptions | None | Unspecified
+        dict[str, Any] | JoinFilterPushdownOptions | Unspecified | None
     ) = _opt("executor")
     sink_to_directory: bool | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__SINK_TO_DIRECTORY", parse_boolean
@@ -469,7 +631,7 @@ class StreamingOptions:
     parallel_sink_batches: bool | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__PARALLEL_SINK_BATCHES", parse_boolean
     )
-    quent_context: QuentConfig | None | Unspecified = _opt(
+    quent_context: QuentConfig | Unspecified | None = _opt(
         "executor",
     )
 
@@ -488,18 +650,52 @@ class StreamingOptions:
     # Conversion helpers used by the engines
     # ------------------------------------------------------------------
 
-    def to_rapidsmpf_options(self) -> Options:
+    def to_rapidsmpf_options(
+        self,
+        *,
+        unknown_rapidsmpf_env_mode: _UnknownRapidsmpfEnvMode | None = None,
+    ) -> Options:
         """
         Build a ``rapidsmpf.config.Options`` from the RapidsMPF fields.
 
-        ``RAPIDSMPF_*`` environment variables are resolved at
-        :class:`StreamingOptions` construction time, so any field still
-        :data:`UNSPECIFIED` here has no environment variable and no explicit value; the
-        rapidsmpf C++ library will apply its own built-in default for those.
+        Starts from ``extra_rapidsmpf_options`` and sets the other RapidsMPF
+        fields that are not :data:`UNSPECIFIED` on top, so they take precedence.
+        The rapidsmpf C++ library applies its own built-in default for options
+        that are not set.
+
+        Extra options that rapidsmpf does not recognize are handled by a policy:
+
+        - ``"raise"``: raise :exc:`ValueError`.
+        - ``"warn"``: forward them with a warning.
+        - ``"forward"``: forward them without a warning.
+        - ``"drop"``: leave them out.
+
+        Parameters
+        ----------
+        unknown_rapidsmpf_env_mode
+            The policy to use. ``None`` uses the ``unknown_rapidsmpf_env_mode``
+            field of this :class:`StreamingOptions`.
+
+        Returns
+        -------
+        The rapidsmpf options.
+
+        Raises
+        ------
+        ValueError
+            If the mode is ``"raise"`` and an extra option is not recognized
+            by rapidsmpf, or if the mode is not a valid mode.
         """
-        return Options(
-            {k: str(v) for k, v in _category_opts(self, "rapidsmpf").items()}
+        fields = _category_opts(self, "rapidsmpf")
+        field_mode = fields.pop("unknown_rapidsmpf_env_mode", "raise")
+        extra = _forward_rapidsmpf_env(
+            {
+                k.strip().lower(): str(v)
+                for k, v in fields.pop("extra_rapidsmpf_options", {}).items()
+            },
+            mode=unknown_rapidsmpf_env_mode or field_mode,
         )
+        return Options(extra | {k: str(v) for k, v in fields.items()})
 
     def to_executor_options(self) -> dict[str, Any]:
         """
@@ -613,20 +809,6 @@ class StreamingOptions:
             v = getattr(args, attr, None)
             return UNSPECIFIED if v is None else v
 
-        # dynamic_planning is a BooleanOptionalAction with default=None, so
-        # dyn is True only when --dynamic-planning was passed explicitly,
-        # False only for --no-dynamic-planning, and None when absent.
-        # An explicit True must be preserved (not UNSPECIFIED), otherwise an
-        # env var disabling dynamic planning would silently override it.
-        dyn = getattr(args, "dynamic_planning", None)
-        dynamic_planning: Any = (
-            UNSPECIFIED
-            if dyn is None
-            else None
-            if dyn is False
-            else DynamicPlanningOptions()
-        )
-
         # target_partition_size: canonical dest from _add_cli_args; fall back to
         # "blocksize" for legacy benchmark scripts that predate this module.
         target_partition_size = (
@@ -644,7 +826,6 @@ class StreamingOptions:
         }
         special_cased = {
             "target_partition_size": target_partition_size,
-            "dynamic_planning": dynamic_planning,
         }
         kwargs: dict[str, Any] = {
             f.name: special_cased.get(
@@ -685,7 +866,7 @@ class StreamingOptions:
             type=int,
             help=textwrap.dedent("""\
                 Number of threads used to execute coroutines. Must be > 0.
-                Env: RAPIDSMPF_NUM_STREAMING_THREADS. Built-in default: 1."""),
+                Env: RAPIDSMPF_NUM_STREAMING_THREADS. Built-in default: 4."""),
         )
         g.add_argument(
             "--num-streams",
@@ -725,6 +906,15 @@ class StreamingOptions:
                 Env: RAPIDSMPF_MEMORY_RESERVE_TIMEOUT. Built-in default: 100ms."""),
         )
         g.add_argument(
+            "--memory-reserve-spill-on-timeout",
+            dest="memory_reserve_spill_on_timeout",
+            default=None,
+            action=argparse.BooleanOptionalAction,
+            help=textwrap.dedent("""\
+                Ask the spill thread for room when a memory reservation times out.
+                Env: RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT. Built-in default: false."""),
+        )
+        g.add_argument(
             "--allow-overbooking",
             dest="allow_overbooking_by_default",
             default=None,
@@ -734,13 +924,22 @@ class StreamingOptions:
                 Env: RAPIDSMPF_ALLOW_OVERBOOKING_BY_DEFAULT. Built-in default: true."""),
         )
         g.add_argument(
+            "--max-reservation-events",
+            dest="max_reservation_events",
+            default=None,
+            type=int,
+            help=textwrap.dedent("""\
+                Maximum reservation-event records retained between drains.
+                Env: RAPIDSMPF_MAX_RESERVATION_EVENTS. Built-in default: 1000000."""),
+        )
+        g.add_argument(
             "--pinned-memory",
             dest="pinned_memory",
             default=None,
             action=argparse.BooleanOptionalAction,
             help=textwrap.dedent("""\
                 Enable pinned host memory if available on the system.
-                Env: RAPIDSMPF_PINNED_MEMORY. Default: true."""),
+                Env: RAPIDSMPF_PINNED_MEMORY. Default: true if supported."""),
         )
         g.add_argument(
             "--pinned-initial-pool-size",
@@ -801,14 +1000,25 @@ class StreamingOptions:
                 Env: RAPIDSMPF_DISK_SPILL_DIR. Built-in default: disabled."""),
         )
         g.add_argument(
-            "--unbounded-file-read-cache",
-            dest="unbounded_file_read_cache",
+            "--experimental-unbounded-file-read-cache",
+            dest="experimental_unbounded_file_read_cache",
             default=None,
             type=str,
             help=textwrap.dedent("""\
                 Cache file-read results in the Context's message storage.
                 One of "host", "pinned", "device", or "disabled".
-                Env: RAPIDSMPF_UNBOUNDED_FILE_READ_CACHE. Built-in default: disabled."""),
+                Env: CUDF_POLARS__EXPERIMENTAL_UNBOUNDED_FILE_READ_CACHE. Built-in default: disabled."""),
+        )
+        g.add_argument(
+            "--unknown-rapidsmpf-env-mode",
+            dest="unknown_rapidsmpf_env_mode",
+            default=None,
+            type=str,
+            choices=_UNKNOWN_RAPIDSMPF_ENV_MODES,
+            help=textwrap.dedent("""\
+                How to handle RAPIDSMPF_* environment variables that rapidsmpf
+                does not recognize: forward with a warning, forward, raise, or drop.
+                Env: CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE. Built-in default: raise."""),
         )
         g.add_argument(
             "--hardware-binding",
@@ -872,6 +1082,16 @@ class StreamingOptions:
                 Env: CUDF_POLARS__EXECUTOR__FALLBACK_MODE. Built-in default: warn."""),
         )
         g.add_argument(
+            "--rank-local-cpu-compute",
+            dest="rank_local_cpu_compute",
+            default=None,
+            type=str,
+            choices=["never", "on_oom", "always"],
+            help=textwrap.dedent("""\
+                When to evaluate operations on the CPU with Polars.
+                Env: CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE. Built-in default: never."""),
+        )
+        g.add_argument(
             "--max-rows-per-partition",
             dest="max_rows_per_partition",
             default=None,
@@ -887,7 +1107,8 @@ class StreamingOptions:
             default=None,
             type=int,
             help=textwrap.dedent("""\
-                Maximum byte size for broadcast joins. 0 = auto.
+                Byte threshold that may guide broadcast strategy selection using
+                estimated sizes. Not a memory cap. 0 = auto.
                 Env: CUDF_POLARS__EXECUTOR__BROADCAST_LIMIT."""),
         )
         g.add_argument(
@@ -898,15 +1119,6 @@ class StreamingOptions:
             help=textwrap.dedent("""\
                 Target IO partition size in bytes. 0 = auto.
                 Env: CUDF_POLARS__EXECUTOR__TARGET_PARTITION_SIZE. Built-in default: auto."""),
-        )
-        g.add_argument(
-            "--dynamic-planning",
-            dest="dynamic_planning",
-            default=None,
-            action=argparse.BooleanOptionalAction,
-            help=textwrap.dedent("""\
-                Enable dynamic planning. Use --no-dynamic-planning to disable.
-                Env: CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING. Built-in default: enabled."""),
         )
         g.add_argument(
             "--parquet-options",

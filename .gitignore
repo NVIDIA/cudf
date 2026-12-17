@@ -10,6 +10,7 @@ __pycache__
 .vscode
 *.swp
 *.pytest_cache
+devcontainer-lock.json
 DartConfiguration.tcl
 .DS_Store
 *.manifest
@@ -33,10 +34,6 @@ python/cudf/*.ipynb
 python/cudf/.ipynb_checkpoints
 python/*/record.txt
 python/cudf/cudf/core/udf/*.ptx
-python/cudf_kafka/*/_lib/**/*.cpp
-python/cudf_kafka/*/_lib/**/*.h
-python/custreamz/*/_lib/**/*.cpp
-python/custreamz/*/_lib/**/*.h
 .Python
 env/
 develop-eggs/
@@ -64,6 +61,7 @@ htmlcov/
 .cache
 nosetests.xml
 coverage.xml
+/coverage-results/
 junit-cudf.xml
 *.cover
 .hypothesis/
@@ -98,6 +96,7 @@ cpp/thirdparty/googletest/
 ## Doxygen
 cpp/doxygen/html
 cpp/doxygen/xml
+java/doxygen/xml
 
 #Java
 target
@@ -171,6 +170,7 @@ dask-worker-space/
 # Sphinx docs & build artifacts
 docs/cudf/source/cudf/api_docs/api/*
 docs/cudf/source/cudf/example_output/*
+docs/cudf/source/java/api
 _html
 _text
 jupyter_execute

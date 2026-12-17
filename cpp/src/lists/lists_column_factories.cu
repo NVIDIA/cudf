@@ -8,11 +8,10 @@
 #include <cudf/column/column_view.hpp>
 #include <cudf/detail/gather.cuh>
 #include <cudf/detail/sizes_to_offsets_iterator.cuh>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/lists/detail/lists_column_factories.hpp>
 #include <cudf/utilities/memory_resource.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cuda/iterator>
 #include <cuda/stream>
@@ -47,19 +46,14 @@ std::unique_ptr<cudf::column> make_lists_column_from_scalar(list_scalar const& v
   auto null_mask       = cudf::detail::create_null_mask(1, null_mask_state, stream, row_mr);
 
   if (size == 1) {
-    auto child = std::make_unique<column>(value.view(), stream, mr.get_output_mr());
+    auto child = std::make_unique<column>(value.view(), stream, mr);
     return make_lists_column(
       1, std::move(offsets), std::move(child), null_count, std::move(null_mask));
   }
 
   auto children_views   = std::vector<column_view>{offsets->view(), value.view()};
-  auto one_row_col_view = column_view(data_type{type_id::LIST},
-                                      1,
-                                      nullptr,
-                                      reinterpret_cast<bitmask_type const*>(null_mask.data()),
-                                      null_count,
-                                      0,
-                                      children_views);
+  auto one_row_col_view = column_view(
+    data_type{type_id::LIST}, 1, nullptr, null_mask.data(), null_count, 0, children_views);
 
   auto begin = cuda::make_constant_iterator(0);
   auto res   = cudf::detail::gather(table_view({one_row_col_view}),
@@ -89,7 +83,7 @@ std::unique_ptr<column> make_all_nulls_lists_column(size_type size,
 {
   auto offsets = [&] {
     auto offsets_buff =
-      cudf::detail::make_zeroed_device_uvector_async<int32_t>(size + 1, stream, mr.get_output_mr());
+      cudf::detail::make_zeroed_device_buffer_async<int32_t>(size + 1, stream, mr.get_output_mr());
     return std::make_unique<column>(
       std::move(offsets_buff), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0);
   }();
@@ -113,7 +107,7 @@ std::unique_ptr<column> make_lists_column(size_type num_rows,
                                           std::unique_ptr<column> offsets_column,
                                           std::unique_ptr<column> child_column,
                                           size_type null_count,
-                                          cuda::device_buffer<std::byte>&& null_mask)
+                                          cuda::device_buffer<cudf::bitmask_type>&& null_mask)
 {
   if (null_count > 0) { CUDF_EXPECTS(null_mask.size() > 0, "Column with nulls must be nullable."); }
   CUDF_EXPECTS(
@@ -126,12 +120,14 @@ std::unique_ptr<column> make_lists_column(size_type num_rows,
   children.emplace_back(std::move(offsets_column));
   children.emplace_back(std::move(child_column));
 
-  return std::make_unique<column>(cudf::data_type{type_id::LIST},
-                                  num_rows,
-                                  rmm::device_buffer{},
-                                  std::move(null_mask),
-                                  null_count,
-                                  std::move(children));
+  return std::make_unique<column>(
+    cudf::data_type{type_id::LIST},
+    num_rows,
+    cuda::device_buffer<std::byte>{cudf::get_default_stream(),
+                                   cudf::get_current_device_resource_ref()},
+    std::move(null_mask),
+    null_count,
+    std::move(children));
 }
 
 }  // namespace cudf

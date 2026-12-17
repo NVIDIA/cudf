@@ -237,6 +237,21 @@ def test_size_bytes():
     assert df._size_bytes == 24
 
 
+@pytest.mark.parametrize("n", [0, 3])
+@pytest.mark.parametrize("name", ["n", ""])
+def test_null_column_roundtrip(n, name):
+    stream = get_cuda_stream()
+    df = pl.DataFrame(
+        {
+            name: pl.Series([None] * n, dtype=pl.Null),
+            "a": pl.Series(range(n), dtype=pl.Int64),
+        }
+    )
+    result = DataFrame.from_polars(df, stream=stream)
+    assert result.column_map[name].obj.type().id() == plc.TypeId.INT8
+    assert_frame_equal(result.to_polars(), df)
+
+
 def test_to_polars_time():
     stream = get_cuda_stream()
     values = pl.Series(
@@ -245,7 +260,6 @@ def test_to_polars_time():
     time_column = plc.unary.bit_cast(
         plc.Column.from_arrow(values, stream=stream),
         plc.DataType(plc.TypeId.TIMESTAMP_NANOSECONDS),
-        stream=stream,
     )
     other = pl.Series("a", [4, 3, 2, 1], dtype=pl.Int64)
     df = DataFrame(

@@ -21,6 +21,7 @@
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
 #include <cuda/iterator>
+#include <cuda/memory_resource>
 #include <thrust/host_vector.h>
 
 #include <filesystem>
@@ -104,7 +105,7 @@ struct hybrid_scan_fn {
   bool use_page_index;
   cudf::io::parquet_reader_options const& options;
   cuda::stream_ref const stream;
-  rmm::device_async_resource_ref const mr;
+  cuda::mr::device_resource_ref const mr;
   void operator()() const
   {
     CUDF_FUNC_RANGE();
@@ -148,7 +149,7 @@ auto hybrid_scan_pipelined(io_source const& io_source,
                            split_strategy split_strategy,
                            bool use_page_index,
                            rmm::cuda_stream_pool const& stream_pool,
-                           rmm::device_async_resource_ref mr)
+                           cuda::mr::device_resource_ref mr)
 {
   CUDF_FUNC_RANGE();
 
@@ -166,7 +167,7 @@ auto hybrid_scan_pipelined(io_source const& io_source,
   auto reader =
     std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(*footer_buffer, options);
 
-  auto const metadata = std::move(reader->parquet_metadata());
+  auto const metadata = reader->parquet_metadata();
 
   auto const row_groups_indices = reader->all_row_groups(options);
 
@@ -186,7 +187,7 @@ auto hybrid_scan_pipelined(io_source const& io_source,
   readers.emplace_back(std::move(reader));
   for (cudf::size_type i = 1; i < num_partitions; ++i) {
     readers.emplace_back(
-      std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(metadata, options));
+      std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(*metadata, options));
   }
 
   if constexpr (verbose) { timer.print_elapsed_millis(); }

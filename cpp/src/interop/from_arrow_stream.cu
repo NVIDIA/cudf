@@ -12,8 +12,7 @@
 #include <cudf/interop.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/table/table.hpp>
-
-#include <rmm/resource_ref.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/stream>
 
@@ -32,7 +31,7 @@ namespace {
 
 std::unique_ptr<column> make_empty_column_from_schema(ArrowSchema const* schema,
                                                       cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr)
+                                                      cudf::memory_resources mr)
 {
   ArrowSchemaView schema_view;
   NANOARROW_THROW_NOT_OK(ArrowSchemaViewInit(&schema_view, schema, nullptr));
@@ -42,7 +41,7 @@ std::unique_ptr<column> make_empty_column_from_schema(ArrowSchema const* schema,
     case type_id::EMPTY: {
       return std::make_unique<column>(data_type(type_id::EMPTY),
                                       0,
-                                      rmm::device_buffer{},
+                                      cuda::device_buffer<std::byte>{stream, mr.get_output_mr()},
                                       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
                                       0);
     }
@@ -78,7 +77,7 @@ std::unique_ptr<column> make_empty_column_from_schema(ArrowSchema const* schema,
 
 std::unique_ptr<table> from_arrow_stream(ArrowArrayStream* input,
                                          cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         cudf::memory_resources mr)
 {
   CUDF_EXPECTS(input != nullptr, "input ArrowArrayStream must not be NULL", std::invalid_argument);
 
@@ -130,16 +129,13 @@ std::unique_ptr<table> from_arrow_stream(ArrowArrayStream* input,
   if (chunks.size() == 1) { return std::move(chunks[0]); }
   auto chunk_views = std::vector<table_view>{};
   chunk_views.reserve(chunks.size());
-  std::transform(
-    chunks.begin(), chunks.end(), std::back_inserter(chunk_views), [](auto const& chunk) {
-      return chunk->view();
-    });
+  std::ranges::transform(chunks, std::back_inserter(chunk_views), &table::view);
   return cudf::detail::concatenate(chunk_views, stream, mr);
 }
 
 std::unique_ptr<column> from_arrow_stream_column(ArrowArrayStream* input,
                                                  cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr)
+                                                 cudf::memory_resources mr)
 {
   CUDF_EXPECTS(input != nullptr, "input ArrowArrayStream must not be NULL", std::invalid_argument);
 
@@ -179,10 +175,7 @@ std::unique_ptr<column> from_arrow_stream_column(ArrowArrayStream* input,
   if (chunks.size() == 1) { return std::move(chunks[0]); }
   auto chunk_views = std::vector<column_view>{};
   chunk_views.reserve(chunks.size());
-  std::transform(
-    chunks.begin(), chunks.end(), std::back_inserter(chunk_views), [](auto const& chunk) {
-      return chunk->view();
-    });
+  std::ranges::transform(chunks, std::back_inserter(chunk_views), &column::view);
   return cudf::detail::concatenate(chunk_views, stream, mr);
 }
 
@@ -190,7 +183,7 @@ std::unique_ptr<column> from_arrow_stream_column(ArrowArrayStream* input,
 
 std::unique_ptr<table> from_arrow_stream(ArrowArrayStream* input,
                                          cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::from_arrow_stream(input, stream, mr);
@@ -198,7 +191,7 @@ std::unique_ptr<table> from_arrow_stream(ArrowArrayStream* input,
 
 std::unique_ptr<column> from_arrow_stream_column(ArrowArrayStream* input,
                                                  cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr)
+                                                 cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::from_arrow_stream_column(input, stream, mr);

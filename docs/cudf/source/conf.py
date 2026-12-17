@@ -147,6 +147,8 @@ lexers["pseudo"] = PseudoLexer()
 # -- Custom Extensions ----------------------------------------------------
 sys.path.append(os.path.abspath("./_ext"))
 
+from breathe_java import generate_api_pages  # noqa: E402
+
 # -- General configuration ------------------------------------------------
 
 # If your documentation needs a minimal Sphinx version, state it here.
@@ -158,11 +160,15 @@ sys.path.append(os.path.abspath("./_ext"))
 # ones.
 extensions = [
     "breathe",
+    "breathe_java",
     "sphinx.ext.intersphinx",
+    "sphinx.ext.extlinks",
     "sphinx.ext.autodoc",
     "sphinx.ext.autosummary",
     "sphinx_copybutton",
+    "sphinx_llm.txt",
     "sphinx_remove_toctrees",
+    "sphinxcontrib.mermaid",
     "sphinx.ext.linkcode",
     "numpydoc",
     "IPython.sphinxext.ipython_console_highlighting",
@@ -170,6 +176,13 @@ extensions = [
     "PandasCompat",
     "myst_nb",
 ]
+
+# configuration for 'sphinx-llm'
+llms_txt_summary_enabled = False
+llms_txt_suppress_unknown_node_warnings = True
+# cudf doc builds run notebooks that use GPU resources parallel builds and can have
+# CUDA context initialization failures and MyST-NB warnings
+llms_txt_build_parallel = False
 
 remove_from_toctrees = ["cudf/api_docs/api/*"]
 
@@ -281,10 +294,23 @@ def clean_all_xml_files(path):
 
 
 # Breathe Configuration
-breathe_projects = {"libcudf": "../../../cpp/doxygen/xml"}
-for project_path in breathe_projects.values():
-    clean_all_xml_files(project_path)
+breathe_projects = {
+    "libcudf": "../../../cpp/doxygen/xml",
+    "cudf-java": "../../../java/doxygen/xml",
+}
+clean_all_xml_files(breathe_projects["libcudf"])
 breathe_default_project = "libcudf"
+
+# The cuDF Java API is rendered from Doxygen XML using the java domain
+# provided by the breathe_java extension.
+breathe_domain_by_extension = {"java": "java"}
+breathe_java_projects = ["cudf-java"]
+generate_api_pages(
+    breathe_projects["cudf-java"],
+    "java/api",
+    project="cudf-java",
+    title="API Reference",
+)
 
 
 nb_execution_excludepatterns = ["performance-comparisons.ipynb"]
@@ -366,6 +392,8 @@ html_theme_options = {
     "github_url": "https://github.com/NVIDIA/cudf",
     "show_toc_level": 1,
     "navbar_align": "content",
+    # Show every top-level library in the navbar instead of a "More" menu.
+    "header_links_before_dropdown": 7,
     "navbar_center": "navbar-nav, version-switcher, navbar-external-links",
     "navigation_with_keys": True,
     "switcher": {
@@ -460,14 +488,19 @@ with open("../../../RAPIDS_BRANCH", "r") as f:
     branch = f.read().strip()
 intersphinx_version = "latest" if branch == "main" else version
 
+# Only the dask-cuDF landing page is linked here. Avoid requiring its
+# inventory before either project's docs can be published for a new release.
+extlinks = {
+    "dask-cudf-doc": (
+        f"https://docs.nvidia.com/dask-cudf/{intersphinx_version}/%s",
+        "%s",
+    ),
+}
+
 intersphinx_mapping = {
     "cupy": ("https://docs.cupy.dev/en/stable/", None),
     "dask-cuda": (
         f"https://docs.nvidia.com/dask-cuda/{intersphinx_version}/",
-        None,
-    ),
-    "dask-cudf": (
-        f"https://docs.nvidia.com/dask-cudf/{intersphinx_version}/",
         None,
     ),
     "dlpack": ("https://dmlc.github.io/dlpack/latest/", None),
@@ -551,6 +584,7 @@ _all_namespaces = _generate_namespaces(
             "ast::expression",
             "io::text",
         },
+        "cudf::io": {"orc"},
         "numeric": {},
         "nvtext": {},
     }
@@ -603,9 +637,6 @@ _names_to_skip_in_cpp = {
     "concepts",
     # Test-only helper types are intentionally not published as API pages.
     "classcudf_1_1test_1_1",
-    # kafka objects
-    "python_callable_type",
-    "kafka_oauth_callback_wrapper_type",
     "jit_compilation_error",
     # Template types
     "Radix",
@@ -848,6 +879,7 @@ nitpick_ignore = [
     ("py:class", "pl.Expr"),
     ("py:class", "pl.GPUEngine"),
     ("py:class", "pl.LazyFrame"),
+    ("py:class", "pl.QueryOptFlags"),
     ("py:class", "polars.LazyFrame"),
     ("py:class", "polars.DataFrame"),
     ("py:class", "polars.dataframe.frame.DataFrame"),
@@ -861,6 +893,7 @@ nitpick_ignore = [
     ("py:class", "CudaStreamLike"),
     ("py:class", "Datasource"),
     ("py:class", "Kind"),
+    ("py:class", "overflow_policy"),
     ("py:class", "PyarrowDataType"),
     ("py:class", "Span"),
     ("py:class", "SupportsArrayInterface"),
@@ -880,10 +913,8 @@ nitpick_ignore_regex = [
 # based on pandas doc/source/conf.py
 _python_source_roots = {
     "cudf": "python/cudf/cudf",
-    "cudf_kafka": "python/cudf_kafka/cudf_kafka",
     "cudf_polars": "python/cudf_polars/cudf_polars",
     "cudf_streaming": "python/cudf_streaming/cudf_streaming",
-    "custreamz": "python/custreamz/custreamz",
     "dask_cudf": "python/dask_cudf/dask_cudf",
     "libcudf": "python/libcudf/libcudf",
     "libcudf_streaming": "python/libcudf_streaming/libcudf_streaming",
@@ -1006,6 +1037,29 @@ class PLCIntEnumDocumenter(ClassDocumenter):
             self.add_line("", source_name)
 
 
+def unwrap_untitled_sections(app: Sphinx, document: Node) -> None:
+    """
+    Remove the untitled sections Breathe renders for Doxygen Markdown headings.
+
+    A ``## Heading`` in a member's docs becomes an untitled ``sect1`` around
+    a titled ``sect2``. The empty title renders as an empty HTML heading and
+    crashes the Markdown builder used by sphinx-llm.
+    """
+    for section in list(document.findall(nodes.section)):
+        title = section.next_node(nodes.title)
+        if title is None or title.parent is not section or title.astext():
+            continue
+        children = [child for child in section.children if child is not title]
+        inner = next(
+            (c for c in children if isinstance(c, nodes.section)), None
+        )
+        if inner is not None:
+            inner["ids"].extend(
+                i for i in section["ids"] if i not in inner["ids"]
+            )
+        section.replace_self(children)
+
+
 def register_sections_as_label(app: Sphinx, document: Node) -> None:
     """
     Turn all sections in documents into labels for intersphinx.
@@ -1027,7 +1081,7 @@ def register_sections_as_label(app: Sphinx, document: Node) -> None:
 
 
 _libcudf_developer_guide_documents = {
-    "DEVELOPER_GUIDE.md": "libcudf/developer_guide/DEVELOPER_GUIDE",
+    "DEVELOPER_GUIDE.md": "libcudf/developer_guide/index",
     "DOCUMENTATION.md": "libcudf/developer_guide/DOCUMENTATION",
     "TESTING.md": "libcudf/developer_guide/TESTING",
     "BENCHMARKING.md": "libcudf/developer_guide/BENCHMARKING",
@@ -1210,6 +1264,8 @@ def setup(app: Sphinx):
     )
     # Then rewrite xrefs in all documents for aliases.
     app.connect("doctree-read", resolve_aliases, priority=200)
+    # Drop untitled sections Breathe renders for Doxygen Markdown headings.
+    app.connect("doctree-read", unwrap_untitled_sections, priority=250)
     # Finally add std:label labels to all section headers for intersphinx
     app.connect("doctree-read", register_sections_as_label, priority=300)
 

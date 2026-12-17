@@ -12,8 +12,10 @@
 
 #include <cuda/stream>
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 
 namespace cudf {
 namespace detail {
@@ -22,16 +24,36 @@ namespace detail {
  * @copydoc cudf::contiguous_split
  **/
 std::vector<packed_table> contiguous_split(cudf::table_view const& input,
-                                           std::vector<size_type> const& splits,
+                                           std::span<size_type const> splits,
                                            cuda::stream_ref stream,
-                                           rmm::device_async_resource_ref mr);
+                                           cudf::memory_resources mr);
 
 /**
  * @copydoc cudf::pack
  **/
 packed_columns pack(cudf::table_view const& input,
                     cuda::stream_ref stream,
-                    rmm::device_async_resource_ref mr);
+                    cudf::memory_resources mr);
+
+/**
+ * @copydoc cudf::unpack(std::span<uint8_t const>, uint8_t const*)
+ **/
+table_view unpack(std::span<uint8_t const> metadata, uint8_t const* gpu_data);
+
+/// Reads the payload offsets that `packed_metadata_view::column_view` keeps private.
+struct packed_metadata_access {
+  /// Byte offset of the column's data in the uncompressed payload, or -1 if it has none.
+  [[nodiscard]] static int64_t data_offset(packed_metadata_view::column_view const& column)
+  {
+    return column._data_offset;
+  }
+
+  /// Byte offset of the column's validity mask in the uncompressed payload, or -1 if it has none.
+  [[nodiscard]] static int64_t null_mask_offset(packed_metadata_view::column_view const& column)
+  {
+    return column._null_mask_offset;
+  }
+};
 
 // opaque implementation of `metadata_builder` since it needs to use
 // `serialized_column`, which is only defined in pack.cpp
@@ -120,6 +142,14 @@ std::vector<uint8_t> pack_metadata(table_view const& table,
                                    uint8_t const* contiguous_buffer,
                                    size_t buffer_size,
                                    metadata_builder& builder);
+
+/**
+ * @brief Alignment of every buffer in the packed data produced by `pack` and `contiguous_split`.
+ *
+ * Each buffer of a packed table starts at a multiple of this alignment, in depth-first column
+ * order: a column's null mask, then its data, then its children.
+ */
+constexpr std::size_t split_align = 64;
 
 /**
  * @brief Version of the packed metadata layout produced by `pack`/`pack_metadata`.

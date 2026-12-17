@@ -22,6 +22,7 @@ from pylibcudf.expressions import (
     Operation,
 )
 from pylibcudf.io.experimental import (
+    HybridScanMetadata,
     HybridScanMultiFile,
     ReadColumnsMode,
     RowGroupIndices,
@@ -188,6 +189,70 @@ def test_hybrid_scan_multifile_metadata(
     )
 
 
+def test_hybrid_scan_multifile_from_shared_metadata(
+    parquet_bytes: list[bytes],
+    parquet_options: plc.io.parquet.ParquetReaderOptions,
+    num_rows: int,
+) -> None:
+    """Test readers built from combined, sliced and selected shared metadata."""
+    footers = [footer_bytes(source) for source in parquet_bytes]
+    metadata = HybridScanMetadata.combine(
+        [
+            HybridScanMetadata.from_footers(footers),
+            HybridScanMetadata.from_footer_bytes(footers[0]),
+        ]
+    )
+    assert metadata.num_sources() == 3
+    assert metadata.slice(1, 3).num_sources() == 2
+    selected = metadata.select([2, 0])
+    assert selected.num_sources() == 2
+
+    # Setting up the page index through one reader updates all readers sharing the source
+    sources = [*parquet_bytes, parquet_bytes[0]]
+    full_reader = HybridScanMultiFile.from_metadata(metadata, parquet_options)
+    full_reader.setup_page_indexes(
+        [
+            memoryview(source)[r.offset : r.offset + r.size]
+            for source, r in zip(
+                sources, full_reader.page_index_byte_ranges(), strict=True
+            )
+        ]
+    )
+
+    reader = HybridScanMultiFile.from_metadata(selected, parquet_options)
+    assert [m.num_rows for m in reader.parquet_metadatas()] == [num_rows] * 2
+    assert all(r.size == 0 for r in reader.page_index_byte_ranges())
+
+
+def test_hybrid_scan_metadata_negative_indices(
+    parquet_bytes: list[bytes],
+) -> None:
+    """Test slicing and selecting shared metadata with negative indices."""
+    footers = [footer_bytes(source) for source in parquet_bytes]
+    metadata = HybridScanMetadata.from_footers(footers)
+    assert metadata.slice(-2, -1).num_sources() == 1
+    assert metadata.slice(0, -1).num_sources() == 1
+    assert metadata.select([-1, -2, 0]).num_sources() == 3
+
+    with pytest.raises(IndexError):
+        metadata.slice(-3, 2)
+    with pytest.raises(IndexError):
+        metadata.select([-3])
+    with pytest.raises(IndexError):
+        metadata.select([2])
+
+
+def test_hybrid_scan_metadata_combine_generator(
+    parquet_bytes: list[bytes],
+) -> None:
+    """Test combining shared metadata from a generator."""
+    metadata = HybridScanMetadata.combine(
+        HybridScanMetadata.from_footer_bytes(footer_bytes(source))
+        for source in parquet_bytes
+    )
+    assert metadata.num_sources() == len(parquet_bytes)
+
+
 def test_hybrid_scan_multifile_construct_row_group_passes(
     hybrid_scan_multifile_reader: HybridScanMultiFile,
     parquet_options: plc.io.parquet.ParquetReaderOptions,
@@ -245,23 +310,27 @@ def test_hybrid_scan_multifile_materialize_payload_pages(
     assert 0 < empty_ranges < len(page_ranges)
 
     # Fetch the surviving pages from their source, passing None for pruned ones
+    # Keep the host slices alive until synchronize_stream() runs
+    page_bytes = [
+        parquet_bytes[source][
+            byte_range.offset : byte_range.offset + byte_range.size
+        ]
+        if byte_range.size
+        else None
+        for byte_range, source in zip(page_ranges, source_indices, strict=True)
+    ]
     page_data = [
         None
-        if byte_range.size == 0
+        if src is None
         else plc.gpumemoryview(
-            rmm.DeviceBuffer.to_device(
-                memoryview(parquet_bytes[source])[
-                    byte_range.offset : byte_range.offset + byte_range.size
-                ],
-                plc.utils._get_stream(stream),
-            )
+            rmm.DeviceBuffer.to_device(src, plc.utils._get_stream(stream))
         )
-        for byte_range, source in zip(page_ranges, source_indices, strict=True)
+        for src in page_bytes
     ]
     synchronize_stream(stream)
 
     # The data page mask is inferred from the fetched page data
-    hybrid_scan_multifile_reader.setup_chunking_for_payload_columns(
+    hybrid_scan_multifile_reader.setup_chunking_for_payload_pages(
         1024,  # chunk_read_limit
         0,  # pass_read_limit
         row_groups,
@@ -653,17 +722,16 @@ def test_hybrid_scan_multifile_materialize_all_columns(
         )
     )
 
-    # Fetch all column chunks into device memory. Use memoryview into fixture-owned bytes so that asynchronous copies may complete successfully.
+    # Keep the host slices alive until synchronize_stream() runs
+    all_columns_bytes = [
+        multifile_parquet_bytes[src_idx][r.offset : r.offset + r.size]
+        for r, src_idx in zip(ranges, source_indices, strict=True)
+    ]
     all_columns_data = [
         plc.gpumemoryview(
-            rmm.DeviceBuffer.to_device(
-                memoryview(multifile_parquet_bytes[src_idx])[
-                    r.offset : r.offset + r.size
-                ],
-                plc.utils._get_stream(stream),
-            )
+            rmm.DeviceBuffer.to_device(src, plc.utils._get_stream(stream))
         )
-        for r, src_idx in zip(ranges, source_indices, strict=True)
+        for src in all_columns_bytes
     ]
 
     synchronize_stream(stream)

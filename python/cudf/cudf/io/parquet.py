@@ -25,6 +25,7 @@ import pylibcudf as plc
 from pylibcudf import expressions as plc_expr
 
 from cudf.api.types import is_list_like
+from cudf.core._compat import PYARROW_GE_26
 from cudf.core.column import (
     ColumnBase,
     access_columns,
@@ -112,6 +113,7 @@ def _plc_write_parquet(
     | None = None,
     column_type_length: dict | None = None,
     output_as_binary: set[Hashable] | None = None,
+    file_columns: set[Hashable] | None = None,
     write_arrow_schema: bool = False,
     page_level_compression: bool = False,
 ) -> np.ndarray | None:
@@ -151,6 +153,24 @@ def _plc_write_parquet(
             tbl_meta = plc.io.types.TableInputMetadata(plc_table)
             num_index_cols_meta = 0
 
+        if get_option("mode.pandas_compatible"):
+            # Non-string column labels are written as `str(label)`, so match
+            # the column selectors against the same names
+            if skip_compression is not None:
+                skip_compression = {str(k) for k in skip_compression}
+            if output_as_binary is not None:
+                output_as_binary = {str(k) for k in output_as_binary}
+            if file_columns is not None:
+                file_columns = {str(k) for k in file_columns}
+            if column_encoding is not None:
+                column_encoding = {
+                    str(k): v for k, v in column_encoding.items()
+                }
+            if column_type_length is not None:
+                column_type_length = {
+                    str(k): v for k, v in column_type_length.items()
+                }
+
         for i, name in enumerate(table._column_names, num_index_cols_meta):
             if not isinstance(name, str):
                 if get_option("mode.pandas_compatible"):
@@ -171,6 +191,7 @@ def _plc_write_parquet(
                 column_encoding,
                 column_type_length,
                 output_as_binary,
+                file_columns,
             )
         if partitions_info is not None:
             user_data = [
@@ -283,6 +304,7 @@ def _write_parquet(
     | None = None,
     column_type_length: dict | None = None,
     output_as_binary: set[Hashable] | None = None,
+    file_columns: set[Hashable] | None = None,
     write_arrow_schema: bool = True,
     page_level_compression: bool = False,
     filesystem=None,
@@ -330,18 +352,37 @@ def _write_parquet(
         "column_encoding": column_encoding,
         "column_type_length": column_type_length,
         "output_as_binary": output_as_binary,
+        "file_columns": file_columns,
         "write_arrow_schema": write_arrow_schema,
         "page_level_compression": page_level_compression,
     }
     if all(ioutils.is_fsspec_open_file(buf) for buf in paths_or_bufs):
-        with ExitStack() as stack:
-            fsspec_objs = [stack.enter_context(file) for file in paths_or_bufs]
-            file_objs = [
-                ioutils.get_IOBase_writer(file_obj) for file_obj in fsspec_objs
-            ]
+        # Stream single files, and files in an active filesystem transaction,
+        # which must be opened through the filesystem to join it
+        if len(paths_or_bufs) == 1 or any(
+            getattr(file.fs, "_intrans", False) for file in paths_or_bufs
+        ):
+            with ExitStack() as stack:
+                file_objs = [
+                    ioutils.get_IOBase_writer(stack.enter_context(file))
+                    for file in paths_or_bufs
+                ]
+                write_parquet_res = _plc_write_parquet(
+                    df, filepaths_or_buffers=file_objs, **common_args
+                )
+        else:
+            # Closing fsspec files one by one issues a blocking upload per
+            # file; buffer partitions in host memory and upload them together.
+            host_bufs = [io.BytesIO() for _ in paths_or_bufs]
             write_parquet_res = _plc_write_parquet(
-                df, filepaths_or_buffers=file_objs, **common_args
+                df, filepaths_or_buffers=host_bufs, **common_args
             )
+            files_by_fs: dict[Any, dict[str, bytes]] = defaultdict(dict)
+            for file, buf in zip(paths_or_bufs, host_bufs, strict=True):
+                files_by_fs[file.fs][file.path] = buf.getvalue()
+                buf.close()
+            for fs, files in files_by_fs.items():
+                fs.pipe(files)
     else:
         write_parquet_res = _plc_write_parquet(
             df, filepaths_or_buffers=paths_or_bufs, **common_args
@@ -391,6 +432,7 @@ def write_to_dataset(
     store_schema=False,
     page_level_compression: bool = False,
     filesystem=None,
+    file_columns: set[Hashable] | None = None,
 ):
     """Wraps `to_parquet` to write partitioned Parquet datasets.
     For each combination of partition group and value,
@@ -487,6 +529,9 @@ def write_to_dataset(
         allow each page to independently decide whether to compress based on
         compression ratio. Pages that do not benefit from compression will
         be written uncompressed.
+    file_columns : set, optional, default None
+        If a struct column name is present in the set, that column will be
+        output with the Parquet ``FILE`` logical type.
     """
 
     if filesystem is not None:
@@ -534,6 +579,7 @@ def write_to_dataset(
             column_encoding=column_encoding,
             column_type_length=column_type_length,
             output_as_binary=output_as_binary,
+            file_columns=file_columns,
             store_schema=store_schema,
             page_level_compression=page_level_compression,
         )
@@ -564,6 +610,7 @@ def write_to_dataset(
             column_encoding=column_encoding,
             column_type_length=column_type_length,
             output_as_binary=output_as_binary,
+            file_columns=file_columns,
             store_schema=store_schema,
             page_level_compression=page_level_compression,
         )
@@ -582,7 +629,7 @@ _BIN_OPS = {
 
 
 def _raise_for_unsupported_scalar_types(val: Any):
-    if not (
+    if (
         isinstance(val, (int, float))
         or isinstance(val, (datetime.date, datetime.timedelta))
         or isinstance(val, str)
@@ -705,7 +752,7 @@ def translate_filters_to_ast(
     )
 
 
-def _parse_metadata(meta) -> tuple[bool, Any, None | np.dtype]:
+def _parse_metadata(meta) -> tuple[bool, Any, np.dtype | None]:
     file_is_range_index = False
     file_index_cols = None
     file_column_dtype = None
@@ -1395,11 +1442,14 @@ def _read_parquet(
             nrows = -1
         if skip_rows is None:
             skip_rows = 0
+        empty_columns = columns is not None and len(columns) == 0
         if get_option("io.parquet.low_memory"):
             # If filters are used, we can't rely on a RangeIndex
             # (row count may be reduced)
             allow_range_index = (
-                filters is None and columns is not None and len(columns) != 0
+                filters is None
+                and columns is not None
+                and (len(columns) != 0 or PYARROW_GE_26)
             )
 
             options = (
@@ -1465,10 +1515,23 @@ def _read_parquet(
                 nrows=nrows,
                 skip_rows=skip_rows,
             )
+            if (
+                empty_columns
+                and PYARROW_GE_26
+                and filters is None
+                and len(df.index) == 0
+            ):
+                df.index = RangeIndex(
+                    _num_rows(
+                        filepaths_or_buffers, row_groups, skip_rows, nrows
+                    )
+                )
             return df
         else:
             allow_range_index = True
-            if columns is not None and len(columns) == 0 or filters:
+            if (
+                columns is not None and len(columns) == 0 and not PYARROW_GE_26
+            ) or filters:
                 allow_range_index = False
 
             options = (
@@ -1505,6 +1568,17 @@ def _read_parquet(
                 nrows=nrows,
                 skip_rows=skip_rows,
             )
+            if (
+                empty_columns
+                and PYARROW_GE_26
+                and filters is None
+                and len(df.index) == 0
+            ):
+                df.index = RangeIndex(
+                    _num_rows(
+                        filepaths_or_buffers, row_groups, skip_rows, nrows
+                    )
+                )
             return df
     else:
         if (
@@ -1568,6 +1642,7 @@ def to_parquet(
     page_level_compression: bool = False,
     *args,
     filesystem=None,
+    file_columns: set[Hashable] | None = None,
     **kwargs,
 ):
     """{docstring}"""
@@ -1623,6 +1698,7 @@ def to_parquet(
                 column_encoding=column_encoding,
                 column_type_length=column_type_length,
                 output_as_binary=output_as_binary,
+                file_columns=file_columns,
                 store_schema=store_schema,
                 page_level_compression=page_level_compression,
             )
@@ -1655,6 +1731,7 @@ def to_parquet(
             column_encoding=column_encoding,
             column_type_length=column_type_length,
             output_as_binary=output_as_binary,
+            file_columns=file_columns,
             write_arrow_schema=store_schema,
             page_level_compression=page_level_compression,
         )
@@ -1739,6 +1816,7 @@ def _get_partitioned(
         fs, root_path, storage_options=storage_options
     )
     fs.mkdirs(root_path, exist_ok=True)
+    make_dirs = not ioutils._is_object_store(fs)
 
     part_names, grouped_df, part_offsets = _get_groups_and_offsets(
         df, partition_cols, preserve_index
@@ -1754,7 +1832,8 @@ def _get_partitioned(
             ]
         )
         prefix = fs.sep.join([root_path, subdir])
-        fs.mkdirs(prefix, exist_ok=True)
+        if make_dirs:
+            fs.mkdirs(prefix, exist_ok=True)
         filename = filename or _generate_filename()
         full_path = fs.sep.join([prefix, filename])
         full_paths.append(full_path)
@@ -1778,8 +1857,8 @@ def _get_groups_and_offsets(
         dropna=False,
     )._grouped()
     if not preserve_index:
-        grouped_df.reset_index(drop=True, inplace=True)
-    grouped_df.drop(columns=partition_cols, inplace=True)
+        grouped_df = grouped_df.reset_index(drop=True)
+    grouped_df = grouped_df.drop(columns=partition_cols)
     # Copy the entire keys df in one operation rather than using iloc
     part_names = (
         part_keys.take(part_offsets[:-1])
@@ -1830,6 +1909,13 @@ class ParquetWriter:
     store_schema : bool, default False
         If ``True``, enable computing and writing arrow schema to Parquet
         file footer's key-value metadata section for faithful round-tripping.
+    utc_timestamps : bool, default True
+        Value of ``isAdjustedToUTC`` in the Parquet logical type of
+        timestamp columns and duration columns written as ``TIME``.
+        With ``store_schema=True``, timestamps in the stored Arrow schema
+        have timezone ``"UTC"`` if ``True`` and no timezone if ``False``;
+        durations other than days are written as unannotated ``INT64`` and
+        are unaffected. The values themselves are not shifted.
 
     See Also
     --------
@@ -1849,6 +1935,7 @@ class ParquetWriter:
         max_dictionary_size: int = 1048576,
         use_dictionary: bool = True,
         store_schema: bool = False,
+        utc_timestamps: bool = True,
     ):
         filepaths_or_buffers = (
             list(filepath_or_buffer)
@@ -1867,6 +1954,7 @@ class ParquetWriter:
         self.max_dictionary_size = max_dictionary_size
         self.use_dictionary = use_dictionary
         self.write_arrow_schema = store_schema
+        self.utc_timestamps = utc_timestamps
 
     def write_table(self, table, partitions_info=None) -> None:
         """Writes a single table to the file"""
@@ -1973,6 +2061,7 @@ class ParquetWriter:
             .max_page_size_rows(self.max_page_size_rows)
             .max_dictionary_size(self.max_dictionary_size)
             .write_arrow_schema(self.write_arrow_schema)
+            .utc_timestamps(self.utc_timestamps)
             .build()
         )
         options.set_dictionary_policy(dict_policy)
@@ -2130,10 +2219,11 @@ class ParquetDatasetWriter:
 
         # libcudf's chunked sinks only take local paths, so remote output is
         # staged in a temp dir and uploaded in `close()`.
-        is_remote = (
-            filesystem is not None
-            and not ioutils._is_local_filesystem(filesystem)
-        ) or (isinstance(path, str) and path.startswith("s3://"))
+        is_remote = not ioutils._is_local_filesystem(
+            ioutils._ensure_filesystem(
+                filesystem, ioutils.stringify_pathlike(path), storage_options
+            )
+        )
 
         if is_remote:
             self.fs_meta = {"is_remote": True, "actual_path": path}
@@ -2154,7 +2244,17 @@ class ParquetDatasetWriter:
         self.partition_cols = partition_cols
         # Collection of `ParquetWriter`s, and the corresponding
         # partition_col values they're responsible for
-        self._chunked_writers: list[tuple[ParquetWriter, list[str], str]] = []
+        # (``None`` once a writer has been closed because all of its files
+        # were rotated out)
+        self._chunked_writers: list[
+            tuple[ParquetWriter, list[str], str] | None
+        ] = []
+        # Paths each writer may still write to; the writer is closed once
+        # empty. Files from one `write_table` call share a writer, so a
+        # partition that is not written again keeps it open until `close()`
+        self._live_paths: list[set[str]] = []
+        # Footer metadata of writers closed early, keyed by writer index
+        self._closed_metadata: dict[int, np.ndarray | None] = {}
         # Map of partition_col values to their ParquetWriter's index
         # in self._chunked_writers for reverse lookup
         self.path_cw_map: dict[str, int] = {}
@@ -2170,6 +2270,8 @@ class ParquetDatasetWriter:
             self.max_file_size = _parse_bytes(max_file_size)
 
         self._file_sizes: dict[str, int] = {}
+        # Files that hit `max_file_size` and must not be written again
+        self._rotated_paths: set[str] = set()
 
     @_performance_tracking
     def write_table(self, df):
@@ -2193,6 +2295,7 @@ class ParquetDatasetWriter:
         full_paths = []
         metadata_file_paths = []
         full_offsets = [0]
+        rotated_paths = set()
 
         for idx, keys in enumerate(part_names.itertuples(index=False)):
             subdir = fs.sep.join(
@@ -2238,9 +2341,15 @@ class ParquetDatasetWriter:
                     # Check if the same `new_file_name` exists and
                     # generate a `new_file_name`
                     while new_full_path in self._file_sizes and (
-                        self._file_sizes[new_full_path]
-                        + (current_file_size / parts)
-                    ) > (self.max_file_size):
+                        new_full_path in self._rotated_paths
+                        or (
+                            self._file_sizes[new_full_path]
+                            + (current_file_size / parts)
+                        )
+                        > self.max_file_size
+                    ):
+                        # This file is full and will not be written again
+                        rotated_paths.add(new_full_path)
                         curr_file_num += 1
                         new_file_name = (
                             f"{self.filename}_{curr_file_num}.parquet"
@@ -2288,14 +2397,16 @@ class ParquetDatasetWriter:
 
         # Write out the parts of grouped_df currently handled by existing cw's
         for cw_idx, path_to_part_info_map in existing_cw_batch.items():
-            cw = self._chunked_writers[cw_idx][0]
+            cw, cw_paths, _ = self._chunked_writers[cw_idx]
             # match found paths with this cw's paths and nullify partition info
             # for partition_col values not in this batch
             this_cw_part_info = [
-                path_to_part_info_map.get(path, (0, 0))
-                for path in self._chunked_writers[cw_idx][1]
+                path_to_part_info_map.get(path, (0, 0)) for path in cw_paths
             ]
             cw.write_table(grouped_df, this_cw_part_info)
+
+        # Release retired writers before opening any replacement files
+        self._release_rotated_writers(rotated_paths)
 
         if new_cw_paths:
             # Create new cw for unhandled paths encountered in this write_table
@@ -2308,8 +2419,27 @@ class ParquetDatasetWriter:
                 )
             )
             new_cw_idx = len(self._chunked_writers) - 1
+            self._live_paths.append(set(new_paths))
             self.path_cw_map.update({k: new_cw_idx for k in new_paths})
             self._chunked_writers[-1][0].write_table(grouped_df, part_info)
+
+    def _release_rotated_writers(self, rotated_paths) -> None:
+        """Close writers whose files have all been rotated out."""
+        self._rotated_paths.update(rotated_paths)
+        for path in rotated_paths:
+            cw_idx = self.path_cw_map.pop(path, None)
+            if cw_idx is None:
+                continue
+            live = self._live_paths[cw_idx]
+            live.discard(path)
+            if not live:
+                entry = self._chunked_writers[cw_idx]
+                assert entry is not None
+                writer, _, meta_paths = entry
+                self._closed_metadata[cw_idx] = writer.close(
+                    metadata_file_path=meta_paths
+                )
+                self._chunked_writers[cw_idx] = None
 
     @_performance_tracking
     def close(self, return_metadata=False):
@@ -2318,10 +2448,22 @@ class ParquetDatasetWriter:
         blob
         """
 
-        metadata = [
-            cw.close(metadata_file_path=meta_path if return_metadata else None)
-            for cw, _, meta_path in self._chunked_writers
-        ]
+        metadata = []
+        for idx, entry in enumerate(self._chunked_writers):
+            if entry is None:
+                metadata.append(self._closed_metadata.pop(idx))
+            else:
+                cw, _, meta_path = entry
+                metadata.append(
+                    cw.close(
+                        metadata_file_path=meta_path
+                        if return_metadata
+                        else None
+                    )
+                )
+        self._chunked_writers = []
+        self._live_paths = []
+        self.path_cw_map = {}
 
         if self.fs_meta.get("is_remote", False):
             local_path = self.path
@@ -2378,12 +2520,14 @@ def _set_col_metadata(
     | None = None,
     column_type_length: dict | None = None,
     output_as_binary: set[Hashable] | None = None,
+    file_columns: set[Hashable] | None = None,
 ) -> None:
     need_path = (
         skip_compression is not None
         or column_encoding is not None
         or column_type_length is not None
         or output_as_binary is not None
+        or file_columns is not None
     )
     name = col_meta.get_name() if need_path else None
     full_path = (
@@ -2416,6 +2560,9 @@ def _set_col_metadata(
     if output_as_binary is not None and full_path in output_as_binary:
         col_meta.set_output_as_binary(True)
 
+    if file_columns is not None and full_path in file_columns:
+        col_meta.set_struct_column_as_file()
+
     if isinstance(dtype, StructDtype):
         for i, (name, field_dtype) in enumerate(dtype.fields.items()):
             col_meta.child(i).set_name(name)
@@ -2428,6 +2575,7 @@ def _set_col_metadata(
                 column_encoding,
                 column_type_length,
                 output_as_binary,
+                file_columns,
             )
     elif isinstance(dtype, ListDtype):
         if full_path is not None:
@@ -2442,6 +2590,7 @@ def _set_col_metadata(
             column_encoding,
             column_type_length,
             output_as_binary,
+            file_columns,
         )
     elif isinstance(dtype, DecimalDtype):
         col_meta.set_decimal_precision(dtype.precision)
@@ -2477,6 +2626,26 @@ def _get_stat_freq(
     if result is None:
         raise ValueError("Unsupported `statistics_freq` type")
     return result
+
+
+def _num_rows(
+    filepaths_or_buffers, row_groups, skip_rows: int, nrows: int
+) -> int:
+    metadata = plc.io.parquet_metadata.read_parquet_metadata(
+        plc.io.SourceInfo(filepaths_or_buffers)
+    )
+    if row_groups is not None:
+        row_group_rows = metadata.rowgroup_metadata()
+        file_offsets = itertools.accumulate(
+            metadata.num_rowgroups_per_file(), initial=0
+        )
+        return sum(
+            row_group_rows[offset + row_group]["num_rows"]
+            for offset, groups in zip(file_offsets, row_groups, strict=False)
+            for row_group in groups
+        )
+    num_rows = max(metadata.num_rows() - skip_rows, 0)
+    return num_rows if nrows < 0 else min(num_rows, nrows)
 
 
 def _process_metadata(
@@ -2545,11 +2714,13 @@ def _process_metadata(
                 return df
 
             if len(per_file_user_data) > 1:
+                # Rows before skip_rows were not read, so the range covers
+                # them too before it is sliced below
                 range_index_meta = {
                     "kind": "range",
                     "name": None,
                     "start": 0,
-                    "stop": len(df),
+                    "stop": skip_rows + len(df),
                     "step": 1,
                 }
             else:
@@ -2575,12 +2746,13 @@ def _process_metadata(
                         row_groups_i.append((start, stop))
                         start = stop
 
+                    # Index the selected row groups by their row
+                    # positions in the file
                     for rg in row_groups[i]:
                         filtered_idx.append(
                             RangeIndex(
                                 start=row_groups_i[rg][0],
                                 stop=row_groups_i[rg][1],
-                                step=range_index_meta["step"],
                             )
                         )
 
@@ -2589,16 +2761,16 @@ def _process_metadata(
                 else:
                     idx = Index._from_column(column_empty(0))
             else:
-                start = range_index_meta["start"] + skip_rows  # type: ignore[operator]
-                stop = int(range_index_meta["stop"])  # type: ignore[arg-type]
-                if nrows > -1:
-                    stop = start + nrows
                 idx = RangeIndex(
-                    start=start,
-                    stop=stop,
+                    start=range_index_meta["start"],
+                    stop=range_index_meta["stop"],
                     step=range_index_meta["step"],
                     name=range_index_meta["name"],
                 )
+                # skip_rows and nrows count rows, not index values
+                idx = idx[
+                    skip_rows : skip_rows + nrows if nrows > -1 else None
+                ]
 
             df.index = idx
         elif set(index_col).issubset(names):
@@ -2612,7 +2784,7 @@ def _process_metadata(
                 idx = MultiIndex.from_frame(
                     index_data, names=list(actual_index_names)
                 )
-            df.drop(columns=index_col, inplace=True)
+            df = df.drop(columns=index_col)
             df.index = idx
         else:
             if use_pandas_metadata:

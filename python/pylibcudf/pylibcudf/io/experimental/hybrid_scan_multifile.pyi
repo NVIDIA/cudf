@@ -1,23 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Sequence
+from collections.abc import Buffer, Sequence
 
 from rmm.pylibrmm.memory_resource import DeviceMemoryResource
 
 from pylibcudf.column import Column
-from pylibcudf.io.experimental.hybrid_scan import ReadColumnsMode
+from pylibcudf.io.experimental.hybrid_scan import (
+    HybridScanMetadata,
+    ReadColumnsMode,
+)
 from pylibcudf.io.parquet import ParquetReaderOptions
 from pylibcudf.io.parquet_metadata import FileMetaData
 from pylibcudf.io.text import ByteRangeInfo
 from pylibcudf.io.types import TableWithMetadata
 from pylibcudf.span import Span
 from pylibcudf.utils import CudaStreamLike
-
-try:
-    from collections.abc import Buffer
-except ImportError:
-    from typing_extensions import Buffer
 
 class RowGroupIndices:
     @staticmethod
@@ -31,6 +29,10 @@ class HybridScanMultiFile:
     def from_parquet_metadatas(
         parquet_metadatas: Sequence[FileMetaData],
         options: ParquetReaderOptions,
+    ) -> HybridScanMultiFile: ...
+    @staticmethod
+    def from_metadata(
+        metadata: HybridScanMetadata, options: ParquetReaderOptions
     ) -> HybridScanMultiFile: ...
     def parquet_metadatas(self) -> list[FileMetaData]: ...
     def page_index_byte_ranges(self) -> list[ByteRangeInfo]: ...
@@ -98,7 +100,7 @@ class HybridScanMultiFile:
         options: ParquetReaderOptions,
         stream: CudaStreamLike | None = None,
     ) -> tuple[list[ByteRangeInfo], list[int]]: ...
-    def setup_chunking_for_payload_columns(
+    def setup_chunking_for_payload_pages(
         self,
         chunk_read_limit: int,
         pass_read_limit: int,

@@ -9,10 +9,14 @@
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/table_utilities.hpp>
 
+#include <cudf/copying.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/strings/contains.hpp>
+#include <cudf/strings/extract.hpp>
 #include <cudf/strings/regex/regex_program.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -24,6 +28,7 @@
 #include <array>
 #include <ranges>
 #include <span>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -284,16 +289,16 @@ TEST_F(StringsContainsTests, HexTest)
   auto const count = static_cast<cudf::size_type>(ascii_chars.size());
   std::vector<cudf::size_type> offsets({cuda::counting_iterator<cudf::size_type>{0},
                                         cuda::counting_iterator<cudf::size_type>{0} + count + 1});
-  auto d_chars = cudf::detail::make_device_uvector(
+  auto d_chars = cudf::detail::make_device_buffer(
     ascii_chars, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   auto d_offsets = std::make_unique<cudf::column>(
-    cudf::detail::make_device_uvector(
+    cudf::detail::make_device_buffer(
       offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref()),
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
     0);
   auto input = cudf::make_strings_column(count,
                                          std::move(d_offsets),
-                                         d_chars.release(),
+                                         std::move(d_chars),
                                          0,
                                          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
@@ -365,6 +370,11 @@ TEST_F(StringsContainsTests, Errors)
 {
   EXPECT_THROW(cudf::strings::regex_program::create("(3?)+"), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("(?:3?)+"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(3|)+"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(?:|3)*"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(^a?)*"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(?:\\ba?)+"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(a|$)*"), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("3?+"), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("{3}a"), cudf::logic_error);
 
@@ -372,6 +382,68 @@ TEST_F(StringsContainsTests, Errors)
   EXPECT_THROW(cudf::strings::regex_program::create("aaaa{123,5678}"), cudf::logic_error);
 
   EXPECT_THROW(cudf::strings::regex_program::create("[a-C]"), cudf::logic_error);
+
+  // unmatched right parenthesis
+  EXPECT_THROW(cudf::strings::regex_program::create(")"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("a)*"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create(")a{2}"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create(")(a){2}"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(a)){2}"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("a)b{2}"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(?i))a{2}"), cudf::logic_error);
+
+  // unterminated character class
+  EXPECT_THROW(cudf::strings::regex_program::create("["), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("[a"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("[a-"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("[\\"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("a[\\"), cudf::logic_error);
+
+  // incomplete or invalid hex escape
+  EXPECT_THROW(cudf::strings::regex_program::create("\\x"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("\\x4"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("\\xZZ"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("[\\x]"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("[\\x4"), cudf::logic_error);
+}
+
+TEST_F(StringsContainsTests, BraceLiterals)
+{
+  // a '{' not followed by a valid count is a literal character
+  auto input = cudf::test::strings_column_wrapper({"a{é}", "a{1é}", "aé", "a{1", "a"});
+  auto sv    = cudf::strings_column_view(input);
+
+  auto prog     = cudf::strings::regex_program::create("a{é}");
+  auto results  = cudf::strings::contains_re(sv, *prog);
+  auto expected = cudf::test::fixed_width_column_wrapper<bool>({1, 0, 0, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("a{1é}");
+  results  = cudf::strings::contains_re(sv, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 1, 0, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("a{1");
+  results  = cudf::strings::contains_re(sv, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 1, 0, 1, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+}
+
+TEST_F(StringsContainsTests, EmptyInput)
+{
+  auto const input = cudf::test::strings_column_wrapper();
+  auto const sv    = cudf::strings_column_view(input);
+  auto const prog  = cudf::strings::regex_program::create("\\d+");
+
+  auto expected_bool = cudf::test::fixed_width_column_wrapper<bool>{};
+  auto results       = cudf::strings::contains_re(sv, *prog);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_bool);
+  results = cudf::strings::matches_re(sv, *prog);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_bool);
+
+  auto expected_count = cudf::test::fixed_width_column_wrapper<cudf::size_type>{};
+  results             = cudf::strings::count_re(sv, *prog);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_count);
 }
 
 TEST_F(StringsContainsTests, CountTest)
@@ -834,6 +906,16 @@ TEST_F(StringsContainsTests, EndOfString)
   results = cudf::strings::count_re(view, *prog_ml);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected_count);
 
+  // \z is an alias of \Z
+  pattern  = std::string("abé\\z");
+  prog     = cudf::strings::regex_program::create(pattern);
+  prog_ml  = cudf::strings::regex_program::create(pattern, cudf::strings::regex_flags::MULTILINE);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({1, 0, 1, 0, 0, 0});
+  results  = cudf::strings::contains_re(view, *prog);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+  results = cudf::strings::contains_re(view, *prog_ml);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
   pattern  = std::string("abé$");
   prog     = cudf::strings::regex_program::create(pattern);
   expected = cudf::test::fixed_width_column_wrapper<bool>({1, 0, 1, 0, 1, 1});
@@ -944,6 +1026,70 @@ TEST_F(StringsContainsTests, CountASCII)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 }
 
+TEST_F(StringsContainsTests, SpaceASCII)
+{
+  // \s with ASCII matches only [\t\n\x0B\f\r ] and not other control or non-ASCII spaces
+  auto input = cudf::test::strings_column_wrapper(
+    {"\t\n\v\f\r ", "\x08\x0e\x1c\x1f", "a b", "", "é\u00a0\u3000"});
+  auto view = cudf::strings_column_view(input);
+
+  auto const ascii   = cudf::strings::regex_flags::ASCII;
+  auto expected_s    = cudf::test::fixed_width_column_wrapper<cudf::size_type>({6, 0, 1, 0, 0});
+  auto expected_nots = cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 4, 2, 0, 3});
+  for (auto ptn : {R"(\s)", R"([\s])", R"([^\S])"}) {
+    auto prog    = cudf::strings::regex_program::create(ptn, ascii);
+    auto results = cudf::strings::count_re(view, *prog);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected_s);
+  }
+  for (auto ptn : {R"(\S)", R"([\S])", R"([^\s])"}) {
+    auto prog    = cudf::strings::regex_program::create(ptn, ascii);
+    auto results = cudf::strings::count_re(view, *prog);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected_nots);
+  }
+}
+
+TEST_F(StringsContainsTests, WordBoundaryASCII)
+{
+  auto input = cudf::test::strings_column_wrapper(
+    {"café", "café au lait", "naïve", "éa", "aé", "é", "a é", "日本"});
+  auto view = cudf::strings_column_view(input);
+
+  auto const ascii = cudf::strings::regex_flags::ASCII;
+
+  auto prog     = cudf::strings::regex_program::create(R"(\bcaf\b)", ascii);
+  auto results  = cudf::strings::contains_re(view, *prog);
+  auto expected = cudf::test::fixed_width_column_wrapper<bool>({1, 1, 0, 0, 0, 0, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+  prog     = cudf::strings::regex_program::create(R"(\bcaf\b)");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 0, 0, 0, 0, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create(R"(a\b)", ascii);
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 1, 1, 1, 0, 1, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+  prog     = cudf::strings::regex_program::create(R"(a\b)");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 0, 1, 0, 0, 1, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create(R"(\Bé)", ascii);
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 0, 1, 0, 1, 1, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+  prog     = cudf::strings::regex_program::create(R"(\Bé)");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({1, 1, 0, 0, 1, 0, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog        = cudf::strings::regex_program::create(R"(\b)", ascii);
+  auto counts = cudf::strings::count_re(view, *prog);
+  auto expected_count =
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>({2, 6, 4, 2, 2, 0, 2, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*counts, expected_count);
+}
+
 TEST_F(StringsContainsTests, IgnoreCase)
 {
   auto input = cudf::test::strings_column_wrapper({"abc", "ABC", "aBc", "123áéſ", "ÁÉS123"});
@@ -968,6 +1114,183 @@ TEST_F(StringsContainsTests, IgnoreCase)
   prog     = cudf::strings::regex_program::create("[á-é]", cudf::strings::regex_flags::IGNORECASE);
   results  = cudf::strings::contains_re(view, *prog);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+}
+
+TEST_F(StringsContainsTests, IgnoreCaseClass)
+{
+  // U+03A2 is an unassigned code point between the upper case Greek letters
+  auto input = cudf::test::strings_column_wrapper(
+    {"k", "K", "à", "À", "ÿ", "Ÿ", "Ā", "÷", "σ", "Σ", "x", "\u03a2"});
+  auto view = cudf::strings_column_view(input);
+
+  // single character in a class
+  auto prog    = cudf::strings::regex_program::create("(?i)[k]");
+  auto results = cudf::strings::contains_re(view, *prog);
+  auto expected =
+    cudf::test::fixed_width_column_wrapper<bool>({1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+  prog    = cudf::strings::regex_program::create("[k]", cudf::strings::regex_flags::IGNORECASE);
+  results = cudf::strings::contains_re(view, *prog);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("(?i)[^k]");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  // each character in a range is case-swapped individually:
+  // the opposite case of [à-ÿ] includes Ÿ (U+0178) but not the characters between À and Ÿ
+  prog     = cudf::strings::regex_program::create("(?i)[à-ÿ]");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("(?i)[α-ω]");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+}
+
+TEST_F(StringsContainsTests, InlineFlags)
+{
+  auto input = cudf::test::strings_column_wrapper(
+    {"abc", "ABC", "aBc", "Abc", "aBC", "xyz\nABC", "abc\ndef", "a\nf", ""});
+  auto view = cudf::strings_column_view(input);
+
+  // inline flags at the start of the pattern should match the equivalent regex_flags
+  using flags_t = cudf::strings::regex_flags;
+  std::vector<std::tuple<std::string, std::string, flags_t>> const tests{
+    {"(?i)abc", "abc", flags_t::IGNORECASE},
+    {"(?i)[a-c]+$", "[a-c]+$", flags_t::IGNORECASE},
+    {"(?m)^ABC$", "^ABC$", flags_t::MULTILINE},
+    {"(?m)^ABC", "^ABC", flags_t::MULTILINE},
+    {"(?s)a.*f", "a.*f", flags_t::DOTALL},
+    {"(?im)^abc$", "^abc$", static_cast<flags_t>(flags_t::IGNORECASE | flags_t::MULTILINE)},
+    {"(?i)(?s)a.*F", "a.*F", static_cast<flags_t>(flags_t::IGNORECASE | flags_t::DOTALL)},
+    {"(?i)abc", "(?i)abc", flags_t::IGNORECASE},
+    {"(?s)", "", flags_t::DOTALL},
+    {"(?i)(?m)", "", static_cast<flags_t>(flags_t::IGNORECASE | flags_t::MULTILINE)},
+  };
+  for (auto const& [inline_ptn, ptn, flags] : tests) {
+    auto prog_inline = cudf::strings::regex_program::create(inline_ptn);
+    auto prog        = cudf::strings::regex_program::create(ptn, flags);
+    auto results     = cudf::strings::contains_re(view, *prog_inline);
+    auto expected    = cudf::strings::contains_re(view, *prog);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, *expected);
+    results  = cudf::strings::matches_re(view, *prog_inline);
+    expected = cudf::strings::matches_re(view, *prog);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, *expected);
+    results  = cudf::strings::count_re(view, *prog_inline);
+    expected = cudf::strings::count_re(view, *prog);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, *expected);
+  }
+
+  // inline flags in the middle of the pattern apply to the remainder of the enclosing group
+  auto prog     = cudf::strings::regex_program::create("a(?i)bc");
+  auto results  = cudf::strings::contains_re(view, *prog);
+  auto expected = cudf::test::fixed_width_column_wrapper<bool>({1, 0, 1, 0, 1, 0, 1, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("(a(?i)b)c");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({1, 0, 1, 0, 0, 0, 1, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("(?i:a)bc");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({1, 0, 0, 1, 0, 0, 1, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("(?:x|a(?i)B)c");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({1, 0, 1, 0, 0, 0, 1, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog    = cudf::strings::regex_program::create("ABC|(?i)abc");
+  results = cudf::strings::count_re(view, *prog);
+  auto expected_count =
+    cudf::test::fixed_width_column_wrapper<int32_t>({1, 1, 1, 1, 1, 1, 1, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected_count);
+
+  prog     = cudf::strings::regex_program::create("c(?m)$");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({1, 0, 1, 1, 0, 0, 1, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("a(?s:.)f");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 0, 0, 0, 0, 0, 1, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  // flags after a '-' are turned off for the remainder of the enclosing group
+  prog     = cudf::strings::regex_program::create("(?i)a(?-i)bc");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({1, 0, 0, 1, 0, 0, 1, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("(?i)ab(?-i:c)");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({1, 0, 1, 1, 0, 0, 1, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  // turning off a flag given to regex_program::create
+  prog     = cudf::strings::regex_program::create("a(?-i)bc", flags_t::IGNORECASE);
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({1, 0, 0, 1, 0, 0, 1, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  // the flag is restored at the end of the enclosing group
+  prog     = cudf::strings::regex_program::create("(a(?-i)b)c", flags_t::IGNORECASE);
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({1, 0, 0, 1, 0, 0, 1, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+  prog    = cudf::strings::regex_program::create("(?:a(?-i)b)C", flags_t::IGNORECASE);
+  results = cudf::strings::contains_re(view, *prog);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("a(?-s).f", flags_t::DOTALL);
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 0, 0, 0, 0, 0, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("(?m-i)^ABC$", flags_t::IGNORECASE);
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 1, 0, 0, 0, 1, 0, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("(?m)C$(?-m)", flags_t::DEFAULT);
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 1, 0, 0, 1, 1, 0, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("(?-m)^ABC$", flags_t::MULTILINE);
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 1, 0, 0, 0, 0, 0, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  // many consecutive flag-only groups should not exhaust the host stack
+  std::string pattern;
+  for (int32_t i = 0; i < 100000; ++i) {
+    pattern += "(?i)";
+  }
+  pattern += "abc";
+  prog     = cudf::strings::regex_program::create(pattern);
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({1, 1, 1, 1, 1, 1, 1, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  // unsupported inline flags
+  EXPECT_THROW(cudf::strings::regex_program::create("(?x)abc"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(?-)abc"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(?i-)abc"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(?-i-s)abc"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(?--i)abc"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(?-i:abc"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(?)abc"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(?i)*abc"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("a(?i)*"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("a(?i)(?s)+b"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("a(?m){2}"), cudf::logic_error);
 }
 
 TEST_F(StringsContainsTests, MediumRegex)
@@ -1063,6 +1386,81 @@ TEST_F(StringsContainsTests, ExtraLargeRegex)
     cudf::test::fixed_width_column_wrapper<int32_t> expected({1, 1, 1, 1, 1, 0});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
   }
+}
+
+TEST_F(StringsContainsTests, InstructionCountBoundaries)
+{
+  cudf::test::strings_column_wrapper strings({"é", "a", "", "éé", ""}, {1, 1, 1, 1, 0});
+  auto const strings_view = cudf::strings_column_view(strings);
+  cudf::test::fixed_width_column_wrapper<bool> expected_matches({1, 0, 0, 1, 0}, {1, 1, 1, 1, 0});
+  cudf::test::fixed_width_column_wrapper<int32_t> expected_counts({1, 0, 0, 2, 0}, {1, 1, 1, 1, 0});
+
+  auto make_pattern = [](int instructions) {
+    auto const length = instructions - 3;
+    return "(?:.{999}){" + std::to_string(length / 999) + "}.{" + std::to_string(length % 999) +
+           "}|é";
+  };
+
+  // largest supported program
+  {
+    auto const prog = cudf::strings::regex_program::create(make_pattern(32767));
+    ASSERT_EQ(prog->instructions_count(), 32767);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::contains_re(strings_view, *prog),
+                                   expected_matches);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::matches_re(strings_view, *prog),
+                                   expected_matches);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::count_re(strings_view, *prog), expected_counts);
+  }
+  // anything larger is rejected at compile time instead of faulting on the device
+  for (auto const instructions : {32768, 65535, 65536, 65537}) {
+    SCOPED_TRACE(instructions);
+    EXPECT_THROW(cudf::strings::regex_program::create(make_pattern(instructions)),
+                 cudf::logic_error);
+  }
+  // nested counted quantifiers are rejected before expanding them
+  for (auto const pattern : {"(?:(?:a{999}){999}){999}",
+                             "(?:(?:a{0,999}){0,999}){999}",
+                             "(?:(?:a{200}){200}){200}",
+                             "((((a){99}){99}){99}){99}"}) {
+    SCOPED_TRACE(pattern);
+    EXPECT_THROW(cudf::strings::regex_program::create(pattern), cudf::logic_error);
+  }
+  // nested counted quantifiers within the limit are supported
+  EXPECT_EQ(cudf::strings::regex_program::create("(?:(?:a{180}){180})")->instructions_count(),
+            32401);
+  // a group repeated zero times is removed before its contents are expanded
+  EXPECT_EQ(cudf::strings::regex_program::create("(?:(?:a{200}){200}){0}b")->instructions_count(),
+            2);
+  // deeply nested non-capturing groups do not count toward the limit
+  std::string group;
+  for (int i = 0; i < 16; ++i) {
+    group += "(?:";
+  }
+  group += "a" + std::string(16, ')');
+  EXPECT_EQ(
+    cudf::strings::regex_program::create("(?:" + group + "{999}){32}")->instructions_count(),
+    31969);
+  // capture groups are included in the limit
+  std::string capture_group;
+  for (int i = 0; i < 16; ++i) {
+    capture_group += "(";
+  }
+  capture_group += "a" + std::string(16, ')');
+  EXPECT_THROW(cudf::strings::regex_program::create("(?:" + capture_group + "{999}){32}"),
+               cudf::logic_error);
+  // groups emptied by an inner zero repeat are not expanded
+  EXPECT_EQ(cudf::strings::regex_program::create("(?:(?:(?:(?:a){0}){999}){999}){999}b")
+              ->instructions_count(),
+            2);
+  // unless they contain capture groups, which are still copied
+  EXPECT_THROW(cudf::strings::regex_program::create("((((?:a){0}){999}){999}){999}b"),
+               cudf::logic_error);
+  auto const prog = cudf::strings::regex_program::create("((a{0})){2}(b)");
+  cudf::test::strings_column_wrapper input({"xb", "x"});
+  auto const results = cudf::strings::extract(cudf::strings_column_view(input), *prog);
+  cudf::test::strings_column_wrapper empty({"", ""}, {1, 0});
+  cudf::test::strings_column_wrapper last({"b", ""}, {1, 0});
+  CUDF_TEST_EXPECT_TABLES_EQUAL(results->view(), cudf::table_view({empty, empty, empty, last}));
 }
 
 TEST_F(StringsContainsTests, CrlfLineAnchorExtNewline)
@@ -1240,12 +1638,12 @@ TEST_F(StringsContainsTests, AlternationNullableBranch)
   auto prog = cudf::strings::regex_program::create("a(bc|de|fg|)h");
   {
     auto results = cudf::strings::contains_re(sv, *prog);
-    cudf::test::fixed_width_column_wrapper<bool> expected({1, 1, 1, 1, 0, 0, 0, 0, 1, 1});
+    cudf::test::fixed_width_column_wrapper<bool> expected({1, 1, 1, 1, 0, 0, 0, 0, 0, 1});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
   }
   {
     auto results = cudf::strings::count_re(sv, *prog);
-    cudf::test::fixed_width_column_wrapper<int32_t> expected({1, 1, 1, 1, 0, 0, 0, 0, 1, 1});
+    cudf::test::fixed_width_column_wrapper<int32_t> expected({1, 1, 1, 1, 0, 0, 0, 0, 0, 1});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
   }
 }
@@ -1376,4 +1774,30 @@ TEST_F(StringsContainsTests, WhitespaceControlCharacters)
   auto results = cudf::strings::contains_re(sv, *prog);
   cudf::test::fixed_width_column_wrapper<bool> expected({1, 1, 1, 1, 1, 0});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+}
+
+TEST_F(StringsContainsTests, SlicedWithNulls)
+{
+  // rows 0 and 7 are outside the slice and would match if the offset were ignored
+  auto const input = cudf::test::strings_column_wrapper(
+    {"a1 outside", "", "b22 c333", "", "", "d4", "no digits", "e5 outside"},
+    cudf::test::iterators::nulls_at({1, 4}));
+  auto const sliced = cudf::slice(input, {1, 7}).front();
+  auto const sv     = cudf::strings_column_view(sliced);
+  auto const nulls  = cudf::test::iterators::nulls_at({0, 3});
+
+  auto prog              = cudf::strings::regex_program::create("\\d+");
+  auto results           = cudf::strings::contains_re(sv, *prog);
+  auto expected_contains = cudf::test::fixed_width_column_wrapper<bool>({0, 1, 0, 0, 1, 0}, nulls);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_contains);
+
+  results = cudf::strings::count_re(sv, *prog);
+  auto expected_count =
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 2, 0, 0, 1, 0}, nulls);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_count);
+
+  prog                  = cudf::strings::regex_program::create("[a-d]\\d+");
+  results               = cudf::strings::matches_re(sv, *prog);
+  auto expected_matches = cudf::test::fixed_width_column_wrapper<bool>({0, 1, 0, 0, 1, 0}, nulls);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_matches);
 }

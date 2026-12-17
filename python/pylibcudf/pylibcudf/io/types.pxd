@@ -16,6 +16,7 @@ from pylibcudf.libcudf.io.types cimport (
     dictionary_policy,
     filepath_source,
     io_type,
+    overflow_policy,
     partition_info,
     quote_style,
     sink_info,
@@ -48,6 +49,8 @@ cdef class ColumnInMetadata:
     cpdef ColumnInMetadata set_nullability(self, bool nullable)
 
     cpdef ColumnInMetadata set_list_column_as_map(self)
+
+    cpdef ColumnInMetadata set_struct_column_as_file(self)
 
     cpdef ColumnInMetadata set_int96_timestamps(self, bool req)
 

@@ -10,6 +10,7 @@ from cudf_streaming import CardinalityEstimator
 from rapidsmpf.streaming.core.actor import define_actor
 
 from cudf_polars.dsl.utils.naming import names_to_indices
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
     ir_context_for_node,
@@ -65,19 +66,17 @@ async def pushdown_filter_actor(
         chs_in=(ch_target,),
         chs_out=(ch_out,),
         chs_aux=(ch_domain,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
         ir_context = actor_scope.require_ir_context()
+        channel_reservation_context = ir_context.channel_reservation_context()
         try:
             target_metadata, domain_metadata = await gather_in_task_group(
                 recv_metadata(ch_target, context),
                 recv_metadata(ch_domain, context),
             )
             dynamic_planning = executor.dynamic_planning
-            if dynamic_planning is None:
-                raise ValueError("Standalone prefilters require dynamic planning")
             collected_samples = await sample_inputs(
                 context,
                 comm,
@@ -85,15 +84,13 @@ async def pushdown_filter_actor(
                     ChunkSampler(
                         context=context,
                         ch_in=ch_target,
-                        max_chunks=dynamic_planning.sample_chunk_count,
-                        max_bytes=executor.target_partition_size,
+                        max_bytes=dynamic_planning.sample_byte_count,
                         ch_in_chunk_count=target_metadata.local_count,
                     ),
                     ChunkSampler(
                         context=context,
                         ch_in=ch_domain,
-                        max_chunks=dynamic_planning.sample_chunk_count,
-                        max_bytes=executor.target_partition_size,
+                        max_bytes=dynamic_planning.sample_byte_count,
                         ch_in_chunk_count=domain_metadata.local_count,
                         cardinality_estimator=CardinalityEstimator(
                             context, comm, tag=collective_id
@@ -104,6 +101,10 @@ async def pushdown_filter_actor(
                     ),
                 ),
                 collective_id,
+                reservation_context=ir_context.maybe_reservation_context(
+                    ReservationSite.PREFILTER_SAMPLE_INPUTS
+                ),
+                channel_reservation_context=channel_reservation_context,
             )
             if len(collected_samples) != 2:
                 raise ValueError("Standalone prefilters require two input samples")
@@ -139,7 +140,7 @@ async def pushdown_filter_actor(
                         ch_target,
                         target_sample.local_sample.chunks,
                         target_metadata,
-                        trace_ir=ir,
+                        reservation_context=channel_reservation_context,
                     ),
                 )
             else:
@@ -160,7 +161,7 @@ async def pushdown_filter_actor(
                         ch_target,
                         target_sample.local_sample.chunks,
                         target_metadata,
-                        trace_ir=ir,
+                        reservation_context=channel_reservation_context,
                     )
                 )
                 execution.add_task(
@@ -170,7 +171,7 @@ async def pushdown_filter_actor(
                         ch_domain,
                         domain_sample.local_sample.chunks,
                         domain_metadata,
-                        trace_ir=ir,
+                        reservation_context=channel_reservation_context,
                     )
                 )
                 add_prefilter(
@@ -190,7 +191,6 @@ async def pushdown_filter_actor(
                 async with shutdown_on_error(
                     context,
                     chs_aux=execution.channels,
-                    trace_ir=ir,
                     ir_context=ir_context,
                 ):
                     await gather_in_task_group(*execution.tasks)

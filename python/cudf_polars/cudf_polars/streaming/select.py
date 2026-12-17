@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 import polars as pl
 
 from cudf_polars.dsl import expr
-from cudf_polars.dsl.expr import Col, Len
+from cudf_polars.dsl.expr import Col, GroupedWindow, Len
 from cudf_polars.dsl.ir import Empty, HConcat, HStack, Projection, Scan, Select, Union
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.dsl.utils.naming import unique_names
@@ -28,7 +28,6 @@ from cudf_polars.streaming.over import _fuse_over_nodes
 from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.utils import (
     _contains_unsupported_fill_strategy,
-    _dynamic_planning_on,
     _lower_ir_fallback,
 )
 
@@ -277,7 +276,6 @@ def _fuse_simple_reductions(
             isinstance((select_b := select_c.children[0]), Select)
             and pi[select_b].count == 1
             and isinstance(repartition := select_b.children[0], Repartition)
-            and pi[repartition].count == 1
             and isinstance(select_a := repartition.children[0], Select)
         ):
             # We have a simple reduction that may be
@@ -430,19 +428,6 @@ def _(
     pi = partition_info[child]
 
     config_options = rec.state["config_options"]
-    single_partition = pi.count == 1 and not _dynamic_planning_on(config_options)
-
-    if not single_partition and _contains_unsupported_fill_strategy(
-        [e.value for e in ir.exprs]
-    ):
-        return _lower_ir_fallback(
-            ir,
-            rec,
-            msg=(
-                "fill_null with strategy other than 'zero' or 'one' is not supported "
-                "for multiple partitions; falling back to in-memory evaluation."
-            ),
-        )
 
     # Fast count optimization - reads parquet metadata only, works regardless of partitioning
     scan_child: Scan | None = None
@@ -461,23 +446,27 @@ def _(
             # Legacy task-engine case
             scan_child = child
 
-    if scan_child and scan_child.predicate is None and scan_child.typ == "parquet":
-        # Special Case: Fast count.
+    if (
+        scan_child
+        and scan_child.predicate is None
+        and scan_child.typ == "parquet"
         # We can't use prefetched file metadata here, because we're in lowering,
         # not execution, so we don't have an IRExecutionContext with the prefetched
         # file metadata yet. Hybrid scan requires prefetched file metadata,
         # so disable that as well.
-        count = Scan._get_parquet_row_count_from_metadata(
-            scan_child.paths,
-            scan_child.skip_rows,
-            scan_child.n_rows,
-            dataclasses.replace(
-                scan_child.parquet_options,
-                prefetch_file_metadata=False,
-                use_hybrid_scan=False,
-            ),
-            None,
+        and (
+            count := Select._count_parquet_rows(
+                scan_child,
+                dataclasses.replace(
+                    scan_child.parquet_options,
+                    prefetch_file_metadata=False,
+                    use_hybrid_scan=False,
+                ),
+            )
         )
+        is not None
+    ):
+        # Special Case: Fast count.
         dtype = ir.exprs[0].value.dtype
 
         lit_expr = expr.LiteralColumn(
@@ -500,7 +489,8 @@ def _(
         return new_node, partition_info
 
     if not any(
-        isinstance(expr, (Col, Len)) for expr in traversal([e.value for e in ir.exprs])
+        isinstance(expr, (Col, GroupedWindow, Len))
+        for expr in traversal([e.value for e in ir.exprs])
     ):
         # Special Case: Selection does not depend on any columns.
         new_node = ir.reconstruct([input_ir := Empty({})])
@@ -513,7 +503,7 @@ def _(
     )
 
     # Decompose non-pointwise expressions
-    if has_non_pointwise and not single_partition:
+    if has_non_pointwise:
         # Special Case: Non-pointwise expressions requiring global aggregation.
         try:
             # Try decomposing the underlying expressions.
@@ -525,6 +515,15 @@ def _(
                 config_options,
             )
         except NotImplementedError:
+            if _contains_unsupported_fill_strategy([e.value for e in ir.exprs]):
+                return _lower_ir_fallback(
+                    ir,
+                    rec,
+                    msg=(
+                        "fill_null with strategy other than 'zero' or 'one' is not supported "
+                        "for multiple partitions; falling back to in-memory evaluation."
+                    ),
+                )
             return _lower_ir_fallback(
                 ir, rec, msg="This selection is not supported for multiple partitions."
             )

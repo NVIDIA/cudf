@@ -5,6 +5,8 @@
 
 #include "simple.cuh"
 
+#include <cudf/utilities/traits.hpp>
+
 #include <cuda/std/type_traits>
 
 namespace cudf::reduction::detail {
@@ -29,8 +31,8 @@ std::unique_ptr<scalar> bitwise_reduction(bitwise_op bit_op,
                                           cuda::stream_ref stream,
                                           cudf::memory_resources mr)
 {
-  CUDF_EXPECTS(!cudf::is_dictionary(col.type()),
-               "Bitwise reductions are not supported for dictionary columns",
+  CUDF_EXPECTS(cudf::is_integral(col.type()),
+               "Bitwise reductions are only supported for integral columns",
                cudf::data_type_error);
   auto const do_reduction = [&](auto const op) {
     return cudf::type_dispatcher<dispatch_void_if_non_integral>(

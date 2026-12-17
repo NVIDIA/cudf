@@ -70,12 +70,15 @@ cudf::io::parquet_reader_options make_parquet_reader_options(JNIEnv* env,
     }
     builder = builder.row_groups(row_groups_vec);
   }
+  if (output_dict_columns) {
+    // An empty list selects every flat STRING column.
+    builder.dict32_encoded_columns({});
+  }
 
   return builder.convert_strings_to_categories(false)
     .timestamp_type(cudf::data_type(static_cast<cudf::type_id>(unit)))
     // Ignore any missing projected column(s) by default
     .ignore_missing_columns(true)
-    .output_dict_columns(output_dict_columns)
     .build();
 }
 

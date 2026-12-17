@@ -51,9 +51,8 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/resource_ref.hpp>
-
 #include <cuda/buffer>
+#include <cuda/memory_resource>
 
 #include <arrow/api.h>
 #include <arrow/c/bridge.h>
@@ -2191,6 +2190,7 @@ Java_ai_rapids_cudf_Table_readParquetFromDataSource(JNIEnv* env,
                                                     jobjectArray filter_col_names,
                                                     jbooleanArray j_col_binary_read,
                                                     jint unit,
+                                                    jint overflow_policy,
                                                     jlong ds_handle,
                                                     jboolean output_dict_columns)
 {
@@ -2211,13 +2211,17 @@ Java_ai_rapids_cudf_Table_readParquetFromDataSource(JNIEnv* env,
     if (n_filter_col_names.size() > 0) {
       builder = builder.column_names(n_filter_col_names.as_cpp_vector());
     }
+    if (output_dict_columns) {
+      // An empty list selects every flat STRING column.
+      builder.dict32_encoded_columns({});
+    }
 
     cudf::io::parquet_reader_options opts =
       builder.convert_strings_to_categories(false)
         .timestamp_type(cudf::data_type(static_cast<cudf::type_id>(unit)))
+        .timestamp_overflow_policy(static_cast<cudf::io::overflow_policy>(overflow_policy))
         // Ignore any missing projected column(s) by default
         .ignore_missing_columns(true)
-        .output_dict_columns(output_dict_columns)
         .build();
     return convert_table_with_row_count_for_return(env, cudf::io::read_parquet(opts).tbl);
   }
@@ -2231,6 +2235,7 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_readParquet(JNIEnv* env,
                                                                    jstring inputfilepath,
                                                                    jlongArray addrs_and_sizes,
                                                                    jint unit,
+                                                                   jint overflow_policy,
                                                                    jboolean output_dict_columns)
 {
   JNI_NULL_CHECK(env, j_col_binary_read, "null col_binary_read", 0);
@@ -2270,13 +2275,17 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_readParquet(JNIEnv* env,
     if (n_filter_col_names.size() > 0) {
       builder = builder.column_names(n_filter_col_names.as_cpp_vector());
     }
+    if (output_dict_columns) {
+      // An empty list selects every flat STRING column.
+      builder.dict32_encoded_columns({});
+    }
 
     cudf::io::parquet_reader_options opts =
       builder.convert_strings_to_categories(false)
         .timestamp_type(cudf::data_type(static_cast<cudf::type_id>(unit)))
+        .timestamp_overflow_policy(static_cast<cudf::io::overflow_policy>(overflow_policy))
         // Ignore any missing projected column(s) by default
         .ignore_missing_columns(true)
-        .output_dict_columns(output_dict_columns)
         .build();
     auto tbl = cudf::io::read_parquet(opts).tbl;
     n_col_binary_read.cancel();
@@ -4674,9 +4683,9 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Table_makeChunkedPack(
     cudf::table_view* n_table = reinterpret_cast<cudf::table_view*>(input_table);
     // `temp_mr` is the memory resource that `cudf::chunked_pack` will use to create temporary
     // and scratch memory only.
-    rmm::device_async_resource_ref temp_mr =
+    cuda::mr::device_resource_ref temp_mr =
       memoryResourceHandle != 0
-        ? rmm::device_async_resource_ref{cudf::jni::get_resource(memoryResourceHandle)}
+        ? cuda::mr::device_resource_ref{cudf::jni::get_resource(memoryResourceHandle)}
         : cudf::get_current_device_resource_ref();
     // `chunked_pack` returns no device memory, so `temp_mr` is passed for both resources.
     auto chunked_pack = cudf::chunked_pack::create(*n_table,

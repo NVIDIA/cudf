@@ -4,8 +4,6 @@
 from __future__ import annotations
 
 import pickle
-from collections import defaultdict
-from typing import TYPE_CHECKING
 
 import pytest
 
@@ -14,18 +12,17 @@ from polars import GPUEngine
 from polars.testing import assert_frame_equal
 
 from cudf_polars import Translator
-from cudf_polars.dsl.ir import Cache, Empty, HConcat, Join, Projection
-from cudf_polars.dsl.traversal import collect_refcount, traversal
+from cudf_polars.dsl.ir import Cache, Empty, GroupBy, HConcat, Join, Projection, Sink
+from cudf_polars.dsl.traversal import traversal
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.streaming.actor_graph.core import determine_fanout_nodes
-from cudf_polars.streaming.base import PartitionInfo, StatsCollector
+from cudf_polars.streaming.base import StatsCollector
+from cudf_polars.streaming.io import StreamingSink
 from cudf_polars.streaming.parallel import lower_ir_graph, optimize_with_stats
+from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.shuffle import Shuffle
 from cudf_polars.testing.asserts import assert_gpu_result_equal
 from cudf_polars.utils.config import ConfigOptions
-
-if TYPE_CHECKING:
-    from cudf_polars.dsl.ir import IR
 
 
 @pytest.mark.parametrize("column", ["a", "b"])
@@ -79,34 +76,77 @@ def test_fallback_on_concat_zlice(spmd_engine_factory) -> None:
         assert_gpu_result_equal(q, engine=streaming_engine)
 
 
-@pytest.mark.parametrize("how", ["asof", "conditional", "sliced_conditional"])
-def test_unbounded_fanout_reaches_previously_visited_descendant(how) -> None:
-    left = pl.LazyFrame({"time": [1], "left": [1]})
-    right = pl.LazyFrame({"time": [1], "right": [1]})
-    query = (
-        left.join_asof(right, on="time")
-        if how == "asof"
-        else left.join_where(right, pl.col("left") < pl.col("right"))
-    )
-    if how == "sliced_conditional":
-        query = query.slice(0, 1)
-    translator = Translator(query._ldf.visit(), GPUEngine(executor="streaming"))
-    join = translator.translate_ir()
-    source = join.children[1]
+@pytest.mark.parametrize("nranks", [1, 2])
+@pytest.mark.parametrize(
+    "kind, single_rank_unbounded, multi_rank_unbounded",
+    [
+        ("drained", False, False),
+        ("undrained", True, True),
+        ("shuffle", False, True),
+        ("groupby", False, True),
+        ("groupby_after_drain", False, False),
+        ("groupby_undrained", True, True),
+        ("rejoin", True, True),
+        ("nested", True, True),
+        ("duplicate", True, True),
+    ],
+)
+def test_fanout_requires_independent_drains(
+    kind, single_rank_unbounded, multi_rank_unbounded, nranks
+):
+    source = Empty({})
     shared = Projection(source.schema, source)
-    peer = Projection({"time": source.schema["time"]}, source)
-    join = join.reconstruct([join.children[0], shared])
-    should_broadcast, strict, streaming_safe = False, True, True
-    root: IR = HConcat(
-        join.schema, should_broadcast, strict, streaming_safe, shared, peer, join
+    peer = Projection({}, shared)
+    left = Repartition({}, shared)
+    flags = False, True, True
+    maintain_order = False
+    if kind == "shuffle":
+        peer = Shuffle({}, (), peer)
+    if kind in {"groupby", "groupby_undrained"}:
+        peer = GroupBy({}, (), (), maintain_order, None, peer)
+    if kind == "nested":
+        peer = HConcat({}, *flags, Repartition({}, peer), Shuffle({}, (), peer))
+    if kind not in {"undrained", "groupby_undrained"}:
+        peer = Repartition({}, peer)
+    if kind == "groupby_after_drain":
+        peer = GroupBy({}, (), (), maintain_order, None, peer)
+    if kind == "rejoin":
+        root = Repartition({}, HConcat({}, *flags, shared, peer))
+    elif kind == "duplicate":
+        root = HConcat({}, *flags, shared, shared)
+    else:
+        root = HConcat({}, *flags, left, peer)
+
+    fanout = determine_fanout_nodes(root, nranks=nranks)
+    expected_unbounded = single_rank_unbounded if nranks == 1 else multi_rank_unbounded
+    assert fanout[shared].unbounded == expected_unbounded
+    assert fanout[shared].num_consumers == 2
+    assert source not in fanout
+
+
+@pytest.mark.parametrize("nranks", [1, 2])
+@pytest.mark.parametrize("sink_on_left", [False, True])
+def test_fanout_streaming_sink_drains_independently(sink_on_left, nranks):
+    shared = Projection({}, Empty({}))
+    sink = Sink(
+        {},
+        "Parquet",
+        "unused.parquet",
+        ConfigOptions({}).parquet_options,
+        {"compression": "Uncompressed"},
+        None,
+        shared,
     )
-    partition_info: dict[IR, PartitionInfo] = {
-        node: PartitionInfo(2) for node in traversal([root])
-    }
-    refcounts: defaultdict[IR, int] = defaultdict(int, collect_refcount([root]))
-    fanout = determine_fanout_nodes(root, partition_info, refcounts)
-    assert fanout[shared].unbounded == (how != "sliced_conditional")
-    assert fanout[source].unbounded == (how != "sliced_conditional")
+    sink_to_directory = False
+    drained = StreamingSink({}, sink, sink_to_directory, shared)
+    peer = Repartition({}, shared)
+    children = (drained, peer) if sink_on_left else (peer, drained)
+    flags = False, True, True
+    root = HConcat({}, *flags, *children)
+
+    fanout = determine_fanout_nodes(root, nranks=nranks)
+    assert not fanout[shared].unbounded
+    assert fanout[shared].num_consumers == 2
 
 
 # ---------------------------------------------------------------------------

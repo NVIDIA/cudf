@@ -11152,6 +11152,124 @@ public class TableTest extends CudfTestBase {
     }
   }
 
+  // Writes the timestamps to a Parquet buffer, as INT96 or as INT64 in the unit of the column.
+  private void writeTimestamps(MyBufferConsumer consumer, ColumnVector timestamps, boolean int96) {
+    ParquetWriterOptions options = ParquetWriterOptions.builder()
+        .withTimestampColumn("ts", int96)
+        .build();
+    try (TableWriter writer = Table.writeParquetChunked(options, consumer);
+         Table table = new Table(timestamps)) {
+      writer.write(table);
+    }
+  }
+
+  private static ParquetOptions nanosecondsOptions(ParquetOptions.OverflowPolicy policy) {
+    return ParquetOptions.builder()
+        .withTimeUnit(DType.TIMESTAMP_NANOSECONDS)
+        .withTimestampOverflowPolicy(policy)
+        .build();
+  }
+
+  @Test
+  void testReadParquetInt96OverflowWrap() {
+    // 10^16 microseconds is 10^19 nanoseconds, which is larger than the maximum of an int64.
+    long big = 10_000_000_000_000_000L;
+    try (MyBufferConsumer consumer = new MyBufferConsumer();
+         ColumnVector input = ColumnVector.timestampMicroSecondsFromLongs(1_000_000L, big, -big)) {
+      writeTimestamps(consumer, input, true);
+      // Wrap is the default policy.
+      ParquetOptions defaultOpts = ParquetOptions.builder()
+          .withTimeUnit(DType.TIMESTAMP_NANOSECONDS)
+          .build();
+      // Java long arithmetic wraps around in the same way as the reader.
+      try (ColumnVector expected =
+               ColumnVector.timestampNanoSecondsFromLongs(1_000_000_000L, big * 1000L, -big * 1000L);
+           Table wrapDefault = Table.readParquet(defaultOpts, consumer.buffer, 0, consumer.offset);
+           Table wrapExplicit = Table.readParquet(
+               nanosecondsOptions(ParquetOptions.OverflowPolicy.WRAP),
+               consumer.buffer, 0, consumer.offset)) {
+        assertColumnsAreEqual(expected, wrapDefault.getColumn(0));
+        assertColumnsAreEqual(expected, wrapExplicit.getColumn(0));
+      }
+    }
+  }
+
+  @Test
+  void testReadParquetInt96OverflowSaturate() {
+    long big = 10_000_000_000_000_000L;
+    try (MyBufferConsumer consumer = new MyBufferConsumer();
+         ColumnVector input = ColumnVector.timestampMicroSecondsFromLongs(1_000_000L, big, -big)) {
+      writeTimestamps(consumer, input, true);
+      try (ColumnVector expected = ColumnVector.timestampNanoSecondsFromLongs(
+               1_000_000_000L, Long.MAX_VALUE, Long.MIN_VALUE);
+           Table table = Table.readParquet(
+               nanosecondsOptions(ParquetOptions.OverflowPolicy.SATURATE),
+               consumer.buffer, 0, consumer.offset)) {
+        assertColumnsAreEqual(expected, table.getColumn(0));
+      }
+    }
+  }
+
+  @Test
+  void testReadParquetInt96OverflowThrow() {
+    long big = 10_000_000_000_000_000L;
+    try (MyBufferConsumer consumer = new MyBufferConsumer();
+         ColumnVector input = ColumnVector.timestampMicroSecondsFromLongs(1_000_000L, big, -big)) {
+      writeTimestamps(consumer, input, true);
+      assertThrows(CudfException.class, () -> Table.readParquet(
+          nanosecondsOptions(ParquetOptions.OverflowPolicy.THROW),
+          consumer.buffer, 0, consumer.offset));
+    }
+  }
+
+  @Test
+  void testReadParquetInt64UpscaleOverflowSaturate() {
+    // 32503680000000 milliseconds is the year 3000, which does not fit in nanoseconds.
+    long farFuture = 32_503_680_000_000L;
+    try (MyBufferConsumer consumer = new MyBufferConsumer();
+         ColumnVector input = ColumnVector.timestampMilliSecondsFromLongs(1234L, farFuture, -farFuture)) {
+      writeTimestamps(consumer, input, false);
+      try (ColumnVector expected = ColumnVector.timestampNanoSecondsFromLongs(
+               1_234_000_000L, Long.MAX_VALUE, Long.MIN_VALUE);
+           Table table = Table.readParquet(
+               nanosecondsOptions(ParquetOptions.OverflowPolicy.SATURATE),
+               consumer.buffer, 0, consumer.offset)) {
+        assertColumnsAreEqual(expected, table.getColumn(0));
+      }
+    }
+  }
+
+  @Test
+  void testReadParquetInt64UpscaleOverflowThrow() {
+    long farFuture = 32_503_680_000_000L;
+    try (MyBufferConsumer consumer = new MyBufferConsumer();
+         ColumnVector input = ColumnVector.timestampMilliSecondsFromLongs(1234L, farFuture, -farFuture)) {
+      writeTimestamps(consumer, input, false);
+      assertThrows(CudfException.class, () -> Table.readParquet(
+          nanosecondsOptions(ParquetOptions.OverflowPolicy.THROW),
+          consumer.buffer, 0, consumer.offset));
+    }
+  }
+
+  @Test
+  void testParquetChunkedReaderOverflowSaturate() {
+    long farFuture = 32_503_680_000_000L;
+    try (MyBufferConsumer consumer = new MyBufferConsumer();
+         ColumnVector input = ColumnVector.timestampMilliSecondsFromLongs(1234L, farFuture, -farFuture)) {
+      writeTimestamps(consumer, input, false);
+      try (ColumnVector expected = ColumnVector.timestampNanoSecondsFromLongs(
+               1_234_000_000L, Long.MAX_VALUE, Long.MIN_VALUE);
+           ParquetChunkedReader reader = new ParquetChunkedReader(0, 0,
+               nanosecondsOptions(ParquetOptions.OverflowPolicy.SATURATE),
+               consumer.buffer, 0, consumer.offset)) {
+        assertTrue(reader.hasNext());
+        try (Table table = reader.readChunk()) {
+          assertColumnsAreEqual(expected, table.getColumn(0));
+        }
+      }
+    }
+  }
+
   @Test
   void testParquetWriteMap() throws IOException {
     ParquetWriterOptions options = ParquetWriterOptions.builder()

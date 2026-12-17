@@ -272,6 +272,19 @@ class ComponentEvidenceTests(unittest.TestCase):
             ),
         }
         self.assertEqual(classify(issue, owners)[0], ["cudf-polars"])
+        for wording in (
+            "is not generated",
+            "is never generated",
+            "isn't generated",
+        ):
+            with self.subTest(wording=wording):
+                negated = {
+                    **issue,
+                    "body": issue["body"].replace("is generated", wording),
+                }
+                self.assertEqual(
+                    classify(negated, owners)[0], ["cudf-polars", "libcudf"]
+                )
         issue["body"] = "The libcudf reader raises an exception."
         self.assertEqual(
             classify(issue, owners)[0], ["cudf-polars", "libcudf"]
@@ -292,6 +305,13 @@ class ComponentEvidenceTests(unittest.TestCase):
             ),
         }
         self.assertEqual(classify(issue, owners)[0], ["libcudf"])
+        for wording in ("never wraps", "does not wrap", "doesn't overflow"):
+            with self.subTest(wording=wording):
+                negated = {
+                    **issue,
+                    "body": issue["body"].replace("wraps", wording),
+                }
+                self.assertEqual(classify(negated, owners)[0], ["cudf-polars"])
         issue["labels"] = [{"name": "cudf-polars"}]
         self.assertEqual(classify(issue, owners)[0], ["cudf-polars"])
 

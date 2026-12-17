@@ -21,6 +21,8 @@ import time
 import traceback
 import uuid
 from collections import defaultdict
+from concurrent.futures import Future
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from statistics import mean
@@ -95,7 +97,8 @@ except ImportError:
     CUDF_POLARS_AVAILABLE = False
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from concurrent.futures import Executor
 
     from cudf_polars.engine.options import StreamingOptions
     from cudf_polars.quent import QuentConfig
@@ -1220,7 +1223,7 @@ def run_polars_query_iteration(
     run_config: RunConfig,
     run_options: RunOptions,
     engine: pl.GPUEngine | None,
-    expected: pl.DataFrame | None,
+    expected: pl.DataFrame | Future[pl.DataFrame] | None,
     query_result: Any,
     prepare_validation_result: Callable[[pl.DataFrame], pl.DataFrame] | None = None,
     result_casts: list[pl.Expr] | None = None,
@@ -1229,6 +1232,8 @@ def run_polars_query_iteration(
     result, duration = execute_query(
         q_id, iteration, q, run_config, run_options, engine
     )
+    if isinstance(expected, Future):
+        expected = expected.result()
 
     if expected is not None and prepare_validation_result is not None:
         result = prepare_validation_result(result)
@@ -1288,8 +1293,16 @@ def run_polars_query(
     numeric_type: str,
     date_type: str,
     prepare_validation_result: Callable[[pl.DataFrame], pl.DataFrame] | None = None,
+    *,
+    duckdb_connection: duckdb.DuckDBPyConnection | None = None,
+    duckdb_executor: Executor | None = None,
 ) -> QueryRunResult:
-    """Run all iterations for a single query. Caller must wrap in try/except."""
+    """
+    Run all iterations for a single query. Caller must wrap in try/except.
+
+    With both a DuckDB connection and an executor, collect the reference
+    concurrently with the first iteration and wait for it before validation.
+    """
     q = query_result.frame
 
     print_query_plan(
@@ -1312,7 +1325,7 @@ def run_polars_query(
     if date_type == "timestamp":
         casts.extend(benchmark.EXPECTED_CASTS_TIMESTAMP.get(q_id, []))
 
-    expected: pl.DataFrame | None = None
+    expected: pl.DataFrame | Future[pl.DataFrame] | None = None
     validation_method = run_config.validation_method
     if validation_method is not None:
         match validation_method.expected_source:
@@ -1322,13 +1335,32 @@ def run_polars_query(
                 duckdb_queries_cls = benchmark().duckdb_queries
                 get_ddb = getattr(duckdb_queries_cls, f"q{q_id}")
                 base_sql = get_ddb(run_config)
-                expected = execute_duckdb_query(
-                    base_sql,
-                    run_config.dataset_path,
-                    query_set=duckdb_queries_cls.name,
-                    suffix=run_config.suffix,
-                    run_config=run_config,
-                ).with_columns(*casts)
+                if duckdb_connection is None:
+                    expected = execute_duckdb_query(
+                        base_sql,
+                        run_config.dataset_path,
+                        query_set=duckdb_queries_cls.name,
+                        suffix=run_config.suffix,
+                        run_config=run_config,
+                    ).with_columns(*casts)
+                else:
+
+                    def collect_reference(
+                        connection: duckdb.DuckDBPyConnection,
+                    ) -> pl.DataFrame:
+                        result = connection.sql(base_sql).pl()
+                        assert isinstance(result, pl.DataFrame)
+                        return result.with_columns(*casts)
+
+                    # A reference query can run while the first GPU iteration
+                    # executes. Validation waits for it before comparing rows.
+                    expected = (
+                        collect_reference(duckdb_connection)
+                        if duckdb_executor is None or run_config.iterations <= 0
+                        else duckdb_executor.submit(
+                            collect_reference, duckdb_connection
+                        )
+                    )
             case "duckdb-disk":
                 expected = pl.read_parquet(
                     validation_method.expected_file(q_id)
@@ -1340,6 +1372,8 @@ def run_polars_query(
         assert expected is not None, (
             "Expected result must be computed before writing to disk."
         )
+        if isinstance(expected, Future):
+            expected = expected.result()
         expected_dir = Path(run_options.output_expected_directory)
         expected_dir.mkdir(parents=True, exist_ok=True)
         expected.write_parquet(expected_dir / f"q_{q_id:02d}.parquet")
@@ -2067,6 +2101,22 @@ def print_duckdb_plan(
             print(line)
 
 
+@contextmanager
+def duckdb_query_connection(
+    dataset_path: str | Path,
+    *,
+    suffix: str = ".parquet",
+    query_set: str = "pdsh",
+    run_config: RunConfig | None = None,
+) -> Iterator[duckdb.DuckDBPyConnection]:
+    """Open a DuckDB connection with views over the dataset."""
+    if duckdb is None:
+        raise ImportError(duckdb_err)
+    with duckdb.connect(config=_make_duckdb_config(run_config)) as conn:
+        _duckdb_register_views(conn, dataset_path, suffix, query_set)
+        yield conn
+
+
 def execute_duckdb_query(
     query: str,
     dataset_path: str | Path,
@@ -2076,10 +2126,9 @@ def execute_duckdb_query(
     run_config: RunConfig | None = None,
 ) -> pl.DataFrame:
     """Execute a query with DuckDB."""
-    if duckdb is None:
-        raise ImportError(duckdb_err)
-    with duckdb.connect(config=_make_duckdb_config(run_config)) as conn:
-        _duckdb_register_views(conn, dataset_path, suffix, query_set)
+    with duckdb_query_connection(
+        dataset_path, suffix=suffix, query_set=query_set, run_config=run_config
+    ) as conn:
         result = conn.sql(query).pl()
         assert isinstance(result, pl.DataFrame)
         return result

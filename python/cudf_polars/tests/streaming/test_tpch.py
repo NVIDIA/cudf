@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -17,11 +18,15 @@ from cudf_polars.streaming.benchmarks.utils import (
     FailedRecord,
     RunConfig,
     check_input_data_type,
+    duckdb_query_connection,
     run_polars_query,
 )
 from cudf_polars.testing.engine_utils import warns_on_spmd
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from duckdb import DuckDBPyConnection
     from pytest_subtests import SubTests
 
     from cudf_polars.engine.spmd import SPMDEngine
@@ -99,6 +104,23 @@ def tpch_date_type(tpch_run_config: RunConfig) -> str:
     return date_type
 
 
+@pytest.fixture(scope="module")
+def tpch_duckdb_connection(
+    tpch_run_config: RunConfig,
+) -> Iterator[tuple[DuckDBPyConnection, ThreadPoolExecutor]]:
+    # Validation queries read the same data, so register its views once.
+    with (
+        duckdb_query_connection(
+            tpch_run_config.dataset_path,
+            suffix=tpch_run_config.suffix,
+            query_set=tpch_run_config.query_set,
+            run_config=tpch_run_config,
+        ) as connection,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        yield connection, executor
+
+
 def test_tpch_query(
     request: pytest.FixtureRequest,
     subtests: SubTests,
@@ -108,6 +130,7 @@ def test_tpch_query(
     tpch_date_type: str,
     tpc_spmd_engine: SPMDEngine,
     tpc_run_options: RunOptions,
+    tpch_duckdb_connection: tuple[DuckDBPyConnection, ThreadPoolExecutor],
 ) -> None:
     reason = PDSHQueries.EXPECTED_FAILURES_TPCH.get(q_id)
     if reason is not None:
@@ -132,6 +155,8 @@ def test_tpch_query(
             engine=tpc_spmd_engine,
             numeric_type=tpch_numeric_type,
             date_type=tpch_date_type,
+            duckdb_connection=tpch_duckdb_connection[0],
+            duckdb_executor=tpch_duckdb_connection[1],
         )
 
     if reason is not None:

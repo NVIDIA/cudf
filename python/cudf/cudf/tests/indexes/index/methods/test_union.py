@@ -112,3 +112,19 @@ def test_union_categorical_datetime_mismatched_awareness(
     left, right = (categorical, aware) if reverse else (aware, categorical)
     with pytest.raises(cudf.errors.MixedTypeError):
         left.union(right)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "breaks",
+    [
+        pd.date_range("2024-01-01", periods=3),
+        pd.timedelta_range("1D", periods=3),
+    ],
+)
+def test_union_interval_with_temporal_endpoints(breaks, reverse):
+    intervals = cudf.from_pandas(pd.IntervalIndex.from_breaks(breaks))
+    empty = cudf.from_pandas(breaks[:0])
+    left, right = (empty, intervals) if reverse else (intervals, empty)
+    with pytest.raises(cudf.errors.MixedTypeError):
+        left.union(right, sort=False)

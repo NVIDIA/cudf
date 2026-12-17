@@ -280,6 +280,14 @@ def _match_categorical_dtypes_both(
             "neither side is ordered"
         )
 
+    if (
+        isinstance(lcol.categories, IntervalColumn)
+        and isinstance(rcol.categories, IntervalColumn)
+        and lcol.categories.dtype != rcol.categories.dtype
+    ):
+        # Decode one side to reuse the interval closure and endpoint checks.
+        return _match_join_keys(_decode_categorical_key(lcol), rcol, how)
+
     if how in {"leftsemi", "leftanti"}:
         # These join types have no pandas equivalent; decategorize both sides
         # to a common type to compare values.

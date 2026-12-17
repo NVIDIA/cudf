@@ -324,24 +324,31 @@ class Merge:
             for key in keys
         ]
 
-    def _datetime_key_dtype(self, left, right, size):
+    def _datetime_key_dtype(self, column, other, size, *, column_on_right):
         # pandas 3.1 reconciles units only when the join reindexed a
         # side. A key supplied entirely by one side keeps that side's unit.
+        left, right = (other, column) if column_on_right else (column, other)
         if not PANDAS_GE_31:
+            # Right joins swap the inputs before computing gather maps.
             unmatched = (
                 self._right_unmatched
-                if self._right_join
+                if self._right_join != column_on_right
                 else self._left_unmatched
             )
             if not unmatched:
-                return left
+                return column
+        elif self.how == "left" and self._right_index_flag:
+            # A left join onto an index always reindexes the lookup side.
+            if not size:
+                return right if self.sort else column
+            return column if self._right_all_unmatched else max(left, right)
         elif not size:
             if (
                 not len(self.lhs)
                 and not len(self.rhs)
                 and (self.how == "outer" or self._right_join and self.sort)
             ):
-                return left
+                return column
             return right
         elif size == len(self.lhs) == len(self.rhs):
             keys = [lk.get(self.lhs) for lk in self._left_keys]
@@ -354,7 +361,7 @@ class Merge:
                     keys, [True] * len(keys), self._sort_null_order(keys)
                 )
             ):
-                return left
+                return column
         if self._right_all_unmatched:
             return right if self._right_join else left
         if self._left_all_unmatched:
@@ -426,6 +433,7 @@ class Merge:
     def perform_merge(self) -> DataFrame:
         left_join_cols = []
         right_join_cols = []
+        output_keys = []
         keep_rows = self._mixed_multiindex
 
         for left_key, right_key, matches_missing in self._key_pairs():
@@ -519,6 +527,10 @@ class Merge:
                 if (l_numeric and r_objlike) or (l_objlike and r_numeric):
                     output_lcol, output_rcol = lcol, rcol
 
+            output_keys.append((left_key, right_key, output_lcol, output_rcol))
+
+        # A repeated key must use its original values for every comparison.
+        for left_key, right_key, output_lcol, output_rcol in output_keys:
             left_key.set(self.lhs, output_lcol)
             right_key.set(self.rhs, output_rcol)
 
@@ -641,7 +653,7 @@ class Merge:
         else:
             result = DataFrame._from_data(data, index)
 
-        if self.sort:
+        if self.sort and self.how != "cross":
             if (
                 self._empty_column_side
                 and self.preserve_key_order

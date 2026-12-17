@@ -67,6 +67,49 @@ def test_merge_datetime_key_resolution(
 
 
 @pytest.mark.parametrize("how", PANDAS_MERGE_HOWS)
+@pytest.mark.parametrize("left_index", [False, True])
+@pytest.mark.parametrize("offset_ns", [0, 1])
+def test_merge_datetime_column_index_resolution(how, left_index, offset_ns):
+    column = pd.DataFrame({"t": np.array([1], dtype="datetime64[s]")})
+    index = pd.DataFrame(
+        {"v": [1.0]},
+        index=pd.DatetimeIndex(
+            np.array([10**9 + offset_ns], dtype="datetime64[ns]")
+        ),
+    )
+    if left_index:
+        left, right = index, column
+        kwargs = {"left_index": True, "right_on": "t"}
+    else:
+        left, right = column, index
+        kwargs = {"left_on": "t", "right_index": True}
+
+    expected = left.merge(right, how=how, **kwargs)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(left).merge(
+            cudf.from_pandas(right), how=how, **kwargs
+        )
+    assert_eq(actual, expected)
+
+
+def test_merge_datetime_suffixed_column_index_resolution():
+    left = pd.DataFrame({"t": np.array([1], dtype="datetime64[s]")})
+    right = pd.DataFrame(
+        {"t": [1.0]},
+        index=pd.DatetimeIndex(np.array([10**9 + 1], dtype="datetime64[ns]")),
+    )
+    kwargs = {
+        "left_on": "t",
+        "right_index": True,
+        "how": "outer",
+        "sort": True,
+    }
+    expected = left.merge(right, **kwargs)
+    actual = cudf.from_pandas(left).merge(cudf.from_pandas(right), **kwargs)
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("how", PANDAS_MERGE_HOWS)
 @pytest.mark.parametrize("reverse", [False, True])
 def test_merge_empty_datetime_key_out_of_bounds(how, reverse):
     left = pd.DataFrame({"k": np.array(["2500-01-01"], dtype="datetime64[s]")})
@@ -1313,9 +1356,33 @@ def test_merge_integer_and_float_categories_precision(reverse):
     assert_eq(result[["i", "j"]], pd.DataFrame({"i": [1, 2], "j": [0, 1]}))
 
 
-@pytest.mark.parametrize("categorical_integers", [False, True])
+@pytest.mark.parametrize("keys", [["a", "b"], ["b", "a"]])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("offset", [0, 1])
+def test_merge_repeated_integer_key_precision(keys, reverse, offset):
+    n = 2**53
+    left = cudf.DataFrame({"k": np.array([n + offset], dtype="uint64")})
+    right = cudf.DataFrame(
+        {"a": [n + offset], "b": pd.Categorical([float(n)])}
+    )
+    left_on, right_on = ["k", "k"], keys
+    if reverse:
+        left, right = right, left
+        left_on, right_on = right_on, left_on
+    result = left.merge(right, left_on=left_on, right_on=right_on)
+    assert result["k"].to_arrow().to_pylist() == ([] if offset else [n])
+
+
+def test_merge_categorical_interval_endpoints():
+    left = pd.DataFrame({"k": pd.Categorical([pd.Interval(0, 2)])})
+    right = pd.DataFrame({"k": pd.Categorical([pd.Interval(0.0, 2.0)])})
+    result = cudf.from_pandas(left).merge(cudf.from_pandas(right), on="k")
+    assert_eq(result, left.merge(right, on="k"))
+
+
+@pytest.mark.parametrize("categorical", ["integers", "floats", "both"])
 @pytest.mark.parametrize("side", ["left", "right"])
-def test_merge_large_integer_interval_categories(categorical_integers, side):
+def test_merge_large_integer_interval_categories(categorical, side):
     n = 2**53
     other = (n + 1, n + 4) if side == "left" else (n - 2, n + 1)
     exact = (n, n + 4) if side == "left" else (n - 2, n)
@@ -1324,9 +1391,9 @@ def test_merge_large_integer_interval_categories(categorical_integers, side):
     floats = pd.IntervalIndex.from_tuples(
         [(float(exact[0]), float(exact[1])), (0.5, 1.5)]
     )
-    if categorical_integers:
+    if categorical in {"integers", "both"}:
         integers = pd.Categorical(integers)
-    else:
+    if categorical in {"floats", "both"}:
         floats = pd.Categorical(floats)
     left = cudf.DataFrame({"k": integers, "row": [0, 1]})
     right = cudf.DataFrame({"k": floats, "value": [10, 11]})

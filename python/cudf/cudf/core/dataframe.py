@@ -5119,11 +5119,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
             Row order may differ from pandas.
 
-            A left merge of an integer categorical index level with a
-            floating column raises ``MixedTypeError`` if the output key
-            would need both a valid NaN and an integer that cannot be
-            represented exactly in float64. In this case, ``cudf.pandas``
-            uses pandas to preserve both values.
+            A left merge of an integer index level (plain or categorical)
+            with a floating-point column raises ``MixedTypeError`` if the
+            output key needs both a valid NaN and an integer that cannot
+            be represented exactly in float64. By default, ``cudf.pandas``
+            falls back to pandas in this case.
         """
         if indicator:
             raise NotImplementedError(
@@ -5152,7 +5152,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         )
         result = merge.perform_merge()
 
-        if how != "cross" and not left_index and not right_index:
+        if how != "cross" and not (left_index and right_index):
 
             def _restore_key_dtype(name, target, right_dtype):
                 # Restore a result key column to ``target`` to match pandas.
@@ -5176,11 +5176,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     return
                 result[name] = result[name].astype(target)
 
+            mixed_index = left_index != right_index
             for lkey, rkey, _ in merge._key_pairs():
                 if how == "right":
                     lkey, rkey = rkey, lkey
                 lk, rk = lkey.name, rkey.name
-                if lk != rk:
+                if lk != rk and not mixed_index:
                     # Differently named keys can each overlap a payload.
                     if lk in self._data:
                         _restore_key_dtype(
@@ -5197,26 +5198,53 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                             right._data[rk].dtype,
                             None,
                         )
-                elif lk in self._data:
-                    target = self._data[lk].dtype
-                    rd = right._data[rk].dtype if rk in right._data else None
-                    if (
-                        isinstance(target, np.dtype)
-                        and isinstance(rd, np.dtype)
-                        and target.kind == rd.kind == "M"
-                        and target != rd
-                        and how not in {"leftsemi", "leftanti"}
-                    ):
-                        target = merge._datetime_key_dtype(
-                            target, rd, len(result)
-                        )
-                    elif (
-                        how in {"right", "outer"}
-                        and isinstance(target, np.dtype)
-                        and (rd is None or isinstance(rd, np.dtype))
-                    ):
+                    continue
+
+                name, source = (rk, right) if left_index else (lk, self)
+                if name not in source._data:
+                    continue
+                target = source._data[name].dtype
+                if mixed_index:
+                    if target.kind != "M":
                         continue
-                    _restore_key_dtype(lk, target, rd)
+                    other = (
+                        lkey.get(self).dtype
+                        if left_index
+                        else rkey.get(right).dtype
+                    )
+                else:
+                    other = (
+                        right._data[rk].dtype if rk in right._data else None
+                    )
+                if (
+                    isinstance(target, np.dtype)
+                    and isinstance(other, np.dtype)
+                    and target.kind == other.kind == "M"
+                    and target != other
+                    and how not in {"leftsemi", "leftanti"}
+                ):
+                    # A separately suffixed column retains its source unit.
+                    label = merge._output_name(
+                        name, left=merge._right_index_flag
+                    )
+                    if label != name:
+                        name = label
+                    else:
+                        target = merge._datetime_key_dtype(
+                            target,
+                            other,
+                            len(result),
+                            column_on_right=left_index,
+                        )
+                elif mixed_index:
+                    continue
+                elif (
+                    how in {"right", "outer"}
+                    and isinstance(target, np.dtype)
+                    and (other is None or isinstance(other, np.dtype))
+                ):
+                    continue
+                _restore_key_dtype(name, target, other)
 
         return result
 
@@ -5294,15 +5322,18 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         df = self.merge(
             other,
-            left_index=True,
-            right_index=True,
+            left_index=how != "cross",
+            right_index=how != "cross",
             how=how,
             suffixes=resolved_suffixes,
             sort=sort,
         )
-        df.index.name = (
-            None if self.index.name != other.index.name else self.index.name
-        )
+        if how != "cross":
+            df.index.name = (
+                None
+                if self.index.name != other.index.name
+                else self.index.name
+            )
 
         # Preserve a CategoricalIndex columns axis when both inputs share the
         # same categorical dtype on their column labels (matches pandas).

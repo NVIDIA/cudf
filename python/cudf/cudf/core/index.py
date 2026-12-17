@@ -63,7 +63,6 @@ from cudf.core.join._join_helpers import (
     _categorical_precision_keys,
     _decode_categorical_key,
     _match_join_keys,
-    _value_dtype,
 )
 from cudf.core.single_column_frame import SingleColumnFrame
 from cudf.errors import MixedTypeError
@@ -833,7 +832,13 @@ class Index(SingleColumnFrame):
 
             # A merge can stringify timestamps. Check the value dtypes
             # even when both operands are categorical.
-            left, right = _value_dtype(self.dtype), _value_dtype(other.dtype)
+            # An interval is distinct from its temporal endpoints.
+            left, right = (
+                dtype.categories.dtype
+                if isinstance(dtype, CategoricalDtype)
+                else dtype
+                for dtype in (self.dtype, other.dtype)
+            )
             if (left.kind in "Mm" or right.kind in "Mm") and (
                 left.kind != right.kind
                 or isinstance(left, pd.DatetimeTZDtype)

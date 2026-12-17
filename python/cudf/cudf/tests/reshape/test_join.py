@@ -669,3 +669,13 @@ def test_cross_join_overlapping(left_data, right_data, sort):
         df2, how="cross", sort=sort, **_join_suffix_kwargs("_x", "_y")
     )
     assert_eq(result, expected)
+
+
+@pytest.mark.parametrize("sort", [False, True])
+@pytest.mark.parametrize("labels", [[3, 2, 1], ["c", "b", "a"]])
+def test_cross_join_without_columns(sort, labels):
+    left = cudf.DataFrame(index=cudf.Index([2, 1], name="x"))
+    right = cudf.DataFrame(index=cudf.Index(labels, name="x"))
+    result = left.join(right, how="cross", sort=sort)
+    assert result.shape == (6, 0)
+    assert_eq(result.index, pd.RangeIndex(6))

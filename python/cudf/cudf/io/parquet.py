@@ -44,6 +44,7 @@ from cudf.core.multiindex import MultiIndex
 from cudf.core.reshape import concat
 from cudf.options import get_option
 from cudf.utils import ioutils
+from cudf.utils.dtypes import cudf_dtype_to_pa_type
 from cudf.utils.performance_tracking import _performance_tracking
 
 if TYPE_CHECKING:
@@ -1869,6 +1870,13 @@ def _get_groups_and_offsets(
     return part_names, grouped_df, part_offsets
 
 
+def _parquet_index_type(dtype):
+    # Converting Arrow timestamps through their NumPy dtype drops the zone.
+    if isinstance(dtype, pd.ArrowDtype) and dtype.kind == "M":
+        return dtype.pyarrow_dtype
+    return cudf_dtype_to_pa_type(dtype)
+
+
 def _signed_index_dtype(idx):
     # A later explicit range may exceed the default integer width.
     if isinstance(idx, RangeIndex) and not idx._is_inferred:
@@ -2197,10 +2205,10 @@ class ParquetDatasetWriter:
     index : bool or None, default None
         If ``True``, include the dataframe's index in the output, even
         if unnamed. If ``False`` or ``None``, omit the index.
-        With ``index=True``, the first nonempty table sets the signed integer
-        index width for all files written by this instance. An explicit
-        RangeIndex establishes an int64 width. Later labels must fit this
-        width.
+        With ``index=True``, the first nonempty table sets the index level
+        names and storage types for all files written by this instance.
+        For a single signed integer index, later labels must fit the first
+        table's width. An explicit RangeIndex establishes an int64 width.
 
         A default cuDF Hive read can reset an unnamed index when combining
         partitions. Name the index before writing to retain both the labels
@@ -2238,6 +2246,8 @@ class ParquetDatasetWriter:
     Remote files are staged locally until ``close()``. If an exception
     leaves the writer context, staged files are discarded without upload.
     Local writes and uploads already in progress cannot be rolled back.
+    Write to a separate location and publish it only after success.
+    Discard or rebuild incomplete datasets.
 
     Examples
     --------
@@ -2359,6 +2369,18 @@ class ParquetDatasetWriter:
             if not self._chunked_writers:
                 self._index_dtype = _signed_index_dtype(df.index)
             grouped_df = _normalize_signed_index(grouped_df, self._index_dtype)
+            index = grouped_df.index
+            schema = (
+                tuple(index.names),
+                tuple(_parquet_index_type(c.dtype) for c in index._columns),
+            )
+            if not self._chunked_writers:
+                self._index_schema = schema
+            elif schema != self._index_schema:
+                raise TypeError(
+                    "Incompatible index schema. Index level names and storage "
+                    "types must match the first table."
+                )
 
         if self.fs_meta.get("is_remote", False):
             # `self.path` is the local staging dir (see `__init__`)

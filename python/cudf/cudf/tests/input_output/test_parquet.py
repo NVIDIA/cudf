@@ -871,6 +871,67 @@ def test_dataset_writer_index_width(tmp_path, dtype, rotate):
     assert result.x.to_pandas().tolist() == [10, 20, 30, last]
 
 
+@pytest.mark.parametrize("rotate", [True, False])
+@pytest.mark.parametrize(
+    "first, incompatible",
+    [
+        (pd.Index([1.5]), pd.Index([2])),
+        (pd.Index([1.5]), pd.Index([2.5], name="key")),
+        (
+            pd.MultiIndex.from_tuples([(1, 1.5)]),
+            pd.MultiIndex.from_tuples([(2, 2)]),
+        ),
+    ],
+)
+def test_dataset_writer_index_schema(tmp_path, rotate, first, incompatible):
+    def frame(part, index, value):
+        return cudf.DataFrame({"p": [part], "x": [value]}, index=index)
+
+    with ParquetDatasetWriter(
+        str(tmp_path),
+        partition_cols=["p"],
+        index=True,
+        file_name_prefix="part",
+        max_file_size=3000 if rotate else None,
+    ) as writer:
+        writer.write_table(frame(0, first, 10))
+        part = 0 if rotate else 1
+        with pytest.raises(TypeError, match="index schema"):
+            writer.write_table(frame(part, incompatible, 20))
+        assert not (tmp_path / "p=1").exists()
+        writer.write_table(frame(part, first, 30))
+
+    result = cudf.read_parquet(tmp_path, dataset_kwargs={"partitioning": None})
+    expected = pd.DataFrame({"x": [10, 30]}, index=first.append(first))
+    assert_eq(expected, result.sort_values("x"))
+
+
+def test_dataset_writer_arrow_index_timezone(tmp_path):
+    paris = pa.timestamp("us", "Europe/Paris")
+    pacific = pa.timestamp("us", "US/Pacific")
+
+    def frame(part, index):
+        return cudf.DataFrame({"p": [part], "x": [part]}, index=index)
+
+    with ParquetDatasetWriter(
+        str(tmp_path), partition_cols=["p"], index=True
+    ) as writer:
+        writer.write_table(
+            frame(0, cudf.Index([1], dtype=pd.ArrowDtype(paris)))
+        )
+        with pytest.raises(TypeError, match="index schema"):
+            writer.write_table(
+                frame(1, cudf.Index([2], dtype=pd.ArrowDtype(pacific)))
+            )
+        # The same zone can be represented by a pandas DatetimeTZDtype.
+        writer.write_table(
+            frame(1, cudf.Index.from_arrow(pa.array([3], type=paris)))
+        )
+
+    result = cudf.read_parquet(tmp_path, dataset_kwargs={"partitioning": None})
+    assert sorted(result.index.astype("int64").to_pandas().tolist()) == [1, 3]
+
+
 def test_parquet_writer_range_overflow():
     buffer = BytesIO()
     df = cudf.DataFrame({"k": np.array([1, 2], dtype="int32"), "x": [3, 4]})

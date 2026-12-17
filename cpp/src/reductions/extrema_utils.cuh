@@ -20,7 +20,6 @@
 #include <rmm/exec_policy.hpp>
 
 #include <cuda/iterator>
-#include <cuda/std/functional>
 #include <cuda/std/type_traits>
 #include <cuda/std/utility>
 #include <cuda/stream>
@@ -48,11 +47,7 @@ struct noinline_adapter_fn {
 };
 
 /**
- * @brief Orders row indices by `less` for ARGMIN and by its reverse for ARGMAX.
- *
- * Reversing `less` (rather than switching to `thrust::max_element`) lets ARGMIN and ARGMAX on
- * nested columns share one `thrust::min_element` instantiation, which still selects the first
- * occurrence of the extremum.
+ * @brief Reverses `less` for ARGMAX so ARGMIN/ARGMAX share one `thrust::min_element` instantiation.
  */
 template <typename Less>
 struct directed_less_fn {
@@ -66,14 +61,17 @@ struct directed_less_fn {
 };
 
 /**
- * @brief Unified strict-weak-ordering predicate for ARGMIN and ARGMAX via `thrust::min_element`.
+ * @brief Ordering for arithmetic ARGMIN/ARGMAX that selects the row holding the MIN/MAX result
  *
- * Returns true iff `lhs` strictly precedes `rhs` as the desired extremum (smaller for ARGMIN,
- * larger for ARGMAX). Floating-point values use `ieee_extremum_precedes` (NaN precedes all other
- * values; -0 < +0). Any valid element precedes any null element, and ties return false so
- * `thrust::min_element` always selects the first occurrence.
+ * `thrust::min_element` returns the first row that is ordered at the extreme (using the reversed
+ * ordering for ARGMAX). Floating-point values use `ieee_extremum_precedes`: NaN is selected
+ * before every other value and -0 is less than +0, as in `DeviceMin`/`DeviceMax`.
+ *
+ * Elements given as (value, validity) pairs order a null after every valid element, so a null row
+ * is selected only if every row is null. Replacing nulls with the operator identity instead would
+ * tie with a valid infinity (or the largest/smallest integer) and could select the null row.
  */
-struct arithmetic_extremum_precedes {
+struct arithmetic_extremum_less {
   bool is_min;
 
   template <typename T>
@@ -88,12 +86,12 @@ struct arithmetic_extremum_precedes {
     }
   }
 
-  // Elements from `pair_begin`
+  // Elements from `make_pair_iterator`
   template <typename T>
   __device__ bool operator()(cudf::detail::value_and_validity<T> const& lhs,
                              cudf::detail::value_and_validity<T> const& rhs) const
   {
-    return compare(lhs.is_valid, lhs.value, rhs.is_valid, rhs.value);
+    return compare(lhs.value, lhs.is_valid, rhs.value, rhs.is_valid);
   }
 
   // Elements from `make_dictionary_pair_iterator`
@@ -101,12 +99,12 @@ struct arithmetic_extremum_precedes {
   __device__ bool operator()(cuda::std::pair<T, bool> const& lhs,
                              cuda::std::pair<T, bool> const& rhs) const
   {
-    return compare(lhs.second, lhs.first, rhs.second, rhs.first);
+    return compare(lhs.first, lhs.second, rhs.first, rhs.second);
   }
 
  private:
   template <typename T>
-  __device__ bool compare(bool lhs_valid, T const& lhs, bool rhs_valid, T const& rhs) const
+  __device__ bool compare(T const& lhs, bool lhs_valid, T const& rhs, bool rhs_valid) const
   {
     if (lhs_valid && rhs_valid) { return (*this)(lhs, rhs); }
     return lhs_valid && !rhs_valid;
@@ -169,17 +167,16 @@ class arg_minmax_dispatcher {
     return !cudf::is_dictionary<ElementType>() && !std::is_same_v<ElementType, void>;
   }
 
-  template <typename InputIterator, typename Comp = cuda::std::less<>>
-  size_type find_min_idx(InputIterator it,
-                         size_type size,
-                         cuda::stream_ref stream,
-                         cudf::memory_resources mr,
-                         Comp&& comp = {}) const
+  template <typename InputIterator, typename... Args>
+  size_type find_extremum_idx(InputIterator it,
+                              size_type size,
+                              cuda::stream_ref stream,
+                              cudf::memory_resources mr,
+                              Args&&... args) const
   {
-    auto const pos = thrust::min_element(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
-                                         it,
-                                         it + size,
-                                         std::forward<Comp>(comp));
+    auto const temp_mr = mr.get_temporary_mr();
+    auto const pos     = thrust::min_element(
+      rmm::exec_policy_nosync(stream, temp_mr), it, it + size, std::forward<Args>(args)...);
     return static_cast<size_type>(cuda::std::distance(it, pos));
   }
 
@@ -193,14 +190,14 @@ class arg_minmax_dispatcher {
     if (is_dictionary(input.type())) {
       auto const p = cudf::dictionary::detail::make_dictionary_pair_iterator<ElementType>(
         *d_input, input.has_nulls());
-      return find_min_idx(cuda::transform_iterator(p, key_fn), input.size(), stream, mr);
+      return find_extremum_idx(cuda::transform_iterator(p, key_fn), input.size(), stream, mr);
     }
     if (input.has_nulls()) {
       auto const it = cuda::transform_iterator(d_input->pair_begin<ElementType, true>(), key_fn);
-      return find_min_idx(it, input.size(), stream, mr);
+      return find_extremum_idx(it, input.size(), stream, mr);
     }
     auto const it = cuda::transform_iterator(input.begin<ElementType>(), key_fn);
-    return find_min_idx(it, input.size(), stream, mr);
+    return find_extremum_idx(it, input.size(), stream, mr);
   }
 
   template <cudf::concepts::nested ElementType>
@@ -208,20 +205,17 @@ class arg_minmax_dispatcher {
                                           cuda::stream_ref stream,
                                           cudf::memory_resources mr) const
   {
-    // Both generators have the same type; only their top-level null order differs.
-    auto const find = [&](auto const& binop_generator) {
-      using less_type = decltype(binop_generator.less());
-      return find_min_idx(
-        cuda::counting_iterator<cudf::size_type>{0},
-        input.size(),
-        stream,
-        mr,
-        noinline_adapter_fn{directed_less_fn<less_type>{binop_generator.less(), is_min_}});
-    };
-    using reduction::detail::arg_minmax_binop_generator;
-    return is_min_
-             ? find(arg_minmax_binop_generator::create<aggregation::ARGMIN>(input, stream, mr))
-             : find(arg_minmax_binop_generator::create<aggregation::ARGMAX>(input, stream, mr));
+    auto const binop_generator =
+      is_min_ ? reduction::detail::arg_minmax_binop_generator::create<aggregation::ARGMIN>(
+                  input, stream, mr)
+              : reduction::detail::arg_minmax_binop_generator::create<aggregation::ARGMAX>(
+                  input, stream, mr);
+    return find_extremum_idx(
+      cuda::counting_iterator<cudf::size_type>{0},
+      input.size(),
+      stream,
+      mr,
+      noinline_adapter_fn{directed_less_fn{binop_generator.less(), is_min_}});
   }
 
   // This function is used for types such as string, timestamp, fixed point, etc.
@@ -234,9 +228,8 @@ class arg_minmax_dispatcher {
                                           cudf::memory_resources mr) const
     requires(not cudf::is_nested<ElementType>() and not cudf::is_numeric<ElementType>())
   {
-    // ARGMAX orders DESCENDING so that both kinds select via `thrust::min_element`. DESCENDING
-    // also inverts null comparisons, so null_order::BEFORE places nulls after every valid row for
-    // ARGMAX just as null_order::AFTER does for ARGMIN.
+    // Nulls are considered "greater" (ARGMIN), or "less" (ARGMAX) than non-null values.
+    // ARGMAX sorts DESCENDING so both kinds select via `thrust::min_element`.
     auto const col_orders = is_min_ ? std::vector<order>{} : std::vector<order>{order::DESCENDING};
     auto const null_orders =
       std::vector<null_order>{is_min_ ? null_order::AFTER : null_order::BEFORE};
@@ -244,11 +237,11 @@ class arg_minmax_dispatcher {
       table_view{{input}}, col_orders, null_orders, stream, mr};
     auto d_comp =
       comparator.less<false /* has_nested_columns */>(nullate::DYNAMIC{input.has_nulls()});
-    return find_min_idx(cuda::counting_iterator<cudf::size_type>{0},
-                        input.size(),
-                        stream,
-                        mr,
-                        noinline_adapter_fn{std::move(d_comp)});
+    return find_extremum_idx(cuda::counting_iterator<cudf::size_type>{0},
+                             input.size(),
+                             stream,
+                             mr,
+                             noinline_adapter_fn{std::move(d_comp)});
   }
 
   template <cudf::concepts::arithmetic ElementType>  // integer + floating point numbers
@@ -262,7 +255,7 @@ class arg_minmax_dispatcher {
         return find_totally_ordered_argmin<ElementType>(input, stream, mr);
       }
     }
-    auto const precedes = arithmetic_extremum_precedes{is_min_};
+    auto const less = arithmetic_extremum_less{is_min_};
     // Dictionary keys are not guaranteed to be sorted, so the index of the min/max index does
     // not identify the min/max key. Read `keys[indices[i]]` directly per row via a lazy
     // iterator instead of decoding (and copying) the whole column.
@@ -271,35 +264,34 @@ class arg_minmax_dispatcher {
       if (input.has_nulls()) {
         auto const it =
           cudf::dictionary::detail::make_dictionary_pair_iterator<ElementType>(*d_dict, true);
-        return find_min_idx(it, input.size(), stream, mr, precedes);
-      } else {
-        auto const it = cudf::dictionary::detail::make_dictionary_iterator<ElementType>(*d_dict);
-        return find_min_idx(it, input.size(), stream, mr, precedes);
+        return find_extremum_idx(it, input.size(), stream, mr, less);
       }
+      auto const it = cudf::dictionary::detail::make_dictionary_iterator<ElementType>(*d_dict);
+      return find_extremum_idx(it, input.size(), stream, mr, less);
     }
     if (input.has_nulls()) {
       auto const d_input = column_device_view::create(input, stream, mr.get_temporary_mr());
-      return find_min_idx(
-        d_input->pair_begin<ElementType, true>(), input.size(), stream, mr, precedes);
+      return find_extremum_idx(
+        d_input->pair_begin<ElementType, true>(), input.size(), stream, mr, less);
     } else {
-      return find_min_idx(input.begin<ElementType>(), input.size(), stream, mr, precedes);
+      return find_extremum_idx(input.begin<ElementType>(), input.size(), stream, mr, less);
     }
   }
 
  public:
+  /**
+   * @brief Called by the type-dispatcher to reduce the input column.
+   *
+   * @tparam ElementType The input column type
+   * @param input Input column (must be numeric)
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations and the returned scalar
+   */
   explicit arg_minmax_dispatcher(bool is_min, nan_semantics semantics = nan_semantics::UNORDERED)
     : is_min_{is_min}, semantics_{semantics}
   {
   }
 
-  /**
-   * @brief Called by the type-dispatcher to reduce the input column.
-   *
-   * @tparam ElementType The input column type
-   * @param input Input column
-   * @param stream CUDA stream used for device memory operations and kernel launches
-   * @param mr Memory resources used for temporary allocations and the returned scalar
-   */
   template <typename ElementType>
   [[nodiscard]] std::unique_ptr<scalar> operator()(column_view const& input,
                                                    cuda::stream_ref stream,
@@ -327,14 +319,6 @@ namespace cudf::reduction::detail {
 /**
  * @brief Shared ARGMIN/ARGMAX implementation, instantiated only in argmin.cu so that both
  * aggregations reuse the same kernels.
- *
- * @param input Input column
- * @param dispatch_type Type used to dispatch the input column
- * @param is_min Compute ARGMIN if true, ARGMAX otherwise
- * @param semantics NaN ordering for floating-point ARGMIN; ignored for ARGMAX
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Memory resources used for temporary allocations and the returned scalar
- * @return Scalar holding the index of the selected row
  */
 std::unique_ptr<scalar> arg_minmax(column_view const& input,
                                    data_type dispatch_type,

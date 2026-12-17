@@ -439,7 +439,13 @@ unavailable, the script explains the stable rotation fallback.
 
 When the problem description mentions both pylibcudf and libcudf, an explicit
 standalone libcudf reproduction points to the native component. Existing
-component labels and title evidence still take precedence.
+component labels and title evidence still take precedence for that rule.
+
+For reports that implicate both cudf-polars and libcudf, explicit evidence
+in the problem description can resolve a title match. A predicate on a
+column cudf-polars generates after reading points to cudf-polars. A
+fixed-width native result that wraps and is forwarded unchanged points to
+libcudf.
 
 Suggested contacts must belong to a relevant codeowner team. Configure
 volunteers under `triage_duty` in [policy.json](policy.json) as component-to-login

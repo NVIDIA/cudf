@@ -518,3 +518,18 @@ def test_categorical_frame_nullable_boolean_series(op, categories):
             op(cudf.from_pandas(frame), cudf.from_pandas(series)),
             op(frame, series),
         )
+
+
+@pytest.mark.parametrize("method", ["truediv", "rtruediv"])
+@pytest.mark.parametrize("other", [False, np.bool_(True), pd.NA, 2])
+def test_nullable_boolean_division(method, other):
+    series = pd.Series([True, False, None], dtype="boolean")
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(series)
+        try:
+            expected = getattr(series, method)(other)
+        except NotImplementedError:
+            with pytest.raises(NotImplementedError, match="bool dtypes"):
+                getattr(actual, method)(other)
+        else:
+            assert_eq(expected, getattr(actual, method)(other))

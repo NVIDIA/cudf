@@ -431,6 +431,19 @@ class NumericalColumn(NumericalBaseColumn):
                 )
         out_dtype = None
         if op in {"__truediv__", "__rtruediv__"}:
+            # Check before promotion erases the BooleanDtype.
+            if isinstance(self.dtype, pd.BooleanDtype) and (
+                isinstance(other, (bool, np.bool_))
+                or other is pd.NA
+                or (
+                    isinstance(other, NumericalColumn)
+                    and other.dtype.kind == "b"
+                    and not isinstance(other.dtype, pd.ArrowDtype)
+                )
+            ):
+                raise NotImplementedError(
+                    f"operator '{op[2:-2]}' not implemented for bool dtypes"
+                )
             # Division with integer types results in a suitable float.
             if truediv_type := int_float_dtype_mapping.get(
                 self.dtype.numpy_dtype.type

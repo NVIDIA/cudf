@@ -21,11 +21,11 @@ The script generates `lineitem` at scale factor 10 and caches both formats.
 It checks that both formats return the same data and times GPU reads of the
 full table, then each of the 16 columns separately. It does not run queries.
 
-`Vortex scan` processes GPU batches as they arrive. `Vortex table` includes
-combining them into one cuDF table for comparison with Parquet. Timings
-average five warm reads, with speedups relative to Parquet.
+- `Vortex scan` processes GPU batches as they arrive.
+- `Vortex table` combines the batches with one `cudf::concatenate` call.
+  Compare this time with `Parquet` if you need a single cuDF table.
 
-Omit `--compare` to time only Vortex.
+Times average five warm reads. Omit `--compare` to time only Vortex.
 
 ## Read your own Vortex files
 

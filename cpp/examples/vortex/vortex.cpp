@@ -101,19 +101,30 @@ named_table read_parquet_table(fs::path const& path)
   return {std::move(data), column_names(metadata)};
 }
 
-// Copy each borrowed GPU batch before Vortex releases it.
+// Copy directly from Vortex's buffers into one owning cuDF table.
+//
+// Keep the batches alive until the copy completes, even on failure.
 named_table read_vortex_table(vx_session const* session,
                               fs::path const& path,
                               std::span<vx_view const> columns = {})
 {
-  std::vector<cudf::table> batches;
-  auto keep  = [&](cudf::table_view batch) { batches.emplace_back(batch); };
-  auto names = vortex_example::scan(session, path, keep, columns);
-  if (batches.size() == 1) {
-    return {std::make_unique<cudf::table>(std::move(batches.front())), std::move(names)};
+  std::vector<std::unique_ptr<vortex_example::device_batch>> batches;
+  std::vector<cudf::table_view> views;
+  auto keep = [&](cudf::table_view const& view, auto& batch) {
+    views.push_back(view);
+    batches.push_back(std::move(batch));
+  };
+
+  cuda::stream_ref const stream = cudf::get_default_stream();
+  try {
+    auto names = vortex_example::scan_batches(session, path, keep, columns);
+    auto table = cudf::concatenate(views, stream);
+    stream.sync();
+    return {std::move(table), std::move(names)};
+  } catch (...) {
+    static_cast<void>(cudaStreamSynchronize(stream.get()));
+    throw;
   }
-  std::vector<cudf::table_view> const views(batches.begin(), batches.end());
-  return {cudf::concatenate(views), std::move(names)};
 }
 
 // Check that the Vortex file preserves column names, row order, values and nulls.

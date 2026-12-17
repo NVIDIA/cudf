@@ -45,10 +45,14 @@ inline void check_vortex(vx_error* error)
   throw std::runtime_error(std::string{message.ptr, message.len});
 }
 
-// Let Arrow release the buffers without freeing the stack-allocated struct.
+// Release Arrow buffers, not the caller-owned struct containing the callback.
 template <typename T>
 struct arrow_guard {
   T& object;
+
+  // Only one guard may release an Arrow object.
+  explicit arrow_guard(T& value) : object{value} {}
+  arrow_guard(arrow_guard const&) = delete;
 
   // Arrow clears the release callback when ownership moves elsewhere.
   ~arrow_guard()
@@ -66,14 +70,18 @@ inline auto make_session()
   return session;
 }
 
-// Read GPU batches in file order and return the column names.
-//
-// An empty column list reads all columns. Use the borrowed view on cuDF's
-// default stream. To keep a batch, copy it before the callback returns.
-std::vector<std::string> scan(vx_session const* session,
-                              std::filesystem::path const& path,
-                              auto&& consume,
-                              std::span<vx_view const> columns = {})
+// Keep the Arrow buffers and any columns converted by cuDF alive together.
+struct device_batch {
+  ArrowDeviceArray data{};
+  arrow_guard<ArrowArray> release{data.array};
+  std::optional<cudf::unique_table_view_t> view;
+};
+
+// Read in file order. A consumer can take ownership of a batch by moving its pointer.
+std::vector<std::string> scan_batches(vx_session const* session,
+                                      std::filesystem::path const& path,
+                                      auto&& consume,
+                                      std::span<vx_view const> columns)
 {
   ArrowDeviceArrayStream reader{};
   arrow_guard const release_reader{reader};
@@ -98,29 +106,23 @@ std::vector<std::string> scan(vx_session const* session,
   auto const device             = rmm::get_current_cuda_device().value();
   cuda::stream_ref const stream = cudf::get_default_stream();
   while (true) {
-    ArrowDeviceArray batch{};
-    arrow_guard const release_batch{batch.array};
-    check_stream(reader.get_next(&reader, &batch));
+    auto batch = std::make_unique<device_batch>();
+    check_stream(reader.get_next(&reader, &batch->data));
 
-    // Arrow signals the end of the stream with a null release callback.
-    if (!batch.array.release) { break; }
-    if (batch.device_id != device) {
+    if (!batch->data.array.release) { break; }
+    if (batch->data.device_id != device) {
       throw std::runtime_error("Vortex batch is not on the current CUDA device");
     }
 
-    // Wait for GPU work to finish even if the callback throws.
-    //
-    // The batch owns the Arrow buffers. Keep the view outside the try block
-    // so its converted columns, such as unpacked booleans, survive until sync.
-    std::optional<cudf::unique_table_view_t> view;
     try {
-      view.emplace(cudf::from_arrow_device(&schema, &batch, stream));
-      consume(**view);
+      batch->view.emplace(cudf::from_arrow_device(&schema, &batch->data, stream));
+      consume(**batch->view, batch);
+      // Retained batches stay alive until the final concatenate completes.
+      if (batch) { stream.sync(); }
     } catch (...) {
       static_cast<void>(cudaStreamSynchronize(stream.get()));
       throw;
     }
-    stream.sync();
   }
 
   std::vector<std::string> names;
@@ -129,6 +131,19 @@ std::vector<std::string> scan(vx_session const* session,
     names.emplace_back(name ? name : "");
   }
   return names;
+}
+
+// Process one borrowed GPU batch at a time and return the column names.
+//
+// An empty column list reads all columns. Use cuDF's default stream and do
+// not keep the view after the callback returns.
+std::vector<std::string> scan(vx_session const* session,
+                              std::filesystem::path const& path,
+                              auto&& consume,
+                              std::span<vx_view const> columns = {})
+{
+  auto visit = [&](cudf::table_view const& view, auto const&) { consume(view); };
+  return scan_batches(session, path, visit, columns);
 }
 
 // Write a Vortex file with the CUDA compression preset.

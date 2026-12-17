@@ -644,6 +644,10 @@ class Frame(BinaryOperand, Scannable, Serializable):
         # Internal function to implement to_cupy and to_numpy, which are nearly
         # identical except for the attribute they access to generate values.
 
+        has_object_bool = module is np and any(
+            col._is_pandas_object for col in self._columns
+        )
+
         def is_numpy_object_dtype(dtype: Dtype | None) -> bool:
             try:
                 return np.dtype(dtype) == np.dtype("O")
@@ -653,6 +657,22 @@ class Frame(BinaryOperand, Scannable, Serializable):
         def to_array(
             col: ColumnBase, to_dtype: Dtype | None
         ) -> cupy.ndarray | np.ndarray:
+            if has_object_bool and (
+                (
+                    col._is_pandas_object
+                    and (dtype is not None or na_value is not no_default)
+                )
+                or (col.dtype.kind in "Mm" and is_numpy_object_dtype(to_dtype))
+            ):
+                # pandas fills before casting a Series, but after casting a frame.
+                # Box temporal values before filling so NaT can become e.g. None.
+                values = col.to_pandas()
+                source = (
+                    values if self.ndim == 1 else values.to_frame(index=False)
+                )
+                return source.to_numpy(
+                    dtype=to_dtype, copy=copy, na_value=na_value
+                ).ravel()
             if (
                 col.has_nulls()
                 and dtype is not None
@@ -746,9 +766,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
             )
 
         if dtype is None:
-            if module is np and any(
-                col._is_pandas_object for col in self._columns
-            ):
+            if has_object_bool:
                 to_dtype = np.dtype(object)
             elif ncol == 1:
                 to_dtype = next(self._dtypes)[1]

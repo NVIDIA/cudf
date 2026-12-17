@@ -691,10 +691,37 @@ def test_loc_expanded_boolean_to_numpy_with_temporal(kind):
         for frame in (expected, actual):
             frame.loc[0, "flag"] = True
         result = actual.to_numpy()
+        for value in (None, pd.NA, np.nan, -1, "missing"):
+            temporal, flag = actual.to_numpy(na_value=value)[1]
+            if value is None or value is pd.NA:
+                assert temporal is flag is value
+            else:
+                np.testing.assert_equal(temporal, value)
+                np.testing.assert_equal(flag, value)
     assert result[0, 0] == expected.to_numpy()[0, 0]
     assert result[1, 0] is pd.NaT
     assert result[0, 1] is True
     assert np.isnan(result[1, 1])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "rows", [slice(None), slice(1), slice(1, None), slice(0)]
+)
+def test_loc_expanded_boolean_melt(reverse, rows):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"plain": [False, True]})
+        frame.loc[0, "flag"] = True
+        source = pd.DataFrame(
+            {
+                "flag": pd.Series([True, np.nan], dtype=object),
+                "plain": [False, True],
+            }
+        )
+        names = ["flag", "plain"] if reverse else ["plain", "flag"]
+        expected = source.iloc[rows].melt(value_vars=names)
+        actual = frame.iloc[rows].melt(value_vars=names)
+        pd.testing.assert_frame_equal(actual.to_pandas(), expected)
 
 
 @pytest.mark.parametrize("reverse", [True, False])

@@ -395,6 +395,8 @@ std::pair<std::unique_ptr<column>, std::vector<column_name_info>> device_json_co
       // - String columns will be returned as nullable, iff there's at least one null entry
       if (col->null_count() == 0) {
         col->set_null_mask(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr), 0);
+      } else if (mr.get_temporary_mr() != mr.get_output_mr()) {
+        col->set_null_mask(cudf::detail::copy_bitmask(col->view(), stream, mr), col->null_count());
       }
 
       // For string columns return ["offsets"] schema
@@ -508,6 +510,8 @@ std::pair<std::unique_ptr<column>, std::vector<column_name_info>> device_json_co
       if (auto const output_cv = ret_col->view();
           cudf::detail::has_nonempty_nulls(output_cv, stream, mr.as_temporary())) {
         ret_col = cudf::detail::purge_nonempty_nulls(output_cv, stream, mr);
+      } else if (null_count != 0 && mr.get_temporary_mr() != mr.get_output_mr()) {
+        ret_col->set_null_mask(cudf::detail::copy_bitmask(output_cv, stream, mr), null_count);
       }
       return {std::move(ret_col), std::move(column_names)};
     }

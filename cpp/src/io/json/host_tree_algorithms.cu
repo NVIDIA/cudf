@@ -577,8 +577,10 @@ void make_device_json_column(device_span<SymbolT const> input,
                                  0);
     }
     col.num_rows = max_row_offsets[i] + 1;
+    // Only structs always keep their mask. Lists and leaves discard it if all rows are valid.
+    auto const mask_mr = column_category == NC_STRUCT ? col_mr : col_mr.as_temporary();
     col.validity =
-      cudf::detail::create_null_mask(col.num_rows, cudf::mask_state::ALL_NULL, stream, col_mr);
+      cudf::detail::create_null_mask(col.num_rows, cudf::mask_state::ALL_NULL, stream, mask_mr);
     col.type = to_json_col_type(column_category);
   };
 

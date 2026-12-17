@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "../chrono_utils.hpp"
 #include "counts.hpp"
 #include "update_validity.hpp"
 
@@ -257,33 +258,15 @@ std::unique_ptr<column> chrono_segmented_reduction(
   cudf::memory_resources mr)
 {
   using RepType = typename InputType::rep;
-  column_view const rep_col{data_type{type_to_id<RepType>()},
-                            col.size(),
-                            col.head(),
-                            col.null_mask(),
-                            col.null_count(),
-                            col.offset()};
-
-  std::optional<numeric_scalar<RepType>> init_rep;
-  if (init.has_value()) {
-    if (init.value().get().is_valid(stream)) {
-      using ScalarType = cudf::scalar_type_t<InputType>;
-      auto const val   = static_cast<ScalarType const&>(init.value().get()).value(stream);
-      if constexpr (cudf::is_timestamp<InputType>()) {
-        init_rep.emplace(val.time_since_epoch().count(), true, stream, mr.as_temporary());
-      } else {
-        init_rep.emplace(val.count(), true, stream, mr.as_temporary());
-      }
-    } else {
-      init_rep.emplace(RepType{}, false, stream, mr.as_temporary());
-    }
-  }
-  std::optional<std::reference_wrapper<scalar const>> const rep_init =
-    init_rep.has_value() ? std::optional<std::reference_wrapper<scalar const>>{*init_rep}
-                         : std::nullopt;
-
+  auto const rep_init =
+    cudf::reduction::detail::make_rep_init<InputType>(init, stream, mr.as_temporary());
   auto result = simple_segmented_reduction<RepType, RepType, Op>(
-    rep_col, offsets, null_handling, rep_init, stream, mr);
+    cudf::bit_cast(col, data_type{type_to_id<RepType>()}),
+    offsets,
+    null_handling,
+    rep_init ? std::optional<std::reference_wrapper<scalar const>>{*rep_init} : std::nullopt,
+    stream,
+    mr);
   auto const size       = result->size();
   auto const null_count = result->null_count();
   auto contents         = result->release();

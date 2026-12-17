@@ -22,7 +22,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/functional>
-#include <cuda/std/concepts>
 #include <cuda/std/functional>
 #include <cuda/stream>
 #include <thrust/find.h>
@@ -91,7 +90,6 @@ struct scan_functor {
 };
 
 template <typename Op>
-  requires(not cuda::std::same_as<Op, DeviceCount>)
 struct scan_functor<Op, cudf::string_view> {
   static std::unique_ptr<column> invoke(column_view const& input_view,
                                         bitmask_type const* mask,
@@ -103,7 +101,6 @@ struct scan_functor<Op, cudf::string_view> {
 };
 
 template <typename Op>
-  requires(not cuda::std::same_as<Op, DeviceCount>)
 struct scan_functor<Op, cudf::struct_view> {
   static std::unique_ptr<column> invoke(column_view const& input,
                                         bitmask_type const*,
@@ -122,13 +119,8 @@ struct scan_functor<Op, T> {
                                         cudf::memory_resources mr)
   {
     using rep_type = typename T::rep;
-    column_view const rep_input{data_type{type_to_id<rep_type>()},
-                                input_view.size(),
-                                input_view.head(),
-                                input_view.null_mask(),
-                                input_view.null_count(),
-                                input_view.offset()};
-    auto result     = scan_functor<Op, rep_type>::invoke(rep_input, mask, stream, mr);
+    auto result    = scan_functor<Op, rep_type>::invoke(
+      cudf::bit_cast(input_view, data_type{type_to_id<rep_type>()}), mask, stream, mr);
     auto const size = result->size();
     auto contents   = result->release();
     return std::make_unique<column>(
@@ -168,7 +160,6 @@ struct scan_dispatcher {
   template <typename T>
   static constexpr bool is_supported()
   {
-    if constexpr (std::is_same_v<Op, DeviceCount>) { return true; }
     if constexpr (std::is_same_v<T, cudf::struct_view>) {
       return std::is_same_v<Op, DeviceMin> || std::is_same_v<Op, DeviceMax>;
     } else {
@@ -223,6 +214,7 @@ std::unique_ptr<column> scan_inclusive(column_view const& input,
     return std::make_pair(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), size_type{0});
   }();
 
+  // The count aggregations are computed from the validity rather than the input values
   auto output = agg.kind == aggregation::COUNT_ALL ? count_scan(input.size(), nullptr, stream, mr)
                 : agg.kind == aggregation::COUNT_VALID
                   ? count_scan(input.size(), mask.data(), stream, mr)

@@ -186,18 +186,6 @@ auto reduce_dictionary(column_view const& col, cuda::stream_ref stream, cudf::me
 }
 
 template <cudf::concepts::chrono T>
-column_view make_chrono_rep_column_view(column_view const& col)
-{
-  using rep_type = typename T::rep;
-  return column_view{data_type{type_to_id<rep_type>()},
-                     col.size(),
-                     col.head(),
-                     col.null_mask(),
-                     col.null_count(),
-                     col.offset()};
-}
-
-template <cudf::concepts::chrono T>
 std::pair<std::unique_ptr<scalar>, std::unique_ptr<scalar>> assign_chrono_minmax(
   minmax_pair<typename T::rep>* dev_result,
   data_type type,
@@ -227,7 +215,7 @@ struct minmax_dictionary_functor {
                                                                          cudf::memory_resources mr)
   {
     auto const dict     = dictionary_column_view(col);
-    auto const rep_keys = make_chrono_rep_column_view<T>(dict.keys());
+    auto const rep_keys = cudf::bit_cast(dict.keys(), data_type{type_to_id<typename T::rep>()});
     column_view const rep_dict{col.type(),
                                col.size(),
                                nullptr,
@@ -304,7 +292,8 @@ struct minmax_functor {
   std::pair<std::unique_ptr<scalar>, std::unique_ptr<scalar>> operator()(
     cudf::column_view const& col, cuda::stream_ref stream, cudf::memory_resources mr)
   {
-    auto dev_result = reduce<typename T::rep>(make_chrono_rep_column_view<T>(col), stream, mr);
+    auto dev_result = reduce<typename T::rep>(
+      cudf::bit_cast(col, data_type{type_to_id<typename T::rep>()}), stream, mr);
     return assign_chrono_minmax<T>(dev_result.data(), col.type(), stream, mr);
   }
 

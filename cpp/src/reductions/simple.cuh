@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "chrono_utils.hpp"
 #include "nested_types_extrema_utils.cuh"
 
 #include <cudf/detail/copy.hpp>
@@ -94,44 +95,21 @@ std::unique_ptr<scalar> chrono_reduction(column_view const& col,
                                          cudf::memory_resources mr)
 {
   using RepType = typename ChronoType::rep;
-  static_assert(sizeof(ChronoType) == sizeof(RepType) && alignof(ChronoType) == alignof(RepType));
-
-  column_view const rep_col{data_type{type_to_id<RepType>()},
-                            col.size(),
-                            col.head(),
-                            col.null_mask(),
-                            col.null_count(),
-                            col.offset()};
-
-  std::optional<numeric_scalar<RepType>> init_rep;
-  if (init.has_value()) {
-    if (init.value().get().is_valid(stream)) {
-      using ScalarType = cudf::scalar_type_t<ChronoType>;
-      auto const val   = static_cast<ScalarType const&>(init.value().get()).value(stream);
-      if constexpr (cudf::is_timestamp<ChronoType>()) {
-        init_rep.emplace(val.time_since_epoch().count(), true, stream, mr.as_temporary());
-      } else {
-        init_rep.emplace(val.count(), true, stream, mr.as_temporary());
-      }
-    } else {
-      init_rep.emplace(RepType{}, false, stream, mr.as_temporary());
-    }
-  }
-  std::optional<std::reference_wrapper<scalar const>> const rep_init =
-    init_rep.has_value() ? std::optional<std::reference_wrapper<scalar const>>{*init_rep}
-                         : std::nullopt;
-
-  auto result =
-    simple_reduction<RepType, RepType, Op>(rep_col, rep_init, stream, mr.as_temporary());
-  auto const* rep_scalar = static_cast<numeric_scalar<RepType> const*>(result.get());
-  auto result_scalar     = make_fixed_width_scalar(col.type(), stream, mr);
-  auto* chrono_scalar    = static_cast<cudf::scalar_type_t<ChronoType>*>(result_scalar.get());
+  auto const rep_init =
+    cudf::reduction::detail::make_rep_init<ChronoType>(init, stream, mr.as_temporary());
+  auto const rep_result = simple_reduction<RepType, RepType, Op>(
+    cudf::bit_cast(col, data_type{type_to_id<RepType>()}),
+    rep_init ? std::optional<std::reference_wrapper<scalar const>>{*rep_init} : std::nullopt,
+    stream,
+    mr.as_temporary());
+  auto const& rep_scalar = static_cast<numeric_scalar<RepType> const&>(*rep_result);
+  auto result            = make_fixed_width_scalar(col.type(), stream, mr);
+  auto& chrono_scalar    = static_cast<cudf::scalar_type_t<ChronoType>&>(*result);
   CUDF_CUDA_TRY(
-    cudf::detail::memcpy_async(chrono_scalar->data(), rep_scalar->data(), sizeof(RepType), stream));
-  result_scalar->set_valid_async(
-    col.null_count() < col.size() && (!init.has_value() || init.value().get().is_valid(stream)),
-    stream);
-  return result_scalar;
+    cudf::detail::memcpy_async(chrono_scalar.data(), rep_scalar.data(), sizeof(RepType), stream));
+  CUDF_CUDA_TRY(cudf::detail::memcpy_async(
+    chrono_scalar.validity_data(), rep_scalar.validity_data(), sizeof(bool), stream));
+  return result;
 }
 
 /**

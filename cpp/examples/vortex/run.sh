@@ -84,7 +84,7 @@ resolve_revision() {
     echo "${ref,,}"
     return
   fi
-  match=$(with_pixi git ls-remote --sort=version:refname "$vortex_url" "${ref:-refs/tags/*}" "$ref^{}" |
+  match=$(with_pixi git ls-remote --sort=version:refname "$vortex_url" "${ref:-refs/tags/*}" ${ref:+"$ref^{}"} |
     awk -v ref="$ref" '
       { sub(/\^\{\}$/, "", $2) }
       ref == "" && $2 ~ /^refs\/tags\/[0-9]+\.[0-9]+\.[0-9]+$/ { result = $0 }

@@ -1824,7 +1824,7 @@ TEST_F(StringsContainsTests, CountMatchesFindall)
   // count_re uses the Glushkov engine for these patterns while findall uses the Thompson
   // engine, so the number of matches found by each must agree. The inputs have many
   // overlapping candidate starts that fail at different points. The long rows make the
-  // Glushkov start search switch to its cohort scan, and a.{9}b has more live starts than
+  // Glushkov start search switch to its cohort scan, and a.{17}b has more live starts than
   // the cohort scan tracks at once.
   auto const as = std::string(60, 'a');
   auto input    = cudf::test::strings_column_wrapper({"aaab",
@@ -1842,7 +1842,7 @@ TEST_F(StringsContainsTests, CountMatchesFindall)
 
   auto const patterns = std::vector<std::string>{"(a+b|c)",
                                                  "((?:aa)+b|c)",
-                                                 "(a.{9}b|c)",
+                                                 "(a.{17}b|c)",
                                                  "(a.{2}b)",
                                                  "(abcabd)",
                                                  "(ab|b)",

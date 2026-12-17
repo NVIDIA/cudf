@@ -1306,8 +1306,8 @@ def test_format_float_cast_output_and_filter_is_unsupported(
     in_memory_engine: pl.GPUEngine,
 ):
     lf = pl.LazyFrame({"a": pl.Series([1.1, 2.2], dtype=pl.Float32)})
-    formatted = pl.format("p={}", pl.col("a").cast(pl.String))
-    q = lf.select(formatted).filter(formatted == "p=1.1")
+    formatted = pl.format("p={}", pl.col("a").cast(pl.String)).alias("formatted")
+    q = lf.select(formatted).filter(pl.col("formatted") == "p=1.1")
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 

@@ -279,8 +279,9 @@ index : bool, default None
     keys, including those inferred as a ``RangeIndex``, are written as a
     column even with ``partition_cols``. For explicit ranges and other
     indexes, specify ``index=True`` to preserve labels across partitions.
-    When adding files to an older dataset that omitted the index, use
-    ``index=False`` to match its schema.
+    Use ``index=False`` for data-only exports or when adding files to a
+    dataset that omitted the index. Mixing layouts can make a partition
+    unreadable.
 partition_cols : list, optional, default None
     Column names by which to partition the dataset
     Columns are partitioned in the order they are given.

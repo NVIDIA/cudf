@@ -4774,6 +4774,40 @@ def test_parquet_filter_on_stored_index(tmp_path, reverse, columns, name):
         assert_eq(indexed.iloc[:1], result)
 
 
+@pytest.mark.parametrize("role", ["absent", "data", "index"])
+def test_parquet_filter_hive_stored_index(tmp_path, role):
+    first, second = tmp_path / "p=a", tmp_path / "p=b"
+    first.mkdir()
+    second.mkdir()
+    key = "__index_level_0__"
+    pd.DataFrame({"x": [1, 2]}, index=[10, 20]).to_parquet(
+        first / "0.parquet", index=True
+    )
+    other = pd.DataFrame({"x": [3, 4]}, index=[30, 40])
+    if role == "data":
+        other[key] = [31, 41]
+    other.to_parquet(second / "1.parquet", index=role == "index")
+
+    result = cudf.read_parquet(tmp_path, filters=[("x", "in", [2, 4])])
+    result = result.sort_values("x")
+    assert result["x"].to_arrow().to_pylist() == [2, 4]
+    if role == "data":
+        assert result[key].to_arrow().to_pylist() == [20, 41]
+    else:
+        assert set(result.columns) == {"x", "p"}
+
+
+def test_parquet_filter_hive_partition_shares_index_name(tmp_path):
+    frame = cudf.DataFrame(
+        {"p": ["a", "a"], "x": [1, 2]},
+        index=cudf.Index(["first", "second"], name="p"),
+    )
+    frame.to_parquet(str(tmp_path), partition_cols=["p"], index=True)
+    result = cudf.read_parquet(tmp_path, filters=[("x", "==", 2)])
+    assert result["p"].to_arrow().to_pylist() == ["a"]
+    assert_eq(result.index, pd.Index(["second"], name="p"))
+
+
 def test_parquet_read_filter_and_project():
     # Filter on columns that are not included
     # in the current column projection

@@ -716,3 +716,25 @@ def test_loc_warning_handler_reorders_columns(monkeypatch, mask, a, b):
         frame,
         pd.DataFrame({b: [2.0, np.nan if mask else 2.5], a: [1.0, 1.5]}),
     )
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+@pytest.mark.parametrize("removed", ["a", "b"])
+def test_loc_warning_handler_removes_column(monkeypatch, removed):
+    frame = cudf.DataFrame(
+        {"a": cudf.Series([1, None], dtype="int64"), "b": [2, 3]}
+    )
+
+    def remove(*args, **kwargs):
+        frame.pop(removed)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", remove)
+        if removed == "a":
+            with pytest.raises(RuntimeError, match="target columns"):
+                frame.loc[2, "a"] = 1.5
+            assert_eq(frame, pd.DataFrame({"b": [2, 3]}))
+        else:
+            frame.loc[2, "a"] = 1.5
+            assert frame["a"].to_arrow().to_pylist() == [1.0, None, 1.5]

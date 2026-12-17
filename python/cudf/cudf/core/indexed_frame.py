@@ -296,7 +296,7 @@ class _FrameIndexer:
             if frame.ndim == 2:
                 if isinstance(value, (list, tuple)):
                     items = dict(zip(frame._column_names, value, strict=True))
-                elif not is_scalar(labels):
+                else:
                     targets = set(frame._data.select_by_label(labels))
             for message in pending.values():
                 _warn_incompatible_expansion_dtype(*message)
@@ -308,7 +308,7 @@ class _FrameIndexer:
                 )
             if items is not None:
                 value = [items[name] for name in frame._column_names]
-            elif targets is not None:
+            elif targets is not None and not is_scalar(labels):
                 labels = [name in targets for name in frame._column_names]
                 key = row, labels
             # A warning hook can mutate buffers or rename the index in

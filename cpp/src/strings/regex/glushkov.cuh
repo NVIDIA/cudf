@@ -157,8 +157,7 @@ struct gkprog_device {
                                                       string_view::const_iterator itr,
                                                       int32_t pos,
                                                       int32_t end_pos,
-                                                      int32_t first_start,
-                                                      int32_t max_steps,
+                                                      int64_t max_steps,
                                                       bool& exhausted) const;
   [[nodiscard]] __device__ match_result cohort_find(string_view const d_str,
                                                     string_view::const_iterator scan_itr,
@@ -454,15 +453,10 @@ __device__ __forceinline__ match_result gkprog_device::find(int32_t const,
 
   // The successful start's run can extend (greedily) to where phase 1 stopped, so the budget is
   // based on the length of the region phase 1 scanned rather than on the match end.
-  auto const budget = 2 * (itr.position() - inject_start_pos) + 32;
+  auto const budget = 2 * static_cast<int64_t>(itr.position() - inject_start_pos) + 32;
   bool exhausted    = false;
-  auto const quick  = rescan_starts(d_str,
-                                   inject_start_itr,
-                                   inject_start_pos,
-                                   cur_match->second,
-                                   inject_start_pos,
-                                   budget,
-                                   exhausted);
+  auto const quick =
+    rescan_starts(d_str, inject_start_itr, inject_start_pos, cur_match->second, budget, exhausted);
   if (!exhausted) { return quick ? quick : cur_match; }
 
   // The per-start rescan ran out of budget: use the linear cohort scan instead.
@@ -476,9 +470,8 @@ __device__ __forceinline__ match_result gkprog_device::find(int32_t const,
  * @param itr Position of the first start to consider
  * @param pos Character position of @p itr
  * @param end_pos Starts at or after this character position are not tried
- * @param first_start Starts before this character position are skipped
  * @param max_steps Stop and set @p exhausted once the failed starts have processed more than
- *        this many characters in total; negative means no limit
+ *        this many characters in total
  * @param[out] exhausted Set to true if the search stopped because of @p max_steps
  * @return The leftmost match or nullopt
  */
@@ -487,14 +480,12 @@ gkprog_device::rescan_starts(string_view const d_str,
                              string_view::const_iterator itr,
                              int32_t pos,
                              int32_t end_pos,
-                             int32_t first_start,
-                             int32_t max_steps,
+                             int64_t max_steps,
                              bool& exhausted) const
 {
   auto const size_bytes = d_str.size_bytes();
-  int32_t steps         = 0;
+  int64_t steps         = 0;
   for (int32_t s = pos; s < end_pos; ++s, ++itr) {
-    if (s < first_start) { continue; }
     glushkov_state_t seed = first_set & compute_reach_impl(*itr);
     if (seed == 0) { continue; }
 
@@ -523,7 +514,7 @@ gkprog_device::rescan_starts(string_view const d_str,
     // The budget is checked between starts: a single run cannot exceed the row, so the total
     // stays linear while the inner loop has no extra work.
     steps += p - s;
-    if (max_steps >= 0 && steps > max_steps) {
+    if (steps > max_steps) {
       exhausted = true;
       return {};
     }
@@ -540,13 +531,10 @@ gkprog_device::rescan_starts(string_view const d_str,
  *
  * A state bit held by an earlier cohort is removed from later cohorts: the future of a bit
  * depends only on the input, so if the earlier cohort accepts it wins (leftmost start), and if
- * it fails the bit fails in the later cohort too. The cohorts are therefore disjoint, so there
- * are at most num_states of them. Once a cohort accepts, all later cohorts are dropped and no
- * new ones are started, so the remaining cohorts are earlier ones that may still accept.
- *
- * If more than max_cohorts starts are live at once (possible only for patterns with more than
- * max_cohorts positions), this falls back to rescan_starts from the earliest live start: every
- * start before it has already failed.
+ * it fails the bit fails in the later cohort too. The cohorts are therefore disjoint and
+ * non-empty, so there are at most num_states of them, which fits in one cohort per state bit.
+ * Once a cohort accepts, all later cohorts are dropped and no new ones are started, so the
+ * remaining cohorts are earlier ones that may still accept.
  *
  * This is only called when the budgeted rescan in find() runs out, so its cohorts are held in
  * local memory rather than registers (indexing them dynamically keeps them there).
@@ -564,8 +552,8 @@ gkprog_device::cohort_find(string_view const d_str,
                            int32_t scan_pos,
                            match_result const phase1_match) const
 {
-  // Patterns with at most max_cohorts positions can never need more.
-  constexpr int max_cohorts = 16;
+  // The cohorts are disjoint non-empty sets of state bits, so there can be no more than this.
+  constexpr int max_cohorts = sizeof(glushkov_state_t) * 8;
   glushkov_state_t cohort_state[max_cohorts];
   int32_t cohort_start[max_cohorts];
   int num_cohorts = 0;  // in start order; dead cohorts are removed
@@ -596,12 +584,6 @@ gkprog_device::cohort_find(string_view const d_str,
     if (best_start < 0) {
       auto const seed = first_set & reach & ~held;
       if (seed) {
-        if (num_cohorts == max_cohorts) {
-          bool exhausted     = false;
-          auto const rescued = rescan_starts(
-            d_str, scan_itr, scan_pos, phase1_match->second, cohort_start[0], -1, exhausted);
-          return rescued ? rescued : phase1_match;
-        }
         cohort_state[num_cohorts] = seed;
         cohort_start[num_cohorts] = pos;
         ++num_cohorts;

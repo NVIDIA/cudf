@@ -1807,16 +1807,20 @@ TEST_F(StringsContainsTests, SlicedWithNulls)
 
 TEST_F(StringsContainsTests, CountLateMatchAfterLongPrefix)
 {
-  // Every 'a' is a candidate start for (a+b|c) that fails only at the 'c'. Finding the start of
-  // the match must not rescan the prefix once for each candidate.
+  // Every 'a' is a candidate start for these patterns that fails only at the 'c'. Finding the
+  // start of the match must not rescan the prefix once for each candidate. The second pattern
+  // keeps many candidate starts live at once.
   auto const prefix = std::string(10000, 'a');
   auto input        = cudf::test::strings_column_wrapper(
     {prefix + "c", prefix + "b", prefix + "c" + prefix + "b", "c" + prefix, prefix});
   auto sv       = cudf::strings_column_view(input);
-  auto prog     = cudf::strings::regex_program::create("(a+b|c)");
-  auto results  = cudf::strings::count_re(sv, *prog);
   auto expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>({1, 1, 2, 1, 0});
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+  for (auto const& pattern : {"(a+b|c)", "(a.{40}a+b|c)"}) {
+    SCOPED_TRACE(pattern);
+    auto prog    = cudf::strings::regex_program::create(pattern);
+    auto results = cudf::strings::count_re(sv, *prog);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+  }
 }
 
 TEST_F(StringsContainsTests, CountMatchesFindall)
@@ -1824,25 +1828,34 @@ TEST_F(StringsContainsTests, CountMatchesFindall)
   // count_re uses the Glushkov engine for these patterns while findall uses the Thompson
   // engine, so the number of matches found by each must agree. The inputs have many
   // overlapping candidate starts that fail at different points. The long rows make the
-  // Glushkov start search switch to its cohort scan, and a.{17}b has more live starts than
-  // the cohort scan tracks at once.
+  // Glushkov start search switch to its cohort scan. Each search resumes at the end of the
+  // previous match, so a wrong position in the multibyte rows would change the count.
   auto const as = std::string(60, 'a');
-  auto input    = cudf::test::strings_column_wrapper({"aaab",
-                                                      "aaabaaab",
-                                                      "abaabaaab",
-                                                      "aaaaaaaaaaaab",
-                                                      as + "c" + as + "b",
-                                                      as + "bc" + as,
-                                                      "abcabcabd abcabd ababcabd",
-                                                      "xaxbxaxaxbb",
-                                                      "aaaaaaaaaaaaaaaaaaaaaaaab aaaaaaaaaab",
-                                                      "",
-                                                      "c"});
-  auto sv       = cudf::strings_column_view(input);
+  std::string es;
+  for (int i = 0; i < 60; ++i) {
+    es += "\u00e9";
+  }
+  auto input = cudf::test::strings_column_wrapper({"aaab",
+                                                   "aaabaaab",
+                                                   "abaabaaab",
+                                                   "aaaaaaaaaaaab",
+                                                   as + "c" + as + "b",
+                                                   as + "bc" + as,
+                                                   "abcabcabd abcabd ababcabd",
+                                                   "xaxbxaxaxbb",
+                                                   "aaaaaaaaaaaaaaaaaaaaaaaab aaaaaaaaaab",
+                                                   es + "c" + es + "b",
+                                                   "\u00e9" + es + "bc\u00e9b",
+                                                   "",
+                                                   "c"});
+  auto sv    = cudf::strings_column_view(input);
 
   auto const patterns = std::vector<std::string>{"(a+b|c)",
                                                  "((?:aa)+b|c)",
                                                  "(a.{17}b|c)",
+                                                 "(a.{17}a+b|c)",
+                                                 "(\u00e9+b|c)",
+                                                 "(\u00e9.{9}b|c)",
                                                  "(a.{2}b)",
                                                  "(abcabd)",
                                                  "(ab|b)",

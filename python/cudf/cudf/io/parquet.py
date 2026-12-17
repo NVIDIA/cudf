@@ -148,12 +148,11 @@ def _plc_write_parquet(
             columns = itertools.chain(table.index._columns, table._columns)
             plc_table = plc.Table([col.plc_column for col in columns])
             tbl_meta = plc.io.types.TableInputMetadata(plc_table)
-            _set_index_metadata(table, tbl_meta)
-            num_index_cols_meta = table.index.nlevels
+            index_fields = _set_index_metadata(table, tbl_meta)
         else:
             plc_table = plc.Table([col.plc_column for col in table._columns])
             tbl_meta = plc.io.types.TableInputMetadata(plc_table)
-            num_index_cols_meta = 0
+            index_fields = []
 
         if get_option("mode.pandas_compatible"):
             # Non-string column labels are written as `str(label)`, so match
@@ -173,7 +172,7 @@ def _plc_write_parquet(
                     str(k): v for k, v in column_type_length.items()
                 }
 
-        for i, name in enumerate(table._column_names, num_index_cols_meta):
+        for i, name in enumerate(table._column_names, len(index_fields)):
             if not isinstance(name, str):
                 if get_option("mode.pandas_compatible"):
                     tbl_meta.column_metadata[i].set_name(str(name))
@@ -203,14 +202,16 @@ def _plc_write_parquet(
                             deep=False
                         ),
                         index,
+                        index_fields=index_fields,
                     )
                 }
                 for start_row, num_row in partitions_info
             ]
         else:
-            user_data = [
-                {"pandas": ioutils.generate_pandas_metadata(table, index)}
-            ]
+            metadata = ioutils.generate_pandas_metadata(
+                table, index, index_fields=index_fields
+            )
+            user_data = [{"pandas": metadata}]
 
         if header_version not in ("1.0", "2.0"):
             raise ValueError(
@@ -2065,8 +2066,11 @@ class ParquetWriter:
         # Describe the columns actually written, including named ranges.
         num_index_cols_meta = plc_table.num_columns() - table._num_columns
         self.tbl_meta = plc.io.types.TableInputMetadata(plc_table)
-        if num_index_cols_meta:
+        index_fields = (
             _set_index_metadata(table, self.tbl_meta)
+            if num_index_cols_meta
+            else []
+        )
 
         for i, name in enumerate(table._column_names, num_index_cols_meta):
             self.tbl_meta.column_metadata[i].set_name(name)
@@ -2075,10 +2079,10 @@ class ParquetWriter:
                 self.tbl_meta.column_metadata[i],
             )
 
-        index = num_index_cols_meta > 0
-        user_data = [
-            {"pandas": ioutils.generate_pandas_metadata(table, index)}
-        ] * num_partitions
+        metadata = ioutils.generate_pandas_metadata(
+            table, index=bool(index_fields), index_fields=index_fields
+        )
+        user_data = [{"pandas": metadata}] * num_partitions
         comp_type = _get_comp_type(self.compression)
         stat_freq = _get_stat_freq(self.statistics)
         dict_policy = (
@@ -2552,15 +2556,21 @@ def _hive_dirname(name, val):
 
 def _set_index_metadata(
     table: DataFrame, tbl_meta: plc.io.types.TableInputMetadata
-) -> None:
-    column_names = list(table._column_names)
-    for level, idx_name in enumerate(table.index.names):
-        idx_name_str = ioutils._index_level_name(idx_name, level, column_names)
-        if not isinstance(idx_name_str, str):
-            raise ValueError(
-                f"Index name must be a string, got {type(idx_name_str)}"
-            )
-        tbl_meta.column_metadata[level].set_name(idx_name_str)
+) -> list[str]:
+    # Keep generated fields distinct from data columns and earlier levels.
+    used = set(map(str, table._column_names))
+    index_fields = []
+    for level, name in enumerate(table.index.names):
+        if name is None or name in used:
+            candidate = level
+            while (name := f"__index_level_{candidate}__") in used:
+                candidate += 1
+        if not isinstance(name, str):
+            raise ValueError(f"Index name must be a string, got {type(name)}")
+        tbl_meta.column_metadata[level].set_name(name)
+        used.add(name)
+        index_fields.append(name)
+    return index_fields
 
 
 def _set_col_metadata(

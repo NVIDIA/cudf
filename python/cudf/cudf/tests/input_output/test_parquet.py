@@ -718,6 +718,27 @@ def test_parquet_writer_inferred_range_dtype(reverse, name, index):
     assert_eq(expected, cudf.read_parquet(buffer))
 
 
+@pytest.mark.parametrize("keys", [[100, 102, 104], [201, 202, 204]])
+@pytest.mark.parametrize("chunked", [True, False])
+@pytest.mark.parametrize("name", [None, "__index_level_0__"])
+def test_parquet_generated_index_field_collision(keys, chunked, name):
+    data = {"__index_level_0__": [1, 2, 3], "__index_level_1__": [4, 5, 6]}
+    keys = np.array(keys, dtype="int32")
+    frame = cudf.DataFrame({"k": keys, **data}).set_index("k")
+    frame.index.name = name
+    buffer = BytesIO()
+    if chunked:
+        with ParquetWriter(buffer) as writer:
+            writer.write_table(frame)
+    else:
+        frame.to_parquet(buffer)
+    schema = pq.read_schema(buffer)
+    assert schema.pandas_metadata["index_columns"] == ["__index_level_2__"]
+    expected = pd.DataFrame(data, index=pd.Index(keys, name=name))
+    assert_eq(expected, cudf.read_parquet(buffer))
+    assert_eq(expected, pd.read_parquet(buffer, engine="pyarrow"))
+
+
 @pytest.mark.parametrize("inferred_first", [True, False])
 @pytest.mark.parametrize(
     "name, index", [("k", None), (None, None), (None, True)]

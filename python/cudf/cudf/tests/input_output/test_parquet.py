@@ -4068,7 +4068,7 @@ def test_read_ignores_copied_full_range(
 
 
 @pytest.mark.parametrize("low_memory", [False, True])
-@pytest.mark.parametrize("external", ["default", "stale"])
+@pytest.mark.parametrize("external", ["default", "stale", "malformed"])
 @pytest.mark.parametrize(
     "kwargs, labels, values, name",
     [
@@ -4089,9 +4089,14 @@ def test_parquet_mixed_range_descriptors(
         source.index = pd.RangeIndex(20, 28, 2, name="rows")
     else:
         source = source.iloc[:2]
-    pq.write_table(
-        pa.Table.from_pandas(source).slice(0, 2), second, row_group_size=1
-    )
+    table = pa.Table.from_pandas(source).slice(0, 2)
+    if external == "malformed":
+        metadata = table.schema.pandas_metadata
+        metadata["index_columns"][0]["step"] = 0
+        table = table.replace_schema_metadata(
+            {b"pandas": json.dumps(metadata).encode()}
+        )
+    pq.write_table(table, second, row_group_size=1)
 
     with cudf.option_context("io.parquet.low_memory", low_memory):
         result = cudf.read_parquet([first, second], **kwargs).to_pandas()

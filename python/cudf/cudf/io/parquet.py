@@ -2676,19 +2676,23 @@ def _join_parquet_ranges(parts: list[range], name: Hashable) -> Index:
     return Index._from_column(ColumnBase.from_pylibcudf(labels), name=name)
 
 
-def _parquet_file_range(descriptor, size):
-    # A fragment can inherit the range of a larger, unsliced Arrow table.
-    # Trust labels only when the stored range matches the file's row count.
-    if descriptor is not None:
+def _parquet_file_range(descriptor):
+    # A malformed pandas range must not make a readable fragment unusable.
+    try:
         labels = range(
             descriptor["start"], descriptor["stop"], descriptor["step"]
         )
         name = _range_name(descriptor["name"])
-        if len(labels) == size and (
-            labels.start != 0 or labels.step != 1 or name is not None
-        ):
-            return labels, name
-    return None, None
+        hash(name)
+        if len(labels):
+            limits = np.iinfo(np.int64)
+            if not all(
+                limits.min <= x <= limits.max for x in (labels[0], labels[-1])
+            ):
+                return None, None
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None, None
+    return labels, name
 
 
 def _parquet_range_index(
@@ -2729,11 +2733,16 @@ def _parquet_range_index(
     # of a stored range can itself look like a default RangeIndex.
     offset = partition_offset or 0
     for i, size in enumerate(rows_per_file):
-        labels, name = _parquet_file_range(
-            None if positional else descriptors.get(i), size
+        labels, name = descriptors.get(i, (None, None))
+        # A fragment can inherit the range of a larger, unsliced Arrow table.
+        synthetic = (
+            positional
+            or labels is None
+            or len(labels) != size
+            or (labels.start == 0 and labels.step == 1 and name is None)
         )
-        synthetic = labels is None
         if synthetic:
+            name = None
             start = offset if row_groups is None else 0
             labels = range(start, start + size)
 
@@ -2768,9 +2777,7 @@ def _parquet_range_index(
         if len(rows_per_file) == 1:
             return RangeIndex(labels[:0], name=name)
         names = (
-            set()
-            if positional
-            else {_range_name(d["name"]) for d in descriptors.values()}
+            set() if positional else {name for _, name in descriptors.values()}
         )
         return RangeIndex(0, name=names.pop() if len(names) == 1 else None)
     return _join_parquet_ranges(
@@ -2808,7 +2815,7 @@ def _process_metadata(
             meta
         )
         if file_is_range_index:
-            range_descriptors[i] = index_col[0]
+            range_descriptors[i] = _parquet_file_range(index_col[0])
 
         if (
             not file_is_range_index
@@ -2853,10 +2860,9 @@ def _process_metadata(
             return df
         if len(per_file_user_data) == 1 and not meta["columns"]:
             # Older files without fields store row counts only in metadata.
-            desc = range_descriptors[0]
-            rows_per_file = [
-                len(range(desc["start"], desc["stop"], desc["step"]))
-            ]
+            labels, _ = range_descriptors[0]
+            if labels is not None:
+                rows_per_file = [len(labels)]
         df.index = _parquet_range_index(
             range_descriptors,
             rows_per_file,

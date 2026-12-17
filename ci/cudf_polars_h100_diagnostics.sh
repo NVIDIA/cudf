@@ -79,6 +79,8 @@ case "$mode" in
             cat "$diagnostic_dir/gpu.txt"
             exit 1
         fi
+        CUDF_POLARS_PCI_BUS_IDS=$(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader)
+        export CUDF_POLARS_PCI_BUS_IDS
         unset POLARS_MAX_THREADS
 
         result=0

@@ -13,18 +13,12 @@ import time
 from pathlib import Path
 
 import pytest
+from cudf_polars_pcie import LINK_FIELDS, gpu_paths, read, snapshot
 from xdist.scheduler import WorkStealingScheduling
 
 
 def pytest_configure(config):
     config.pluginmanager.register(Trace(config))
-
-
-def read(path):
-    try:
-        return Path(path).read_text().strip()
-    except OSError:
-        return None
 
 
 def cgroup_directories():
@@ -56,6 +50,7 @@ class Trace:
         self.nodeid = None
         self.phases = []
         self.stop = threading.Event()
+        self.pcie_paths = {}
         self.sampler = None
 
     def write(self, event, **fields):
@@ -68,6 +63,12 @@ class Trace:
         self.write("session_start", time=time.time(), pid=os.getpid())
         if self.worker != "controller":
             return
+
+        self.pcie_paths = gpu_paths(
+            os.environ.get("CUDF_POLARS_PCI_BUS_IDS", "")
+        )
+        if self.pcie_paths:
+            self.write_pcie_snapshot("before")
 
         directories = tuple(dict.fromkeys(cgroup_directories()))
         config_files = (
@@ -95,6 +96,15 @@ class Trace:
             )
         )
 
+        link_files = tuple(
+            dict.fromkeys(
+                device / field
+                for path in self.pcie_paths.values()
+                for device in path
+                for field in LINK_FIELDS
+            )
+        )
+
         def sample():
             cgroup_files = (
                 "cpu.stat",
@@ -113,17 +123,26 @@ class Trace:
                 "/proc/self/net/dev",
                 "/proc/diskstats",
             )
+            # Collection can take several seconds. Delay the middle snapshot so
+            # it reflects the workload rather than GPU idle power management.
+            snapshot_at = (
+                time.monotonic() + 60 if self.pcie_paths else float("inf")
+            )
             with (
                 Path(os.environ["CUDF_POLARS_CI_TRACE"]) / "load.jsonl"
             ).open("w") as output:
                 while not self.stop.is_set():
+                    if time.monotonic() >= snapshot_at:
+                        self.write_pcie_snapshot("running")
+                        snapshot_at = float("inf")
                     values = {name: read(name) for name in host_files}
                     if values["/proc/stat"]:
                         values["/proc/stat"] = values[
                             "/proc/stat"
                         ].splitlines()[0]
                     values.update(
-                        (str(path), read(path)) for path in freq_files
+                        (str(path), read(path))
+                        for path in (*freq_files, *link_files)
                     )
                     values.update(
                         (str(directory / name), value)
@@ -232,10 +251,23 @@ class Trace:
                 [report.when, report.start, report.stop, report.outcome]
             )
 
+    def write_pcie_snapshot(self, phase):
+        output = (
+            Path(os.environ["CUDF_POLARS_CI_TRACE"]) / f"pcie-{phase}.json"
+        )
+        output.write_text(
+            json.dumps(
+                {"time": time.time(), **snapshot(self.pcie_paths)}, indent=2
+            )
+            + "\n"
+        )
+
     def pytest_sessionfinish(self, session, exitstatus):
         self.stop.set()
         if self.sampler is not None:
             self.sampler.join()
+        if self.pcie_paths:
+            self.write_pcie_snapshot("after")
         if self.worker != "controller":
             # Query after tests to avoid initializing the Polars pool earlier than usual.
             polars = sys.modules.get("polars")

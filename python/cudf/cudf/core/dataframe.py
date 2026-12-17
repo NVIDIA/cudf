@@ -1857,8 +1857,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                                 _shape_mismatch_error(
                                     value.shape, (len(self), len(keys))
                                 )
-                            for i, col in enumerate(keys):
-                                self[col] = value[:, i]
+                            # A later slice can fail conversion. Validate
+                            # the whole group before replacing any column.
+                            columns = [
+                                as_column(value[:, i])
+                                for i in range(len(keys))
+                            ]
+                            for col, column in zip(keys, columns, strict=True):
+                                self[col] = column
                         else:
                             for col in keys:
                                 self[col] = value
@@ -4219,20 +4225,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 dtype=dtype,
             )
 
-        # Convert before warning or publishing a new row axis. An unsupported
-        # Series payload must leave an empty receiver unchanged.
-        if isinstance(value, pd.Series) and not len(self):
+        # Convert unsupported Series before warning or changing the row axis.
+        if isinstance(value, pd.Series):
             value = Series(value, nan_as_null=nan_as_null)
 
         if check_key and self._data.multiindex:
             # Check the value before warning so fallback only warns once.
-            if not isinstance(value, (Series, pd.Series, ColumnBase)) and not (
+            if not isinstance(value, (Series, ColumnBase)) and not (
                 isinstance(value, (list, tuple)) and not value
             ):
                 value = as_column(value, nan_as_null=nan_as_null)
             if (
                 len(self)
-                and not isinstance(value, (Series, pd.Series))
+                and not isinstance(value, Series)
                 and len(value) != len(self)
             ):
                 raise ValueError("All columns must be of equal length")
@@ -4251,7 +4256,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 self._data = ColumnAccessor(
                     {}, multiindex=True, level_names=self._data.level_names
                 )
-            if isinstance(value, (pd.Series, Series)):
+            if isinstance(value, Series):
                 if not ignore_index:
                     self._initialize_row_index(value.index)
             elif (length := len(value)) > 0:
@@ -4268,10 +4273,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     self._data = ColumnAccessor({})
                 self._index = RangeIndex(length)
 
-        elif isinstance(value, (pd.Series, Series)):
-            value = Series(
-                value, nan_as_null=nan_as_null, copy=isinstance(value, Series)
-            )
+        elif isinstance(value, Series):
+            value = Series(value, nan_as_null=nan_as_null, copy=True)
             if not ignore_index:
                 value = value._align_to_index(
                     self.index, how="right", sort=False
@@ -9861,6 +9864,10 @@ def _setitem_with_dataframe(
                     loc=input_df._num_columns,
                     name=col_1,
                     value=replace_df[col_2],
+                    # Nonempty frames were aligned above. An empty frame
+                    # takes the replacement's row labels on first insertion.
+                    ignore_index=bool(len(input_df)),
+                    check_key=True,
                 )
 
 

@@ -23,6 +23,8 @@ from cudf.testing import assert_eq
         ("insert", ("new", "")),
         ("frame", "new"),
         ("frame", ("new",)),
+        ("list", "new"),
+        ("list", ("new",)),
         ("setitem", ("new",)),
         ("insert", ("new",)),
     ],
@@ -43,9 +45,9 @@ def test_multiindex_column_expansion_warning(operation, key, empty):
     def expand(frame):
         if operation == "assign":
             return frame.assign(new=[2, 3])
-        if operation == "frame":
+        if operation in {"frame", "list"}:
             rhs = pd.DataFrame({"v": [2, 3]})
-            frame[key] = (
+            frame[[key] if operation == "list" else key] = (
                 rhs
                 if isinstance(frame, pd.DataFrame)
                 else cudf.from_pandas(rhs)
@@ -233,6 +235,28 @@ def test_multiindex_group_matrix(module):
     with pytest.raises(ValueError, match="shape mismatch"):
         actual["a"] = module.asarray(values[:, :1])
     assert_eq(actual, expected)
+
+
+def test_multiindex_group_matrix_conversion_failure():
+    frame = cudf.DataFrame({("a", "x"): [1, 2], ("a", "y"): [3, 4]})
+    expected = frame.copy()
+    with pytest.raises(TypeError, match="mixed types"):
+        frame["a"] = np.array([["a", 1], ["b", "oops"]], dtype=object)
+    assert_eq(frame, expected)
+
+
+@pytest.mark.parametrize("insert", [False, True])
+def test_unsupported_series_precedes_expansion_warning(insert):
+    frame = cudf.DataFrame({("a", "x"): [1, 2]})
+    expected = frame.copy()
+    rhs = pd.Series([1, 2], dtype="float16")
+    with warnings.catch_warnings(), pytest.raises(TypeError, match="float16"):
+        warnings.simplefilter("error")
+        if insert:
+            frame.insert(1, "b", rhs)
+        else:
+            frame["b"] = rhs
+    assert_eq(frame, expected)
 
 
 def test_multiindex_explicit_empty_temporal_label():

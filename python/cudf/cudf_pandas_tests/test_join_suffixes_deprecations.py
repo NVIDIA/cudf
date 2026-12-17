@@ -152,9 +152,21 @@ def test_unbound_join_delegated_from_pandas_subclass():
     assert_eq(left.join(xpd.DataFrame(right))._fsproxy_slow, expected)
 
 
-@pytest.mark.skipif(not PANDAS_GE_31, reason="join suffixes keyword")
+@pytest.mark.parametrize(
+    "method",
+    [
+        pytest.param(
+            "join",
+            marks=pytest.mark.skipif(
+                not PANDAS_GE_31, reason="join suffixes keyword"
+            ),
+        ),
+        "merge",
+        "positional",
+    ],
+)
 @pytest.mark.parametrize("overlap", [False, True])
-def test_join_one_shot_suffixes_on_fallback(overlap):
+def test_one_shot_suffixes_on_fallback(overlap, method):
     class Suffixes:
         def __init__(self):
             self.values = iter(["_x", "_x"])
@@ -166,7 +178,16 @@ def test_join_one_shot_suffixes_on_fallback(overlap):
         left = module.DataFrame({"a": [1]})
         right = module.DataFrame({"a" if overlap else "b": [2]})
         suffixes = Suffixes()
-        result = left.join(right, suffixes=suffixes)
+        if method == "positional":
+            result = left.merge(
+                right, "inner", None, None, None, True, True, False, suffixes
+            )
+        elif method == "merge":
+            result = left.merge(
+                right, left_index=True, right_index=True, suffixes=suffixes
+            )
+        else:
+            result = left.join(right, suffixes=suffixes)
         return result, list(suffixes)
 
     with disable_module_accelerator():

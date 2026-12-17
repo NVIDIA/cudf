@@ -616,7 +616,7 @@ class Index(SingleColumnFrame):
         >>> renamed_index.name
         'two'
         """
-        if inplace is True:
+        if inplace:
             self.name = name
             return None
         else:
@@ -1929,7 +1929,7 @@ class Index(SingleColumnFrame):
             return self._return_get_indexer_result(result.values)
 
         keys = [(lcol, rcol)]
-        if lcol.dtype.kind == "f":
+        if lcol.dtype.kind == "f" or isinstance(lcol, IntervalColumn):
             extra = _categorical_precision_keys(needle, self._column)
             if extra is not None:
                 keys.append(extra)

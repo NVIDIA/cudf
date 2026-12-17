@@ -19,6 +19,14 @@ if not LOADED:
 pd = xpd._fsproxy_slow
 
 
+def test_unbound_rename_truthy_inplace(monkeypatch):
+    actual = xpd.RangeIndex(3)
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        assert xpd.RangeIndex.rename(actual, "changed", inplace=1) is None
+    assert actual.name == "changed"
+
+
 def _index(kind):
     if kind == "range":
         return pd.RangeIndex(2, name="before")

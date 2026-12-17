@@ -15,7 +15,12 @@ import pylibcudf as plc
 import cudf
 from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import sorting
-from cudf.core.column import CategoricalColumn, ColumnBase, access_columns
+from cudf.core.column import (
+    CategoricalColumn,
+    ColumnBase,
+    IntervalColumn,
+    access_columns,
+)
 from cudf.core.copy_types import GatherMap
 from cudf.core.dtype.validators import (
     is_dtype_obj_numeric,
@@ -450,7 +455,9 @@ class Merge:
                 continue
             output_lcol = lcol if lmatch is not lcol else lcol_casted
             output_rcol = rcol if rmatch is not rcol else rcol_casted
-            if lcol_casted.dtype.kind == "f":
+            if lcol_casted.dtype.kind == "f" or isinstance(
+                lcol_casted, IntervalColumn
+            ):
                 extra = _categorical_precision_keys(lmatch, rmatch)
                 if extra is not None:
                     left_join_cols.append(extra[0])
@@ -461,7 +468,7 @@ class Merge:
                     isinstance(lcol, CategoricalColumn)
                     and lcol.categories.dtype.kind in "iu"
                     and _value_dtype(rcol.dtype).kind == "f"
-                    and self.how in {"left", "leftsemi", "leftanti"}
+                    and self.how in {"inner", "left", "leftsemi", "leftanti"}
                 ):
                     output_lcol = lcol._get_decategorized_column()
 
@@ -961,8 +968,8 @@ class Merge:
     ) -> list[ColumnBase]:
         if (
             index is not None
-            and self._using_left_index
-            and self._using_right_index
+            and self._left_index_flag
+            and self._right_index_flag
         ):
             is_multiindex = isinstance(index, cudf.MultiIndex)
             return [

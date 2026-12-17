@@ -102,34 +102,41 @@ def _integer_float_rounding_mask(values: ColumnBase) -> ColumnBase:
 def _categorical_precision_keys(
     lcol: ColumnBase, rcol: ColumnBase
 ) -> tuple[ColumnBase, ColumnBase] | None:
-    """Distinguish integer categories rounded by a float comparison."""
-    if (
-        isinstance(lcol, CategoricalColumn)
-        and _value_dtype(rcol.dtype).kind == "f"
+    """Prevent rounded integers from matching floats in categorical joins."""
+    if not isinstance(lcol, CategoricalColumn) and not isinstance(
+        rcol, CategoricalColumn
     ):
-        cat, other = lcol, rcol
-    elif (
-        isinstance(rcol, CategoricalColumn)
-        and _value_dtype(lcol.dtype).kind == "f"
-    ):
-        cat, other = rcol, lcol
+        return None
+
+    left = lcol.categories if isinstance(lcol, CategoricalColumn) else lcol
+    right = rcol.categories if isinstance(rcol, CategoricalColumn) else rcol
+    ltype, rtype = left.dtype, right.dtype
+    if isinstance(left, IntervalColumn) and isinstance(right, IntervalColumn):
+        ltype, rtype = left.subtype, right.subtype
+
+    if ltype.kind in "iu" and ltype.itemsize == 8 and rtype.kind == "f":
+        integers, other, values = lcol, rcol, left
+    elif rtype.kind in "iu" and rtype.itemsize == 8 and ltype.kind == "f":
+        integers, other, values = rcol, lcol, right
     else:
         return None
 
-    values = cat.categories
-    if values.dtype.kind not in "iu" or values.dtype.itemsize < 8:
-        return None
-
-    rounded = _integer_float_rounding_mask(values)
-    if not rounded.any():
+    if isinstance(values, IntervalColumn):
+        mask = _integer_float_rounding_mask(
+            values.left
+        ) | _integer_float_rounding_mask(values.right)
+    else:
+        mask = _integer_float_rounding_mask(values)
+    if not mask.any():
         return None
 
     # A rounded integer cannot equal any float. Nulls can still match.
-    mask = rounded.take(cat.codes.fillna(0), check_bounds=False)
-    if cat.null_count:
-        mask = mask & cat.notnull()
+    if isinstance(integers, CategoricalColumn):
+        mask = mask.take(integers.codes.fillna(0), check_bounds=False)
+    if integers.null_count:
+        mask = mask & integers.notnull()
     other_mask = as_column(False, length=len(other))
-    return (mask, other_mask) if cat is lcol else (other_mask, mask)
+    return (mask, other_mask) if integers is lcol else (other_mask, mask)
 
 
 def _match_join_keys(

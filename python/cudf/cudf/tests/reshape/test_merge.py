@@ -1313,6 +1313,44 @@ def test_merge_integer_and_float_categories_precision(reverse):
     assert_eq(result[["i", "j"]], pd.DataFrame({"i": [1, 2], "j": [0, 1]}))
 
 
+@pytest.mark.parametrize("categorical_integers", [False, True])
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_merge_large_integer_interval_categories(categorical_integers, side):
+    n = 2**53
+    other = (n + 1, n + 4) if side == "left" else (n - 2, n + 1)
+    exact = (n, n + 4) if side == "left" else (n - 2, n)
+    integers = pd.IntervalIndex.from_tuples([other, exact])
+    floats = pd.IntervalIndex.from_tuples(
+        [(float(exact[0]), float(exact[1])), (0.5, 1.5)]
+    )
+    if categorical_integers:
+        integers = pd.Categorical(integers)
+    else:
+        floats = pd.Categorical(floats)
+    left = cudf.DataFrame({"k": integers, "row": [0, 1]})
+    right = cudf.DataFrame({"k": floats})
+    # The other interval has a bound that would round to the same float.
+    assert left.merge(right, on="k")["row"].to_arrow().to_pylist() == [1]
+
+
+def test_merge_integer_category_inner_key_dtype():
+    left = pd.DataFrame({"k": pd.Categorical([1, 2])})
+    right = pd.DataFrame({"k": [1.0, 1.5]})
+    result = cudf.from_pandas(left).merge(cudf.from_pandas(right), on="k")
+    assert_eq(result, left.merge(right, on="k"))
+
+
+@pytest.mark.parametrize("on", [["k", "seq"], ["seq", "k"]])
+def test_merge_sort_named_index_and_column(on):
+    frame = pd.DataFrame(
+        {"seq": [2, 1, 0]}, index=pd.Index([1, 1, 2], name="k")
+    )
+    expected = frame.merge(frame, on=on, sort=True)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame)
+        assert_eq(actual.merge(actual, on=on, sort=True), expected)
+
+
 def test_categorical_typecast_outer():
     # Outer join casting rules for categoricals
 

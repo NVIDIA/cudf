@@ -5042,7 +5042,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
             - left : use only keys from left frame, similar to a SQL left
               outer join.
-            - right : not supported.
+            - right : keep all keys from the right frame.
             - outer : use union of keys from both frames, similar to a SQL
               full outer join.
             - inner : use intersection of keys from both frames, similar to

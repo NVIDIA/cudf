@@ -332,6 +332,26 @@ class _JoinSuffixes:
         return current
 
 
+def _replayable_suffixes(suffixes):
+    if (
+        isinstance(suffixes, Iterable)
+        and not isinstance(suffixes, (Sequence, Mapping, Set))
+        and not hasattr(suffixes, "ndim")
+    ):
+        suffixes = _JoinSuffixes(suffixes)
+    return suffixes
+
+
+class _DataFrameMerge(_MethodProxy):
+    def __call__(self, /, *args, **kwargs):
+        if "suffixes" in kwargs:
+            kwargs["suffixes"] = _replayable_suffixes(kwargs["suffixes"])
+        elif len(args) > 9:
+            # DataFrame.merge accepts suffixes positionally after sort.
+            args = (*args[:9], _replayable_suffixes(args[9]), *args[10:])
+        return super().__call__(*args, **kwargs)
+
+
 def _DataFrame_join(
     join,
     /,
@@ -348,12 +368,7 @@ def _DataFrame_join(
 ):
     suffixes = _resolve_join_suffixes(lsuffix, rsuffix, suffixes)
     _warn_legacy_join_suffixes(lsuffix, rsuffix)
-    if (
-        isinstance(suffixes, Iterable)
-        and not isinstance(suffixes, (Sequence, Mapping, Set))
-        and not hasattr(suffixes, "ndim")
-    ):
-        suffixes = _JoinSuffixes(suffixes)
+    suffixes = _replayable_suffixes(suffixes)
     return join(
         self,
         other,
@@ -385,6 +400,7 @@ DataFrame = make_final_proxy_type(
     slow_to_fast=cudf.from_pandas,
     additional_attributes={
         "pipe": _FastSlowAttribute("pipe", method_proxy=_DataFramePipe),
+        "merge": _FastSlowAttribute("merge", method_proxy=_DataFrameMerge),
         "join": _FastSlowAttribute(
             "join", method_proxy=_DataFrameJoin if PANDAS_GE_31 else None
         ),
@@ -573,7 +589,6 @@ class _IndexRename(_MethodProxy):
         return self._rename(index, name, inplace)
 
     def _rename(self, index, name, inplace, **kwargs):
-        # pandas tests truthiness, while cudf.Index.rename checks identity.
         inplace = bool(inplace)
         # A slow Index can be shared with a Categorical or another pandas owner.
         # Mutating a GPU copy would leave that original owner's name unchanged.

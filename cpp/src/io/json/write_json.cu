@@ -291,8 +291,9 @@ std::unique_ptr<column> struct_to_strings(table_view const& strings_columns,
                                          : (1 + strings_columns.num_columns() * strviews_per_column);
   // e.g. {col1: value, col2: value, col3: value} = 1 + 3 + 3 + (3-1) + 1 = 10
 
-  auto tbl_device_view = cudf::table_device_view::create(strings_columns, stream);
-  auto d_column_names  = column_device_view::create(column_names, stream);
+  auto tbl_device_view =
+    cudf::table_device_view::create(strings_columns, stream, mr.as_temporary());
+  auto d_column_names = column_device_view::create(column_names, stream, mr.as_temporary());
 
   // Note for future: chunk it but maximize parallelism, if memory usage is high.
   auto const total_strings = num_strviews_per_row * num_rows;
@@ -467,7 +468,7 @@ std::unique_ptr<column> join_list_of_strings(lists_column_view const& lists_stri
     make_strings_column() and gather offsets, based on strviews_offset.
   */
   auto const offsets          = lists_strings.offsets();
-  auto const strings_children = lists_strings.get_sliced_child(stream);
+  auto const strings_children = lists_strings.get_sliced_child(stream, mr);
   auto const num_lists        = lists_strings.size();
   auto const num_strings      = strings_children.size();
   auto const num_offsets      = offsets.size();
@@ -496,7 +497,8 @@ std::unique_ptr<column> join_list_of_strings(lists_column_view const& lists_stri
   cuda::device_buffer<string_view> d_strviews(
     stream, mr.get_temporary_mr(), total_strings, cuda::no_init);
   // scatter null_list and list_prefix, list_suffix
-  auto col_device_view = cudf::column_device_view::create(lists_strings.parent(), stream);
+  auto col_device_view =
+    cudf::column_device_view::create(lists_strings.parent(), stream, mr.as_temporary());
   thrust::for_each(cudf::detail::exec_policy_nosync(stream, mr),
                    cuda::counting_iterator<size_type>{0},
                    cuda::counting_iterator<size_type>{num_lists},
@@ -518,7 +520,8 @@ std::unique_ptr<column> join_list_of_strings(lists_column_view const& lists_stri
   // scatter string and separator
   auto labels =
     cudf::lists::detail::generate_labels(lists_strings, num_strings, stream, mr.as_temporary());
-  auto d_strings_children = cudf::column_device_view::create(strings_children, stream);
+  auto d_strings_children =
+    cudf::column_device_view::create(strings_children, stream, mr.as_temporary());
   thrust::for_each(cudf::detail::exec_policy_nosync(stream, mr),
                    cuda::counting_iterator<size_type>{0},
                    cuda::counting_iterator<size_type>{num_strings},

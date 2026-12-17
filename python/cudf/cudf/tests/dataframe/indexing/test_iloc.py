@@ -68,11 +68,16 @@ def test_frame_iloc_singleton_vector_broadcast(dtype, columns, raises):
 
 
 @pytest.mark.parametrize("rows", [np.array(0), np.array([[0], [1]])])
-def test_frame_iloc_rejects_non_1d_rows_with_list_columns(rows):
-    actual = cudf.DataFrame(np.zeros((4, 3)))
-    with pytest.raises(ValueError, match="Cross index must be 1 dimensional"):
-        actual.iloc[rows, [1]] = [1.0, 2.0]
-    assert_eq(pd.DataFrame(np.zeros((4, 3))), actual)
+@pytest.mark.parametrize("value", [100, [1.0, 2.0]])
+def test_frame_iloc_rejects_non_1d_rows_with_list_columns(rows, value):
+    expected = pd.DataFrame(np.zeros((4, 3)))
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        with pytest.raises(
+            ValueError, match="Cross index must be 1 dimensional"
+        ):
+            frame.iloc[rows, [1]] = value
+    assert_eq(expected, actual)
 
 
 @pytest.mark.parametrize("dtype", ["int64", "datetime64[ns]"])
@@ -108,6 +113,27 @@ def test_iloc_split_assignment(kind, key):
             expected.columns = labels
     else:
         expected = expected.astype(kind)
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.iloc[key] = np.array([100, 101])
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        (range(2), [0, 1]),
+        ([1, 0], range(2)),
+        (range(2), np.array([1, 0])),
+        (np.array([0, 1]), range(2)),
+        (pd.Series([1, 0]), range(2)),
+        ([True, True], range(2)),
+        ([0, 1], [0, 1]),
+    ],
+)
+@pytest.mark.parametrize("dtype", ["int64", "Int64"])
+def test_iloc_range_with_position_vector(key, dtype):
+    expected = pd.DataFrame(np.arange(4).reshape(2, 2), dtype=dtype)
     actual = cudf.from_pandas(expected)
     for frame in (expected, actual):
         frame.iloc[key] = np.array([100, 101])
@@ -166,6 +192,21 @@ def test_iloc_ranges_vector_dtype(dtype, box, values):
     assert_eq(actual, expected)
 
 
+@pytest.mark.parametrize("kind", ["datetime64", "timedelta64"])
+@pytest.mark.parametrize("fraction", [0, 1])
+def test_iloc_paired_temporal_precision(kind, fraction):
+    expected = pd.DataFrame(np.arange(4).reshape(2, 2).astype(f"{kind}[s]"))
+    actual = cudf.from_pandas(expected)
+    value = pd.Series([10**9 + fraction, 2 * 10**9], dtype=f"{kind}[ns]")
+    for frame in (expected, actual):
+        if fraction:
+            with pytest.raises(TypeError, match="Invalid value"):
+                frame.iloc[range(2), range(2)] = value
+        else:
+            frame.iloc[range(2), range(2)] = value
+    assert_eq(actual, expected)
+
+
 def test_iloc_paired_ranges_reject_matrix():
     expected = pd.DataFrame(np.arange(12).reshape(4, 3))
     actual = cudf.from_pandas(expected)
@@ -174,6 +215,51 @@ def test_iloc_paired_ranges_reject_matrix():
         with pytest.raises(ValueError):
             frame.iloc[range(2), range(2)] = replacement
     assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("shape", [(1, 2), (2, 1), (2, 2), (3, 2)])
+@pytest.mark.parametrize("mixed", [True, False])
+def test_iloc_matrix_shape(shape, mixed):
+    expected = pd.DataFrame(
+        {"a": [1, 2], "b": [3.0, 4.0]} if mixed else np.arange(4).reshape(2, 2)
+    )
+    actual = cudf.from_pandas(expected)
+    value = np.arange(10, 10 + np.prod(shape)).reshape(shape)
+    for frame in (expected, actual):
+        if shape[0] > 2 or (mixed and shape[1] == 1):
+            with pytest.raises((ValueError, TypeError)):
+                frame.iloc[[0, 1], :] = value
+        else:
+            frame.iloc[[0, 1], :] = value
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("width", [1, 2, 3])
+def test_iloc_split_dataframe_columns_by_position(width):
+    expected = pd.DataFrame({"a": [1, 2], "b": [3.0, 4.0]})
+    actual = cudf.from_pandas(expected)
+    value = pd.DataFrame(
+        {"a": [10, 20], "b": [30.5, 40.5], "c": [50, 60]}
+    ).iloc[:, :width]
+    value.columns = ["x"] * width
+    if width < 2:
+        with pytest.raises(IndexError):
+            actual.iloc[:, :] = value
+    else:
+        for frame in (expected, actual):
+            frame.iloc[:, :] = value
+    assert_eq(expected, actual)
+
+
+def test_iloc_preserves_multiindex_columns():
+    columns = pd.MultiIndex([["b", "a", "unused"], [0, 1]], [[0, 1], [0, 1]])
+    expected = pd.DataFrame([[1, 2]], columns=columns)
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.iloc[:, :] = 99
+    assert_eq(actual, expected)
+    assert_eq(actual.columns.levels[0], columns.levels[0])
+    np.testing.assert_array_equal(actual.columns.codes[0], columns.codes[0])
 
 
 def test_iloc_reversed_assignment_preserves_prior_selection():
@@ -256,11 +342,12 @@ def test_iloc_range_assignment_with_mixed_frame(use_pandas, dtype):
     assert_eq(actual, expected)
 
 
-def test_iloc_failed_reverse_assignment_is_atomic():
+@pytest.mark.parametrize("rows", [slice(None, None, -1), slice(0, 1)])
+def test_iloc_failed_assignment_is_atomic(rows):
     expected = pd.DataFrame({"a": [1, 2], "b": [3.0, 4.0], "c": ["x", "y"]})
     actual = cudf.from_pandas(expected)
     with pytest.raises(TypeError):
-        actual.iloc[::-1, :] = 42
+        actual.iloc[rows, :] = 42
     assert_eq(expected, actual)
 
 

@@ -167,6 +167,14 @@ class StringColumn(ColumnBase, Scannable):
                 "M",
                 "m",
             }:
+                # ArrowDtype accepts all-NaT arrays, unlike StringDtype.
+                if (
+                    isinstance(self.dtype, pd.ArrowDtype)
+                    and value.dtype.kind in "Mm"
+                ):
+                    col = as_column(value)
+                    if col.null_count == len(col):
+                        return super()._cast_setitem_value(col)
                 raise TypeError(
                     f"Invalid value '{value}' for dtype '{self.dtype}'"
                 )

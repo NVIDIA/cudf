@@ -608,13 +608,14 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
 
     @staticmethod
     def _block_dtype(frame):
-        columns = frame._columns
-        if columns:
-            dtype = columns[0].dtype
-            if isinstance(dtype, np.dtype) and all(
-                col.dtype == dtype for col in columns
-            ):
-                return dtype
+        dtypes = (
+            iter(frame.dtypes)
+            if isinstance(frame, pd.DataFrame)
+            else (col.dtype for col in frame._columns)
+        )
+        dtype = next(dtypes, None)
+        if isinstance(dtype, np.dtype) and all(t == dtype for t in dtypes):
+            return dtype
         return None
 
     def _uses_single_block(self, rows, cols, value):
@@ -669,7 +670,7 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
                 return (
                     source.kind in "iu" and source.itemsize <= dtype.itemsize
                 )
-        if isinstance(value, cudf.DataFrame):
+        if isinstance(value, (cudf.DataFrame, pd.DataFrame)):
             # Mixed replacements or casts that require validation must
             # be assigned one column at a time.
             source = self._block_dtype(value)
@@ -678,6 +679,41 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
                 and find_common_type((source, dtype)) == dtype
             )
         return True
+
+    def _matrix_columns(self, rows, cols, value, width):
+        shape = (self._row_count(rows), width)
+        nrows, ncols = value.shape
+        if isinstance(value, (pd.DataFrame, cudf.DataFrame)):
+            # Split assignment consumes the first width columns by position,
+            # regardless of the replacement's labels.
+            if nrows != shape[0] or (
+                ncols != width and self._uses_single_block(rows, cols, value)
+            ):
+                _shape_mismatch_error(value.shape, shape)
+            if ncols < width:
+                raise IndexError("single positional indexer is out-of-bounds")
+            if isinstance(value, pd.DataFrame):
+                return (as_column(value.iloc[:, i]) for i in range(width))
+            return value._columns[:width]
+
+        if nrows not in (1, shape[0]) or ncols not in (1, width):
+            _shape_mismatch_error(value.shape, shape)
+        # A split block requires exact width for ndarrays. DatetimeArray
+        # replacements retain their own column broadcasting semantics.
+        if (
+            ncols != width
+            and isinstance(value, cupy.ndarray)
+            and not self._uses_single_block(rows, cols, value)
+        ):
+            _shape_mismatch_error(value.shape, shape)
+        if nrows != shape[0]:
+            if isinstance(value, cupy.ndarray):
+                value = cupy.broadcast_to(value, shape)
+            else:
+                value = value.repeat(shape[0], axis=0)
+        if ncols == 1:
+            return itertools.repeat(value[:, 0], width)
+        return (value[:, i] for i in range(width))
 
     def _replacement_columns(self, rows, cols, value, width, paired):
         if is_scalar(value):
@@ -695,24 +731,20 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
             not flat_sequence
             and not is_column_like(value)
             and not isinstance(
-                value, (cudf.DataFrame, pd.arrays.DatetimeArray)
+                value,
+                (
+                    cudf.DataFrame,
+                    pd.DataFrame,
+                    pd.arrays.DatetimeArray,
+                    pd.arrays.TimedeltaArray,
+                ),
             )
         ):
             value = cupy.asarray(value)
         if getattr(value, "ndim", 1) == 2:
             if paired:
                 _shape_mismatch_error(value.shape, (width,))
-            shape = (self._row_count(rows), width)
-            if isinstance(value, cudf.DataFrame):
-                if value.shape != shape:
-                    _shape_mismatch_error(value.shape, shape)
-                # iloc pairs columns by position, irrespective of their labels.
-                return value._columns
-            if value.shape[0] != shape[0] or value.shape[1] not in (1, width):
-                _shape_mismatch_error(value.shape, shape)
-            if value.shape[1] == 1:
-                return itertools.repeat(value[:, 0], width)
-            return (value[:, i] for i in range(width))
+            return self._matrix_columns(rows, cols, value, width)
 
         if is_scalar(cols):
             return (value,)
@@ -746,6 +778,17 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
             )
         if size not in (1, width):
             _shape_mismatch_error((size,), (self._row_count(rows), width))
+        if (
+            paired
+            and not flat_sequence
+            and value.dtype.kind in "Mm"
+            and value.dtype != self._frame._columns[0].dtype
+        ):
+            # Converting a Timestamp or Timedelta scalar can silently
+            # truncate sub-unit values. Validate the whole vector first.
+            value = Series._from_column(
+                self._frame._columns[0]._cast_setitem_value(value)
+            )
         if isinstance(value, (Series, pd.Series)):
             value = value.iloc
         elif not paired and isinstance(original, cupy.ndarray):
@@ -775,15 +818,28 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
         if not width:
             return
 
-        if isinstance(value, pd.DataFrame):
-            value = cudf.from_pandas(value)
-        # pandas pairs two ranges when indexing a homogeneous block.
+        # A range paired with another position vector bypasses pandas'
+        # usual cross product on a single block.
         paired = (
-            isinstance(rows, range)
-            and isinstance(cols, range)
-            and width > 1
+            width > 1
+            and (isinstance(rows, range) or isinstance(cols, range))
+            and (is_list_like(rows) or is_column_like(rows))
+            and (is_list_like(cols) or is_column_like(cols))
             and self._uses_single_block(rows, cols, value)
         )
+        if paired and not isinstance(rows, range):
+            if isinstance(rows, (Series, Index)):
+                rows = rows.values
+            elif not isinstance(rows, cupy.ndarray):
+                rows = np.asarray(rows)
+            if rows.dtype.kind == "b":
+                if len(rows) != len(self._frame):
+                    raise IndexError("Boolean index has wrong length")
+                rows = rows.nonzero()[0]
+            elif rows.dtype.kind not in "iu":
+                raise IndexError(
+                    "arrays used as indices must be of integer or boolean type"
+                )
         if paired and len(rows) not in (1, width):
             raise IndexError(
                 "shape mismatch: indexing arrays could not be broadcast "

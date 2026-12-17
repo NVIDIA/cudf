@@ -1384,6 +1384,10 @@ Notes
   This can lead to memory or overflow errors for large tables. If this
   happens, consider setting the ``chunksize`` argument to some
   reasonable fraction of the total rows in the dataframe.
+- cuDF formats timezone-aware Arrow timestamps as strings before writing
+  the first chunk. This step uses memory for the entire selected column,
+  including timestamps in the index. To limit peak memory, export smaller
+  row partitions separately.
 
 Examples
 --------

@@ -1928,8 +1928,9 @@ class ParquetWriter:
         NumPy integer keys, even when the keys have no name. An unnamed
         explicit RangeIndex is omitted. Set ``index=False`` to exclude
         index labels regardless of the first table's index type.
-        Later signed integer labels must fit the first table's storage
-        dtype. Explicit ranges use int64 when they establish the schema.
+        If the first table writes a signed integer index, later indexes
+        must also be signed integers and fit its storage dtype. Explicit
+        ranges use int64 when they establish the schema.
     compression : {'snappy', 'ZSTD', 'LZ4', 'GZIP', None}, default 'snappy'
         Name of the compression to use. Use ``None`` for no compression.
     statistics : {'ROWGROUP', 'PAGE', 'COLUMN', 'NONE'}, default 'ROWGROUP'
@@ -1968,6 +1969,15 @@ class ParquetWriter:
     See Also
     --------
     cudf.io.parquet.write_parquet
+
+    Notes
+    -----
+    The first table fixes the schema, including any stored index names.
+    Normalize mixed index types before writing if you need the labels.
+
+    Writes are incremental. If an append fails, exiting the context manager
+    can still finalize a readable file containing only earlier tables.
+    Treat that file as incomplete and rebuild it before use.
     """
 
     def __init__(

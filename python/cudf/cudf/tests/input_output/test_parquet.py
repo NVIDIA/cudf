@@ -774,16 +774,25 @@ def test_parquet_writer_mixed_ranges(inferred_first, name, index):
 
 
 @pytest.mark.parametrize("keys", [[1, 2, 3], [1, 2, 4]])
-def test_parquet_writer_incompatible_index(keys):
+@pytest.mark.parametrize("name", [None, "k"])
+def test_parquet_writer_incompatible_index(keys, name):
     first = cudf.DataFrame({"k": keys, "x": [1, 2, 3]}).set_index("k")
-    first.index.name = None
     second = cudf.DataFrame({"x": [4, 5]}, index=[1.5, 2.5])
+    first.index.name = second.index.name = name
     buffer = BytesIO()
     with pytest.raises(TypeError, match="index dtype"):
         with ParquetWriter(buffer) as writer:
             writer.write_table(first)
             writer.write_table(second)
     assert_eq(first, cudf.read_parquet(buffer), check_index_type=False)
+
+    buffer = BytesIO()
+    with ParquetWriter(buffer, index=False) as writer:
+        writer.write_table(first)
+        writer.write_table(second)
+    assert_eq(
+        cudf.DataFrame({"x": [1, 2, 3, 4, 5]}), cudf.read_parquet(buffer)
+    )
 
 
 @pytest.mark.parametrize("dataset", [True, False])

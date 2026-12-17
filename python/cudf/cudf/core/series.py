@@ -1634,7 +1634,7 @@ class Series(SingleColumnFrame, IndexedFrame):
                     if isinstance(obj.dtype, pd.DatetimeTZDtype)
                 }
                 if len(zoned) == 1 and all(
-                    obj.dtype in zoned
+                    isinstance(obj.dtype, pd.DatetimeTZDtype)
                     or (obj.dtype.kind == "M" and obj._is_all_null)
                     for obj in objs
                 ):

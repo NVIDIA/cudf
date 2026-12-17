@@ -2999,3 +2999,11 @@ def test_concat_zoned_and_all_null_naive(reverse, compatible):
         result = cudf.concat([cudf.from_pandas(part) for part in parts])
     expected = pd.concat(parts).astype(target_dtype)
     assert_eq(result, expected)
+
+
+def test_concat_zoned_and_all_null_categorical():
+    zoned = pd.Series([pd.Timestamp("2024-05-13", tz="UTC")])
+    missing = pd.Series([None], dtype="category")
+    actual = cudf.concat([cudf.from_pandas(zoned), cudf.from_pandas(missing)])
+    expected = pd.concat([zoned, missing]).astype(zoned.dtype)
+    assert_eq(actual, expected)

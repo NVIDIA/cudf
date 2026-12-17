@@ -101,3 +101,23 @@ def test_refused_melt_keeps_input_on_gpu(monkeypatch, method):
         else:
             xpd.melt(frame)
     assert frame._fsproxy_wrapped is wrapped
+
+
+def test_concat_deque_empty_series_preserves_input_flags(monkeypatch):
+    def inputs(module):
+        nonempty = module.Series([1])
+        nonempty.attrs["source"] = "first"
+        empty = module.Series([], dtype="int64").set_flags(
+            allows_duplicate_labels=False
+        )
+        return deque([nonempty, empty])
+
+    expected = pd.concat(inputs(pd))
+    series = inputs(xpd)
+    with monkeypatch.context() as strict:
+        strict.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        result = xpd.concat(series)
+    assert series[0].flags.allows_duplicate_labels
+    assert series[0].attrs == {"source": "first"}
+    assert result.attrs == expected.attrs
+    tm.assert_series_equal(result._fsproxy_slow, expected)

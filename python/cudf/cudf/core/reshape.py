@@ -597,7 +597,11 @@ def _concat_impl(
     elif typ is cudf.Series:
         new_objs = [obj for obj in objs if len(obj)]
         if len(new_objs) == 1 and not ignore_index:
-            result = new_objs[0]
+            # Finalization sets attrs and flags on the result only.
+            obj = new_objs[0]
+            result = cudf.Series._from_data(
+                obj._data.copy(deep=False), index=obj.index.copy(deep=False)
+            )
             # Promote dtype for empty series with explicit dtypes,
             # e.g. int64 + empty float64 should yield float64.
             all_promote_dtypes = {obj.dtype for obj in objs if len(obj) == 0}

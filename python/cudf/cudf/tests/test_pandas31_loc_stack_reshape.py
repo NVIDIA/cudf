@@ -83,3 +83,14 @@ def test_legacy_stack_resolves_repeated_names_on_remaining_levels(
         with pytest.warns(FutureWarning):
             actual = gdf.stack(levels, future_stack=False, dropna=True)
         assert_eq(expected, actual)
+
+
+def test_legacy_stack_duplicate_positions_unsorted():
+    columns = pd.MultiIndex.from_tuples([("a", "x", "z"), ("a", "x", "y")])
+    pdf = pd.DataFrame([[1, 2]], columns=columns)
+    gdf = cudf.from_pandas(pdf)
+    with pytest.warns(pd.errors.Pandas4Warning):
+        expected = pdf.stack([0, 0], future_stack=False, dropna=True)
+    with pytest.warns(FutureWarning):
+        actual = gdf.stack([0, 0], future_stack=False, dropna=True)
+    assert_eq(expected, actual)

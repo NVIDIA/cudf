@@ -30,8 +30,12 @@ def test_as_list_single_input(engine: pl.GPUEngine) -> None:
 
 
 @pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
-def test_as_list_coerces_inputs(engine: pl.GPUEngine) -> None:
-    lf = pl.LazyFrame({"a": [1, 2, 3], "b": [1.5, 2.5, 3.5]})
+@pytest.mark.parametrize(
+    "values",
+    [[1, 2, 3], [1, None, 3], [None, None, None]],
+)
+def test_as_list_coerces_inputs(engine: pl.GPUEngine, values: list[int | None]) -> None:
+    lf = pl.LazyFrame({"a": pl.Series(values, dtype=pl.Int64), "b": [1.5, 2.5, 3.5]})
     assert_gpu_result_equal(lf.select(pl.list("a", "b")), engine=engine)
 
 

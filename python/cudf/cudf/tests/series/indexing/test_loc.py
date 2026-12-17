@@ -546,16 +546,57 @@ def test_loc_day_spelling(key):
 
 
 @pytest.mark.parametrize("series", [False, True])
-@pytest.mark.parametrize("stride", [1, 2])
-def test_loc_datetime_frequency_from_labels(series, stride):
+@pytest.mark.parametrize("step", [None, 2, -2])
+def test_loc_empty_datetime_slice(series, step):
     source = pd.Series(
         range(6), index=pd.date_range("2024", periods=6, freq="h")
     )
     if not series:
         source = source.to_frame()
+    key = slice("2030", "2031", step)
+    actual = cudf.from_pandas(source).loc[key]
+    assert_eq(actual, source.loc[key])
+    assert actual.index.freq == source.loc[key].index.freq
+
+
+@pytest.mark.parametrize("series", [False, True])
+@pytest.mark.parametrize(
+    "day,hour", [("2024-03-10", "02"), ("2024-11-03", "01")]
+)
+def test_loc_invalid_local_hour(series, day, hour):
+    source = pd.Series(
+        range(8),
+        index=pd.date_range(day, periods=8, freq="30min", tz="US/Eastern"),
+    )
+    if not series:
+        source = source.to_frame()
     actual = cudf.from_pandas(source)
-    labels = source.index[::stride]
-    for key in (labels, list(labels), []):
+    for obj in (source, actual):
+        with pytest.raises(KeyError):
+            obj.loc[f"{day} {hour}"]
+    assert_eq(actual.loc[day], source.loc[day])
+    assert actual.loc[day].index.freq == source.loc[day].index.freq
+
+
+@pytest.mark.parametrize("series", [False, True])
+@pytest.mark.parametrize("stride", [1, 2])
+@pytest.mark.parametrize("freq", [None, "h"])
+def test_loc_datetime_frequency_from_labels(series, stride, freq):
+    index = pd.date_range("2024", periods=6, freq="h")
+    source = pd.Series(range(6), index=pd.DatetimeIndex(index, freq=freq))
+    if not series:
+        source = source.to_frame()
+    actual = cudf.from_pandas(source)
+    labels = index[::stride]
+    for key in (
+        labels,
+        labels[:0],
+        labels[:1],
+        labels.to_numpy(),
+        pd.DatetimeIndex(labels, freq=None),
+        list(labels),
+        [],
+    ):
         assert actual.loc[key].index.freq == source.loc[key].index.freq
     assert actual.index.freq == source.index.freq
 

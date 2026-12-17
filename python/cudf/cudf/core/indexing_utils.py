@@ -12,7 +12,6 @@ import pandas as pd
 import pylibcudf as plc
 
 import cudf
-from cudf.api.extensions import no_default
 from cudf.api.types import (
     _is_scalar_or_zero_d_array,
     is_integer,
@@ -46,16 +45,12 @@ class MapIndexer:
     """An indexer for a gather map."""
 
     key: GatherMap
-    label_freq: Any = no_default
+    clear_freq: bool = False
 
     def gather(self, frame):
         result = frame._gather(self.key, keep_index=True)
-        if self.label_freq is not no_default and isinstance(
-            result.index, cudf.DatetimeIndex
-        ):
-            # A label list carries its own frequency, independent of
-            # whether the corresponding source positions are regular.
-            result.index._freq = self.label_freq
+        if self.clear_freq and isinstance(result.index, cudf.DatetimeIndex):
+            result.index._freq = None
         return result
 
 
@@ -648,10 +643,10 @@ def find_label_range_or_mask(
         If the index is unsorted and not a DatetimeIndex
     """
     parsed_key = index.find_label_range(key)
-    if len(range(len(index))[parsed_key]) == 0:
-        return EmptyIndexer()
-    else:
+    # Empty datetime slices still apply the stride to the frequency.
+    if isinstance(index, cudf.DatetimeIndex) or range(len(index))[parsed_key]:
         return SliceIndexer(parsed_key)
+    return EmptyIndexer()
 
 
 def parse_single_row_loc_key(
@@ -700,12 +695,17 @@ def parse_single_row_loc_key(
     else:
         resolution = None
     if isinstance(index, cudf.DatetimeIndex) and resolution in ("D", "h"):
+        # Reject ambiguous or nonexistent wall times before stripping
+        # the timezone for local day/hour comparisons.
+        try:
+            start = pd.Timestamp(key, tz=index.tz).tz_localize(None)
+        except ValueError as err:
+            raise KeyError(key) from err
         unit = index.unit
         local = index.tz_localize(None) if index.tz is not None else index
         span = pd.Timedelta(1, resolution)
         ticks = span.value // unit_to_nanoseconds_conversion[unit]
         if (local._column.astype(np.dtype(np.int64)) % ticks != 0).any():
-            start = pd.Timestamp(key)
             stop = start + span - pd.Timedelta(1, unit)
             # The repeated hour at a DST transition can move local times
             # backwards even though the local dates are still ordered.
@@ -733,10 +733,11 @@ def parse_single_row_loc_key(
     if isinstance(key, slice):
         return find_label_range_or_mask(key, index)
     else:
-        label_freq = (
-            key.freq
-            if isinstance(key, (pd.DatetimeIndex, cudf.DatetimeIndex))
-            else None
+        # pandas takes the frequency from the gathered positions, except
+        # for label lists and datetime indexes without a frequency.
+        clear_freq = isinstance(key, list) or (
+            isinstance(key, (pd.DatetimeIndex, cudf.DatetimeIndex))
+            and key.freq is None
         )
         is_scalar = _is_scalar_or_zero_d_array(key)
         if is_scalar and isinstance(key, np.ndarray):
@@ -772,7 +773,7 @@ def parse_single_row_loc_key(
             if isinstance(index, cudf.DatetimeIndex):
                 return MapIndexer(
                     GatherMap(np.empty(0, dtype=np.int32), n, nullify=False),
-                    label_freq,
+                    clear_freq=clear_freq,
                 )
             return EmptyIndexer()
         else:
@@ -800,12 +801,7 @@ def parse_single_row_loc_key(
             gather_map = ordered_find(key, haystack)
             if is_scalar and len(gather_map.column) == 1:
                 return ScalarIndexer(gather_map)
-            else:
-                # Each label has at least one match. Repeated source labels
-                # can expand the gather beyond the key's frequency.
-                if len(gather_map.column) != len(key):
-                    label_freq = None
-                return MapIndexer(gather_map, label_freq)
+            return MapIndexer(gather_map, clear_freq=clear_freq)
 
 
 def parse_row_loc_indexer(key: Any, index: Index) -> IndexingSpec:

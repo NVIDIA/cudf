@@ -36,16 +36,21 @@ pd = xpd._fsproxy_slow
     ],
 )
 def test_frequency_bearing_series_reduction(monkeypatch, method):
-    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     labels = pd.date_range("2024-01-01", periods=4)
     values = pd.Series(range(4), index=labels)
+    empty = values.iloc[:0]
+    # Unbound calls also accept real pandas receivers.
+    assert xpd.Series.apply(values, method) == values.apply(method)
+    result = xpd.Series.apply(empty, method)
+    pd.testing.assert_series_equal(result._fsproxy_slow, empty.apply(method))
+
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     series = xpd.Series._fsproxy_wrap(values, None)
     result = getattr(series, method)()
     assert_eq(result, getattr(values, method)())
     assert series.apply(method) == result
     assert series._fsproxy_state is _State.SLOW
     assert series._fsproxy_wrapped.index.freq == labels.freq
-    empty = values.iloc[:0]
     result = xpd.Series._fsproxy_wrap(empty, None).apply(method)
     pd.testing.assert_series_equal(result._fsproxy_slow, empty.apply(method))
 

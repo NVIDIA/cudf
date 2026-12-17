@@ -437,6 +437,7 @@ def _Series_apply(self, func, *args, **kwargs):
     if (
         isinstance(func, str)
         and func in _SERIES_REDUCTIONS
+        and is_proxy_object(self)
         and not args
         and not kwargs
     ):

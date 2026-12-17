@@ -3977,9 +3977,18 @@ class DatetimeIndex(Index):
             or self.tz != other.tz
         ):
             return None
-        if not len(self) or not len(other) or size < len(self) + len(other):
+        overlap = size < len(self) + len(other)
+        if (
+            not len(self)
+            or not len(other)
+            or (overlap and type(self.freq) is not pd.DateOffset)
+        ):
             return self.freq
         left, right = sorted((self, other), key=lambda axis: axis[0])
+        if overlap:
+            # Relative month offsets can converge at February's end even
+            # when the first labels fall on different days in January.
+            return self.freq if right[0] in left else None
         if pd.date_range(left[-1], periods=2, freq=left.freq)[-1] == right[0]:
             return self.freq
         return None

@@ -85,3 +85,14 @@ def test_datetime_union_frequency(start, reverse, sort):
     actual = cudf.from_pandas(left).union(cudf.from_pandas(right), sort=sort)
     assert_eq(actual, expected)
     assert actual.freq == expected.freq
+
+
+@pytest.mark.parametrize("start", ["2024-01-30", "2024-02-29"])
+def test_datetime_union_relative_months(start):
+    freq = pd.DateOffset(months=1)
+    left = pd.date_range("2024-01-29", periods=3, freq=freq)
+    right = pd.date_range(start, periods=3, freq=freq)
+    expected = left.union(right)
+    actual = cudf.from_pandas(left).union(cudf.from_pandas(right))
+    assert_eq(actual, expected)
+    assert actual.freq == expected.freq

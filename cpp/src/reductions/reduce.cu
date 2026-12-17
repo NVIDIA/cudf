@@ -14,12 +14,12 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/evaluation_status.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/layout.hpp>
 #include <cudf/detail/utilities/strings.hpp>
-#include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/errc.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/reduction.hpp>
@@ -28,8 +28,6 @@
 #include <cudf/utilities/pinned_memory.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
-
-#include <rmm/device_buffer.hpp>
 
 #include <cuda/buffer>
 #include <cuda/std/cstddef>
@@ -460,7 +458,7 @@ struct scope_t {
 
   struct output_t {
     data_type type;
-    rmm::device_buffer data;
+    cuda::device_buffer<std::byte> data;
     cuda::device_buffer<bitmask_type> null_mask;
 
     bool nullable() const { return null_mask.size() != 0; }
@@ -490,10 +488,11 @@ struct scope_t {
   {
     auto const is_string = type.id() == type_id::STRING;
     return {
-      .type = type,
-      .data = rmm::device_buffer{is_string ? sizeof(string_view) : size_of(type),
-                                 stream,
-                                 is_string ? mr.get_temporary_mr() : mr.get_output_mr()},
+      .type      = type,
+      .data      = cuda::device_buffer<std::byte>(stream,
+                                             is_string ? mr.get_temporary_mr() : mr.get_output_mr(),
+                                             is_string ? sizeof(string_view) : size_of(type),
+                                             cuda::no_init),
       .null_mask = create_null_mask(1,
                                     nullable ? mask_state::UNINITIALIZED : mask_state::UNALLOCATED,
                                     stream,
@@ -575,17 +574,17 @@ struct scope_t {
                                                  string_view value,
                                                  size_type nulls,
                                                  cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr)
+                                                 memory_resources mr)
   {
     auto bytes   = nulls == 0 ? value.size_bytes() : size_type{0};
-    auto offsets = detail::make_device_uvector(std::vector<size_type>{0, bytes}, stream, mr);
+    auto offsets = detail::make_device_buffer(std::vector<size_type>{0, bytes}, stream, mr);
     auto offsets_column =
       std::make_unique<column>(data_type{type_id::INT32},
                                2,
-                               offsets.release(),
+                               std::move(offsets),
                                create_null_mask(0, mask_state::UNALLOCATED, stream, mr),
                                0);
-    rmm::device_buffer chars(bytes, stream, mr);
+    cuda::device_buffer<char> chars(stream, mr.get_output_mr(), bytes, cuda::no_init);
     if (bytes != 0) {
       CUDF_CUDA_TRY(detail::memcpy_async(chars.data(), value.data(), bytes, stream));
     }
@@ -610,8 +609,8 @@ struct scope_t {
       if (outputs[col].type.id() == type_id::STRING) {
         detail::cuda_memcpy_async<string_view>(
           host_span<string_view>{host_strings.data() + col, 1, true},
-          device_span<string_view const>{static_cast<string_view const*>(outputs[col].data.data()),
-                                         1},
+          device_span<string_view const>{
+            reinterpret_cast<string_view const*>(outputs[col].data.data()), 1},
           stream);
       }
     }
@@ -627,8 +626,7 @@ struct scope_t {
       auto& output   = outputs[col];
       auto num_nulls = (output.nullable() && host_masks.data()[col] == 0) ? 1 : 0;
       if (output.type.id() == type_id::STRING) {
-        columns.push_back(
-          finalize_string(output, host_strings.data()[col], num_nulls, stream, mr.get_output_mr()));
+        columns.push_back(finalize_string(output, host_strings.data()[col], num_nulls, stream, mr));
       } else {
         columns.push_back(std::make_unique<column>(
           output.type, 1, std::move(output.data), std::move(output.null_mask), num_nulls));

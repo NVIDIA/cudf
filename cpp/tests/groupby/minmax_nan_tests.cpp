@@ -471,7 +471,8 @@ TYPED_TEST(GroupbyMinMaxNaNTest, TotallyOrderedWithFusedAndBatchedAggregations)
   using vals_col     = cudf::test::fixed_width_column_wrapper<T>;
 
   // A SUM, MAX, and MIN on one column are normally fused into one pass, and MINs on columns of
-  // the same type are batched. Neither may mix TOTALLY_ORDERED and UNORDERED MIN.
+  // the same type are batched. Neither may mix TOTALLY_ORDERED and UNORDERED MIN. The two
+  // TOTALLY_ORDERED MINs are adjacent so that they are batched together.
   auto const keys = cudf::test::fixed_width_column_wrapper<int32_t>{0, 0, 0, 1, 1, 1};
   auto const a    = vals_col{T{2}, NaN, T{1}, T{4}, T{3}, T{5}};
   auto const b    = vals_col{T{6}, T{5}, NaN, NaN, NaN, T{7}};
@@ -483,18 +484,18 @@ TYPED_TEST(GroupbyMinMaxNaNTest, TotallyOrderedWithFusedAndBatchedAggregations)
   requests[0].aggregations.push_back(cudf::make_max_aggregation<cudf::groupby_aggregation>());
   requests[0].aggregations.push_back(
     cudf::make_min_aggregation<cudf::groupby_aggregation>(ordered));
-  requests[1].values = b;
-  requests[1].aggregations.push_back(cudf::make_min_aggregation<cudf::groupby_aggregation>());
-  requests[2].values = c;
-  requests[2].aggregations.push_back(
+  requests[1].values = c;
+  requests[1].aggregations.push_back(
     cudf::make_min_aggregation<cudf::groupby_aggregation>(ordered));
+  requests[2].values = b;
+  requests[2].aggregations.push_back(cudf::make_min_aggregation<cudf::groupby_aggregation>());
   auto const results = aggregate_by_sorted_keys(keys, requests);
 
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(vals_col{NaN, T{12}}, results[0]->view());
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(vals_col{NaN, T{5}}, results[1]->view());
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(vals_col{T{1}, T{3}}, results[2]->view());
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(vals_col{NaN, NaN}, results[3]->view());
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(vals_col{T{8}, T{0}}, results[4]->view());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(vals_col{T{8}, T{0}}, results[3]->view());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(vals_col{NaN, NaN}, results[4]->view());
 }
 
 TYPED_TEST(GroupbyMinMaxNaNTest, TotallyOrderedDictionary)

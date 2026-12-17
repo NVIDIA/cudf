@@ -63,13 +63,16 @@ constexpr cudf::size_type fused_params_per_thread = sizeof(hash_value_type) == 4
 // Minimum blocks per SM for minhash_fused_kernel (limits the registers per thread)
 template <typename hash_value_type>
 constexpr int fused_min_blocks = sizeof(hash_value_type) == 4 ? 3 : 1;
-// Number of a/b parameter values processed by each thread in minhash_ngrams_fused_kernel
-template <typename hash_value_type>
-constexpr cudf::size_type ngrams_params_per_thread = 8;
+// Number of a/b parameter values processed by each thread in minhash_ngrams_fused_kernel.
+// The smaller value is used when it requires less work for the given number of parameters
+// (see ngrams_use_small_params).
+constexpr cudf::size_type ngrams_params_per_thread       = 8;
+constexpr cudf::size_type ngrams_small_params_per_thread = 4;
 // Minimum blocks per SM for minhash_ngrams_fused_kernel (limits the registers per thread)
 template <typename hash_value_type>
-constexpr int ngrams_min_blocks = sizeof(hash_value_type) == 4 ? 3 : 1;
-// The above values were determined using the nvbench benchmark on an RTX A6000
+constexpr int ngrams_min_blocks = sizeof(hash_value_type) == 4 ? 4 : 1;
+// The above values were determined using the nvbench benchmark on an RTX A6000 and a GH200.
+// Where the two differed, the GH200 value was chosen.
 // Maximum number of extra bytes staged in shared memory beyond each seed tile
 // to accommodate the substrings that start near the end of the tile
 constexpr cudf::size_type max_halo_bytes = 4096;
@@ -250,6 +253,47 @@ constexpr std::size_t fused_shmem_size(cudf::size_type max_groups, cudf::size_ty
   auto const hash_count = seed_tile_bytes + max_groups * ppt;
   return static_cast<std::size_t>(hash_count) * sizeof(hash_value_type) + stage_bytes;
 }
+
+/**
+ * @brief Returns the number of permutes each thread computes per tile in fused_minhash_section
+ *
+ * Each thread computes all `ppt` slots of its parameter group (a partial last group
+ * repeats the last parameter) for each of the hash values assigned to its hash lane.
+ *
+ * @param param_count Number of a/b parameters
+ * @param ppt Number of parameters per thread
+ */
+constexpr int64_t permutes_per_thread(cudf::size_type param_count, cudf::size_type ppt)
+{
+  auto const chunk_size =
+    cuda::std::min(param_count, static_cast<cudf::size_type>(block_size) * ppt);
+  int64_t work = 0;
+  for (cudf::size_type chunk = 0; chunk < param_count; chunk += chunk_size) {
+    auto const chunk_count = cuda::std::min(param_count - chunk, chunk_size);
+    auto const groups      = cudf::detail::div_rounding_up_safe(chunk_count, ppt);
+    auto const lanes       = static_cast<cudf::size_type>(block_size) / groups;
+    work += static_cast<int64_t>(ppt) * cudf::detail::div_rounding_up_safe(seed_tile_bytes, lanes);
+  }
+  return work;
+}
+
+/**
+ * @brief Returns true if minhash_ngrams_fused_kernel should use
+ * ngrams_small_params_per_thread for the given number of parameters
+ *
+ * Fewer parameters per thread wastes fewer slots in a partial last group but
+ * leaves fewer hash lanes per block, so the choice minimizes the work per thread.
+ * Ties use the smaller value since it also uses fewer registers.
+ * Only a single chunk of parameters is considered for the smaller value since
+ * each extra chunk also recomputes the hash values.
+ */
+constexpr bool ngrams_use_small_params(cudf::size_type param_count)
+{
+  return param_count <= static_cast<cudf::size_type>(block_size) * ngrams_small_params_per_thread &&
+         permutes_per_thread(param_count, ngrams_small_params_per_thread) <=
+           permutes_per_thread(param_count, ngrams_params_per_thread);
+}
+static_assert(ngrams_use_small_params(26) && !ngrams_use_small_params(260));
 
 /**
  * @brief Computes the minhash values for one section of a row
@@ -597,7 +641,7 @@ CUDF_KERNEL void __launch_bounds__(block_size, fused_min_blocks<hash_value_type>
  * @param parameter_b 2nd set of parameters for the calculation result
  * @param d_results Final results vector of calculated values
  */
-template <typename HashFunction, typename hash_value_type>
+template <typename HashFunction, typename hash_value_type, cudf::size_type ppt>
 CUDF_KERNEL void __launch_bounds__(block_size, ngrams_min_blocks<hash_value_type>)
   minhash_ngrams_fused_kernel(cudf::lists_column_device_view const d_input,
                               block_mapping const mapping,
@@ -607,8 +651,6 @@ CUDF_KERNEL void __launch_bounds__(block_size, ngrams_min_blocks<hash_value_type
                               cudf::device_span<hash_value_type const> parameter_b,
                               hash_value_type* d_results)
 {
-  constexpr auto ppt = ngrams_params_per_thread<hash_value_type>;
-
   auto const lane_idx = static_cast<cudf::size_type>(threadIdx.x);
 
   // locate the row and section for this block
@@ -903,19 +945,27 @@ std::unique_ptr<cudf::column> minhash_ngrams_fn(
   constexpr auto ngrams_stage_shmem =
     ngrams_stage_offsets * static_cast<cudf::size_type>(sizeof(int32_t)) +
     static_cast<cudf::size_type>(sizeof(uint4)) + ngrams_stage_bytes;
-  constexpr auto ppt    = ngrams_params_per_thread<hash_value_type>;
-  auto const shmem_size = fused_shmem_size<hash_value_type, ppt>(
-    max_param_groups<hash_value_type, ppt>(param_count), ngrams_stage_shmem);
-  static_assert(fused_shmem_size<hash_value_type, ppt>(block_size, ngrams_stage_shmem) <= 48 * 1024,
-                "minhash_ngrams_fused_kernel shared memory exceeds the default 48KB limit");
-  minhash_ngrams_fused_kernel<HashFunction, hash_value_type>
-    <<<num_blocks, block_size, shmem_size, stream.get()>>>(cudf::lists_column_device_view(*d_input),
-                                                           blocks.mapping(),
-                                                           seed,
-                                                           ngrams,
-                                                           parameter_a,
-                                                           parameter_b,
-                                                           d_results);
+  auto launch = [&]<cudf::size_type ppt>() {
+    static_assert(
+      fused_shmem_size<hash_value_type, ppt>(block_size, ngrams_stage_shmem) <= 48 * 1024,
+      "minhash_ngrams_fused_kernel shared memory exceeds the default 48KB limit");
+    auto const shmem_size = fused_shmem_size<hash_value_type, ppt>(
+      max_param_groups<hash_value_type, ppt>(param_count), ngrams_stage_shmem);
+    minhash_ngrams_fused_kernel<HashFunction, hash_value_type, ppt>
+      <<<num_blocks, block_size, shmem_size, stream.get()>>>(
+        cudf::lists_column_device_view(*d_input),
+        blocks.mapping(),
+        seed,
+        ngrams,
+        parameter_a,
+        parameter_b,
+        d_results);
+  };
+  if (ngrams_use_small_params(param_count)) {
+    launch.template operator()<ngrams_small_params_per_thread>();
+  } else {
+    launch.template operator()<ngrams_params_per_thread>();
+  }
   CUDF_CUDA_TRY(cudaGetLastError());
 
   return results;

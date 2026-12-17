@@ -122,6 +122,15 @@ def test_roundtrip_from_dask_cudf(tmpdir, write_meta):
     dd.assert_eq(gddf, gddf2)
 
 
+def test_read_parquet_integer_index_column(tmp_path):
+    df = pd.DataFrame({"key": np.arange(4, dtype="int32"), "x": range(4)})
+    df.to_parquet(tmp_path / "data.parquet", index=False)
+    result = dask_cudf.read_parquet(str(tmp_path), index="key").compute()
+    pd.testing.assert_index_equal(
+        result.index.to_pandas(), pd.Index(df["key"]), exact=True
+    )
+
+
 def test_roundtrip_none_rangeindex(tmpdir):
     fn = str(tmpdir.join("test.parquet"))
     gdf = cudf.DataFrame(

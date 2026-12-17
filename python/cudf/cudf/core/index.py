@@ -3848,42 +3848,64 @@ class DatetimeIndex(Index):
     def asi8(self) -> cupy.ndarray:
         return self._column.astype(np.dtype(np.int64)).values
 
-    @property
-    def inferred_freq(self):
-        if self._freq is not None:
-            return self._freq
-
-        plc_col = self._column.plc_column
-        shifted = plc.copying.shift(
-            plc_col, 1, plc.Scalar.from_py(None, dtype=plc_col.type())
-        )
-        diff = plc.binaryop.binary_operation(
-            plc_col,
-            shifted,
-            plc.binaryop.BinaryOperator.SUB,
-            self.timestamp_to_timedelta[plc_col.type()],
-        )
-        offset = plc.Column(
-            diff.type(),
-            diff.size() - 1,
-            diff.data(),
-            diff.null_mask(),
-            diff.null_count(),
-            1,
-            diff.children(),
-        )
-
+    def _frequency_deltas(self, column):
+        n = len(column)
+        if n < 2:
+            return []
+        with column.access(mode="read", scope="internal"):
+            # The two adjacent views avoid allocating a shifted column.
+            before, after = plc.copying.slice(
+                column.plc_column, [0, n - 1, 1, n]
+            )
+            diff = plc.binaryop.binary_operation(
+                after,
+                before,
+                plc.binaryop.BinaryOperator.SUB,
+                self.timestamp_to_timedelta[before.type()],
+            )
         uniques = plc.stream_compaction.stable_distinct(
-            plc.Table([offset]),
+            plc.Table([diff]),
             [0],
             plc.stream_compaction.DuplicateKeepOption.KEEP_FIRST,
             plc.types.NullEquality.EQUAL,
             plc.types.NanEquality.ALL_EQUAL,
         ).columns()[0]
-        if uniques.size() <= 4:
-            # inspect a small host copy for special cases
-            uniques_host = uniques.to_arrow().to_pylist()
-        if uniques.size() == 1:
+        # Only monthly frequencies require up to four distinct lengths.
+        return uniques.to_arrow().to_pylist() if uniques.size() <= 4 else []
+
+    @property
+    def inferred_freq(self):
+        if self._freq is not None:
+            return self._freq
+
+        uniques_host = self._frequency_deltas(self._column)
+        if not uniques_host or None in uniques_host:
+            return None
+        week = pd.Timedelta(weeks=1)
+        if (
+            self.tz is not None
+            and len(self) >= 3
+            and (len(uniques_host) > 1 or not uniques_host[0] % week)
+        ):
+            # Weekly labels keep their local wall time through DST. A
+            # constant UTC interval alone cannot establish the weekday.
+            local = self._frequency_deltas(self._column._local_time)
+            if len(local) == 1 and local[0] and not local[0] % week:
+                uniques_host = local
+            elif len(uniques_host) == 1:
+                # pandas checks the smallest local delta for a calendar
+                # rule before considering elapsed hours.
+                if (
+                    not local
+                    or None in local
+                    or not min(local) % pd.Timedelta(days=1)
+                ):
+                    return None
+                return pd.offsets.Hour(
+                    uniques_host[0] // pd.Timedelta(hours=1)
+                )
+
+        if len(uniques_host) == 1:
             # base case of a fixed frequency
             # Arrow to_pylist() returns datetime.timedelta; wrap in pd.Timedelta
             # so .components and comparisons work correctly.
@@ -3896,7 +3918,6 @@ class DatetimeIndex(Index):
                 raise NotImplementedError("Can't infer anchored year start")
             # Infer the weekday from the shifted values, since scalar
             # arithmetic can move a weekly series to a different day.
-            week = pd.Timedelta(weeks=1)
             if freq and freq % week == pd.Timedelta(0):
                 if len(self) < 3:
                     return None
@@ -3921,7 +3942,7 @@ class DatetimeIndex(Index):
 
         # maximum unique count supported is months with 4 unique lengths
         # bail above that for now
-        elif 1 < uniques.size() <= 4:
+        else:
             # length between 1 and 4, small host copy
             if all(x in self.YEARLY_PERIODS for x in uniques_host):
                 # Could be year end or could be an anchored year end
@@ -3934,8 +3955,6 @@ class DatetimeIndex(Index):
                     return pd.tseries.frequencies.to_offset("ME")
             else:
                 raise NotImplementedError
-        else:
-            return None
         return None
 
     def _get_slice_frequency(self, slc=None):

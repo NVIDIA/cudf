@@ -482,3 +482,29 @@ def test_date_range_invalid_naive_endpoint(start, reason, bounds):
     for make_range in (pd.date_range, cudf.date_range):
         with pytest.raises(ValueError, match=reason):
             make_range(**kwargs)
+
+
+@pytest.mark.parametrize("freq", ["W", "2W"])
+def test_shifted_weekly_frequency_across_dst(freq):
+    kwargs = {
+        "start": "2024-03-24",
+        "periods": 3,
+        "freq": freq,
+        "tz": "Europe/London",
+    }
+    expected = pd.date_range(**kwargs) + pd.Timedelta(0)
+    actual = cudf.date_range(**kwargs) + pd.Timedelta(0)
+    assert actual.freq == expected.freq
+    assert (
+        actual.inferred_freq == pd.DatetimeIndex(expected, freq="infer").freq
+    )
+
+
+@pytest.mark.parametrize("start", ["2024-03-24 23:30", "2024-10-20 00:30"])
+@pytest.mark.parametrize("freq", ["168h", "336h"])
+def test_elapsed_weeks_crossing_dst(start, freq):
+    dates = pd.date_range(start, periods=3, freq=freq, tz="Europe/London")
+    # Discard the source rule so inference only sees the timestamp values.
+    values = pd.DatetimeIndex(dates.tolist())
+    actual = cudf.from_pandas(values)
+    assert actual.inferred_freq == pd.DatetimeIndex(values, freq="infer").freq

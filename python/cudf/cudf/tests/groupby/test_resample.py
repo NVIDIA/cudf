@@ -345,3 +345,41 @@ def test_resample_zoned_days_across_dst(closed, hour, method, tz):
         expected.reset_index(drop=True),
         check_dtype=False,
     )
+
+
+@pytest.mark.parametrize("frame", [False, True])
+@pytest.mark.parametrize("method", ["sum", "prod", "nunique", "mixed"])
+def test_resample_zoned_day_empty_bin_identities(frame, method):
+    index = pd.DatetimeIndex(["2024-11-02 12:00"], tz="US/Eastern")
+    source = pd.Series([1.0], index=index, name="v")
+    if frame:
+        source = source.to_frame()
+
+    def reduce(obj):
+        grouped = obj.resample("D", closed="right", label="right")
+        if method == "mixed":
+            return grouped.agg(["sum", "prod", "nunique", "count", "mean"])
+        if method == "nunique":
+            return grouped.nunique()
+        return grouped.agg(method)
+
+    expected = reduce(source)
+    actual = reduce(cudf.from_pandas(source))
+    assert actual.index.to_arrow().equals(pa.Array.from_pandas(expected.index))
+    assert_eq(actual.reset_index(drop=True), expected.reset_index(drop=True))
+
+
+@pytest.mark.parametrize("method", ["sum", "prod"])
+@pytest.mark.parametrize("min_count", [1, 2])
+def test_resample_zoned_day_empty_bin_min_count(method, min_count):
+    index = pd.DatetimeIndex(["2024-11-02 12:00"], tz="US/Eastern")
+    source = pd.Series([1.0], index=index)
+
+    def reduce(obj):
+        return obj.resample("D", closed="right", label="right").agg(
+            method, min_count=min_count
+        )
+
+    expected = reduce(source)
+    actual = reduce(cudf.from_pandas(source))
+    assert_eq(actual.reset_index(drop=True), expected.reset_index(drop=True))

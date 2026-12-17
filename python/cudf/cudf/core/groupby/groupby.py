@@ -1298,6 +1298,11 @@ class GroupBy(Serializable, Reducible, Scannable):
             )
             and len(self.grouping.bin_labels) > len(result_index)
         )
+        bin_kinds = (
+            {}
+            if has_empty_bins and isinstance(self, resample._Resampler)
+            else None
+        )
         data = {}
         for col_name, aggs, cols, orig_dtype in zip(
             column_names,
@@ -1423,6 +1428,8 @@ class GroupBy(Serializable, Reducible, Scannable):
                 if cast_dtype is not None:
                     result_col = result_col.astype(cast_dtype)
                 data[key] = result_col
+                if bin_kinds is not None:
+                    bin_kinds[key] = agg_kind
         # Preserve the column axis label-dtype/level_names from the source
         # DataFrame so that aggregations such as ``nunique`` keep the column
         # axis name (matching pandas behavior).
@@ -1557,6 +1564,8 @@ class GroupBy(Serializable, Reducible, Scannable):
             # the output, regardless of ``as_index``.
             return self._mimic_pandas_order(result)
 
+        if isinstance(self, resample._Resampler):
+            return self._complete_bins(result, bin_kinds)
         return result
 
     def _reduce_numeric_only(self, op: str):

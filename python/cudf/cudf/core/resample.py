@@ -44,28 +44,45 @@ class _Resampler(GroupBy):
         return result
 
     def agg(self, func, *args, engine=None, engine_kwargs=None, **kwargs):
+        if (
+            isinstance(func, str)
+            and func in {"sum", "prod"}
+            and "min_count" in kwargs
+            and not args
+            and engine is None
+            and engine_kwargs is None
+        ):
+            return self._reduce(func, **kwargs)
         result = super().agg(
             func, *args, engine=engine, engine_kwargs=engine_kwargs, **kwargs
         )
-        if len(self.grouping.bin_labels) != len(result):
-            result = result._align_to_index(
-                self.grouping.bin_labels,
-                how="right",
-                sort=False,
-                allow_non_unique=True,
-            )
-            if isinstance(func, str) and func == "count":
-                result = result.fillna(0)
-        else:
-            result = result.sort_index()
         return self._restore_freq(result)
 
-    def count(self, dropna=True):
-        # GroupBy.count passes a callable, hiding the reduction identity
-        # needed to distinguish empty bins from missing aggregate values.
-        if dropna:
-            return self.agg("count")
-        return self._restore_freq(super().count(dropna=False).fillna(0))
+    def _complete_bins(self, result, kinds):
+        if kinds is None:
+            return result.sort_index()
+
+        labels = self.grouping.bin_labels
+        observed = result.index
+        result = result._align_to_index(
+            labels, how="right", sort=False, allow_non_unique=True
+        )
+        # Use resolved aggregation kinds for callables and mixed results.
+        # Only fill inserted bins. An observed sum may legitimately be NaN.
+        keep = None
+        for (name, col), kind in zip(
+            result._column_labels_and_values, kinds.values(), strict=True
+        ):
+            if kind in {"SUM", "COUNT", "SIZE", "NUNIQUE"}:
+                value = pd.Timedelta(0) if col.dtype.kind == "m" else 0
+            elif kind == "PRODUCT":
+                value = 1
+            else:
+                continue
+            if keep is None:
+                keep = labels._column.isin(observed._column)
+            result._data[name] = col.where(keep, value, inplace=True)
+        return result
 
     def asfreq(self):
         return self._restore_freq(

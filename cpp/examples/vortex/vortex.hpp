@@ -173,9 +173,7 @@ inline void write(vx_session const* session,
     own(vx_cuda_array_sink_open_file(session, file, dtype.get(), &error), vx_array_sink_abort);
   check_vortex(error);
 
-  // Split the input so CPU workers can compute statistics in parallel.
-  //
-  // Slices share host buffers without changing the block size on disk.
+  // Feed CPU workers small slices without changing the large GPU blocks on disk.
   constexpr std::size_t slice_rows = 256 * 1024;
   auto const rows                  = vx_array_len(array.get());
   for (std::size_t start = 0; start < rows; start += slice_rows) {

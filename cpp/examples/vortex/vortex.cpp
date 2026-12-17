@@ -56,7 +56,7 @@ auto setup_gpu()
 auto setup_writer()
 {
   auto const cores = std::thread::hardware_concurrency();
-  if (cores > 1) { vx_runtime_set_worker_threads(std::min(cores - 1, 4u)); }
+  if (cores > 1) { vx_runtime_set_worker_threads(cores - 1); }
   return setup_gpu();
 }
 

@@ -401,11 +401,13 @@ options use Arrow's dataset writer, which emits no fragment for empty
 input. Appending requires a compatible physical index. An empty batch
 written with ``index=False`` does not establish one.
 
-Outside a transaction, remote replacements and initial empty fragments
-are staged before copying to the destination. The backend determines
-whether that final copy is atomic. Failed cleanup can leave a hidden
-object with prefix ``.cudf-parquet-`` containing the index, schema and
-frame attributes. Storage permissions and lifecycle rules still apply.
+Outside a transaction, remote file replacements and initial empty
+fragments use a staging object in the destination directory. Apply the
+same access restrictions to keys beginning with ``.cudf-parquet-`` as
+to the destination. The staging object contains the full index, schema
+and frame attributes. The backend determines whether the final copy
+is atomic. If cleanup fails, the staging object can remain after a
+successful write or retry until deleted or expired by a lifecycle rule.
 
 For local file replacement, coordinate writes and permission changes
 externally. The final permission check and atomic rename are separate
@@ -415,8 +417,10 @@ Pass an open file to write in place through all links.
 Within an fsspec transaction, use one schema with the same index labels,
 field names and types for all batches. cuDF checks pending index-only
 writes made sequentially in one process through the same transaction
-and dataset path. Other writers cannot see pending fragments. Let a
-failed write abort the transaction. Transactions cannot track
+and dataset path. An attempted write can reserve the index schema
+before the filesystem opens a stream. A later error can leave fragments
+pending. Let the exception abort the entire transaction and retry in
+a new one. Transactions cannot track
 ``metadata_collector`` or roll back partition deletion with
 ``existing_data_behavior="delete_matching"``. These options raise before
 writing.

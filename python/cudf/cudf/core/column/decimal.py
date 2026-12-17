@@ -77,6 +77,7 @@ class DecimalColumn(NumericalBaseColumn):
         if not isinstance(self.dtype, pd.ArrowDtype):
             return super()._round(decimals, plc_how)
 
+        decimals = int(decimals)
         if decimals >= self.scale or self.valid_count == 0:
             return self.copy()
         if self.scale - decimals >= self.precision:

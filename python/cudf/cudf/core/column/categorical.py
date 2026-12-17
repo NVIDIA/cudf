@@ -24,6 +24,7 @@ from cudf.core.column.column import (
     same_dtype_policy,
 )
 from cudf.core.column.utils import access_columns
+from cudf.core.dtype.validators import is_dtype_obj_string
 from cudf.core.dtypes import CategoricalDtype, IntervalDtype
 from cudf.utils.dtypes import (
     SIZE_TYPE_DTYPE,
@@ -247,7 +248,11 @@ class CategoricalColumn(ColumnBase):
         # yields float64 or an object array containing pd.NA, depending on
         # the pandas option. An Arrow left operand compares directly.
         distinguish = pd.options.future.distinguish_nan_and_na
-        missing_categories = not arrow_left and self.has_nulls()
+        missing_categories = (
+            not arrow_left
+            and self.has_nulls()
+            and is_pandas_nullable_extension_dtype(categories_dtype)
+        )
         missing_numbers = (
             categorical_left
             and is_pandas_nullable_extension_dtype(other.dtype)
@@ -257,8 +262,8 @@ class CategoricalColumn(ColumnBase):
             missing_categories
             and (
                 categories_dtype.kind == "b"
-                or isinstance(categories_dtype, pd.StringDtype)
-                and categories_dtype.na_value is pd.NA
+                or is_dtype_obj_string(categories_dtype)
+                and getattr(categories_dtype, "na_value", None) is pd.NA
                 or distinguish
                 and categories_dtype.kind in "iuf"
             )
@@ -300,7 +305,11 @@ class CategoricalColumn(ColumnBase):
             and not isinstance(other, CategoricalColumn)
             and other.dtype.kind in "biuf"
             and op in {"__eq__", "__ne__"}
-            and is_pandas_nullable_extension_dtype(self.categories.dtype)
+            and (
+                is_pandas_nullable_extension_dtype(self.categories.dtype)
+                or isinstance(other.dtype, pd.BooleanDtype)
+                and self.categories.dtype.kind in "biuf"
+            )
         ):
             return self._compare_numeric(other, op, categorical_left=True)
         if isinstance(other, ColumnBase):

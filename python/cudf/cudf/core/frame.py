@@ -49,7 +49,6 @@ from cudf.utils.dtypes import (
     is_pandas_nullable_extension_dtype,
 )
 from cudf.utils.performance_tracking import _performance_tracking
-from cudf.utils.scalar import pa_scalar_to_plc_scalar
 from cudf.utils.utils import _array_ufunc, _warn_no_dask_cudf
 
 if TYPE_CHECKING:
@@ -86,8 +85,9 @@ class _BroadcastScalar(NamedTuple):
             return column_empty(size, dtype=self.dtype)
         if isinstance(self.value, pa.Scalar):
             scalar = self.value.cast(cudf_dtype_to_pa_type(self.dtype))
+            # Arrow scalar cache keys conflate +0.0 and -0.0.
             return ColumnBase.create(
-                plc.Column.from_scalar(pa_scalar_to_plc_scalar(scalar), size),
+                plc.Column.from_scalar(plc.Scalar.from_arrow(scalar), size),
                 self.dtype,
             )
         return as_column(self.value, dtype=self.dtype, length=size)
@@ -1818,6 +1818,20 @@ class Frame(BinaryOperand, Scannable, Serializable):
             if isinstance(right_column, _BroadcastScalar):
                 result_dtype = right_column.result_dtype
                 right_column = right_column.to_column(len(left_column))
+                if (
+                    fn == "__floordiv__"
+                    and fill_value is None
+                    and isinstance(right_column.dtype, pd.ArrowDtype)
+                    and right_column.dtype.kind in "iu"
+                ):
+                    # A zero divisor cannot raise when every dividend is null.
+                    dividend = right_column if reflect else left_column
+                    if not dividend.valid_count:
+                        output[col] = column_empty(
+                            len(left_column),
+                            dtype=result_dtype or dividend.dtype,
+                        )
+                        continue
             output_mask: Buffer | None = None
             output_null_count: int | None = None
             left_is_column = isinstance(left_column, ColumnBase)

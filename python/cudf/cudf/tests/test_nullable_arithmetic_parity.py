@@ -484,3 +484,34 @@ def test_numeric_ordered_categorical_series_broadcast_rejected(ordered):
             frame < series
         with pytest.raises(TypeError):
             cudf.from_pandas(frame) < cudf.from_pandas(series)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical broadcasting"
+)
+@pytest.mark.parametrize("op", [operator.eq, operator.ne])
+def test_categorical_series_broadcast_mismatched_categories(op):
+    frame = pd.DataFrame({"a": pd.Categorical([1, 2], categories=[1, 2])})
+    series = pd.Series(pd.Categorical([1], categories=[1, 3]), index=["a"])
+    with cudf.option_context("mode.pandas_compatible", True):
+        for lhs, rhs in (
+            (frame, series),
+            (cudf.from_pandas(frame), cudf.from_pandas(series)),
+        ):
+            with pytest.raises(TypeError, match="Categoricals"):
+                op(lhs, rhs)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+@pytest.mark.parametrize("op", [operator.eq, operator.ne])
+@pytest.mark.parametrize("categories", [[1, 2], [True, False]])
+def test_categorical_frame_nullable_boolean_series(op, categories):
+    frame = pd.DataFrame({"a": pd.Categorical([*categories, None])})
+    series = pd.Series([True], dtype="boolean", index=["a"])
+    with cudf.option_context("mode.pandas_compatible", True):
+        assert_eq(
+            op(cudf.from_pandas(frame), cudf.from_pandas(series)),
+            op(frame, series),
+        )

@@ -21,7 +21,16 @@ pd = xpd._fsproxy_slow
 
 @pytest.mark.parametrize(
     "categories_dtype",
-    ["Int64", "Float64", "int64[pyarrow]", "boolean", "string", "str"],
+    [
+        "Int64",
+        "Float64",
+        "int64[pyarrow]",
+        "boolean",
+        "string",
+        "str",
+        pd.ArrowDtype(pa.string()),
+        pd.ArrowDtype(pa.large_string()),
+    ],
 )
 @pytest.mark.parametrize(
     "numeric_dtype", ["int64", "float64", "bool", "Int64", "int64[pyarrow]"]
@@ -37,6 +46,7 @@ def test_categorical_nullable_categories_numpy_comparison(
         if categories_dtype == "boolean"
         else ["a", "b"]
         if categories_dtype in {"string", "str"}
+        or isinstance(categories_dtype, pd.ArrowDtype)
         else [1, 2],
         dtype=categories_dtype,
     )
@@ -52,7 +62,10 @@ def test_categorical_nullable_categories_numpy_comparison(
     left, right = (categorical, numeric) if reverse else (numeric, categorical)
     actual_left, actual_right = xpd.Series(left), xpd.Series(right)
     if (
-        categories_dtype in {"boolean", "string"}
+        (
+            categories_dtype in {"boolean", "string"}
+            or isinstance(categories_dtype, pd.ArrowDtype)
+        )
         and has_nulls
         and (reverse or numeric_dtype != "int64[pyarrow]")
     ):

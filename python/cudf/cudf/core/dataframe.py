@@ -8,6 +8,7 @@ import inspect
 import itertools
 import json
 import numbers
+import operator
 import os
 import re
 import sys
@@ -157,6 +158,25 @@ _cupy_nan_methods_map = {
     "var": "nanvar",
     "median": "nanmedian",
 }
+
+
+def _check_arrow_integer_broadcast(col, value, fn, reflect, fill_value):
+    # Addition, subtraction and multiplication by a scalar are monotonic.
+    # Check the extrema with Python integers before the fixed-width kernel.
+    scalar = fill_value if value is pd.NA else value
+    if scalar is None:
+        return
+    bounds = list(col.minmax()) if col.valid_count else []
+    if value is not pd.NA and fill_value is not None and col.has_nulls():
+        # A fill on both sides is a shared null and cannot overflow.
+        bounds.append(fill_value)
+    limits = np.iinfo(col.dtype.numpy_dtype)
+    op = getattr(operator, fn)
+    for bound in bounds:
+        left, right = int(bound), int(scalar)
+        result = op(right, left) if reflect else op(left, right)
+        if not limits.min <= result <= limits.max:
+            raise pa.ArrowInvalid("overflow")
 
 
 def _shape_mismatch_error(x, y):
@@ -2573,6 +2593,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         fill_requires_key = False
         broadcast_fills = {}
         left_default: Any = False
+        left_default_fill = fill_value
         equal_columns = False
         ca_attributes: dict[str, Any] = {}
 
@@ -2595,7 +2616,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 and isinstance(other.dtype, CategoricalDtype)
                 and cudf.get_option("mode.pandas_compatible")
             )
-            if categorical_series and fn not in {"__eq__", "__ne__"}:
+            if categorical_series:
                 if fn not in _EQUALITY_OPS:
                     raise NotImplementedError(
                         "Cannot broadcast a categorical Series in pandas-compatible mode. "
@@ -2608,7 +2629,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                             raise TypeError(
                                 "Categoricals can only be compared with the same type"
                             )
-                    elif isinstance(col.dtype, np.dtype):
+                    elif isinstance(col.dtype, np.dtype) and fn not in {
+                        "__eq__",
+                        "__ne__",
+                    }:
                         raise TypeError(
                             f"Cannot compare a Categorical for op {fn} with an array"
                         )
@@ -2630,7 +2654,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 and is_pandas_nullable_extension_dtype(other.dtype)
                 and other.dtype.kind in "biuf"
             )
+            missing_columns = not other_pd_index.isin(self_pd_columns).all()
             if nullable_series:
+                # Filling an extension array with pd.NA leaves its mask intact.
+                if fill_value is pd.NA:
+                    fill_value = None
                 bitwise = fn in {"__and__", "__or__", "__xor__"}
                 aligned_bool = (
                     bitwise
@@ -2644,16 +2672,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
                 complete_bool = aligned_bool and not other._column.has_nulls()
 
-                @functools.cache
+                native_bool = (
+                    complete_bool
+                    and isinstance(other.dtype, pd.BooleanDtype)
+                    and not cudf.get_option("mode.pandas_compatible")
+                )
+
                 def _native_integer_bitwise(dtype):
                     # A boolean scalar acts as 0 or 1 on native integers.
                     # Casting the integer to bool would discard its bits.
                     return (
-                        complete_bool
+                        native_bool
                         and dtype.kind in "iu"
                         and not isinstance(dtype, pd.ArrowDtype)
-                        and isinstance(other.dtype, pd.BooleanDtype)
-                        and not cudf.get_option("mode.pandas_compatible")
                     )
 
                 for col in lhs.columns:
@@ -2812,7 +2843,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 lhs = lhs._from_columns_like_self(
                     _nullable_operand(col) for col in lhs.columns
                 )
-                if not other_pd_index.isin(self_pd_columns).all():
+                if missing_columns:
                     missing_dtype = (
                         np.dtype("bool")
                         if fn in {"__and__", "__or__", "__xor__"}
@@ -2833,6 +2864,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         )
                         if common_dtype.kind == "f":
                             missing_dtype = common_dtype
+                    # Fill an alignment column in its original NumPy dtype.
+                    if left_default_fill is not None and len(self):
+                        left_default_fill = missing_dtype.type(
+                            left_default_fill
+                        )
                     # pandas aligns missing DataFrame columns using NaN,
                     # whose NumPy boolean value is True for bitwise ops.
                     left_default = _nullable_operand(
@@ -2881,6 +2917,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                                 raise pa.ArrowInvalid(
                                     "Unsigned integer out of range for int64"
                                 )
+                        if dtype.kind in "iu" and fn in {
+                            "__add__",
+                            "__sub__",
+                            "__mul__",
+                        }:
+                            _check_arrow_integer_broadcast(
+                                lhs[name], value, fn, reflect, fill_value
+                            )
                         if fn == "__floordiv__" and dtype.kind in "iu":
                             left = self._data[name].dtype
                             if left.kind == other.dtype.kind:
@@ -2905,8 +2949,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                                     if effective == scalar and (
                                         needle in lhs[name]
                                         or not missing
-                                        and fill_value == needle
                                         and lhs[name].has_nulls()
+                                        and fill_value == needle
                                     ):
                                         raise pa.ArrowInvalid("overflow")
                                 dtype = get_dtype_of_same_kind(
@@ -2963,7 +3007,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                             other_pd_index, rhs_values, strict=True
                         )
                     )
-                if not other_pd_index.isin(self_pd_columns).all():
+                if missing_columns:
                     missing_dtype = np.dtype("float64")
                     if PANDAS_GE_31 and fill_value is not None and len(lhs):
                         first_dtype = lhs.columns[0].dtype
@@ -2979,30 +3023,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         np.nan, dtype=missing_dtype, length=len(self)
                     )
             rhs = dict(zip(other_pd_index, rhs_values, strict=True))
-            if PANDAS_GE_31 and (
-                fill_value is not None
-                or (nullable_series and fn in {"__and__", "__or__", "__xor__"})
-            ):
+            if PANDAS_GE_31 and (fill_value is not None or nullable_series):
                 for name in lhs:
                     if name not in rhs:
                         rhs[name] = (
                             _broadcast_scalar(name, pd.NA)
-                            if nullable_series and fn == "__floordiv__"
+                            if nullable_series
                             else _BroadcastScalar(None, aligned_rhs_dtype)
                         )
-            if (
-                nullable_series
-                and fn == "__floordiv__"
-                and not reflect
-                and other.dtype.kind == "b"
-            ):
-                for name, col in self._data.items():
-                    if (
-                        name not in rhs
-                        and isinstance(col.dtype, np.dtype)
-                        and col.dtype.kind in "iu"
-                    ):
-                        rhs[name] = _BroadcastScalar(None, pd.Float64Dtype())
             equal_columns = other_pd_index.equals(self_pd_columns)
             if equal_columns:
                 ca_attributes = _fill_same_ca_attributes(
@@ -3070,7 +3098,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         left_default,
                         v,
                         reflect,
-                        fill_value
+                        left_default_fill
                         if PANDAS_GE_31 and isinstance(other, Series)
                         else None,
                     )

@@ -1014,6 +1014,7 @@ def test_broadcast_fill_rounds_alignment_nulls():
         cudf.from_pandas(series), fill_value=0.1
     )
     assert actual["a"].iloc[0] == expected["a"].iloc[0] == 0
+    assert_eq(actual, expected)
 
 
 @pytest.mark.skipif(
@@ -1100,3 +1101,86 @@ def test_numpy_frame_null_arrow_boolean_broadcast(op):
         op(cudf.from_pandas(frame), cudf.from_pandas(series)),
         op(frame, series),
     )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+@pytest.mark.parametrize("op", ["add", "sub", "rsub", "mul"])
+@pytest.mark.parametrize("width", [8, 64])
+def test_arrow_broadcast_checked_arithmetic(op, width):
+    dtype = f"int{width}[pyarrow]"
+    maximum = 2 ** (width - 1) - 1
+    value, other = {
+        "add": (maximum, 1),
+        "sub": (maximum, -1),
+        "rsub": (maximum, -2),
+        "mul": (-maximum - 1, -1),
+    }[op]
+    series = pd.Series([other], index=["a"], dtype=dtype)
+    frame = pd.DataFrame({"a": [0, value]}, dtype=dtype)
+    for lhs, rhs in (
+        (frame, series),
+        (cudf.from_pandas(frame), cudf.from_pandas(series)),
+    ):
+        with pytest.raises(pa.ArrowInvalid, match="overflow"):
+            getattr(lhs, op)(rhs)
+    in_range = -maximum if op == "mul" else maximum - 1
+    frame = pd.DataFrame({"a": [None, in_range]}, dtype=dtype)
+    assert_eq(
+        getattr(cudf.from_pandas(frame), op)(cudf.from_pandas(series)),
+        getattr(frame, op)(series),
+    )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+@pytest.mark.parametrize("op", ["floordiv", "rfloordiv"])
+@pytest.mark.parametrize(
+    "values,other",
+    [
+        ([7], -1),
+        ([8, None], None),
+        ([None, 7], -1),
+        ([0, None], None),
+        ([None, None], 0),
+    ],
+)
+def test_arrow_broadcast_division_missing_fill(op, values, other):
+    frame = pd.DataFrame({"a": values}, dtype="int8[pyarrow]")
+    series = pd.Series([other], index=["a"], dtype="int8[pyarrow]")
+    assert_eq(
+        getattr(cudf.from_pandas(frame), op)(
+            cudf.from_pandas(series), fill_value=pd.NA
+        ),
+        getattr(frame, op)(series, fill_value=pd.NA),
+    )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+@pytest.mark.parametrize("dtype", ["float32[pyarrow]", "float64[pyarrow]"])
+def test_arrow_broadcast_signed_zero(dtype):
+    frame = pd.DataFrame({"a": [1.0], "b": [1.0]}, dtype=dtype)
+    series = pd.Series([0.0, -0.0], index=frame.columns, dtype=dtype)
+    assert_eq(
+        cudf.from_pandas(frame) / cudf.from_pandas(series), frame / series
+    )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+def test_arrow_broadcast_arithmetic_missing_labels():
+    frame = pd.DataFrame({"a": [127, None]}, dtype="int8[pyarrow]")
+    series = pd.Series([1], dtype="int8[pyarrow]", index=["b"])
+    actual = cudf.from_pandas(frame)
+    other = cudf.from_pandas(series)
+    assert_eq(actual + other, frame + series)
+    for lhs, rhs in ((frame, series), (actual, other)):
+        with pytest.raises(pa.ArrowInvalid, match="overflow"):
+            lhs.add(rhs, fill_value=1)
+        with pytest.raises(TypeError):
+            lhs.add(rhs, fill_value=pd.NA)

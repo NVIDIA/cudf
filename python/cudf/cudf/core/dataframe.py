@@ -1196,7 +1196,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             # calendar fields. from_records would cast them only afterwards.
             if index is None:
                 index = cudf.RangeIndex(len(data))
-            names = data.dtype.names if columns is None else columns
+            # pandas fills absent fields on empty records, but looks them
+            # up (and raises) when there is at least one record.
+            names = (
+                data.dtype.names
+                if columns is None or not len(data)
+                else columns
+            )
             data = {name: data[name] for name in names}
 
         second_index = None
@@ -7724,9 +7730,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 and common_dtype.kind == "M"
                 and method in {"std", "nanstd"}
             ):
-                # CuPy can return infinity when the number of observations
-                # is at most ddof. Mask it before casting to duration ticks.
-                cupy.copyto(result, cupy.nan, where=cupy.isinf(result))
+                # pandas checks finite NumPy results before casting. The
+                # float64 limit rounds up to 2**63, which casts to NaT.
+                limit = float(np.iinfo(np.int64).max)
+                if (
+                    isinstance(common_dtype, np.dtype)
+                    and ((result > limit) & cupy.isfinite(result)).any()
+                ):
+                    raise pd.errors.OutOfBoundsTimedelta(
+                        "overflow in timedelta operation"
+                    )
+                # Arrow and timezone-aware timestamps produce missing
+                # durations on overflow, as do infinite results for ddof.
+                cupy.copyto(result, cupy.nan, where=result >= limit)
                 if isinstance(common_dtype, pd.ArrowDtype):
                     result_dtype = pd.ArrowDtype(
                         pa.duration(common_dtype.pyarrow_dtype.unit)

@@ -5192,6 +5192,25 @@ class IndexedFrame(Frame):
         merge.preserve_key_order = True
         joined = merge.perform_merge()
         index = joined.index
+        if left.names != right.names:
+            # pandas normally keeps the left name. An increasing RangeIndex
+            # uses a union when both operands are representable as ranges.
+            if not len(left):
+                index.name = right.name
+            elif (
+                isinstance(left, RangeIndex)
+                and len(right)
+                and left.is_monotonic_increasing
+                and isinstance(right.dtype, np.dtype)
+                and find_common_type([left.dtype, right.dtype]) == left.dtype
+                and right.is_monotonic_increasing
+            ):
+                candidate = left._try_reconstruct_range_index(right)
+                # The reconstructed stop can wrap near the int64 limit.
+                if isinstance(candidate, RangeIndex) and len(candidate) == len(
+                    right
+                ):
+                    index.name = None
         if isinstance(index, cudf.DatetimeIndex) and index.freq is not None:
             freq = index.freq if index.freq.n > 0 else -index.freq
             if index.freq != getattr(right, "freq", None):

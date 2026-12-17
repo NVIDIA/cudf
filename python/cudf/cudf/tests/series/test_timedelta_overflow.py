@@ -142,11 +142,15 @@ def test_timedelta_multiply_repeated_factors(labels, as_frame):
 @pytest.mark.parametrize("start", [1, 2, 3])
 @pytest.mark.parametrize("tz", [None, "US/Pacific"])
 def test_timedelta_multiply_index_freq(start, freq, tz):
-    dates = pd.date_range("2024-03-09", periods=5, freq=freq, tz=tz)
-    durations = pd.Series([1, 2], index=dates[:2], dtype="m8[ns]")
-    factors = pd.Series([3, 4], index=dates[start : start + 2])
-    result = cudf.from_pandas(durations) * cudf.from_pandas(factors)
-    assert result.index.freq == (durations * factors).index.freq
+    dates = pd.date_range("2024-03-09", periods=5, freq=freq)
+
+    def multiply(module):
+        left = module.date_range(dates[0], periods=2, freq=freq, tz=tz)
+        right = module.date_range(dates[start], periods=2, freq=freq, tz=tz)
+        durations = module.Series([1, 2], index=left, dtype="m8[ns]")
+        return durations * module.Series([3, 4], index=right)
+
+    assert multiply(cudf).index.freq == multiply(pd).index.freq
 
 
 @pytest.mark.skipif(
@@ -211,3 +215,31 @@ def test_total_seconds_nonblocking_stream(monkeypatch):
         assert cp.cuda.get_current_stream() is stream
     assert streams == [plc.utils._get_stream(None).__cuda_stream__()[1]]
     assert_eq(result, expected.dt.total_seconds())
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 duration arithmetic")
+@pytest.mark.parametrize(
+    "left,right",
+    [
+        (pd.Index([0, 1]), pd.Index([1, 2])),
+        (pd.RangeIndex(2), pd.RangeIndex(1, 3)),
+        (pd.RangeIndex(2), pd.Index([1, 2])),
+        (pd.RangeIndex(2), pd.Index([1, 2, 6])),
+        (pd.RangeIndex(2), pd.Index([2**63 - 2, 2**63 - 1])),
+        (pd.RangeIndex(2, 0, -1), pd.RangeIndex(3, 1, -1)),
+        (pd.RangeIndex(0), pd.RangeIndex(1, 3)),
+        (
+            pd.date_range("2024-01-01", periods=2),
+            pd.date_range("2024-01-02", periods=2),
+        ),
+    ],
+)
+@pytest.mark.parametrize("name", ["sample", "run"])
+def test_timedelta_multiply_index_names(left, right, name):
+    durations = pd.Series(1, index=left.rename("sample"), dtype="m8[ns]")
+    factors = pd.Series(2, index=right.rename(name), dtype="int64")
+    expected = durations * factors
+    result = cudf.from_pandas(durations) * cudf.from_pandas(factors)
+    assert result.index.name == expected.index.name
+    if isinstance(left, pd.DatetimeIndex):
+        assert result.index.freq == expected.index.freq

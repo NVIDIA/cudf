@@ -616,8 +616,8 @@ class TimeDeltaColumn(TemporalBaseColumn):
                     "overflow in timedelta operation"
                 )
         elif abs(total) >= 2**53:
-            # pandas 3.0 casts the float64 sum on the host. Only scalars
-            # raise on overflow, and the rounded limit depends on the host.
+            # pandas 3.0 rounds the final total even for axis=None. Only
+            # scalars raise on overflow, and the cast depends on the host.
             value = np.float64(total)
             if _array_result:
                 return np.asarray(value).astype(f"m8[{unit}]")[()]

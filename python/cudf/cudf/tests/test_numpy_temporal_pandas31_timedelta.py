@@ -75,3 +75,15 @@ def test_timedelta_calendar_fields_selection():
     for mod in (pd, cudf):
         with pytest.raises(ValueError, match="no field of name missing"):
             mod.DataFrame(records, columns=["missing"], dtype="m8[s]")
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 calendar-unit alignment"
+)
+@pytest.mark.parametrize("columns", [["missing"], ["missing", "x"]])
+def test_timedelta_empty_calendar_fields_selection(columns):
+    records = np.empty(0, dtype=[("x", "m8[Y]"), ("y", "m8[M]")])
+    assert_eq(
+        pd.DataFrame(records, columns=columns, dtype="m8[s]"),
+        cudf.DataFrame(records, columns=columns, dtype="m8[s]"),
+    )

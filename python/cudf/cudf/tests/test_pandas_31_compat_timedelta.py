@@ -57,8 +57,11 @@ def test_timedelta_frame_sum_large_values_cancel(arrow):
 
 
 @pytest.mark.parametrize("axis", [0, None])
-def test_timedelta_frame_sum_cancellation_remainder(axis):
-    frame = pd.DataFrame({"a": [0, 2**54], "b": [-(2**54), 1]}, dtype="m8[ns]")
+@pytest.mark.parametrize(
+    "a,b", [([0, 2**54], [-(2**54), 1]), ([2**62], [-(2**62) + 2**53 + 1])]
+)
+def test_timedelta_frame_sum_cancellation_remainder(axis, a, b):
+    frame = pd.DataFrame({"a": a, "b": b}, dtype="m8[ns]")
     expected = frame.sum(axis=axis)
     result = cudf.from_pandas(frame).sum(axis=axis)
     assert_eq(expected, result, check_exact=True)

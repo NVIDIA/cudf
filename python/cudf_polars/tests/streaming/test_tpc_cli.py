@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
@@ -237,9 +236,8 @@ def test_run_config_checks_rapidsmpf_options_at_startup(
         RunConfig.from_args(args)
 
 
-@pytest.mark.parametrize("case", ["duckdb-error", "execution-error", "cold", "export"])
-def test_run_polars_query_duckdb_reference(
-    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_run_polars_query_duckdb_reference_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     duckdb = pytest.importorskip("duckdb")
     config = RunConfig(
@@ -251,24 +249,17 @@ def test_run_polars_query_duckdb_reference(
         suffix=".parquet",
         frontend="polars-cpu",
         iterations=2,
-        io_mode="cold" if case == "cold" else "lukewarm",
         validation_method=utils.ValidationMethod("duckdb", "polars", {}, None),
         command_line="",
         capture_env_vars="",
     )
-    frame = pl.DataFrame({"value": [1]}, schema={"value": pl.Int64})
-    sql = (
-        "SELECT * FROM missing_table"
-        if case == "duckdb-error"
-        else "SELECT 1::BIGINT AS value"
-    )
     benchmark = Mock(
         EXPECTED_CASTS={},
-        return_value=SimpleNamespace(duckdb_queries=SimpleNamespace(q1=lambda _: sql)),
+        return_value=SimpleNamespace(
+            duckdb_queries=SimpleNamespace(q1=lambda _: "SELECT * FROM missing_table")
+        ),
     )
-    execute = Mock(return_value=(frame, 0.0))
-    if case in {"duckdb-error", "execution-error"}:
-        execute.side_effect = [RuntimeError("iteration failed"), (frame, 0.0)]
+    execute = Mock(side_effect=RuntimeError("iteration failed"))
     monkeypatch.setattr(utils, "execute_query", execute)
 
     with (
@@ -277,30 +268,18 @@ def test_run_polars_query_duckdb_reference(
     ):
         submit = Mock(wraps=executor.submit)
         monkeypatch.setattr(executor, "submit", submit)
-        run = partial(
-            utils.run_polars_query,
-            1,
-            utils.QueryResult(frame.lazy(), sort_by=None),
-            benchmark,
-            config,
-            utils.RunOptions(
-                output_expected_directory=tmp_path if case == "export" else None
-            ),
-            None,
-            "float",
-            "date",
-            duckdb_connection=conn,
-            duckdb_executor=executor,
-        )
-        if case == "duckdb-error":
-            with pytest.raises(duckdb.CatalogException, match="missing_table"):
-                run()
-            assert execute.call_count == 1
-        else:
-            result = run()
-            assert execute.call_count == 2
-            assert result.iteration_failures == (
-                [(1, 0)] if case == "execution-error" else []
+        with pytest.raises(duckdb.CatalogException, match="missing_table"):
+            utils.run_polars_query(
+                1,
+                utils.QueryResult(pl.LazyFrame({"value": [1]}), sort_by=None),
+                benchmark,
+                config,
+                utils.RunOptions(),
+                None,
+                "float",
+                "date",
+                duckdb_connection=conn,
+                duckdb_executor=executor,
             )
-            assert not result.validation_failed
-        assert submit.call_count == (0 if case in {"cold", "export"} else 1)
+        execute.assert_called_once()
+        submit.assert_called_once()

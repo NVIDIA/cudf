@@ -31,6 +31,7 @@ from cudf.core.join._join_helpers import (
     _categorical_precision_keys,
     _coerce_to_tuple,
     _ColumnIndexer,
+    _decode_categorical_key,
     _IndexIndexer,
     _integer_float_rounding_mask,
     _match_join_keys,
@@ -456,7 +457,15 @@ class Merge:
             # before any cast to integer. Preserve the original data mask on
             # output when matching needs a different representation.
             lmatch = _normalize_join_key(lcol, matches_missing)
-            rmatch = _normalize_join_key(rcol, matches_missing)
+            # A NaN cannot match a non-nullable integer key. Mask it for
+            # the left join's integer cast without changing the payload.
+            mask_nan = (
+                self.how == "left"
+                and rcol.dtype.kind == "f"
+                and lcol.dtype.kind in "iu"
+                and not lcol.has_nulls()
+            )
+            rmatch = _normalize_join_key(rcol, matches_missing or mask_nan)
             # Even a left join uses the common dtype to order an unpaired
             # MultiIndex. Its original levels still supply the output.
             lcol_casted, rcol_casted = _match_join_keys(
@@ -477,8 +486,8 @@ class Merge:
                 if extra is not None:
                     left_join_cols.append(extra[0])
                     right_join_cols.append(extra[1])
-                # Left keys retain their exact integer values. Sorting must
-                # follow numeric order, independent of the category codes.
+                # Keep exact integer keys and interval bounds on output.
+                # Sort by decoded values, independent of the category codes.
                 if (
                     (
                         isinstance(lcol, CategoricalColumn)
@@ -489,7 +498,7 @@ class Merge:
                     and self.how in {"inner", "left", "leftsemi", "leftanti"}
                 ):
                     output_lcol = (
-                        lcol._get_decategorized_column()
+                        _decode_categorical_key(lcol)
                         if isinstance(lcol, CategoricalColumn)
                         else lcol
                     )
@@ -796,34 +805,34 @@ class Merge:
             ):
                 if rkey.name in named_keys:
                     continue
-                column = fill_missing_key(
-                    rkey.get(right_result),
-                    lkey.get(left_result),
-                    matches_missing,
-                    right_rows,
-                )
-                if not self._left_index_flag and not self._right_join:
-                    # Key positions refer to the combined output columns.
-                    named_keys[rkey.name] = (pos, column)
-                elif rkey.name not in self._cols_to_suffix or not self.rsuffix:
-                    rkey.set(right_result, column)
-                elif self.lsuffix:
-                    # Both payloads are suffixed. Preserve their missing
-                    # values and insert the combined key separately.
-                    named_keys[rkey.name] = (pos, column)
+                key, other = rkey, lkey
+                primary, secondary = right_result, left_result
+                rows = right_rows
+                insert = not self._left_index_flag and not self._right_join
             elif common_outer_key or (
                 self._right_index_flag and isinstance(lkey, _ColumnIndexer)
             ):
-                column = fill_missing_key(
-                    lkey.get(left_result),
-                    rkey.get(right_result),
-                    matches_missing,
-                    left_rows,
-                )
-                if lkey.name not in self._cols_to_suffix or not self.lsuffix:
-                    lkey.set(left_result, column)
-                elif self.rsuffix:
-                    named_keys[lkey.name] = (pos, column)
+                key, other = lkey, rkey
+                primary, secondary = left_result, right_result
+                rows = left_rows
+                insert = False
+            else:
+                continue
+
+            # Even an empty suffix converts a numeric label to a string.
+            if not insert and key.name in self._cols_to_suffix:
+                on_left = key is lkey
+                if self._output_name(key.name, left=not on_left) == key.name:
+                    # The other payload keeps the label, so skip key conversion.
+                    continue
+                insert = self._output_name(key.name, left=on_left) != key.name
+            column = fill_missing_key(
+                key.get(primary), other.get(secondary), matches_missing, rows
+            )
+            if insert:
+                named_keys[key.name] = (pos, column)
+            else:
+                key.set(primary, column)
 
         # All left columns appear in the output; right key columns that share a
         # name with a left key *column* are dropped (their values come from the
@@ -893,20 +902,16 @@ class Merge:
                 for name in llabels
                 if name not in self._key_columns_with_same_name
             )
-            column_keys = (
-                (lk, rk)
-                for lk, rk, _ in self._key_pairs()
-                if isinstance(lk, _ColumnIndexer)
-                or isinstance(rk, _ColumnIndexer)
-            )
-            for pos, (lk, rk) in enumerate(column_keys):
+            # Index-only pairs count toward the key's insertion position.
+            for pos, (lk, rk, _) in enumerate(self._key_pairs()):
                 if (
-                    lk.name == rk.name
+                    isinstance(lk, _ColumnIndexer)
                     and isinstance(rk, _IndexIndexer)
+                    and lk.name == rk.name
                     and not self._right_index_flag
                     and lk.name not in order
                 ):
-                    order.insert(pos, lk.name)
+                    named_keys.setdefault(lk.name, (pos, data[lk.name]))
             data = {name: data[name] for name in order}
 
         # determine if the result has multiindex columns.  The result
@@ -984,7 +989,10 @@ class Merge:
             rangeindex=rangeindex_columns,
         )
         for name, (pos, column) in named_keys.items():
-            output.insert(name, column, loc=min(pos, len(output)))
+            # pandas assigns a generated label only to newly inserted keys.
+            output.insert(
+                name or f"key_{pos}", column, loc=min(pos, len(output))
+            )
         return output, index
 
     def _sort_keys(
@@ -1123,9 +1131,6 @@ class Merge:
                     'Can only pass argument "on" OR "left_index" '
                     'and "right_index", not a combination of both.'
                 )
-            else:
-                # the validity of 'on' being checked by _Indexer
-                return
         elif left_on and left_index:
             raise ValueError(
                 'Can only pass argument "left_on" OR "left_index" not both.'
@@ -1135,31 +1140,18 @@ class Merge:
                 'Can only pass argument "right_on" OR "right_index" not both.'
             )
 
-        # Can't merge on a column name that is present in both a frame and its
-        # indexes.
+        # Internal MultiIndex labels can be integers for unnamed levels.
+        # Only actual level names can make a column reference ambiguous.
+        for frame, keys in ((lhs, on or left_on), (rhs, on or right_on)):
+            for key in keys:
+                if key in frame._data and key in frame.index.names:
+                    raise ValueError(
+                        f"'{key}' is both an index level and a "
+                        "column label, which is ambiguous."
+                    )
         if on:
-            for key in on:
-                if (key in lhs._data and key in lhs.index._data) or (
-                    key in rhs._data and key in rhs.index._data
-                ):
-                    raise ValueError(
-                        f"{key} is both an index level and a "
-                        "column label, which is ambiguous."
-                    )
-        if left_on:
-            for key in left_on:
-                if key in lhs._data and key in lhs.index._data:
-                    raise ValueError(
-                        f"{key} is both an index level and a "
-                        "column label, which is ambiguous."
-                    )
-        if right_on:
-            for key in right_on:
-                if key in rhs._data and key in rhs.index._data:
-                    raise ValueError(
-                        f"{key} is both an index level and a "
-                        "column label, which is ambiguous."
-                    )
+            # Explicit keys can refer to levels even without common columns.
+            return
 
         # Can't merge on unnamed Series
         if (isinstance(lhs, Series) and not lhs.name) or (

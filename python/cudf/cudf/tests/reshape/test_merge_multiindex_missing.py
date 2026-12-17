@@ -290,20 +290,62 @@ def test_merge_large_integer_and_missing_category(large, nan_as_null, other):
 
 @pytest.mark.parametrize("how", ["inner", "left", "right", "outer"])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_suffixed_index_join_keeps_payloads(how, reverse):
-    left = pd.DataFrame({"k": [99]}, index=pd.Index([1], name="x"))
-    right = pd.DataFrame({"k": [2]})
+@pytest.mark.parametrize(
+    "key,suffixes", [("k", ("_x", "_y")), (7, ("_l", "")), (7, ("", "_r"))]
+)
+def test_suffixed_index_join_keeps_payloads(how, reverse, key, suffixes):
+    left = pd.DataFrame({key: [99]}, index=pd.Index([1], name="x"))
+    right = pd.DataFrame({key: [2]})
     if reverse:
         left, right = right, left
-        kwargs = {"left_on": "k", "right_index": True}
+        kwargs = {"left_on": key, "right_index": True}
     else:
-        kwargs = {"left_index": True, "right_on": "k"}
-    expected = left.merge(right, how=how, **kwargs)
+        kwargs = {"left_index": True, "right_on": key}
+    expected = left.merge(right, how=how, suffixes=suffixes, **kwargs)
     with cudf.option_context("mode.pandas_compatible", True):
         actual = cudf.from_pandas(left).merge(
-            cudf.from_pandas(right), how=how, **kwargs
+            cudf.from_pandas(right), how=how, suffixes=suffixes, **kwargs
         )
     assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("suffixes", [(None, "_r"), ("", "_r")])
+def test_suffixed_key_skips_lossy_conversion(suffixes):
+    index = pd.MultiIndex(
+        levels=[[2**53 + 1], [0, 1]], codes=[[-1, 0], [0, 1]], names=["x", "g"]
+    )
+    left = pd.DataFrame({"k": [99, 98]}, index=index)
+    right = pd.DataFrame({"k": [np.nan, 1.0], "g": [0, 1]})
+    kwargs = {
+        "how": "left",
+        "left_index": True,
+        "right_on": ["k", "g"],
+        "suffixes": suffixes,
+    }
+    expected = left.merge(right, **kwargs)
+    actual = cudf.from_pandas(left).merge(
+        cudf.from_pandas(right, nan_as_null=False), **kwargs
+    )
+    assert_eq(actual, expected)
+    if PANDAS_GE_31:
+        assert actual._data["k_r"].nan_count == 1
+        assert actual._data["k_r"].null_count == 1
+
+
+def test_suffixed_key_with_nan_and_integer_index():
+    left = pd.DataFrame({"k": [99]}, index=pd.Index([2**53 + 1], name="x"))
+    right = pd.DataFrame({"k": [np.nan]})
+    kwargs = {
+        "how": "left",
+        "left_index": True,
+        "right_on": "k",
+        "suffixes": (None, "_r"),
+    }
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(left).merge(
+            cudf.from_pandas(right, nan_as_null=False), **kwargs
+        )
+    assert_eq(actual, left.merge(right, **kwargs))
 
 
 def test_sorted_datetime_key_with_missing_integer():

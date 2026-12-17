@@ -1320,6 +1320,7 @@ def test_merge_large_integer_interval_categories(categorical_integers, side):
     other = (n + 1, n + 4) if side == "left" else (n - 2, n + 1)
     exact = (n, n + 4) if side == "left" else (n - 2, n)
     integers = pd.IntervalIndex.from_tuples([other, exact])
+    expected = pd.Series(integers, name="k")
     floats = pd.IntervalIndex.from_tuples(
         [(float(exact[0]), float(exact[1])), (0.5, 1.5)]
     )
@@ -1328,9 +1329,12 @@ def test_merge_large_integer_interval_categories(categorical_integers, side):
     else:
         floats = pd.Categorical(floats)
     left = cudf.DataFrame({"k": integers, "row": [0, 1]})
-    right = cudf.DataFrame({"k": floats})
+    right = cudf.DataFrame({"k": floats, "value": [10, 11]})
     # The other interval has a bound that would round to the same float.
     assert left.merge(right, on="k")["row"].to_arrow().to_pylist() == [1]
+    result = left.merge(right, on="k", how="left").sort_values("row")
+    assert result["value"].to_arrow().to_pylist() == [None, 10]
+    assert_eq(result["k"].reset_index(drop=True), expected)
 
 
 def test_merge_integer_category_inner_key_dtype():
@@ -1871,6 +1875,38 @@ def test_merge_suffixed_key_dtype(how, suffixes):
     )
 
 
+@pytest.mark.parametrize("key", [0, "", "k"])
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_merge_ambiguous_on(key, side):
+    frame = cudf.DataFrame({key: [1]}, index=cudf.Index([2], name=key))
+    other = cudf.DataFrame({key: [1]})
+    left, right = (frame, other) if side == "left" else (other, frame)
+    with pytest.raises(
+        ValueError, match="both an index level and a column label"
+    ):
+        left.merge(right, on=key)
+
+
+def test_merge_unnamed_levels_do_not_shadow_column():
+    left = pd.DataFrame({0: [1]}, index=pd.MultiIndex.from_tuples([(1, 2)]))
+    right = pd.DataFrame({0: [1]})
+    assert_eq(
+        cudf.from_pandas(left).merge(cudf.from_pandas(right), on=0),
+        left.merge(right, on=0),
+    )
+
+
+@pytest.mark.parametrize("key", [0, ""])
+@pytest.mark.parametrize("how", ["left", "right"])
+def test_merge_index_only_scalar_key(key, how):
+    left = pd.DataFrame({"x": [1]}, index=pd.Index([2], name=key))
+    right = pd.DataFrame({key: [2], "y": [3]})
+    assert_eq(
+        cudf.from_pandas(left).merge(cudf.from_pandas(right), how=how, on=key),
+        left.merge(right, how=how, on=key),
+    )
+
+
 @pytest.mark.parametrize("key", [0, ""])
 def test_merge_right_scalar_key(key):
     left = pd.DataFrame({key: [1], "v": [2]})
@@ -1893,6 +1929,19 @@ def test_merge_named_index_key_order(how, repeated, payload):
     )
     left, right = (columns, indexed) if how == "right" else (indexed, columns)
     kwargs = {"on": ["k", "k"] if repeated else "k", "how": how}
+    assert_eq(
+        cudf.from_pandas(left).merge(cudf.from_pandas(right), **kwargs),
+        left.merge(right, **kwargs),
+    )
+
+
+@pytest.mark.parametrize(
+    "left_on, right_on", [(["x", "k"], ["y", "k"]), (["k", "x"], ["k", "y"])]
+)
+def test_right_merge_mixed_key_order(left_on, right_on):
+    left = pd.DataFrame({"x": [1], "k": [2], "a": [3]}).set_index(["x", "k"])
+    right = pd.DataFrame({"y": [1], "k": [2], "b": [4]}).set_index("y")
+    kwargs = {"how": "right", "left_on": left_on, "right_on": right_on}
     assert_eq(
         cudf.from_pandas(left).merge(cudf.from_pandas(right), **kwargs),
         left.merge(right, **kwargs),

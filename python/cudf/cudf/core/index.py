@@ -1357,8 +1357,9 @@ class Index(SingleColumnFrame):
             on = lhs.names[0]
             rhs.names = lhs.names
 
-        lhs = lhs.to_frame()
-        rhs = rhs.to_frame()
+        # Expose join keys only as columns to avoid ambiguous level names.
+        lhs = lhs.to_frame(index=False)
+        rhs = rhs.to_frame(index=False)
 
         output = lhs.merge(rhs, how=how, on=on, sort=sort)
 

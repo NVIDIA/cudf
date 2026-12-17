@@ -78,7 +78,9 @@ class _IndexIndexer(_Indexer):
 
 def _value_dtype(dtype: DtypeObj) -> DtypeObj:
     if isinstance(dtype, CategoricalDtype):
-        return dtype.categories.dtype
+        dtype = dtype.categories.dtype
+    if isinstance(dtype, IntervalDtype) and dtype.subtype is not None:
+        return dtype.subtype
     return dtype
 
 

@@ -1736,11 +1736,13 @@ def test_csv_writer_invalid_options_preserve_destination(
 )
 @pytest.mark.parametrize("terminator", ["\n", "|"])
 def test_csv_timestamp_literal_null_replacement(na_rep, terminator):
-    if "\r" in na_rep:
+    if "\r" in na_rep or "\n" in na_rep:
         stream = StringIO()
         csv.writer(stream, lineterminator=terminator).writerow([na_rep])
         if not stream.getvalue().startswith('"'):
-            pytest.skip("This Python csv.writer leaves bare CR unquoted")
+            pytest.skip(
+                "This Python csv.writer leaves the line break unquoted"
+            )
     source = pd.DataFrame(
         {"when": pd.Series([pd.NaT], dtype="datetime64[s]"), "id": [7]}
     )

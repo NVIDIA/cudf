@@ -4045,6 +4045,55 @@ def test_read_multiple_parquet_range_indexes(
 
 
 @pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("columns", [None, []])
+@pytest.mark.parametrize("window", [False, True])
+def test_parquet_fieldless_range(tmp_path, low_memory, columns, window):
+    first = pd.RangeIndex(10, 16, 2, name="k")
+    second = pd.RangeIndex(20, 26, 2, name="k")
+    paths = [tmp_path / "a.parquet", tmp_path / "b.parquet"]
+    pd.DataFrame(index=first).to_parquet(paths[0])
+    pd.DataFrame(index=second).to_parquet(paths[1])
+    kwargs = {"skip_rows": 2, "nrows": 2} if window else {}
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(paths, columns=columns, **kwargs)
+    if columns is not None and not PYARROW_GE_26:
+        assert result.shape == (0, 0)
+    else:
+        expected = first.append(second)
+        assert result.shape[1] == 0
+        assert_eq(expected[2:4] if window else expected, result.index)
+
+
+def test_parquet_empty_projection_with_stale_fieldless_metadata(tmp_path):
+    # Projecting away real columns must not revive rows from stale metadata.
+    frame = pd.DataFrame(index=pd.RangeIndex(10, 16, 2, name="k"))
+    table = pa.table({"x": pa.array([], type=pa.int64())})
+    table = table.replace_schema_metadata(
+        pa.Table.from_pandas(frame).schema.metadata
+    )
+    path = tmp_path / "empty.parquet"
+    pq.write_table(table, path)
+    assert cudf.read_parquet(path, columns=[]).shape == (0, 0)
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("columns", [None, ["x", "k"]])
+def test_parquet_mixed_index_metadata(tmp_path, reverse, columns):
+    paths = [tmp_path / "range.parquet", tmp_path / "physical.parquet"]
+    first = pd.DataFrame(
+        {"x": [1, 2], "k": [3, 4]}, index=pd.RangeIndex(10, 12, name="r")
+    )
+    second = pd.DataFrame({"x": [5, 6], "k": [7, 8]}).set_index("k")
+    first.to_parquet(paths[0])
+    second.to_parquet(paths[1], index=True)
+    frames = [first.set_index("k"), second]
+    if reverse:
+        paths.reverse()
+        frames.reverse()
+    assert_eq(pd.concat(frames), cudf.read_parquet(paths, columns=columns))
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
 @pytest.mark.parametrize("copies", [1, 2])
 @pytest.mark.parametrize("columns", [None, []])
 @pytest.mark.parametrize("window", [False, True])

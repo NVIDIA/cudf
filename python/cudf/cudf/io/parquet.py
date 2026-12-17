@@ -1562,9 +1562,11 @@ def _read_parquet(
             if not isinstance(source, plc.io.parquet._ParquetSourceInfo):
                 rows_per_file = tbl_w_meta.num_rows_per_source
 
+        fieldless_files = None
         if isinstance(source, plc.io.parquet._ParquetSourceInfo):
             rows_per_file = source.rows_per_file
             rows_per_group = source.rows_per_group
+            fieldless_files = source.fieldless_files
         return _process_metadata(
             df,
             column_names,
@@ -1576,6 +1578,7 @@ def _read_parquet(
             filtered=filters is not None,
             filtered_row_groups=filtered_row_groups,
             empty_columns=empty_columns,
+            fieldless_files=fieldless_files,
             partition_offset=partition_offset,
             nrows=nrows,
             skip_rows=skip_rows,
@@ -2797,6 +2800,7 @@ def _process_metadata(
     filtered: bool,
     filtered_row_groups: bool,
     empty_columns: bool,
+    fieldless_files: set[int] | None,
     partition_offset: int | None = None,
     nrows: int = -1,
     skip_rows: int = 0,
@@ -2811,17 +2815,25 @@ def _process_metadata(
             continue
         json_str = single_file[b"pandas"].decode("utf-8")
         meta = json.loads(json_str)
-        file_is_range_index, index_col, column_index_type = _parse_metadata(
-            meta
+        file_is_range_index, file_index_col, column_index_type = (
+            _parse_metadata(meta)
         )
         if file_is_range_index:
-            range_descriptors[i] = _parquet_file_range(index_col[0])
-
-        if (
-            not file_is_range_index
-            and index_col is not None
-            and index_col_names is None
-        ):
+            labels, name = _parquet_file_range(file_index_col[0])
+            range_descriptors[i] = labels, name
+            # In full reads, no decoded fields means the file is fieldless.
+            # A projection can hide fields, so check the original footer.
+            if (
+                not filtered
+                and not names
+                and not meta["columns"]
+                and labels is not None
+                and not rows_per_file[i]
+                and (fieldless_files is None or i in fieldless_files)
+            ):
+                rows_per_file[i] = len(labels)
+        elif file_index_col is not None and index_col_names is None:
+            index_col = file_index_col
             index_col_names = {}
             for idx_col in index_col:
                 for c in meta["columns"]:
@@ -2855,14 +2867,11 @@ def _process_metadata(
     )
     if partition_offset:
         df.index = RangeIndex(partition_offset, partition_offset + len(df))
-    if range_descriptors and index_col_names is None:
+    # An available index field takes precedence over another file's range.
+    has_index = index_col is not None and set(index_col).issubset(names)
+    if range_descriptors and not has_index:
         if filtered or (empty_columns and not recover_empty_rows):
             return df
-        if len(per_file_user_data) == 1 and not meta["columns"]:
-            # Older files without fields store row counts only in metadata.
-            labels, _ = range_descriptors[0]
-            if labels is not None:
-                rows_per_file = [len(labels)]
         df.index = _parquet_range_index(
             range_descriptors,
             rows_per_file,
@@ -2876,7 +2885,7 @@ def _process_metadata(
         )
         recover_empty_rows = False
     elif index_col:
-        if set(index_col).issubset(names):
+        if has_index:
             index_data = df[index_col]
             actual_index_names = iter(index_col_names.values())
             if index_data._num_columns == 1:

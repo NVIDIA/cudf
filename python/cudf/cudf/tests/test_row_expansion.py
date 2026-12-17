@@ -116,6 +116,22 @@ def test_wide_arrow_scalar_expansion_stays_exact(indexer, dtype, value):
     assert actual["a"].to_arrow().to_pylist() == [1, value]
 
 
+@pytest.mark.parametrize("size", [0, 1])
+def test_loc_append_unselected_boolean(size):
+    expected = pd.DataFrame(
+        {"x": np.arange(size, dtype=float), "flag": np.ones(size, dtype=bool)}
+    )
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        with expect_warning_if(
+            PANDAS_GE_31, pd.errors.Pandas4Warning, match="incompatible dtype"
+        ):
+            frame.loc[size, "x"] = 2.0
+    pd.testing.assert_series_equal(actual.dtypes, expected.dtypes)
+    pd.testing.assert_frame_equal(actual.to_pandas(), expected)
+    assert np.isnan(actual.loc[size, "flag"])
+
+
 @pytest.mark.parametrize("indexer", ["at", "loc"])
 @pytest.mark.parametrize("compatible", [False, True])
 def test_partial_boolean_column_expansion(indexer, compatible):

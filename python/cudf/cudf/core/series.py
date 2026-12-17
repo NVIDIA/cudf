@@ -1627,12 +1627,13 @@ class Series(SingleColumnFrame, IndexedFrame):
         else:
             name = None
 
-        # An empty object-backed boolean affects pandas dtype inference.
-        # Native cuDF can keep non-boolean values in their original storage.
         object_bool = next(
             (obj.dtype for obj in objs if obj._column._is_pandas_object),
             None,
         )
+        # Native cuDF can drop an empty boolean to keep integer storage.
+        # In compatibility mode it contributes object dtype, so retain it
+        # to let cudf.pandas fall back for mixed types.
         if object_bool is not None and not cudf.get_option(
             "mode.pandas_compatible"
         ):

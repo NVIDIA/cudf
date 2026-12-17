@@ -137,6 +137,17 @@ def test_partial_append_boolean_missing_assignment(monkeypatch, value):
     pd.testing.assert_series_equal(actual.y._fsproxy_slow, expected)
 
 
+def test_partial_append_boolean_inplace_where_integer(monkeypatch):
+    frame = xpd.DataFrame({"x": [1.0, 2.0], "y": [True, False]})
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        frame.loc[2, "x"] = 3.0
+        series = frame["y"].copy()
+    series.where([False, True, True], [7, 8, 9], inplace=True)
+    expected = pd.Series([7, False, np.nan], dtype=object, name="y")
+    pd.testing.assert_series_equal(series._fsproxy_slow, expected)
+
+
 @pytest.mark.parametrize("value", [None, pd.NA, pd.NaT])
 @pytest.mark.parametrize("operation", ["where", "mask", "loc"])
 def test_partial_append_boolean_explicit_missing(

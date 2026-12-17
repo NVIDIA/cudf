@@ -20,7 +20,6 @@ import kvikio
 import polars as pl
 
 import pylibcudf as plc
-from cudf_streaming.table_chunk import TableChunk
 from rapidsmpf.coll import AllGather
 from rapidsmpf.config import Options
 from rapidsmpf.memory.packed_data import PackedData
@@ -44,11 +43,9 @@ from cudf_polars.streaming.actor_graph.collectives import (
 )
 from cudf_polars.streaming.actor_graph.collectives.common import reserve_op_id
 from cudf_polars.streaming.actor_graph.core import generate_network
-from cudf_polars.streaming.actor_graph.utils import chunk_to_frame, empty_table_chunk
 from cudf_polars.streaming.base import StatsCollector
 from cudf_polars.streaming.parallel import lower_ir_graph_with_node_map
 from cudf_polars.streaming.statistics import collect_statistics
-from cudf_polars.streaming.utils import _concat
 from cudf_polars.utils.config import RankLocalCPUComputeMode, get_total_device_memory
 
 if TYPE_CHECKING:
@@ -691,9 +688,7 @@ def execute_ir_on_rank(
     metadata
         Collected channel metadata.
     """
-    metadata_collector: list[ChannelMetadata] = []
-
-    nodes, output = generate_network(
+    nodes, result = generate_network(
         ctx,
         comm,
         ir,
@@ -702,7 +697,6 @@ def execute_ir_on_rank(
         stats,
         ir_context=ir_context,
         collective_id_map=collective_id_map,
-        metadata_collector=metadata_collector,
         quent_operator_map=quent_operator_map,
         quent_query_worker_state=quent_query_worker_state,
     )
@@ -731,28 +725,9 @@ def execute_ir_on_rank(
         else:
             raise
 
-    messages = output.release()
-    if messages:
-        br = ctx.br()
-        with ir_context.maybe_result_materialization_context(
-            ir,
-            br,
-            quent_query_worker_state=quent_query_worker_state,
-            quent_operator_map=quent_operator_map,
-        ) as materialize_context:
-            chunks = [
-                TableChunk.from_message(msg, br=br).make_available_and_spill(
-                    br, allow_overbooking=True, reservation_context=materialize_context
-                )
-                for msg in messages
-            ]
-        dfs = [chunk_to_frame(chunk, ir) for chunk in chunks]
-        df = _concat(*dfs, context=ir_context)
-    else:
-        stream = ir_context.get_cuda_stream()
-        chunk = empty_table_chunk(ir, ctx, stream)
-        df = chunk_to_frame(chunk, ir)
-    return df, metadata_collector
+    if result.df is None:
+        raise RuntimeError("The streaming network finished without a result.")
+    return result.df, result.metadata
 
 
 _RESERVED_EXECUTOR_KEYS: frozenset[str] = frozenset(

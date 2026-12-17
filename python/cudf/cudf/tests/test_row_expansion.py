@@ -12,6 +12,7 @@ import cudf
 from cudf.core._compat import PANDAS_GE_31
 from cudf.errors import MixedTypeError
 from cudf.testing import assert_eq
+from cudf.testing._utils import expect_warning_if
 
 
 @pytest.mark.parametrize("name", ["x", "new", float("nan")])
@@ -135,6 +136,41 @@ def test_partial_boolean_column_expansion(indexer, compatible):
     assert actual["flag"].to_arrow().to_pylist() == [True, None]
 
 
+@pytest.mark.parametrize("value", [None, pd.NA])
+@pytest.mark.parametrize("operation", ["loc", "append", "where", "inplace"])
+def test_expanded_boolean_missing_replacement(value, operation):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"x": [1, 2]})
+        frame.loc[0, "flag"] = True
+        series = frame["flag"]
+        with pytest.raises(MixedTypeError, match="requires object storage"):
+            if operation == "loc":
+                series.loc[[0, 1]] = [value, True]
+            elif operation == "append":
+                series.loc[2] = value
+            else:
+                series.where(
+                    [False, False],
+                    [value, True],
+                    inplace=operation == "inplace",
+                )
+        assert series.to_arrow().to_pylist() == [True, None]
+
+
+def test_expanded_boolean_nan_replacement():
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"x": [1, 2]})
+        frame.loc[0, "flag"] = True
+        series = frame["flag"]
+        kept = series.where([True, False], [None, True])
+        assert kept.to_arrow().to_pylist() == [True, True]
+        series.loc[[0, 1]] = series.iloc[::-1].reset_index(drop=True)
+        assert series.to_arrow().to_pylist() == [None, True]
+        series.loc[[0, 1]] = [False, np.nan]
+        series.loc[2] = np.nan
+        assert series.to_arrow().to_pylist() == [False, None, None]
+
+
 @pytest.mark.parametrize(
     "label", [np.int64(2), np.uint8(2), True, np.bool_(True)]
 )
@@ -201,12 +237,26 @@ def test_series_loc_append_rechecks_row_created_by_warning(monkeypatch):
 
 
 def test_loc_expansion_keeps_distinct_column_labels():
-    frame = cudf.DataFrame({2**53: [1], 2**53 + 1: [2], 1.5: [3]})
+    labels = pd.Index([2**53, 2**53 + 1, 1.5], dtype=object)
+    frame = cudf.DataFrame([[1, 2, 3]], columns=labels)
     frame.loc[1] = 7
+    pd.testing.assert_index_equal(frame.columns, labels)
     assert [col.to_arrow().to_pylist() for col in frame._columns] == [
         [1, 7],
         [2, 7],
         [3, 7],
+    ]
+
+
+@pytest.mark.parametrize("same_key", [False, True])
+def test_loc_nan_column_with_wide_labels(same_key):
+    nan = float("nan")
+    frame = cudf.DataFrame({2**53: [1], 2**53 + 1: [2], nan: [3]})
+    frame.loc[0, nan if same_key else float("nan")] = 7
+    assert [col.to_arrow().to_pylist() for col in frame._columns] == [
+        [1],
+        [2],
+        [7],
     ]
 
 
@@ -345,6 +395,23 @@ def test_loc_first_row_keeps_extension_dtype(dtype, value):
     assert_eq(actual, expected)
 
 
+@pytest.mark.parametrize("size", [0, 1])
+@pytest.mark.parametrize("value", [1.5, np.pi, 16777217.0])
+def test_loc_float32_expansion(size, value):
+    expected = pd.DataFrame({"a": pd.Series([1] * size, dtype="Float32")})
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        with expect_warning_if(
+            PANDAS_GE_31 and value == 16777217.0,
+            pd.errors.Pandas4Warning,
+            match="incompatible dtype",
+        ):
+            frame.loc[size] = [value]
+    pd.testing.assert_frame_equal(
+        actual.to_pandas(), expected, check_exact=True
+    )
+
+
 @pytest.mark.parametrize("index", [["r"], ["r", "s"], ["r", "r", "s"]])
 def test_loc_new_arrow_string_column(index):
     with cudf.option_context("mode.pandas_compatible", True):
@@ -466,6 +533,10 @@ def test_loc_expanded_boolean_cast(copy, filled):
             frame.loc[0, "flag"] = True
             if filled:
                 frame.loc[1, "flag"] = False
+        objects = actual.astype({"flag": object}, copy=copy)
+        pd.testing.assert_frame_equal(objects.to_pandas(), expected)
+        flags = actual["flag"].astype(np.dtype("object"), copy=copy)
+        pd.testing.assert_series_equal(flags.to_pandas(), expected["flag"])
         result = actual.astype({"flag": "bool"}, copy=copy)
         assert_eq(result, expected.astype({"flag": "bool"}))
         assert result.dtypes["flag"] == np.dtype("bool")
@@ -473,19 +544,22 @@ def test_loc_expanded_boolean_cast(copy, filled):
         assert_eq(actual, expected)
 
 
+@pytest.mark.parametrize("dtype", ["bool", "boolean", "bool[pyarrow]"])
 @pytest.mark.parametrize("reverse", [True, False])
 @pytest.mark.parametrize(
-    "empty,ignore_index", [(False, True), (True, True), (True, False)]
+    "empty,ignore_index",
+    [(None, True), ("expanded", True), ("expanded", False), ("plain", False)],
 )
-def test_loc_expanded_boolean_concat(reverse, empty, ignore_index):
+def test_loc_expanded_boolean_concat(dtype, reverse, empty, ignore_index):
     with cudf.option_context("mode.pandas_compatible", True):
         frame = cudf.DataFrame({"a": [1, 2]})
         frame.loc[0, "flag"] = True
         frame.loc[1, "flag"] = False
         expanded = frame["flag"]
+        plain = cudf.Series([False], dtype=dtype)
         inputs = [
-            cudf.Series([False]),
-            expanded.iloc[:0] if empty else expanded,
+            plain.iloc[:0] if empty == "plain" else plain,
+            expanded.iloc[:0] if empty == "expanded" else expanded,
         ]
         if reverse:
             inputs.reverse()
@@ -495,6 +569,22 @@ def test_loc_expanded_boolean_concat(reverse, empty, ignore_index):
         )
         assert actual.dtype == np.dtype("bool")
         pd.testing.assert_series_equal(actual.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("dtype", ["bool", "boolean", "bool[pyarrow]"])
+@pytest.mark.parametrize("values", [[None], [False, None]])
+@pytest.mark.parametrize("as_series", [False, True])
+def test_loc_expanded_boolean_concat_distinct_nulls(dtype, values, as_series):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"a": [1, 2]})
+        frame.loc[0, "flag"] = True
+        expanded = frame["flag"]
+        other = cudf.Series(values, dtype=dtype, name="flag")
+        if not as_series:
+            expanded, other = expanded.to_frame(), other.to_frame()
+        for inputs in ([expanded, other], [other, expanded]):
+            with pytest.raises(MixedTypeError):
+                cudf.concat(inputs, ignore_index=True)
 
 
 @pytest.mark.parametrize(
@@ -592,13 +682,14 @@ def test_loc_warning_handler_mutates_column_selector(monkeypatch, box):
 
 
 @pytest.mark.parametrize("width", [32, 64])
-def test_loc_range_extension_at_dtype_limit(width):
+@pytest.mark.parametrize("gap", [0, 1])
+def test_loc_range_extension_at_dtype_limit(width, gap):
     stop = 2 ** (width - 1)
     with cudf.option_context("default_integer_bitwidth", width):
         series = cudf.Series([1], index=cudf.RangeIndex(stop - 1, stop))
-        series.loc[np.uint64(stop)] = 2
+        series.loc[np.uint64(stop + gap)] = 2
         assert series.index.dtype.kind in "iu"
-        assert series.index.to_arrow().to_pylist() == [stop - 1, stop]
+        assert series.index.to_arrow().to_pylist() == [stop - 1, stop + gap]
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
@@ -638,7 +729,7 @@ def test_loc_warning_handler_changes_promotion(monkeypatch, dtype, swap):
     assert_eq(frame, pd.DataFrame({"a": [1.0] if swap else [1], "b": [2]}))
 
 
-@pytest.mark.parametrize("dtypes", [{}, {"a": "float64"}])
+@pytest.mark.parametrize("dtypes", [{}, {"a": "float64"}, {"flag": object}])
 def test_loc_expanded_boolean_noop_cast_is_independent(dtypes):
     with cudf.option_context("mode.pandas_compatible", True):
         frame = cudf.DataFrame({"a": [1, 2]})
@@ -663,12 +754,34 @@ def test_loc_expanded_boolean_to_numpy():
             assert np.isnan(result[1])
 
 
-@pytest.mark.parametrize("label", [0.0, 0.5, np.float32(-0.5)])
-def test_loc_float_label_on_integer_index(label):
-    expected = pd.DataFrame({"a": [10, 20, 30]}, index=[0, 2, 5])
+@pytest.mark.parametrize("dtype", ["int64", "Int8", "UInt8"])
+@pytest.mark.parametrize("label", [0.0, 0.5, np.float32(-0.5), 256])
+def test_loc_numeric_label_on_integer_index(dtype, label):
+    expected = pd.DataFrame(
+        {"a": [10, 20, 30]}, index=pd.Index([0, 2, 5], dtype=dtype)
+    )
     actual = cudf.from_pandas(expected)
     for frame in (expected, actual):
         frame.loc[label, "new"] = 7
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("label", [0.0, 0.5, 256])
+def test_series_loc_nullable_integer_index(label):
+    expected = pd.Series([10, 20, 30], index=pd.Index([0, 2, 5], dtype="Int8"))
+    actual = cudf.from_pandas(expected)
+    for series in (expected, actual):
+        series.loc[label] = 7
+    assert_eq(actual, expected)
+
+
+def test_loc_new_column_float32_index():
+    expected = pd.DataFrame(
+        {"a": [10]}, index=pd.Index([1.0], dtype="float32")
+    )
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.loc[1.0 + 2**-25, "new"] = 7
     assert_eq(actual, expected)
 
 
@@ -679,6 +792,21 @@ def test_select_dtypes_float64_does_not_match_integer():
         assert_eq(
             actual.select_dtypes(include=np.dtype("float64")), actual[["f"]]
         )
+
+
+@pytest.mark.parametrize("na_value", [None, pd.NA])
+def test_loc_expanded_boolean_to_numpy_mixed_missing(na_value):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"x": [1.0, None]})
+        frame.loc[0, "flag"] = True
+        frame["valid_nan"] = cudf.Series([1.0, np.nan], nan_as_null=False)
+        frame["integer"] = cudf.Series([1, None], dtype="Int64")
+        frame["text"] = cudf.Series(["a", None], dtype="string")
+        frame["complete"] = [1, 2]
+        result = frame.to_numpy(na_value=na_value)
+    assert result[0].tolist() == [1.0, True, 1.0, 1, "a", 1]
+    assert all(value is na_value for value in result[1, :-1])
+    assert result[1, -1] == 2
 
 
 @pytest.mark.parametrize("kind", ["datetime64", "timedelta64"])

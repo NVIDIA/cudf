@@ -395,6 +395,28 @@ def test_loc_expanded_boolean_explicit_missing(monkeypatch, value, operation):
     assert np.isnan(result.iloc[2])
 
 
+@pytest.mark.parametrize("value", [None, pd.NA])
+@pytest.mark.parametrize("operation", ["loc", "where", "inplace", "append"])
+def test_loc_expanded_boolean_missing_elements(monkeypatch, value, operation):
+    with monkeypatch.context() as context:
+        _, actual = _expand_boolean_row(context)
+        series = actual["y"]
+    if operation == "loc":
+        series.loc[[0, 1]] = [value, True]
+    elif operation == "append":
+        series.loc[3] = value
+    else:
+        result = series.where(
+            [False, False, True],
+            [value, True, True],
+            inplace=operation == "inplace",
+        )
+        if operation == "where":
+            series = result
+    assert series.iloc[3 if operation == "append" else 0] is value
+    assert np.isnan(series.iloc[2])
+
+
 @pytest.mark.parametrize("filled", [False, True])
 @pytest.mark.parametrize("side", ["left", "right", "both"])
 def test_loc_expanded_boolean_arithmetic(filled, side):

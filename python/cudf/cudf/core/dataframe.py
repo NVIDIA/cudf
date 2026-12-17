@@ -361,12 +361,13 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
             # Staging and warning retries need the same column selection.
             key = (key[0], list(key[1]))
 
-        # Distinct NaN objects can denote the same column in pandas,
-        # even though lookup in the underlying mapping compares identity.
-        if is_scalar(key[1]) and pd.isna(key[1]):
-            pos = self._frame._data.to_pandas_index.get_indexer([key[1]])[0]
-            if pos != -1:
-                key = key[0], self._frame._data.names[pos]
+        # Distinct NaNs denote the same column. Search the stored labels
+        # because converting wide integers to float can collapse other keys.
+        if isinstance(key[1], (float, np.floating)) and np.isnan(key[1]):
+            for name in self._frame._column_names:
+                if isinstance(name, (float, np.floating)) and np.isnan(name):
+                    key = key[0], name
+                    break
         try:
             columns_df = self._frame._get_columns_by_label(key[1])
         except KeyError:
@@ -532,6 +533,17 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                                 ):
                                     columns[i] = column_empty(
                                         1, dtype=old.dtype
+                                    )
+                                    continue
+                                if (
+                                    isinstance(old.dtype, pd.Float32Dtype)
+                                    and new.dtype.kind == "f"
+                                ):
+                                    columns[i] = _append_new_row(
+                                        old,
+                                        row.iloc[i],
+                                        cast_warnings=self._cast_warnings,
+                                        name=self._frame._column_names[i],
                                     )
                                     continue
                                 if (
@@ -9989,12 +10001,7 @@ def _find_common_dtypes_and_categories(
         # If all the non-null dtypes are int/float, find a common dtype
         if all(is_dtype_obj_numeric(col.dtype) for col in cols):
             dtype = find_common_type([col.dtype for col in cols])
-            # An expanded boolean carries its object dtype in metadata.
-            # Keep nullable boolean storage if it also represents pd.NA.
-            if dtype.kind == "b" and all(
-                isinstance(col.dtype, np.dtype) or not col.has_nulls()
-                for col in cols
-            ):
+            if dtype.kind == "b":
                 dtype = next(
                     (col.dtype for col in cols if col._is_pandas_object), dtype
                 )
@@ -10019,11 +10026,14 @@ def _cast_cols_to_common_dtypes(col_idxs, list_of_columns, dtypes, categories):
     # and back-fill missing columns with all-null columns
     for idx in col_idxs:
         dtype = dtypes[idx]
+        object_bool = ColumnBase._is_pandas_object_dtype(dtype)
         for cols in list_of_columns:
             # If column not in this df, fill with an all-null column
             if idx >= len(cols) or cols[idx] is None:
                 n = len(next(x for x in cols if x is not None))
                 cols[idx] = column_empty(row_count=n, dtype=dtype)
+            elif object_bool:
+                cols[idx] = cols[idx]._as_pandas_object_bool(dtype)
             else:
                 # If column is categorical, rebase the codes with the
                 # combined categories, and cast the new codes to the

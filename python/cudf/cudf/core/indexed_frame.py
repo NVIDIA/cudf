@@ -352,10 +352,14 @@ class _FrameIndexer:
                 raise MixedTypeError(
                     "Boolean and integer index labels require object storage"
                 )
-            if is_integer(label) and int(label) == int(idx[-1]) + idx.step:
+            if is_integer(label):
+                # Avoid promoting a signed index and a uint64 label to float.
                 label = int(label)
                 limits = np.iinfo(idx.dtype)
-                if limits.min <= label <= limits.max:
+                if (
+                    limits.min <= label <= limits.max
+                    and label == int(idx[-1]) + idx.step
+                ):
                     return cudf.RangeIndex(
                         start=idx.start,
                         stop=idx.stop + idx.step,
@@ -449,8 +453,12 @@ class _FrameIndexer:
         return col
 
     def _append_value(self, col, value, name=None):
-        # Casting NaN directly to bool produces True. A Series also
-        # normalizes None and pd.NA to NaN on expansion.
+        if col._is_pandas_object:
+            value = col._normalize_pandas_object_scalar(value)
+            if value is None:
+                return self._append_missing(col, name)
+        # Casting NaN directly to bool produces True. An ordinary boolean
+        # Series also normalizes None and pd.NA to NaN on expansion.
         if col.dtype.kind == "b" and (
             isinstance(value, (float, np.floating))
             and np.isnan(value)
@@ -502,6 +510,15 @@ class _FrameIndexer:
                 # In 3.1 only unassigned integer columns need a NaN.
                 col = col.astype(np.dtype("float64"))
             if selected:
+                # pandas 3.0 concatenates a full row at its inferred precision.
+                if (
+                    not PANDAS_GE_31
+                    and not partial
+                    and isinstance(col.dtype, pd.Float32Dtype)
+                    and isinstance(items[name], (float, np.float64))
+                    and not np.isnan(items[name])
+                ):
+                    col = col.astype(pd.Float64Dtype())
                 new = self._append_value(col, items[name], name)
             elif isinstance(col, CategoricalColumn):
                 codes = col.codes.append(
@@ -7844,6 +7861,19 @@ def _append_new_row(
         else None,
     )
     if (
+        cast_warnings is not None
+        and isinstance(col.dtype, pd.Float32Dtype)
+        and isinstance(value, (float, np.floating))
+        and not np.isnan(value)
+    ):
+        # pandas 3.1 uses an absolute tolerance for nullable Float32
+        # downcasts. A range check alone misses changes such as 2**24 + 1.
+        with np.errstate(over="ignore"):
+            keep = np.isclose(
+                float(value), float(np.float32(value)), rtol=0, atol=5e-4
+            )
+        to_type = col.dtype if keep else pd.Float64Dtype()
+    elif (
         PANDAS_GE_31
         and is_dtype_obj_string(col.dtype)
         and is_dtype_obj_string(val_col.dtype)

@@ -63,7 +63,6 @@ from cudf.core.mixins import NoNewAttributesMixin
 from cudf.core.resample import SeriesResampler
 from cudf.core.single_column_frame import SingleColumnFrame
 from cudf.core.udf.mlir_backend.scalar_function import SeriesApplyKernel
-from cudf.errors import MixedTypeError
 from cudf.utils import docutils
 from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.docutils import copy_docstring
@@ -362,6 +361,10 @@ class _SeriesLocIndexer(_FrameIndexer):
             arg = arg[0]
         if _is_scalar_or_zero_d_array(arg):
             index_dtype = self._frame.index.dtype
+            if index_dtype.kind in "iu" and is_pandas_nullable_numpy_dtype(
+                index_dtype
+            ):
+                index_dtype = index_dtype.numpy_dtype
             if (
                 (is_integer(arg) or isinstance(arg, (float, np.floating)))
                 and not isinstance(self._frame.index, RangeIndex)
@@ -1644,12 +1647,7 @@ class Series(SingleColumnFrame, IndexedFrame):
             (obj.dtype for obj in objs if obj._column._is_pandas_object),
             None,
         )
-        if object_bool is not None and any(
-            obj.dtype != object_bool for obj in objs
-        ):
-            raise MixedTypeError("Mixed boolean values require object storage")
-
-        if len(objs) > 1:
+        if object_bool is None and len(objs) > 1:
             dtype_mismatch = False
             for obj in objs[1:]:
                 if (
@@ -1680,12 +1678,17 @@ class Series(SingleColumnFrame, IndexedFrame):
                 common_dtype = find_common_type([obj.dtype for obj in objs])
                 objs = [obj.astype(common_dtype) for obj in objs]
 
-        col = concat_columns([o._column for o in objs])
+        if object_bool is not None:
+            columns = [
+                o._column._as_pandas_object_bool(object_bool) for o in objs
+            ]
+        else:
+            columns = [o._column for o in objs]
+        col = concat_columns(columns)
 
         if len(objs):
             local_time = col.__dict__.get("_local_time")
-            dtype = objs[0].dtype if object_bool is None else object_bool
-            col = ColumnBase.create(col.plc_column, dtype)
+            col = ColumnBase.create(col.plc_column, columns[0].dtype)
             if local_time is not None and isinstance(
                 col, cudf.core.column.datetime.DatetimeTZColumn
             ):

@@ -218,6 +218,42 @@ def test_as_list_rejects_duration_timestamp_coercion(
     )
 
 
+@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
+@pytest.mark.parametrize("source", ["date_to_datetime_ns", "uint64_to_int64"])
+def test_as_list_rejects_overflowing_coercion(
+    in_memory_engine: pl.GPUEngine, source: str
+) -> None:
+    if source == "date_to_datetime_ns":
+        other = pl.Series([0], dtype=pl.Datetime("ns"))
+    else:
+        other = pl.Series([2**63], dtype=pl.UInt64)
+    lf = pl.LazyFrame({"a": [date(2500, 1, 1)], "b": other})
+    assert_ir_translation_raises(
+        lf.select(pl.list("a", "b")), in_memory_engine, NotImplementedError
+    )
+
+
+@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
+@pytest.mark.parametrize(
+    "dtypes",
+    [
+        (pl.Date, pl.Datetime("ms")),
+        (pl.Datetime("ns"), pl.Datetime("ms")),
+        (pl.Date, pl.Int32),
+    ],
+)
+def test_as_list_temporal_coercion(
+    engine: pl.GPUEngine, dtypes: tuple[pl.DataType, pl.DataType]
+) -> None:
+    lf = pl.LazyFrame(
+        {
+            "a": pl.Series([-1, None, 1], dtype=pl.Int32).cast(dtypes[0]),
+            "b": pl.Series([-1, 0, 1], dtype=pl.Int32).cast(dtypes[1]),
+        }
+    )
+    assert_gpu_result_equal(lf.select(pl.list("a", "b")), engine=engine)
+
+
 @pytest.mark.parametrize("inner", [pl.Int64, pl.String])
 def test_list_len(engine: pl.GPUEngine, inner: pl.DataType) -> None:
     lf = pl.LazyFrame(

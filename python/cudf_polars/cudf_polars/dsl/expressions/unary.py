@@ -50,6 +50,45 @@ def _integer_range(dtype: plc.DataType) -> tuple[int, int]:
     return 0, (1 << bits) - 1
 
 
+_TIMESTAMP_NANOSECONDS = {
+    plc.TypeId.TIMESTAMP_DAYS: 86_400 * 10**9,
+    plc.TypeId.TIMESTAMP_SECONDS: 10**9,
+    plc.TypeId.TIMESTAMP_MILLISECONDS: 10**6,
+    plc.TypeId.TIMESTAMP_MICROSECONDS: 10**3,
+    plc.TypeId.TIMESTAMP_NANOSECONDS: 1,
+}
+
+
+def _storage_range(dtype: plc.DataType) -> tuple[int, int] | None:
+    """Inclusive (min, max) of the integer storage of an integer or timestamp type."""
+    if dtype.id() in _INTEGER_BITS:
+        return _integer_range(dtype)
+    if plc.traits.is_timestamp(dtype):
+        bits = 8 * plc.types.size_of(dtype)
+        return -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+    return None
+
+
+def _cast_can_overflow(source: plc.DataType, target: plc.DataType) -> bool:
+    """Whether a cast from source to target can produce values outside target's range."""
+    source_range = _storage_range(source)
+    target_range = _storage_range(target)
+    if source_range is None or target_range is None:
+        return False
+    if plc.traits.is_timestamp(target):
+        if not plc.traits.is_timestamp(source):
+            return True
+        scale = max(
+            _TIMESTAMP_NANOSECONDS[source.id()] // _TIMESTAMP_NANOSECONDS[target.id()],
+            1,
+        )
+    else:
+        scale = 1
+    source_min, source_max = source_range
+    target_min, target_max = target_range
+    return source_min * scale < target_min or source_max * scale > target_max
+
+
 def _make_groupby(
     table: plc.Table,
     keys: Sequence[Column],
@@ -426,6 +465,12 @@ class UnaryFunction(Expr):
                     raise NotImplementedError(
                         f"as_list cannot cast {child.dtype.id().name} "
                         f"to {inner_dtype.id().name}"
+                    )
+                if _cast_can_overflow(child.dtype.plc_type, inner_dtype.plc_type):
+                    raise NotImplementedError(
+                        f"as_list does not support coercion from "
+                        f"{child.dtype.id().name} to {inner_dtype.id().name} "
+                        "because values can overflow"
                     )
                 if (
                     inner_dtype.id() == plc.TypeId.STRING

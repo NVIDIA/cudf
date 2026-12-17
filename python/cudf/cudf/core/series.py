@@ -1165,14 +1165,14 @@ class Series(SingleColumnFrame, IndexedFrame):
         level : int, str, or list of these, default last level
             Level(s) to unstack, can pass level name.
         fill_value
-            Non-functional argument provided for compatibility with Pandas.
+            Only ``None`` is supported.
         sort : bool, default True
-            Sort the level(s) in the resulting MultiIndex columns.
+            Only ``True`` is supported.
 
         Returns
         -------
-        DataFrame
-            Unstacked Series.
+        DataFrame or Series
+            Unstacked data, or the Series if no levels were selected.
 
         Examples
         --------
@@ -1199,6 +1199,34 @@ class Series(SingleColumnFrame, IndexedFrame):
             raise ValueError(
                 "index must be a MultiIndex to unstack, "
                 f"{type(self.index)} was passed"
+            )
+        if self.empty:
+            if fill_value is not None:
+                raise NotImplementedError("fill_value is not supported.")
+            if sort is False:
+                raise NotImplementedError(f"{sort=} is not supported.")
+            # DataFrame.unstack rejects empty inputs. Build the two axes
+            # directly, preserving unused levels on MultiIndex columns.
+            keys = [level] if is_scalar(level) else level
+            selected = [self.index._level_index_from_level(k) for k in keys]
+            remaining = [
+                i for i in range(self.index.nlevels) if i not in selected
+            ]
+            labels = self.index.levels
+
+            def empty_axis(positions, *, keep_unused=False):
+                levels = [labels[i] for i in positions]
+                if len(levels) == 1:
+                    return levels[0][:0]
+                return cudf.MultiIndex(
+                    levels=levels if keep_unused else [x[:0] for x in levels],
+                    codes=[[] for _ in positions],
+                    names=[self.index.names[i] for i in positions],
+                )
+
+            return cudf.DataFrame(
+                index=empty_axis(remaining),
+                columns=empty_axis(selected, keep_unused=True),
             )
         if not self.index.is_unique:
             raise ValueError(

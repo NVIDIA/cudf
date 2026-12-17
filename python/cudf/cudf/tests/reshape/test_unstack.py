@@ -165,3 +165,21 @@ def test_series_unstack_duplicate_entries(key):
     with pytest.raises(ValueError, match="Index contains duplicate entries"):
         gs.unstack()
     assert_eq(ps.unstack([]), gs.unstack([]))
+
+
+@pytest.mark.parametrize("level", [-1, "year", ["value", "year"]])
+def test_series_unstack_empty(level):
+    index = pd.MultiIndex.from_product(
+        [pd.Index([1, 2], dtype="int8"), pd.Categorical(["a", "b"]), [1.5]],
+        names=["year", "key", "value"],
+    )[:0]
+    ps = pd.Series(index=index, dtype="int64")
+    gs = cudf.from_pandas(ps)
+    assert_eq(ps.unstack(level), gs.unstack(level))
+
+
+def test_series_unstack_empty_preserves_axis_names():
+    index = pd.MultiIndex.from_arrays([[], []], names=["row", "col"])
+    ps = pd.Series(index=index, dtype="float64")
+    gs = cudf.from_pandas(ps)
+    assert_eq(ps.unstack(), gs.unstack())

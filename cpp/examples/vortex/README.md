@@ -73,6 +73,11 @@ cd cpp/examples/vortex/build
 ./vortex --compare lineitem-sf10.parquet lineitem-sf10.vortex --columns l_shipdate
 ```
 
+## Scan and write options
+
+- `--workers N` sets the number of Vortex background workers. Use `auto` for
+  all but one hardware thread. Writes default to `auto`, reads to `0`.
+
 ## Setup
 
 [Pixi](https://pixi.sh/latest/installation/) provides libcudf, the CUDA toolkit

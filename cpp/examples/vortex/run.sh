@@ -7,9 +7,7 @@ set -euo pipefail
 readonly pixi_installer=https://pixi.sh/install.sh
 readonly vortex_url=https://github.com/vortex-data/vortex.git
 readonly scale_factor=10
-readonly lineitem_file="build/lineitem-sf$scale_factor.vortex"
 readonly lineitem_parquet="build/lineitem-sf$scale_factor.parquet"
-compare=false
 
 # Show how to scan NDS-H data or work with local files.
 usage() {
@@ -27,7 +25,10 @@ Usage: $0 --ndsh [--compare]
   --roundtrip  Write a temporary Vortex file, read it on the GPU and check it against the input.
   --compare    Check that both files return the same data and compare read times.
 
-Add --ref REF to any command to use a tag, branch or full commit SHA instead of the latest release.
+Options (before --columns):
+  --workers N  Set the number of background workers. Use auto for all but one
+               hardware thread. Defaults: auto for writes, 0 for reads.
+  --ref REF    Use a Vortex tag, branch or full commit SHA instead of the latest release.
 
 Examples from the cuDF root:
   ./cpp/examples/vortex/run.sh --ndsh --compare
@@ -35,7 +36,7 @@ Examples from the cuDF root:
   ./cpp/examples/vortex/run.sh --convert orders.parquet orders.vortex
   ./cpp/examples/vortex/run.sh --roundtrip orders.parquet
   ./cpp/examples/vortex/run.sh --roundtrip orders.vortex
-  ./cpp/examples/vortex/run.sh --scan orders.vortex
+  ./cpp/examples/vortex/run.sh --scan orders.vortex --workers auto
   ./cpp/examples/vortex/run.sh --scan data/*.vortex --columns price quantity
   ./cpp/examples/vortex/run.sh --compare orders.parquet orders.vortex
 
@@ -66,7 +67,7 @@ ensure_pixi() {
   return 1
 }
 
-# Run a command with libcudf and the toolchain from Vortex's vortex-cuda/pixi.toml.
+# Use the same Pixi environment for the Rust library, C++ example and data generator.
 with_pixi() {
   pixi exec -c rapidsai -c conda-forge \
     -s 'libcudf=26.06.01=cuda13_*' -s 'cuda-version=13.4' -s cuda-nvcc -s cuda-nvrtc \
@@ -134,10 +135,11 @@ build_example() {
   with_pixi cmake --build build -- --quiet
 }
 
-# Cache the Vortex file and keep Parquet only when comparing reads.
+# Generate Parquet in a temporary directory so an interrupted run leaves no partial file.
 prepare_lineitem() (
-  local parquet=$lineitem_parquet work
-  if [[ ! -f $parquet && ( ! -f $lineitem_file || $compare == true ) ]]; then
+  local file=$1 compare=$2 parquet=$lineitem_parquet work
+  shift 2
+  if [[ ! -f $parquet && ( ! -f $file || $compare == true ) ]]; then
     work=$(mktemp -d build/lineitem.XXXXXXXX)
     trap 'rm -rf -- "$work"' EXIT
     echo "Generating lineitem at scale factor $scale_factor..."
@@ -145,46 +147,57 @@ prepare_lineitem() (
       --tables lineitem --scale-factor "$scale_factor" --output-dir "$work"
     parquet="$work/lineitem.parquet"
   fi
-  if [[ ! -f $lineitem_file ]]; then
-    build/vortex --convert "$parquet" "$lineitem_file"
-  fi
+  if [[ ! -f $file ]]; then build/vortex --convert "$parquet" "$file" "$@"; fi
   if [[ $compare == true && $parquet != "$lineitem_parquet" ]]; then
     mv -n "$parquet" "$lineitem_parquet"
   fi
 )
 
-# Time one lineitem column, or the full table if no column is specified.
-scan_lineitem() {
-  if [[ $compare == true ]]; then
-    build/vortex --compare "$lineitem_parquet" "$lineitem_file" "$@"
-  else
-    build/vortex --scan "$lineitem_file" "$@"
-  fi
-}
-
 # Scan the full table first, then each column in schema order.
 run_ndsh() {
-  local column
-  local -a columns=(
-    l_orderkey l_partkey l_suppkey l_linenumber
-    l_quantity l_extendedprice l_discount l_tax
-    l_returnflag l_linestatus l_shipdate l_commitdate
-    l_receiptdate l_shipinstruct l_shipmode l_comment
-  )
+  local ref=$1 revision column compare=false
+  local -a read_options=() write_options=() scan=(--scan)
+  shift
+  while (( $# )); do
+    case $1 in
+      --compare) compare=true; scan=(--compare "$lineitem_parquet") ;;
+      --workers)
+        if [[ ! ${2:-} =~ ^(auto|[0-9]+)$ ]]; then
+          echo '--workers requires a nonnegative integer or auto' >&2
+          exit 1
+        fi
+        read_options+=(--workers "$2")
+        write_options+=(--workers "$2")
+        shift
+        ;;
+      *) echo "Unknown --ndsh option: $1. See --help." >&2; exit 1 ;;
+    esac
+    shift
+  done
 
-  prepare_lineitem
+  ensure_pixi
+  revision=$(resolve_revision "$ref")
+  build_example "$revision"
+
+  local file="build/lineitem-sf$scale_factor.vortex"
+  prepare_lineitem "$file" "$compare" "${write_options[@]}"
+  scan+=("$file" "${read_options[@]}")
+
   echo "NDS-H SF$scale_factor lineitem: GPU read times"
   printf '%-16s ' 'All columns'
-  scan_lineitem
-  for column in "${columns[@]}"; do
+  build/vortex "${scan[@]}"
+  for column in l_orderkey l_partkey l_suppkey l_linenumber \
+                l_quantity l_extendedprice l_discount l_tax \
+                l_returnflag l_linestatus l_shipdate l_commitdate \
+                l_receiptdate l_shipinstruct l_shipmode l_comment; do
     printf '%-16s ' "$column"
-    scan_lineitem --columns "$column"
+    build/vortex "${scan[@]}" --columns "$column"
   done
 }
 
 # Build in the example directory, but resolve user file paths from the caller's directory.
 main() {
-  local ndsh=false ref='' revision caller=$PWD
+  local ndsh=false ref='' caller=$PWD
   local -a args=()
   while (( $# )); do
     case $1 in
@@ -204,33 +217,24 @@ main() {
     shift
   done
 
-  set -- "${args[@]}"
+  cd "$(dirname "$0")"
   if [[ $ndsh == true ]]; then
-    if [[ $# == 1 && $1 == --compare ]]; then
-      compare=true
-    elif (( $# )); then
-      usage >&2
-      exit 1
-    fi
-  elif ! [[ ( ${1:-} == --scan && $# -ge 2 ) ||
-            ( ${1:-} == --convert && $# -eq 3 ) ||
-            ( ${1:-} == --roundtrip && $# -eq 2 ) ||
-            ( ${1:-} == --compare && $# -ge 3 ) ]]; then
-    usage >&2
-    exit 1
+    run_ndsh "$ref" "${args[@]}"
+    return
   fi
 
+  case ${args[0]:-} in
+    --scan|--roundtrip) (( ${#args[@]} >= 2 )) || { usage >&2; exit 1; } ;;
+    --convert|--compare) (( ${#args[@]} >= 3 )) || { usage >&2; exit 1; } ;;
+    *) usage >&2; exit 1 ;;
+  esac
+
   ensure_pixi
-  cd "$(dirname "$0")"
+  local revision executable=$PWD/build/vortex
   revision=$(resolve_revision "$ref")
   build_example "$revision"
-  if [[ $ndsh == true ]]; then
-    run_ndsh
-  else
-    local executable=$PWD/build/vortex
-    cd "$caller"
-    "$executable" "$@"
-  fi
+  cd "$caller"
+  exec "$executable" "${args[@]}"
 }
 
 main "$@"

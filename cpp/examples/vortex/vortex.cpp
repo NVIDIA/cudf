@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -43,21 +44,14 @@ namespace fs       = std::filesystem;
 using clock_type   = std::chrono::steady_clock;
 using milliseconds = std::chrono::duration<double, std::milli>;
 
-// Configure cuDF's memory pool and create a Vortex CUDA session.
-//
-// Let the pool grow on demand to leave room for Vortex's decode buffers.
-auto setup_gpu()
+// Configure the shared Vortex runtime before creating the first session.
+auto setup_gpu(unsigned workers)
 {
+  vx_runtime_set_worker_threads(workers);
+
+  // Grow cuDF's pool on demand to leave room for Vortex's decode buffers.
   cudf::set_current_device_resource(rmm::mr::cuda_async_memory_resource{std::size_t{0}});
   return vortex_example::make_session();
-}
-
-// Enable parallel CPU encoding before Vortex starts its runtime.
-auto setup_writer()
-{
-  auto const cores = std::thread::hardware_concurrency();
-  if (cores > 1) { vx_runtime_set_worker_threads(cores - 1); }
-  return setup_gpu();
 }
 
 // Format row and column counts for the timing reports.
@@ -304,6 +298,18 @@ void round_trip(vx_session const* session, fs::path const& input)
                            check_ms);
 }
 
+// Leave one hardware thread for the caller in auto mode.
+unsigned worker_count(std::string_view value)
+{
+  auto const threads = std::thread::hardware_concurrency();
+  if (value == "auto") { return threads > 1 ? threads - 1 : 0; }
+  unsigned count{};
+  auto const [end, error] = std::from_chars(value.data(), value.data() + value.size(), count);
+  if (error != std::errc{} || end != value.data() + value.size() || count > threads) {
+    throw std::invalid_argument(std::format("--workers expects auto or 0 to {}", threads));
+  }
+  return count;
+}
 }  // namespace
 
 // Convert, round-trip, scan or compare files.
@@ -312,6 +318,7 @@ int main(int argc, char** argv)
   try {
     std::string_view const action = argc > 1 ? argv[1] : "";
     bool const writing            = action == "--convert" || action == "--roundtrip";
+    std::string_view workers      = writing ? "auto" : "0";
     std::vector<char const*> files;
     std::span<char const* const> columns;
     for (int i = 2; i < argc; ++i) {
@@ -320,6 +327,9 @@ int main(int argc, char** argv)
         columns = {argv + i + 1, argv + argc};
         if (columns.empty()) { throw std::invalid_argument("--columns requires a column name"); }
         break;
+      } else if (arg == "--workers") {
+        if (++i == argc) { throw std::invalid_argument("--workers needs a count or auto"); }
+        workers = argv[i];
       } else if (arg.starts_with("--")) {
         throw std::invalid_argument(std::format("Unknown option: {}", arg));
       } else {
@@ -332,7 +342,7 @@ int main(int argc, char** argv)
     }
 
     // Start the runtime only after validating the command.
-    auto make_session = [&] { return writing ? setup_writer() : setup_gpu(); };
+    auto make_session = [&] { return setup_gpu(worker_count(workers)); };
     if (action == "--convert" && files.size() == 2) {
       convert_parquet(make_session().get(), files[0], files[1]);
     } else if (action == "--roundtrip" && files.size() == 1) {
@@ -349,7 +359,8 @@ int main(int argc, char** argv)
       std::cerr << "Usage: vortex --convert INPUT.parquet NEW_OUTPUT.vortex\n"
                    "       vortex --roundtrip INPUT.{parquet,vortex}\n"
                    "       vortex --scan INPUT.vortex [INPUT.vortex ...] [--columns COLUMN ...]\n"
-                   "       vortex --compare INPUT.parquet INPUT.vortex [--columns COLUMN ...]\n";
+                   "       vortex --compare INPUT.parquet INPUT.vortex [--columns COLUMN ...]\n"
+                   "Add --workers N|auto before --columns to set Vortex background workers.\n";
       return action == "--help" || action == "-h" ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 

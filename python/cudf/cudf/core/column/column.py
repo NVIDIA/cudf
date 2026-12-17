@@ -736,6 +736,24 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     def dtype(self) -> DtypeObj:
         return self._dtype
 
+    @staticmethod
+    def _is_pandas_object_dtype(dtype: DtypeObj) -> bool:
+        return (
+            isinstance(dtype, np.dtype)
+            and dtype.kind == "b"
+            and dtype.metadata is not None
+            and bool(dtype.metadata.get("cudf_pandas_object"))
+        )
+
+    @property
+    def _is_pandas_object(self) -> bool:
+        return self._is_pandas_object_dtype(self.dtype)
+
+    @property
+    def _pandas_dtype(self) -> DtypeObj:
+        """Logical dtype for pandas, even after filling the last missing value."""
+        return np.dtype("object") if self._is_pandas_object else self.dtype
+
     @cached_property
     def size(self) -> int:
         return self.plc_column.size()
@@ -1190,6 +1208,12 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             # xref https://github.com/NVIDIA/cudf/issues/21120
             # TODO: Revisit using pa_array.to_pandas() once pandas 3.0 is supported
             np_array = pa_array.to_numpy(zero_copy_only=False, writable=True)
+            if self._is_pandas_object:
+                # Arrow uses None for null booleans. pandas expansion uses
+                # object NaN while cuDF retains the boolean mask on device.
+                np_array = np_array.astype(object, copy=False)
+                if pa_array.null_count:
+                    np_array[pd.isna(np_array)] = np.nan
             return pd.Index(
                 np_array,
                 dtype=np_array.dtype,
@@ -2345,6 +2369,12 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     def astype(self, dtype: DtypeObj, copy: bool | None = False) -> ColumnBase:
         if self.dtype == dtype:
             result = self
+            if self._is_pandas_object and not self._is_pandas_object_dtype(
+                dtype
+            ):
+                # A missing value in a pandas object column casts as bool(NaN).
+                col = self.fillna(True) if self.has_nulls() else self
+                result = ColumnBase.create(col.plc_column, dtype)
         elif isinstance(dtype, CategoricalDtype):
             result = self.as_categorical_column(dtype)
         elif len(self) == 0:

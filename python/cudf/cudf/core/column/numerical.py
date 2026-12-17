@@ -102,8 +102,10 @@ class NumericalColumn(NumericalBaseColumn):
 
     @property
     def _PANDAS_NA_VALUE(self) -> ScalarLike:
-        """Float columns return np.nan as NA value in pandas compatibility mode."""
-        if self.dtype.kind == "f" and isinstance(self.dtype, np.dtype):
+        """NumPy floats and expanded pandas booleans use NaN for missing values."""
+        if isinstance(self.dtype, np.dtype) and (
+            self.dtype.kind == "f" or self._pandas_dtype == np.dtype("object")
+        ):
             return np.nan
         return super()._PANDAS_NA_VALUE
 
@@ -288,6 +290,8 @@ class NumericalColumn(NumericalBaseColumn):
 
     def element_indexing(self, index: int) -> ScalarLike | None:
         result = super().element_indexing(index)
+        if result is np.nan and self.dtype.kind == "b":
+            return result
         if isinstance(result, (int, float, bool)):
             return self.dtype.type(result)
         return result
@@ -408,6 +412,18 @@ class NumericalColumn(NumericalBaseColumn):
             "__eq__",
             "__ne__",
         }
+        if (
+            op not in cmp_ops
+            and op not in {"NULL_EQUALS", "NULL_NOT_EQUALS"}
+            and (
+                self._is_pandas_object
+                or isinstance(other, ColumnBase)
+                and other._is_pandas_object
+            )
+        ):
+            # Python object arithmetic (e.g. True + True == 2) cannot use
+            # a boolean result buffer. Let pandas determine the result.
+            raise NotImplementedError("Arithmetic requires object storage")
         out_dtype = None
         if op in {"__truediv__", "__rtruediv__"}:
             # Division with integer types results in a suitable float.
@@ -750,14 +766,17 @@ class NumericalColumn(NumericalBaseColumn):
             cudf.get_option("mode.pandas_compatible")
             and op in cmp_ops
             and not is_pandas_nullable_extension_dtype(self.dtype)
-            and self.dtype.kind != "b"
+            and (
+                self._pandas_dtype.kind != "b"
+                or isinstance(other, ColumnBase)
+                and other._is_pandas_object
+            )
         ):
             # For numeric dtypes, pandas converts nulls to NaN and the
             # comparison follows NumPy semantics (NaN == anything is False,
-            # NaN != anything is True). Fill so we match that. Bool dtype
-            # is excluded: a nullable cudf bool column maps to pandas'
-            # ``boolean`` extension dtype, which preserves nulls in
-            # comparisons.
+            # NaN != anything is True). An expanded object column follows
+            # this rule even with boolean storage. Ordinary and nullable
+            # boolean columns retain their masks.
             res = res.fillna(op == "__ne__")
         return res
 

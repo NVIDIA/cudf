@@ -1506,6 +1506,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         result_dict = dict(self._dtypes)
         if cudf.get_option("mode.pandas_compatible"):
             for key, value in result_dict.items():
+                if ColumnBase._is_pandas_object_dtype(value):
+                    result_dict[key] = np.dtype("object")
                 if isinstance(
                     value,
                     (
@@ -7864,6 +7866,16 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             ) or entry is float:
                 # np.dtype("float") coerces to np.float64 from Numpy 1.20
                 return (np.float64, np.float32)
+            elif isinstance(entry, np.dtype):
+                return (entry.type,)
+            elif (
+                isinstance(entry, str) and entry == "number"
+            ) or entry is np.number:
+                return (np.number,)
+            elif entry in ("bool", bool, np.bool_):
+                return (np.bool_,)
+            elif entry in ("object", object, np.object_):
+                return (np.object_,)
             return (pd.core.dtypes.common.infer_dtype_from_object(entry),)
 
         include, exclude = (
@@ -7887,6 +7899,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             )
 
         def dtype_predicate(dtype, dtypes_set):
+            if ColumnBase._is_pandas_object_dtype(dtype):
+                return np.object_ in dtypes_set
             if _is_categorical_dtype(dtype):
                 # cudf's CategoricalDtype.type is the categories' scalar
                 # type, so it must not participate in the generic matching

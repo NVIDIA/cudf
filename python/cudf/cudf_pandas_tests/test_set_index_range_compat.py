@@ -48,9 +48,35 @@ def test_set_index_boolean_target():
     assert_eq(expected, actual)
 
 
-def test_partial_append_preserves_unselected_boolean_column():
-    expected = pd.DataFrame({"x": [1.0], "y": [True]})
+@pytest.mark.parametrize("size", [0, 1])
+def test_partial_append_preserves_unselected_boolean_column(monkeypatch, size):
+    expected = pd.DataFrame(
+        {
+            "x": pd.Series([1.0] * size, dtype=float),
+            "y": pd.Series([True] * size, dtype=bool),
+        }
+    )
     result = xpd.DataFrame(expected.copy())
-    expected.loc[1, "x"] = 2.0
-    result.loc[1, "x"] = 2.0
+    expected.loc[size, "x"] = 2.0
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        result.loc[size, "x"] = 2.0
+        assert isinstance(result._fsproxy_wrapped, cudf.DataFrame)
+        assert result["y"].dtype == expected["y"].dtype
+        assert pd.isna(result["y"].iloc[size])
+        pd.testing.assert_series_equal(
+            result.dtypes._fsproxy_slow, expected.dtypes
+        )
+        if size:
+            pd.testing.assert_series_equal(
+                result["y"].eq(True)._fsproxy_slow, expected["y"].eq(True)
+            )
+            pd.testing.assert_series_equal(
+                result["y"].astype(bool)._fsproxy_slow,
+                expected["y"].astype(bool),
+            )
+            pd.testing.assert_frame_equal(
+                result.select_dtypes(include="object")._fsproxy_slow,
+                expected.select_dtypes(include="object"),
+            )
     pd.testing.assert_frame_equal(result._fsproxy_slow, expected)

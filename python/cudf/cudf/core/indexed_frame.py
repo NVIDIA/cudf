@@ -318,13 +318,20 @@ class _FrameIndexer:
             columns = []
             for name, col in data.items():
                 selected = name in columns_df._data
-                if (
-                    not selected
-                    and col.dtype == np.dtype("bool")
-                    and cudf.get_option("mode.pandas_compatible")
-                ):
-                    # pandas promotes a NumPy bool column on partial expansion.
-                    raise MixedTypeError("Cannot append a missing boolean")
+                if not selected and col.dtype == np.dtype("bool"):
+                    # pandas stores a missing boolean in an object column.
+                    # Keep bool data and a validity mask on the GPU.
+                    if PANDAS_GE_31 and not len(col):
+                        columns.append(
+                            column_empty(1, dtype=np.dtype("float64"))
+                        )
+                        continue
+                    col = ColumnBase.create(
+                        col.plc_column,
+                        np.dtype(
+                            "bool", metadata={"cudf_pandas_object": True}
+                        ),
+                    )
                 columns.append(
                     _append_new_row(col, value if selected else None)
                 )

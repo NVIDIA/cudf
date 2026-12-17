@@ -4944,10 +4944,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         value_vars : tuple, list, or ndarray, optional
             Column(s) to unpivot.
             default: all columns that are not set as `id_vars`.
-        var_name : scalar
-            Name to use for the `variable` column.
-            default: frame.columns.name or 'variable'
-        value_name : str
+        var_name : scalar, optional
+            Name for the column containing the unpivoted labels.
+            Defaults to the column axis name or ``"variable"`` if unnamed.
+            Native cuDF also uses ``"variable"`` if the inferred name matches
+            an ``id_vars`` label or ``value_name``. In pandas-compatible mode,
+            cuDF keeps the inferred name and rejects duplicate output labels.
+        value_name : hashable
             Name to use for the `value` column.
             default: 'value'
 

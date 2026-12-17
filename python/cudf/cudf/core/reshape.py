@@ -620,6 +620,12 @@ def _concat_impl(
         raise TypeError(f"cannot concatenate object of type {typ}")
 
 
+def _contains_numpy_temporal(name: Hashable) -> bool:
+    if isinstance(name, tuple):
+        return any(_contains_numpy_temporal(item) for item in name)
+    return isinstance(name, (np.datetime64, np.timedelta64))
+
+
 def melt(
     frame: DataFrame,
     id_vars=None,
@@ -641,12 +647,13 @@ def melt(
     value_vars : tuple, list, or ndarray, optional
         Column(s) to unpivot.
         default: all columns that are not set as `id_vars`.
-    var_name : scalar
-        Name to use for the `variable` column.
-        default: frame.columns.name or 'variable'
-        Use an explicit name distinct from the identifier and value columns
-        if the column axis name would give the result duplicate labels.
-    value_name : str
+    var_name : scalar, optional
+        Name for the column containing the unpivoted labels.
+        Defaults to the column axis name or ``"variable"`` if unnamed.
+        Native cuDF also uses ``"variable"`` if the inferred name matches
+        an ``id_vars`` label or ``value_name``. In pandas-compatible mode,
+        cuDF keeps the inferred name and rejects duplicate output labels.
+    value_name : hashable
         Name to use for the `value` column.
         default: 'value'
 
@@ -656,7 +663,11 @@ def melt(
         Melted result
 
     Difference from pandas:
-     * Does not support 'col_level' because cuDF does not have multi-index
+     * ``col_level`` is unsupported.
+     * Native cuDF substitutes ``"variable"`` for an inferred name that
+       conflicts with ``id_vars`` or ``value_name``. Pandas-compatible mode
+       rejects duplicate output names with ``ValueError`` for pandas 3.1 or
+       later and ``NotImplementedError`` for pandas 3.0.
 
     Examples
     --------
@@ -771,15 +782,15 @@ def melt(
             var_name = "variable"
 
     output_names = [*id_vars, var_name, value_name]
-    # Equal NumPy temporal scalars can hash differently across units.
-    # Count those by equality and use hash counts for other labels.
+    # Equal NumPy temporal scalars can hash differently across units,
+    # including when nested in tuple labels.
     counts = Counter(output_names)
     duplicate_names = [
         name
         for name, count in counts.items()
         if count > 1
         or (
-            isinstance(name, (np.datetime64, np.timedelta64))
+            _contains_numpy_temporal(name)
             and sum(_is_same_name(name, label) for label in output_names) > 1
         )
     ]

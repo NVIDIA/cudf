@@ -206,6 +206,32 @@ def test_melt_equal_datetime_labels_at_different_resolutions():
             )
 
 
+@pytest.mark.parametrize("melt", [cudf.melt, cudf.DataFrame.melt])
+@pytest.mark.parametrize(
+    "axis_name,value_name",
+    [
+        ((np.datetime64("2005", "Y"),), (np.datetime64("2005-01-01", "D"),)),
+        (("t", (np.timedelta64(1, "D"),)), ("t", (np.timedelta64(24, "h"),))),
+    ],
+)
+def test_melt_inferred_temporal_tuple_name(melt, axis_name, value_name):
+    source = pd.DataFrame({"x": [1]})
+    source.columns.name = axis_name
+    frame = cudf.from_pandas(source)
+    result = melt(frame, value_name=value_name)
+    assert list(result.columns) == ["variable", value_name]
+
+    with cudf.option_context("mode.pandas_compatible", True):
+        if PANDAS_GE_31:
+            with pytest.raises(ValueError, match="duplicate names"):
+                source.melt(value_name=value_name)
+        with pytest.raises(
+            ValueError if PANDAS_GE_31 else NotImplementedError,
+            match="duplicate names" if PANDAS_GE_31 else "Use distinct names",
+        ):
+            melt(frame, value_name=value_name)
+
+
 def test_melt_preserved_index_rejects_duplicate_labels():
     expected = pd.DataFrame({"x": [1], "y": [2]})
     actual = cudf.from_pandas(expected)

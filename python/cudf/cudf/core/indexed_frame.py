@@ -2172,7 +2172,7 @@ class IndexedFrame(Frame):
     def mask(
         self,
         cond,
-        other=None,
+        other=no_default,
         inplace: bool = False,
         axis=None,
         level=None,
@@ -2189,7 +2189,7 @@ class IndexedFrame(Frame):
         other: scalar, list of scalars, Series/DataFrame
             Entries where cond is True are replaced with
             corresponding value from other. Callables are not
-            supported. Default is None.
+            supported. Defaults to the missing value for each dtype.
 
             DataFrame expects only Scalar or array like with scalars or
             dataframe with same dimension as self.

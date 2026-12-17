@@ -11,6 +11,7 @@ import pytest
 
 import cudf
 from cudf.core._compat import PANDAS_GE_31
+from cudf.errors import MixedTypeError
 from cudf.pandas import LOADED
 from cudf.pandas.fast_slow_proxy import FallbackError
 from cudf.testing import assert_eq
@@ -352,6 +353,8 @@ def test_loc_expanded_boolean_logical_ops(monkeypatch, op, dtype):
 @pytest.mark.parametrize("value", [np.nan, np.float32(np.nan)])
 def test_loc_expanded_boolean_missing_assignment(monkeypatch, value):
     expected, actual = _expand_boolean_row(monkeypatch)
+    assert np.isnan(actual.y.where(actual.x > 1).iloc[0])
+    assert np.isnan(actual[["y"]].mask(actual.x < 2).iloc[0, 0])
     for frame in (expected, actual):
         frame.loc[1, "y"] = value
     masked = actual.y.where(actual.x > 1, value)
@@ -359,6 +362,28 @@ def test_loc_expanded_boolean_missing_assignment(monkeypatch, value):
         masked._fsproxy_slow, expected.y.where(expected.x > 1, value)
     )
     pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
+
+
+@pytest.mark.parametrize("value", [None, pd.NA, pd.NaT])
+@pytest.mark.parametrize("operation", ["where", "mask", "loc"])
+def test_loc_expanded_boolean_explicit_missing(monkeypatch, value, operation):
+    with monkeypatch.context() as context:
+        _, actual = _expand_boolean_row(context)
+
+    def replace(frame):
+        if operation == "loc":
+            frame.loc[0, "y"] = value
+            return frame["y"]
+        if operation == "mask":
+            return frame[["y"]].mask(frame.x < 2, value)["y"]
+        return frame.y.where(frame.x > 1, value)
+
+    with pytest.raises(MixedTypeError, match="requires object storage"):
+        replace(actual._fsproxy_wrapped)
+    result = replace(actual)
+    assert result.iloc[0] is value
+    assert result._fsproxy_slow.iloc[0] is value
+    assert np.isnan(result.iloc[2])
 
 
 @pytest.mark.parametrize("filled", [False, True])

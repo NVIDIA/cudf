@@ -3955,7 +3955,12 @@ class Series(SingleColumnFrame, IndexedFrame):
 
     @_performance_tracking
     def where(
-        self, cond, other=None, inplace: bool = False, axis=None, level=None
+        self,
+        cond,
+        other=no_default,
+        inplace: bool = False,
+        axis=None,
+        level=None,
     ) -> Self | None:
         if axis is not None:
             raise NotImplementedError("axis is not supported.")
@@ -3971,7 +3976,9 @@ class Series(SingleColumnFrame, IndexedFrame):
                 f"cond must be the same length as self ({len(self)})"
             )
 
-        if not is_scalar(other):
+        if other is no_default:
+            other = np.nan if self._column._is_pandas_object else None
+        elif not is_scalar(other):
             other = as_column(other)
 
         return self._mimic_inplace(

@@ -754,6 +754,18 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         """Logical dtype for pandas, even after filling the last missing value."""
         return np.dtype("object") if self._is_pandas_object else self.dtype
 
+    @staticmethod
+    def _normalize_pandas_object_scalar(value: ScalarLike) -> ScalarLike:
+        # The mask on an expanded boolean represents NaN alone. Object
+        # storage is needed to distinguish other missing values from NaN.
+        if is_na_like(value):
+            raise MixedTypeError(
+                "Preserving explicit missing values requires object storage"
+            )
+        if isinstance(value, (float, np.floating)) and np.isnan(value):
+            return None
+        return value
+
     @cached_property
     def size(self) -> int:
         return self.plc_column.size()
@@ -3171,6 +3183,8 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         other_is_scalar = is_scalar(other)
 
         if other_is_scalar:
+            if self._is_pandas_object:
+                other = self._normalize_pandas_object_scalar(other)
             if isinstance(other, (float, np.floating)) and not np.isnan(other):
                 try:
                     is_safe = self.dtype.type(other) == other
@@ -3183,11 +3197,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                         f"{type(other).__name__} to {self.dtype}"
                     )
 
-            if is_na_like(other) or (
-                self._is_pandas_object
-                and isinstance(other, (float, np.floating))
-                and np.isnan(other)
-            ):
+            if is_na_like(other):
                 is_nat = other is pd.NaT or (
                     isinstance(other, (np.datetime64, np.timedelta64))
                     and np.isnat(other)

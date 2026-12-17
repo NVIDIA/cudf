@@ -3868,7 +3868,8 @@ class DatetimeIndex(Index):
             plc.types.NullEquality.EQUAL,
             plc.types.NanEquality.ALL_EQUAL,
         ).columns()[0]
-        # Only monthly frequencies require up to four distinct lengths.
+        # Keep the host transfer bounded. More than four distinct UTC
+        # intervals can still correspond to a single local calendar rule.
         return uniques.to_arrow().to_pylist() if uniques.size() <= 4 else []
 
     @property
@@ -3877,19 +3878,20 @@ class DatetimeIndex(Index):
             return self._freq
 
         # A single interval cannot establish a calendar frequency.
-        if len(self) < 3:
+        if len(self) < 3 or self._column.has_nulls():
             return None
         uniques_host = self._frequency_deltas(self._column)
-        if not uniques_host or None in uniques_host:
-            return None
         day = pd.Timedelta(days=1)
         if self.tz is not None and (
-            len(uniques_host) > 1 or not uniques_host[0] % day
+            len(uniques_host) != 1 or not uniques_host[0] % day
         ):
             # Calendar days and weeks keep local wall time through DST.
             # A scalar shift can make those intervals irregular.
             local = self._frequency_deltas(self._column._local_time)
             if not local or None in local:
+                return None
+            # Beyond the UTC limit, only recover a regular local interval.
+            if not uniques_host and len(local) != 1:
                 return None
             if all(delta and not delta % day for delta in local):
                 uniques_host = local
@@ -3902,6 +3904,8 @@ class DatetimeIndex(Index):
             else:
                 return None
 
+        if not uniques_host:
+            return None
         if len(uniques_host) == 1:
             # base case of a fixed frequency
             # Arrow to_pylist() returns datetime.timedelta; wrap in pd.Timedelta

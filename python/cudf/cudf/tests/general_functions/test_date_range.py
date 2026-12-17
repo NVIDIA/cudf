@@ -520,3 +520,21 @@ def test_elapsed_intervals_crossing_dst(start, freq):
     values = pd.DatetimeIndex(dates.tolist())
     actual = cudf.from_pandas(values)
     assert actual.inferred_freq == pd.DatetimeIndex(values, freq="infer").freq
+
+
+@pytest.mark.parametrize("freq", ["D", "W-MON"])
+@pytest.mark.parametrize("case", ["regular", "missing", "gap"])
+def test_calendar_frequency_many_utc_intervals(freq, case):
+    # Historical Moscow offset changes give five distinct UTC intervals.
+    index = pd.date_range(
+        "1916-01-01 12:00", "1919-01-01 12:00", freq=freq, tz="Europe/Moscow"
+    )
+    if case == "missing":
+        index = index.insert(1, pd.NaT)
+    elif case == "gap":
+        index = index.delete(1)
+    actual = cudf.Index(index) + pd.Timedelta(0)
+    expected = index + pd.Timedelta(0)
+    assert (
+        actual.inferred_freq == pd.DatetimeIndex(expected, freq="infer").freq
+    )

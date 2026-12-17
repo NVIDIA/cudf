@@ -383,3 +383,22 @@ def test_resample_zoned_day_empty_bin_min_count(method, min_count):
     expected = reduce(source)
     actual = reduce(cudf.from_pandas(source))
     assert_eq(actual.reset_index(drop=True), expected.reset_index(drop=True))
+
+
+@pytest.mark.parametrize(
+    "agg", ["idxmin", "idxmax", ["idxmin", "sum", "idxmax"]]
+)
+def test_resample_empty_bin_extrema_labels(agg):
+    index = pd.DatetimeIndex(
+        ["2024-01-01 01:00", "2024-01-01 02:00", "2024-01-03 01:00"]
+    )
+    source = pd.Series([3, 1, 9], index=index, name="v")
+    # pandas resamplers do not expose idxmin or idxmax. Get the labels
+    # for observed days from GroupBy, then add the missing day.
+    sums = source.resample("D").sum()
+    expected = source.groupby(index.normalize()).agg(agg).reindex(sums.index)
+    if isinstance(agg, list):
+        expected["sum"] = sums
+    actual = cudf.from_pandas(source).resample("D").agg(agg)
+    assert actual.index.to_arrow().equals(pa.Array.from_pandas(expected.index))
+    assert_eq(actual.reset_index(drop=True), expected.reset_index(drop=True))

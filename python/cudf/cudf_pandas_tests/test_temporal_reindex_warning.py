@@ -101,6 +101,7 @@ def test_populated_arrow_timezone_series_preserves_dtype_and_offsets(
     values = [pd.Timestamp("2020-01-01", tz="US/Eastern"), None]
     expected = pd.Series(values, dtype=dtype)
     actual = xpd.Series(expected.array)
+    assert actual[1] is pd.NA
     assert_eq(expected.astype(str), actual.astype(str)._fsproxy_slow)
     assert_eq(
         expected.reindex([0, 1, 2], fill_value=pd.NaT),

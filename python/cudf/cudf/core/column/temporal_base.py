@@ -84,10 +84,17 @@ class TemporalBaseColumn(ColumnBase, Scannable):
         "cummin",
         "cummax",
     }
-    _PANDAS_NA_VALUE = pd.NaT
     _UNDERLYING_DTYPE: np.dtype[np.int64] = np.dtype(np.int64)
     _NP_SCALAR: ClassVar[type[np.datetime64] | type[np.timedelta64]]
     _PD_SCALAR: pd.Timestamp | pd.Timedelta
+
+    @property
+    def _PANDAS_NA_VALUE(self) -> ScalarLike:
+        if isinstance(self.dtype, pd.ArrowDtype) and pa.types.is_timestamp(
+            self.dtype.pyarrow_dtype
+        ):
+            return self.dtype.na_value
+        return pd.NaT
 
     def __contains__(self, item: np.datetime64 | np.timedelta64) -> bool:
         """
@@ -296,6 +303,9 @@ class TemporalBaseColumn(ColumnBase, Scannable):
 
     def element_indexing(self, index: int) -> ScalarLike:
         result = super().element_indexing(index)
+        # NaT is a datetime subclass but has no timezone to convert.
+        if result is pd.NaT:
+            return result
         if isinstance(result, datetime.datetime) and isinstance(
             self.dtype, pd.DatetimeTZDtype
         ):

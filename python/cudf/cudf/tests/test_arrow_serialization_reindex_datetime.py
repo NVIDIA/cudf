@@ -44,6 +44,7 @@ def test_reindex_arrow_timestamp_nat_fill(tz):
     source = pd.Series([1], dtype=dtype)
     result = cudf.Series([1], dtype=dtype).reindex([0, 1], fill_value=pd.NaT)
     assert_eq(source.reindex([0, 1], fill_value=pd.NaT), result)
+    assert result[1] is pd.NA
 
 
 @pytest.mark.parametrize("tz", ["UTC", "US/Eastern"])
@@ -72,7 +73,10 @@ def test_populated_timezone_cast_to_arrow(unit, compatible):
         pa.array(values).cast(dtype.pyarrow_dtype), dtype=dtype
     )
     with cudf.option_context("mode.pandas_compatible", compatible):
-        result = cudf.from_pandas(source).astype(dtype)
+        native = cudf.from_pandas(source)
+        assert native[1] is pd.NaT
+        result = native.astype(dtype)
+        assert result[1] is pd.NA
     assert result.dtype == dtype
     assert_eq(expected, result)
 

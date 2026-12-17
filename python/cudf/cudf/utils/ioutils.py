@@ -271,11 +271,11 @@ compression : {{'snappy', 'ZSTD', 'LZ4', 'GZIP', None}}, default 'snappy'
 index : bool, default None
     If ``True``, include the dataframe's index(es) in the file output.
     If ``False``, they will not be written to the file.
-    If ``None``, similar to ``True`` the dataframe's index(es) will
-    be saved, however, instead of being saved as values any
-    ``RangeIndex`` will be stored as a range in the metadata so it
-    doesn't require much space and is faster. Other indexes will
-    be included as columns in the file output.
+    With ``None``, the cuDF writer stores an explicit ``RangeIndex`` as
+    metadata and other indexes as columns for a single file. A
+    ``RangeIndex`` inferred from evenly spaced signed integer keys is
+    written as a column, even with ``partition_cols``. For other indexes,
+    specify ``index=True`` to preserve labels across partitions.
 partition_cols : list, optional, default None
     Column names by which to partition the dataset
     Columns are partitioned in the order they are given.

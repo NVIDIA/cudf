@@ -599,6 +599,26 @@ def test_parquet_row_groups_inferred_range(tmp_path, low_memory, step):
     assert_eq(table.iloc[10_000:], result)
 
 
+@pytest.mark.parametrize("index", [None, False, True])
+@pytest.mark.parametrize("inferred", [False, True])
+def test_parquet_partitioned_range_index(tmp_path, index, inferred):
+    keys = np.array([100, 102, 104], dtype="int32")
+    table = cudf.DataFrame(
+        {"k": keys, "p": [0, 1, 1], "x": [1, 2, 3]}
+    ).set_index("k")
+    if not inferred:
+        table.index = cudf.RangeIndex(100, 106, 2, name="k")
+    table.to_parquet(str(tmp_path), partition_cols=["p"], index=index)
+    path = next((tmp_path / "p=1").glob("*.parquet"))
+    part = pq.ParquetFile(path).read()
+    if index is True or (index is None and inferred):
+        assert part.schema.pandas_metadata["index_columns"] == ["k"]
+        assert part["k"].type == pa.from_numpy_dtype(table.index.dtype)
+        assert sorted(part["k"].to_pylist()) == [102, 104]
+    else:
+        assert "k" not in part.column_names
+
+
 @pytest.mark.parametrize("operation", ["direct", "concat", "extend"])
 def test_parquet_inferred_range_filters(tmp_path, operation):
     keys = np.array([100, 102, 104], dtype="int32")
@@ -691,12 +711,39 @@ def test_parquet_single_stale_range(
         assert result.shape == (0, 0)
 
 
-def test_parquet_metadata_only_range(tmp_path):
-    frame = pd.DataFrame(index=pd.RangeIndex(10, 16, 2, name="k"))
-    path = tmp_path / "no_fields.parquet"
-    frame.to_parquet(path)
-    result = cudf.read_parquet(path, skip_rows=1, nrows=1)
-    assert_eq(frame.index[1:2], result.index)
+@pytest.mark.parametrize("name", ["k", None])
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_parquet_metadata_only_range(tmp_path, name, low_memory):
+    paths = [tmp_path / "first.parquet", tmp_path / "second.parquet"]
+    first = pd.RangeIndex(10, 16, 2, name=name)
+    second = pd.RangeIndex(20, 26, 2, name=name)
+    pd.DataFrame(index=first).to_parquet(paths[0])
+    pd.DataFrame(index=second).to_parquet(paths[1])
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        single = cudf.read_parquet(paths[0], skip_rows=1, nrows=1)
+        result = cudf.read_parquet(paths, skip_rows=2, nrows=2)
+    assert_eq(first[1:2], single.index)
+    expected = first.append(second)[2:4] if name else pd.RangeIndex(2, 4)
+    assert_eq(expected, result.index)
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_parquet_physical_index_over_range(tmp_path, reverse, low_memory):
+    paths = [tmp_path / "range.parquet", tmp_path / "physical.parquet"]
+    first = pd.DataFrame(
+        {"x": [1, 2], "k": [3, 4]}, index=pd.RangeIndex(10, 12, name="r")
+    )
+    second = pd.DataFrame({"x": [5, 6], "k": [7, 8]}).set_index("k")
+    first.to_parquet(paths[0])
+    second.to_parquet(paths[1], index=True)
+    frames = [first.set_index("k"), second]
+    if reverse:
+        paths.reverse()
+        frames.reverse()
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(paths)
+    assert_eq(pd.concat(frames), result)
 
 
 @pytest.mark.parametrize("columns", [None, []])

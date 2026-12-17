@@ -81,16 +81,6 @@ BYTE_SIZES = {
 }
 
 
-def _restore_inferred_index(table: DataFrame, index: bool | None) -> DataFrame:
-    # Write inferred keys as columns so filtering preserves their labels
-    # and evenly spaced chunks have the same schema as irregular chunks.
-    idx = table.index
-    if index is not False and isinstance(idx, RangeIndex) and idx._is_inferred:
-        key = Index._from_column(idx._column, name=idx.name)
-        return DataFrame._from_data(table._data, index=key)
-    return table
-
-
 def _plc_write_parquet(
     table,
     filepaths_or_buffers,
@@ -1649,7 +1639,13 @@ def to_parquet(
 ):
     """{docstring}"""
 
-    df = _restore_inferred_index(df, index)
+    # Inferred ranges represent signed integer keys. Store the original
+    # column so partitioning and filtering preserve its labels and dtype.
+    idx = df.index
+    if index is not False and isinstance(idx, RangeIndex) and idx._is_inferred:
+        df = DataFrame._from_data(df._data, index=idx._as_int_index())
+        index = True
+
     if engine == "cudf":
         if kwargs:
             raise ValueError(
@@ -2849,7 +2845,12 @@ def _process_metadata(
 
     # Set the index column
     if descriptors or index_col:
-        if descriptors:
+        # A stored index takes precedence over a range from another file,
+        # regardless of the order of the fragments.
+        has_physical_index = index_col is not None and set(index_col).issubset(
+            names
+        )
+        if descriptors and not has_physical_index:
             if not allow_range_index:
                 return df
 
@@ -2921,14 +2922,16 @@ def _process_metadata(
                         plc.io.SourceInfo(filepaths_or_buffers)
                     )
                     rows_per_file = [f.num_rows for f in footers]
-                    # A fieldless file stores its row count only in the range.
-                    if (
-                        num_files == 1
-                        and complete
-                        and not rows_per_file[0]
-                        and len(footers[0].schema) == 1
-                    ):
-                        rows_per_file[0] = len(ranges[0])
+                    # A fieldless file stores its row count only in the range,
+                    # even when the labels themselves are not used.
+                    for i, info in descriptors.items():
+                        if rows_per_file[i] or len(footers[i].schema) != 1:
+                            continue
+                        labels = ranges.get(i)
+                        if labels is None:
+                            labels = _parquet_range_index(info)
+                        if labels is not None:
+                            rows_per_file[i] = len(labels)
 
                 start = skip_rows
                 stop = start + len(df)
@@ -2958,7 +2961,7 @@ def _process_metadata(
                     idx = RangeIndex(start, stop)
 
             df.index = idx
-        elif index_col is not None and set(index_col).issubset(names):
+        elif has_physical_index:
             index_data = df[index_col]
             actual_index_names = iter(index_col_names.values())
             if index_data._num_columns == 1:

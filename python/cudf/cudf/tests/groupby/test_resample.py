@@ -325,13 +325,14 @@ def test_resample_size_matches_pandas_with_empty_buckets():
 
 @pytest.mark.parametrize("closed", ["left", "right"])
 @pytest.mark.parametrize("hour", [0, 12])
-@pytest.mark.parametrize("method", ["mean", "size"])
-def test_resample_zoned_days_across_dst(closed, hour, method):
+@pytest.mark.parametrize("method", ["mean", "size", "count"])
+@pytest.mark.parametrize("tz", ["UTC", "US/Eastern"])
+def test_resample_zoned_days_across_dst(closed, hour, method, tz):
     dates = pd.date_range(
         pd.Timestamp(2024, 11, 2, hour),
         periods=4,
         freq="D",
-        tz="US/Eastern",
+        tz=tz,
     )
     source = pd.Series([1.0, 2.0], index=dates[[0, -1]])
     actual = cudf.from_pandas(source)

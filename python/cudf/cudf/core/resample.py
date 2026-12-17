@@ -48,16 +48,24 @@ class _Resampler(GroupBy):
             func, *args, engine=engine, engine_kwargs=engine_kwargs, **kwargs
         )
         if len(self.grouping.bin_labels) != len(result):
-            return self._restore_freq(
-                result._align_to_index(
-                    self.grouping.bin_labels,
-                    how="right",
-                    sort=False,
-                    allow_non_unique=True,
-                )
+            result = result._align_to_index(
+                self.grouping.bin_labels,
+                how="right",
+                sort=False,
+                allow_non_unique=True,
             )
+            if isinstance(func, str) and func == "count":
+                result = result.fillna(0)
         else:
-            return self._restore_freq(result.sort_index())
+            result = result.sort_index()
+        return self._restore_freq(result)
+
+    def count(self, dropna=True):
+        # GroupBy.count passes a callable, hiding the reduction identity
+        # needed to distinguish empty bins from missing aggregate values.
+        if dropna:
+            return self.agg("count")
+        return self._restore_freq(super().count(dropna=False).fillna(0))
 
     def asfreq(self):
         return self._restore_freq(

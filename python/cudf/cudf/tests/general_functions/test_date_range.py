@@ -317,6 +317,8 @@ def test_date_range_interpolates_relative_nanoseconds(start, end):
         ("UTC", "UTC", "UTC"),
         (None, "UTC", None),
         ("UTC", None, None),
+        ("UTC", None, "UTC"),
+        (None, "UTC", "UTC"),
         ("Europe/Paris", "UTC", None),
         ("Europe/Paris", "Europe/Paris", "UTC"),
     ],

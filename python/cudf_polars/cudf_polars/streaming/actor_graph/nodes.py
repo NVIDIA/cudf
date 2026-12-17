@@ -808,7 +808,10 @@ async def collect_node(
         result.metadata.append(ChannelMetadata.from_message(msg))
 
         with ChunkStore(
-            context, reservation_context=ir_context.channel_reservation_context()
+            context,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.RESULT_MATERIALIZE
+            ),
         ) as buffered:
             while (msg := await ch_in.recv(context)) is not None:
                 buffered.insert(msg)

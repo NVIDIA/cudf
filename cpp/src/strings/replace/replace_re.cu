@@ -111,12 +111,11 @@ struct replace_regex_fn {
  * The only temporary memory added over a two pass approach is one flag per row.
  */
 template <typename ProgDevice>
-std::pair<std::unique_ptr<column>, cuda::device_buffer<char>> make_replace_children(
-  replace_regex_fn fn,
-  ProgDevice& d_prog,
-  strings_column_view const& input,
-  cuda::stream_ref stream,
-  cudf::memory_resources mr)
+auto make_replace_children(replace_regex_fn fn,
+                           ProgDevice& d_prog,
+                           strings_column_view const& input,
+                           cuda::stream_ref stream,
+                           cudf::memory_resources mr)
 {
   auto const strings_count = input.size();
 

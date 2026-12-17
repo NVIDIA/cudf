@@ -267,6 +267,9 @@ path : str, list of str, file-like object or None
     to write parts of the dataframe to different files.
     For index-only frames, ``engine="pyarrow"`` accepts writable buffers
     and returns Parquet bytes if ``path=None``.
+    The engine writes a single file to a buffer or existing file and
+    creates a dataset at a new path. Dataset options such as
+    ``basename_template`` require a directory path.
 compression : {{'snappy', 'ZSTD', 'LZ4', 'GZIP', None}}, default 'snappy'
     Name of the compression to use; case insensitive.
     Use ``None`` for no compression.
@@ -288,29 +291,8 @@ partition_cols : list, optional, default None
     Columns are partitioned in the order they are given.
     For remote filesystems, partition files are built in host memory and
     uploaded concurrently.
-    With no data columns, PyArrow creates a dataset at a new path so
-    subsequent writes append. An empty first batch at a new path or
-    empty directory creates a readable fragment with a generated filename
-    or a supplied ``basename_template``. Use a single writer to initialize
-    the dataset. To append nonempty batches, the first batch must store
-    a compatible physical index. An empty batch written with ``index=False``
-    does not establish one. On S3, a failed cleanup can leave a hidden
-    object with prefix ``.cudf-parquet-`` containing the schema and frame
-    attributes. The bucket's permissions and lifecycle rules still apply.
-    Partitioning and other dataset options use Arrow's dataset writer,
-    which emits no fragment for empty input.
-    Buffers and existing files use single-file writes. When replacing
-    local files, coordinate writes and permission changes externally.
-    The final permission check and atomic rename are separate operations.
-    Atomic replacement refuses files with multiple hard links. Pass an
-    open file to write in place through all links.
-    For index-only writes, fsspec transactions cannot track
-    ``metadata_collector`` or roll back partition deletion with
-    ``existing_data_behavior="delete_matching"``. These operations raise
-    before writing. Single-file writes append metadata after publishing
-    the file. A collector error leaves the written file in place.
-    Dataset options such as ``basename_template`` require a directory path.
-    At least one physical index field must remain outside the partition keys.
+    At least one physical index field must remain outside the partition keys
+    when writing index-only frames with PyArrow.
 partition_file_name : str, optional, default None
     File name to use for partitioned datasets. Different partitions
     will be written to different directories, but all files will
@@ -405,8 +387,36 @@ file_columns : set, optional, default None
     output with the Parquet ``FILE`` logical type.
 **kwargs
     Additional parameters will be passed to execution engines other
-    than ``cudf``.
+    than ``cudf``. For index-only single-file writes, PyArrow appends
+    metadata to ``metadata_collector`` after publication. A collector
+    error leaves the written file in place.
 
+Notes
+-----
+When writing index-only frames with ``engine="pyarrow"``, use a single
+writer to initialize a dataset. An empty first batch at a new path or
+empty directory creates a readable fragment with a generated filename
+or the supplied ``basename_template``. Partitioning and other dataset
+options use Arrow's dataset writer, which emits no fragment for empty
+input. Appending requires a compatible physical index. An empty batch
+written with ``index=False`` does not establish one.
+
+On remote storage, failed cleanup can leave a hidden object with prefix
+``.cudf-parquet-`` containing the schema and frame attributes. Storage
+permissions and lifecycle rules still apply. For local file replacement,
+coordinate writes and permission changes externally. The final permission
+check and atomic rename are separate operations. Atomic replacement
+refuses files with multiple hard links. Pass an open file to write in
+place through all links.
+
+Within an fsspec transaction, use one schema with the same index labels,
+field names and types for all batches. Pending fragments are invisible
+to other writes. When initializing a dataset, supply a ``schema`` with
+pandas index metadata if a named index level differs from its physical
+field name. Transactions cannot track
+``metadata_collector`` or roll back partition deletion with
+``existing_data_behavior="delete_matching"``. These options raise before
+writing.
 
 See Also
 --------

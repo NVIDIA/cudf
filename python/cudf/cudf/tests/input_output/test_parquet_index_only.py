@@ -791,6 +791,21 @@ def test_index_only_unicode_schema_projection(tmp_path):
     assert cudf.read_parquet(tmp_path, columns=[]).index.name == "café"
 
 
+def test_index_only_replace_hidden_during_discovery(tmp_path, monkeypatch):
+    path = tmp_path / "existing.parquet"
+    pd.DataFrame(index=pd.Index([1], name="row")).to_parquet(path, index=True)
+    replace = os.replace
+
+    def publish(staged, destination):
+        assert pq.read_table(tmp_path).to_pandas().index.tolist() == [1]
+        replace(staged, destination)
+
+    monkeypatch.setattr(os, "replace", publish)
+    frame = cudf.DataFrame(index=cudf.Index([4, 5], name="row"))
+    frame.to_parquet(path, engine="pyarrow")
+    assert pq.read_table(tmp_path).to_pandas().index.tolist() == [4, 5]
+
+
 @pytest.mark.parametrize(
     "backend", [None, "uri", "nested", "fsspec", "wrapped"]
 )
@@ -940,6 +955,32 @@ def test_index_only_interrupted_empty_dataset(
     assert metadata[0].row_group(0).column(0).file_path == "part-0.parquet"
 
 
+def test_index_only_fsspec_seed_cleanup_failure(tmp_path, monkeypatch):
+    import fsspec
+
+    fs = fsspec.filesystem("memory", skip_instance_cache=True)
+    path = str(tmp_path / "out")
+
+    def deny_delete(*args, **kwargs):
+        raise PermissionError("cannot delete staged object")
+
+    frame = cudf.DataFrame(index=cudf.RangeIndex(0, name="row"))
+    metadata = []
+    with monkeypatch.context() as patch:
+        patch.setattr(fs, "rm", deny_delete)
+        frame.to_parquet(
+            path,
+            engine="pyarrow",
+            filesystem=fs,
+            metadata_collector=metadata,
+            basename_template="part-{i}.parquet",
+        )
+    assert metadata[0].row_group(0).column(0).file_path == "part-0.parquet"
+    assert pq.read_table(path, filesystem=fs).to_pandas().index.name == "row"
+    assert any(".cudf-parquet-" in name for name in fs.ls(path, detail=False))
+    fs.rm(path, recursive=True)
+
+
 @pytest.fixture(params=["raw", "wrapped"])
 def transaction_filesystem(request):
     import fsspec
@@ -973,6 +1014,35 @@ def test_index_only_dataset_transaction(
     pd.testing.assert_index_equal(
         pq.read_table(path).to_pandas().index, pd.Index([4, 5], name=name)
     )
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_index_only_transaction_ambiguous_label(
+    tmp_path, transaction_filesystem, explicit
+):
+    fs, destination = transaction_filesystem
+    path = tmp_path / "out"
+    seed = cudf.DataFrame(index=cudf.RangeIndex(0))
+    batch = cudf.DataFrame(index=cudf.Index([7], name="row\nname"))
+    schema = (
+        pa.Table.from_pandas(seed.to_pandas(), preserve_index=True).schema
+        if explicit
+        else None
+    )
+    # Both indexes map to __index_level_0__ but only one is unnamed.
+    with pytest.raises(ValueError, match="logical index"), fs.transaction:
+        for frame in (seed, batch):
+            frame.to_parquet(
+                path, engine="pyarrow", filesystem=destination, schema=schema
+            )
+    assert not list(path.iterdir())
+
+    schema = pq.read_schema(BytesIO(batch.to_parquet(None, engine="pyarrow")))
+    with fs.transaction:
+        batch.to_parquet(
+            path, engine="pyarrow", filesystem=destination, schema=schema
+        )
+    assert pq.read_table(path).to_pandas().index.name == batch.index.name
 
 
 def test_index_only_transaction_delete_matching(
@@ -1194,7 +1264,13 @@ def test_index_only_reopened_partition_preserves_survivor(
     assert survivor.read_bytes() == before
 
 
-def test_index_only_empty_dataset_competing_initializer(tmp_path, monkeypatch):
+@pytest.mark.parametrize("use_fsspec", [False, True])
+def test_index_only_empty_dataset_competing_initializer(
+    tmp_path, monkeypatch, use_fsspec
+):
+    import fsspec
+
+    filesystem = fsspec.filesystem("file") if use_fsspec else None
     frame = cudf.DataFrame(index=cudf.RangeIndex(0))
     write_table = pq.write_table
     other = tmp_path / "other.parquet"
@@ -1210,7 +1286,10 @@ def test_index_only_empty_dataset_competing_initializer(tmp_path, monkeypatch):
     metadata = []
     with pytest.raises(ValueError, match="initialized"):
         frame.to_parquet(
-            tmp_path, engine="pyarrow", metadata_collector=metadata
+            tmp_path,
+            engine="pyarrow",
+            filesystem=filesystem,
+            metadata_collector=metadata,
         )
     assert metadata == []
     assert list(tmp_path.iterdir()) == [other]

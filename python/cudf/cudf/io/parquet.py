@@ -1952,10 +1952,30 @@ def _parquet_index_table(
         surviving = _existing_parquet_index_fields(
             directory, filesystem, df, partitioning, options, metadata
         )
-    if transactional_dataset and surviving is None and schema is None:
-        # Pending fragments are invisible to discovery. Retain the same
-        # Arrow field name for a RangeIndex seed and a materialized batch.
-        return table
+    if transactional_dataset and surviving is None:
+        # Pending fragments are invisible to discovery. Different logical
+        # labels can map to the same physical field (e.g. escaped names).
+        logical = [c["name"] for c in metadata["columns"]]
+        declared = schema.pandas_metadata if schema is not None else None
+        if declared and declared.get("index_columns"):
+            if (
+                declared["index_columns"] != schema.names
+                or [c["name"] for c in declared["columns"]] != logical
+            ):
+                raise _UnsafeWriteError(
+                    "The transaction schema must preserve the logical index"
+                )
+        elif any(
+            label is not None and label != field
+            for label, field in zip(logical, names, strict=True)
+        ):
+            raise _UnsafeWriteError(
+                "Supply a schema with pandas metadata for the logical index "
+                "when a transaction uses generated field names"
+            )
+        if schema is None:
+            # Keep the same Arrow field for a RangeIndex seed and its batch.
+            return table
     # pandas and cuDF can use different physical names for the same index.
     row_index = df.index
     target = names
@@ -2082,6 +2102,9 @@ def _write_empty_parquet_fragment(table, path, filesystem, *args, **kwargs):
     import pyarrow.parquet as pq
     from pyarrow import fs
 
+    local = isinstance(
+        filesystem, fs.LocalFileSystem
+    ) or ioutils._is_local_filesystem(filesystem)
     filesystem = _parquet_arrow_filesystem(filesystem)
     # Dataset discovery ignores hidden files, including a partial fragment
     # left behind if the process exits before it can run cleanup.
@@ -2090,23 +2113,22 @@ def _write_empty_parquet_fragment(table, path, filesystem, *args, **kwargs):
     )
     try:
         pq.write_table(table, staged, *args, filesystem=filesystem, **kwargs)
-        if filesystem.type_name == "s3":
-            # S3 move is copy followed by delete. Publication has already
-            # succeeded if only cleanup of the hidden object fails.
-            filesystem.copy_file(staged, path)
-        else:
-            if isinstance(filesystem, fs.LocalFileSystem):
-                # Catch an initializer that finished during staging. The
-                # caller still needs to serialize the check and rename.
-                if any(
-                    not name.startswith(_PARQUET_STAGE_PREFIX)
-                    for name in os.listdir(os.path.dirname(path) or ".")
-                ):
-                    raise _UnsafeWriteError(
-                        "Parquet dataset was initialized during staging"
-                    )
+        if local:
+            # Catch an initializer that finished during staging. The
+            # caller still needs to serialize the check and rename.
+            if any(
+                not name.startswith(_PARQUET_STAGE_PREFIX)
+                for name in os.listdir(os.path.dirname(path) or ".")
+            ):
+                raise _UnsafeWriteError(
+                    "Parquet dataset was initialized during staging"
+                )
             filesystem.move(staged, path)
             staged = None
+        else:
+            # A remote move may copy and then fail to delete the source.
+            # Publication succeeds as soon as the copy completes.
+            filesystem.copy_file(staged, path)
     finally:
         if staged is not None:
             with suppress(OSError):
@@ -2488,7 +2510,8 @@ def to_parquet(
                         )
                     elif current is not None and not in_transaction:
                         with tempfile.TemporaryDirectory(
-                            dir=os.path.dirname(path) or "."
+                            prefix=_PARQUET_STAGE_PREFIX,
+                            dir=os.path.dirname(path) or ".",
                         ) as folder:
                             staged = os.path.join(folder, "part.parquet")
                             with _open_parquet_output(

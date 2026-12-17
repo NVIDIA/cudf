@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+import csv
+
 import pandas as pd
 import pyarrow as pa
 import pytest
@@ -138,6 +140,24 @@ def test_arrow_timezone_csv_and_groupby(zone):
         index=True, na_rep="NA"
     )
     assert actual.index.dtype == dtype
+
+
+@pytest.mark.parametrize("as_index", [False, True])
+def test_arrow_timezone_csv_unquoted_separator(as_index):
+    dtype = pd.ArrowDtype(pa.timestamp("us", "UTC"))
+    source = pd.DataFrame({"when": pd.Series([0], dtype=dtype), "a": [1]})
+    if as_index:
+        source = source.set_index("when")
+    result = cudf.from_pandas(source)
+    for frame in (source, result):
+        with pytest.raises(csv.Error, match="need to escape"):
+            frame.to_csv(index=as_index, sep=" ", quoting=csv.QUOTE_NONE)
+    assert result.to_csv(index=as_index, sep=" ") == source.to_csv(
+        index=as_index, sep=" "
+    )
+    # Whole seconds have no decimal separator.
+    kwargs = {"index": as_index, "sep": ".", "quoting": csv.QUOTE_NONE}
+    assert result.to_csv(**kwargs) == source.to_csv(**kwargs)
 
 
 @pytest.mark.parametrize("as_index", [False, True])

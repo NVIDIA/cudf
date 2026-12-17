@@ -571,3 +571,17 @@ def test_replace_mixed_timestamp_resolutions():
     )
     result = cudf.Series(source).replace(list(keys), list(values))
     assert result.astype("int64").to_arrow().to_pylist() == [1, 2000, 1001]
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 timestamp resolution")
+def test_replace_coarse_timestamp_keys_with_scalar():
+    source = pd.DataFrame(
+        {"when": np.array([1, 1000, 1001, 2000], dtype="datetime64[ns]")}
+    )
+    # Only the first and last keys match. The second is outside ns bounds.
+    keys = np.array([1, "2500-01-01", 3, 2], dtype="datetime64[us]")
+    value = pd.Timestamp("2020-01-01")
+    assert_eq(
+        cudf.from_pandas(source).replace({"when": keys}, value),
+        source.replace({"when": keys}, value),
+    )

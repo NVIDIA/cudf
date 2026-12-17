@@ -392,6 +392,8 @@ class TemporalBaseColumn(ColumnBase, Scannable):
                 )
             )
         ):
+            if len(replacement) == 1 and len(to_replace) != 1:
+                replacement = replacement.repeat(len(to_replace))
             # Only matched replacements need to fit the existing resolution.
             # Cast before viewing timestamps as integers so coarse values
             # cannot silently become unrelated nanosecond timestamps.

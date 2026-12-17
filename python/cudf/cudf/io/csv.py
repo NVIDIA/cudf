@@ -393,7 +393,7 @@ def read_csv(
     return df
 
 
-def _csv_column(column):
+def _csv_column(column, unquoted_chars):
     dtype = column.dtype
     if isinstance(dtype, (ListDtype, StructDtype)):
         raise NotImplementedError(
@@ -404,7 +404,9 @@ def _csv_column(column):
         return column.astype(dtype.categories.dtype)
     if isinstance(dtype, pd.ArrowDtype) and is_dtype_obj_datetime_tz(dtype):
         # libcudf would write UTC ticks, dropping the local offset.
-        return column.astype(DEFAULT_STRING_DTYPE)
+        column = column.astype(DEFAULT_STRING_DTYPE)
+        if any(column.str_contains(char).any() for char in unquoted_chars):
+            raise csv.Error("need to escape, but no escapechar set")
     return column
 
 
@@ -508,7 +510,14 @@ def to_csv(
         if index
         else df._columns
     )
-    columns_list = [_csv_column(column) for column in iter_columns]
+    # Only check unquoted timestamps when the delimiter or line terminator
+    # can occur in the formatted date, time or UTC offset.
+    unquoted_chars = (
+        set(sep + str(lineterminator)).intersection("0123456789- :.+")
+        if quoting == csv.QUOTE_NONE
+        else ()
+    )
+    columns_list = [_csv_column(col, unquoted_chars) for col in iter_columns]
 
     rows_per_chunk = chunksize if chunksize else len(df)
 

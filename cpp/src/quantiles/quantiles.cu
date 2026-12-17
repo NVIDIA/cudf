@@ -6,10 +6,11 @@
 #include "quantiles/quantiles_util.hpp"
 
 #include <cudf/copying.hpp>
-#include <cudf/detail/gather.cuh>
+#include <cudf/detail/gather.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/sorting.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/quantiles.hpp>
 #include <cudf/table/table_view.hpp>
@@ -17,10 +18,13 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/span.hpp>
 
+#include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/stream>
+#include <thrust/transform.h>
 
 #include <memory>
 #include <stdexcept>
@@ -42,15 +46,20 @@ std::unique_ptr<table> quantiles(table_view const& input,
       return detail::select_quantile<size_type>(selector, size, q, interp);
     });
 
-  auto const q_device =
-    cudf::detail::make_device_buffer_async(q, stream, cudf::get_current_device_resource_ref());
+  auto const q_device = cudf::detail::make_device_buffer_async(q, stream, mr.as_temporary());
 
-  auto quantile_idx_iter = cuda::transform_iterator(q_device.begin(), quantile_idx_lookup);
+  auto gather_map =
+    cuda::device_buffer<size_type>(stream, mr.get_temporary_mr(), q.size(), cuda::no_init);
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
+                    q_device.begin(),
+                    q_device.end(),
+                    gather_map.begin(),
+                    quantile_idx_lookup);
 
   return detail::gather(input,
-                        quantile_idx_iter,
-                        quantile_idx_iter + q.size(),
+                        device_span<size_type const>{gather_map.data(), gather_map.size()},
                         out_of_bounds_policy::DONT_CHECK,
+                        negative_index_policy::NOT_ALLOWED,
                         stream,
                         mr);
 }
@@ -76,8 +85,8 @@ std::unique_ptr<table> quantiles(table_view const& input,
   if (is_input_sorted == sorted::YES) {
     return detail::quantiles(input, cuda::counting_iterator<size_type>{0}, q, interp, stream, mr);
   } else {
-    auto sorted_idx = detail::sorted_order(
-      input, column_order, null_precedence, stream, cudf::get_current_device_resource_ref());
+    auto sorted_idx =
+      detail::sorted_order(input, column_order, null_precedence, stream, mr.as_temporary());
     return detail::quantiles(input, sorted_idx->view().data<size_type>(), q, interp, stream, mr);
   }
 }

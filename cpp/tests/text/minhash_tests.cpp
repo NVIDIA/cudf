@@ -9,15 +9,61 @@
 #include <cudf_test/iterator_utilities.hpp>
 
 #include <cudf/column/column.hpp>
+#include <cudf/copying.hpp>
+#include <cudf/lists/lists_column_view.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 
 #include <nvtext/minhash.hpp>
 
 #include <cuda/iterator>
 
+#include <algorithm>
+#include <string>
 #include <vector>
 
 struct MinHashTest : public cudf::test::BaseFixture {};
+
+namespace {
+// Builds a deterministic string of at least min_bytes using 1-4 byte UTF-8 characters
+std::string make_multibyte_string(std::size_t min_bytes)
+{
+  char const* pieces[] = {"a", "b", " ", "é", "€", "😀", "z", "q"};
+  std::string result;
+  uint32_t x = 1;
+  while (result.size() < min_bytes) {
+    x = x * 1103515245u + 12345u;
+    result += pieces[(x >> 16) % 8];
+  }
+  return result;
+}
+
+// Verifies the minhash results for count parameters match the results computed
+// separately for each slice of 16 parameters
+template <typename T, typename MinHashFn>
+void verify_parameter_slices(cudf::strings_column_view const& input,
+                             cudf::size_type count,
+                             MinHashFn minhash_fn)
+{
+  auto first   = cuda::counting_iterator<uint32_t>{10};
+  auto params  = cudf::test::fixed_width_column_wrapper<T, uint32_t>(first, first + count);
+  auto pview   = cudf::column_view(params);
+  auto results = minhash_fn(input, pview);
+  auto actual  = cudf::test::to_host<T>(cudf::lists_column_view(results->view()).child()).first;
+
+  constexpr cudf::size_type slice_size = 16;
+  auto expected = std::vector<T>(static_cast<std::size_t>(input.size()) * count);
+  for (cudf::size_type s = 0; s < count; s += slice_size) {
+    auto const size   = std::min(slice_size, count - s);
+    auto const sliced = cudf::slice(pview, {s, s + size}).front();
+    auto const part   = minhash_fn(input, sliced);
+    auto const values = cudf::test::to_host<T>(cudf::lists_column_view(part->view()).child()).first;
+    for (cudf::size_type row = 0; row < input.size(); ++row) {
+      std::copy_n(values.begin() + row * size, size, expected.begin() + row * count + s);
+    }
+  }
+  EXPECT_EQ(std::vector<T>(actual.begin(), actual.end()), expected);
+}
+}  // namespace
 
 TEST_F(MinHashTest, Permuted)
 {
@@ -80,8 +126,8 @@ TEST_F(MinHashTest, Permuted)
 
 TEST_F(MinHashTest, PermutedWide)
 {
-  std::string const small(2 << 10, 'x');  // below wide_string_threshold
-  std::string const wide(2 << 19, 'y');   // above wide_string_threshold
+  std::string const small(2 << 10, 'x');  // processed by a single block
+  std::string const wide(2 << 19, 'y');   // processed by multiple blocks
   auto input = cudf::test::strings_column_wrapper({small, wide});
   auto view  = cudf::strings_column_view(input);
 
@@ -168,6 +214,131 @@ TEST_F(MinHashTest, PermutedManyParameters)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results64, expected64);
 }
 
+TEST_F(MinHashTest, PermutedWithNulls)
+{
+  auto validity = cudf::test::iterators::nulls_at({2, 6});
+  auto input    = cudf::test::strings_column_wrapper({"ignored row",
+                                                      "doc 1",
+                                                      "",
+                                                      "",
+                                                      "abc",  // fewer characters than width
+                                                      "héllo wörld €😀 ok",
+                                                      "",
+                                                      "this is doc 2",
+                                                      "ignored row"},
+                                                  validity);
+  auto view     = cudf::strings_column_view(cudf::slice(input, {1, 8}).front());
+
+  auto first   = cuda::counting_iterator<uint32_t>{10};
+  auto params  = cudf::test::fixed_width_column_wrapper<uint32_t>(first, first + 3);
+  auto results = nvtext::minhash(view, 0, cudf::column_view(params), cudf::column_view(params), 4);
+
+  using LCW32 = cudf::test::lists_column_wrapper<uint32_t>;
+  // clang-format off
+  LCW32 expected{{
+    {1392101586u,  394869177u,  811528444u},
+    {},
+    {         0u,          0u,          0u},
+    { 111658958u, 3129301961u, 1851977668u},
+    {  26214848u,  887829792u,   89411880u},
+    {},
+    { 211415830u,  187088503u,  130291444u}
+  }, cudf::test::iterators::nulls_at({1, 5})};
+  // clang-format on
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+
+  auto params64 = cudf::test::fixed_width_column_wrapper<uint64_t, uint32_t>(first, first + 3);
+  auto results64 =
+    nvtext::minhash64(view, 0, cudf::column_view(params64), cudf::column_view(params64), 4);
+
+  using LCW64 = cudf::test::lists_column_wrapper<uint64_t>;
+  // clang-format off
+  LCW64 expected64{{
+    { 827364888116975697ul, 1601854279692781452ul,   70500662054893256ul},
+    {},
+    {                  0ul,                   0ul,                   0ul},
+    { 999368626207634448ul,  176968285142920318ul, 1660410953291900131ul},
+    {  20596815676767043ul,  371077111640517574ul,  133315142570913187ul},
+    {},
+    {  18312093741021833ul,  133793446674258329ul,   21974512489226198ul}
+  }, cudf::test::iterators::nulls_at({1, 5})};
+  // clang-format on
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results64, expected64);
+}
+
+TEST_F(MinHashTest, PermutedMultibyteWide)
+{
+  // multibyte characters span the tile and block boundaries of the wide row
+  auto input = cudf::test::strings_column_wrapper({make_multibyte_string(40000), "short"});
+  auto view  = cudf::strings_column_view(input);
+
+  auto first    = cuda::counting_iterator<uint32_t>{20};
+  auto params   = cudf::test::fixed_width_column_wrapper<uint32_t>(first, first + 3);
+  auto params64 = cudf::test::fixed_width_column_wrapper<uint64_t, uint32_t>(first, first + 3);
+
+  using LCW32 = cudf::test::lists_column_wrapper<uint32_t>;
+  using LCW64 = cudf::test::lists_column_wrapper<uint64_t>;
+
+  auto results = nvtext::minhash(view, 0, cudf::column_view(params), cudf::column_view(params), 4);
+  // clang-format off
+  LCW32 expected({
+    {    614084u,     199764u,      10836u},
+    {1169017180u,  153726215u, 3433402546u}
+  });
+  // clang-format on
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+
+  auto results64 =
+    nvtext::minhash64(view, 0, cudf::column_view(params64), cudf::column_view(params64), 4);
+  // clang-format off
+  LCW64 expected64({
+    {   631838257067200ul,   397872287627084ul,  603345717124258ul},
+    {1487620210039902932ul, 1467307088494363002ul, 252876425515676857ul}
+  });
+  // clang-format on
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results64, expected64);
+
+  // a large width where the characters may not all fit in the staged shared memory
+  results = nvtext::minhash(view, 0, cudf::column_view(params), cudf::column_view(params), 1100);
+  // clang-format off
+  LCW32 expected_large({
+    {    983380u,       8459u,      65568u},
+    { 487932736u, 1371322832u, 2254712928u}
+  });
+  // clang-format on
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_large);
+
+  results64 =
+    nvtext::minhash64(view, 0, cudf::column_view(params64), cudf::column_view(params64), 1100);
+  // clang-format off
+  LCW64 expected64_large({
+    {  14118113140685ul,  180992485396952ul,  133096206945288ul},
+    {497504788972762502ul, 752964329342770017ul, 1008423869712777540ul}
+  });
+  // clang-format on
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results64, expected64_large);
+}
+
+TEST_F(MinHashTest, PermutedParameterChunks)
+{
+  auto input =
+    cudf::test::strings_column_wrapper({make_multibyte_string(20000), "doc 1", "", "line two"});
+  auto view = cudf::strings_column_view(input);
+
+  auto mh32 = [](cudf::strings_column_view const& in, cudf::column_view const& p) {
+    return nvtext::minhash(in, 0, p, p, 5);
+  };
+  auto mh64 = [](cudf::strings_column_view const& in, cudf::column_view const& p) {
+    return nvtext::minhash64(in, 0, p, p, 5);
+  };
+  // parameter groups that do not evenly divide a warp
+  verify_parameter_slices<uint32_t>(view, 260, mh32);
+  verify_parameter_slices<uint64_t>(view, 260, mh64);
+  // more parameters than a block processes at once
+  verify_parameter_slices<uint32_t>(view, 5000, mh32);
+  verify_parameter_slices<uint64_t>(view, 5000, mh64);
+}
+
 TEST_F(MinHashTest, EmptyTest)
 {
   auto input   = cudf::make_empty_column(cudf::data_type{cudf::type_id::STRING});
@@ -252,9 +423,9 @@ TEST_F(MinHashTest, Ngrams)
   using LCW32 = cudf::test::lists_column_wrapper<uint32_t>;
   // clang-format off
   LCW32 expected({
-    { 230924604u,   55492793u, 963436400u},
-    { 230924604u,  367515795u, 963436400u},
-    {2380648568u, 1330223236u, 279797904u}
+    { 259800974u,  367515795u,  485918728u},
+    { 259800974u,  367515795u, 1170754628u},
+    {2380648568u, 1330223236u,  279797904u}
   });
   // clang-format on
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
@@ -265,8 +436,8 @@ TEST_F(MinHashTest, Ngrams)
   using LCW64 = cudf::test::lists_column_wrapper<uint64_t>;
   // clang-format off
   LCW64 expected64({
-    { 208926840193078200ul, 576399628675212695ul,  312927673584437419ul},
-    { 677038498284219393ul, 326338087730412201ul,  298455901014050223ul},
+    { 475850070013383131ul, 249756535370575805ul,   27248829078318156ul},
+    { 475850070013383131ul, 249756535370575805ul,   27248829078318156ul},
     {1493265692486268500ul, 720255058049417768ul, 2253087432826260995ul}
   });
   // clang-format on
@@ -294,8 +465,8 @@ TEST_F(MinHashTest, NgramsWide)
   using LCW32 = cudf::test::lists_column_wrapper<uint32_t>;
   // clang-format off
   LCW32 expected({
-    { 571536396u, 2346676954u, 4121817512u},
-    { 571536396u, 2346676954u, 4121817512u}
+    {3353524122u, 2829883075u, 2306242028u},
+    {3353524122u, 2829883075u, 2306242028u}
   });
   // clang-format on
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
@@ -306,11 +477,41 @@ TEST_F(MinHashTest, NgramsWide)
   using LCW64 = cudf::test::lists_column_wrapper<uint64_t>;
   // clang-format off
   LCW64 expected64({
-    { 1947142336021414174ul, 1219519365938078011ul, 491896395854741840ul},
-    { 1947142336021414174ul, 1219519365938078011ul, 491896395854741840ul}
+    { 1025727033696274696ul, 1128299737065902164ul, 1230872440435529632ul},
+    { 1025727033696274696ul, 1128299737065902164ul, 1230872440435529632ul}
   });
   // clang-format on
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results64, expected64);
+}
+
+TEST_F(MinHashTest, NgramsWindow)
+{
+  // With single-character list elements, each window of `ngrams` strings is the same
+  // as a substring of `ngrams` characters of the concatenated row.
+  // So minhash_ngrams(row, n) must match minhash(concatenated row, width=n).
+  using LCWS = cudf::test::lists_column_wrapper<cudf::string_view>;
+  auto input =
+    LCWS({{"a", "b", "c"}, {"a", "b", "c", "d", "e", "f", "g"}, {"x", "y"}, {"é", "ß", "中", "z"}});
+  auto strings = cudf::test::strings_column_wrapper({"abc", "abcdefg", "xy", "éß中z"});
+
+  auto view  = cudf::lists_column_view(input);
+  auto sview = cudf::strings_column_view(strings);
+  auto first = cuda::counting_iterator<uint32_t>{10};
+
+  auto params   = cudf::test::fixed_width_column_wrapper<uint32_t>(first, first + 40);
+  auto params64 = cudf::test::fixed_width_column_wrapper<uint64_t, uint32_t>(first, first + 40);
+  auto pview    = cudf::column_view(params);
+  auto pview64  = cudf::column_view(params64);
+
+  for (cudf::size_type ngrams : {2, 3, 4}) {
+    auto results  = nvtext::minhash_ngrams(view, ngrams, 0, pview, pview);
+    auto expected = nvtext::minhash(sview, 0, pview, pview, ngrams);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, *expected);
+
+    auto results64  = nvtext::minhash64_ngrams(view, ngrams, 0, pview64, pview64);
+    auto expected64 = nvtext::minhash64(sview, 0, pview64, pview64, ngrams);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results64, *expected64);
+  }
 }
 
 TEST_F(MinHashTest, NgramsSliced)
@@ -333,9 +534,9 @@ TEST_F(MinHashTest, NgramsSliced)
   using LCW32 = cudf::test::lists_column_wrapper<uint32_t>;
   // clang-format off
   LCW32 expected({
-    { 230924604u,   55492793u, 963436400u},
-    { 230924604u,  367515795u, 963436400u},
-    {2380648568u, 1330223236u, 279797904u}
+    { 259800974u,  367515795u,  485918728u},
+    { 259800974u,  367515795u, 1170754628u},
+    {2380648568u, 1330223236u,  279797904u}
   });
   // clang-format on
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
@@ -346,8 +547,8 @@ TEST_F(MinHashTest, NgramsSliced)
   using LCW64 = cudf::test::lists_column_wrapper<uint64_t>;
   // clang-format off
   LCW64 expected64({
-    { 208926840193078200ul, 576399628675212695ul,  312927673584437419ul},
-    { 677038498284219393ul, 326338087730412201ul,  298455901014050223ul},
+    { 475850070013383131ul, 249756535370575805ul,   27248829078318156ul},
+    { 475850070013383131ul, 249756535370575805ul,   27248829078318156ul},
     {1493265692486268500ul, 720255058049417768ul, 2253087432826260995ul}
   });
   // clang-format on

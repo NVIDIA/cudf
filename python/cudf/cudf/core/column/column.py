@@ -1966,6 +1966,15 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         if not self.has_nulls(include_nan=True):
             return self.copy()
         elif method is None:
+            if (
+                fill_value is pd.NA
+                and self.dtype == np.dtype("object")
+                and cudf.get_option("mode.pandas_compatible")
+            ):
+                raise MixedTypeError(
+                    "cuDF cannot preserve an explicit pd.NA fill in object "
+                    "string columns in mode.pandas_compatible"
+                )
             if is_scalar(fill_value) and (
                 is_na_like(fill_value)
                 or (
@@ -3037,6 +3046,15 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             col_dtype = col._adjust_reduce_result_dtype(
                 op, col_dtype, plc_scalar
             )
+            if (
+                isinstance(col_dtype, np.dtype)
+                and col_dtype.kind in "biuf"
+                and plc_scalar.type() == dtype_to_pylibcudf_type(col_dtype)
+            ):
+                value = plc_scalar.to_py()
+                if value is not None:
+                    # Match numerical element indexing without repacking the scalar.
+                    return col_dtype.type(value)
             result_col = ColumnBase.create(
                 plc.Column.from_scalar(plc_scalar, 1), col_dtype
             )

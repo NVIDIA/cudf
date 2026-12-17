@@ -1945,6 +1945,43 @@ public class TableTest extends CudfTestBase {
   }
 
   @Test
+  void testReadParquetMultiHostBuffersWithEmptyMiddleBuffer() throws Exception {
+    long totalSize = TEST_PARQUET_FILE_CHUNKED_READ.length();
+    long chunkSize = 16 * 1024;
+    int numDataChunks = (int) ((totalSize + chunkSize - 1) / chunkSize);
+    int emptyIdx = numDataChunks / 2;
+    int totalBuffers = numDataChunks + 1;
+    java.nio.file.Path path = TEST_PARQUET_FILE_CHUNKED_READ.toPath();
+
+    try (CloseableArray<HostMemoryBuffer> buffers =
+             CloseableArray.wrap(new HostMemoryBuffer[totalBuffers])) {
+      try (SeekableByteChannel channel = Files.newByteChannel(path, StandardOpenOption.READ)) {
+        long remaining = totalSize;
+        for (int i = 0; i < totalBuffers; i++) {
+          if (i == emptyIdx) {
+            buffers.set(i, HostMemoryBuffer.allocate(0));
+            continue;
+          }
+          long sliceSize = Math.min(chunkSize, remaining);
+          HostMemoryBuffer buf = HostMemoryBuffer.allocate(sliceSize);
+          buffers.set(i, buf);
+          ByteBuffer bb = buf.asByteBuffer();
+          while (bb.hasRemaining()) {
+            if (channel.read(bb) == -1) {
+              throw new EOFException("Unexpected EOF while reading chunk " + i);
+            }
+          }
+          remaining -= sliceSize;
+        }
+      }
+      try (Table expected = Table.readParquet(TEST_PARQUET_FILE_CHUNKED_READ);
+           Table actual = Table.readParquet(ParquetOptions.DEFAULT, buffers.getArray())) {
+        assertTablesAreEqual(expected, actual);
+      }
+    }
+  }
+
+  @Test
   void testChunkedReadParquetFromDataSource() throws IOException {
     try (MultiBufferDataSource source = sourceFrom(TEST_PARQUET_FILE_CHUNKED_READ);
          ParquetChunkedReader reader = new ParquetChunkedReader(240000, ParquetOptions.DEFAULT, source)) {
@@ -5095,6 +5132,80 @@ public class TableTest extends CudfTestBase {
           }
           assertTrue(expected.isEmpty());
         }
+      }
+    }
+  }
+
+  @Test
+  void testHashPartitionIndices() {
+    final int count = 1024 * 1024;
+    final int numParts = 5;
+    try (ColumnVector aIn = ColumnVector.build(DType.INT64, count, Range.appendLongs(count));
+         ColumnVector bIn = ColumnVector.build(DType.INT32, count, (b) -> {
+           for (int i = 0; i < count; i++) {
+             b.append(i / 2);
+           }
+         });
+         Table input = new Table(aIn, bIn)) {
+      for (boolean stable : new boolean[]{true, false}) {
+        try (HashPartitionIndices indices = input.onColumns(1).hashPartitionIndices(numParts, stable);
+             PartitionedTable expected = input.onColumns(1).hashPartition(numParts);
+             Table gathered = input.gather(indices.getGatherMap());
+             HostColumnVector mapHost = indices.getGatherMap().copyToHost();
+             HostColumnVector gatheredA = gathered.getColumn(0).copyToHost();
+             HostColumnVector expectedA = expected.getColumn(0).copyToHost()) {
+          int[] offsets = indices.getPartitionOffsets();
+          assertEquals(numParts + 1, offsets.length);
+          assertEquals(0, offsets[0]);
+          assertEquals(count, offsets[numParts]);
+          assertEquals(DType.INT32, indices.getGatherMap().getType());
+          assertEquals(count, indices.getGatherMap().getRowCount());
+          assertArrayEquals(expected.getPartitions(), offsets);
+          for (int p = 0; p < numParts; p++) {
+            HashSet<Long> expectedRows = new HashSet<>();
+            HashSet<Long> actualRows = new HashSet<>();
+            for (int i = offsets[p]; i < offsets[p + 1]; i++) {
+              expectedRows.add(expectedA.getLong(i));
+              actualRows.add(gatheredA.getLong(i));
+              if (stable && i > offsets[p]) {
+                assertTrue(mapHost.getInt(i - 1) < mapHost.getInt(i));
+              }
+            }
+            assertEquals(expectedRows, actualRows, "partition " + p);
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  void testHashPartitionIndicesStableSeed() {
+    try (Table input = new Table.TestBuilder()
+             .column(5, 3, 5, 1, 3, 5, null, 1, null)
+             .build();
+         HashPartitionIndices indices =
+             input.onColumns(0).hashPartitionIndices(HashType.MURMUR3, 3, true, 42);
+         PartitionedTable expected = input.onColumns(0).hashPartition(HashType.MURMUR3, 3, 42);
+         Table gathered = input.gather(indices.getGatherMap());
+         HostColumnVector mapHost = indices.getGatherMap().copyToHost();
+         HostColumnVector gatheredHost = gathered.getColumn(0).copyToHost();
+         HostColumnVector expectedHost = expected.getColumn(0).copyToHost()) {
+      int[] offsets = indices.getPartitionOffsets();
+      assertArrayEquals(expected.getPartitions(), offsets);
+      // hashPartition does not preserve row order within a partition, so compare value counts
+      for (int p = 0; p + 1 < offsets.length; p++) {
+        Map<Integer, Integer> expectedCounts = new HashMap<>();
+        Map<Integer, Integer> actualCounts = new HashMap<>();
+        for (int i = offsets[p]; i < offsets[p + 1]; i++) {
+          Integer expectedValue = expectedHost.isNull(i) ? null : expectedHost.getInt(i);
+          Integer actualValue = gatheredHost.isNull(i) ? null : gatheredHost.getInt(i);
+          expectedCounts.merge(expectedValue, 1, Integer::sum);
+          actualCounts.merge(actualValue, 1, Integer::sum);
+          if (i > offsets[p]) {
+            assertTrue(mapHost.getInt(i - 1) < mapHost.getInt(i));
+          }
+        }
+        assertEquals(expectedCounts, actualCounts, "partition " + p);
       }
     }
   }
@@ -10960,6 +11071,124 @@ public class TableTest extends CudfTestBase {
       try (Table table1 = Table.readParquet(ParquetOptions.DEFAULT, consumer.buffer, 0, consumer.offset);
            Table concat = Table.concatenate(table0, table0, table0)) {
         assertTablesAreEqual(concat, table1);
+      }
+    }
+  }
+
+  // Writes the timestamps to a Parquet buffer, as INT96 or as INT64 in the unit of the column.
+  private void writeTimestamps(MyBufferConsumer consumer, ColumnVector timestamps, boolean int96) {
+    ParquetWriterOptions options = ParquetWriterOptions.builder()
+        .withTimestampColumn("ts", int96)
+        .build();
+    try (TableWriter writer = Table.writeParquetChunked(options, consumer);
+         Table table = new Table(timestamps)) {
+      writer.write(table);
+    }
+  }
+
+  private static ParquetOptions nanosecondsOptions(ParquetOptions.OverflowPolicy policy) {
+    return ParquetOptions.builder()
+        .withTimeUnit(DType.TIMESTAMP_NANOSECONDS)
+        .withTimestampOverflowPolicy(policy)
+        .build();
+  }
+
+  @Test
+  void testReadParquetInt96OverflowWrap() {
+    // 10^16 microseconds is 10^19 nanoseconds, which is larger than the maximum of an int64.
+    long big = 10_000_000_000_000_000L;
+    try (MyBufferConsumer consumer = new MyBufferConsumer();
+         ColumnVector input = ColumnVector.timestampMicroSecondsFromLongs(1_000_000L, big, -big)) {
+      writeTimestamps(consumer, input, true);
+      // Wrap is the default policy.
+      ParquetOptions defaultOpts = ParquetOptions.builder()
+          .withTimeUnit(DType.TIMESTAMP_NANOSECONDS)
+          .build();
+      // Java long arithmetic wraps around in the same way as the reader.
+      try (ColumnVector expected =
+               ColumnVector.timestampNanoSecondsFromLongs(1_000_000_000L, big * 1000L, -big * 1000L);
+           Table wrapDefault = Table.readParquet(defaultOpts, consumer.buffer, 0, consumer.offset);
+           Table wrapExplicit = Table.readParquet(
+               nanosecondsOptions(ParquetOptions.OverflowPolicy.WRAP),
+               consumer.buffer, 0, consumer.offset)) {
+        assertColumnsAreEqual(expected, wrapDefault.getColumn(0));
+        assertColumnsAreEqual(expected, wrapExplicit.getColumn(0));
+      }
+    }
+  }
+
+  @Test
+  void testReadParquetInt96OverflowSaturate() {
+    long big = 10_000_000_000_000_000L;
+    try (MyBufferConsumer consumer = new MyBufferConsumer();
+         ColumnVector input = ColumnVector.timestampMicroSecondsFromLongs(1_000_000L, big, -big)) {
+      writeTimestamps(consumer, input, true);
+      try (ColumnVector expected = ColumnVector.timestampNanoSecondsFromLongs(
+               1_000_000_000L, Long.MAX_VALUE, Long.MIN_VALUE);
+           Table table = Table.readParquet(
+               nanosecondsOptions(ParquetOptions.OverflowPolicy.SATURATE),
+               consumer.buffer, 0, consumer.offset)) {
+        assertColumnsAreEqual(expected, table.getColumn(0));
+      }
+    }
+  }
+
+  @Test
+  void testReadParquetInt96OverflowThrow() {
+    long big = 10_000_000_000_000_000L;
+    try (MyBufferConsumer consumer = new MyBufferConsumer();
+         ColumnVector input = ColumnVector.timestampMicroSecondsFromLongs(1_000_000L, big, -big)) {
+      writeTimestamps(consumer, input, true);
+      assertThrows(CudfException.class, () -> Table.readParquet(
+          nanosecondsOptions(ParquetOptions.OverflowPolicy.THROW),
+          consumer.buffer, 0, consumer.offset));
+    }
+  }
+
+  @Test
+  void testReadParquetInt64UpscaleOverflowSaturate() {
+    // 32503680000000 milliseconds is the year 3000, which does not fit in nanoseconds.
+    long farFuture = 32_503_680_000_000L;
+    try (MyBufferConsumer consumer = new MyBufferConsumer();
+         ColumnVector input = ColumnVector.timestampMilliSecondsFromLongs(1234L, farFuture, -farFuture)) {
+      writeTimestamps(consumer, input, false);
+      try (ColumnVector expected = ColumnVector.timestampNanoSecondsFromLongs(
+               1_234_000_000L, Long.MAX_VALUE, Long.MIN_VALUE);
+           Table table = Table.readParquet(
+               nanosecondsOptions(ParquetOptions.OverflowPolicy.SATURATE),
+               consumer.buffer, 0, consumer.offset)) {
+        assertColumnsAreEqual(expected, table.getColumn(0));
+      }
+    }
+  }
+
+  @Test
+  void testReadParquetInt64UpscaleOverflowThrow() {
+    long farFuture = 32_503_680_000_000L;
+    try (MyBufferConsumer consumer = new MyBufferConsumer();
+         ColumnVector input = ColumnVector.timestampMilliSecondsFromLongs(1234L, farFuture, -farFuture)) {
+      writeTimestamps(consumer, input, false);
+      assertThrows(CudfException.class, () -> Table.readParquet(
+          nanosecondsOptions(ParquetOptions.OverflowPolicy.THROW),
+          consumer.buffer, 0, consumer.offset));
+    }
+  }
+
+  @Test
+  void testParquetChunkedReaderOverflowSaturate() {
+    long farFuture = 32_503_680_000_000L;
+    try (MyBufferConsumer consumer = new MyBufferConsumer();
+         ColumnVector input = ColumnVector.timestampMilliSecondsFromLongs(1234L, farFuture, -farFuture)) {
+      writeTimestamps(consumer, input, false);
+      try (ColumnVector expected = ColumnVector.timestampNanoSecondsFromLongs(
+               1_234_000_000L, Long.MAX_VALUE, Long.MIN_VALUE);
+           ParquetChunkedReader reader = new ParquetChunkedReader(0, 0,
+               nanosecondsOptions(ParquetOptions.OverflowPolicy.SATURATE),
+               consumer.buffer, 0, consumer.offset)) {
+        assertTrue(reader.hasNext());
+        try (Table table = reader.readChunk()) {
+          assertColumnsAreEqual(expected, table.getColumn(0));
+        }
       }
     }
   }

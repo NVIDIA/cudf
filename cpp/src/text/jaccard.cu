@@ -10,6 +10,7 @@
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/sizes_to_offsets_iterator.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/hashing/detail/murmurhash3_x86_32.cuh>
@@ -18,8 +19,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <nvtext/jaccard.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
@@ -60,15 +59,18 @@ constexpr int hash_bits = cuda::std::numeric_limits<hash_value_type>::digits;
 // Hash value 0 is reserved as the empty-slot sentinel for the sets
 constexpr hash_value_type empty_hash = 0;
 
-// The hash values are already well distributed so they are used directly as the probe hash
-struct identity_hash {
+// The hash values are already well distributed so only their bits are reversed for the probe hash.
+// The set maps the probe hash to a slot using its high bits and partition_of() also uses the
+// high bits of the hash value. Reversing the bits keeps the slot independent of the partition
+// so the values of a partition are spread across all of the set's slots.
+struct probe_hash {
   CUDF_HOST_DEVICE constexpr hash_value_type operator()(hash_value_type hash) const noexcept
   {
-    return hash;
+    return cuda::std::bit_reverse(hash);
   }
 };
 
-using probe_type       = cuco::linear_probing<1, identity_hash>;
+using probe_type       = cuco::linear_probing<1, probe_hash>;
 using storage_ref_type = cuco::bucket_storage_ref<hash_value_type, 1, cuco::extent<int32_t>>;
 using set_ref_type     = cuco::static_set_ref<hash_value_type,
                                               cuda::thread_scope_block,
@@ -266,7 +268,7 @@ __device__ set_ref_type make_set(hash_value_type* slots, int32_t num_slots)
  * @brief Returns the partition for the given hash value
  *
  * The partition is computed from the high bits of the hash since
- * the set slot is computed from the low bits.
+ * the set slot is computed from the low bits (see `probe_hash`).
  * Scaling the hash by the number of partitions and keeping only the high bits
  * maps the hash range evenly onto `[0, partitions)`.
  *
@@ -614,7 +616,7 @@ void count_partitions(cuda::std::span<hash_value_type const> hashes1,
   auto work_offsets = cuda::device_buffer<int64_t>(
     stream, temp_mr, static_cast<std::size_t>(rows) + 1, cuda::no_init);
   thrust::transform(
-    rmm::exec_policy_nosync(stream, temp_mr),
+    cudf::detail::exec_policy_nosync(stream, mr),
     cuda::counting_iterator<cudf::size_type>{0},
     cuda::counting_iterator<cudf::size_type>{rows},
     work_offsets.begin(),
@@ -716,8 +718,10 @@ std::unique_ptr<cudf::column> jaccard_index(cudf::strings_column_view const& inp
 
   {
     // build hashes of the substrings
-    auto const d_strings1 = cudf::column_device_view::create(input1.parent(), stream, temp_mr);
-    auto const d_strings2 = cudf::column_device_view::create(input2.parent(), stream, temp_mr);
+    auto const d_strings1 =
+      cudf::column_device_view::create(input1.parent(), stream, temp_resources);
+    auto const d_strings2 =
+      cudf::column_device_view::create(input2.parent(), stream, temp_resources);
     auto const [hash1, offsets1] = hash_substrings(*d_strings1, width, stream, temp_resources);
     auto const [hash2, offsets2] = hash_substrings(*d_strings2, width, stream, temp_resources);
 
@@ -738,7 +742,7 @@ std::unique_ptr<cudf::column> jaccard_index(cudf::strings_column_view const& inp
   auto d_results = results->mutable_view().data<float>();
 
   // compute the jaccard using the unique counts and the intersect counts
-  thrust::transform(rmm::exec_policy_nosync(stream, temp_mr),
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     cuda::counting_iterator<cudf::size_type>{0},
                     cuda::counting_iterator<cudf::size_type>{rows},
                     d_results,

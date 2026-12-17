@@ -170,9 +170,11 @@ def clear_memory_resource_cache():
     not _is_concurrent_managed_access_supported(),
     reason="managed memory not supported",
 )
-@pytest.mark.parametrize("enable_managed_memory", ["1", "0"])
+@pytest.mark.parametrize(
+    "enable_managed_memory, runtime_version", [("1", 12090), ("1", 13000), ("0", None)]
+)
 def test_cudf_polars_enable_disable_managed_memory(
-    monkeypatch, enable_managed_memory, clear_memory_resource_cache
+    monkeypatch, enable_managed_memory, runtime_version, clear_memory_resource_cache
 ):
     q = pl.LazyFrame({"a": [1, 2, 3]})
 
@@ -180,17 +182,27 @@ def test_cudf_polars_enable_disable_managed_memory(
         monkeycontext.setenv(
             "POLARS_GPU_ENABLE_CUDA_MANAGED_MEMORY", enable_managed_memory
         )
+        if runtime_version == 13000 and gpu.runtimeGetVersion() < 13000:
+            monkeycontext.setattr(
+                rmm.mr.experimental,
+                "CudaAsyncManagedMemoryResource",
+                rmm.mr.ManagedMemoryResource,
+            )
+        if runtime_version is not None:
+            monkeycontext.setattr(gpu, "runtimeGetVersion", lambda: runtime_version)
         result = q.collect(engine=pl.GPUEngine(executor="in-memory"))
         mr = default_memory_resource(
             0,
             cuda_managed_memory=bool(enable_managed_memory == "1"),
             memory_resource_config=None,
         )
-        if enable_managed_memory == "1":
+        if enable_managed_memory == "0":
+            assert isinstance(mr, rmm.mr.CudaAsyncMemoryResource)
+        elif runtime_version == 13000:
+            assert isinstance(mr, rmm.mr.experimental.CudaAsyncManagedMemoryResource)
+        else:
             assert isinstance(mr, rmm.mr.PrefetchResourceAdaptor)
             assert isinstance(mr.upstream_mr, rmm.mr.PoolMemoryResource)
-        else:
-            assert isinstance(mr, rmm.mr.CudaAsyncMemoryResource)
         monkeycontext.delenv("POLARS_GPU_ENABLE_CUDA_MANAGED_MEMORY")
     assert_frame_equal(q.collect(), result)
 
@@ -558,7 +570,7 @@ def test_max_concurrent_io_tasks_local_remote_env(
         m.setenv("CUDF_POLARS__EXECUTOR__MAX_CONCURRENT_IO_TASKS", '{"remote": 7}')
         config = ConfigOptions.from_polars_engine(pl.GPUEngine(executor="streaming"))
         assert config.executor.max_concurrent_io_tasks == MaxConcurrentIOTasks(
-            local=2, remote=7
+            local=4, remote=7
         )
 
 
@@ -831,7 +843,7 @@ def test_parquet_options_default_dict_factory() -> None:
     assert config.parquet_options.prefetch_file_metadata is False
     result = dataclasses.asdict(config, dict_factory=ConfigOptions.dict_factory)
     assert result["parquet_options"]["prefetch_file_metadata"] is False
-    assert result["executor"]["max_concurrent_io_tasks"] == {"local": 2, "remote": 8}
+    assert result["executor"]["max_concurrent_io_tasks"] == {"local": 4, "remote": 8}
 
 
 def test_validate_raise_on_fail() -> None:
@@ -1190,7 +1202,7 @@ def test_kvikio_nthreads_default(monkeypatch: pytest.MonkeyPatch) -> None:
         m.delenv("CUDF_POLARS__EXECUTOR__KVIKIO_NTHREADS", raising=False)
         m.delenv("KVIKIO_NTHREADS", raising=False)
         config = ConfigOptions.from_polars_engine(pl.GPUEngine(executor="streaming"))
-        assert config.executor.kvikio_nthreads is None
+        assert config.executor.kvikio_nthreads == 16
 
     with monkeypatch.context() as m:
         m.delenv("CUDF_POLARS__EXECUTOR__KVIKIO_NTHREADS", raising=False)
@@ -1239,13 +1251,11 @@ def test_kvikio_nthreads_from_env(
 def test_kvikio_nthreads_from_kvikio_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Under MULTI_POLL, KVIKIO_NTHREADS is still honored, but via kvikio's own
-    # deferred default rather than cudf-polars resolving it to a concrete int.
     with monkeypatch.context() as m:
         m.delenv("CUDF_POLARS__EXECUTOR__KVIKIO_NTHREADS", raising=False)
-        m.setenv("KVIKIO_NTHREADS", "32")
+        m.setenv("KVIKIO_NTHREADS", "16")
         config = ConfigOptions.from_polars_engine(pl.GPUEngine(executor="streaming"))
-        assert config.executor.kvikio_nthreads is None
+        assert config.executor.kvikio_nthreads == 16
 
         config = ConfigOptions.from_polars_engine(
             pl.GPUEngine(
@@ -1255,7 +1265,7 @@ def test_kvikio_nthreads_from_kvikio_env(
                 },
             )
         )
-        assert config.executor.kvikio_nthreads == 32
+        assert config.executor.kvikio_nthreads == 16
 
 
 def test_kvikio_nthreads_cudf_polars_env_takes_precedence(
@@ -1351,6 +1361,19 @@ def test_configure_kvikio_multi_poll_defaults(
     assert kvikio.defaults.get("remote_io_max_concurrent_requests") == 256
     assert kvikio.defaults.get("bounce_buffer_size") == 16 * 1024 * 1024
     assert kvikio.defaults.get("task_size") == 16 * 1024 * 1024
+    assert kvikio.defaults.get("num_threads") == 42
+
+
+def test_configure_kvikio_multi_poll_resolves_default_threads(
+    monkeypatch: pytest.MonkeyPatch,
+    kvikio_defaults_guard: None,
+) -> None:
+    monkeypatch.delenv("KVIKIO_NTHREADS", raising=False)
+    monkeypatch.setattr(
+        cudf_polars.utils.config.pylibcudf.utils, "_set_up_kvikio", lambda _: None
+    )
+    configure_kvikio(None)
+    assert kvikio.defaults.get("num_threads") == 16
 
 
 def test_configure_kvikio_multi_poll_does_not_reset_reactor_settings(

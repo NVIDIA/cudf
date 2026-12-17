@@ -37,25 +37,41 @@ outputs:
           cudf_ROOT="$(realpath ./cpp/build)"
           export cudf_ROOT
 
-          cmake_args=
-          for arg in $CMAKE_ARGS; do
-            cmake_args="$cmake_args \"$arg\""
-          done
-
           test_targets=()
           if [[ "$BUILD_CPP_TESTS" == true ]]; then
             test_targets=(benchmarks tests)
           fi
 
           ./build.sh -n -v \
-              libcudf libcudf_kafka libcudf_streaming "${test_targets[@]}" \
+              libcudf libcudf_streaming "${test_targets[@]}" \
               --build_metrics --incl_cache_stats --allgpuarch \
-              --cmake-args="\"-DCUDF_ENABLE_ARROW_S3=ON\" $cmake_args"
+              --cmake-args="\"-DCUDF_ENABLE_ARROW_S3=ON -DCUDF_DOWNLOAD_ZSTD=OFF ${CMAKE_ARGS:-}\""
+          stage_install="$RECIPE_DIR/stage_install.sh"
+          bash "$stage_install" record libcudf cmake --install cpp/build
+          # Check symbols before the installed library moves into its package staging area.
+          LIB="$PREFIX/lib/libcudf.so"
+          test -f "$LIB"
+          ./ci/check_symbols.sh "$LIB"
+          bash "$stage_install" record libcudf-streaming cmake --install cpp/libcudf_streaming/build
+          if [[ "$BUILD_CPP_TESTS" == true ]]; then
+            bash "$stage_install" record libcudf-tests cmake --install cpp/build --component testing
+            bash "$stage_install" record libcudf-benchmarks cmake --install cpp/build --component benchmarking
+            bash "$stage_install" record libcudf-streaming-tests cmake --install cpp/libcudf_streaming/build --component testing
+            bash "$stage_install" record libcudf-streaming-tests cmake --install cpp/libcudf_streaming/build --component benchmarking
+            bash "$stage_install" record libcudf-example ./cpp/examples/build.sh --install -- -DCUDF_DOWNLOAD_ZSTD=OFF
+          fi
+          bash "$stage_install" finish
         secrets:
           - AWS_ACCESS_KEY_ID
           - AWS_SECRET_ACCESS_KEY
           - AWS_SESSION_TOKEN
           - SCCACHE_DIST_AUTH_TOKEN
+          # script.env values are included in the build hash. Use runtime passthrough
+          # so the random socket path does not invalidate the staging cache.
+          - SCCACHE_SERVER_UDS
+          # Share sources across recipes without hashing the cache directory.
+          - CPM_SOURCE_CACHE
+          - CUDF_CI_RAPIDS_CMAKE_SOURCE_DIR
         env:
           BUILD_CPP_TESTS: ${{ env.get("BUILD_CPP_TESTS", default="true") }}
           CMAKE_C_COMPILER_LAUNCHER: ${{ env.get("CMAKE_C_COMPILER_LAUNCHER") }}
@@ -111,10 +127,15 @@ outputs:
         - libnvcomp-dev ${{ nvcomp_version }}
         - croaring ${{ croaring_version }}
         - dlpack ${{ dlpack_version }}
-        - librdkafka
         - flatbuffers =${{ flatbuffers_version }}
         - rapids-logger =0.3
         - zlib ${{ zlib_version }}
+        - zstd-static ${{ zstd_version }}
+        - xxhash ${{ xxhash_version }}
+      ignore_run_exports:
+        by_name:
+          - zstd
+          - xxhash
 
   - package:
       name: libcudf
@@ -123,11 +144,7 @@ outputs:
     build:
       script:
         content: |
-          cmake --install cpp/build
-          # Check that no hidden symbols are present in the shared library
-          LIB="$PREFIX/lib/libcudf.so"
-          test -f "$LIB"
-          ./ci/check_symbols.sh "$LIB"
+          bash "$RECIPE_DIR/stage_install.sh" restore libcudf
       string: cuda${{ cuda_major }}_${{ datetime_string }}_${{ head_rev }}
       dynamic_linking:
         overlinking_behavior: "error"
@@ -178,7 +195,6 @@ outputs:
           - flatbuffers
           - libcufile
           - libkvikio
-          - librdkafka
           - libzlib
           - librmm
     about:
@@ -187,51 +203,12 @@ outputs:
       summary: ${{ load_from_file("python/libcudf/pyproject.toml").project.description }}
 
   - package:
-      name: libcudf_kafka
-      version: ${{ version }}
-    inherit: libcudf-build
-    build:
-      script:
-        - cmake --install cpp/libcudf_kafka/build
-      string: cuda${{ cuda_major }}_${{ datetime_string }}_${{ head_rev }}
-      dynamic_linking:
-        overlinking_behavior: "error"
-    requirements:
-      build:
-        - cmake ${{ cmake_version }}
-        - ${{ stdlib("c") }}
-      host:
-        - librdkafka
-        - ${{ pin_subpackage("libcudf", exact=True) }}
-      run:
-        - librdkafka
-        - ${{ pin_subpackage("libcudf", exact=True) }}
-      ignore_run_exports:
-        by_name:
-          - cuda-cudart
-          - cuda-nvrtc
-          - cuda-nvtx
-          - cuda-version
-          - flatbuffers
-          - libcufile
-          - libcudf
-          - libkvikio
-          - librdkafka
-          - librmm
-          - libzlib
-          - libnvcomp
-    about:
-      homepage: https://docs.nvidia.com/cudf/
-      license: Apache-2.0
-      summary: libcudf_kafka library
-
-  - package:
       name: libcudf-streaming
       version: ${{ version }}
     inherit: libcudf-build
     build:
       script:
-        - cmake --install cpp/libcudf_streaming/build
+        - bash "$RECIPE_DIR/stage_install.sh" restore libcudf-streaming
       string: cuda${{ cuda_major }}_${{ datetime_string }}_${{ head_rev }}
       dynamic_linking:
         overlinking_behavior: "error"
@@ -261,7 +238,6 @@ outputs:
           - libcufile
           - libcurand
           - libkvikio
-          - librdkafka
           - librmm
           - libzlib
           - libnvcomp
@@ -278,12 +254,18 @@ outputs:
       skip: not build_cpp_tests
       script:
         content: |
-          ./cpp/examples/build.sh --install
+          bash "$RECIPE_DIR/stage_install.sh" restore libcudf-example
         secrets:
           - AWS_ACCESS_KEY_ID
           - AWS_SECRET_ACCESS_KEY
           - AWS_SESSION_TOKEN
           - SCCACHE_DIST_AUTH_TOKEN
+          # script.env values are included in the build hash. Use runtime passthrough
+          # so the random socket path does not invalidate the staging cache.
+          - SCCACHE_SERVER_UDS
+          # Share sources across recipes without hashing the cache directory.
+          - CPM_SOURCE_CACHE
+          - CUDF_CI_RAPIDS_CMAKE_SOURCE_DIR
         env:
           CMAKE_C_COMPILER_LAUNCHER: ${{ env.get("CMAKE_C_COMPILER_LAUNCHER") }}
           CMAKE_CUDA_COMPILER_LAUNCHER: ${{ env.get("CMAKE_CUDA_COMPILER_LAUNCHER") }}
@@ -330,6 +312,8 @@ outputs:
         - cuda-cudart-dev
         - cuda-nvrtc-dev
         - libnvjitlink-dev
+        - zstd-static ${{ zstd_version }}
+        - xxhash ${{ xxhash_version }}
       run:
         - librmm =${{ minor_version }}
         - rapids-logger =0.3
@@ -347,8 +331,9 @@ outputs:
           - flatbuffers
           - libcufile
           - libkvikio
-          - librdkafka
           - librmm
+          - zstd
+          - xxhash
           - libzlib
           - libnvcomp
     about:
@@ -365,8 +350,7 @@ outputs:
     build:
       skip: not build_cpp_tests
       script:
-        - cmake --install cpp/build --component testing
-        - cmake --install cpp/libcudf_kafka/build --component testing
+        - bash "$RECIPE_DIR/stage_install.sh" restore libcudf-tests
       string: cuda${{ cuda_major }}_${{ datetime_string }}_${{ head_rev }}
       dynamic_linking:
         overlinking_behavior: "error"
@@ -377,10 +361,8 @@ outputs:
         - ${{ stdlib("c") }}
       host:
         - ${{ pin_subpackage("libcudf", exact=True) }}
-        - ${{ pin_subpackage("libcudf_kafka", exact=True) }}
       run:
         - ${{ pin_subpackage("libcudf", exact=True) }}
-        - ${{ pin_subpackage("libcudf_kafka", exact=True) }}
         - croaring ${{ croaring_version }}
         - librmm =${{ minor_version }}
         - rapids-logger =0.3
@@ -400,7 +382,7 @@ outputs:
       run_exports: false
     build:
       skip: not build_cpp_tests
-      script: cmake --install cpp/build --component benchmarking
+      script: bash "$RECIPE_DIR/stage_install.sh" restore libcudf-benchmarks
       string: cuda${{ cuda_major }}_${{ datetime_string }}_${{ head_rev }}
       dynamic_linking:
         overlinking_behavior: "error"
@@ -435,8 +417,7 @@ outputs:
     build:
       skip: not build_cpp_tests
       script:
-        - cmake --install cpp/libcudf_streaming/build --component testing
-        - cmake --install cpp/libcudf_streaming/build --component benchmarking
+        - bash "$RECIPE_DIR/stage_install.sh" restore libcudf-streaming-tests
       string: cuda${{ cuda_major }}_${{ datetime_string }}_${{ head_rev }}
       dynamic_linking:
         overlinking_behavior: "error"

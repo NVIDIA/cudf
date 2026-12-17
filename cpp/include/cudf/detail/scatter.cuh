@@ -10,6 +10,7 @@
 #include <cudf/detail/gather.cuh>
 #include <cudf/detail/indexalator.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/dictionary/detail/update_keys.hpp>
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/dictionary/dictionary_factories.hpp>
@@ -23,8 +24,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_checks.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cuda/buffer>
 #include <cuda/iterator>
@@ -71,13 +70,13 @@ auto scatter_to_gather(MapIterator scatter_map_begin,
   // valid range.
   auto gather_map =
     cuda::device_buffer<size_type>(stream, mr.get_output_mr(), gather_rows, cuda::no_init);
-  thrust::uninitialized_fill(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+  thrust::uninitialized_fill(cudf::detail::exec_policy_nosync(stream, mr),
                              gather_map.begin(),
                              gather_map.end(),
                              std::numeric_limits<size_type>::lowest());
 
   // Convert scatter map to a gather map
-  thrust::scatter(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+  thrust::scatter(cudf::detail::exec_policy_nosync(stream, mr),
                   cuda::counting_iterator<MapValueType>{0},
                   cuda::counting_iterator{
                     static_cast<MapValueType>(std::distance(scatter_map_begin, scatter_map_end))},
@@ -108,16 +107,14 @@ auto scatter_to_gather_complement(MapIterator scatter_map_begin,
 {
   auto gather_map =
     cuda::device_buffer<size_type>(stream, mr.get_output_mr(), gather_rows, cuda::no_init);
-  thrust::sequence(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
-                   gather_map.begin(),
-                   gather_map.end(),
-                   0);
+  thrust::sequence(
+    cudf::detail::exec_policy_nosync(stream, mr), gather_map.begin(), gather_map.end(), 0);
 
   auto const out_of_bounds_begin =
     cuda::make_constant_iterator(std::numeric_limits<size_type>::lowest());
   auto const out_of_bounds_end =
     out_of_bounds_begin + cuda::std::distance(scatter_map_begin, scatter_map_end);
-  thrust::scatter(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+  thrust::scatter(cudf::detail::exec_policy_nosync(stream, mr),
                   out_of_bounds_begin,
                   out_of_bounds_end,
                   scatter_map_begin,
@@ -149,7 +146,7 @@ struct column_scatterer_impl<Element> {
 
     // NOTE use source.begin + scatter rows rather than source.end in case the
     // scatter map is smaller than the number of source rows
-    thrust::scatter(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::scatter(cudf::detail::exec_policy_nosync(stream, mr),
                     source.begin<Element>(),
                     source.begin<Element>() + cudf::distance(scatter_map_begin, scatter_map_end),
                     scatter_map_begin,
@@ -216,15 +213,15 @@ struct column_scatterer_impl<dictionary32> {
     // first combine keys so both dictionaries have the same set
     auto target_matched    = dictionary::detail::add_keys(target, source.keys(), stream, mr);
     auto const target_view = dictionary_column_view(target_matched->view());
-    auto source_matched    = dictionary::detail::set_keys(
-      source, target_view.keys(), stream, cudf::get_current_device_resource_ref());
+    auto source_matched =
+      dictionary::detail::set_keys(source, target_view.keys(), stream, mr.as_temporary());
     auto const source_view = dictionary_column_view(source_matched->view());
 
     // now build the new indices by doing a scatter on just the matched indices
     auto source_itr  = indexalator_factory::make_input_iterator(source_view.indices());
     auto new_indices = std::make_unique<column>(target_view.get_indices_annotated(), stream, mr);
     auto target_itr  = indexalator_factory::make_output_iterator(new_indices->mutable_view());
-    thrust::scatter(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::scatter(cudf::detail::exec_policy_nosync(stream, mr),
                     source_itr,
                     source_itr + std::distance(scatter_map_begin, scatter_map_end),
                     scatter_map_begin,
@@ -291,18 +288,14 @@ struct column_scatterer_impl<struct_view> {
     // We still need to call `gather_bitmask` even when the source's children are not nullable,
     // as if the target's children have null_masks, those null_masks need to be updated after
     // being scattered onto.
-    auto const child_nullable = std::any_of(structs_src.child_begin(),
-                                            structs_src.child_end(),
-                                            [](auto const& col) { return col.nullable(); }) or
-                                std::any_of(structs_target.child_begin(),
-                                            structs_target.child_end(),
-                                            [](auto const& col) { return col.nullable(); });
+    auto const child_nullable =
+      std::ranges::any_of(
+        structs_src.child_begin(), structs_src.child_end(), &column_view::nullable) or
+      std::ranges::any_of(
+        structs_target.child_begin(), structs_target.child_end(), &column_view::nullable);
     if (child_nullable) {
-      auto const gather_map = scatter_to_gather(scatter_map_begin,
-                                                scatter_map_end,
-                                                target.size(),
-                                                stream,
-                                                cudf::get_current_device_resource_ref());
+      auto const gather_map = scatter_to_gather(
+        scatter_map_begin, scatter_map_end, target.size(), stream, mr.as_temporary());
       gather_bitmask(cudf::table_view{std::vector<cudf::column_view>{structs_src.child_begin(),
                                                                      structs_src.child_end()}},
                      gather_map.begin(),
@@ -325,11 +318,8 @@ struct column_scatterer_impl<struct_view> {
     // Only gather bitmask from the target column for the rows that have not been scattered onto
     // The bitmask from the source column will be gathered at the top level `scatter()` call.
     if (target.nullable()) {
-      auto const gather_map = scatter_to_gather_complement(scatter_map_begin,
-                                                           scatter_map_end,
-                                                           target.size(),
-                                                           stream,
-                                                           cudf::get_current_device_resource_ref());
+      auto const gather_map = scatter_to_gather_complement(
+        scatter_map_begin, scatter_map_end, target.size(), stream, mr.as_temporary());
       gather_bitmask(table_view{std::vector<cudf::column_view>{target}},
                      gather_map.begin(),
                      result,
@@ -413,15 +403,14 @@ std::unique_ptr<table> scatter(table_view const& source,
 
   // We still need to call `gather_bitmask` even when the source columns are not nullable,
   // as if the target has null_mask, that null_mask needs to be updated after scattering.
-  auto const nullable =
-    std::any_of(source.begin(), source.end(), [](auto const& col) { return col.nullable(); }) or
-    std::any_of(target.begin(), target.end(), [](auto const& col) { return col.nullable(); });
+  auto const nullable = std::ranges::any_of(source, &column_view::nullable) or
+                        std::ranges::any_of(target, &column_view::nullable);
   if (nullable) {
     auto const gather_map = scatter_to_gather(updated_scatter_map_begin,
                                               updated_scatter_map_end,
                                               target.num_rows(),
                                               stream,
-                                              cudf::get_current_device_resource_ref());
+                                              mr.as_temporary());
     gather_bitmask(source, gather_map.begin(), result, gather_bitmask_op::PASSTHROUGH, stream, mr);
 
     // For struct columns, we need to superimpose the null_mask of the parent over the null_mask of

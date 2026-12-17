@@ -15,10 +15,10 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/resource_ref.hpp>
-
+#include <cstddef>
 #include <span>
 #include <utility>
+#include <vector>
 
 struct DLManagedTensor;
 
@@ -463,6 +463,9 @@ class arrow_table {
  * with the precision of 9 which is the maximum precision for 32-bit types. Similarly,
  * `numeric::decimal128` will be converted to Arrow decimal128 with the precision of 38.
  *
+ * @throws cudf::logic_error if the metadata of a struct column, or of a list column that has
+ * child metadata, does not have one entry per child
+ *
  * @param input Table to create a schema from
  * @param metadata Contains the hierarchy of names of columns and children
  * @return ArrowSchema generated from `input`
@@ -873,4 +876,118 @@ unique_column_view_t from_arrow_device_column(
   cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /** @} */  // end of group
+
+namespace experimental {
+/**
+ * @addtogroup interop_arrow
+ * @{
+ */
+
+/**
+ * @brief Convert a packed table in host memory to Arrow host data
+ *
+ * Takes the metadata and the payload of an uncompressed packed table, as produced by
+ * `cudf::pack`, `chunked_pack` or `pack_into` with `pack_compression::none`, in host memory, and
+ * returns the same Arrow data as `cudf::to_arrow_host` on the unpacked table. The data is copied
+ * into memory owned by the returned array, so the packed buffers can be freed afterwards.
+ *
+ * Runs entirely on the host: it launches no kernels and allocates no device memory.
+ *
+ * The schema of the result is returned by `unpack_to_arrow_schema`.
+ *
+ * @throws cudf::logic_error if `metadata` is truncated or cannot be parsed
+ * @throws std::invalid_argument if the packed table is compressed
+ * @throws std::invalid_argument if `metadata` or `data` describe an invalid table
+ * @throws std::out_of_range if `metadata` refers to bytes outside of `data`
+ * @throws std::out_of_range if `metadata` refers to children that a column does not have
+ *
+ * @param metadata The packed metadata
+ * @param data The packed payload in host memory
+ * @return ArrowDeviceArray with a device type of CPU, holding a struct array with one child per
+ * column
+ */
+unique_device_array_t unpack_to_arrow_host(std::span<uint8_t const> metadata,
+                                           std::span<uint8_t const> data);
+
+/**
+ * @brief Create the Arrow schema of a packed table from its metadata
+ *
+ * Returns the same schema as `cudf::to_arrow_schema` of the unpacked table. Only the metadata
+ * is read, so the payload may be anywhere, for example in device memory or on disk.
+ *
+ * `columns_metadata` describes the columns as for `cudf::to_arrow_schema`, with one entry per
+ * column.
+ *
+ * @throws cudf::logic_error if `metadata` is truncated or cannot be parsed
+ * @throws cudf::logic_error if `columns_metadata` does not have one entry per column
+ * @throws std::invalid_argument if the packed table is compressed
+ * @throws std::invalid_argument if `metadata` describes an invalid table
+ * @throws cudf::data_type_error if a column has a type that cannot be converted to Arrow
+ *
+ * @param metadata The packed metadata
+ * @param columns_metadata Names and other metadata of the columns
+ * @return Arrow schema of a struct with one child per column
+ */
+unique_schema_t unpack_to_arrow_schema(std::span<uint8_t const> metadata,
+                                       std::span<column_metadata const> columns_metadata);
+
+/**
+ * @brief Compute the size in bytes of the packed payload that `pack_from_arrow_host` writes.
+ *
+ * `input` must be valid Arrow data, with each buffer aligned to the size of its elements.
+ *
+ * @throws std::invalid_argument if `schema` or `input` is invalid
+ * @throws std::invalid_argument if `input` has null dictionary keys
+ * @throws cudf::data_type_error if `schema` is not a struct or has a type that cannot be packed
+ * @throws std::overflow_error if `input` exceeds the size limits of cudf
+ *
+ * @param schema Arrow schema of `input`, a struct with one child per column
+ * @param input Arrow host array of type `schema`
+ * @return The size in bytes of the packed payload, not including the metadata
+ */
+[[nodiscard]] std::size_t packed_size_from_arrow_host(ArrowSchema const* schema,
+                                                      ArrowArray const* input);
+
+/**
+ * @brief Convert Arrow host data to a packed table in host memory
+ *
+ * Writes `input` into `destination` in the layout of `cudf::pack`, and returns the packed
+ * metadata. The result is the same as `cudf::pack` of the table that `cudf::from_arrow_host`
+ * returns, except that:
+ * - a column has a null mask only if it has nulls.
+ * - the offset and length of `input` apply to its columns, where `cudf::from_arrow_host` ignores
+ *   them.
+ * - null string or list rows in a child of a struct keep their data instead of being emptied,
+ *   except string-view rows that are null in `input` itself, which have none. Use
+ *   `cudf::purge_nonempty_nulls` to remove it if needed.
+ *
+ * Like `cudf::from_arrow_host`, the validity of `input` itself is ignored, so a null row of
+ * `input` is a row of its columns' values. It can be unpacked with `cudf::unpack` once copied to
+ * the device, or converted back with `unpack_to_arrow_host`.
+ *
+ * Packing is two steps: `packed_size_from_arrow_host` returns the size of the payload, and the
+ * caller allocates `destination`, for example in pinned or pageable host memory.
+ *
+ * Runs entirely on the host: it launches no kernels and allocates no device memory.
+ *
+ * `input` must be valid Arrow data, with each buffer aligned to the size of its elements.
+ *
+ * @throws std::invalid_argument if `schema` or `input` is invalid
+ * @throws std::invalid_argument if `input` has null dictionary keys
+ * @throws std::invalid_argument if `destination` is too small or not aligned to 8 bytes
+ * @throws cudf::data_type_error if `schema` is not a struct or has a type that cannot be packed
+ * @throws std::overflow_error if `input` exceeds the size limits of cudf
+ *
+ * @param schema Arrow schema of `input`, a struct with one child per column
+ * @param input Arrow host array of type `schema`
+ * @param destination Host memory for the packed payload, aligned to 8 bytes and not overlapping
+ * the buffers of `input`
+ * @return The packed metadata
+ */
+[[nodiscard]] std::vector<uint8_t> pack_from_arrow_host(ArrowSchema const* schema,
+                                                        ArrowArray const* input,
+                                                        std::span<uint8_t> destination);
+
+/** @} */  // end of group
+}  // namespace experimental
 }  // namespace CUDF_EXPORT cudf

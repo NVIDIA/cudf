@@ -19,7 +19,6 @@
 #include <cudf/utilities/type_checks.hpp>
 
 #include <rmm/device_buffer.hpp>
-#include <rmm/device_uvector.hpp>
 
 #include <cub/device/device_scan.cuh>
 #include <cuda/buffer>
@@ -70,8 +69,8 @@ hash_join<Hasher>::hash_join(cudf::table_view const& right,
                              bool has_nulls,
                              cudf::null_equality compare_nulls,
                              cuda::stream_ref stream,
-                             cuda::mr::any_resource<cuda::mr::device_accessible> mr)
-  : hash_join{right, has_nulls, compare_nulls, CUCO_DESIRED_LOAD_FACTOR, stream, std::move(mr)}
+                             cudf::memory_resources mr)
+  : hash_join{right, has_nulls, compare_nulls, CUCO_DESIRED_LOAD_FACTOR, stream, mr}
 {
 }
 
@@ -81,15 +80,18 @@ hash_join<Hasher>::hash_join(cudf::table_view const& right,
                              cudf::null_equality compare_nulls,
                              double load_factor,
                              cuda::stream_ref stream,
-                             cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+                             cudf::memory_resources mr)
   : _has_nulls(has_nulls),
     _is_empty{right.num_rows() == 0},
     _nulls_equal{compare_nulls},
     _right{right},
-    _preprocessed_right{cudf::detail::row::equality::preprocessed_table::create(
-      _right, stream, cudf::get_current_device_resource_ref())},
-    _impl{std::make_unique<impl>(
-      hash_csr_capacity(right.num_rows(), load_factor), right.num_rows(), stream, std::move(mr))}
+    _mr{mr},
+    _preprocessed_right{
+      cudf::detail::row::equality::preprocessed_table::create(_right, stream, _mr)},
+    _impl{std::make_unique<impl>(hash_csr_capacity(right.num_rows(), load_factor),
+                                 right.num_rows(),
+                                 stream,
+                                 _mr.get_output_mr())}
 {
   CUDF_FUNC_RANGE();
   CUDF_EXPECTS(0 != right.num_columns(), "Hash join right table is empty", std::invalid_argument);
@@ -100,11 +102,11 @@ hash_join<Hasher>::hash_join(cudf::table_view const& right,
   CUDF_CUDA_TRY(cudaMemsetAsync(
     _impl->_offsets.data(), 0, _impl->_offsets.size() * sizeof(size_type), stream.get()));
 
-  auto const temp_mr = cudf::get_current_device_resource_ref();
+  auto const temp_mr = _mr.get_temporary_mr();
   auto const row_bitmask =
     _nulls_equal == null_equality::UNEQUAL
-      ? cudf::detail::bitmask_and(right, stream, temp_mr).first
-      : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, temp_mr);
+      ? cudf::detail::bitmask_and(right, stream, _mr.as_temporary()).first
+      : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, _mr.as_temporary());
   auto const valid_rows = _nulls_equal == null_equality::UNEQUAL ? row_bitmask.data() : nullptr;
   // Hashing and comparing variable-width rows again can dominate construction. Cache one
   // representative index per row for keys containing lists or strings, including within structs.
@@ -143,8 +145,8 @@ hash_join<Hasher>::hash_join(cudf::table_view const& right,
                                                 stream.get()));
   }
   // The output array is not needed until the scan workspace has been released.
-  _impl->_values =
-    cuda::device_buffer<size_type>(stream, _impl->_mr, right.num_rows(), cuda::no_init);
+  _impl->_values = cuda::device_buffer<size_type>(
+    stream, _impl->_values.memory_resource(), right.num_rows(), cuda::no_init);
   // Reuse each cumulative end as a scatter cursor. Once all rows in a group have been
   // scattered, its cursor is the group's exclusive begin. No per-row positions are retained.
   if (cache_representatives) {
@@ -169,20 +171,18 @@ hash_join<Hasher>::hash_join(cudf::table_view const& right,
     right, right, _preprocessed_right, _preprocessed_right, _has_nulls, _nulls_equal, fill);
 }
 
-template hash_join<hash_join_hasher>::hash_join(
-  cudf::table_view const& right,
-  bool has_nulls,
-  cudf::null_equality compare_nulls,
-  cuda::stream_ref stream,
-  cuda::mr::any_resource<cuda::mr::device_accessible> mr);
+template hash_join<hash_join_hasher>::hash_join(cudf::table_view const& right,
+                                                bool has_nulls,
+                                                cudf::null_equality compare_nulls,
+                                                cuda::stream_ref stream,
+                                                cudf::memory_resources mr);
 
-template hash_join<hash_join_hasher>::hash_join(
-  cudf::table_view const& right,
-  bool has_nulls,
-  cudf::null_equality compare_nulls,
-  double load_factor,
-  cuda::stream_ref stream,
-  cuda::mr::any_resource<cuda::mr::device_accessible> mr);
+template hash_join<hash_join_hasher>::hash_join(cudf::table_view const& right,
+                                                bool has_nulls,
+                                                cudf::null_equality compare_nulls,
+                                                double load_factor,
+                                                cuda::stream_ref stream,
+                                                cudf::memory_resources mr);
 
 template <typename Hasher>
 hash_join<Hasher>::~hash_join() = default;
@@ -198,13 +198,9 @@ hash_join::~hash_join() = default;
 hash_join::hash_join(cudf::table_view const& right,
                      null_equality compare_nulls,
                      cuda::stream_ref stream,
-                     cuda::mr::any_resource<cuda::mr::device_accessible> mr)
-  : hash_join(right,
-              nullable_join::YES,
-              compare_nulls,
-              cudf::detail::CUCO_DESIRED_LOAD_FACTOR,
-              stream,
-              std::move(mr))
+                     cudf::memory_resources mr)
+  : hash_join(
+      right, nullable_join::YES, compare_nulls, cudf::detail::CUCO_DESIRED_LOAD_FACTOR, stream, mr)
 {
 }
 
@@ -213,14 +209,14 @@ hash_join::hash_join(cudf::table_view const& right,
                      null_equality compare_nulls,
                      double load_factor,
                      cuda::stream_ref stream,
-                     cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+                     cudf::memory_resources mr)
   : _impl{std::make_unique<impl_type const>(
-      right, has_nulls == nullable_join::YES, compare_nulls, load_factor, stream, std::move(mr))}
+      right, has_nulls == nullable_join::YES, compare_nulls, load_factor, stream, mr)}
 {
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 hash_join::inner_join(cudf::table_view const& left,
                       std::optional<std::size_t> output_size,
                       cuda::stream_ref stream,
@@ -229,8 +225,8 @@ hash_join::inner_join(cudf::table_view const& left,
   return _impl->inner_join(left, output_size, stream, mr);
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 hash_join::left_join(cudf::table_view const& left,
                      std::optional<std::size_t> output_size,
                      cuda::stream_ref stream,
@@ -239,8 +235,8 @@ hash_join::left_join(cudf::table_view const& left,
   return _impl->left_join(left, output_size, stream, mr);
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 hash_join::full_join(cudf::table_view const& left,
                      std::optional<std::size_t> output_size,
                      cuda::stream_ref stream,
@@ -249,14 +245,18 @@ hash_join::full_join(cudf::table_view const& left,
   return _impl->full_join(left, output_size, stream, mr);
 }
 
-std::size_t hash_join::inner_join_size(cudf::table_view const& left, cuda::stream_ref stream) const
+std::size_t hash_join::inner_join_size(cudf::table_view const& left,
+                                       cuda::stream_ref stream,
+                                       cudf::memory_resources mr) const
 {
-  return _impl->inner_join_size(left, stream);
+  return _impl->inner_join_size(left, stream, mr);
 }
 
-std::size_t hash_join::left_join_size(cudf::table_view const& left, cuda::stream_ref stream) const
+std::size_t hash_join::left_join_size(cudf::table_view const& left,
+                                      cuda::stream_ref stream,
+                                      cudf::memory_resources mr) const
 {
-  return _impl->left_join_size(left, stream);
+  return _impl->left_join_size(left, stream, mr);
 }
 
 std::size_t hash_join::full_join_size(cudf::table_view const& left,
@@ -287,8 +287,8 @@ cudf::join_match_context hash_join::full_join_match_context(cudf::table_view con
   return _impl->full_join_match_context(left, stream, mr);
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 hash_join::partitioned_inner_join(cudf::join_partition_context const& context,
                                   cuda::stream_ref stream,
                                   cudf::memory_resources mr) const
@@ -297,8 +297,8 @@ hash_join::partitioned_inner_join(cudf::join_partition_context const& context,
   return _impl->partitioned_inner_join(context, stream, mr);
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 hash_join::partitioned_left_join(cudf::join_partition_context const& context,
                                  cuda::stream_ref stream,
                                  cudf::memory_resources mr) const
@@ -307,8 +307,8 @@ hash_join::partitioned_left_join(cudf::join_partition_context const& context,
   return _impl->partitioned_left_join(context, stream, mr);
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 hash_join::partitioned_full_join(cudf::join_partition_context const& context,
                                  cuda::stream_ref stream,
                                  cudf::memory_resources mr) const

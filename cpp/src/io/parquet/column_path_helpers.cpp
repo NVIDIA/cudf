@@ -84,9 +84,12 @@ std::string to_lower_utf8(std::string_view input)
   }();
   auto const& ctype = std::use_facet<std::ctype<wchar_t>>(locale);
 
-  // UTF-8 <-> UTF-32 converter available in every locale
-  auto const& utf8 =
-    std::use_facet<std::codecvt<char32_t, char8_t, std::mbstate_t>>(std::locale::classic());
+  // UTF-8 <-> UTF-32 converter. Owned rather than looked up with std::use_facet: with gcc-toolset
+  // on RHEL 8 the facet comes from libstdc++_nonshared.a, and the classic locale built by the
+  // system libstdc++ doesn't register it, so the lookup throws std::bad_cast. The facet's
+  // destructor is protected, hence the subclass.
+  struct utf8_codecvt : std::codecvt<char32_t, char8_t, std::mbstate_t> {};
+  static utf8_codecvt const utf8;
 
   auto const* in_begin = reinterpret_cast<char8_t const*>(input.data());
   auto const* in_end   = in_begin + input.size();
@@ -126,6 +129,25 @@ std::string to_lower_utf8(std::string_view input)
   return result;
 }
 
+/**
+ * @brief Returns a normalized (UTF8-aware lowercased) column name or path when case-insensitive
+ * matching is enabled
+ *
+ * @note Uses per-codepoint `std::ctype<wchar_t>::tolower` from `C.UTF-8` locale. Falls back to the
+ * classic locale if `C.UTF-8` is unavailable. Column paths that are not valid UTF-8 are returned
+ * unchanged.
+ *
+ * @param col_path The column name or path to normalize
+ * @param case_sensitive_names Whether to normalize the column path case-insensitively
+ *
+ * @return The normalized column path
+ */
+std::string normalize_column_path(std::string_view col_path, bool case_sensitive_names)
+{
+  if (case_sensitive_names) { return std::string{col_path}; }
+  return is_ascii(col_path) ? to_lower_ascii(col_path) : to_lower_utf8(col_path);
+}
+
 }  // namespace
 
 std::string column_path_from_index(std::span<SchemaElement const> schema_tree, int schema_idx)
@@ -139,12 +161,6 @@ std::string column_path_from_index(std::span<SchemaElement const> schema_tree, i
     path.rbegin() + 1, path.rend(), path.back(), [](auto path_so_far, auto const& elem_name) {
       return std::move(path_so_far) + "." + elem_name;
     });
-}
-
-std::string normalize_column_path(std::string_view col_path, bool case_sensitive_names)
-{
-  if (case_sensitive_names) { return std::string{col_path}; }
-  return is_ascii(col_path) ? to_lower_ascii(col_path) : to_lower_utf8(col_path);
 }
 
 bool are_column_paths_equal(std::string_view lhs, std::string_view rhs, bool case_sensitive_names)
@@ -171,10 +187,23 @@ bool column_path_equal::operator()(std::string_view lhs, std::string_view rhs) c
   return are_column_paths_equal(lhs, rhs, case_sensitive_names);
 }
 
-column_path_set make_column_path_set(bool case_sensitive_names, std::size_t bucket_hint)
+column_path_resolver::column_path_resolver(std::span<SchemaElement const> schema_tree,
+                                           bool case_sensitive_names)
 {
-  return column_path_set(
-    bucket_hint, column_path_hash{case_sensitive_names}, column_path_equal{case_sensitive_names});
+  if (case_sensitive_names) { return; }
+  _paths.emplace(make_column_path_map<std::string>(case_sensitive_names, schema_tree.size()));
+  // The schema tree is in depth-first order, so the first matching path is kept
+  for (int schema_idx = 1; std::cmp_less(schema_idx, schema_tree.size()); ++schema_idx) {
+    auto path = column_path_from_index(schema_tree, schema_idx);
+    _paths->try_emplace(path, path);
+  }
+}
+
+std::string column_path_resolver::resolve(std::string_view path) const
+{
+  if (not _paths.has_value()) { return std::string{path}; }
+  auto const path_iter = _paths->find(path);
+  return path_iter != _paths->end() ? path_iter->second : std::string{path};
 }
 
 }  // namespace cudf::io::parquet::detail

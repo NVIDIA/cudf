@@ -11,6 +11,7 @@
 
 #include <cudf/detail/algorithms/reduce.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/stream_pool.hpp>
 #include <cudf/strings/detail/gather.cuh>
@@ -446,8 +447,10 @@ __device__ cuda::std::pair<size_t, size_t> totalDeltaByteArraySize(uint8_t const
   // every `db->` access, so the suffix warp reads prefix state (and vice versa) while the other
   // warp writes it, which compute-sanitizer racecheck reports as a cross-warp hazard.
   auto const traverse = [&](delta_binary_decoder& db) {
-    // initialize with first value (which is stored in last_value)
-    if (lane_id == 0 && start_value == 0) { total_bytes = db.last_value; }
+    // initialize with first value (stored in last_value), only if the page has values in range
+    if (lane_id == 0 && start_value == 0 && start_value < end_value) {
+      total_bytes = db.last_value;
+    }
 
     uleb128_t lane_sum = 0;
     // The decode kernel copies every string before start_value into the temp buffer. The stream
@@ -538,6 +541,8 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
                                     bool all_rows)
 {
   __shared__ __align__(16) full_page_decode_state state_g;
+  using whole_valids_reduce = cub::BlockReduce<int, preprocess_block_size>;
+  __shared__ typename whole_valids_reduce::TempStorage whole_valids_storage;
 
   auto* const s      = &state_g;
   int const page_idx = blockIdx.x;
@@ -551,9 +556,10 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
       pp->num_valids = 0;
     }
     // reset str_bytes to 0 in case it's already been calculated (esp needed for chunked reads).
-    pp->str_bytes = 0;
-    pp->start_val = 0;
-    pp->end_val   = 0;
+    pp->str_bytes      = 0;
+    pp->num_valids_all = 0;
+    pp->start_val      = 0;
+    pp->end_val        = 0;
   }
 
   if (all_rows) {
@@ -589,9 +595,9 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
     return;
   }
 
-  // if we have size info, then we only need to do this for bounds pages
-  if (pp->has_value_info && !is_bounds_pg) {
-    // pages read in full decode every value, so restore the end value cleared above
+  // An indexed BYTE_ARRAY page carries its byte size. FLBA output is sized from the
+  // non-null leaf count, so always count the actual values before allocating the output.
+  if (pp->has_value_info && !is_bounds_pg && s->setup.col.physical_type == Type::BYTE_ARRAY) {
     if (t == 0 && is_page_contained(s->setup.page, s->setup.col.start_row, min_row, num_rows)) {
       pp->end_val = pp->num_valids;
     }
@@ -608,6 +614,31 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
     pp->num_valids = s->setup.page.num_valids;
     pp->start_val  = start_value;
     pp->end_val    = end_value;
+  }
+
+  if (is_flba_fixed_width_page(*pp, s->setup.col)) {
+    bool const process_nulls = should_process_nulls(s);
+    if (!is_bounds_pg) {
+      // page_bounds counted every value in the page
+      if (t == 0) { pp->num_valids_all = pp->num_valids; }
+    } else if (!process_nulls) {
+      // every value in the page is non-null
+      if (t == 0) { pp->num_valids_all = num_values_with_decoded_levels(*pp, s->setup.col); }
+    } else {
+      // count the non-null leaf values over all of the page's decoded levels. the level
+      // buffers hold the whole page for these pages (see precompute_page_num_values_in_range).
+      auto const* def_decode =
+        reinterpret_cast<level_t*>(pp->lvl_decode_buf[level_type::DEFINITION]);
+      int const max_depth       = s->setup.col.max_nesting_depth;
+      int const leaf_max_def    = s->nesting.nesting_info[max_depth - 1].max_def_level;
+      int const actual_num_vals = num_values_with_decoded_levels(*pp, s->setup.col);
+      int local_valids          = 0;
+      for (int64_t idx_t = t; idx_t < actual_num_vals; idx_t += preprocess_block_size) {
+        if (def_decode[idx_t] >= leaf_max_def) { local_valids++; }
+      }
+      int const total_valids = whole_valids_reduce(whole_valids_storage).Sum(local_valids);
+      if (t == 0) { pp->num_valids_all = total_valids; }
+    }
   }
 }
 
@@ -901,19 +932,40 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
   bool const is_bounds_pg =
     is_bounds_page(s->setup.page, s->setup.col.start_row, min_row, num_rows, has_repetition);
 
-  // if we have size info, then we only need to do this for bounds pages
-  if (pp->has_value_info && !is_bounds_pg) {
-    // check if we need to store values from the index
-    if (t == 0 && is_page_contained(s->setup.page, s->setup.col.start_row, min_row, num_rows)) {
+  auto const& col = s->setup.col;
+  // Only BYTE_ARRAY has byte counts in the offset index.
+  if (pp->has_value_info && !is_bounds_pg && col.physical_type == Type::BYTE_ARRAY) {
+    if (t == 0 && is_page_contained(s->setup.page, col.start_row, min_row, num_rows)) {
       pp->str_bytes = pp->str_bytes_from_index;
     }
     return;
   }
 
-  auto const& col  = s->setup.col;
   size_t str_bytes = 0;
-  // short circuit for FIXED_LEN_BYTE_ARRAY
   if (col.physical_type == Type::FIXED_LEN_BYTE_ARRAY) {
+    // An adjacent list page can have no selected rows of its own. It can only contribute
+    // values by continuing a selected row from the previous page. Indexed pages start on
+    // row boundaries, and a continuation at or before min_row belongs to a skipped row.
+    auto const page_start_row = col.start_row + pp->chunk_row;
+    if (s->setup.num_rows == 0 && (pp->has_value_info || page_start_row <= min_row)) { return; }
+
+    // Validate the entire fixed-width payload before allocating the output. Even a clipped
+    // read needs the correct stream stride for BYTE_STREAM_SPLIT.
+    if (is_flba_fixed_width_page(*pp, col)) {
+      auto const expected_bytes =
+        static_cast<size_t>(pp->num_valids_all) * s->output_cvt.dtype_len_in;
+      auto const available = static_cast<size_t>(s->stream.dict_size);
+      bool const split     = pp->encoding == Encoding::BYTE_STREAM_SPLIT;
+      if (s->stream.dict_size < 0 ||
+          (split ? expected_bytes != available : expected_bytes > available)) {
+        if (t == 0) {
+          auto const error = split ? decode_error::INVALID_BYTE_STREAM_SPLIT_SIZE
+                                   : decode_error::STRING_DATA_OVERRUN;
+          set_error(static_cast<kernel_error::value_type>(error), error_code);
+        }
+        return;
+      }
+    }
     str_bytes = static_cast<size_t>(pp->num_valids) * s->output_cvt.dtype_len_in;
   } else {
     // now process string info in the range [start_value, end_value)
@@ -938,9 +990,14 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
           dict_size = col.dict_page->uncompressed_page_size;
         }
 
-        // FIXME: need to return an error condition...this won't actually do anything
         if (s->stream.dict_bits > 32 || (!dict_base && col.dict_page->num_input_values > 0)) {
-          CUDF_UNREACHABLE("invalid dictionary bit size");
+          if (t == 0) {
+            set_error(static_cast<kernel_error::value_type>(decode_error::INVALID_DICT_WIDTH),
+                      error_code);
+            pp->str_bytes        = 0;
+            pp->temp_string_size = 0;
+          }
+          return;
         }
 
         str_bytes = totalDictEntriesSize(
@@ -1062,9 +1119,9 @@ void compute_page_string_sizes_pass1(cudf::detail::hostdevice_span<PageInfo> pag
 void compute_page_string_sizes_pass2(cudf::detail::hostdevice_span<PageInfo> pages,
                                      cudf::detail::hostdevice_span<ColumnChunkDesc const> chunks,
                                      cuda::device_buffer<uint8_t>& temp_string_buf,
-                                     cuda::stream_ref stream)
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
 {
-  cudf::memory_resources mr = cudf::get_current_device_resource_ref();
   // check for needed temp space for DELTA_BYTE_ARRAY
   auto const need_sizes =
     cudf::detail::any_of(pages.device_begin(),
@@ -1090,7 +1147,7 @@ void compute_page_string_sizes_pass2(cudf::detail::hostdevice_span<PageInfo> pag
     // page's chunk of the temp buffer
     cuda::device_buffer<int64_t> page_string_offsets(
       stream, mr.get_temporary_mr(), pages.size(), cuda::no_init);
-    thrust::transform_exclusive_scan(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    thrust::transform_exclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                                      pages.device_begin(),
                                      pages.device_end(),
                                      page_string_offsets.begin(),
@@ -1099,11 +1156,11 @@ void compute_page_string_sizes_pass2(cudf::detail::hostdevice_span<PageInfo> pag
                                      cuda::std::plus<int64_t>{});
 
     // allocate the temp space
-    temp_string_buf = cuda::device_buffer<uint8_t>(
-      stream, temp_string_buf.memory_resource(), total_size, cuda::no_init);
+    temp_string_buf =
+      cuda::device_buffer<uint8_t>(stream, mr.get_temporary_mr(), total_size, cuda::no_init);
 
     // now use the offsets array to set each page's temp_string_buf pointers
-    thrust::transform(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       pages.device_begin(),
                       pages.device_end(),
                       page_string_offsets.begin(),

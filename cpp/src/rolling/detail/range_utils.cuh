@@ -27,8 +27,6 @@
 #include <cudf/utilities/type_checks.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
-#include <rmm/resource_ref.hpp>
-
 #include <cuda/functional>
 #include <cuda/std/cmath>
 #include <cuda/std/concepts>
@@ -816,7 +814,7 @@ struct range_window_clamper {
           value.rescaled(numeric::scale_type{orderby.type().scale()}),
           true,
           stream,
-          cudf::get_current_device_resource_ref()};
+          mr.as_temporary()};
         return window_bounds<OrderbyT>(orderby,
                                        direction,
                                        order,

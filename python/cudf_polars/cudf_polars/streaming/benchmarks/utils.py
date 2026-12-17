@@ -1217,10 +1217,11 @@ def _collect_io_summaries(
     return summaries or None
 
 
-def _finish_polars_query_iteration(
+def run_polars_query_iteration(
     q_id: int,
     iteration: int,
-    execution: tuple[pl.DataFrame, float] | Exception,
+    result: pl.DataFrame,
+    duration: float,
     run_options: RunOptions,
     engine: pl.GPUEngine | None,
     expected: pl.DataFrame | None,
@@ -1229,10 +1230,6 @@ def _finish_polars_query_iteration(
     result_casts: list[pl.Expr] | None = None,
 ) -> SuccessRecord:
     """Validate the result and collect the iteration statistics."""
-    if isinstance(execution, Exception):
-        raise execution
-    result, duration = execution
-
     if expected is not None and prepare_validation_result is not None:
         result = prepare_validation_result(result)
 
@@ -1298,11 +1295,9 @@ def run_polars_query(
     """
     Run all iterations for a single query. Caller must wrap in try/except.
 
-    For correctness tests, a DuckDB connection and a single-worker thread pool
-    allow reference collection to overlap the first iteration. Keep the executor
-    unset for benchmarking to avoid charging that iteration for DuckDB contention.
-    Cold I/O and expected-result exports always collect the reference first.
-    The caller must give this function exclusive use of the connection.
+    For correctness tests, a single-worker executor can overlap DuckDB with
+    iteration 0. Leave it unset for benchmarking and give this function exclusive
+    use of the shared connection.
     """
     q = query_result.frame
 
@@ -1327,7 +1322,7 @@ def run_polars_query(
         casts.extend(benchmark.EXPECTED_CASTS_TIMESTAMP.get(q_id, []))
 
     expected: pl.DataFrame | None = None
-    reference_future: Future[pl.DataFrame] | None = None
+    deferred_reference: Callable[[], pl.DataFrame] | None = None
     validation_method = run_config.validation_method
     if validation_method is not None:
         match validation_method.expected_source:
@@ -1348,7 +1343,7 @@ def run_polars_query(
                 else:
 
                     def collect_reference(
-                        connection: duckdb.DuckDBPyConnection,
+                        connection: duckdb.DuckDBPyConnection = duckdb_connection,
                     ) -> pl.DataFrame:
                         result = connection.sql(base_sql).pl()
                         assert isinstance(result, pl.DataFrame)
@@ -1360,11 +1355,9 @@ def run_polars_query(
                         and run_config.io_mode != "cold"
                         and run_options.output_expected_directory is None
                     ):
-                        reference_future = duckdb_executor.submit(
-                            collect_reference, duckdb_connection
-                        )
+                        deferred_reference = collect_reference
                     else:
-                        expected = collect_reference(duckdb_connection)
+                        expected = collect_reference()
             case "duckdb-disk":
                 expected = pl.read_parquet(
                     validation_method.expected_file(q_id)
@@ -1383,49 +1376,60 @@ def run_polars_query(
     query_records: list[SuccessRecord | FailedRecord] = []
     iteration_failures: list[tuple[int, int]] = []
     validation_failed = False
-    record: SuccessRecord | FailedRecord
+    record: SuccessRecord | FailedRecord | None
 
-    try:
-        for i in range(run_config.iterations):
-            if i > 0 and run_config.sleep_between_iterations > 0:
-                print(
-                    f"==> Sleeping {run_config.sleep_between_iterations} seconds "
-                    "between iterations",
-                    flush=True,
-                )
-                time.sleep(run_config.sleep_between_iterations)
+    for i in range(run_config.iterations):
+        if i > 0 and run_config.sleep_between_iterations > 0:
+            print(
+                f"==> Sleeping {run_config.sleep_between_iterations} seconds "
+                "between iterations",
+                flush=True,
+            )
+            time.sleep(run_config.sleep_between_iterations)
 
-            if run_config.collect_traces and isinstance(engine, StreamingEngine):
-                quent_context: QuentConfig | None = engine.config[
-                    "executor_options"
-                ].get("quent_context")
-                if quent_context is not None:
-                    engine.config["executor_options"]["quent_context"] = (
-                        dataclasses.replace(
-                            quent_context,
-                            query=dataclasses.replace(
-                                quent_context.query,
-                                query_name=f"Q{q_id:02d} Iteration {i + 1}",
-                            ),
-                        )
+        if run_config.collect_traces and isinstance(engine, StreamingEngine):
+            quent_context: QuentConfig | None = engine.config["executor_options"].get(
+                "quent_context"
+            )
+            if quent_context is not None:
+                engine.config["executor_options"]["quent_context"] = (
+                    dataclasses.replace(
+                        quent_context,
+                        query=dataclasses.replace(
+                            quent_context.query,
+                            query_name=f"Q{q_id:02d} Iteration {i + 1}",
+                        ),
                     )
-            try:
-                execution: tuple[pl.DataFrame, float] | Exception = execute_query(
-                    q_id, i, q, run_config, run_options, engine
                 )
-            except Exception as exc:
-                execution = exc
+        reference_future: Future[pl.DataFrame] | None = None
+        execution = failure = None
+        try:
+            if i == 0 and deferred_reference is not None:
+                assert duckdb_executor is not None
+                reference_future = duckdb_executor.submit(deferred_reference)
+            try:
+                execution = execute_query(q_id, i, q, run_config, run_options, engine)
+            except Exception:
+                failure = traceback.format_exc()
 
-            # A DuckDB error invalidates the reference for the whole query.
+            # A reference error invalidates the whole query, even if execution failed.
             if reference_future is not None:
                 expected = reference_future.result()
                 reference_future = None
+        finally:
+            # An interrupt must not leave the worker using the shared connection.
+            if reference_future is not None and not reference_future.cancel():
+                wait((reference_future,))
 
+        record = None
+        if execution is not None:
+            result, duration = execution
             try:
-                record = _finish_polars_query_iteration(
+                record = run_polars_query_iteration(
                     q_id=q_id,
                     iteration=i,
-                    execution=execution,
+                    result=result,
+                    duration=duration,
                     run_options=run_options,
                     engine=engine,
                     expected=expected,
@@ -1434,40 +1438,36 @@ def run_polars_query(
                     result_casts=casts if casts else None,
                 )
             except Exception:
-                print(f"❌ query={q_id} iteration={i} failed!")
-                print(traceback.format_exc())
-                iteration_failures.append((q_id, i))
-                record = FailedRecord(
-                    query=q_id,
-                    iteration=i,
-                    status="error",
-                    traceback=traceback.format_exc(),
+                failure = traceback.format_exc()
+
+        if record is None:
+            assert failure is not None
+            print(f"❌ query={q_id} iteration={i} failed!")
+            print(failure)
+            iteration_failures.append((q_id, i))
+            record = FailedRecord(
+                query=q_id,
+                iteration=i,
+                status="error",
+                traceback=failure,
+            )
+
+        else:
+            if record.validation_result and record.validation_result.status == "Failed":
+                validation_failed = True
+                print(
+                    f"❌ Query {q_id} failed validation!\n{record.validation_result.message}"
+                )
+                if record.validation_result.details:
+                    pprint.pprint(record.validation_result.details)
+            else:
+                prefix = "✅ " if record.validation_result else ""
+                print(
+                    f"{prefix}Query {q_id} - Iteration {i} finished in {record.duration:0.4f}s",
+                    flush=True,
                 )
 
-            else:
-                if (
-                    record.validation_result
-                    and record.validation_result.status == "Failed"
-                ):
-                    validation_failed = True
-                    print(
-                        f"❌ Query {q_id} failed validation!\n{record.validation_result.message}"
-                    )
-                    if record.validation_result.details:
-                        pprint.pprint(record.validation_result.details)
-                else:
-                    prefix = "✅ " if record.validation_result else ""
-                    print(
-                        f"{prefix}Query {q_id} - Iteration {i} finished in {record.duration:0.4f}s",
-                        flush=True,
-                    )
-
-            query_records.append(record)
-    finally:
-        # If execution was interrupted, give the connection back only once the
-        # worker has stopped using it. Preserve the exception being propagated.
-        if reference_future is not None and not reference_future.cancel():
-            wait((reference_future,))
+        query_records.append(record)
 
     return QueryRunResult(
         query_records=query_records,

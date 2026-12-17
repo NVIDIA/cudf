@@ -9,7 +9,6 @@ import contextlib
 import os
 import subprocess
 import warnings
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -20,19 +19,16 @@ from cudf_polars.streaming.benchmarks.utils import (
     FailedRecord,
     RunConfig,
     check_input_data_type,
-    duckdb_query_connection,
     run_polars_query,
 )
 from cudf_polars.testing.engine_utils import warns_on_spmd
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-
-    from duckdb import DuckDBPyConnection
     from pytest_subtests import SubTests
 
     from cudf_polars.engine.spmd import SPMDEngine
     from cudf_polars.streaming.benchmarks.utils import RunOptions, ValidationMethod
+    from tests.streaming.conftest import TPCDuckDBConnection
 
 TPCDS_SUFFIX = ".parquet"
 
@@ -87,7 +83,7 @@ def tpcds_data_dir(
 
 
 @pytest.fixture(scope="session")
-def tpcds_run_config(
+def tpc_run_config(
     request: pytest.FixtureRequest,
     tpcds_data_dir: str,
     tpc_iterations: int,
@@ -111,44 +107,27 @@ def tpcds_run_config(
 
 
 @pytest.fixture(scope="session")
-def tpcds_numeric_type(tpcds_run_config: RunConfig) -> str:
-    numeric_type, _ = check_input_data_type(tpcds_run_config)
+def tpcds_numeric_type(tpc_run_config: RunConfig) -> str:
+    numeric_type, _ = check_input_data_type(tpc_run_config)
     return numeric_type
 
 
 @pytest.fixture(scope="session")
-def tpcds_date_type(tpcds_run_config: RunConfig) -> str:
-    _, date_type = check_input_data_type(tpcds_run_config)
+def tpcds_date_type(tpc_run_config: RunConfig) -> str:
+    _, date_type = check_input_data_type(tpc_run_config)
     return date_type
-
-
-@pytest.fixture(scope="module")
-def tpcds_duckdb_connection(
-    tpcds_run_config: RunConfig,
-) -> Iterator[tuple[DuckDBPyConnection, ThreadPoolExecutor]]:
-    # Validation queries read the same data, so register its views once.
-    with (
-        duckdb_query_connection(
-            tpcds_run_config.dataset_path,
-            suffix=tpcds_run_config.suffix,
-            query_set=tpcds_run_config.query_set,
-            run_config=tpcds_run_config,
-        ) as connection,
-        ThreadPoolExecutor(max_workers=1) as executor,
-    ):
-        yield connection, executor
 
 
 def test_tpcds_query(
     request: pytest.FixtureRequest,
     subtests: SubTests,
     q_id: int,
-    tpcds_run_config: RunConfig,
+    tpc_run_config: RunConfig,
     tpcds_numeric_type: str,
     tpcds_date_type: str,
     tpc_spmd_engine: SPMDEngine,
     tpc_run_options: RunOptions,
-    tpcds_duckdb_connection: tuple[DuckDBPyConnection, ThreadPoolExecutor],
+    tpc_duckdb_connection: TPCDuckDBConnection,
 ) -> None:
     reason = PDSDSPolarsQueries.EXPECTED_FAILURES_TPCDS.get(q_id)
     if reason is not None:
@@ -164,19 +143,19 @@ def test_tpcds_query(
     else:
         ctx = contextlib.nullcontext()
 
-    query_result = getattr(PDSDSPolarsQueries, f"q{q_id}")(tpcds_run_config)
+    query_result = getattr(PDSDSPolarsQueries, f"q{q_id}")(tpc_run_config)
 
     with ctx:
         if optional_warning is not None:
             warnings.filterwarnings(
                 "ignore", message=optional_warning, category=UserWarning
             )
-        duckdb_connection, duckdb_executor = tpcds_duckdb_connection
+        duckdb_connection, duckdb_executor = tpc_duckdb_connection
         qr = run_polars_query(
             q_id=q_id,
             query_result=query_result,
             benchmark=PDSDSPolarsQueries,
-            run_config=tpcds_run_config,
+            run_config=tpc_run_config,
             run_options=tpc_run_options,
             engine=tpc_spmd_engine,
             numeric_type=tpcds_numeric_type,

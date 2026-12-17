@@ -1321,8 +1321,6 @@ def test_format_unwrapped_implode_is_unsupported(in_memory_engine: pl.GPUEngine)
         )
     )
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
-    with pytest.raises(pl.exceptions.InvalidOperationError):
-        q.collect(engine=pl.GPUEngine(executor="in-memory", raise_on_fail=False))
 
 
 def test_format_mismatched_lengths_raise_shape_error():

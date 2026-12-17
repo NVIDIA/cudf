@@ -268,9 +268,14 @@ class arg_minmax_dispatcher {
     // iterator instead of decoding (and copying) the whole column.
     if (is_dictionary(input.type())) {
       auto const d_dict = column_device_view::create(input, stream, mr.get_temporary_mr());
-      auto const it     = cudf::dictionary::detail::make_dictionary_pair_iterator<ElementType>(
-        *d_dict, input.has_nulls());
-      return find_min_idx(it, input.size(), stream, mr, precedes);
+      if (input.has_nulls()) {
+        auto const it =
+          cudf::dictionary::detail::make_dictionary_pair_iterator<ElementType>(*d_dict, true);
+        return find_min_idx(it, input.size(), stream, mr, precedes);
+      } else {
+        auto const it = cudf::dictionary::detail::make_dictionary_iterator<ElementType>(*d_dict);
+        return find_min_idx(it, input.size(), stream, mr, precedes);
+      }
     }
     if (input.has_nulls()) {
       auto const d_input = column_device_view::create(input, stream, mr.get_temporary_mr());

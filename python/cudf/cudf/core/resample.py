@@ -255,7 +255,8 @@ class _ResampleGrouping(_Grouping):
         # convert freq to a pd.DateOffset:
         offset = pd.tseries.frequencies.to_offset(freq)
 
-        if offset.freqstr == "M" or offset.freqstr.startswith("W-"):
+        weekly = isinstance(offset, pd.offsets.Week)
+        if offset.freqstr == "M" or weekly:
             label = "right" if label is None else label
             closed = "right" if closed is None else closed
         else:
@@ -320,12 +321,20 @@ class _ResampleGrouping(_Grouping):
         result_type = key_column.dtype
         cast_key_column = key_column.astype(result_type)
         cast_bin_labels = bin_labels.astype(result_type)
+        edges = cast_bin_labels
+        if weekly and closed == "right":
+            # A weekly bin includes the whole anchor day. Compare local
+            # dates without localizing a potentially nonexistent midnight.
+            if cast_key_column.tz is not None:
+                cast_key_column = cast_key_column.tz_localize(None)
+                edges = edges.tz_localize(None)
+            cast_key_column = cast_key_column.floor("D")
 
         # bin the key column:
         bin_numbers = cast_key_column.label_bins(
-            left_edge=cast_bin_labels[:-1]._column,
+            left_edge=edges[:-1]._column,
             left_inclusive=closed == "left",
-            right_edge=cast_bin_labels[1:]._column,
+            right_edge=edges[1:]._column,
             right_inclusive=closed == "right",
         )
 

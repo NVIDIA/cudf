@@ -347,6 +347,20 @@ def test_resample_zoned_days_across_dst(closed, hour, method, tz):
     )
 
 
+@pytest.mark.parametrize("rule", ["W-MON", "2W-MON", "W-SUN"])
+@pytest.mark.parametrize("closed", [None, "left"])
+def test_resample_weekly_anchor_day(rule, closed):
+    # This range includes both occurrences of 02:30 on October 27.
+    index = pd.date_range(
+        "2013-09-30 00:30", "2013-11-02", freq="30min", tz="Europe/Paris"
+    )
+    source = pd.Series(range(len(index)), index=index)
+    expected = source.resample(rule, closed=closed).count()
+    actual = cudf.from_pandas(source).resample(rule, closed=closed).count()
+    assert actual.index.to_arrow().equals(pa.Array.from_pandas(expected.index))
+    assert_eq(actual.reset_index(drop=True), expected.reset_index(drop=True))
+
+
 @pytest.mark.parametrize("frame", [False, True])
 @pytest.mark.parametrize("method", ["sum", "prod", "nunique", "mixed"])
 def test_resample_zoned_day_empty_bin_identities(frame, method):

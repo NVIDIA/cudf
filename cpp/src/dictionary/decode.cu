@@ -17,6 +17,7 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <cuda/buffer>
 #include <cuda/stream>
@@ -49,22 +50,23 @@ std::unique_ptr<column> decode(dictionary_column_view const& source,
   // annotated indices include the offset, size and bitmask from it's parent
   auto const indices = source.get_indices_annotated();
 
-  // Zero-copy fast path when indices are already INT32 and either there are no nulls or keys are
-  // fixed-width (where an in-bounds garbage index at a null row is harmlessly overwritten by the
-  // copied null mask and out-of-bounds indices are skipped by NULLIFY).
+  // Zero-copy fast path for any index type when there are no nulls or keys are fixed-width: an
+  // in-bounds garbage index at a null row is harmlessly overwritten by the copied null mask and
+  // out-of-bounds indices are skipped by NULLIFY. Variable-width keys take the fallback so null
+  // rows cannot gather arbitrarily large garbage strings/lists.
   std::unique_ptr<table> table_result;
-  if (indices.type().id() == type_id::INT32 &&
-      (!source.has_nulls() || is_fixed_width(source.keys().type()))) {
+  if (!source.has_nulls() || is_fixed_width(source.keys().type())) {
     auto const policy =
       source.has_nulls() ? out_of_bounds_policy::NULLIFY : out_of_bounds_policy::DONT_CHECK;
-    table_result =
-      cudf::detail::gather(table_view{{source.keys()}},
-                           cudf::device_span<size_type const>{
-                             indices.data<size_type>(), static_cast<std::size_t>(indices.size())},
-                           policy,
-                           cudf::negative_index_policy::NOT_ALLOWED,
-                           stream,
-                           mr);
+    // gather rejects maps with nulls, so drop the mask (reapplied to the output below)
+    auto const gather_map =
+      column_view(indices.type(), indices.size(), indices.head(), nullptr, 0, indices.offset());
+    table_result = cudf::detail::gather(table_view{{source.keys()}},
+                                        gather_map,
+                                        policy,
+                                        cudf::negative_index_policy::NOT_ALLOWED,
+                                        stream,
+                                        mr);
   } else {
     auto const d_indices  = column_device_view::create(indices, stream, mr.get_temporary_mr());
     auto const d_iterator = cudf::detail::indexalator_factory::make_input_iterator(indices);

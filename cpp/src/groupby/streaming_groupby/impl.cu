@@ -294,6 +294,8 @@ void streaming_groupby::impl::initialize(table_view const& data,
     std::invalid_argument);
 
   // Keep only type metadata, never a view or owner of the caller's value buffers.
+  // Clear first: a failed earlier initialization may have filled this and the vectors below.
+  _aggregate_input_types.clear();
   _aggregate_input_types.reserve(values_view.num_columns());
   for (auto const& values : values_view) {
     _aggregate_input_types.push_back(cudf::is_dictionary(values.type())
@@ -308,6 +310,7 @@ void streaming_groupby::impl::initialize(table_view const& data,
     cudf::detail::make_device_buffer_async(_agg_semantics, stream, mr));
 
   // Map each column in `values_view` back to its index in `data`.
+  _value_col_indices.clear();
   _value_col_indices.reserve(values_view.num_columns());
   for (size_type i = 0; i < values_view.num_columns(); ++i) {
     auto const& col = values_view.column(i);
@@ -325,6 +328,7 @@ void streaming_groupby::impl::initialize(table_view const& data,
   // For each user streaming request, locate the offset in the dedup'd `_agg_kinds`
   // where its first decomposed simple agg lives (matched by kind, NaN semantics, and column
   // identity).
+  _request_first_agg_offset.clear();
   _request_first_agg_offset.reserve(_requests_clone.size());
   for (auto const& req : _requests_clone) {
     auto const& target_col = data.column(req.column_index);

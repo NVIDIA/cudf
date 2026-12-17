@@ -1292,7 +1292,7 @@ def _normalize_filters(filters: list | None) -> list[list[tuple]] | None:
 def _apply_post_filters(
     df: DataFrame,
     filters: list[list[tuple]] | None,
-    index_fields: dict[str, list[Series]],
+    index_fields: dict[str, list[Series]] | None = None,
 ) -> DataFrame:
     """Apply DNF filters to an in-memory DataFrame
 
@@ -1335,7 +1335,7 @@ def _apply_post_filters(
     }
 
     def filter_column(name: str) -> Series:
-        if name in index_fields:
+        if index_fields is not None and name in index_fields:
             parts = index_fields[name]
             values = (
                 concat(parts, ignore_index=True)

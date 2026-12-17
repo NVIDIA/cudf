@@ -1106,6 +1106,77 @@ def test_numpy_frame_null_arrow_boolean_broadcast(op):
 @pytest.mark.skipif(
     not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
 )
+def test_broadcast_fill_numpy_nan_before_arrow_promotion():
+    with (
+        pd.option_context("future.distinguish_nan_and_na", True),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        frame = pd.DataFrame(
+            {
+                "numpy": [np.nan, 1.0],
+                "arrow": pd.Series([np.nan, None], dtype="double[pyarrow]"),
+                "shared": [np.nan, 1.0],
+            }
+        )
+        series = pd.Series(
+            [2, 2, None], index=frame.columns, dtype="double[pyarrow]"
+        )
+        expected = frame.add(series, fill_value=0)
+        actual = cudf.from_pandas(frame).add(
+            cudf.from_pandas(series), fill_value=0
+        )
+        assert_eq(actual.isna(), expected.isna())
+        assert_eq(actual, expected)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+@pytest.mark.parametrize("op", ["pow", "rpow"])
+@pytest.mark.parametrize(
+    "dtype,base,exponent,error",
+    [
+        ("int8", 2, -1, "negative"),
+        ("uint16", 256, 2, "overflow"),
+        ("int64", 2, 2**32, "overflow"),
+        ("int8", 2, 3, None),
+        ("int8", -2, 7, None),
+        ("uint64", 0, 2**63, None),
+        ("int8", None, -1, None),
+    ],
+)
+def test_arrow_broadcast_power(op, dtype, base, exponent, error):
+    left, right = (base, exponent) if op == "pow" else (exponent, base)
+    dtype += "[pyarrow]"
+    frame = pd.DataFrame({"a": [left, None]}, dtype=dtype)
+    series = pd.Series([right], index=frame.columns, dtype=dtype)
+    actual = cudf.from_pandas(frame)
+    other = cudf.from_pandas(series)
+    if error:
+        for lhs, rhs in ((frame, series), (actual, other)):
+            with pytest.raises(pa.ArrowInvalid, match=error):
+                getattr(lhs, op)(rhs)
+    else:
+        assert_eq(getattr(actual, op)(other), getattr(frame, op)(series))
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+def test_arrow_broadcast_null_dividend_noninteger_divisor():
+    frame = pd.DataFrame({"a": ["x"]})
+    series = pd.Series([None], index=frame.columns, dtype="int8[pyarrow]")
+    for lhs, rhs in (
+        (frame, series),
+        (cudf.from_pandas(frame), cudf.from_pandas(series)),
+    ):
+        with pytest.raises(TypeError):
+            lhs.rfloordiv(rhs)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
 @pytest.mark.parametrize("op", ["add", "sub", "rsub", "mul"])
 @pytest.mark.parametrize("width", [8, 64])
 def test_arrow_broadcast_checked_arithmetic(op, width):

@@ -500,6 +500,9 @@ def test_categorical_series_broadcast_mismatched_categories(op):
         ):
             with pytest.raises(TypeError, match="Categoricals"):
                 op(lhs, rhs)
+            rhs.index = ["b"]
+            with pytest.raises(ValueError):
+                op(lhs, rhs)
 
 
 @pytest.mark.skipif(

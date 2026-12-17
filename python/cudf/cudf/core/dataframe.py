@@ -161,8 +161,8 @@ _cupy_nan_methods_map = {
 
 
 def _check_arrow_integer_broadcast(col, value, fn, reflect, fill_value):
-    # Addition, subtraction and multiplication by a scalar are monotonic.
-    # Check the extrema with Python integers before the fixed-width kernel.
+    # A scalar broadcast reaches its largest magnitude at an endpoint,
+    # including even powers. Check both extrema before the fixed-width kernel.
     scalar = fill_value if value is pd.NA else value
     if scalar is None:
         return
@@ -174,8 +174,17 @@ def _check_arrow_integer_broadcast(col, value, fn, reflect, fill_value):
     op = getattr(operator, fn)
     for bound in bounds:
         left, right = int(bound), int(scalar)
-        result = op(right, left) if reflect else op(left, right)
-        if not limits.min <= result <= limits.max:
+        if reflect:
+            left, right = right, left
+        if fn == "__pow__":
+            if right < 0:
+                raise pa.ArrowInvalid(
+                    "integers to negative integer powers are not allowed"
+                )
+            # Bound the Python power even for very large exponents.
+            if abs(left) > 1 and right >= limits.bits:
+                raise pa.ArrowInvalid("overflow")
+        if not limits.min <= op(left, right) <= limits.max:
             raise pa.ArrowInvalid("overflow")
 
 
@@ -2611,6 +2620,18 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             equal_columns = True
             ca_attributes = _fill_same_ca_attributes(ca_attributes, self._data)
         elif isinstance(other, Series):
+            if (
+                not (self_pd_columns := self._data.to_pandas_index).equals(
+                    other_pd_index := other.index.to_pandas()
+                )
+                and not can_reindex
+                and fn in _EQUALITY_OPS
+            ):
+                raise ValueError(
+                    "Can only compare DataFrame & Series objects "
+                    "whose columns & index are same respectively, "
+                    "please reindex."
+                )
             categorical_series = (
                 PANDAS_GE_31
                 and isinstance(other.dtype, CategoricalDtype)
@@ -2636,18 +2657,6 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         raise TypeError(
                             f"Cannot compare a Categorical for op {fn} with an array"
                         )
-            if (
-                not (self_pd_columns := self._data.to_pandas_index).equals(
-                    other_pd_index := other.index.to_pandas()
-                )
-                and not can_reindex
-                and fn in _EQUALITY_OPS
-            ):
-                raise ValueError(
-                    "Can only compare DataFrame & Series objects "
-                    "whose columns & index are same respectively, "
-                    "please reindex."
-                )
             aligned_rhs_dtype = other.dtype
             nullable_series = (
                 PANDAS_GE_31
@@ -2730,7 +2739,6 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         fn in _EQUALITY_OPS
                         and col.dtype.kind == other.dtype.kind == "b"
                         and not is_pandas_nullable_extension_dtype(col.dtype)
-                        and not other._column.has_nulls()
                     ):
                         continue
                     if isinstance(col.dtype, pd.ArrowDtype) or isinstance(
@@ -2807,6 +2815,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     ):
                         return col
                     dtype = _nullable_dtype(col.dtype)
+                    if fill_value is not None and isinstance(
+                        dtype, pd.ArrowDtype
+                    ):
+                        # NumPy NaNs are missing for fill, while an Arrow
+                        # operand can contain valid NaNs alongside nulls.
+                        col = col._prepare_for_null_handling()
                     if (
                         isinstance(dtype, pd.ArrowDtype)
                         and dtype.kind == "i"
@@ -2917,10 +2931,17 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                                 raise pa.ArrowInvalid(
                                     "Unsigned integer out of range for int64"
                                 )
+                            elif (
+                                dtype.kind == "u"
+                                and value > np.iinfo(np.int64).max
+                            ):
+                                # Avoid Arrow inferring int64 for a Python int.
+                                value = np.uint64(value)
                         if dtype.kind in "iu" and fn in {
                             "__add__",
                             "__sub__",
                             "__mul__",
+                            "__pow__",
                         }:
                             _check_arrow_integer_broadcast(
                                 lhs[name], value, fn, reflect, fill_value

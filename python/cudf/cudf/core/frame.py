@@ -1823,6 +1823,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
                     and fill_value is None
                     and isinstance(right_column.dtype, pd.ArrowDtype)
                     and right_column.dtype.kind in "iu"
+                    and left_column.dtype.kind in "iu"
                 ):
                     # A zero divisor cannot raise when every dividend is null.
                     dividend = right_column if reflect else left_column

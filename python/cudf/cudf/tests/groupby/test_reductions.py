@@ -1800,7 +1800,7 @@ def test_arrow_group_median_with_separate_nan_and_numeric_groups():
 def test_arrow_group_median_mixed_nan_order(dtype, sort):
     # Even and odd groups with NaNs at different positions, interleaved
     # with nulls that must be excluded before selection.
-    keys = [2, 1, 2, 1, 2, 1, 3, 3, 3, 4, 4, 5, 5, 5]
+    keys = [2, 1, 2, 1, 2, 1, 3, 3, 3, 4, 4, 5, 5, 5, 6]
     values = [
         np.nan,
         2,
@@ -1816,6 +1816,7 @@ def test_arrow_group_median_mixed_nan_order(dtype, sort):
         9,
         4,
         2,
+        -0.0,
     ]
     with pd.option_context("future.distinguish_nan_and_na", True):
         frame = pd.DataFrame(
@@ -1827,4 +1828,9 @@ def test_arrow_group_median_mixed_nan_order(dtype, sort):
         result = (
             cudf.from_pandas(frame).groupby("key", sort=sort)["value"].agg(ops)
         )
-    pd.testing.assert_frame_equal(result.to_pandas(), expected)
+    actual = result.to_pandas()
+    pd.testing.assert_frame_equal(actual, expected)
+    assert (
+        float(actual.loc[6, "median"]).hex()
+        == float(expected.loc[6, "median"]).hex()
+    )

@@ -218,8 +218,8 @@ def _arrow_group_median_kernel():
         if (n == 0) {
             median = nan("");
         } else {
-            double sum = 0;
-            for (int k = begin + n / 2; k >= begin + (n - 1) / 2; --k) {
+            const int middle = begin + n / 2;
+            for (int k = middle; k >= begin + (n - 1) / 2; --k) {
                 int lo = begin, hi = end - 1;
                 while (lo < hi) {
                     const T pivot = values[k];
@@ -236,9 +236,9 @@ def _arrow_group_median_kernel():
                     if (r < k) lo = l;
                     if (l > k) hi = r;
                 }
-                sum += values[k];
+                // Copy the first value directly to preserve negative zero.
+                median = k == middle ? values[k] : (median + values[k]) / 2;
             }
-            median = n % 2 ? sum : sum / 2;
         }
         """,
         "cudf_group_median_with_nan",

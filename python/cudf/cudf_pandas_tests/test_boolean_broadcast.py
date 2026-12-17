@@ -102,11 +102,12 @@ def test_aligned_null_free_boolean_bitwise_broadcast(op):
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="nullable Series broadcast")
-@pytest.mark.parametrize("op", [operator.eq, operator.ne])
-def test_aligned_null_free_arrow_boolean_comparison(op):
+@pytest.mark.parametrize("op", [operator.eq, operator.ne, operator.lt])
+@pytest.mark.parametrize("value", [False, None])
+def test_aligned_arrow_boolean_comparison(op, value):
     frame = pd.DataFrame({"a": [True, False], "b": [False, True]})
     series = pd.Series(
-        [True, False], index=frame.columns, dtype="bool[pyarrow]"
+        [True, value], index=frame.columns, dtype="bool[pyarrow]"
     )
     actual = op(xpd.DataFrame(frame), xpd.Series(series))
     assert actual._fsproxy_state is _State.FAST

@@ -32,6 +32,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <type_traits>
 
 #define wrapper cudf::test::fixed_width_column_wrapper
@@ -3598,6 +3599,39 @@ TEST_P(JsonCompressedIOTest, BasicJsonLines)
 
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(result.tbl->get_column(0), int_wrapper{{1, 2, 3}});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(result.tbl->get_column(1), float64_wrapper{{1.1, 2.2, 3.3}});
+}
+
+TEST_F(JsonReaderTest, MultiMemberGzip)
+{
+  // The first member is much larger than the last, whose size is the only one in the trailer
+  constexpr int num_rows = 1000;
+  std::vector<int> values(num_rows);
+  std::iota(values.begin(), values.end(), 0);
+  std::string first_member;
+  for (int i = 0; i < num_rows - 1; ++i) {
+    first_member += "{\"a\":" + std::to_string(i) + "}\n";
+  }
+  std::string const last_member = "{\"a\":" + std::to_string(num_rows - 1) + "}\n";
+
+  std::vector<uint8_t> cdata;
+  for (auto const& member : {first_member, last_member}) {
+    auto const compressed =
+      cudf::io::detail::compress(cudf::io::compression_type::GZIP,
+                                 cudf::host_span<uint8_t const>(
+                                   reinterpret_cast<uint8_t const*>(member.data()), member.size()));
+    cdata.insert(cdata.end(), compressed.begin(), compressed.end());
+  }
+
+  auto const opts = cudf::io::json_reader_options::builder(
+                      cudf::io::source_info{cudf::host_span<uint8_t>(cdata.data(), cdata.size())})
+                      .dtypes(std::vector<data_type>{dtype<int32_t>()})
+                      .compression(cudf::io::compression_type::GZIP)
+                      .lines(true)
+                      .build();
+  auto const result = cudf::io::read_json(opts);
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(result.tbl->get_column(0),
+                                 int_wrapper(values.begin(), values.end()));
 }
 
 TEST_F(JsonReaderTest, MismatchedBeginEndTokens)

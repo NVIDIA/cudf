@@ -1277,17 +1277,11 @@ def test_format_series_literal_in_memory(in_memory_engine: pl.GPUEngine):
     assert_gpu_result_equal(q, engine=in_memory_engine)
 
 
-@pytest.mark.parametrize("partition_size", [1, 2])
-def test_format_series_literal_streaming_falls_back(partition_size):
+def test_format_series_literal_streaming_unsupported(spmd_engine: pl.GPUEngine):
     lf = pl.LazyFrame({"a": ["a", "b", "c", "d"]})
     series = pl.Series(["1", "2", "3", "4"])
     q = lf.select(pl.format("{}:{}", pl.col("a"), pl.lit(series)))
-    engine = pl.GPUEngine(
-        executor="streaming",
-        executor_options={"target_partition_size": partition_size},
-        raise_on_fail=False,
-    )
-    assert_gpu_result_equal(q, engine=engine)
+    assert_ir_translation_raises(q, spmd_engine, NotImplementedError)
 
 
 @pytest.mark.parametrize("method", ["drop_nulls", "unique"])

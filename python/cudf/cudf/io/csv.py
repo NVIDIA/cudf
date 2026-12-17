@@ -539,9 +539,12 @@ def to_csv(
 
     rows_per_chunk = chunksize if chunksize else len(df)
 
-    # Formatting a header or opening a remote sink can invoke user code
-    # that reorders the frame. Capture the columns before either callback.
+    # Header formatting and remote opens can invoke user code that reorders
+    # or replaces columns. Keep the original columns via copy-on-write.
     columns_list = (*df.index._columns, *df._columns) if index else df._columns
+    remote = ioutils.is_fsspec_open_file(path_or_buf)
+    if header or remote:
+        columns_list = tuple(col.copy(deep=False) for col in columns_list)
     col_names = _csv_column_names(df, index, na_rep) if header else []
     if header and quoting == csv.QUOTE_NONE:
         raw_header = sep.join(col_names)
@@ -554,7 +557,7 @@ def to_csv(
         ):
             raise csv.Error("need to escape, but no escapechar set")
 
-    if ioutils.is_fsspec_open_file(path_or_buf):
+    if remote:
         with path_or_buf as file_obj:
             file_obj = ioutils.get_IOBase_writer(file_obj)
             _plc_write_csv(

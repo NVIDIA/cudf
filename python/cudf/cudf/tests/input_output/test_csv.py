@@ -1592,14 +1592,16 @@ def test_csv_writer_unquoted_header_literal_quotes(label):
 def test_csv_writer_captures_columns_before_formatting_header():
     frame = cudf.DataFrame({"a": [1], "b": [2]})
 
-    class ReorderingName:
+    class MutatingName:
         def __str__(self):
+            frame.iloc[0, 0] = 42
             frame["a"] = frame.pop("a")
             return "id"
 
-    frame.index.name = ReorderingName()
+    frame.index.name = MutatingName()
     assert frame.to_csv() == "id,a,b\n0,1,2\n"
     assert list(frame.columns) == ["b", "a"]
+    assert frame["a"].iloc[0] == 42
 
 
 def test_csv_writer_captures_columns_before_remote_open(tmp_path, monkeypatch):

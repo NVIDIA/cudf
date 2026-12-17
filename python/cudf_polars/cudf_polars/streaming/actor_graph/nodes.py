@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -31,10 +32,12 @@ from cudf_polars.streaming.actor_graph.partitioning import maybe_remap_partition
 from cudf_polars.streaming.actor_graph.tracing import send_chunk
 from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
+    ChunkStore,
     _copy_shared_output_columns,
     _leading_order_keys,
     chunk_to_frame,
     chunkwise_evaluate,
+    concat_batch,
     empty_table_chunk,
     gather_in_task_group,
     make_spill_function,
@@ -743,51 +746,77 @@ def generate_ir_sub_network_wrapper(
     return nodes, channels
 
 
+@dataclasses.dataclass
+class CollectedOutput:
+    """
+    Output of a streaming network, written by :func:`collect_node` while the network runs.
+
+    Attributes
+    ----------
+    metadata
+        The channel metadata of the network output.
+    df
+        This rank's output as a GPU-resident DataFrame, or ``None`` until
+        :func:`collect_node` has finished.
+    """
+
+    metadata: list[ChannelMetadata] = dataclasses.field(default_factory=list)
+    df: DataFrame | None = None
+
+
 @define_actor()
-async def metadata_drain_node(
+async def collect_node(
     context: Context,
     ir_context: IRExecutionContext,
+    ir: IR,
     ch_in: Channel[TableChunk],
-    ch_out: Channel[TableChunk],
-    metadata_collector: list[ChannelMetadata] | None,
+    result: CollectedOutput,
 ) -> None:
     """
-    Drain metadata and forward data to a single channel.
+    Collect the network output into a single DataFrame.
+
+    Chunks are buffered in spillable storage until the input is exhausted,
+    then made available on device and concatenated under a memory reservation.
 
     Parameters
     ----------
     context
         The rapidsmpf context.
     ir_context
-        The execution context for the IR node.
+        The execution context for the root IR node.
+    ir
+        The root IR node.
     ch_in
         The input Channel[TableChunk] (with metadata and data channels).
-    ch_out
-        The output data channel.
-    metadata_collector
-        The list to collect the final metadata.
-        This list will be mutated when the network is executed.
-        If None, metadata will not be collected.
+    result
+        Where the output metadata and DataFrame are written.
     """
     async with shutdown_on_error(
         context,
         chs_in=(ch_in,),
-        chs_out=(ch_out,),
         ir_context=ir_context,
     ) as actor_scope:
-        reservation_context = (
-            actor_scope.require_ir_context().channel_reservation_context()
-        )
-        # Drain metadata channel (we don't need it after this point)
+        ir_context = actor_scope.require_ir_context()
         msg = await ch_in.recv_metadata(context)
         if msg is None:
             # An upstream actor failed/was cancelled and shut down the channel
             return
-        metadata = ChannelMetadata.from_message(msg)
-        if metadata_collector is not None:
-            metadata_collector.append(metadata)
+        result.metadata.append(ChannelMetadata.from_message(msg))
 
-        while (msg := await ch_in.recv(context)) is not None:
-            await ch_out.send(context, msg, reservation_context=reservation_context)
+        with ChunkStore(context) as buffered:
+            while (msg := await ch_in.recv(context)) is not None:
+                buffered.insert(msg)
+            chunks = [TableChunk.from_message(msg, br=context.br()) for msg in buffered]
 
-        await ch_out.drain(context)
+        if chunks:
+            chunk = await concat_batch(
+                chunks,
+                context,
+                ir.schema,
+                ir_context,
+                site=ReservationSite.RESULT_MATERIALIZE,
+            )
+        else:
+            chunk = empty_table_chunk(ir, context, ir_context.get_cuda_stream())
+        del chunks
+        result.df = chunk_to_frame(chunk, ir)

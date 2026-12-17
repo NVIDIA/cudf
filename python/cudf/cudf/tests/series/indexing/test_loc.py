@@ -601,6 +601,18 @@ def test_loc_datetime_frequency_from_labels(series, stride, freq):
     assert actual.index.freq == source.index.freq
 
 
+def test_loc_reversed_relative_months():
+    index = pd.date_range(
+        "2024-01-31", periods=3, freq=pd.DateOffset(months=1)
+    )
+    source = pd.Series(range(3), index=index)
+    key = index.to_numpy()[::-1]
+    result = cudf.from_pandas(source).loc[key]
+    assert_eq(result.index.to_numpy(), key)
+    # pandas scales the offset even when February clips the day.
+    assert result.index.freq == source.loc[key].index.freq
+
+
 @pytest.mark.parametrize("series", [False, True])
 @pytest.mark.parametrize("tz", [None, "America/New_York"])
 def test_loc_repeated_dates_clear_label_frequency(series, tz):

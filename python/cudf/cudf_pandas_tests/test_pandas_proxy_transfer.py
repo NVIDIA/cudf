@@ -39,9 +39,11 @@ def test_frequency_bearing_series_reduction(monkeypatch, method):
     labels = pd.date_range("2024-01-01", periods=4)
     values = pd.Series(range(4), index=labels)
     empty = values.iloc[:0]
-    # Unbound calls also accept real pandas receivers.
-    assert xpd.Series.apply(values, method) == values.apply(method)
-    result = xpd.Series.apply(empty, method)
+    # Unbound calls with real pandas receivers use the pandas fallback.
+    with monkeypatch.context() as patch:
+        patch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+        assert xpd.Series.apply(values, method) == values.apply(method)
+        result = xpd.Series.apply(empty, method)
     pd.testing.assert_series_equal(result._fsproxy_slow, empty.apply(method))
 
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
@@ -57,7 +59,9 @@ def test_frequency_bearing_series_reduction(monkeypatch, method):
 
 @pytest.mark.parametrize("kind", ["Index", "Series", "DataFrame"])
 @pytest.mark.parametrize("tz", [None, "US/Eastern"])
-def test_frequency_bearing_pandas_proxy_explicit_gpu_transfer(kind, tz):
+def test_frequency_bearing_pandas_proxy_explicit_gpu_transfer(
+    kind, tz, monkeypatch
+):
     import cudf
 
     index = pd.date_range(
@@ -71,7 +75,11 @@ def test_frequency_bearing_pandas_proxy_explicit_gpu_transfer(kind, tz):
         source = index
     proxy = getattr(xpd, type(source).__name__)._fsproxy_wrap(source, None)
     if kind != "Index":
-        actual = proxy.loc["2024-03-10"]
+        with monkeypatch.context() as patch:
+            if kind == "Series":
+                # Implicit Series transfer can require pandas.
+                patch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+            actual = proxy.loc["2024-03-10"]
         assert_eq(actual._fsproxy_slow, source.loc["2024-03-10"])
     direct = proxy.as_gpu_object()
     assert_eq(direct, source)
@@ -106,9 +114,11 @@ def test_pandas_backed_reduction_preserves_frequency(
     assert actual.index.freq == labels.freq
 
 
-def test_series_reduction_receiver_and_attrs():
+def test_series_reduction_receiver_and_attrs(monkeypatch):
     source = pd.Series([1, 2], index=pd.date_range("2024", periods=2))
-    assert xpd.Series.sum(source) == 3
+    with monkeypatch.context() as patch:
+        patch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+        assert xpd.Series.sum(source) == 3
     source.attrs["lock"] = threading.Lock()
     proxy = xpd.Series._fsproxy_wrap(source, None)
     assert proxy.sum() == 3

@@ -17,6 +17,7 @@ if not LOADED:
 pd = xpd._fsproxy_slow
 
 
+@pytest.mark.parametrize("as_series", [False, True])
 @pytest.mark.parametrize(
     "wall,policy",
     [
@@ -25,22 +26,31 @@ pd = xpd._fsproxy_slow
         ("1883-11-18 11:45", "nonexistent"),
     ],
 )
-def test_datetime_index_default_localization_errors(wall, policy, monkeypatch):
+def test_default_localization_errors(wall, policy, as_series, monkeypatch):
     zone = "America/Phoenix" if wall.startswith("1883") else "Europe/Paris"
     other_policy = "ambiguous" if policy == "nonexistent" else "nonexistent"
-    values = [None, "2024-01-01 12:00", wall]
+    values = [
+        None,
+        "2024-01-01 12:00",
+        wall,
+        pd.Timestamp(wall) + pd.Timedelta("1min"),
+    ]
     reference = pd.DatetimeIndex(values)
+    source = xpd.DatetimeIndex(values)
+    if as_series:
+        # Locate the first rejected row by position even with custom labels.
+        reference = pd.Series(reference, index=[10, 20, 30, 40], name="t").dt
+        source = xpd.Series(source, index=[10, 20, 30, 40], name="t").dt
     expected = reference.tz_localize(zone, **{policy: "NaT"})
-    idx = xpd.DatetimeIndex(values)
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     for options in ({}, {other_policy: "NaT"}):
         with pytest.raises(ValueError) as error:
             reference.tz_localize(zone, **options)
-        with pytest.raises(ValueError) as actual_error:
-            idx.tz_localize(zone, **options)
+        with pytest.raises(type(error.value)) as actual_error:
+            source.tz_localize(zone, **options)
         assert str(actual_error.value) == str(error.value)
-        assert idx._fsproxy_state is _State.FAST
-    actual = idx.tz_localize(zone, **{policy: "NaT"})
+        assert source._fsproxy_state is _State.FAST
+    actual = source.tz_localize(zone, **{policy: "NaT"})
     assert actual._fsproxy_state is _State.FAST
     assert_eq(expected, actual._fsproxy_slow)
 

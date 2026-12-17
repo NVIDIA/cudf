@@ -177,24 +177,61 @@ Timestamp = make_final_proxy_type(
 )
 
 
-def _datetime_properties_tz_localize(self, *args, **kwargs):
-    def localize(accessor, *args, **kwargs):
-        return accessor.tz_localize(*args, **kwargs)
+def _datetime_tz_localize(self, tz, ambiguous="raise", nonexistent="raise"):
+    def localize(obj, *args, **kwargs):
+        return obj.tz_localize(*args, **kwargs)
 
-    def fast(accessor, *args, **kwargs):
-        try:
-            return localize(accessor, *args, **kwargs)
-        except pa.ArrowInvalid as error:
-            # This is the Arrow diagnostic for the offending timestamp.
-            # Returning it avoids transferring and retrying the entire Series.
-            return pa.ArrowInvalid, str(error)
-        except _UnsupportedArrowLocalization as error:
-            return NotImplementedError, str(error)
+    def fast(obj, tz, ambiguous, nonexistent):
+        is_accessor = isinstance(obj, cudf.core.series.DatetimeProperties)
+        source = (obj.series if is_accessor else obj)._column
+        if is_accessor and isinstance(source.dtype, pd.ArrowDtype):
+            try:
+                return obj.tz_localize(
+                    tz, ambiguous=ambiguous, nonexistent=nonexistent
+                )
+            except pa.ArrowInvalid as error:
+                # Propagate the diagnostic without retrying the whole Series.
+                return pa.ArrowInvalid(str(error))
+            except _UnsupportedArrowLocalization as error:
+                return NotImplementedError(str(error))
 
-    result = _FunctionProxy(fast, localize)(self, *args, **kwargs)
+        raise_ambiguous = isinstance(ambiguous, str) and ambiguous == "raise"
+        raise_nonexistent = (
+            isinstance(nonexistent, str) and nonexistent == "raise"
+        )
+        result = obj.tz_localize(
+            tz,
+            ambiguous="NaT" if raise_ambiguous else ambiguous,
+            nonexistent="NaT" if raise_nonexistent else nonexistent,
+        )
+        if (
+            raise_ambiguous or raise_nonexistent
+        ) and result._column.null_count > source.null_count:
+            if raise_ambiguous != raise_nonexistent:
+                # The other transition policy may explicitly allow these nulls.
+                fold, gap = source._find_ambiguous_and_nonexistent(
+                    str(result._column.tz)
+                )
+                rejected = fold if raise_ambiguous else gap
+                if rejected is False or not rejected.any():
+                    return result
+            else:
+                rejected = result._column.isnull() & source.notnull()
+            # Return just the first offending scalar. Raising inside the
+            # proxy would retry the entire localization on the CPU.
+            return (source.element_indexing(rejected.find_first_value(True)),)
+        return result
+
+    result = _FunctionProxy(fast, localize)(
+        self, tz, ambiguous=ambiguous, nonexistent=nonexistent
+    )
+    if isinstance(result, (pa.ArrowInvalid, NotImplementedError)):
+        raise result
     if isinstance(result, tuple):
-        error_type, message = result
-        raise error_type(message)
+        pd.DatetimeIndex(result).tz_localize(
+            tz, ambiguous=ambiguous, nonexistent=nonexistent
+        )
+        raise ValueError("Time zone transition data disagrees with pandas")
     return result
 
 
@@ -202,7 +239,7 @@ DatetimeProperties = make_intermediate_proxy_type(
     "DatetimeProperties",
     cudf.core.series.DatetimeProperties,
     pd.core.indexes.accessors.DatetimeProperties,
-    additional_attributes={"tz_localize": _datetime_properties_tz_localize},
+    additional_attributes={"tz_localize": _datetime_tz_localize},
 )
 
 TimedeltaProperties = make_intermediate_proxy_type(
@@ -215,7 +252,7 @@ CombinedDatetimelikeProperties = make_intermediate_proxy_type(
     "CombinedDatetimelikeProperties",
     cudf.core.series.DatetimeProperties,
     pd.core.indexes.accessors.CombinedDatetimelikeProperties,
-    additional_attributes={"tz_localize": _datetime_properties_tz_localize},
+    additional_attributes={"tz_localize": _datetime_tz_localize},
 )
 
 StringMethods = make_intermediate_proxy_type(
@@ -478,48 +515,6 @@ Series = make_final_proxy_type(
 )
 
 
-def _datetime_index_tz_localize(
-    self, tz, ambiguous="raise", nonexistent="raise"
-):
-    def localize(index, tz, ambiguous, nonexistent):
-        raise_ambiguous = isinstance(ambiguous, str) and ambiguous == "raise"
-        raise_nonexistent = (
-            isinstance(nonexistent, str) and nonexistent == "raise"
-        )
-        result = index.tz_localize(
-            tz,
-            ambiguous="NaT" if raise_ambiguous else ambiguous,
-            nonexistent="NaT" if raise_nonexistent else nonexistent,
-        )
-        if (
-            raise_ambiguous or raise_nonexistent
-        ) and result._column.null_count > index._column.null_count:
-            if raise_ambiguous != raise_nonexistent:
-                # The other transition policy may explicitly allow these nulls.
-                fold, gap = index._column._find_ambiguous_and_nonexistent(
-                    str(result.tz)
-                )
-                rejected = fold if raise_ambiguous else gap
-                if rejected is False or not rejected.any():
-                    return result
-            else:
-                rejected = result._column.isnull() & index._column.notnull()
-            # Return just the first offending scalar. Raising inside the
-            # proxy would retry the entire localization on the CPU.
-            return (index[rejected.find_first_value(True)],)
-        return result
-
-    result = _FunctionProxy(localize, pd.DatetimeIndex.tz_localize)(
-        self, tz, ambiguous=ambiguous, nonexistent=nonexistent
-    )
-    if isinstance(result, tuple):
-        pd.DatetimeIndex(result).tz_localize(
-            tz, ambiguous=ambiguous, nonexistent=nonexistent
-        )
-        raise ValueError("Time zone transition data disagrees with pandas")
-    return result
-
-
 def _Index_values(self):
     from cudf.utils.dtypes import is_pandas_nullable_extension_dtype
 
@@ -714,7 +709,7 @@ DatetimeIndex = make_final_proxy_type(
     bases=(Index,),
     additional_attributes={
         "__init__": _DELETE,
-        "tz_localize": _datetime_index_tz_localize,
+        "tz_localize": _datetime_tz_localize,
         "__setattr__": Index__setattr__,
         "_data": _FastSlowAttribute("_data", private=True),
         "_mask": _FastSlowAttribute("_mask", private=True),

@@ -1815,7 +1815,7 @@ TEST_F(StringsContainsTests, CountLateMatchAfterLongPrefix)
     {prefix + "c", prefix + "b", prefix + "c" + prefix + "b", "c" + prefix, prefix});
   auto sv       = cudf::strings_column_view(input);
   auto expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>({1, 1, 2, 1, 0});
-  for (auto const& pattern : {"(a+b|c)", "(a.{40}a+b|c)"}) {
+  for (auto const& pattern : {"(a+b|c)", "(a[ab]{40}a+b|c)"}) {
     SCOPED_TRACE(pattern);
     auto prog    = cudf::strings::regex_program::create(pattern);
     auto results = cudf::strings::count_re(sv, *prog);

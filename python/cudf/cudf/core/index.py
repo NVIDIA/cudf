@@ -1729,8 +1729,10 @@ class Index(SingleColumnFrame):
             )
             and op in {"__add__", "__sub__"}
             and isinstance(ret, DatetimeIndex)
-            and is_scalar(other)
+            and isinstance(other, (datetime.timedelta, np.timedelta64))
+            and not pd.isna(other)
         ):
+            # Translating every label by the same duration preserves spacing.
             ret._freq = self._freq
 
         # pandas returns numpy arrays when the outputs are boolean. We
@@ -5931,6 +5933,8 @@ def _as_index(
             name=name,
         )
     elif isinstance(data, pd.DatetimeIndex):
+        # Keep the generic constructor's compatibility guard. Explicit
+        # datetime imports validate frequency separately in DatetimeIndex.
         return cudf.DatetimeIndex._from_data(
             {None: as_column(data, nan_as_null=nan_as_null)},
             name=name,

@@ -966,7 +966,11 @@ def _mapping_to_column_accessor(
                     and value.index.freq is not None
                     and value.index.equals(index_from_data)
                 ):
-                    index_from_data._freq = value.index.freq
+                    index_from_data = DatetimeIndex._from_column(
+                        index_from_data._column,
+                        name=index_from_data.name,
+                        freq=value.index.freq,
+                    )
                     break
     else:
         index_from_data = None

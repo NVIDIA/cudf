@@ -2166,3 +2166,13 @@ def test_datetime_index_dataframe_in_pandas_mode():
         result = cudf.DataFrame(source)
     assert_eq(result, source)
     assert result.index.freq == source.index.freq
+
+
+def test_datetime_dict_alignment_preserves_input_frequency():
+    labels = pd.date_range("2024", periods=3, freq="h", name="when")
+    a = cudf.Series(range(3), index=labels)
+    b = cudf.Series(range(3), index=pd.DatetimeIndex(labels, freq=None))
+    result = cudf.DataFrame({"a": a, "b": b})
+    assert result.index.freq == labels.freq
+    assert result.index.name == labels.name
+    assert b.index.freq is None

@@ -333,11 +333,27 @@ def test_resample_preserves_existing_nulls(method):
     )
 
 
-def test_select_before_resample_aggregation_keeps_empty_bins():
+@pytest.mark.parametrize("key", ["v", ["v"]])
+def test_select_before_resample_aggregation_keeps_empty_bins(key):
     source = pd.DataFrame(
         {"v": [1.0, 3.0]}, index=pd.date_range("2024", periods=2, freq="2h")
     )
     frame = cudf.from_pandas(source)
-    result = frame.resample("h")["v"].mean()
-    assert_eq(result, source.resample("h")["v"].mean())
+    actual = frame.resample("h")[key]
+    expected = source.resample("h")[key]
+    assert_eq(actual.count(), expected.count())
+    assert_eq(actual.mean(), expected.mean())
+    ops = ["count", "mean", "sum", "prod"]
+    result = actual.agg(ops)
+    assert_eq(result, expected.agg(ops))
     assert result.index.freq == pd.offsets.Hour()
+
+
+def test_resample_explicit_on_selection():
+    frame = pd.DataFrame(
+        {"t": pd.date_range("2024", periods=2, freq="2h"), "v": [1.0, 3.0]}
+    )
+    actual = cudf.from_pandas(frame).resample("h", on="t")
+    expected = frame.resample("h", on="t")
+    assert_eq(actual[["t", "v"]].max(), expected[["t", "v"]].max())
+    assert_eq(actual.max(), expected.max())

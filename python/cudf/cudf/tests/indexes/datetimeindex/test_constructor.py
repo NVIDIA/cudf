@@ -249,3 +249,27 @@ def test_datetime_index_after_take(positions):
     assert result.index.freq == expected.index.freq
     assert cudf.DatetimeIndex(result.index).freq == expected.index.freq
     assert_eq(result, expected)
+
+
+@pytest.mark.parametrize("tz", [None, "America/New_York"])
+def test_explicit_datetime_frequency_imports(tz):
+    labels = pd.date_range("2024", periods=4, freq="h", tz=tz, name="when")
+    with cudf.option_context("mode.pandas_compatible", False):
+        native = cudf.Index(labels)
+    with cudf.option_context("mode.pandas_compatible", True):
+        for result in (
+            native,
+            cudf.DatetimeIndex(labels),
+            cudf.from_pandas(labels),
+            cudf.from_pandas(pd.Series(range(4), index=labels)).index,
+        ):
+            assert result.freq == labels.freq
+            pd.testing.assert_index_equal(result.to_pandas(), labels)
+
+
+def test_calendar_shift_clears_datetime_frequency():
+    labels = pd.date_range("2024-01-28", periods=5, freq="D")
+    index = cudf.from_pandas(labels)
+    offset = cudf.DateOffset(months=1)
+    for result in (index + offset, index - offset):
+        assert result.freq is None

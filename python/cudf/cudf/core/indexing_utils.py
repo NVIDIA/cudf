@@ -759,7 +759,9 @@ def parse_single_row_loc_key(
                 )
             key = key.reindex(index)._column
         else:
-            key = as_column(key)
+            key = as_column(
+                key.array if isinstance(key, pd.DatetimeIndex) else key
+            )
         if (
             isinstance(key.dtype, CategoricalDtype)
             and index.dtype != key.dtype
@@ -783,7 +785,7 @@ def parse_single_row_loc_key(
                     )
                 else:
                     return MaskIndexer(BooleanMask(key, n))
-            elif index.dtype.kind == "M":
+            elif index.dtype.kind == "M" and key.dtype != index.dtype:
                 # Try to turn strings into datetimes
                 try:
                     key = as_column(key, dtype=index.dtype)
@@ -799,6 +801,10 @@ def parse_single_row_loc_key(
             if is_scalar and len(gather_map.column) == 1:
                 return ScalarIndexer(gather_map)
             else:
+                # Each label has at least one match. Repeated source labels
+                # can expand the gather beyond the key's frequency.
+                if len(gather_map.column) != len(key):
+                    label_freq = None
                 return MapIndexer(gather_map, label_freq)
 
 

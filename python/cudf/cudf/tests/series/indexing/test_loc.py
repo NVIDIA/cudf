@@ -558,3 +558,28 @@ def test_loc_datetime_frequency_from_labels(series, stride):
     for key in (labels, list(labels), []):
         assert actual.loc[key].index.freq == source.loc[key].index.freq
     assert actual.index.freq == source.index.freq
+
+
+@pytest.mark.parametrize("series", [False, True])
+@pytest.mark.parametrize("tz", [None, "America/New_York"])
+def test_loc_repeated_dates_clear_label_frequency(series, tz):
+    labels = pd.date_range("2024", periods=3, freq="h", tz=tz)
+    source = pd.Series(range(4), index=labels[[0, 0, 1, 2]])
+    if not series:
+        source = source.to_frame()
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.from_pandas(source).loc[labels]
+    assert_eq(result, source.loc[labels])
+    assert result.index.freq is None
+
+
+def test_boolean_series_and_frame_frequency():
+    source = pd.Series(
+        range(5), index=pd.date_range("2024", periods=5, freq="h")
+    )
+    mask = [True, False, True, False, True]
+    for expected in (source, source.to_frame()):
+        actual = cudf.from_pandas(expected)
+        assert actual[mask].index.freq == expected[mask].index.freq
+        assert actual.loc[mask].index.freq == expected.loc[mask].index.freq
+        assert actual.iloc[mask].index.freq == expected.iloc[mask].index.freq

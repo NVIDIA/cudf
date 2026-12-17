@@ -45,6 +45,9 @@ def test_frequency_bearing_series_reduction(monkeypatch, method):
     assert series.apply(method) == result
     assert series._fsproxy_state is _State.SLOW
     assert series._fsproxy_wrapped.index.freq == labels.freq
+    empty = values.iloc[:0]
+    result = xpd.Series._fsproxy_wrap(empty, None).apply(method)
+    pd.testing.assert_series_equal(result._fsproxy_slow, empty.apply(method))
 
 
 @pytest.mark.parametrize("kind", ["Index", "Series", "DataFrame"])

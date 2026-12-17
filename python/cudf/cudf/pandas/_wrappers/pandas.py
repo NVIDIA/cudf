@@ -440,6 +440,8 @@ def _Series_apply(self, func, *args, **kwargs):
         and not args
         and not kwargs
     ):
+        if not len(self._fsproxy_wrapped):
+            return _maybe_wrap_result(self._fsproxy_wrapped.copy(), None)
         return getattr(self, func)()
     return _series_apply(self, func, *args, **kwargs)
 

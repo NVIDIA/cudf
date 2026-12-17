@@ -29,9 +29,6 @@ def record_reservation_events(
     """
     Record the reservation events of a buffer resource while in the context.
 
-    Works with rapidsmpf versions before and after the reservation-event
-    recording methods were renamed to ``*_memory_event_recording``.
-
     Parameters
     ----------
     br

@@ -544,3 +544,41 @@ def test_calendar_frequency_many_utc_intervals(freq, tz, start, end, case):
     assert (
         actual.inferred_freq == pd.DatetimeIndex(expected, freq="infer").freq
     )
+
+
+@pytest.mark.parametrize(
+    "start,freq",
+    [
+        ("2023-11-30", "ME"),
+        ("2024-01-31", "-1ME"),
+        ("2020-12-31", "YE"),
+        ("2022-03-31", "-1YE-MAR"),
+        ("2023-11-29", "31D"),
+        ("2020-12-15", "365D"),
+    ],
+)
+@pytest.mark.parametrize("tz", ["Europe/London", "Asia/Kathmandu"])
+def test_calendar_frequency_equal_intervals(start, freq, tz):
+    # A shift clears the calendar rule, leaving two equal local intervals.
+    index = pd.date_range(start, periods=3, freq=freq, tz=tz)
+    actual = cudf.Index(index) + pd.Timedelta(0)
+    expected = index + pd.Timedelta(0)
+    assert actual.freq == expected.freq
+    assert (
+        actual.inferred_freq == pd.DatetimeIndex(expected, freq="infer").freq
+    )
+
+
+@pytest.mark.parametrize(
+    "start,freq",
+    [
+        ("2023-12-01", "MS"),
+        ("2024-02-01", "-1MS"),
+        ("2009-01-01", "YS"),
+        ("2023-04-01", "-1YS-APR"),
+    ],
+)
+def test_infer_calendar_start_equal_intervals(start, freq):
+    index = pd.date_range(start, periods=3, freq=freq, tz="Asia/Tokyo")
+    actual = cudf.Index(pd.DatetimeIndex(index, freq=None))
+    assert actual.inferred_freq == index.freq

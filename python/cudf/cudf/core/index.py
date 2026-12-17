@@ -3880,24 +3880,18 @@ class DatetimeIndex(Index):
         # A single interval cannot establish a calendar frequency.
         if len(self) < 3 or self._column.has_nulls():
             return None
-        uniques_host = self._frequency_deltas(self._column)
+        dates = self._column
+        utc_deltas = self._frequency_deltas(dates)
+        uniques_host = utc_deltas
         day = pd.Timedelta(days=1)
         if self.tz is not None and (
             len(uniques_host) != 1 or not uniques_host[0] % day
         ):
             # Calendar days and weeks keep local wall time through DST.
             # A scalar shift can make those intervals irregular.
-            local = self._frequency_deltas(self._column._local_time)
+            dates = self._column._local_time
+            local = self._frequency_deltas(dates)
             if not local or None in local:
-                return None
-            # Variable calendar intervals still need the month/year-end
-            # checks below, even when the UTC differences exceed the limit.
-            if (
-                not uniques_host
-                and len(local) > 1
-                and not self.MONTHLY_PERIODS.issuperset(local)
-                and not self.YEARLY_PERIODS.issuperset(local)
-            ):
                 return None
             if all(delta and not delta % day for delta in local):
                 uniques_host = local
@@ -3912,17 +3906,33 @@ class DatetimeIndex(Index):
 
         if not uniques_host:
             return None
+
+        # Consecutive calendar endpoints can be equally spaced. Check
+        # local dates before choosing a fixed number of days.
+        step = -1 if uniques_host[0] < pd.Timedelta(0) else 1
+        periods = [step * delta for delta in uniques_host]
+        if self.YEARLY_PERIODS.issuperset(periods):
+            if dates.is_month_end.all():
+                return pd.offsets.YearEnd(
+                    step, month=pd.Timestamp(self[0]).month
+                )
+            if dates.is_month_start.all():
+                return pd.offsets.YearBegin(
+                    step, month=pd.Timestamp(self[0]).month
+                )
+        elif self.MONTHLY_PERIODS.issuperset(periods):
+            if dates.is_month_end.all():
+                return pd.offsets.MonthEnd(step)
+            if dates.is_month_start.all():
+                return pd.offsets.MonthBegin(step)
+            if len(periods) > 1:
+                return None
         if len(uniques_host) == 1:
             # base case of a fixed frequency
             # Arrow to_pylist() returns datetime.timedelta; wrap in pd.Timedelta
             # so .components and comparisons work correctly.
             freq = pd.Timedelta(uniques_host[0])
 
-            # special case of YS-JAN, YS-FEB, etc
-            # 365 days is allowable, but if it's the first of the month, pandas
-            # has a special freq for it, which would take more work to determine
-            if freq == pd.Timedelta("365 days") and not self.is_year_end.all():
-                raise NotImplementedError("Can't infer anchored year start")
             # Infer the weekday from the shifted values, since scalar
             # arithmetic can move a weekly series to a different day.
             week = pd.Timedelta(weeks=1)
@@ -3946,22 +3956,10 @@ class DatetimeIndex(Index):
             # to their fast pandas equivalents
             return cudf.DateOffset(**kwds)._maybe_as_fast_pandas_offset()
 
-        # maximum unique count supported is months with 4 unique lengths
-        # bail above that for now
-        else:
-            # length between 1 and 4, small host copy
-            if all(x in self.YEARLY_PERIODS for x in uniques_host):
-                # Could be year end or could be an anchored year end
-                if self.is_year_end.all():
-                    return pd.tseries.frequencies.to_offset("YE-DEC")
-                else:
-                    raise NotImplementedError()
-            elif all(x in self.MONTHLY_PERIODS for x in uniques_host):
-                if self.is_month_end.all():
-                    return pd.tseries.frequencies.to_offset("ME")
-            else:
-                raise NotImplementedError
-        return None
+        # More than four UTC intervals and no matching local calendar rule.
+        if not utc_deltas:
+            return None
+        raise NotImplementedError
 
     def _get_slice_frequency(self, slc=None):
         if self._freq is None:

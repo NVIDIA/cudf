@@ -47,6 +47,22 @@ CMD+=(--matrix "${DEPENDENCY_MATRIX}")
 
 "${CMD[@]}" | tee "${ENV_YAML_DIR}/env.yaml"
 
+# All H100 jobs must resolve the same builds even when nightly repodata changes.
+if [[ -n "${CUDF_H100_CONDA_LOCK:-}" ]]; then
+    python - "${ENV_YAML_DIR}/env.yaml" "$CUDF_H100_CONDA_LOCK" <<'PY_LOCK'
+import sys
+from pathlib import Path
+
+from ruamel.yaml import YAML
+
+yaml = YAML(typ="safe")
+env_path, lock_path = map(Path, sys.argv[1:])
+env = yaml.load(env_path.read_text())
+env["dependencies"].extend(lock_path.read_text().splitlines())
+yaml.dump(env, env_path)
+PY_LOCK
+fi
+
 rapids-mamba-retry env create --yes -f "${ENV_YAML_DIR}/env.yaml" -n test
 
 # Temporarily allow unbound variables for conda activation.

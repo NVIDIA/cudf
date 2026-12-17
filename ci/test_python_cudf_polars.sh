@@ -26,18 +26,25 @@ export CUDF_POLARS_QUENT_CHANNEL
 
 source ./ci/test_python_common.sh test_python_other test_cudf_polars_compat test_cudf_polars_quent
 
+pytest_args=(
+  --junitxml="${RAPIDS_TESTS_DIR}/junit-cudf-polars.xml"
+  --numprocesses=4
+  --dist=worksteal
+  --cov-config=./pyproject.toml
+  --cov=cudf_polars
+  --cov-fail-under=100
+  --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-polars-coverage.xml"
+  --cov-report=term-missing:skip-covered
+  --durations=50 --durations-min=1
+)
+
+if [[ -n "${CUDF_H100_DIAGNOSTICS:-}" ]]; then
+    exec bash ci/cudf_polars_h100_diagnostics.sh "$CUDF_H100_DIAGNOSTICS" "${pytest_args[@]}"
+fi
+
 rapids-logger "Check GPU usage"
 nvidia-smi
 rapids-print-env
 
 rapids-logger "pytest cudf-polars"
-./ci/run_cudf_polars_pytests.sh \
-  --junitxml="${RAPIDS_TESTS_DIR}/junit-cudf-polars.xml" \
-  --numprocesses=4 \
-  --dist=worksteal \
-  --cov-config=./pyproject.toml \
-  --cov=cudf_polars \
-  --cov-fail-under=100 \
-  --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-polars-coverage.xml" \
-  --cov-report=term-missing:skip-covered \
-  --durations=50 --durations-min=1
+./ci/run_cudf_polars_pytests.sh "${pytest_args[@]}"

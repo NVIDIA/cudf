@@ -1242,14 +1242,19 @@ class Series(SingleColumnFrame, IndexedFrame):
         result.columns = columns.set_names(
             [value_level, *columns.names[1:]]
         ).droplevel(value_level)
-        if (
-            self.dtype == np.dtype("bool")
-            and result.size > self.size
-            and cudf.get_option("mode.pandas_compatible")
+        if result.size > self.size and cudf.get_option(
+            "mode.pandas_compatible"
         ):
-            # pandas promotes all NumPy bool columns to object when
-            # unstack introduces missing cells.
-            return result.astype(object)
+            if self.dtype == np.dtype("bool"):
+                # pandas promotes the entire block when unstack leaves gaps.
+                return result.astype(object)
+            if self.dtype == np.dtype("object"):
+                from cudf.errors import MixedTypeError
+
+                # The new gaps are NaN, distinct from existing None values.
+                raise MixedTypeError(
+                    "Cannot mix strings and NaN in an object column"
+                )
         return result
 
     @_performance_tracking

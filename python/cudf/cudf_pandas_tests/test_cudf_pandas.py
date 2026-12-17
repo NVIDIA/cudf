@@ -349,6 +349,13 @@ def test_series_unstack_bool(dtype, sparse):
     tm.assert_frame_equal(ps.unstack(), xpd.Series(ps).unstack())
 
 
+@pytest.mark.parametrize("dtype", ["object", "str", "string"])
+def test_series_unstack_string_missing(dtype):
+    index = pd.MultiIndex.from_tuples([("x", 1), ("x", 2), ("y", 1)])
+    ps = pd.Series([None, "a", "b"], index=index, dtype=dtype)
+    tm.assert_frame_equal(ps.unstack(), xpd.Series(ps).unstack())
+
+
 def test_df_from_series(series):
     psr, sr = series
     tm.assert_frame_equal(pd.DataFrame(psr), xpd.DataFrame(sr))

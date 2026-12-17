@@ -2281,6 +2281,55 @@ def test_parquet_writer_dictionary_setting(use_dict, max_dict_size):
         assert "PLAIN_DICTIONARY" not in encodings
 
 
+@pytest.mark.parametrize("index", [None, False, True])
+@pytest.mark.parametrize("signed_key", [False, True])
+def test_parquet_partitioned_range_index(tmp_path, index, signed_key):
+    keys = np.array([100, 102, 104], dtype="int32")
+    table = cudf.DataFrame(
+        {"k": keys, "p": [0, 1, 1], "x": [1, 2, 3]}
+    ).set_index("k")
+    if not signed_key:
+        table.index = cudf.RangeIndex(100, 106, 2, name="k")
+    table.to_parquet(str(tmp_path), partition_cols=["p"], index=index)
+    path = next((tmp_path / "p=1").glob("*.parquet"))
+    part = pq.ParquetFile(path).read()
+    if index is True or (index is None and signed_key):
+        assert part.schema.pandas_metadata["index_columns"] == ["k"]
+        assert part["k"].type == pa.from_numpy_dtype(table.index.dtype)
+        assert sorted(part["k"].to_pylist()) == [102, 104]
+    else:
+        assert "k" not in part.column_names
+
+
+@pytest.mark.parametrize("index", [None, False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_parquet_partitioned_signed_keys(tmp_path, index, reverse):
+    batches = [
+        pd.DataFrame(
+            {"k": np.array(keys, dtype="int32"), "p": [0, 1, 1], "x": values}
+        )
+        for keys, values in [
+            ([100, 102, 104], [1, 2, 3]),
+            ([201, 202, 204], [4, 5, 6]),
+        ]
+    ]
+    if reverse:
+        batches.reverse()
+    for batch in batches:
+        table = cudf.from_pandas(batch).set_index("k")
+        table.to_parquet(str(tmp_path), partition_cols=["p"], index=index)
+    first, second = (tmp_path / "p=1").glob("*.parquet")
+    assert pq.read_schema(first) == pq.read_schema(second)
+    result = cudf.read_parquet(str(tmp_path))[["x"]].sort_values("x")
+    expected = pd.concat(batches).sort_values("x")
+    if index is False:
+        result = result.reset_index(drop=True)
+        expected = expected.reset_index(drop=True)
+    else:
+        expected = expected.set_index("k")
+    assert_eq(expected[["x"]], result)
+
+
 @pytest.mark.parametrize("filename", ["myfile.parquet", None])
 @pytest.mark.parametrize("cols", [["b"], ["c", "b"]])
 def test_parquet_partitioned(tmpdir_factory, cols, filename):

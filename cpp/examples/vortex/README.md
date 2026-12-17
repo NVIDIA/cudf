@@ -75,6 +75,12 @@ cd cpp/examples/vortex/build
 
 ## Scan and write options
 
+```bash
+./cpp/examples/vortex/run.sh --ndsh --compare --preview
+```
+
+- `--preview` lets the writer use experimental encodings. The script caches
+  preview files separately for each Vortex revision.
 - `--workers N` sets the number of Vortex background workers. Use `auto` for
   all but one hardware thread. Writes default to `auto`, reads to `0`.
 

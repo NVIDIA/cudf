@@ -12,10 +12,10 @@ readonly lineitem_parquet="build/lineitem-sf$scale_factor.parquet"
 # Show how to scan NDS-H data or work with local files.
 usage() {
   cat <<EOF
-Usage: $0 --ndsh [--compare]
+Usage: $0 --ndsh [--compare] [--preview]
        $0 --scan INPUT.vortex [INPUT.vortex ...] [--columns COLUMN ...]
-       $0 --convert INPUT.parquet NEW_OUTPUT.vortex
-       $0 --roundtrip INPUT.{parquet,vortex}
+       $0 --convert INPUT.parquet NEW_OUTPUT.vortex [--preview]
+       $0 --roundtrip INPUT.{parquet,vortex} [--preview]
        $0 --compare INPUT.parquet INPUT.vortex [--columns COLUMN ...]
 
   --ndsh       Scan all 16 SF$scale_factor lineitem columns together, then one at a time.
@@ -26,13 +26,14 @@ Usage: $0 --ndsh [--compare]
   --compare    Check that both files return the same data and compare read times.
 
 Options (before --columns):
+  --preview    Allow preview encodings when writing. --ndsh caches a separate file.
   --workers N  Set the number of background workers. Use auto for all but one
                hardware thread. Defaults: auto for writes, 0 for reads.
   --ref REF    Use a Vortex tag, branch or full commit SHA instead of the latest release.
 
 Examples from the cuDF root:
   ./cpp/examples/vortex/run.sh --ndsh --compare
-  ./cpp/examples/vortex/run.sh --ndsh --ref develop
+  ./cpp/examples/vortex/run.sh --ndsh --preview --ref develop
   ./cpp/examples/vortex/run.sh --convert orders.parquet orders.vortex
   ./cpp/examples/vortex/run.sh --roundtrip orders.parquet
   ./cpp/examples/vortex/run.sh --roundtrip orders.vortex
@@ -155,12 +156,13 @@ prepare_lineitem() (
 
 # Scan the full table first, then each column in schema order.
 run_ndsh() {
-  local ref=$1 revision column compare=false
+  local ref=$1 revision column compare=false preview=false
   local -a read_options=() write_options=() scan=(--scan)
   shift
   while (( $# )); do
     case $1 in
       --compare) compare=true; scan=(--compare "$lineitem_parquet") ;;
+      --preview) preview=true; write_options+=(--preview) ;;
       --workers)
         if [[ ! ${2:-} =~ ^(auto|[0-9]+)$ ]]; then
           echo '--workers requires a nonnegative integer or auto' >&2
@@ -179,7 +181,9 @@ run_ndsh() {
   revision=$(resolve_revision "$ref")
   build_example "$revision"
 
+  # Preview encodings can change between Vortex revisions.
   local file="build/lineitem-sf$scale_factor.vortex"
+  if [[ $preview == true ]]; then file="${file%.vortex}-preview-${revision:0:12}.vortex"; fi
   prepare_lineitem "$file" "$compare" "${write_options[@]}"
   scan+=("$file" "${read_options[@]}")
 

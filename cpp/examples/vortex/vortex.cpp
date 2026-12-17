@@ -45,13 +45,23 @@ using clock_type   = std::chrono::steady_clock;
 using milliseconds = std::chrono::duration<double, std::milli>;
 
 // Configure the shared Vortex runtime before creating the first session.
-auto setup_gpu(unsigned workers)
+auto setup_gpu(unsigned workers, bool preview)
 {
   vx_runtime_set_worker_threads(workers);
 
   // Grow cuDF's pool on demand to leave room for Vortex's decode buffers.
   cudf::set_current_device_resource(rmm::mr::cuda_async_memory_resource{std::size_t{0}});
-  return vortex_example::make_session();
+  auto session = vortex_example::make_session();
+  if (preview) {
+#ifdef VX_EDITION_DEFAULT_PREVIEW
+    vx_error* error = nullptr;
+    vx_session_enable_edition(session.get(), vx_view_from_cstr(VX_EDITION_DEFAULT_PREVIEW), &error);
+    vortex_example::check_vortex(error);
+#else
+    throw std::invalid_argument("This Vortex version does not support --preview");
+#endif
+  }
+  return session;
 }
 
 // Format row and column counts for the timing reports.
@@ -319,6 +329,7 @@ int main(int argc, char** argv)
     std::string_view const action = argc > 1 ? argv[1] : "";
     bool const writing            = action == "--convert" || action == "--roundtrip";
     std::string_view workers      = writing ? "auto" : "0";
+    bool preview                  = false;
     std::vector<char const*> files;
     std::span<char const* const> columns;
     for (int i = 2; i < argc; ++i) {
@@ -330,6 +341,8 @@ int main(int argc, char** argv)
       } else if (arg == "--workers") {
         if (++i == argc) { throw std::invalid_argument("--workers needs a count or auto"); }
         workers = argv[i];
+      } else if (arg == "--preview") {
+        preview = true;
       } else if (arg.starts_with("--")) {
         throw std::invalid_argument(std::format("Unknown option: {}", arg));
       } else {
@@ -340,9 +353,10 @@ int main(int argc, char** argv)
     if (writing && !columns.empty()) {
       throw std::invalid_argument("--columns is for --scan or --compare");
     }
+    if (!writing && preview) { throw std::invalid_argument("--preview is a writer option"); }
 
     // Start the runtime only after validating the command.
-    auto make_session = [&] { return setup_gpu(worker_count(workers)); };
+    auto make_session = [&] { return setup_gpu(worker_count(workers), preview); };
     if (action == "--convert" && files.size() == 2) {
       convert_parquet(make_session().get(), files[0], files[1]);
     } else if (action == "--roundtrip" && files.size() == 1) {
@@ -356,8 +370,8 @@ int main(int argc, char** argv)
         time_scan(session.get(), file, columns, std::nullopt);
       }
     } else {
-      std::cerr << "Usage: vortex --convert INPUT.parquet NEW_OUTPUT.vortex\n"
-                   "       vortex --roundtrip INPUT.{parquet,vortex}\n"
+      std::cerr << "Usage: vortex --convert INPUT.parquet NEW_OUTPUT.vortex [--preview]\n"
+                   "       vortex --roundtrip INPUT.{parquet,vortex} [--preview]\n"
                    "       vortex --scan INPUT.vortex [INPUT.vortex ...] [--columns COLUMN ...]\n"
                    "       vortex --compare INPUT.parquet INPUT.vortex [--columns COLUMN ...]\n"
                    "Add --workers N|auto before --columns to set Vortex background workers.\n";

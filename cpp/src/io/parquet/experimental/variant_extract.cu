@@ -1149,11 +1149,6 @@ CUDF_KERNEL __launch_bounds__(block_size) void locate_variant_field_trie_kernel(
       auto& result = located(depth);
       if (parent.empty()) {
         result = {0, invalid_slot_size, parent_status};
-      } else if (parent_status == op_status::VARIANT_NULL) {
-        // A VARIANT null before the end of a path is missing_path, as in resolve_path; walking on
-        // into it could report a status, such as malformed metadata, that the path alone never
-        // reaches
-        result = {0, invalid_slot_size, op_status::MISSING_PATH};
       } else {
         auto const [field, status] =
           resolve_path(meta,

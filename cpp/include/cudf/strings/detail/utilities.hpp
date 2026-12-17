@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cudf/column/column.hpp>
+#include <cudf/detail/bytes_column.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/export.hpp>
@@ -36,15 +37,19 @@ std::unique_ptr<column> create_offsets_child_column(int64_t chars_bytes,
                                                     cudf::memory_resources mr);
 
 /**
- * @brief Creates a string_view buffer from a strings column.
+ * @brief Creates a string_view buffer from a strings or binary column.
  *
- * @param strings Strings column instance.
+ * Null rows are `string_view{nullptr, 0}`.
+ *
+ * @param strings Strings or binary column instance.
  * @param stream CUDA stream used for device memory operations and kernel launches.
  * @param mr Device memory resource used to allocate the returned buffer's device memory.
  * @return Device buffer of string_views
  */
 cuda::device_buffer<string_view> create_string_vector_from_column(
-  cudf::strings_column_view const strings, cuda::stream_ref stream, cudf::memory_resources mr);
+  cudf::detail::bytes_column_view const strings,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr);
 
 /**
  * @brief Return the threshold size for a strings column to use int64 offsets

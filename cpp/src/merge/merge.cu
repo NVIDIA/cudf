@@ -434,6 +434,21 @@ std::unique_ptr<column> column_merger::operator()<cudf::string_view>(
     strings_column_view(lcol), strings_column_view(rcol), row_order_, stream, mr);
 }
 
+// specialization for binary
+template <>
+std::unique_ptr<column> column_merger::operator()<cudf::binary_view>(
+  column_view const& lcol,
+  column_view const& rcol,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr) const
+{
+  return strings::detail::merge(cudf::detail::bytes_column_view(lcol),
+                                cudf::detail::bytes_column_view(rcol),
+                                row_order_,
+                                stream,
+                                mr);
+}
+
 // specialization for dictionary
 template <>
 std::unique_ptr<column> column_merger::operator()<cudf::dictionary32>(

@@ -39,13 +39,30 @@ struct dispatch_void_if_nested {
 };
 
 /**
+ * @brief Returns the type id whose case `row_type_dispatcher` uses for elements of type `id`.
+ *
+ * `BINARY` and `STRING` elements are both byte sequences, and the row operators handle them the
+ * same way: they are equal when their bytes are equal, they are ordered by unsigned-byte
+ * lexicographic comparison, and they are hashed over their bytes. The `string_view` comparison and
+ * hash functions implement exactly this, so both type ids use the `STRING` case and `BINARY` adds
+ * no label to the switch.
+ *
+ * @param id The type id of the elements
+ * @return The type id to dispatch on
+ */
+CUDF_HOST_DEVICE constexpr type_id row_dispatch_id(type_id id)
+{
+  return id == type_id::BINARY ? type_id::STRING : id;
+}
+
+/**
  * @brief Type dispatcher used by the row operators (lexicographic, equality, hashing).
  *
  * Dispatches the same types as `cudf::type_dispatcher`, with its own switch statement. The row
  * operator kernels inline hundreds of these switches, and how each switch is lowered (compare tree
- * and jump tables) affects the register usage of those kernels. Keeping a separate switch lets the
- * row operators map type ids that they handle identically onto a single case before the switch,
- * instead of adding labels to it.
+ * and jump tables) affects the register usage of those kernels. Type ids that the row operators
+ * compare and hash identically share one case of this switch (see `row_dispatch_id`) instead of
+ * each adding a label to it.
  *
  * @tparam IdTypeMap Maps a `cudf::type_id` to its dispatched C++ type
  * @param dtype The `cudf::data_type` whose `id()` determines which template is invoked
@@ -63,7 +80,7 @@ __device__ __forceinline__ constexpr decltype(auto) row_type_dispatcher(cudf::da
 #define CUDF_ROW_DISPATCH_CASE(ID) \
   case type_id::ID:                \
     return f.template operator()<typename IdTypeMap<type_id::ID>::type>(std::forward<Ts>(args)...);
-  switch (dtype.id()) {
+  switch (row_dispatch_id(dtype.id())) {
     CUDF_ROW_DISPATCH_CASE(INT8)
     CUDF_ROW_DISPATCH_CASE(INT16)
     CUDF_ROW_DISPATCH_CASE(INT32)

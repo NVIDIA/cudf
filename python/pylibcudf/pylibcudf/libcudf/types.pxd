@@ -105,6 +105,7 @@ cdef extern from "cudf/types.hpp" namespace "cudf" nogil:
         DECIMAL64
         DECIMAL128
         STRUCT
+        BINARY
         NUM_TYPE_IDS
 
     cdef cppclass data_type:

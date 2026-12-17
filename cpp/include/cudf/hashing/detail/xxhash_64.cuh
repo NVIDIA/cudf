@@ -64,6 +64,8 @@ XXHash_64<double>::result_type __device__ inline XXHash_64<double>::operator()(
   return this->compute(normalize_nans(key));
 }
 
+// The row hasher also uses this specialization for BINARY elements
+// (see cudf::detail::row_dispatch_id), so it must hash only the bytes of the string.
 template <>
 XXHash_64<cudf::string_view>::result_type __device__ inline XXHash_64<cudf::string_view>::
 operator()(cudf::string_view const& key) const

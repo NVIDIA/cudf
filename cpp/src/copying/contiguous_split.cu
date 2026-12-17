@@ -10,6 +10,7 @@
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_view.hpp>
 #include <cudf/contiguous_split.hpp>
+#include <cudf/detail/bytes_column.hpp>
 #include <cudf/detail/contiguous_split.hpp>
 #include <cudf/detail/copy.hpp>
 #include <cudf/detail/iterator.cuh>
@@ -399,7 +400,10 @@ CUDF_KERNEL void copy_partitions(IndexToDstBuf index_to_buffer,
 /**
  * @brief Returns whether or not the specified type is a column that contains offsets.
  */
-bool is_offset_type(type_id id) { return (id == type_id::STRING or id == type_id::LIST); }
+bool is_offset_type(type_id id)
+{
+  return (id == type_id::STRING or id == type_id::BINARY or id == type_id::LIST);
+}
 
 /**
  * @brief Compute total device memory stack size needed to process nested
@@ -529,6 +533,7 @@ void append_source_column_paths(column_view const& col,
   add_buffer(col.type().id());
   switch (col.type().id()) {
     case type_id::STRING:
+    case type_id::BINARY:
       if (col.num_children() > 0) { add_buffer(col.child(0).type().id()); }
       break;
     case type_id::LIST:
@@ -668,7 +673,7 @@ std::pair<src_buf_info*, size_type> buf_info_functor::operator()<cudf::string_vi
 
   if (has_offsets_child) {
     CUDF_EXPECTS(col.num_children() == 1, "Encountered malformed string column");
-    strings_column_view scv(col);
+    cudf::detail::bytes_column_view scv(col);
 
     // info for the offsets buffer
     auto offset_col = current;
@@ -691,6 +696,20 @@ std::pair<src_buf_info*, size_type> buf_info_functor::operator()<cudf::string_vi
   }
 
   return {current, offset_stack_pos};
+}
+
+template <>
+std::pair<src_buf_info*, size_type> buf_info_functor::operator()<cudf::binary_view>(
+  column_view const& col,
+  src_buf_info* current,
+  int offset_stack_pos,
+  int parent_offset_index,
+  int offset_depth,
+  cuda::stream_ref stream)
+{
+  // Same layout as strings: a bytes buffer and an offsets child
+  return operator()<cudf::string_view>(
+    col, current, offset_stack_pos, parent_offset_index, offset_depth, stream);
 }
 
 template <>
@@ -905,7 +924,7 @@ std::tuple<std::size_t, int64_t, int64_t, size_type> build_output_column_metadat
     // if I am a string column, I need to use the number of rows from my child offset column. the
     // number of rows in my dst_buf_info struct will be equal to the number of chars, which is
     // incorrect. this is a quirk of how cudf stores strings.
-    if (src.type().id() == type_id::STRING) {
+    if (cudf::detail::is_bytes_type(src.type())) {
       // if I have no children (no offsets), then I must have a row count of 0
       if (src.num_children() == 0) { return 0; }
 
@@ -1146,7 +1165,7 @@ struct size_of_helper {
     return 0;
   }
 
-  template <cudf::concepts::string_view T>
+  template <cudf::concepts::bytes_view T>
   constexpr int __device__ operator()() const
   {
     return sizeof(cudf::device_storage_type_t<int8_t>);
@@ -3050,7 +3069,7 @@ std::unique_ptr<column> allocate_materialized_column(
 
   auto const data_offset = packed_metadata_access::data_offset(metadata);
   // Empty chars start where the offsets do, so they must not be filled from the offsets.
-  auto const has_chars = metadata.type().id() != type_id::STRING ||
+  auto const has_chars = not cudf::detail::is_bytes_type(metadata.type()) ||
                          (metadata.num_children() > 0 &&
                           data_offset != packed_metadata_access::data_offset(metadata.child(0)));
   cuda::device_buffer<std::byte> data{stream, mr.get_output_mr()};
@@ -3122,7 +3141,7 @@ void append_packed_buffers(packed_metadata_view::column_view const& column,
       pack_region_kind::validity,
       type_id::INT32,
       cudf::detail::div_rounding_up_safe(rows, std::size_t{32}) * sizeof(bitmask_type));
-  if (type.id() == type_id::STRING) {
+  if (cudf::detail::is_bytes_type(type)) {
     add(packed_metadata_access::data_offset(column),
         pack_region_kind::string_characters,
         type.id(),
@@ -3134,7 +3153,7 @@ void append_packed_buffers(packed_metadata_view::column_view const& column,
         is_fixed_width(type) ? std::optional{rows * size_of(type)} : std::nullopt);
   }
 
-  auto const has_offsets_child = type.id() == type_id::STRING || type.id() == type_id::LIST;
+  auto const has_offsets_child = cudf::detail::is_bytes_type(type) || type.id() == type_id::LIST;
   for (size_type i = 0; i < column.num_children(); ++i) {
     // Offsets belong to the column they describe.
     if (has_offsets_child && i == 0) {

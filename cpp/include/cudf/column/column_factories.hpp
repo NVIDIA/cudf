@@ -472,6 +472,30 @@ std::unique_ptr<column> make_strings_column(size_type num_strings,
                                             cuda::device_buffer<cudf::bitmask_type>&& null_mask);
 
 /**
+ * @brief Construct a BINARY type column from an offsets column, byte buffer, null mask, and null
+ * count.
+ *
+ * A BINARY column is stored like a STRING column, but its rows are sequences of bytes with no
+ * character encoding. The offsets column, byte buffer, and null mask are moved into the resulting
+ * column.
+ *
+ * @param num_rows The number of rows the column represents.
+ * @param offsets_column The column of offset values for this column. The number of elements is
+ *  one more than `num_rows` so the `offset[last] - offset[0]` is the total number of bytes.
+ * @param bytes_buffer The bytes of all the rows of this column. Individual rows are identified by
+ *  the offsets and the null mask.
+ * @param null_count The number of null rows.
+ * @param null_mask The bits specifying the null rows in device memory. Arrow format for nulls is
+ *  used for interpreting this bitmask.
+ * @return Constructed BINARY column
+ */
+std::unique_ptr<column> make_binary_column(size_type num_rows,
+                                           std::unique_ptr<column> offsets_column,
+                                           cuda::device_buffer<char>&& bytes_buffer,
+                                           size_type null_count,
+                                           cuda::device_buffer<cudf::bitmask_type>&& null_mask);
+
+/**
  * @brief Construct a LIST type column given offsets column, child column, null mask and null
  * count.
  *

@@ -802,15 +802,7 @@ def test_tz_localize(datetime_types_as_str, all_timezones):
     assert str(s.dtype.tz) == all_timezones
 
 
-def test_localize_ambiguous(
-    request, datetime_types_as_str, ambiguous_timezones
-):
-    request.applymarker(
-        pytest.mark.xfail(
-            condition=(ambiguous_timezones == "America/Metlakatla"),
-            reason="https://www.timeanddate.com/news/time/metlakatla-quits-dst.html",
-        )
-    )
+def test_localize_ambiguous(datetime_types_as_str, ambiguous_timezones):
     s = cudf.Series(
         [
             "2018-11-04 00:30:00",
@@ -831,15 +823,7 @@ def test_localize_ambiguous(
     assert_eq(expect, got)
 
 
-def test_localize_nonexistent(
-    request, datetime_types_as_str, nonexistent_timezones
-):
-    request.applymarker(
-        pytest.mark.xfail(
-            condition=nonexistent_timezones == "America/Grand_Turk",
-            reason="https://www.worldtimezone.com/dst_news/dst_news_turkscaicos03.html",
-        )
-    )
+def test_localize_nonexistent(datetime_types_as_str, nonexistent_timezones):
     s = cudf.Series(
         [
             "2018-03-11 01:30:00",

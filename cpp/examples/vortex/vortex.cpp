@@ -266,7 +266,10 @@ struct staged_file {
   {
     std::error_code ec;
     fs::remove(path, ec);
-    fs::remove(path.parent_path(), ec);
+    if (!ec) { fs::remove(path.parent_path(), ec); }
+    if (ec) {
+      std::cerr << "Could not clean up " << path.parent_path() << ": " << ec.message() << '\n';
+    }
   }
 
   fs::path path;

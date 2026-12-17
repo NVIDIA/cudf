@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from bisect import bisect_left, bisect_right
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -77,3 +79,34 @@ def test_index_rangeindex_searchsorted():
     for i in range(len(ridx)):
         assert i == ridx.searchsorted(ridx[i], side="left")
         assert i + 1 == ridx.searchsorted(ridx[i], side="right")
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("ascending", [True, False])
+@pytest.mark.parametrize("extra", [[], [-1], [-(2**64), 2**64]])
+def test_searchsorted_wide_python_integers(side, ascending, extra):
+    start = 2**53
+    index = cudf.RangeIndex(start, start + 3)
+    if not ascending:
+        index = index[::-1]
+    labels = [start, start + 1, 2**63, *extra]
+    # Avoid NumPy's promotion of mixed signed and unsigned keys to float64.
+    search = bisect_left if (side == "left") == ascending else bisect_right
+    expected = np.array(
+        [search(range(start, start + 3), key) for key in labels]
+    )
+    if not ascending:
+        expected = len(index) - expected
+    assert_eq(
+        expected,
+        index.searchsorted(iter(labels), side=side, ascending=ascending),
+    )
+    assert_eq(
+        np.append(expected, 0),
+        index.searchsorted(
+            [*labels, None],
+            side=side,
+            ascending=ascending,
+            na_position="first",
+        ),
+    )

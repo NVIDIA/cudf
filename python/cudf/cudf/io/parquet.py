@@ -1923,8 +1923,10 @@ class ParquetWriter:
         If ``True``, include a dataframe's index(es) in the file output.
         If ``False``, they will not be written to the file. With ``None``,
         the first table determines whether to include the index for all
-        tables. Named indexes, MultiIndexes and signed NumPy integer keys
-        are included. An unnamed explicit RangeIndex is omitted.
+        tables. This includes named indexes, MultiIndexes and signed
+        NumPy integer keys, even when the keys have no name. An unnamed
+        explicit RangeIndex is omitted. Set ``index=False`` to exclude
+        index labels regardless of the first table's index type.
         Later signed integer labels must fit the first table's storage
         dtype. Explicit ranges use int64 when they establish the schema.
     compression : {'snappy', 'ZSTD', 'LZ4', 'GZIP', None}, default 'snappy'
@@ -2178,13 +2180,18 @@ class ParquetDatasetWriter:
     partition_cols : list
         Column names by which to partition the dataset
         Columns are partitioned in the order they are given
-    index : bool, default None
-        If ``True``, include the dataframe's index(es) in the file output.
-        If ``False``, they will not be written to the file. If ``None``,
-        index(es) other than RangeIndex will be saved as columns.
+    index : bool or None, default None
+        If ``True``, include the dataframe's index in the output, even
+        if unnamed. If ``False`` or ``None``, omit the index.
         With ``index=True``, the first nonempty table sets the signed integer
-        index width for all partitions and files. An explicit RangeIndex
-        establishes an int64 width. Later labels must fit this width.
+        index width for all files written by this instance. An explicit
+        RangeIndex establishes an int64 width. Later labels must fit this
+        width.
+
+        This writer does not inspect existing files. When adding files to
+        a dataset, match its index columns and their physical types. Older
+        files may omit an unnamed index even with ``index=True``. Write to
+        a new location when changing the schema.
     compression : {'snappy', 'ZSTD', 'LZ4', 'GZIP', None}, default 'snappy'
         Name of the compression to use. Use ``None`` for no compression.
     statistics : {'ROWGROUP', 'PAGE', 'COLUMN', 'NONE'}, default 'ROWGROUP'

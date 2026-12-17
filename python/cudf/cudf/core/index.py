@@ -301,8 +301,13 @@ def _normalize_range_index_target(target):
     if isinstance(target, Iterator):
         target = list(target)
     if isinstance(target, (list, tuple)) and infer_dtype(target) == "integer":
-        return pa.array(target, from_pandas=True)
-    return target
+        try:
+            target = pa.array(target, type=pa.int64(), from_pandas=True)
+        except OverflowError:
+            # Keep the Python integers exact. A common floating-point
+            # dtype for signed and unsigned labels would lose precision.
+            return target, True
+    return target, False
 
 
 def validate_range_arg(arg, arg_name: Literal["start", "stop", "step"]) -> int:
@@ -3059,7 +3064,23 @@ class RangeIndex(Index):
     @_performance_tracking
     @_accept_legacy_range_indexer_args
     def get_indexer(self, target, method=None, limit=None, tolerance=None):
-        target = _normalize_range_index_target(target)
+        target, wide = _normalize_range_index_target(target)
+        if wide:
+            try:
+                target = pa.array(target, type=pa.uint64(), from_pandas=True)
+            except OverflowError:
+                if method is not None:
+                    raise
+                # No single Arrow integer type fits these host labels.
+                return cupy.asarray(
+                    [
+                        self._range.index(int(key))
+                        if is_integer(key) and int(key) in self._range
+                        else -1
+                        for key in target
+                    ],
+                    dtype=np.int64,
+                )
         target_col = as_column(target)
         if method is not None or not is_dtype_obj_numeric(
             target_col.dtype, include_decimal=False
@@ -3488,10 +3509,15 @@ class RangeIndex(Index):
 
         ri = self._range if self.step > 0 else self._range[::-1]
         left = (side == "left") == ascending
-        if is_integer(value):
-            offset = (int(value) - ri.start - int(left)) // ri.step + 1
+
+        def integer_position(key):
+            offset = (int(key) - ri.start - int(left)) // ri.step + 1
             offset = max(min(len(ri), offset), 0)
-        elif is_float(value):
+            return offset if ascending else len(ri) - offset
+
+        if is_integer(value):
+            return integer_position(value)
+        if is_float(value):
             if np.isnan(value):
                 # Match a null search key in either sort order.
                 return 0 if na_position == "first" else len(ri)
@@ -3499,14 +3525,25 @@ class RangeIndex(Index):
             search = bisect_left if left else bisect_right
             cast = np.promote_types(np.int64, type(value)).type
             offset = search(ri, value, key=cast)
-        else:
-            return super().searchsorted(
-                _normalize_range_index_target(value),
-                side=side,
-                ascending=ascending,
-                na_position=na_position,
+            return offset if ascending else len(ri) - offset
+        value, wide = _normalize_range_index_target(value)
+        if wide:
+            # Comparing a uint64 array with the signed range via a common
+            # dtype would round distinct integers above 2**53.
+            null_position = 0 if na_position == "first" else len(ri)
+            return cupy.asarray(
+                [
+                    integer_position(key) if is_integer(key) else null_position
+                    for key in value
+                ],
+                dtype=np.int64,
             )
-        return offset if ascending else len(ri) - offset
+        return super().searchsorted(
+            value,
+            side=side,
+            ascending=ascending,
+            na_position=na_position,
+        )
 
     @_performance_tracking
     def _factorize(
@@ -3620,7 +3657,14 @@ class RangeIndex(Index):
 
     @_warn_no_dask_cudf
     def __dask_tokenize__(self):
-        return (type(self), self.start, self.stop, self.step)
+        return (
+            type(self),
+            self.start,
+            self.stop,
+            self.step,
+            self.dtype.str,
+            self._is_inferred,
+        )
 
 
 _PERIODS_PER_DAY = {

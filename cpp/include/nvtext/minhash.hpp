@@ -146,7 +146,8 @@ std::unique_ptr<cudf::column> minhash64(
  * must not exceed the maximum `size_type` value; larger ngrams result in
  * undefined behavior.
  *
- * @throw std::invalid_argument if the input child column is not a strings column
+ * @throw std::invalid_argument if the input is not empty and its child column is not a strings
+ * column
  * @throw std::invalid_argument if the ngrams < 2
  * @throw std::invalid_argument if parameter_a is empty
  * @throw std::invalid_argument if `parameter_b.size() != parameter_a.size()`
@@ -201,7 +202,8 @@ std::unique_ptr<cudf::column> minhash_ngrams(
  * must not exceed the maximum `size_type` value; larger ngrams result in
  * undefined behavior.
  *
- * @throw std::invalid_argument if the input child column is not a strings column
+ * @throw std::invalid_argument if the input is not empty and its child column is not a strings
+ * column
  * @throw std::invalid_argument if the ngrams < 2
  * @throw std::invalid_argument if parameter_a is empty
  * @throw std::invalid_argument if `parameter_b.size() != parameter_a.size()`

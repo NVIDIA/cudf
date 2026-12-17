@@ -3675,6 +3675,24 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         if append:
             keys = [self.index, *keys]
+        elif len(keys) == 1 and isinstance(
+            keys[0], (RangeIndex, pd.RangeIndex)
+        ):
+            # A range is already unique and needs no materialized key column.
+            index = RangeIndex(keys[0])
+            # Materialization uses a signed start and step. The exclusive
+            # stop may be outside int64 even when all the labels fit.
+            limits = np.iinfo(np.int64)
+            if len(index) and not all(
+                limits.min <= value <= limits.max
+                for value in (index.start, index.step, index[-1])
+            ):
+                raise OverflowError(
+                    "RangeIndex cannot be represented as int64"
+                )
+            df = self if inplace else self.copy(deep=False)
+            df.index = index
+            return df if not inplace else None
 
         # Preliminary type check
         labels_not_found = []
@@ -3744,9 +3762,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if verify_integrity and not idx.is_unique:
             raise ValueError(f"Values in Index are not unique: {idx}")
 
-        if to_drop:
-            for name in to_drop:
-                df._drop_column(name)
+        for name in dict.fromkeys(to_drop):
+            df._drop_column(name)
 
         df.index = idx
         return df if not inplace else None

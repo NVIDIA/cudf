@@ -283,7 +283,7 @@ inflate_result decompress_zlib(host_span<uint8_t const> src,
   CUDF_EXPECTS(zerr == 0, "Error in DEFLATE stream: inflateInit2 failed");
 
   zerr               = inflate(&strm, Z_FINISH);
-  auto const is_full = zerr == Z_BUF_ERROR and strm.avail_out == 0;
+  auto const is_full = zerr == Z_BUF_ERROR and strm.total_out == dst.size();
   inflateEnd(&strm);
   CUDF_EXPECTS(zerr == Z_STREAM_END or (stop_when_full and is_full),
                "Error in DEFLATE stream: Z_STREAM_END not encountered");

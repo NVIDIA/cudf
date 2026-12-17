@@ -642,6 +642,41 @@ def test_concat_two_empty_series(ignore_index, axis_0):
     assert_eq(got, expect, check_index_type=True)
 
 
+@pytest.fixture
+def expanded_boolean_series():
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"x": [1.0, 2.0]})
+        frame.loc[0, "flag"] = True
+    return frame["flag"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_concat_empty_expanded_boolean_with_integers(
+    expanded_boolean_series, reverse, ignore_index
+):
+    values = cudf.Series([2, 2**53 + 1], name="flag")
+    inputs = [expanded_boolean_series.iloc[:0], values]
+    if reverse:
+        inputs.reverse()
+    result = cudf.concat(inputs, ignore_index=ignore_index)
+    assert_eq(result, values)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_concat_empty_flat_index_with_expanded_boolean(
+    expanded_boolean_series, reverse
+):
+    values = expanded_boolean_series
+    values.index = cudf.MultiIndex.from_tuples(
+        [(10, 20), (10, 40)], names=["a", "b"]
+    )
+    inputs = [cudf.Series([], dtype=bool, name="flag"), values]
+    if reverse:
+        inputs.reverse()
+    result = cudf.concat(inputs)
+    assert_eq(result, values, check_index_type=True)
+
+
 @pytest.mark.parametrize(
     "key2", [[0, 1], [1, 0]], ids=["matching", "different"]
 )

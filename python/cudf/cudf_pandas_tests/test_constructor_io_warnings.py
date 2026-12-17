@@ -9,7 +9,7 @@ import pytest
 
 from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED
-from cudf.pandas.fast_slow_proxy import TypeFallbackError
+from cudf.pandas.fast_slow_proxy import FallbackError, TypeFallbackError
 from cudf.pandas.module_accelerator import disable_module_accelerator
 from cudf.testing import assert_eq
 
@@ -93,26 +93,20 @@ def test_datetime_csv_column_and_index_format(as_index, zone, monkeypatch):
 
 @pytest.mark.parametrize("buffer_type", [io.StringIO, io.BytesIO])
 def test_datetime_csv_stream_written_once(buffer_type, monkeypatch):
-    from cudf.core.column.datetime import DatetimeColumn
-
     monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
     with disable_module_accelerator():
         source = pd.DataFrame({"when": pd.date_range("2024-01-01", periods=2)})
         expected = buffer_type()
         source.to_csv(expected, index=False, chunksize=1)
 
-    # A fallback after the first chunk would append an extra CSV header.
-    render = DatetimeColumn.as_string_column
-    calls = 0
-
-    def fail_second_chunk(self, *args, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise MemoryError("second chunk")
-        return render(self, *args, **kwargs)
-
-    monkeypatch.setattr(DatetimeColumn, "as_string_column", fail_second_chunk)
+    # The proxy routes consumable IOBase streams to pandas before writing.
+    # A late fallback would leave a prefix followed by a second header.
+    frame = xpd.DataFrame(source)
     actual = buffer_type()
-    xpd.DataFrame(source).to_csv(actual, index=False, chunksize=1)
+    with monkeypatch.context() as strict:
+        strict.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        with pytest.raises(FallbackError, match="to_csv"):
+            frame.to_csv(actual, index=False, chunksize=1)
+    assert not actual.getvalue()
+    frame.to_csv(actual, index=False, chunksize=1)
     assert actual.getvalue() == expected.getvalue()

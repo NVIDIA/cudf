@@ -34,14 +34,10 @@ TPCDS_SUFFIX = ".parquet"
 CONDITIONAL_JOIN_NOT_SUPPORTED = (
     "ConditionalJoin not supported for multiple partitions."
 )
-SORT_NOT_SUPPORTED = "sort currently only supports column names as `by` keys."
 
 EXPECTED_WARNINGS: dict[int, str] = {
     14: CONDITIONAL_JOIN_NOT_SUPPORTED,
     23: CONDITIONAL_JOIN_NOT_SUPPORTED,
-    36: SORT_NOT_SUPPORTED,
-    70: SORT_NOT_SUPPORTED,
-    86: SORT_NOT_SUPPORTED,
 }
 
 # Whether these warn depends on how many partitions the inputs have, which

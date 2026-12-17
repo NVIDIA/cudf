@@ -60,6 +60,8 @@ cdef extern from "cudf/aggregation.hpp" namespace "cudf" nogil:
         HISTOGRAM
         MERGE_HISTOGRAM
         BITWISE_AGG
+        COMOMENT
+        MERGE_COMOMENT
 
     cdef cppclass aggregation:
         Kind kind
@@ -165,6 +167,10 @@ cdef extern from "cudf/aggregation.hpp" namespace "cudf" nogil:
     cdef unique_ptr[T] make_ewma_aggregation[T](
         double com, ewm_history adjust
     ) except +libcudf_exception_handler
+
+    cdef unique_ptr[T] make_comoment_aggregation[T]() except +libcudf_exception_handler
+
+    cdef unique_ptr[T] make_merge_comoment_aggregation[T]() except +libcudf_exception_handler
 
     cdef unique_ptr[T] make_correlation_aggregation[T](
         correlation_type type, size_type min_periods) except +libcudf_exception_handler

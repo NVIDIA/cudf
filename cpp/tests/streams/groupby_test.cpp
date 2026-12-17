@@ -122,4 +122,22 @@ TEST_F(GroupbyTest, ReplaceNullsTest)
     gb_obj.replace_nulls(cudf::table_view({val}), policies, cudf::test::get_default_stream());
 }
 
+TEST_F(GroupbyTest, Comoment)
+{
+  cudf::test::fixed_width_column_wrapper<int32_t> keys{1, 1, 2};
+  cudf::test::fixed_width_column_wrapper<double> x{1, 2, 3}, y{2, 4, 6};
+  cudf::test::structs_column_wrapper pairs{{x, y}};
+  auto const run = [](cudf::table_view keys, cudf::column_view values, auto agg) {
+    std::vector<cudf::groupby::aggregation_request> requests(1);
+    requests[0].values = values;
+    requests[0].aggregations.push_back(std::move(agg));
+    return cudf::groupby::groupby{keys}.aggregate(requests, cudf::test::get_default_stream());
+  };
+  auto const [groups, results] = run(
+    cudf::table_view{{keys}}, pairs, cudf::make_comoment_aggregation<cudf::groupby_aggregation>());
+  run(groups->view(),
+      results[0].results[0]->view(),
+      cudf::make_merge_comoment_aggregation<cudf::groupby_aggregation>());
+}
+
 CUDF_TEST_PROGRAM_MAIN()

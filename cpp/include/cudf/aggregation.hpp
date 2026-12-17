@@ -118,6 +118,8 @@ class aggregation {
     MERGE_HISTOGRAM,  ///< merge partial values of HISTOGRAM aggregation
     BITWISE_AGG,      ///< bitwise aggregation on numeric columns
     TOP_K,            ///< top k elements in a group
+    COMOMENT,         ///< compute mergeable second moments of paired values
+    MERGE_COMOMENT,   ///< merge partial COMOMENT results
     INVALID           ///< invalid aggregation, used as a placeholder when default-constructed
   };
 
@@ -694,6 +696,36 @@ std::unique_ptr<Base> make_covariance_aggregation(size_type min_periods = 1, siz
 template <typename Base = aggregation>
 std::unique_ptr<Base> make_correlation_aggregation(correlation_type type,
                                                    size_type min_periods = 1);
+
+/**
+ * @brief Create a groupby aggregation that computes mergeable second moments of paired values.
+ *
+ * The input is a struct of two numeric columns `(x, y)`, which may be dictionary encoded.
+ * A pair contributes only if the struct and both children are valid.
+ *
+ * Each group produces a non-null struct `(count, mean_x, mean_y, m2_x, m2_y, c_xy)` with an
+ * INT64 count and five FLOAT64 values. The last three fields are the sums of squared deviations
+ * from each mean and the sum of products of deviations, respectively. All fields are zero
+ * for a group with no valid pairs.
+ *
+ * @tparam Base Aggregation base class
+ * @return A COMOMENT aggregation
+ */
+template <typename Base = aggregation>
+std::unique_ptr<Base> make_comoment_aggregation();
+
+/**
+ * @brief Create a groupby aggregation that merges partial co-moments from disjoint partitions.
+ *
+ * The input and output use the struct layout of `make_comoment_aggregation()`. A null struct,
+ * a struct with a null child, or a zero count contributes nothing. Counts must be nonnegative
+ * and their sum per group must fit in INT64. Results can be merged again.
+ *
+ * @tparam Base Aggregation base class
+ * @return A MERGE_COMOMENT aggregation
+ */
+template <typename Base = aggregation>
+std::unique_ptr<Base> make_merge_comoment_aggregation();
 
 /**
  * @brief Factory to create a TDIGEST aggregation

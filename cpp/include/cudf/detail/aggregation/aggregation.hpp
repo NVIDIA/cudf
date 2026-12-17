@@ -848,6 +848,13 @@ class correlation_aggregation final
   }
 };
 
+/// Groupby co-moments from pairs or partial states.
+class comoment_aggregation final
+  : public clonable<comoment_aggregation>::derived_from<groupby_aggregation> {
+ public:
+  explicit comoment_aggregation(aggregation::Kind kind) : aggregation{kind} {}
+};
+
 /**
  * @brief Derived aggregation class for specifying TDIGEST aggregation
  */
@@ -1194,6 +1201,12 @@ struct target_type_impl<SourceType, aggregation::CORRELATION> {
   using type = double;
 };
 
+template <cudf::concepts::struct_view Source, aggregation::Kind k>
+  requires(k == aggregation::COMOMENT || k == aggregation::MERGE_COMOMENT)
+struct target_type_impl<Source, k> {
+  using type = struct_view;
+};
+
 // Always use numeric types for TDIGEST
 template <typename Source>
   requires(cudf::concepts::arithmetic<Source> or cudf::concepts::fixed_point<Source>)
@@ -1320,6 +1333,10 @@ CUDF_HOST_DEVICE inline decltype(auto) aggregation_dispatcher(aggregation::Kind 
       return f.template operator()<aggregation::COVARIANCE>(std::forward<Ts>(args)...);
     case aggregation::CORRELATION:
       return f.template operator()<aggregation::CORRELATION>(std::forward<Ts>(args)...);
+    case aggregation::COMOMENT:
+      return f.template operator()<aggregation::COMOMENT>(std::forward<Ts>(args)...);
+    case aggregation::MERGE_COMOMENT:
+      return f.template operator()<aggregation::MERGE_COMOMENT>(std::forward<Ts>(args)...);
     case aggregation::TDIGEST:
       return f.template operator()<aggregation::TDIGEST>(std::forward<Ts>(args)...);
     case aggregation::MERGE_TDIGEST:

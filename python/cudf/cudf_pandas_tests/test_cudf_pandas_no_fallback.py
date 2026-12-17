@@ -192,6 +192,19 @@ def test_no_fallback_in_named_agg(dataframe):
     )
 
 
+def test_index_only_string_partition_column(tmp_path):
+    import pyarrow.parquet as pq
+
+    frame = pd.DataFrame(
+        index=pd.MultiIndex.from_arrays(
+            [[7, 7], [3, 4]], names=["part", "row"]
+        )
+    )
+    frame.to_parquet(tmp_path, engine="pyarrow", partition_cols="part")
+    (fragment,) = (tmp_path / "part=7").iterdir()
+    assert pq.ParquetFile(fragment).read().to_pydict() == {"row": [3, 4]}
+
+
 def test_partition_validation_prevents_fallback(tmp_path, monkeypatch):
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -206,7 +219,7 @@ def test_partition_validation_prevents_fallback(tmp_path, monkeypatch):
         frame.to_parquet(
             tmp_path,
             engine="pyarrow",
-            partition_cols=["row"],
+            partition_cols="row",
             basename_template="part-{i}.parquet",
             existing_data_behavior="delete_matching",
         )

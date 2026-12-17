@@ -1630,11 +1630,17 @@ def _pyarrow_destination(path, filesystem, storage_options):
 
     if filesystem is not None and storage_options:
         raise ValueError("Cannot combine filesystem and storage_options")
+    if storage_options and (
+        not isinstance(path, str)
+        or not re.match(
+            r"[a-zA-Z][a-zA-Z0-9+.-]*(?:::[a-zA-Z0-9+.-]+)*://", path
+        )
+        or path.startswith(("http://", "https://"))
+    ):
+        raise _UnsafeWriteError(
+            "storage_options passed with buffer, or non-supported URL"
+        )
     if not isinstance(path, str):
-        if storage_options:
-            raise _UnsafeWriteError(
-                "storage_options passed with buffer, or non-supported URL"
-            )
         return filesystem, path
     if (
         path.startswith(("s3://", "s3a://"))
@@ -1832,7 +1838,9 @@ def _index_only_parquet_table(df, index, partition_fields, flavor):
     if index is False or (index is None and isinstance(df.index, RangeIndex)):
         table = pa.Table.from_pandas(empty, preserve_index=index)
         return table.replace_schema_metadata(table.schema.metadata | attrs)
-    labels = df.index.names
+    labels = [
+        n.decode() if isinstance(n, bytes) else n for n in df.index.names
+    ]
     names = [str(n) if n is not None else None for n in labels]
     empty.index.names = names
     reserved = set(names)
@@ -1891,7 +1899,14 @@ def _index_only_parquet_table(df, index, partition_fields, flavor):
 
 
 def _parquet_index_table(
-    df, index, partition_cols, directory, filesystem, options
+    df,
+    index,
+    partition_cols,
+    directory,
+    filesystem,
+    options,
+    *,
+    transactional_dataset,
 ):
     import pyarrow.dataset as ds
 
@@ -1937,6 +1952,10 @@ def _parquet_index_table(
         surviving = _existing_parquet_index_fields(
             directory, filesystem, df, partitioning, options, metadata
         )
+    if transactional_dataset and surviving is None and schema is None:
+        # Pending fragments are invisible to discovery. Retain the same
+        # Arrow field name for a RangeIndex seed and a materialized batch.
+        return table
     # pandas and cuDF can use different physical names for the same index.
     row_index = df.index
     target = names
@@ -2049,12 +2068,21 @@ def _parquet_index_table(
 _PARQUET_STAGE_PREFIX = ".cudf-parquet-"
 
 
+def _parquet_arrow_filesystem(filesystem):
+    from pyarrow import fs
+
+    if isinstance(filesystem, fs.FileSystem):
+        return filesystem
+    # Arrow would replace fsspec's LocalFileSystem with its own and
+    # publish files ahead of the caller's transaction commit.
+    return fs.PyFileSystem(fs.FSSpecHandler(filesystem))
+
+
 def _write_empty_parquet_fragment(table, path, filesystem, *args, **kwargs):
     import pyarrow.parquet as pq
     from pyarrow import fs
 
-    if not isinstance(filesystem, fs.FileSystem):
-        filesystem = fs.PyFileSystem(fs.FSSpecHandler(filesystem))
+    filesystem = _parquet_arrow_filesystem(filesystem)
     # Dataset discovery ignores hidden files, including a partial fragment
     # left behind if the process exits before it can run cleanup.
     staged = posixpath.join(
@@ -2112,10 +2140,10 @@ def _open_parquet_output(filesystem, path):
     return filesystem.open(path, "wb")
 
 
-def _publish_local_parquet(staged, path):
+def _publish_local_parquet(staged, path, current):
     # Preserve access policy before the atomic rename. If the owner or ACL
     # cannot be reproduced, leave the destination untouched.
-    current, replacement = os.stat(path), os.stat(staged)
+    replacement = os.stat(staged)
     if (current.st_uid, current.st_gid) != (
         replacement.st_uid,
         replacement.st_gid,
@@ -2314,6 +2342,8 @@ def to_parquet(
             import pyarrow.dataset as ds
             import pyarrow.fs as fs
 
+            if isinstance(partition_cols, str):
+                partition_cols = [partition_cols]
             directory = file = False
             if isinstance(path, str):
                 if isinstance(filesystem, fs.FileSystem):
@@ -2366,6 +2396,25 @@ def to_parquet(
             new_dataset = single_file and not file and isinstance(path, str)
             if index is None and (len(df) or not single_file or new_dataset):
                 index = True
+            backend, target = _parquet_file_backend(filesystem, path)
+            in_transaction = index_only and getattr(backend, "_intrans", False)
+            collector = kwargs.get("metadata_collector")
+            if in_transaction:
+                if collector is not None:
+                    raise _UnsafeWriteError(
+                        "metadata_collector cannot track fsspec transaction commits"
+                    )
+                if (
+                    len(df)
+                    and kwargs.get("existing_data_behavior")
+                    == "delete_matching"
+                    and kwargs.get("create_dir", True)
+                ):
+                    raise _UnsafeWriteError(
+                        "An fsspec transaction cannot roll back delete_matching"
+                    )
+                if not single_file:
+                    filesystem = _parquet_arrow_filesystem(filesystem)
             pa_table = _parquet_index_table(
                 df,
                 index,
@@ -2373,6 +2422,7 @@ def to_parquet(
                 path if directory else None,
                 filesystem,
                 kwargs,
+                transactional_dataset=in_transaction and not file,
             )
             schema = kwargs.pop("schema", None)
             if schema is not None:
@@ -2380,13 +2430,6 @@ def to_parquet(
                     schema.with_metadata(
                         (schema.metadata or {}) | pa_table.schema.metadata
                     )
-                )
-            backend, target = _parquet_file_backend(filesystem, path)
-            in_transaction = getattr(backend, "_intrans", False)
-            collector = kwargs.get("metadata_collector")
-            if index_only and in_transaction and collector is not None:
-                raise _UnsafeWriteError(
-                    "metadata_collector cannot track fsspec transaction commits"
                 )
             if single_file:
                 filesystem, path = backend, target
@@ -2425,20 +2468,25 @@ def to_parquet(
                         else:
                             filesystem.makedirs(path, exist_ok=True)
                         path = posixpath.join(path, basename)
+                    current = None
+                    if file and (
+                        isinstance(filesystem, fs.LocalFileSystem)
+                        or ioutils._is_local_filesystem(filesystem)
+                    ):
+                        # Both local replacement and fsspec commit rename
+                        # the file. Follow symlinks and avoid splitting links.
+                        path = os.path.realpath(path, strict=True)
+                        current = os.stat(path)
+                        if current.st_nlink > 1:
+                            raise OSError(
+                                "Cannot replace a Parquet file with multiple hard links. "
+                                "Pass an open file to write in place."
+                            )
                     if new_dataset and not in_transaction:
                         _write_empty_parquet_fragment(
                             pa_table, path, filesystem, *args, **kwargs
                         )
-                    elif (
-                        file
-                        and not in_transaction
-                        and (
-                            isinstance(filesystem, fs.LocalFileSystem)
-                            or ioutils._is_local_filesystem(filesystem)
-                        )
-                    ):
-                        # Stage beside the actual target, preserving symlinks.
-                        path = os.path.realpath(path, strict=True)
+                    elif current is not None and not in_transaction:
                         with tempfile.TemporaryDirectory(
                             dir=os.path.dirname(path) or "."
                         ) as folder:
@@ -2449,7 +2497,7 @@ def to_parquet(
                                 pq.write_table(
                                     pa_table, output, *args, **kwargs
                                 )
-                            _publish_local_parquet(staged, path)
+                            _publish_local_parquet(staged, path, current)
                     elif file or new_dataset:
                         # A caller-supplied filesystem owns its transaction,
                         # even when it ultimately writes to a local path.

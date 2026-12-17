@@ -278,9 +278,11 @@ index : bool, default None
     ``RangeIndex`` will be stored as a range in the metadata so it
     doesn't require much space and is faster. Other indexes will
     be included as columns in the file output.
-    With ``engine="pyarrow"`` and no data columns, nonempty frames need
-    a physical index to preserve the rows. In this case, ``index=None``
-    writes a ``RangeIndex`` as a column and ``index=False`` raises.
+    With ``engine="pyarrow"``, nonempty frames without data columns need
+    a physical index to preserve their rows. In this case, ``index=None``
+    writes a ``RangeIndex`` as a column and ``index=False`` raises. For
+    nonempty, unpartitioned frames with data columns, this engine also
+    stores a named ``RangeIndex`` as a column when ``index=None``.
 partition_cols : list, optional, default None
     Column names by which to partition the dataset
     Columns are partitioned in the order they are given.
@@ -292,14 +294,20 @@ partition_cols : list, optional, default None
     or a supplied ``basename_template``. Use a single writer to initialize
     the dataset. To append nonempty batches, the first batch must store
     a compatible physical index. An empty batch written with ``index=False``
-    does not establish one.
+    does not establish one. On S3, a failed cleanup can leave a hidden
+    object with prefix ``.cudf-parquet-`` containing the schema and frame
+    attributes. The bucket's permissions and lifecycle rules still apply.
     Partitioning and other dataset options use Arrow's dataset writer,
     which emits no fragment for empty input.
     Buffers and existing files use single-file writes. When replacing
     local files, coordinate writes and permission changes externally.
     The final permission check and atomic rename are separate operations.
-    For index-only writes, ``metadata_collector`` is unavailable during
-    fsspec transactions. Single-file writes append metadata after publishing
+    Atomic replacement refuses files with multiple hard links. Pass an
+    open file to write in place through all links.
+    For index-only writes, fsspec transactions cannot track
+    ``metadata_collector`` or roll back partition deletion with
+    ``existing_data_behavior="delete_matching"``. These operations raise
+    before writing. Single-file writes append metadata after publishing
     the file. A collector error leaves the written file in place.
     Dataset options such as ``basename_template`` require a directory path.
     At least one physical index field must remain outside the partition keys.

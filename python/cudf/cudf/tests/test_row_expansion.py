@@ -10,6 +10,7 @@ import pytest
 
 import cudf
 from cudf.core._compat import PANDAS_GE_31
+from cudf.errors import MixedTypeError
 from cudf.testing import assert_eq
 
 
@@ -605,11 +606,15 @@ def test_loc_warning_handler_mutates_values(monkeypatch):
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
-def test_loc_warning_handler_changes_promotion(monkeypatch):
-    frame = cudf.DataFrame({"a": np.array([1], dtype="int32"), "b": [2.0]})
+@pytest.mark.parametrize(
+    "dtype,swap", [("int32", True), ("int64", True), ("int64", False)]
+)
+def test_loc_warning_handler_changes_promotion(monkeypatch, dtype, swap):
+    frame = cudf.DataFrame({"a": np.array([1], dtype=dtype), "b": [2.0]})
 
     def change_dtypes(*args, **kwargs):
-        frame["a"] = frame["a"].astype("float64")
+        if swap:
+            frame["a"] = frame["a"].astype("float64")
         frame["b"] = frame["b"].astype("int64")
 
     with warnings.catch_warnings():
@@ -617,7 +622,7 @@ def test_loc_warning_handler_changes_promotion(monkeypatch):
         monkeypatch.setattr(warnings, "showwarning", change_dtypes)
         with pytest.raises(RuntimeError, match="dtype promotion"):
             frame.loc[1] = [1.5, 2.5]
-    assert_eq(frame, pd.DataFrame({"a": [1.0], "b": [2]}))
+    assert_eq(frame, pd.DataFrame({"a": [1.0] if swap else [1], "b": [2]}))
 
 
 @pytest.mark.parametrize("dtypes", [{}, {"a": "float64"}])
@@ -643,3 +648,71 @@ def test_loc_expanded_boolean_to_numpy():
             assert result.dtype == np.dtype(object)
             assert result[0] is True
             assert np.isnan(result[1])
+
+
+@pytest.mark.parametrize("label", [0.0, 0.5, np.float32(-0.5)])
+def test_loc_float_label_on_integer_index(label):
+    expected = pd.DataFrame({"a": [10, 20, 30]}, index=[0, 2, 5])
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.loc[label, "new"] = 7
+    assert_eq(actual, expected)
+
+
+def test_select_dtypes_float64_does_not_match_integer():
+    actual = cudf.DataFrame({"i": [1], "f": [1.5]})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert_eq(
+            actual.select_dtypes(include=np.dtype("float64")), actual[["f"]]
+        )
+
+
+@pytest.mark.parametrize("kind", ["datetime64", "timedelta64"])
+def test_loc_expanded_boolean_to_numpy_with_temporal(kind):
+    expected = pd.DataFrame(
+        {"time": np.array([1, "NaT"], dtype=f"{kind}[ns]")}
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(expected)
+        for frame in (expected, actual):
+            frame.loc[0, "flag"] = True
+        result = actual.to_numpy()
+    assert result[0, 0] == expected.to_numpy()[0, 0]
+    assert result[1, 0] is pd.NaT
+    assert result[0, 1] is True
+    assert np.isnan(result[1, 1])
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_loc_empty_expanded_boolean_concat_with_numbers(reverse):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"a": [1, 2]})
+        frame.loc[0, "flag"] = True
+        inputs = [cudf.Series([42]), frame["flag"].iloc[:0]]
+        if reverse:
+            inputs.reverse()
+        with pytest.raises(MixedTypeError):
+            cudf.concat(inputs, ignore_index=True)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+@pytest.mark.parametrize("mask", [True, False])
+@pytest.mark.parametrize("a,b", [("a", "b"), (True, False)])
+def test_loc_warning_handler_reorders_columns(monkeypatch, mask, a, b):
+    frame = cudf.DataFrame({a: [1], b: [2]})
+
+    def reorder(*args, **kwargs):
+        frame[a] = frame.pop(a)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", reorder)
+        if mask:
+            frame.loc[1, [True, False]] = 1.5
+        else:
+            frame.loc[1] = [1.5, 2.5]
+    assert_eq(
+        frame,
+        pd.DataFrame({b: [2.0, np.nan if mask else 2.5], a: [1.0, 1.5]}),
+    )

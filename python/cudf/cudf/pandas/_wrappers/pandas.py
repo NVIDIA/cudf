@@ -1298,13 +1298,13 @@ def _loc_setitem(self, key, value):
 
     def setitem(assign, args, kwargs):
         indexer, key, value = args
-        pending = []
+        pending = {}
         if isinstance(indexer, _FrameIndexer):
             # Use a fresh indexer so nested and later calls cannot share warnings.
             indexer = indexer._frame.loc
             indexer._cast_warnings = pending
         assign(indexer, key, value, **kwargs)
-        return pending
+        return list(pending.values())
 
     # pandas delivers promotion warnings after committing the assignment.
     # Keep user hooks outside the retry path, even if they switch backends.

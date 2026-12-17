@@ -276,7 +276,7 @@ class _FrameIndexer:
     def __init__(self, frame):
         self._frame = frame
 
-    _cast_warnings: list[tuple] | None = None
+    _cast_warnings: dict[Hashable, tuple] | None = None
 
     def _try_staged_loc_append(self, key, value):
         if not PANDAS_GE_31 or self._cast_warnings is not None:
@@ -286,19 +286,31 @@ class _FrameIndexer:
         # user attributes (and invoke arbitrary __deepcopy__ hooks).
         candidate = frame._from_data(frame._data, index=frame.index)
         loc = candidate.loc
-        pending = loc._cast_warnings = []
+        pending = loc._cast_warnings = {}
         loc[key] = value
         if pending:
-            # Replay the validated values and labels even if a warning
-            # handler mutates the caller's lists or selectors.
-            if isinstance(value, list):
-                value = value.copy()
+            # Resolve positional selectors and row values to column names
+            # before warning handlers can reorder the frame.
             row, labels = key if isinstance(key, tuple) else (key, slice(None))
-            if isinstance(labels, (list, np.ndarray, cp.ndarray, pd.Series)):
-                labels = labels.copy()
-                key = row, labels
-            for message in pending:
+            items = targets = None
+            if frame.ndim == 2:
+                if isinstance(value, (list, tuple)):
+                    items = dict(zip(frame._column_names, value, strict=True))
+                elif not is_scalar(labels):
+                    targets = set(frame._data.select_by_label(labels))
+            for message in pending.values():
                 _warn_incompatible_expansion_dtype(*message)
+            if (items is not None and items.keys() != frame._data.keys()) or (
+                targets is not None and not targets <= frame._data.keys()
+            ):
+                raise RuntimeError(
+                    "A warning handler changed the target columns"
+                )
+            if items is not None:
+                value = [items[name] for name in frame._column_names]
+            elif targets is not None:
+                labels = [name in targets for name in frame._column_names]
+                key = row, labels
             # A warning hook can mutate buffers or rename the index in
             # place. Revalidate against the live frame without warning twice.
             data = frame._data
@@ -312,9 +324,9 @@ class _FrameIndexer:
                 )
             candidate = frame._from_data(data, index=frame.index)
             loc = candidate.loc
-            replay = loc._cast_warnings = []
+            replay = loc._cast_warnings = {}
             loc[key] = value
-            if any(message not in pending for message in replay):
+            if not replay.items() <= pending.items():
                 raise RuntimeError(
                     "A warning handler changed the required dtype promotion"
                 )
@@ -402,7 +414,7 @@ class _FrameIndexer:
                             col, value, cast_warnings=self._cast_warnings
                         )
                     elif col.dtype.kind == "b" and first.dtype.kind != "b":
-                        self._cast_warnings.append((col.dtype, first.dtype))
+                        self._cast_warnings[None] = (col.dtype, first.dtype)
                 elif (
                     not PANDAS_GE_31
                     and col.dtype.kind == "b"
@@ -436,7 +448,7 @@ class _FrameIndexer:
             return ColumnBase.create(col.plc_column, dtype)
         return col
 
-    def _append_value(self, col, value):
+    def _append_value(self, col, value, name=None):
         # Casting NaN directly to bool produces True. A Series also
         # normalizes None and pd.NA to NaN on expansion.
         if col.dtype.kind == "b" and (
@@ -445,16 +457,18 @@ class _FrameIndexer:
             or self._frame.ndim == 1
             and (value is None or value is pd.NA)
         ):
-            return self._append_missing(col)
-        return _append_new_row(col, value, cast_warnings=self._cast_warnings)
+            return self._append_missing(col, name)
+        return _append_new_row(
+            col, value, cast_warnings=self._cast_warnings, name=name
+        )
 
-    def _append_missing(self, col):
+    def _append_missing(self, col, name=None):
         if (
             self._cast_warnings is not None
             and col._pandas_dtype == np.dtype("bool")
             and cudf.get_option("mode.pandas_compatible")
         ):
-            self._cast_warnings.append((col.dtype, np.dtype("object")))
+            self._cast_warnings[name] = (col.dtype, np.dtype("object"))
         return self._promote_expanding_bool(
             col.append(column_empty(1, dtype=col.dtype))
         )
@@ -484,14 +498,14 @@ class _FrameIndexer:
                 # In 3.1 only unassigned integer columns need a NaN.
                 col = col.astype(np.dtype("float64"))
             if selected:
-                new = self._append_value(col, items[name])
+                new = self._append_value(col, items[name], name)
             elif isinstance(col, CategoricalColumn):
                 codes = col.codes.append(
                     column_empty(1, dtype=col.codes.dtype)
                 )
                 new = ColumnBase.create(codes.plc_column, col.dtype)
             else:
-                new = self._append_missing(col)
+                new = self._append_missing(col, name)
             columns.append(new)
         return columns
 
@@ -7798,7 +7812,8 @@ def _append_new_row(
     col: ColumnBase,
     value: ScalarLike,
     *,
-    cast_warnings: list[tuple] | None = None,
+    cast_warnings: dict[Hashable, tuple] | None = None,
+    name: Hashable = None,
 ) -> ColumnBase:
     """Return a new column with a scalar `value` appended to the end of `col`.
     Cast to common type if possible
@@ -7906,5 +7921,5 @@ def _append_new_row(
             and val_col.has_nulls(include_nan=True)
         )
         if not missing_integer_promotion:
-            cast_warnings.append((col.dtype, res_col.dtype))
+            cast_warnings[name] = (col.dtype, res_col.dtype)
     return res_col

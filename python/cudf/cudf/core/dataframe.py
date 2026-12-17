@@ -561,11 +561,12 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                                         old,
                                         row.iloc[i],
                                         cast_warnings=self._cast_warnings,
+                                        name=self._frame._column_names[i],
                                     )
                                 elif not new.can_cast_safely(old.dtype):
-                                    self._cast_warnings.append(
-                                        (old.dtype, new.dtype)
-                                    )
+                                    self._cast_warnings[
+                                        self._frame._column_names[i]
+                                    ] = (old.dtype, new.dtype)
                     data = self._frame._data._from_columns_like_self(columns)
                     index = self._index_with_new_label(key[0])
                     self._frame._data, self._frame._index = data, index
@@ -8000,7 +8001,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             ) or entry is float:
                 # np.dtype("float") coerces to np.float64 from Numpy 1.20
                 return (np.float64, np.float32)
-            elif entry in ("number", np.number):
+            elif isinstance(entry, np.dtype):
+                return (entry.type,)
+            elif (
+                isinstance(entry, str) and entry == "number"
+            ) or entry is np.number:
                 return (np.number,)
             elif entry in ("bool", bool, np.bool_):
                 return (np.bool_,)

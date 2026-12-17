@@ -379,3 +379,18 @@ def test_loc_assignment_fallback_logging(monkeypatch, tmp_path):
         m.setenv("LOG_FAST_FALLBACK", "1")
         frame.loc[("a", "b"), "v"] = 2
     assert frame._fsproxy_slow.loc[("a", "b"), "v"] == 2
+
+
+def test_loc_expanded_boolean_isin(monkeypatch):
+    expected = pd.DataFrame({"a": [1, 2]})
+    actual = xpd.DataFrame({"a": [1, 2]})
+    expected.loc[0, "flag"] = True
+    with monkeypatch.context() as m:
+        m.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual.loc[0, "flag"] = True
+        for rows in (slice(1, None), slice(None, 1)):
+            result = actual["flag"].iloc[rows].isin([True])
+            assert_eq(
+                result._fsproxy_wrapped,
+                expected["flag"].iloc[rows].isin([True]),
+            )

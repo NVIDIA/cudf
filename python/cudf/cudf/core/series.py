@@ -63,6 +63,7 @@ from cudf.core.mixins import NoNewAttributesMixin
 from cudf.core.resample import SeriesResampler
 from cudf.core.single_column_frame import SingleColumnFrame
 from cudf.core.udf.mlir_backend.scalar_function import SeriesApplyKernel
+from cudf.errors import MixedTypeError
 from cudf.utils import docutils
 from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.docutils import copy_docstring
@@ -362,11 +363,16 @@ class _SeriesLocIndexer(_FrameIndexer):
         if _is_scalar_or_zero_d_array(arg):
             index_dtype = self._frame.index.dtype
             if (
-                is_integer(arg)
+                (is_integer(arg) or isinstance(arg, (float, np.floating)))
                 and not isinstance(self._frame.index, RangeIndex)
                 and isinstance(index_dtype, np.dtype)
                 and index_dtype.kind in "iu"
             ):
+                if (
+                    isinstance(arg, (float, np.floating))
+                    and not arg.is_integer()
+                ):
+                    raise KeyError(arg)
                 limits = np.iinfo(index_dtype)
                 if not limits.min <= int(arg) <= limits.max:
                     raise KeyError(arg)
@@ -1632,6 +1638,17 @@ class Series(SingleColumnFrame, IndexedFrame):
         else:
             name = None
 
+        # Even an empty object-backed boolean contributes to the result
+        # dtype. Combining it with non-booleans requires object storage.
+        object_bool = next(
+            (obj.dtype for obj in objs if obj._column._is_pandas_object),
+            None,
+        )
+        if object_bool is not None and any(
+            obj.dtype != object_bool for obj in objs
+        ):
+            raise MixedTypeError("Mixed boolean values require object storage")
+
         if len(objs) > 1:
             dtype_mismatch = False
             for obj in objs[1:]:
@@ -1667,13 +1684,7 @@ class Series(SingleColumnFrame, IndexedFrame):
 
         if len(objs):
             local_time = col.__dict__.get("_local_time")
-            dtype = objs[0].dtype
-            if dtype == np.dtype("bool"):
-                # Even an empty object input determines the logical dtype.
-                for obj in objs:
-                    if obj._column._is_pandas_object:
-                        dtype = obj.dtype
-                        break
+            dtype = objs[0].dtype if object_bool is None else object_bool
             col = ColumnBase.create(col.plc_column, dtype)
             if local_time is not None and isinstance(
                 col, cudf.core.column.datetime.DatetimeTZColumn

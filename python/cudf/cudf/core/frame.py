@@ -685,6 +685,13 @@ class Frame(BinaryOperand, Scannable, Serializable):
                 # below correctly boxes the host values as Python objects.
                 col = col.astype(cudf.dtype(to_dtype))
 
+            if (
+                module is np
+                and col.dtype.kind in "Mm"
+                and is_numpy_object_dtype(to_dtype)
+            ):
+                # NumPy boxes nanosecond values as integers and NaT as None.
+                return col.to_pandas().to_numpy(dtype=object, copy=copy)
             array = get_array(col)
 
             if (

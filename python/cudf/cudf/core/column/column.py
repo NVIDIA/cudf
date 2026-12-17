@@ -2266,6 +2266,10 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         """
         lhs = self
         rhs = as_column(values, nan_as_null=False)
+        # Membership compares physical values. An explicit cast from an
+        # object-backed bool to bool would fill missing entries with True.
+        if lhs.dtype == rhs.dtype:
+            return lhs, rhs
         # Keep an all-null NaN-backed ``str`` column as is, so that its
         # missing values can still match NaN in the other column.
         if lhs.is_all_null and not _nan_is_missing_against(rhs, lhs):

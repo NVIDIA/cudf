@@ -1295,9 +1295,9 @@ def run_polars_query(
     """
     Run all iterations for a single query. Caller must wrap in try/except.
 
-    For correctness tests, a single-worker executor can overlap DuckDB with
-    iteration 0. Leave it unset for benchmarking and give this function exclusive
-    use of the shared connection.
+    A single-worker ``duckdb_executor`` can overlap DuckDB with iteration 0.
+    Leave ``duckdb_executor`` unset for benchmarking. This function needs
+    exclusive use of ``duckdb_connection``.
     """
     q = query_result.frame
 

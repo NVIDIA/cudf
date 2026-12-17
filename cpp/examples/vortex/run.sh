@@ -12,11 +12,11 @@ readonly lineitem_parquet="build/lineitem-sf$scale_factor.parquet"
 # Show how to scan NDS-H data or work with local files.
 usage() {
   cat <<EOF
-Usage: $0 --ndsh [--compare] [--preview]
-       $0 --scan INPUT.vortex [INPUT.vortex ...] [--columns COLUMN ...]
+Usage: $0 --ndsh [--compare] [--cold] [--preview]
+       $0 --scan INPUT.vortex [INPUT.vortex ...] [--cold] [--columns COLUMN ...]
        $0 --convert INPUT.parquet NEW_OUTPUT.vortex [--preview]
        $0 --roundtrip INPUT.{parquet,vortex} [--preview]
-       $0 --compare INPUT.parquet INPUT.vortex [--columns COLUMN ...]
+       $0 --compare INPUT.parquet INPUT.vortex [--cold] [--columns COLUMN ...]
 
   --ndsh       Scan all 16 SF$scale_factor lineitem columns together, then one at a time.
                This times GPU reads, not queries. Add --compare to check and time Parquet reads.
@@ -26,6 +26,7 @@ Usage: $0 --ndsh [--compare] [--preview]
   --compare    Check that both files return the same data and compare read times.
 
 Options (before --columns):
+  --cold       Evict the input from the Linux page cache before each timed read.
   --preview    Allow preview encodings when writing. --ndsh caches a separate file.
   --workers N  Set the number of background workers. Use auto for all but one
                hardware thread. Defaults: auto for writes, 0 for reads.
@@ -33,6 +34,7 @@ Options (before --columns):
 
 Examples from the cuDF root:
   ./cpp/examples/vortex/run.sh --ndsh --compare
+  ./cpp/examples/vortex/run.sh --ndsh --compare --cold
   ./cpp/examples/vortex/run.sh --ndsh --preview --ref develop
   ./cpp/examples/vortex/run.sh --convert orders.parquet orders.vortex
   ./cpp/examples/vortex/run.sh --roundtrip orders.parquet
@@ -162,6 +164,7 @@ run_ndsh() {
   while (( $# )); do
     case $1 in
       --compare) compare=true; scan=(--compare "$lineitem_parquet") ;;
+      --cold) read_options+=(--cold) ;;
       --preview) preview=true; write_options+=(--preview) ;;
       --workers)
         if [[ ! ${2:-} =~ ^(auto|[0-9]+)$ ]]; then

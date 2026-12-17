@@ -76,13 +76,19 @@ cd cpp/examples/vortex/build
 ## Scan and write options
 
 ```bash
+./cpp/examples/vortex/run.sh --ndsh --compare --cold
 ./cpp/examples/vortex/run.sh --ndsh --compare --preview
 ```
 
+- `--cold` evicts the input from the Linux page cache before each timed read.
+  It fails if pages remain cached and leaves storage device caches alone.
 - `--preview` lets the writer use experimental encodings. The script caches
   preview files separately for each Vortex revision.
 - `--workers N` sets the number of Vortex background workers. Use `auto` for
   all but one hardware thread. Writes default to `auto`, reads to `0`.
+
+For your own files, use `--cold` with `--scan` or `--compare` and `--preview`
+with `--convert` or `--roundtrip`.
 
 ## Setup
 

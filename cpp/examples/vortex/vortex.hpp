@@ -29,7 +29,7 @@
 
 namespace vortex_example {
 
-// Pair a Vortex handle with the function that frees it.
+// Pair a C handle with its cleanup function.
 template <typename T>
 auto own(T* handle, auto destroy)
 {

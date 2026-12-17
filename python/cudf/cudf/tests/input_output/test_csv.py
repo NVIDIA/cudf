@@ -1731,6 +1731,21 @@ def test_csv_writer_invalid_options_preserve_destination(
     assert fs.cat(path) == b"previous output"
 
 
+@pytest.mark.parametrize(
+    "na_rep", ["not,recorded", 'say "missing"', "a\nb", "a\rb", "n/a", "x|y"]
+)
+@pytest.mark.parametrize("terminator", ["\n", "|"])
+def test_csv_timestamp_literal_null_replacement(na_rep, terminator):
+    source = pd.DataFrame(
+        {"when": pd.Series([pd.NaT], dtype="datetime64[s]"), "id": [7]}
+    )
+    kwargs = {"index": False, "na_rep": na_rep, "lineterminator": terminator}
+    with cudf.option_context("mode.pandas_compatible", True):
+        assert cudf.from_pandas(source).to_csv(**kwargs) == source.to_csv(
+            **kwargs
+        )
+
+
 @pytest.mark.parametrize("chunksize,rows", [(1, 3), (None, 50_001)])
 def test_csv_datetime_chunks_reuse_native_file_sink(tmp_path, chunksize, rows):
     import pylibcudf as plc
@@ -1741,9 +1756,11 @@ def test_csv_datetime_chunks_reuse_native_file_sink(tmp_path, chunksize, rows):
     )
     with cudf.option_context("mode.pandas_compatible", True):
         actual = cudf.from_pandas(frame)
-        with patch.object(plc.io, "SinkInfo", wraps=plc.io.SinkInfo) as sinks:
+        with patch.object(
+            plc.io.csv, "_ScopedFileSink", wraps=plc.io.csv._ScopedFileSink
+        ) as sinks:
             actual.to_csv(path, chunksize=chunksize, index=False)
-    sinks.open_file.assert_called_once_with(str(path))
+    sinks.assert_called_once_with(str(path))
     assert path.read_text() == frame.to_csv(chunksize=chunksize, index=False)
 
 
@@ -3007,3 +3024,55 @@ def test_csv_late_overflow_preserves_stream(stream_type):
         with pytest.raises(pd.errors.OutOfBoundsDatetime):
             frame.to_csv(stream, index=False, chunksize=1)
     assert not stream.getvalue()
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us"])
+@pytest.mark.parametrize("chunksize", [None, 1])
+def test_csv_wide_timestamp_years(unit, chunksize):
+    values = np.array(
+        [
+            "10000-01-01T12:00:00",
+            "-10000-01-01",
+            "123456-02-29T01:02:03.123456",
+            "0001-01-01",
+            "NaT",
+        ],
+        dtype=f"datetime64[{unit}]",
+    )
+    frame = pd.DataFrame(
+        {
+            "numpy": values,
+            "arrow": pd.array(values, dtype=pd.ArrowDtype(pa.timestamp(unit))),
+        }
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame).to_csv(
+            index=False, chunksize=chunksize
+        )
+    assert actual == frame.to_csv(index=False, chunksize=chunksize)
+
+
+@pytest.mark.parametrize("tz", ["+05:30", "-00:30", "+00:00"])
+def test_csv_arrow_fixed_offset(tz):
+    dtype = pd.ArrowDtype(pa.timestamp("s", tz))
+    ticks = [0, None, 123456]
+    expected = pd.DataFrame({"time": pd.array(ticks, dtype=dtype)})
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.DataFrame(
+            {"time": cudf.Series(ticks, dtype="int64").astype(dtype)}
+        )
+        assert actual.to_csv(index=False, chunksize=1) == expected.to_csv(
+            index=False, chunksize=1
+        )
+
+
+def test_csv_arrow_fixed_offset_preflight():
+    dtype = pd.ArrowDtype(pa.timestamp("ns", "+05:30"))
+    sink = BytesIO()
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame(
+            {"time": cudf.Series([0, 2**63 - 1], dtype="int64").astype(dtype)}
+        )
+        with pytest.raises(pd.errors.OutOfBoundsDatetime):
+            frame.to_csv(sink, index=False, chunksize=1)
+    assert not sink.getvalue()

@@ -463,7 +463,7 @@ def test_write_csv_na_rep(na_rep):
 def test_reuse_open_file_sink(tmp_path):
     path = tmp_path / "chunks.csv"
     path.write_bytes(b"previous contents")
-    sink = plc.io.SinkInfo.open_file(path)
+    sink = plc.io.csv._ScopedFileSink(path)
     assert path.read_bytes() == b""
     options = [
         plc.io.csv.CsvWriterOptions.builder(
@@ -480,6 +480,13 @@ def test_reuse_open_file_sink(tmp_path):
     assert path.read_bytes() == b"n\n1\n2\n3\n"
 
 
+def test_csv_file_sink_rejects_parquet_writer(tmp_path):
+    sink = plc.io.csv._ScopedFileSink(tmp_path / "chunks.csv")
+    table = plc.Table.from_arrow(pa.table({"n": [1]}))
+    with pytest.raises(TypeError):
+        plc.io.parquet.ParquetWriterOptions.builder(sink, table)
+
+
 def test_csv_writer_requires_sink():
     table = plc.Table.from_arrow(pa.table({"n": [1]}))
     with pytest.raises(TypeError, match="sink"):
@@ -488,7 +495,7 @@ def test_csv_writer_requires_sink():
 
 def test_csv_writer_rejects_closed_file_scope(tmp_path):
     path = tmp_path / "scoped.csv"
-    sink = plc.io.csv._ScopedFileSink(plc.io.SinkInfo.open_file(path))
+    sink = plc.io.csv._ScopedFileSink(path)
     table = plc.Table.from_arrow(pa.table({"n": [1]}))
     options = (
         plc.io.csv.CsvWriterOptions.builder(sink, table).names(["n"]).build()
@@ -505,7 +512,7 @@ def test_csv_writer_rejects_closed_file_scope(tmp_path):
 
 
 @pytest.fixture(
-    params=[lambda path: plc.io.SinkInfo([path]), plc.io.SinkInfo.open_file],
+    params=[lambda path: plc.io.SinkInfo([path]), plc.io.csv._ScopedFileSink],
     ids=["direct", "reusable"],
 )
 def csv_file_sink(request):

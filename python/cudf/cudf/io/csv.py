@@ -522,6 +522,14 @@ def to_csv(
                     raise csv.Error("single empty field record must be quoted")
             else:
                 writer_na_rep = '""'
+        elif (
+            format_datetimes
+            and quoting == csv.QUOTE_MINIMAL
+            and na_rep
+            and not {sep, '"', "\r", "\n", *lineterminator}.isdisjoint(na_rep)
+        ):
+            # libcudf inserts null replacements after quoting string fields.
+            writer_na_rep = '"' + na_rep.replace('"', '""') + '"'
         if chunksize is None and format_datetimes:
             # pandas formats each chunk separately, choosing fractional
             # precision from the timestamps in that chunk.
@@ -613,9 +621,7 @@ def to_csv(
         sink_info: plc.io.SinkInfo | plc.io.csv._ScopedFileSink
         if local_chunked_file:
             sink_info = stack.enter_context(
-                closing(
-                    plc.io.csv._ScopedFileSink(plc.io.SinkInfo.open_file(sink))
-                )
+                closing(plc.io.csv._ScopedFileSink(sink))
             )
         else:
             sink_info = plc.io.SinkInfo([sink])
@@ -761,8 +767,8 @@ def _csv_column_chunks(table, index, rows_per_chunk, format_datetimes):
                 if isinstance(current.dtype, pd.ArrowDtype):
                     current = _csv_scalar_timestamp_strings(current)
                 else:
-                    current = current.as_string_column(
-                        DEFAULT_STRING_DTYPE, format=level_formats.get(i)
+                    current = _csv_timestamp_strings(
+                        current, level_formats.get(i)
                     )
             chunk.append(current)
         yield chunk
@@ -775,9 +781,7 @@ def _csv_timezone_strings(col, fmt):
     if isinstance(col.dtype, pd.ArrowDtype) or not PANDAS_GE_31:
         text = _csv_scalar_timestamp_strings(local)
     else:
-        text = local.as_string_column(
-            DEFAULT_STRING_DTYPE, format=fmt or _csv_datetime_format(col)
-        )
+        text = _csv_timestamp_strings(local, fmt or _csv_datetime_format(col))
     # Keep offset seconds for historical zones, and include the sign for UTC.
     suffix = offsets.strftime("%H:%M:%S", DEFAULT_STRING_DTYPE)
     suffix = suffix.replace_re(":00$", "").replace_with_backrefs(
@@ -794,15 +798,42 @@ def _csv_datetime_format(col):
     return col._get_string_format()
 
 
+def _csv_timestamp_strings(col, fmt, *, scalar=False):
+    unit = col.time_unit
+    if unit != "ns" and col.valid_count:
+        ticks = col.astype(np.dtype("int64"))
+        lo, hi = ticks.minmax()
+        first = np.datetime64("1000", unit).astype("int64")
+        stop = np.datetime64("10000", unit).astype("int64")
+        if lo < first or hi >= stop:
+            # %Y is four digits and libcudf extracts years into int16.
+            # Shift into 1970-2369 using the Gregorian 400-year cycle.
+            cycle = np.timedelta64(146_097, "D") // np.timedelta64(1, unit)
+            shifted = (ticks % cycle).astype(np.dtype(f"M8[{unit}]"))
+            years = (ticks // cycle) * 400 + shifted.year
+            prefix = years.as_string_column(DEFAULT_STRING_DTYPE)
+            # pandas 3.0 only pads years for scalar timestamps.
+            if PANDAS_GE_31 or scalar:
+                prefix = prefix.zfill(4)
+            suffix = shifted.as_string_column(
+                DEFAULT_STRING_DTYPE,
+                format=(fmt or shifted._get_string_format()).removeprefix(
+                    "%Y"
+                ),
+            )
+            return prefix.concatenate([suffix], "", None)
+    return col.as_string_column(DEFAULT_STRING_DTYPE, format=fmt)
+
+
 def _csv_scalar_timestamp_strings(col):
     # Arrow timestamps, and zoned timestamps before pandas 3.1, use
     # scalar precision independently of the other values in the chunk.
     base = "%Y-%m-%d %H:%M:%S"
     if col.time_unit == "s":
-        return col.as_string_column(DEFAULT_STRING_DTYPE, format=base)
+        return _csv_timestamp_strings(col, base, scalar=True)
     nanos = col.time_unit == "ns"
-    result = col.as_string_column(
-        DEFAULT_STRING_DTYPE, format=base + (".%9f" if nanos else ".%6f")
+    result = _csv_timestamp_strings(
+        col, base + (".%9f" if nanos else ".%6f"), scalar=True
     )
     if nanos:
         result = result.replace_with_backrefs(r"(\.[0-9]{6})000$", r"\1")

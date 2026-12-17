@@ -136,8 +136,6 @@ class SourceInfo:
     def _is_remote_uri(path: str | os.PathLike[Any]) -> bool: ...
 
 class SinkInfo:
-    @staticmethod
-    def open_file(path: str | os.PathLike[str]) -> SinkInfo: ...
     def __init__(
         self,
         sinks: Sequence[os.PathLike[Any]]

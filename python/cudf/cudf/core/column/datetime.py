@@ -40,6 +40,7 @@ from cudf.core.column.temporal_base import (
 from cudf.core.dtype.validators import is_dtype_obj_datetime_tz
 from cudf.utils.dtypes import (
     _get_base_dtype,
+    _is_fixed_offset_timestamp,
     cudf_dtype_from_pa_type,
     dtype_from_pylibcudf_column,
     dtype_to_pylibcudf_type,
@@ -405,6 +406,8 @@ class DatetimeColumn(TemporalBaseColumn):
             isinstance(self.dtype, pd.ArrowDtype)
             and (tz := self.dtype.pyarrow_dtype.tz) is not None
         ):
+            if _is_fixed_offset_timestamp(self.dtype):
+                return pd.DatetimeTZDtype(self.time_unit, tz).tz
             return zoneinfo.ZoneInfo(tz)
         return None
 
@@ -1131,6 +1134,12 @@ class DatetimeTZColumn(DatetimeColumn):
 
     def _utc_offsets(self) -> TimeDeltaColumn:
         """Return the UTC offset at each timestamp."""
+        if isinstance(self.tz, datetime.timezone):
+            seconds = int(self.tz.utcoffset(None).total_seconds())
+            return cast(
+                "TimeDeltaColumn",
+                as_column(np.timedelta64(seconds, "s"), length=len(self)),
+            )
         transition_times, offsets = _get_tz_data(str(self.tz))
         indices = (
             transition_times.searchsorted(

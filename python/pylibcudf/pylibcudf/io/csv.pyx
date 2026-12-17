@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+
 from libcpp cimport bool
+from libcpp.memory cimport unique_ptr
 from libcpp.map cimport map
 from libcpp.string cimport string
 from libcpp.utility cimport move
@@ -21,7 +24,9 @@ from pylibcudf.libcudf.io.csv cimport (
     is_supported_write_csv as cpp_is_supported_write_csv,
 )
 
+from pylibcudf.libcudf.io.data_sink cimport data_sink
 from pylibcudf.libcudf.io.types cimport (
+    sink_info,
     compression_type,
     quote_style,
     table_with_metadata,
@@ -713,7 +718,19 @@ cdef class _ScopedFileSink:
 
     cdef SinkInfo file
 
-    def __cinit__(self, SinkInfo file not None):
+    def __cinit__(self, path):
+        # Keep the appendable sink private to CSV. Formats with absolute
+        # offsets (such as Parquet) cannot reuse a file between writes.
+        cdef str filename = (
+            os.path.expanduser(path) if isinstance(path, os.PathLike) else path
+        )
+        cdef string filepath = filename.encode()
+        cdef SinkInfo file = SinkInfo.__new__(SinkInfo)
+        cdef unique_ptr[data_sink] file_sink
+        with nogil:
+            file_sink = data_sink.create(filepath)
+            file.sink_storage.push_back(move(file_sink))
+            file.c_obj = sink_info(file.sink_storage.back().get())
         self.file = file
 
     def close(self):

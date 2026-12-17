@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any, TypeGuard
 
 import numpy as np
@@ -510,9 +511,22 @@ def is_pandas_nullable_extension_dtype(
     return False
 
 
+def _is_fixed_offset_timestamp(dtype: pd.ArrowDtype) -> bool:
+    typ = dtype.pyarrow_dtype
+    return pa.types.is_timestamp(typ) and bool(
+        re.fullmatch(r"[+-](?:[01][0-9]|2[0-3]):[0-5][0-9]", typ.tz or "")
+    )
+
+
 def dtype_to_pylibcudf_type(dtype: DtypeObj) -> plc.DataType:
     if isinstance(dtype, pd.ArrowDtype):
-        dtype = pyarrow_dtype_to_cudf_dtype(dtype)
+        # Numeric Arrow offsets have no zoneinfo key. Only the unit is
+        # needed to cast or slice the underlying UTC timestamps.
+        dtype = (
+            _get_base_dtype(dtype)
+            if _is_fixed_offset_timestamp(dtype)
+            else pyarrow_dtype_to_cudf_dtype(dtype)
+        )
     if isinstance(dtype, cudf.ListDtype):
         return plc.DataType(plc.TypeId.LIST)
     elif isinstance(dtype, cudf.IntervalDtype):

@@ -2848,7 +2848,10 @@ class RangeIndex(Index):
     @cached_property
     @_performance_tracking
     def values(self) -> cupy.ndarray:
-        return cupy.arange(self.start, self.stop, self.step)
+        # The step may be wider than the labels.
+        return cupy.arange(self.start, self.stop, self.step).astype(
+            self.dtype, copy=False
+        )
 
     @_performance_tracking
     def to_numpy(
@@ -2876,6 +2879,8 @@ class RangeIndex(Index):
         -------
         numpy.ndarray
         """
+        if dtype is None:
+            dtype = self.dtype
         return (
             self._to_numpy(dtype, na_value).copy()
             if copy
@@ -2983,6 +2988,8 @@ class RangeIndex(Index):
     @_performance_tracking
     def get_indexer(self, target, limit=None, method=None, tolerance=None):
         target_col = as_column(target)
+        if method is None and target_col.dtype.kind == "b":
+            return cupy.full(len(target_col), -1, dtype=np.int64)
         if method is not None or not is_dtype_obj_numeric(
             target_col.dtype, include_decimal=False
         ):

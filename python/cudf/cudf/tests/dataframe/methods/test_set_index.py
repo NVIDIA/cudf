@@ -4,6 +4,7 @@
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import cudf
@@ -154,6 +155,109 @@ def test_df_set_index_from_name():
     sliced_strided = df2.loc[2:6]
     assert len(sliced_strided) == 3
     assert list(sliced_strided.index.values) == [2, 4, 6]
+
+
+_RANGE_VALUES = [
+    [0, 1, 2],
+    [5, 7, 9],
+    [5, 3, 1],
+    [0, 2, 7],
+    [3, 3, 3],
+    [5],
+    [],
+]
+
+
+@pytest.mark.parametrize("values", _RANGE_VALUES)
+@pytest.mark.parametrize(
+    "dtype",
+    ["int32", "int64", "uint8", "float32", "Int64", pd.ArrowDtype(pa.int32())],
+)
+@pytest.mark.parametrize("explicit_index", [False, True])
+def test_set_index_range(values, dtype, explicit_index):
+    expected = pd.DataFrame(
+        {"key": pd.Series(values, dtype=dtype), "value": range(len(values))}
+    )
+    actual = cudf.from_pandas(expected)
+    expected_key = (
+        pd.Index(expected["key"], name="key") if explicit_index else "key"
+    )
+    actual_key = cudf.from_pandas(expected_key) if explicit_index else "key"
+    result = actual.set_index(actual_key)
+    expected = expected.set_index(expected_key)
+    assert_eq(expected, result)
+    pd.testing.assert_index_equal(
+        expected.index, result.index.to_pandas(), exact=True
+    )
+
+
+@pytest.mark.parametrize(
+    "key", ["key", pd.RangeIndex(0, 2**33, 2**32, name="idx")]
+)
+def test_set_index_preserves_large_labels(key):
+    frame = pd.DataFrame({"key": [0, 2**32]})
+    gdf = cudf.from_pandas(frame)
+    with cudf.option_context("default_integer_bitwidth", 32):
+        result = gdf.set_index(key, verify_integrity=True)
+        assert_eq(frame.set_index(key).reset_index(), result.reset_index())
+
+
+def test_set_index_range_preserves_width():
+    frame = cudf.DataFrame(
+        {"key": np.arange(3, dtype="int32"), "v": [2, 0, 1]}
+    )
+    result = frame.set_index("key")
+    assert result.index.dtype == frame["key"].dtype
+    assert result.iloc[:0].index.dtype == frame["key"].dtype
+    assert result.sort_values("v").index.dtype == frame["key"].dtype
+
+
+@pytest.mark.parametrize("dtype", ["int8", "int32"])
+def test_set_index_range_arrays(dtype):
+    bounds = np.iinfo(dtype)
+    keys = np.array([bounds.min, bounds.max], dtype=dtype)
+    index = cudf.DataFrame({"k": keys}).set_index("k").index
+    np.testing.assert_array_equal(index.to_numpy(), keys, strict=True)
+    np.testing.assert_array_equal(index.to_cupy().get(), keys, strict=True)
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_set_index_range_level(append):
+    frame = cudf.DataFrame({"k": np.arange(3, dtype="int32"), "v": [2, 0, 1]})
+    indexed = frame.set_index("k")
+    if append:
+        result = indexed.set_index("v", append=True)
+    else:
+        result = frame.set_index([indexed.index, "v"])
+    assert result.index.get_level_values(0).dtype == frame["k"].dtype
+
+
+def test_set_index_append_keeps_multiindex():
+    expected = pd.DataFrame(
+        {"key": np.arange(3, dtype="int32"), "value": [4, 5, 6]}
+    )
+    actual = cudf.from_pandas(expected)
+    result = actual.set_index("key", append=True)
+    assert isinstance(result.index, cudf.MultiIndex)
+    assert_eq(expected.set_index("key", append=True), result)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [2**63 - 3, 2**63 - 2, 2**63 - 1],
+        [-(2**63) + 2, -(2**63) + 1, -(2**63)],
+        [-(2**63), 2**63 - 1],
+        [2**63 - 1, -(2**63)],
+        [0, 2**63 - 1, -2, 2**63 - 3, -4],
+        np.array([0, 127, -2], dtype="int8"),
+    ],
+)
+def test_set_index_range_extreme_values(values):
+    frame = cudf.DataFrame({"key": values})
+    result = frame.set_index("key")
+    assert result.index.dtype == frame["key"].dtype
+    np.testing.assert_array_equal(result.index.to_numpy(), values)
 
 
 def test_categorical_index():

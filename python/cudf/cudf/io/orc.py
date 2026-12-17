@@ -326,6 +326,7 @@ def read_orc(
                 else:
                     df._set_index(
                         list(index_col_names.values()),
+                        infer_range=False,
                         inplace=True,
                     )
 

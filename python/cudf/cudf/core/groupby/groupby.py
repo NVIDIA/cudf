@@ -826,6 +826,8 @@ class GroupBy(Serializable, Reducible, Scannable):
         """
         from cudf.core.series import Series
 
+        if self.grouping._masked_sizes is not None:
+            return self.grouping._masked_sizes.copy()
         col = column_empty(len(self.obj), np.dtype(np.int8))
         result = (
             Series._from_column(col, name=getattr(self.obj, "name", None))
@@ -1115,12 +1117,18 @@ class GroupBy(Serializable, Reducible, Scannable):
                 "All requested aggregations are unsupported."
             )
 
+        is_scan = _is_all_scan_aggregate(aggregations)
+        if not is_scan and self.grouping._masked_sizes is not None:
+            self.grouping._validate_masked_reductions(
+                values, included_aggregations
+            )
+
         key_dtypes = [col.dtype for col in self.grouping._key_columns]
         with access_columns(*values, mode="read", scope="internal"):
             with self._groupby as plc_groupby:
                 keys, results = (
                     plc_groupby.scan(requests)
-                    if _is_all_scan_aggregate(aggregations)
+                    if is_scan
                     else plc_groupby.aggregate(requests)
                 )
 
@@ -1291,10 +1299,6 @@ class GroupBy(Serializable, Reducible, Scannable):
             grouped_key_cols,
             included_aggregations,
         ) = self._aggregate(columns, normalized_aggs)
-        if isinstance(self.grouping, _ResampleGrouping):
-            self.grouping._validate_masked_reductions(
-                columns, included_aggregations
-            )
 
         result_index = self.grouping.keys._from_columns_like_self(
             grouped_key_cols,
@@ -1661,6 +1665,13 @@ class GroupBy(Serializable, Reducible, Scannable):
             agg_op = _FirstLastAggSpec(op, skipna=False)
 
         result = self.agg(agg_op)
+        sizes = self.grouping._masked_sizes
+        if sizes is not None and op in {"sum", "prod", "min", "max", "mean"}:
+            # Only null-free NumPy blocks reach this point. pandas uses
+            # the original segment sizes, even when skipna is false.
+            if min_count and min_count > 0:
+                result = result.where(sizes >= min_count, None)
+            return result
         if op in _NULL_PROPAGATING_REDUCTIONS and not skipna:
             # libcudf reductions always drop nulls. With ``skipna=False`` a
             # group containing any null in a column yields a null result for
@@ -4613,6 +4624,8 @@ class Grouper:
 
 
 class _Grouping(Serializable):
+    _masked_sizes: Series | None = None
+
     @property
     def _selection_keys(self):
         return self.keys

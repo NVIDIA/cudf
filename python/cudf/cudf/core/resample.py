@@ -222,7 +222,7 @@ class _ResampleGrouping(_Grouping):
 
     def _select_rows(self, obj, mask):
         # pandas applies the mask in time order, then reduces the compacted
-        # values at the original bin offsets. Only the last bin can shrink.
+        # values at the original bin offsets. size() still sees every bin.
         times = (
             obj._data[self._named_columns[0]]
             if self._named_columns
@@ -234,13 +234,15 @@ class _ResampleGrouping(_Grouping):
             obj = obj.take(order)
             bins = bins.take(order)
         selected = obj[mask]
-        last_start = int(
-            bins.searchsorted(bins.slice(-1, len(bins))).element_indexing(0)
-        )
-        if last_start >= len(selected):
-            raise IndexError("Bin starts beyond the selected rows")
+        starts = bins.searchsorted(self.bin_labels._column)
+        stops = bins.searchsorted(self.bin_labels._column, side="right")
+        last_start = int(starts.element_indexing(-1))
         result = self.copy(deep=False)
         result._key_columns = [bins.slice(0, len(selected))]
+        result._masked_sizes = cudf.Series._from_column(
+            (stops - starts).astype(np.dtype(np.int64)),
+            index=result.bin_labels,
+        )
         result._last_bin_counts = (
             len(selected) - last_start,
             len(bins) - last_start,
@@ -250,16 +252,37 @@ class _ResampleGrouping(_Grouping):
     def _validate_masked_reductions(self, columns, aggregations):
         if self._last_bin_counts is None:
             return
-        # A retained missing value disables pandas' reduceat path. The
-        # remaining kernel checks the shorter input against the original
-        # grouping labels, with a different error for extrema.
+        # pandas uses reduceat only for these operations on null-free
+        # NumPy numeric blocks. Other kernels check the original labels.
         for col, aggs in zip(columns, aggregations, strict=True):
-            if col.has_nulls(include_nan=True):
-                for _, kind in aggs:
-                    if kind in {"MIN", "MAX"}:
-                        raise AssertionError("len(index) != len(labels)")
-                    if kind in {"SUM", "PRODUCT", "MEAN"}:
-                        raise ValueError("len(index) != len(labels)")
+            for _, kind in aggs:
+                if col.dtype.kind in "mM" and (
+                    kind in {"PRODUCT", "VAR"}
+                    or (kind == "SUM" and col.dtype.kind == "M")
+                ):
+                    op = "prod" if kind == "PRODUCT" else kind.lower()
+                    if col.dtype.kind == "M":
+                        raise TypeError(
+                            f"datetime64 type does not support operation '{op}'"
+                        )
+                    raise TypeError(
+                        f"timedelta64 type does not support {op} operations"
+                    )
+                if kind in {"VAR", "STD"}:
+                    raise ValueError("len(index) != len(labels)")
+                if kind not in {"SUM", "PRODUCT", "MEAN", "MIN", "MAX"}:
+                    continue
+                if (
+                    isinstance(col.dtype, np.dtype)
+                    and col.dtype.kind in "iufb"
+                    and not col.has_nulls(include_nan=True)
+                ):
+                    if self._last_bin_counts[0] <= 0:
+                        raise IndexError("Bin starts beyond the selected rows")
+                elif kind in {"MIN", "MAX"}:
+                    raise AssertionError("len(index) != len(labels)")
+                else:
+                    raise ValueError("len(index) != len(labels)")
 
     _reduction_identities = {
         "SUM": 0,
@@ -314,21 +337,22 @@ class _ResampleGrouping(_Grouping):
                         col, kind, observed
                     )
         result.index = index
-        if self._last_bin_counts is not None:
+        if self._last_bin_counts is not None and not isinstance(func, str):
             # pandas uses the original bin size for the mean denominator.
             kept, size = self._last_bin_counts
-            if func == "size":
-                result.iloc[-1] = size
-            elif not isinstance(func, str):
-                for col, kind in zip(result._columns, func, strict=True):
-                    if kind == "MEAN":
-                        col[-1:] = col.slice(-1, len(col)) * kept / size
-                    elif kind == "COUNT":
-                        if len(self._obj) != 1:
-                            raise ValueError(
-                                "Mask and grouping lengths differ"
-                            )
-                        col[-1:] = col.slice(-1, len(col)) * size
+            for (name, col), kind in zip(
+                result._column_labels_and_values, func, strict=True
+            ):
+                if kind == "MEAN":
+                    col[-1:] = col.slice(-1, len(col)) * kept / size
+                elif kind == "COUNT":
+                    if len(self._obj) != 1:
+                        raise ValueError("Mask and grouping lengths differ")
+                    # A single retained row broadcasts over the original bins.
+                    if col.any():
+                        result._data[name] = (
+                            self._masked_sizes._column.copy().astype(col.dtype)
+                        )
         return result
 
     def __init__(self, obj, by=None, level=None):
@@ -344,6 +368,8 @@ class _ResampleGrouping(_Grouping):
         result.bin_labels = self.bin_labels.copy(deep=deep)
         result._freq = self._freq
         result._last_bin_counts = self._last_bin_counts
+        if self._masked_sizes is not None:
+            result._masked_sizes = self._masked_sizes.copy(deep=deep)
         return result
 
     @property
@@ -363,15 +389,27 @@ class _ResampleGrouping(_Grouping):
         header["_freq"] = self._freq
         header["_last_bin_counts"] = self._last_bin_counts
         frames.extend(labels_frames)
+        if self._masked_sizes is not None:
+            header["_masked_sizes"], sizes_frames = (
+                self._masked_sizes.serialize()
+            )
+            header["_sizes_frames"] = len(sizes_frames)
+            frames.extend(sizes_frames)
         return header, frames
 
     @classmethod
     def deserialize(cls, header, frames):
         names = header["names"]
+        out = _ResampleGrouping.__new__(_ResampleGrouping)
+        if "_masked_sizes" in header:
+            n = header["_sizes_frames"]
+            out._masked_sizes = cudf.Series.deserialize(
+                header["_masked_sizes"], frames[-n:]
+            )
+            frames = frames[:-n]
         key_columns = deserialize_columns(
             header["columns"], frames[: -header["__bin_labels_count"]]
         )
-        out = _ResampleGrouping.__new__(_ResampleGrouping)
         out.names = names
         out._named_columns = list(header["_named_columns"])
         out._key_columns = key_columns

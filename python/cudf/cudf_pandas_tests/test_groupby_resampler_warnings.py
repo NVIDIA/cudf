@@ -205,6 +205,7 @@ def test_resampler_literal_tuple_matches_pandas(components, monkeypatch):
     [
         ([False, True], "sum"),
         ([False, True], "count"),
+        ([False, False], "size"),
         ([False, True, True, True], "sum"),
         ([False, True, True, True], "size"),
         ([False, True, True, True], "mean"),
@@ -253,3 +254,20 @@ def test_resampler_tuple_prefix_validated_before_dispatch(monkeypatch):
             grouped[("a", "b")]
         errors.append(str(error.value))
     assert errors[0] == errors[1]
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize("op", ["cumsum", "cumprod", "cummin", "cummax"])
+def test_masked_resampler_null_scan(monkeypatch, op):
+    dates = pd.date_range("2026-01-01", periods=3, freq="h").to_numpy()
+    data = {True: [1.0, np.nan, 3.0], False: [4.0, 5.0, 6.0]}
+
+    def scan(module):
+        frame = module.DataFrame(data, index=dates)
+        return frame.resample("D")[[True, True, False]].agg(op)
+
+    expected = scan(pd)
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        result = scan(xpd)
+    assert_eq(expected, result._fsproxy_slow)

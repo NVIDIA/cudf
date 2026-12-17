@@ -761,6 +761,40 @@ TYPED_TEST(StreamingGroupbyFloatingPointTest, MergeAfterFailedFirstBatch)
   verify_against_groupby(keys, results, {batch, batch}, KEY_COL, requests);
 }
 
+TEST_F(StreamingGroupbyTest, RetryAfterMetadataAllocationFailure)
+{
+  cudf::test::fixed_width_column_wrapper<int32_t> keys{0, 1};
+  cudf::test::fixed_width_column_wrapper<int32_t> original{1, 2};
+  cudf::test::fixed_width_column_wrapper<float> retry{3.0f, 4.0f};
+  std::vector<cudf::groupby::streaming_aggregation_request> requests;
+  requests.push_back(make_req(
+    1,
+    cudf::make_min_aggregation<cudf::groupby_aggregation>(cudf::nan_semantics::TOTALLY_ORDERED)));
+
+  // Fail the device copy of the NaN semantics, after the input types of the first batch are
+  // recorded; the retry must use the input types of the second batch
+  bool fail = true;
+  rmm::mr::cuda_memory_resource upstream;
+  rmm::mr::callback_memory_resource mr{
+    [&](cuda::stream_ref stream, std::size_t bytes, std::size_t alignment, void*) -> void* {
+      if (fail && bytes == sizeof(cudf::nan_semantics)) {
+        fail = false;
+        throw rmm::bad_alloc{"Injected failure while copying NaN semantics"};
+      }
+      return upstream.allocate(stream, bytes, alignment);
+    },
+    [&](cuda::stream_ref stream, void* ptr, std::size_t bytes, std::size_t alignment, void*) {
+      upstream.deallocate(stream, ptr, bytes, alignment);
+    }};
+  cudf::groupby::streaming_groupby gb{
+    KEY_COL, requests, DEFAULT_MAX_DISTINCT_KEYS, cudf::null_policy::EXCLUDE, mr};
+  ASSERT_THROW(gb.aggregate(cudf::table_view{{keys, original}}), rmm::bad_alloc);
+  gb.aggregate(cudf::table_view{{keys, retry}});
+  auto [result_keys, results] = gb.finalize();
+  ASSERT_EQ(results.front().results.front()->type().id(), cudf::type_id::FLOAT32);
+  check(result_keys, results, cudf::table_view{{keys}}, {retry});
+}
+
 TEST_F(StreamingGroupbyTest, ProductTwoBatches)
 {
   using K = int32_t;

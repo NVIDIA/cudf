@@ -1625,6 +1625,13 @@ class Series(SingleColumnFrame, IndexedFrame):
         if len(objs) > 1:
             dtype_mismatch = False
             for obj in objs[1:]:
+                # Even an empty object boolean changes the logical dtype.
+                if (
+                    obj._column._is_pandas_object
+                    != objs[0]._column._is_pandas_object
+                    and obj.dtype == objs[0].dtype
+                ):
+                    dtype_mismatch = True
                 if (
                     obj._is_all_null
                     or len(obj) == 0

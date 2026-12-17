@@ -1503,11 +1503,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         string                 str
         dtype: object
         """
-        result_dict = dict(self._dtypes)
+        result_dict = {
+            name: col._pandas_dtype
+            for name, col in self._column_labels_and_values
+        }
         if cudf.get_option("mode.pandas_compatible"):
             for key, value in result_dict.items():
-                if ColumnBase._is_pandas_object_dtype(value):
-                    result_dict[key] = np.dtype("object")
                 if isinstance(
                     value,
                     (
@@ -9813,7 +9814,11 @@ def _get_non_null_cols_and_dtypes(col_idxs, list_of_columns):
             # non-null Column with the same name is found.
             if idx not in dtypes:
                 dtypes[idx] = cols[idx].dtype
-            if cols[idx].null_count != len(cols[idx]):
+            # Object booleans affect the dtype even in empty or all-null slices.
+            if (
+                cols[idx].null_count != len(cols[idx])
+                or cols[idx]._is_pandas_object
+            ):
                 if idx not in non_null_columns:
                     non_null_columns[idx] = [cols[idx]]
                 else:

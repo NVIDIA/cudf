@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import operator
+
+import numpy as np
 import pandas as xpd
 import pytest
 
@@ -80,3 +83,38 @@ def test_partial_append_preserves_unselected_boolean_column(monkeypatch, size):
                 expected.select_dtypes(include="object"),
             )
     pd.testing.assert_frame_equal(result._fsproxy_slow, expected)
+
+
+@pytest.mark.parametrize("op", [operator.and_, operator.or_, operator.xor])
+@pytest.mark.parametrize("dtype", [None, "bool", "boolean", "bool[pyarrow]"])
+def test_partial_append_boolean_logical_ops(monkeypatch, op, dtype):
+    actual = xpd.DataFrame({"x": [1.0, 2.0], "y": [True, False]})
+    left = pd.Series([True, False, np.nan], dtype=object, name="y")
+    if dtype is None:
+        right = other = True
+    else:
+        right = pd.Series([True, False, True], dtype=dtype)
+        other = xpd.Series(right)
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual.loc[2, "x"] = 3.0
+        forward = op(actual["y"], other)
+        reverse = op(other, actual["y"])
+    pd.testing.assert_series_equal(forward._fsproxy_slow, op(left, right))
+    pd.testing.assert_series_equal(reverse._fsproxy_slow, op(right, left))
+
+
+@pytest.mark.parametrize("value", [np.nan, np.float32(np.nan)])
+def test_partial_append_boolean_missing_assignment(monkeypatch, value):
+    actual = xpd.DataFrame({"x": [1.0, 2.0], "y": [True, False]})
+    expected = pd.Series([True, False, np.nan], dtype=object, name="y")
+    expected.loc[1] = value
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual.loc[2, "x"] = 3.0
+        actual.loc[1, "y"] = value
+        masked = actual.y.where(actual.x > 1, np.nan)
+    pd.testing.assert_series_equal(
+        masked._fsproxy_slow, expected.where([False, True, True], np.nan)
+    )
+    pd.testing.assert_series_equal(actual.y._fsproxy_slow, expected)

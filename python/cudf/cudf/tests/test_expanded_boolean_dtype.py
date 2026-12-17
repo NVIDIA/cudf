@@ -1,0 +1,64 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import numpy as np
+import pandas as pd
+import pytest
+
+import cudf
+from cudf.core._compat import PANDAS_GE_31
+from cudf.testing._utils import expect_warning_if
+
+
+def _expand_boolean_frame(module):
+    frame = module.DataFrame({"x": [1.0], "y": [True]})
+    with expect_warning_if(
+        module is pd and PANDAS_GE_31,
+        pd.errors.Pandas4Warning,
+        match="Setting an item of incompatible dtype",
+    ):
+        frame.loc[1, "x"] = 2.0
+    return frame
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("rows", [slice(None), slice(0), slice(1, None)])
+@pytest.mark.parametrize("as_series", [False, True])
+def test_expanded_boolean_concat(reverse, rows, as_series):
+    def concat(module):
+        plain = module.DataFrame({"y": [False]})
+        expanded = _expand_boolean_frame(module).iloc[rows]
+        frames = [plain, expanded[["y"]]]
+        if reverse:
+            frames.reverse()
+        if as_series:
+            frames = [frame["y"] for frame in frames]
+        return module.concat(frames, ignore_index=True)
+
+    actual = concat(cudf)
+    expected = concat(pd)
+    if as_series:
+        pd.testing.assert_series_equal(actual.to_pandas(), expected)
+    else:
+        pd.testing.assert_frame_equal(actual.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("filled", [False, True])
+def test_expanded_boolean_serialize(compatible, filled):
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        expected = _expand_boolean_frame(pd)
+        actual = _expand_boolean_frame(cudf)
+        if filled:
+            for frame in (expected, actual):
+                frame.loc[1, "y"] = False
+        result = cudf.DataFrame.host_deserialize(*actual.host_serialize())
+        pd.testing.assert_frame_equal(result.to_pandas(), expected)
+        pd.testing.assert_series_equal(result.dtypes, expected.dtypes)
+        selected = result.select_dtypes(include=[result.dtypes["y"]])
+        pd.testing.assert_frame_equal(selected.to_pandas(), expected[["y"]])
+        pd.testing.assert_series_equal(
+            result["y"].astype(bool).to_pandas(), expected["y"].astype(bool)
+        )
+        if not filled:
+            assert np.isnan(result.loc[1, "y"])

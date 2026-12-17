@@ -2369,11 +2369,17 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     def astype(self, dtype: DtypeObj, copy: bool | None = False) -> ColumnBase:
         if self.dtype == dtype:
             result = self
-            if self._is_pandas_object and not self._is_pandas_object_dtype(
-                dtype
+            # NumPy ignores metadata when comparing plain and object booleans.
+            if (
+                self.dtype is not dtype
+                and self._is_pandas_object
+                != self._is_pandas_object_dtype(dtype)
             ):
-                # A missing value in a pandas object column casts as bool(NaN).
-                col = self.fillna(True) if self.has_nulls() else self
+                # Only a cast to plain bool should turn NaN into True.
+                if self._is_pandas_object and self.has_nulls():
+                    col = self.fillna(True)
+                else:
+                    col = self.copy() if copy else self
                 result = ColumnBase.create(col.plc_column, dtype)
         elif isinstance(dtype, CategoricalDtype):
             result = self.as_categorical_column(dtype)
@@ -2803,9 +2809,11 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             frames.extend(dtype_frames)
             header["dtype-is-cudf-serialized"] = True
         except AttributeError:
+            # dtype.str drops metadata such as the logical object marker.
             header["dtype"] = (
                 col_to_serialize.dtype.str
                 if isinstance(col_to_serialize.dtype, np.dtype)
+                and not col_to_serialize.dtype.metadata
                 else pickle.dumps(col_to_serialize.dtype)
             )
             header["dtype-is-cudf-serialized"] = False
@@ -3176,7 +3184,11 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                         f"{type(other).__name__} to {self.dtype}"
                     )
 
-            if is_na_like(other):
+            if is_na_like(other) or (
+                self._is_pandas_object
+                and isinstance(other, (float, np.floating))
+                and np.isnan(other)
+            ):
                 is_nat = other is pd.NaT or (
                     isinstance(other, (np.datetime64, np.timedelta64))
                     and np.isnat(other)
@@ -3195,6 +3207,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                     cudf.get_option("mode.pandas_compatible")
                     and not is_pandas_nullable_extension_dtype(self.dtype)
                     and self.dtype.kind not in {"i", "f", "u"}
+                    and not self._is_pandas_object
                 ):
                     raise MixedTypeError(
                         "Cannot use None or np.nan with non-Pandas nullable dtypes."

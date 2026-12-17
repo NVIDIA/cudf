@@ -13,7 +13,7 @@ from cudf.testing import assert_eq
 @pytest.mark.parametrize("dtype", [None, "float64"])
 @pytest.mark.parametrize("compatible", [False, True])
 def test_non_native_host_array_constructor(box, dtype, compatible):
-    values = np.array([1.0, 256.0], dtype=">f8")
+    values = np.array([1.0, np.nan, 256.0], dtype=">f8")
     data = {"a": values} if box == "dict" else values[:, None]
     with cudf.option_context("mode.pandas_compatible", compatible):
         actual = cudf.DataFrame(data, dtype=dtype)
@@ -208,3 +208,19 @@ def test_to_cupy_non_native_dtype_argument(dtype, compatible):
             device = obj.to_cupy(dtype=dtype)
             assert device.dtype == np.dtype(dtype).newbyteorder("=")
             np.testing.assert_array_equal(device.get(), obj.to_numpy())
+
+
+@pytest.mark.parametrize("dtype", [">i8", ">f4"])
+def test_non_native_column_serialization(dtype):
+    source = cudf.Series(np.array([1, 256, -4], dtype=dtype))
+    column = source._column
+    header, frames = column.serialize()
+    assert np.dtype(header["dtype"]).isnative
+    restored = type(column).deserialize(header, frames)
+    assert restored.dtype == np.dtype(dtype)
+    assert_eq(cudf.Series._from_column(restored), source)
+    # Older readers only see the native storage dtype.
+    header.pop("logical-dtype")
+    native = type(column).deserialize(header, frames)
+    assert native.dtype.isnative
+    assert_eq(cudf.Series._from_column(native), source.astype(native.dtype))

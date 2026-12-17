@@ -115,9 +115,13 @@ def test_constructor_respects_transfer_block(box, kwargs, monkeypatch):
 
 
 @pytest.mark.parametrize("box", ["frame", "series"])
-@pytest.mark.parametrize("rows", [[0], [1]])
+@pytest.mark.parametrize(
+    "rows,dtype", [([0], "int64"), ([1], "int64"), ([0, 1], "float64")]
+)
 @pytest.mark.parametrize("wrapped", [None, _State.FAST, _State.SLOW])
-def test_pandas_non_native_rows_selected_before_cast(rows, box, wrapped):
+def test_pandas_non_native_rows_selected_before_cast(
+    rows, dtype, box, wrapped, monkeypatch
+):
     source = pd.Series(np.array([1.0, np.nan], dtype=">f8"))
     if box == "frame":
         source = source.to_frame()
@@ -130,7 +134,7 @@ def test_pandas_non_native_rows_selected_before_cast(rows, box, wrapped):
             else cls._fsproxy_wrap(source, None)
         )
         assert actual._fsproxy_state is wrapped
-    kwargs = {"index": rows, "dtype": "int64"}
+    kwargs = {"index": rows, "dtype": dtype}
     # pandas' row selection on a non-native buffer can raise before the cast.
     try:
         expected = pd.DataFrame(source, **kwargs)
@@ -139,6 +143,7 @@ def test_pandas_non_native_rows_selected_before_cast(rows, box, wrapped):
             xpd.DataFrame(actual, **kwargs)
         assert str(caught.value) == str(err)
     else:
+        monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
         assert_eq(xpd.DataFrame(actual, **kwargs)._fsproxy_slow, expected)
 
 

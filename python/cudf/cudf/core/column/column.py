@@ -2784,11 +2784,16 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             frames.extend(dtype_frames)
             header["dtype-is-cudf-serialized"] = True
         except AttributeError:
-            header["dtype"] = (
-                col_to_serialize.dtype.str
-                if isinstance(col_to_serialize.dtype, np.dtype)
-                else pickle.dumps(col_to_serialize.dtype)
-            )
+            dtype = col_to_serialize.dtype
+            if isinstance(dtype, np.dtype):
+                # Device bytes are native. Older readers can use the
+                # physical dtype without interpreting byte-order metadata.
+                header["dtype"] = dtype.str
+                if not dtype.isnative:
+                    header["dtype"] = dtype.newbyteorder("=").str
+                    header["logical-dtype"] = dtype.str
+            else:
+                header["dtype"] = pickle.dumps(dtype)
             header["dtype-is-cudf-serialized"] = False
 
         # Serialize entire plc_column (data, mask, children)
@@ -2814,7 +2819,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             dtype, frames = cls._unpack_buffer(header["dtype"], frames)
         else:
             try:
-                dtype = np.dtype(header["dtype"])
+                dtype = np.dtype(header.get("logical-dtype", header["dtype"]))
             except TypeError:
                 dtype = pickle.loads(header["dtype"])
 

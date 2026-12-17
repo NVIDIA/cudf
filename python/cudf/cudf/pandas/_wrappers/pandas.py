@@ -2941,7 +2941,10 @@ def _proxy_dataframe_init(
             data, index=index, columns=columns, dtype=dtype, copy=copy
         )
         index = columns = dtype = copy = None
-    _original_proxy_dataframe_init(self, data, index, columns, dtype, copy)
+    if copy is None and dtype is None:
+        _original_proxy_dataframe_init(self, data, index, columns)
+    else:
+        _original_proxy_dataframe_init(self, data, index, columns, dtype, copy)
 
 
 @functools.wraps(_original_DataFrame_init)

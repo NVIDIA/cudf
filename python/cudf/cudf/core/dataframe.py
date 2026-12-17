@@ -1934,7 +1934,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         elif can_convert_to_column(arg):
             mask = arg
-            if is_list_like(mask):
+            if self._data.multiindex and isinstance(mask, list):
+                # Mixing tuple labels with scalars is valid for columns but
+                # cannot be represented by a regular NumPy array.
+                mask = pd.Index(mask, tupleize_cols=False)
+            elif is_list_like(mask):
                 mask = np.array(mask)
 
             if getattr(mask.dtype, "kind", None) == "b":
@@ -1964,29 +1968,39 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     for col_name in self._data:
                         self._data[col_name][mask] = value
             else:
-                if isinstance(value, (cupy.ndarray, np.ndarray)):
+                target = self
+                if (
+                    self._data.multiindex
+                    and len(arg) > 1
+                    and any(key not in self._data for key in arg)
+                ):
+                    # A later key or expansion warning may raise. Publish
+                    # the replacements only after the full batch succeeds.
+                    target = self.copy(deep=False)
+                is_array = isinstance(value, (cupy.ndarray, np.ndarray))
+                if is_array or isinstance(value, DataFrame):
+                    if is_array:
+                        value = cudf.DataFrame(value)
                     _setitem_with_dataframe(
-                        input_df=self,
-                        replace_df=cudf.DataFrame(value),
-                        input_cols=arg,
-                        mask=None,
-                        ignore_index=True,
-                    )
-                elif isinstance(value, DataFrame):
-                    _setitem_with_dataframe(
-                        input_df=self,
+                        input_df=target,
                         replace_df=value,
                         input_cols=arg,
                         mask=None,
+                        ignore_index=is_array,
                     )
+                elif target._data.multiindex and is_scalar(value):
+                    for col in arg:
+                        target[col] = value
                 else:
                     for col in arg:
                         if is_scalar(value):
-                            self._data[col] = as_column(
+                            target._data[col] = as_column(
                                 value, length=len(self)
                             )
                         else:
-                            self._data[col] = as_column(value)
+                            target._data[col] = as_column(value)
+                if target is not self:
+                    self._data, self._index = target._data, target._index
 
         else:
             raise TypeError(
@@ -4136,6 +4150,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             If ``None``/``True``, converts ``np.nan`` values to
             ``null`` values.
             If ``False``, leaves ``np.nan`` values as is.
+
+        .. pandas-compat::
+            :meth:`pandas.DataFrame.insert`
+
+            When a Series supplies rows for an empty frame, native cuDF
+            fills existing columns with nulls and retains their dtypes.
+            In pandas-compatible mode, pandas dtype promotion applies.
         """
         if allow_duplicates is not False:
             raise NotImplementedError(
@@ -4251,8 +4272,16 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 raise ValueError(f"Cannot insert '{name}', already exists")
 
         if len(self) == 0:
-            if not num_cols and self._data.multiindex and len(value):
-                # The first labels determine the level dtypes.
+            if (
+                not num_cols
+                and self._data.multiindex
+                and all(
+                    dtype == np.dtype("O")
+                    for dtype in self._data.level_dtypes or ()
+                )
+            ):
+                # Untyped empty levels take their dtypes from the first
+                # labels, even when a scalar leaves the row axis empty.
                 self._data = ColumnAccessor(
                     {}, multiindex=True, level_names=self._data.level_names
                 )
@@ -9349,6 +9378,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         name = "proportion" if normalize else "count"
 
         df = self[columns].copy()
+        if df._data.multiindex:
+            # Keep the tuple labels for grouping without expanding a
+            # MultiIndex when adding internal bookkeeping columns.
+            df.columns = pd.Index(df._column_names, tupleize_cols=False)
         taken = set(df._column_names)
 
         def _free_name(base: str) -> str:
@@ -9855,20 +9888,23 @@ def _setitem_with_dataframe(
                 input_df._data[col_1][mask] = as_column(replace_df[col_2])
             else:
                 input_df._data[col_1] = as_column(replace_df[col_2])
+        elif mask is not None:
+            raise ValueError("Can not insert new column with a bool mask")
+        elif input_df._data.multiindex:
+            # A partial label can name an existing group. Use the same
+            # resolution and expansion rules as direct column assignment.
+            input_df[col_1] = (
+                replace_df._data[col_2] if ignore_index else replace_df[col_2]
+            )
         else:
-            if mask is not None:
-                raise ValueError("Can not insert new column with a bool mask")
-            else:
-                # handle append case
-                input_df._insert(
-                    loc=input_df._num_columns,
-                    name=col_1,
-                    value=replace_df[col_2],
-                    # Nonempty frames were aligned above. An empty frame
-                    # takes the replacement's row labels on first insertion.
-                    ignore_index=bool(len(input_df)),
-                    check_key=True,
-                )
+            input_df._insert(
+                loc=input_df._num_columns,
+                name=col_1,
+                value=replace_df[col_2],
+                # Nonempty frames were aligned above. An empty frame
+                # takes the replacement's row labels on first insertion.
+                ignore_index=bool(len(input_df)),
+            )
 
 
 def _index_from_listlike_of_series(

@@ -25,6 +25,8 @@ from cudf.testing import assert_eq
         ("frame", ("new",)),
         ("list", "new"),
         ("list", ("new",)),
+        ("scalar-list", "new"),
+        ("scalar-list", ("new",)),
         ("setitem", ("new",)),
         ("insert", ("new",)),
     ],
@@ -52,6 +54,8 @@ def test_multiindex_column_expansion_warning(operation, key, empty):
                 if isinstance(frame, pd.DataFrame)
                 else cudf.from_pandas(rhs)
             )
+        elif operation == "scalar-list":
+            frame[[key]] = 9
         elif operation == "insert":
             frame.insert(len(frame.columns), key, [2, 3])
         else:
@@ -85,7 +89,7 @@ def test_multiindex_column_expansion_warning(operation, key, empty):
     assert_eq(actual, expected)
 
 
-@pytest.mark.parametrize("key", ["a", ("a",)])
+@pytest.mark.parametrize("key", ["a", ("a",), ["a"], [("a",)]])
 def test_multiindex_existing_group(key):
     expected = pd.DataFrame(
         [[1, 3, 5], [4, 5, 6]],
@@ -349,3 +353,61 @@ def test_assign_warning_precedes_callback():
         ):
             warnings.simplefilter("error", pd.errors.Pandas4Warning)
             frame.assign(new=lambda _: pytest.fail("callback ran"))
+
+
+@pytest.mark.parametrize("prefix", ["a", "__count"])
+@pytest.mark.parametrize("sort", [False, True])
+def test_multiindex_value_counts_internal_keys(sort, prefix):
+    columns = pd.MultiIndex.from_tuples(
+        [(prefix, ""), ("__pos", "y"), ("__seq", "")]
+    )
+    expected = pd.DataFrame([[1, 2, 3], [4, 5, 6], [1, 2, 3]], columns=columns)
+    actual = cudf.from_pandas(expected)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert_eq(
+            actual.value_counts(sort=sort), expected.value_counts(sort=sort)
+        )
+
+
+@pytest.mark.parametrize("as_frame", [False, True])
+def test_multiindex_list_expansion_checks_keys_before_writing(as_frame):
+    expected = pd.DataFrame(
+        [[1, 2]], columns=pd.MultiIndex.from_tuples([("a", "x"), ("a", "y")])
+    )
+    actual = cudf.from_pandas(expected)
+    value = cudf.DataFrame([[3, 4]]) if as_frame else 9
+    keys = pd.Index([("a", "x"), ("new",)], tupleize_cols=False)
+    with pytest.raises(ValueError, match="length equal to number of levels"):
+        actual[keys] = value
+    assert_eq(actual, expected)
+    if PANDAS_GE_31:
+        with (
+            warnings.catch_warnings(),
+            pytest.raises(pd.errors.Pandas4Warning),
+        ):
+            warnings.simplefilter("error", pd.errors.Pandas4Warning)
+            actual[[("a", "x"), "new"]] = value
+        assert_eq(actual, expected)
+
+
+def test_multiindex_empty_group_duplicate_series_index():
+    columns = pd.MultiIndex.from_tuples([("a", "x"), ("a", "y")])
+    expected = pd.DataFrame(columns=columns, dtype="int64")
+    actual = cudf.from_pandas(expected)
+    value = pd.Series([10, 20, 30], index=[1, 1, 2])
+    expected["a"] = value
+    actual["a"] = cudf.from_pandas(value)
+    assert_eq(actual, expected)
+
+
+def test_multiindex_list_expansion_with_group():
+    expected = pd.DataFrame(
+        [[1, 2]], columns=pd.MultiIndex.from_tuples([("a", "x"), ("a", "y")])
+    )
+    actual = cudf.from_pandas(expected)
+    value = pd.DataFrame([[3, 4]])
+    keys = ["a", ("new", "z")]
+    expected[keys] = value
+    actual[keys] = cudf.from_pandas(value)
+    assert_eq(actual, expected)

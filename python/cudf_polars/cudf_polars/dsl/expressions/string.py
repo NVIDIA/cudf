@@ -468,13 +468,7 @@ class StringFunction(Expr):
                 return columns[0]
             broadcasted = broadcast(
                 *columns,
-                target_length=(
-                    non_unit_sizes[0]
-                    if check_output_size and non_unit_sizes
-                    else max(non_unit_sizes)
-                    if non_unit_sizes
-                    else None
-                ),
+                target_length=max(non_unit_sizes) if non_unit_sizes else None,
                 stream=df.stream,
             )
 

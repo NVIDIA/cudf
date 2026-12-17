@@ -20,12 +20,6 @@ build_conda_package() (
   local -a build_args=("${RATTLER_ARGS[@]}")
   local index
 
-  # Local reproductions can read the S3 cache but do not have the CI token for sccache-dist.
-  if [[ "${CI:-false}" == "true" ]]; then
-    export SCCACHE_DIST_AUTH_TYPE="${SCCACHE_DIST_AUTH_TYPE:-token}"
-  else
-    unset SCCACHE_DIST_AUTH_TYPE
-  fi
   # Separate output channels avoid concurrent repodata updates by rattler-build.
   for index in "${!build_args[@]}"; do
     if [[ "${build_args[index]}" == "--output-dir" ]]; then

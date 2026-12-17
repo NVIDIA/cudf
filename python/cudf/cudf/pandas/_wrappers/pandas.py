@@ -538,15 +538,22 @@ def _construct_index(cls, args, kwargs):
         if (
             dtype is None
             and isinstance(data, (list, tuple))
-            and any(isinstance(value, datetime.date) for value in data)
-            and cudf.api.types.infer_dtype(data, skipna=True) == "date"
-        ):
-            # pandas keeps Python dates in an object Index. Inferring GPU
-            # datetimes here would lose that dtype and suppress subsequent
-            # indexing/coercion deprecation warnings.
-            raise NotImplementedError(
-                "An object Index of Python dates requires pandas"
+            and any(
+                isinstance(value, datetime.date)
+                and not isinstance(value, datetime.datetime)
+                for value in data
             )
+            and cudf.api.types.infer_dtype(
+                np.asarray(data, dtype=object), skipna=True
+            )
+            == "date"
+        ):
+            # pandas infers object, not datetime64. Let the normal column
+            # constructor validate whether that dtype can hold these dates.
+            if len(args) > 1:
+                args = (data, object, *args[2:])
+            else:
+                kwargs = {**kwargs, "dtype": object}
     return cls(*args, **kwargs)
 
 

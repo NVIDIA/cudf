@@ -128,6 +128,33 @@ def test_arrow_timezone_csv_and_groupby(zone):
     )
     assert actual.when.dtype == dtype
 
+    actual = actual.set_index("when")
+    expected = expected.set_index("when")
+    assert actual.to_csv(index=True, na_rep="NA") == expected.to_csv(
+        index=True, na_rep="NA"
+    )
+    assert actual.index.dtype == dtype
+
+
+@pytest.mark.parametrize("as_index", [False, True])
+def test_arrow_timezone_csv_local_overflow(as_index):
+    dtype = pd.ArrowDtype(pa.timestamp("ns", "Asia/Kathmandu"))
+    source = pd.DataFrame(
+        {"when": pd.Series([pd.Timestamp.max.value], dtype=dtype), "a": [1]}
+    )
+    if as_index:
+        source = source.set_index("when")
+    result = cudf.from_pandas(source)
+    if PANDAS_GE_31:
+        # pandas 3.0 silently wraps local nanoseconds into the wrong year.
+        with pytest.raises(pd.errors.OutOfBoundsDatetime):
+            source.to_csv()
+    with pytest.raises(pd.errors.OutOfBoundsDatetime):
+        result.to_csv()
+    assert result.to_csv(index=False, columns=["a"]) == source.to_csv(
+        index=False, columns=["a"]
+    )
+
 
 def test_timezone_scalar_keeps_utc_tzinfo():
     from datetime import datetime, timezone

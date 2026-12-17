@@ -8,8 +8,27 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas.fast_slow_proxy import _slow_arg
 from cudf.pandas.module_accelerator import disable_module_accelerator
+from cudf.testing import assert_eq
+
+
+@pytest.mark.parametrize("box", [list, tuple])
+@pytest.mark.parametrize("dtype", [None, "datetime64[us]"])
+def test_python_date_index_constructor(box, dtype, monkeypatch):
+    if dtype is None and not PANDAS_GE_31:
+        pytest.skip("Python date object index handling for pandas 3.1")
+    values = box([datetime.date(2020, 1, 1), None])
+    with disable_module_accelerator():
+        expected = pd.Index(values, dtype=dtype, name="date")
+    if dtype is not None:
+        # An object Index of Python dates requires pandas. A requested
+        # datetime64 dtype can be represented on the GPU.
+        monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    actual = pd.Index(values, dtype=dtype, name="date")
+    with disable_module_accelerator():
+        assert_eq(_slow_arg(actual), expected)
 
 
 @pytest.mark.parametrize("container", ["list", "array", "index"])

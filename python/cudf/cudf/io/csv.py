@@ -25,7 +25,6 @@ from cudf.core.dtypes import (
     _BaseDtype,
     dtype as cudf_dtype,
 )
-from cudf.core.index import CategoricalIndex
 from cudf.options import get_option
 from cudf.utils import ioutils
 from cudf.utils.dtypes import (
@@ -394,6 +393,21 @@ def read_csv(
     return df
 
 
+def _csv_column(column):
+    dtype = column.dtype
+    if isinstance(dtype, (ListDtype, StructDtype)):
+        raise NotImplementedError(
+            f"Writing to csv format is not yet supported with {dtype} columns."
+        )
+    if isinstance(dtype, CategoricalDtype):
+        # https://github.com/NVIDIA/cudf/issues/6661
+        return column.astype(dtype.categories.dtype)
+    if isinstance(dtype, pd.ArrowDtype) and is_dtype_obj_datetime_tz(dtype):
+        # libcudf would write UTC ticks, dropping the local offset.
+        return column.astype(DEFAULT_STRING_DTYPE)
+    return column
+
+
 @_performance_tracking
 @ioutils.doc_to_csv()
 def to_csv(
@@ -487,29 +501,14 @@ def to_csv(
                 "Dataframe doesn't have the labels provided in columns"
             )
 
-    casts = {}
-    for name, dtype in df._dtypes:
-        if isinstance(dtype, (ListDtype, StructDtype)):
-            raise NotImplementedError(
-                "Writing to csv format is not yet supported with "
-                f"{dtype} columns."
-            )
-        if isinstance(dtype, CategoricalDtype):
-            # https://github.com/NVIDIA/cudf/issues/6661
-            casts[name] = dtype.categories.dtype
-        elif isinstance(dtype, pd.ArrowDtype) and is_dtype_obj_datetime_tz(
-            dtype
-        ):
-            # libcudf would write UTC ticks, dropping the local offset.
-            casts[name] = DEFAULT_STRING_DTYPE
-
-    if casts or isinstance(df.index, CategoricalIndex):
-        df = df.copy(deep=False)
-        for name, dtype in casts.items():
-            df._data[name] = df._data[name].astype(dtype)
-
-        if isinstance(df.index, CategoricalIndex):
-            df.index = df.index.astype(df.index.categories.dtype)
+    # Prepare the selected columns before opening the writer. Index levels
+    # need the same formatting as data columns.
+    iter_columns = (
+        itertools.chain(df.index._columns, df._columns)
+        if index
+        else df._columns
+    )
+    columns_list = [_csv_column(column) for column in iter_columns]
 
     rows_per_chunk = chunksize if chunksize else len(df)
 
@@ -518,6 +517,7 @@ def to_csv(
             file_obj = ioutils.get_IOBase_writer(file_obj)
             _plc_write_csv(
                 df,
+                columns_list,
                 path_or_buf=file_obj,
                 sep=sep,
                 na_rep=na_rep,
@@ -531,6 +531,7 @@ def to_csv(
     else:
         _plc_write_csv(
             df,
+            columns_list,
             path_or_buf=path_or_buf,
             sep=sep,
             na_rep=na_rep,
@@ -549,6 +550,7 @@ def to_csv(
 
 def _plc_write_csv(
     table: DataFrame,
+    columns_list,
     path_or_buf=None,
     sep: str = ",",
     na_rep: str = "",
@@ -559,14 +561,6 @@ def _plc_write_csv(
     quoting: int = csv.QUOTE_MINIMAL,
     compression: str | None = None,
 ) -> None:
-    iter_columns = (
-        itertools.chain(table.index._columns, table._columns)
-        if index
-        else table._columns
-    )
-    # Materialize iterator to avoid consuming it during access context setup
-    columns_list = list(iter_columns)
-
     plc_compression = (
         plc.io.types.CompressionType.ZSTD
         if compression == "zstd"

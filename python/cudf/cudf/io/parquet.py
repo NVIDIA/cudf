@@ -1158,9 +1158,13 @@ def read_parquet(
 
     # Keep physical fields until row filtering is complete. A stored
     # index can have a different logical name, or no name at all.
-    deferred_indexes: list[set[str]] | None = (
-        [] if ast_filter is None and filters else None
-    )
+    post_filter_columns = None
+    if engine == "cudf" and ast_filter is None and filters:
+        # Reconstructed Hive keys are data even when a stored index has
+        # the same name. Each read adds the fields it uses as data.
+        post_filter_columns = {
+            name for keys in partition_keys or () for name, _ in keys
+        }
     df = _parquet_to_frame(
         filepaths_or_buffers,
         engine,
@@ -1177,7 +1181,7 @@ def read_parquet(
         ignore_missing_columns=ignore_missing_columns,
         case_sensitive_names=case_sensitive_names,
         filters=ast_filter,
-        deferred_indexes=deferred_indexes,
+        post_filter_columns=post_filter_columns,
         filtered_row_groups=filters is not None and row_groups is not None,
         **kwargs,
     )
@@ -1199,9 +1203,8 @@ def read_parquet(
                 for conjunction in filters
             ]
         df = _apply_post_filters(df, filters)
-        if deferred_indexes:
-            # Across Hive partitions, retain fields used as data anywhere.
-            fields_to_drop = set.intersection(*deferred_indexes)
+        if post_filter_columns is not None:
+            fields_to_drop = set(df._column_names) - post_filter_columns
             if fields_to_drop:
                 df = df.drop(columns=list(fields_to_drop))
 
@@ -1411,10 +1414,10 @@ def _parquet_to_frame(
                     categories=partition_categories[name],
                     ordered=False,
                 )
+                # Broadcast at the final width to avoid a full int64 temporary.
+                code = partition_categories[name].index(value)
                 codes = as_column(
-                    partition_categories[name].index(value),
-                    length=_len,
-                    dtype=cat_dtype._codes_dtype,
+                    cat_dtype._codes_dtype.type(code), length=_len
                 )
                 col = ColumnBase.create(
                     codes.plc_column,
@@ -1497,7 +1500,7 @@ def _read_parquet(
     ignore_missing_columns: bool = True,
     case_sensitive_names: bool = True,
     filters: plc_expr.Expression | None = None,
-    deferred_indexes: list[set[str]] | None = None,
+    post_filter_columns: set[str] | None = None,
     filtered_row_groups: bool = False,
     partition_offset: int | None = None,
     *args,
@@ -1616,7 +1619,7 @@ def _read_parquet(
             rows_per_group,
             use_pandas_metadata,
             filtered=filters is not None,
-            deferred_indexes=deferred_indexes,
+            post_filter_columns=post_filter_columns,
             filtered_row_groups=filtered_row_groups,
             columns=columns,
             case_sensitive_names=case_sensitive_names,
@@ -2843,7 +2846,7 @@ def _process_metadata(
     filtered: bool,
     filtered_row_groups: bool,
     columns: Sequence[str] | None,
-    deferred_indexes: list[set[str]] | None,
+    post_filter_columns: set[str] | None,
     case_sensitive_names: bool,
     fieldless_files: set[int] | None,
     partition_offset: int | None = None,
@@ -2936,8 +2939,6 @@ def _process_metadata(
 
     # An available index field takes precedence over another file's range.
     has_index = bool(index_col and set(index_col).issubset(names))
-    if deferred_indexes is not None:
-        deferred_indexes.append(set(index_col or ()) if has_index else set())
     if (
         first_index
         and use_pandas_metadata
@@ -2956,6 +2957,12 @@ def _process_metadata(
             requested.update(dict.fromkeys(map(key, index_col)))
         names = [available[col] for col in requested if col in available]
         df = df[names] if names else DataFrame()
+
+    if post_filter_columns is not None:
+        physical = index_col if has_index and index_col else ()
+        post_filter_columns.update(
+            name for name in names if name not in physical
+        )
 
     empty_columns = columns is not None and len(columns) == 0
     recover_empty_rows = (
@@ -2990,7 +2997,7 @@ def _process_metadata(
                 idx = MultiIndex.from_frame(
                     index_data, names=list(actual_index_names)
                 )
-            if deferred_indexes is None:
+            if post_filter_columns is None:
                 df = df.drop(columns=index_col)
             df.index = idx
             recover_empty_rows = False

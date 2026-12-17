@@ -222,6 +222,10 @@ nrows : int, default None
     RangeIndex metadata. If the selected labels cannot form one RangeIndex,
     the index needs eight bytes per row even in low-memory mode. Use
     ``nrows`` to bound the number of labels read.
+
+    Hive partition columns also allocate storage for each recovered row.
+    To limit a read when you do not need partition columns, pass
+    ``dataset_kwargs={{"partitioning": None}}`` together with ``nrows``.
 allow_mismatched_pq_schemas : boolean, default False
     If True, enables reading (matching) columns specified in `columns` and `filters`
     options from the input files with otherwise mismatched schemas.

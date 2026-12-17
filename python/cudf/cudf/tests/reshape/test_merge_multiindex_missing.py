@@ -362,3 +362,23 @@ def test_float32_category_compares_integer_keys_without_rounding():
     assert cudf.Index(left["k"]).get_indexer(
         cudf.CategoricalIndex(right["k"])
     ).tolist() == [1]
+
+
+@pytest.mark.parametrize(
+    "dtype, value",
+    [
+        ("datetime64[ns]", pd.Timestamp("2024-01-01")),
+        ("timestamp[ns][pyarrow]", pd.Timestamp("2024-01-01")),
+        ("timedelta64[ns]", pd.Timedelta(days=1)),
+        ("duration[ns][pyarrow]", pd.Timedelta(days=1)),
+    ],
+)
+def test_sorted_merge_temporal_null_order(dtype, value):
+    keys = ["k", "g"]
+    source = pd.DataFrame(
+        {"k": pd.array([value, None], dtype=dtype), "g": [0, 0]}
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.from_pandas(source)
+        actual = frame.merge(frame, on=keys, sort=True)
+    assert_eq(actual, source.merge(source, on=keys, sort=True))

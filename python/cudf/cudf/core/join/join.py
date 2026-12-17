@@ -8,6 +8,7 @@ from collections.abc import Iterable, Mapping, Set
 from typing import TYPE_CHECKING
 
 import numpy as np
+import pandas as pd
 from pandas.errors import MergeError
 
 import pylibcudf as plc
@@ -310,10 +311,15 @@ class Merge:
 
     def _sort_null_order(self, keys):
         # Only explicit index-to-index joins use index ordering.
-        # Otherwise pandas sorts NaT by its integer sentinel.
+        # NumPy-backed temporal keys sort by their NaT integer sentinel.
+        # Arrow-backed timestamps and durations use a separate null group.
         index_join = self._left_index_flag and self._right_index_flag
         return [
-            "first" if not index_join and key.dtype.kind in "mM" else "last"
+            "first"
+            if not index_join
+            and key.dtype.kind in "mM"
+            and not isinstance(key.dtype, pd.ArrowDtype)
+            else "last"
             for key in keys
         ]
 

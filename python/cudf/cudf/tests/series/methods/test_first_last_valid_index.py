@@ -27,6 +27,11 @@ import cudf
             [None, 1, 2],
             index=pd.MultiIndex.from_tuples([("a", 1), ("b", 2), ("c", 3)]),
         ),
+        pd.Series([1, 2], index=pd.IntervalIndex.from_breaks([0, 1, 2])),
+        pd.Series(
+            [None, 1.0, 2.0, None],
+            index=pd.IntervalIndex.from_breaks([0, 1, 2, 3, 4], closed="left"),
+        ),
     ],
 )
 @pytest.mark.parametrize("method", ["first_valid_index", "last_valid_index"])

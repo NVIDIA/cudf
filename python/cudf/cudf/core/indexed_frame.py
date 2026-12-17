@@ -2282,6 +2282,14 @@ class IndexedFrame(Frame):
     def _find_valid_index(self, *, how: Literal["first", "last"]):
         if len(self) == 0 or self._num_columns == 0:
             return None
+
+        def label_at(position: int):
+            # ``IntervalIndex.__getitem__`` does not support scalar keys yet,
+            # so read the interval directly from the index column.
+            if isinstance(self.index, cudf.IntervalIndex):
+                return self.index._column.element_indexing(position)
+            return self.index[position]
+
         # A row is valid if any of its values is not NA.
         is_valid = None
         for col in self._columns:
@@ -2294,7 +2302,7 @@ class IndexedFrame(Frame):
             ) and not col.has_nulls(include_nan=True):
                 # Every row of this column is valid, so every row of the
                 # frame is: the answer is the first or last label.
-                return self.index[0 if how == "first" else -1]
+                return label_at(0 if how == "first" else -1)
             if col.null_count == len(col):
                 # An all-null column cannot make any row valid.
                 continue
@@ -2319,7 +2327,7 @@ class IndexedFrame(Frame):
             return None
         if how == "last":
             idxpos = len(values) - 1 - idxpos
-        return self.index[idxpos]
+        return label_at(idxpos)
 
     @_performance_tracking
     def first_valid_index(self):

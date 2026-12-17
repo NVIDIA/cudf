@@ -44,6 +44,14 @@ import cudf
             index=pd.MultiIndex.from_tuples([("a", 1), ("b", 2)]),
         ),
         pd.DataFrame({"a": []}, index=pd.MultiIndex.from_arrays([[], []])),
+        pd.DataFrame(
+            {"a": [None, 1, None], "b": [None, None, 2]},
+            dtype="Int64",
+            index=pd.IntervalIndex.from_breaks([0, 1, 2, 3]),
+        ),
+        pd.DataFrame(
+            {"a": [1, 2]}, index=pd.IntervalIndex.from_breaks([0, 1, 2])
+        ),
     ],
 )
 @pytest.mark.parametrize("method", ["first_valid_index", "last_valid_index"])

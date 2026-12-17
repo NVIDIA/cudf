@@ -210,8 +210,8 @@ class StreamingFallbackMode(enum.StrEnum):
     Upon encountering an unsupported operation, the streaming executor will fall
     back to using a single partition, which might use a large amount of memory.
 
-    Diagnostics are issued during planning when input completeness is not proven,
-    even for small inputs.
+    Warnings and errors are issued during planning when inputs are not known to be
+    compact, even for small inputs.
 
     * ``StreamingFallbackMode.WARN`` : Emit a warning and fall back to a single partition.
     * ``StreamingFallbackMode.SILENT``: Silently fall back to a single partition.

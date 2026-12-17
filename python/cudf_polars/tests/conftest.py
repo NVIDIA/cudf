@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import concurrent.futures
-import dataclasses
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -320,9 +319,6 @@ def engine(
 
     Notes
     -----
-    Streaming variants allow single-partition GPU fallback. Use a streaming engine
-    factory with an explicit fallback mode to test streaming support or diagnostics.
-
     For tests that require a :class:`StreamingEngine` only, use the
     :func:`streaming_engine` fixture instead.
     """
@@ -332,9 +328,7 @@ def engine(
     from cudf_polars.engine.core import StreamingEngine
 
     assert isinstance(engine, StreamingEngine)
-    return configure_streaming_engine(
-        engine, dataclasses.replace(options, fallback_mode="silent")
-    )
+    return configure_streaming_engine(engine, options)
 
 
 @pytest.fixture

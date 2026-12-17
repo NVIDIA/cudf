@@ -473,6 +473,10 @@ def _(
 
     # Extract child partitioning
     child, partition_info = rec(ir.children[0])
+    if partition_info[child].compact:
+        from cudf_polars.streaming.parallel import _lower_ir_pwise
+
+        return _lower_ir_pwise(ir, rec)
 
     # Check group-by keys
     if not all(

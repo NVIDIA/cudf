@@ -141,9 +141,9 @@ Environment variables follow these patterns:
 
 #### Notes on `fallback_mode`
 
-`warn` and `raise` apply during planning when an operation requires complete input
-and that input is not proven to be a single complete partition, even for small inputs.
-`silent` allows execution without fallback warnings.
+`warn` and `raise` apply during planning when an operation requires compact inputs
+(all rows in a single partition) and the planner cannot guarantee this, even for
+small inputs. `silent` allows execution without fallback warnings.
 
 ### Category: `engine`
 

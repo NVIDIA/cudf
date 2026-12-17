@@ -100,12 +100,11 @@ def _lower_ir_fallback(
         children.append(child)
 
     if inform and msg:
-        # Diagnose inputs whose completeness is not guaranteed.
         _fallback_inform(msg, rec.state["config_options"])
 
     # Reconstruct and return
     new_node = ir.reconstruct(children)
-    partition_info[new_node] = PartitionInfo(count=1)
+    partition_info[new_node] = PartitionInfo(count=1, compact=True)
     return new_node, partition_info
 
 

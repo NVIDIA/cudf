@@ -520,6 +520,8 @@ async def sort_actor(
     by: list[str],
     executor: StreamingExecutor,
     collective_ids: list[int],
+    *,
+    compact_input: bool,
 ) -> None:
     """Streaming sort actor."""
     ch_sample_replay: Channel[TableChunk] = context.create_channel()
@@ -577,9 +579,9 @@ async def sort_actor(
         ordering = partitioning.get_ordering(
             level="local" if metadata_in.duplicated else "flat"
         )
-        if _can_sort_chunkwise(ordering, order_keys):
+        if compact_input or _can_sort_chunkwise(ordering, order_keys):
             if tracer is not None:
-                tracer.decision = "already_sorted"
+                tracer.decision = "chunkwise"
             metadata_out = ChannelMetadata(
                 local_count=metadata_in.local_count,
                 partitioning=replace_row_orderings(
@@ -709,6 +711,7 @@ def _sort_rapidsmpf_network(ir: Sort, rec: SubNetGenerator) -> tuple[dict, dict]
             by=by,
             executor=executor,
             collective_ids=collective_ids,
+            compact_input=rec.state["partition_info"][child].compact,
         )
     ]
     return nodes, channels

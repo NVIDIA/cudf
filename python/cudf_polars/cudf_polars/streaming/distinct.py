@@ -57,6 +57,10 @@ def _(
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
     # Extract child partitioning
     child, partition_info = rec(ir.children[0])
+    if partition_info[child].compact:
+        from cudf_polars.streaming.parallel import _lower_ir_pwise
+
+        return _lower_ir_pwise(ir, rec)
     child_count = partition_info[child].count
     distinct_keys = _distinct_keys(ir)
 

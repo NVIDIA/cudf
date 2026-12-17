@@ -187,24 +187,26 @@ def test_select_n_unique_one_chunk_per_rank(spmd_engine_factory, empty_rank_zero
     assert query.collect(engine=engine).item() == 2
 
 
+@pytest.mark.spmd
 @pytest.mark.parametrize("sort", [False, True])
 def test_select_n_unique_compact_input(spmd_engine_factory, sort):
-    engine = spmd_engine_factory(StreamingOptions(max_rows_per_partition=100))
-    source = pl.LazyFrame({"x": [1, 2, 1]})
-    sort_ir = Translator(source.sort("x")._ldf.visit(), engine).translate_ir()
+    engine = spmd_engine_factory(
+        StreamingOptions(max_rows_per_partition=100, target_partition_size=1)
+    )
+    source = pl.LazyFrame({"x": [1, 2, 1], "y": [0, 1, 2]})
+    sort_ir = Translator(source.sort("y")._ldf.visit(), engine).translate_ir()
     assert isinstance(sort_ir, Sort)
     # Build these boundaries in the IR so Polars cannot fold or remove them.
-    child = Slice(sort_ir.schema, 0, 2, sort_ir.children[0])
+    child = Slice(sort_ir.schema, 0, 3, sort_ir.children[0])
     if sort:
         child = sort_ir.reconstruct([child])
     query = source.select(pl.col("x").n_unique())
     ir = Translator(query._ldf.visit(), engine).translate_ir().reconstruct([child])
-    lowering = lower_ir_graph(
-        ir, ConfigOptions.from_polars_engine(engine), StatsCollector()
-    )
-    assert (
-        any(isinstance(node, Shuffle) for node in traversal([lowering.lowered])) == sort
-    )
+    config_options = ConfigOptions.from_polars_engine(engine)
+    lowering = lower_ir_graph(ir, config_options, StatsCollector())
+    assert not any(isinstance(node, Shuffle) for node in traversal([lowering.lowered]))
+    result, _ = evaluate_logical_plan(ir, config_options)
+    assert result.item() == 2
 
 
 @pytest.mark.parametrize(

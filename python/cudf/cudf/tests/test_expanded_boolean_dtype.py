@@ -21,6 +21,39 @@ def _expand_boolean_frame(module):
     return frame
 
 
+@pytest.mark.parametrize("columns", ["y", ["y"], ["x", "y"]])
+def test_expanded_boolean_to_numpy(columns):
+    obj = _expand_boolean_frame(cudf)[columns]
+    for values in (obj, obj.iloc[:1]):
+        result = values.to_numpy()
+        assert result.dtype == np.dtype(object)
+        flags = result if result.ndim == 1 else result[:, -1]
+        assert flags[0] is True
+        if len(values) > 1:
+            assert np.isnan(flags[1])
+
+
+@pytest.mark.parametrize("columns", ["y", ["y"]])
+@pytest.mark.parametrize(
+    "kwargs", [{"na_value": None}, {"dtype": bool, "na_value": False}]
+)
+def test_expanded_boolean_to_numpy_options(columns, kwargs):
+    actual = _expand_boolean_frame(cudf)[columns].to_numpy(**kwargs)
+    expected = _expand_boolean_frame(pd)[columns].to_numpy(**kwargs)
+    np.testing.assert_array_equal(actual, expected, strict=True)
+
+
+@pytest.mark.parametrize("kind", ["datetime64", "timedelta64"])
+def test_expanded_boolean_to_numpy_with_temporal(kind):
+    frame = _expand_boolean_frame(cudf)
+    frame["x"] = np.array([1, "NaT"], dtype=f"{kind}[ns]")
+    result = frame.to_numpy()
+    assert result[0, 0] == frame.to_pandas().to_numpy()[0, 0]
+    assert result[1, 0] is pd.NaT
+    assert result[0, 1] is True
+    assert np.isnan(result[1, 1])
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("rows", [slice(None), slice(0), slice(1, None)])
 @pytest.mark.parametrize("as_series", [False, True])
@@ -93,3 +126,15 @@ def test_expanded_boolean_serialize(compatible, filled):
         )
         if not filled:
             assert np.isnan(result.loc[1, "y"])
+
+
+@pytest.mark.parametrize("as_series", [False, True])
+def test_expanded_boolean_equals(as_series):
+    marked = _expand_boolean_frame(cudf).iloc[:1][["y"]]
+    if as_series:
+        marked = marked["y"]
+    plain = marked.astype(bool)
+    assert not marked.equals(plain)
+    assert not plain.equals(marked)
+    assert marked.equals(marked.copy())
+    assert marked._columns[0].equals(plain._columns[0], check_dtypes=False)

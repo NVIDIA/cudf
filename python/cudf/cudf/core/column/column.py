@@ -1241,7 +1241,8 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         numpy.ndarray
         """
         if is_dtype_obj_numeric(self.dtype) and not (
-            self.has_nulls()
+            self._is_pandas_object
+            or self.has_nulls()
             and is_pandas_nullable_extension_dtype(self.dtype)
             and pd.options.future.distinguish_nan_and_na
         ):
@@ -1363,7 +1364,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             return False
         elif self is other:
             return True
-        elif check_dtypes and self.dtype != other.dtype:
+        elif check_dtypes and self._pandas_dtype != other._pandas_dtype:
             return False
         elif not check_dtypes and not _can_values_be_equal(
             self.dtype, other.dtype

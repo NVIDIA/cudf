@@ -7,6 +7,7 @@ import pytest
 
 from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas.fast_slow_proxy import (
+    FallbackError,
     NotImplementedFallbackError,
     _slow_arg,
     _State,
@@ -248,3 +249,41 @@ def test_astype_no_columns(monkeypatch):
     result = frame.astype("complex128")
     assert result._fsproxy_state is _State.FAST
     assert result.shape == (0, 0)
+
+
+@pytest.mark.parametrize("mapping", [False, True])
+@pytest.mark.parametrize("source", ["string[pyarrow]", "string[python]"])
+def test_empty_frame_to_arrow_duration(monkeypatch, source, mapping):
+    def make_frame():
+        return pd.DataFrame({"a": pd.Series([], dtype=source)})
+
+    with disable_module_accelerator():
+        dtype = pd.ArrowDtype(pa.duration("s"))
+        target = {"a": dtype} if mapping else dtype
+        if source == "string[pyarrow]":
+            expected = make_frame().astype(target)
+    frame = make_frame()
+    with monkeypatch.context() as strict:
+        strict.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        if source == "string[python]":
+            with pytest.raises(NotImplementedFallbackError):
+                frame.astype(target)
+            return
+        result = frame.astype(target)
+    assert result._fsproxy_state is _State.FAST
+    with disable_module_accelerator():
+        pd.testing.assert_frame_equal(result._fsproxy_slow, expected)
+
+
+@pytest.mark.parametrize("include_existing", [False, True])
+def test_empty_frame_astype_missing_key(monkeypatch, include_existing):
+    with disable_module_accelerator():
+        dtype = pd.ArrowDtype(pa.duration("s"))
+    frame = pd.DataFrame({"a": pd.Series([], dtype="string[python]")})
+    target = {"a": dtype} if include_existing else {}
+    target["missing"] = dtype
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    with pytest.raises(FallbackError) as caught:
+        frame.astype(target)
+    assert isinstance(caught.value.__cause__, KeyError)
+    assert "Only a column name" in str(caught.value.__cause__)

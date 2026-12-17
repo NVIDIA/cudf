@@ -228,7 +228,11 @@ def _fast_astype(frame, dtype, errors="raise"):
     if not len(frame) and frame._num_columns:
         mapping = cudf.api.types.is_dict_like(dtype)
         # Empty columns bypass StringColumn.as_timedelta_column.
-        targets = dtype.items() if mapping else ((None, dtype),)
+        if mapping and any(name not in frame._data for name in dtype.keys()):
+            # Let astype validate the entire mapping before any source lookup.
+            targets = ()
+        else:
+            targets = dtype.items() if mapping else ((None, dtype),)
         for name, target in targets:
             target = cudf.dtype(target)
             if isinstance(target, pd.ArrowDtype) and target.kind == "m":

@@ -807,8 +807,12 @@ class MultiIndex(Index):
 
     @staticmethod
     def _is_row_mask(key) -> bool:
-        if isinstance(key, list):
-            return bool(key) and all(
+        if isinstance(key, list) or (
+            isinstance(key, (np.ndarray, pd.Index, pd.Series))
+            and key.ndim == 1
+            and key.dtype == np.dtype("O")
+        ):
+            return len(key) > 0 and all(
                 isinstance(item, (bool, np.bool_)) for item in key
             )
         return (
@@ -844,6 +848,83 @@ class MultiIndex(Index):
                 level = level.tz_convert(None)
         return level.get_slice_bound(label, side)
 
+    @classmethod
+    def _datetime_matches(cls, level, dates, values):
+        # Partial dates can span several codes, even on unsorted levels.
+        if level.tz is not None:
+            dates = dates._utc_time
+        starts = []
+        exact = []
+        matches = None
+        for label in values:
+            if isinstance(label, str):
+                start = cls._datetime_bound(level, label, "left")
+                stop = cls._datetime_bound(level, label, "right")
+                current = ((dates >= start) & (dates <= stop)).fillna(False)
+                starts.append(start)
+            elif pd.isna(label):
+                current = dates.isnull()
+            else:
+                stamp = pd.Timestamp(label)
+                if stamp.tz is not None:
+                    stamp = stamp.tz_convert(None)
+                exact.append(stamp)
+                current = (dates == stamp).fillna(False)
+            if not current.any():
+                raise KeyError(label)
+            matches = current if matches is None else matches | current
+        # Only exact start timestamps determine pandas' requested order.
+        if level.tz is not None:
+            level = level.tz_convert(None)
+        if len(starts) != len(values):
+            # pandas does not coerce a mixed object key to datetimes when ranking.
+            starts = exact
+            if not starts:
+                return matches, ColumnBase.from_range(range(0))
+        wanted = as_column(level.get_indexer(as_column(starts)))
+        return matches, wanted.apply_retention_mask(wanted >= 0)
+
+    @classmethod
+    def _label_matches(cls, level, dates, codes, values):
+        if isinstance(level, cudf.DatetimeIndex):
+            if isinstance(
+                values, (cudf.Index, cudf.Series)
+            ) and is_dtype_obj_string(values.dtype):
+                values = values.to_arrow().to_pylist()
+            if (
+                isinstance(values, list)
+                or (
+                    isinstance(values, (np.ndarray, pd.Index, pd.Series))
+                    and values.dtype.kind in "OUS"
+                )
+            ) and any(isinstance(value, str) for value in values):
+                matches, wanted = cls._datetime_matches(level, dates, values)
+                return matches, wanted, codes
+
+        labels = as_column(values, nan_as_null=True)
+        if labels.null_count:
+            # Imported levels can use the gather sentinel instead
+            # of -1 for a missing value. Normalize for lookup and sorting.
+            codes = codes.clip(-1, None)
+        if labels.null_count == len(labels):
+            wanted = as_column(-1, length=len(labels))
+        else:
+            wanted = as_column(level.get_indexer(labels))
+        # A known label can still be unused in this index.
+        missing = ~wanted.isin(codes) | ((wanted == -1) & labels.notnull())
+        if missing.any():
+            pos = missing.find_first_value(True)
+            if isinstance(values, (cudf.Series, pd.Series)):
+                raise KeyError(values.iloc[pos])
+            raise KeyError(values[pos])
+        matches = codes.isin(wanted)
+        nonmissing = (
+            wanted.apply_retention_mask(labels.notnull())
+            if labels.null_count
+            else wanted
+        )
+        return matches, nonmissing, codes
+
     def _masked_positions(self, index, row_tuple, max_length):
         levels = index.levels
         assert index._codes is not None
@@ -870,7 +951,6 @@ class MultiIndex(Index):
         # row count, even for large lists on several sparse levels.
         selected = None
         order_keys = []
-        datetime_keys = {}
         unordered = None  # No multi-label selector yet.
         before_mask = True
         for i, key in enumerate(row_tuple):
@@ -892,59 +972,30 @@ class MultiIndex(Index):
                 stop = self._level_slice_bound(levels[i], key.stop, "right")
                 matches = (codes[i] >= start) & (codes[i] < stop)
                 before_mask = False
-            elif isinstance(key, str) and isinstance(
-                levels[i], cudf.DatetimeIndex
-            ):
-                # Scalar selections also work on unsorted levels. Compare
-                # the row values without assuming contiguous level codes.
-                start = self._datetime_bound(levels[i], key, "left")
-                stop = self._datetime_bound(levels[i], key, "right")
-                dates = index._columns[i]
-                if levels[i].tz is not None:
-                    dates = dates._utc_time
-                if before_mask:
-                    datetime_keys[i] = (dates, start)
-                matches = ((dates >= start) & (dates <= stop)).fillna(False)
-                if not matches.any():
-                    raise KeyError(key)
             else:
                 values = (
                     key
-                    if isinstance(key, (pd.Index, cudf.Index))
-                    or is_list_like(key)
-                    and not isinstance(key, tuple)
+                    if is_column_like(key)
+                    or (is_list_like(key) and not isinstance(key, tuple))
                     else [key]
                 )
                 if not len(values):
                     return ColumnBase.from_range(range(0))
-                labels = as_column(values, nan_as_null=True)
-                if labels.null_count:
-                    # Imported levels can use the gather sentinel instead
-                    # of -1 for a missing value. Normalize only for lookup.
-                    codes[i] = codes[i].clip(-1, None)
-                if labels.null_count == len(labels):
-                    wanted = as_column(-1, length=len(labels))
-                else:
-                    wanted = as_column(levels[i].get_indexer(labels))
-                # A known label can still be unused in this index.
-                missing = ~wanted.isin(codes[i]) | (
-                    (wanted == -1) & labels.notnull()
+                matches, wanted, codes[i] = self._label_matches(
+                    levels[i], index._columns[i], codes[i], values
                 )
-                if missing.any():
-                    raise KeyError(values[missing.find_first_value(True)])
-                matches = codes[i].isin(wanted)
                 if len(values) > 1:
                     # All lists can trigger reordering, even after a mask.
-                    nonmissing = (
-                        wanted.apply_retention_mask(labels.notnull())
-                        if labels.null_count
-                        else wanted
+                    unordered = unordered or not wanted.is_monotonic_increasing
+                if (
+                    before_mask
+                    and len(wanted)
+                    and (
+                        len(values) > 1
+                        or isinstance(levels[i], cudf.DatetimeIndex)
                     )
-                    unordered = (
-                        unordered or not nonmissing.is_monotonic_increasing
-                    )
-                    if before_mask and len(nonmissing):
-                        order_keys.append((i, nonmissing))
+                ):
+                    order_keys.append((i, wanted))
             if selected is None:
                 selected = matches
             else:
@@ -962,25 +1013,19 @@ class MultiIndex(Index):
         positions = positions.apply_retention_mask(selected)
         if (
             unordered is None
-            or not (order_keys or datetime_keys)
+            or not order_keys
             or not len(positions)
             or (not unordered and lexsorted(index.nlevels))
         ):
             return positions
-        # When a list triggers sorting, pandas ranks an exact match for a
-        # datetime string before the other timestamps in the same period.
-        ranks = {
-            i: dates.take(positions) != start
-            for i, (dates, start) in datetime_keys.items()
-        }
+        ranks = []
         for i, key in order_keys:
             # Like pandas, gather by level code so -1 uses the last rank.
             size = len(levels[i])
             rank = as_column(size, length=size, dtype=SIZE_TYPE_DTYPE)
             unique = key.unique()
             rank[unique] = ColumnBase.from_range(range(len(unique)))
-            ranks[i] = rank.take(codes[i].take(positions))
-        ranks = [ranks[i] for i in sorted(ranks)]
+            ranks.append(rank.take(codes[i].take(positions)))
         order = sorting.order_by(
             ranks,
             ascending=[True] * len(ranks),

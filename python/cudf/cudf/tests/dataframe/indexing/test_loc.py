@@ -1972,18 +1972,50 @@ def test_multiindex_trailing_slices_drop_scalar_level(pad):
 
 
 @pytest.mark.parametrize("labels", [["b", "a"], ["b"], []])
-def test_multiindex_mask_index_selector(labels):
+@pytest.mark.parametrize("kind", [pd.Index, pd.Series, cudf.Series])
+def test_multiindex_mask_index_selector(labels, kind):
     index = pd.MultiIndex.from_product([["a", "b"], [1, 2]])
     source = pd.DataFrame({"v": range(4)}, index=index)
-    key = (pd.Index(labels), [True, False, True, True])
-    assert_eq(cudf.from_pandas(source).loc[key, :], source.loc[key, :])
+    mask = [True, False, True, True]
+    key = (kind(labels), mask)
+    assert_eq(
+        cudf.from_pandas(source).loc[key, :],
+        source.loc[(pd.Index(labels), mask), :],
+    )
+
+
+@pytest.mark.parametrize("kind", [np.array, pd.Series, pd.Index])
+def test_multiindex_object_mask(kind):
+    index = pd.MultiIndex.from_product([["a", "b"], ["x", "y"]])
+    source = pd.DataFrame({"v": range(4)}, index=index)
+    mask = [False, True, False, True]
+    key = (slice("a", "b"), kind(mask, dtype=object))
+    assert_eq(
+        cudf.from_pandas(source).loc[key, :],
+        source.loc[(slice("a", "b"), mask), :],
+    )
+
+
+def test_multiindex_mask_missing_series_label():
+    index = pd.MultiIndex.from_product([["a", "b"], [1, 2]])
+    frame = cudf.DataFrame({"v": range(4)}, index=index)
+    with pytest.raises(KeyError, match="unknown"):
+        frame.loc[(pd.Series(["unknown"], index=[10]), [True] * 4), :]
 
 
 @pytest.mark.parametrize(
-    "key", ["2024-01", "2024-01-15", pd.Timestamp("2024-01-15")]
+    "key",
+    [
+        "2024-01",
+        "2024-01-15",
+        pd.Timestamp("2024-01-15"),
+        ["2024-01"],
+        ["2024-02", "2024-01"],
+        ["2024-02", pd.Timestamp("2024-01-01")],
+    ],
 )
 @pytest.mark.parametrize("ordered", [True, False])
-def test_multiindex_mask_datetime_scalar(key, ordered):
+def test_multiindex_mask_datetime(key, ordered):
     dates = pd.DatetimeIndex(["2024-01-01", "2024-01-15", "2024-02-01"])
     codes = [0, 1, 2] if ordered else [2, 1, 0]
     index = pd.MultiIndex(levels=[dates, [1]], codes=[codes, [0, 0, 0]])

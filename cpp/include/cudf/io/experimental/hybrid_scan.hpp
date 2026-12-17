@@ -535,7 +535,12 @@ class hybrid_scan_reader {
    * within the Parquet file metadata struct (returned by `parquet_metadata()`). The statistics
    * contained in page index can be used to prune data pages before decoding.
    *
+   * If parsing the page index fails, no column chunk in the metadata keeps a column index or an
+   * offset index, and this function can be called again with a valid page index buffer.
+   *
    * @throws std::invalid_argument if the page index buffer or byte range in the metadata is invalid
+   * @throws cudf::logic_error if the page index bytes cannot be parsed or are truncated
+   * @throws std::overflow_error if a varint in the page index bytes overflows its type
    *
    * @param page_index_bytes Host span of Parquet page index buffer bytes
    */

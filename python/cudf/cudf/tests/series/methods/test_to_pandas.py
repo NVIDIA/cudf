@@ -160,6 +160,14 @@ def test_to_pandas_nullable_integer():
     assert_eq(gsr_has_null.to_pandas(nullable=True), psr_has_null)
 
 
+def test_to_pandas_noncanonical_bool():
+    result = cudf.Series(
+        np.frombuffer(bytes([0, 1, 2]), dtype=bool)
+    ).to_pandas()
+
+    assert result.nunique() == 2
+
+
 def test_to_pandas_nullable_bool():
     gsr_not_null = cudf.Series([True, False, True])
     gsr_has_null = cudf.Series([True, False, None])

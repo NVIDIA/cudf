@@ -126,8 +126,13 @@ class hybrid_scan_multifile {
   /**
    * @brief Setup the per-source page index within each Parquet file metadata
    *
+   * If parsing the page index of a source fails, no column chunk of that source keeps a column
+   * index or an offset index. Sources before it keep their page indexes.
+   *
    * @throws std::invalid_argument if the number of byte spans differs from the number of sources or
    * any page index buffer or byte range in the metadata is invalid
+   * @throws cudf::logic_error if any page index bytes cannot be parsed or are truncated
+   * @throws std::overflow_error if a varint in any page index bytes overflows its type
    *
    * @param page_index_bytes Span of Parquet page index buffer bytes, one per source
    */

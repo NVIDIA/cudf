@@ -1515,7 +1515,7 @@ CUDF_KERNEL void __launch_bounds__(block_size)
  * @param[in,out] s Column chunk decoder state
  * @param[in] first_row crop all rows below first rows
  * @param[in] t thread id
- * @param[in] temp_storage shared memory storage to perform block reduce and scan
+ * @param[in] temp_storage shared memory storage to perform block scan
  */
 template <int block_size, typename Storage>
 static __device__ void DecodeRowPositions(orcdec_state_s* s,
@@ -1523,8 +1523,7 @@ static __device__ void DecodeRowPositions(orcdec_state_s* s,
                                           int t,
                                           Storage& temp_storage)
 {
-  using block_reduce = cub::BlockReduce<uint32_t, block_size>;
-  using block_scan   = cub::BlockScan<uint32_t, block_size, cub::BLOCK_SCAN_WARP_SCANS>;
+  using block_scan = cub::BlockScan<uint32_t, block_size, cub::BLOCK_SCAN_WARP_SCANS>;
 
   if (t == 0) {
     if (s->chunk.skip_count != 0) {
@@ -1567,16 +1566,12 @@ static __device__ void DecodeRowPositions(orcdec_state_s* s,
 
       // Finish reading the current batch before updating its shared counters.
       __syncthreads();
-      auto last_row = previous_rows + nrows;
-      if (total > max_vals) {
-        // Retain the null rows before the next undecoded value.
-        auto const row = (t < nrows && nz_count == max_vals) ? row_plus1 : 0;
-        last_row       = block_reduce(temp_storage.blk_uint32).Reduce(row, cuda::maximum{});
-      }
       if (t == 0) {
-        s->top.data.nrows    = last_row;
+        if (total <= max_vals) { s->top.data.nrows = previous_rows + nrows; }
         s->u.rowdec.nz_count = min(total, max_vals);
       }
+      // Retain the null rows before the first value that doesn't fit.
+      if (valid && nz_count == max_vals + 1) { s->top.data.nrows = row_plus1 - 1; }
     } else {
       // All values are valid
       nrows = min(nrows, s->top.data.max_vals - s->u.rowdec.nz_count);
@@ -1626,7 +1621,6 @@ CUDF_KERNEL void __launch_bounds__(block_size)
   using block_reduce = cub::BlockReduce<uint64_t, block_size>;
   using block_scan   = cub::BlockScan<uint32_t, block_size, cub::BLOCK_SCAN_WARP_SCANS>;
   __shared__ union {
-    typename cub::BlockReduce<uint32_t, block_size>::TempStorage blk_uint32;
     typename cub::BlockReduce<uint64_t, block_size>::TempStorage blk_uint64;
     typename block_scan::TempStorage scan_u32;
   } temp_storage;

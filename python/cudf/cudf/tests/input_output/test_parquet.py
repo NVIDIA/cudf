@@ -5973,3 +5973,27 @@ def test_dataset_writer_stale_partition(tmp_path):
     got = cudf.read_parquet(path).sort_values("x").reset_index(drop=True)
     got["centroid"] = got["centroid"].astype(df["centroid"].dtype)
     assert_eq(expect, got)
+
+
+@pytest.mark.parametrize(
+    "filename", ["gzip_multi_member.parquet", "zstd_multi_frame.parquet"]
+)
+def test_parquet_reader_multi_part_compressed_page(
+    set_decomp_env_vars, datadir, filename
+):
+    # Each file holds one page whose two rows are compressed as separate GZIP
+    # members or ZSTD frames
+    expected = cudf.DataFrame({"s": ["a", "b"]})
+    assert_eq(expected, cudf.read_parquet(datadir / filename))
+
+
+def test_parquet_reader_empty_page_size_mismatch(datadir):
+    data = bytearray((datadir / "empty_datapage_v2.parquet").read_bytes())
+    # Byte 7 is the uncompressed size of a page that has only 2 level bytes,
+    # as a zigzag varint
+    assert data[7] == 4
+    data[7] = 6
+    with pytest.raises(
+        RuntimeError, match="Page size does not match its level bytes"
+    ):
+        cudf.read_parquet(BytesIO(data))

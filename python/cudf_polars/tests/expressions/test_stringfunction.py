@@ -1291,6 +1291,16 @@ def test_format_series_literal_streaming_falls_back(partition_size):
     assert_gpu_result_equal(q, engine=engine)
 
 
+@pytest.mark.parametrize("method", ["drop_nulls", "unique"])
+def test_format_length_changing_operand_streaming_unsupported(
+    spmd_engine: pl.GPUEngine, method
+):
+    q = pl.LazyFrame({"a": ["u", "v"], "b": ["1", None]}).select(
+        pl.format("{}:{}", pl.col("a"), getattr(pl.col("b"), method)())
+    )
+    assert_ir_translation_raises(q, spmd_engine, NotImplementedError)
+
+
 def test_format_float_cast_is_unsupported(in_memory_engine: pl.GPUEngine):
     value = pl.col("a").cast(pl.String)
     q = pl.LazyFrame({"a": pl.Series([1.1], dtype=pl.Float32)}).select(

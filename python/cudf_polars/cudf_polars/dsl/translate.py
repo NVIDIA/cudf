@@ -1535,14 +1535,19 @@ def _translate_function(
                 ("", False, True),
                 *segments,
             )
-            if any(
-                isinstance(operand, expr.LiteralColumn)
-                for operand in traversal(segments)
-            ) and isinstance(
+            if isinstance(
                 translator.config_options.executor, config.StreamingExecutor
+            ) and any(
+                isinstance(operand, expr.LiteralColumn)
+                or (
+                    isinstance(operand, expr.UnaryFunction)
+                    and operand.name in {"drop_nulls", "unique"}
+                )
+                for operand in traversal(segments)
             ):
                 raise NotImplementedError(
-                    "Formatting Series literals is not supported by the streaming executor"
+                    "Formatting Series literals or length-changing expressions "
+                    "is not supported by the streaming executor"
                 )
             return formatted_expr
         if name in {

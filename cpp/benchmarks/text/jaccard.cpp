@@ -99,7 +99,7 @@ static void bench_jaccard_outliers(nvbench::state& state)
     data_profile const long_profile =
       data_profile_builder()
         .distribution(
-          cudf::type_id::STRING, distribution_id::NORMAL, outlier_width / 2, outlier_width / 2)
+          cudf::type_id::STRING, distribution_id::UNIFORM, outlier_width / 2, outlier_width / 2)
         .no_validity();
     auto const longs = create_random_table(types, row_count{num_outliers}, long_profile);
     return cudf::concatenate(std::vector<cudf::table_view>{shorts->view(), longs->view()});

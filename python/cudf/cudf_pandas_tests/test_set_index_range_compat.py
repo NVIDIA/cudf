@@ -8,6 +8,7 @@ import pandas as xpd
 import pytest
 
 import cudf
+from cudf.errors import MixedTypeError
 from cudf.pandas import LOADED
 from cudf.testing import assert_eq
 
@@ -112,9 +113,37 @@ def test_partial_append_boolean_missing_assignment(monkeypatch, value):
     with monkeypatch.context() as context:
         context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
         actual.loc[2, "x"] = 3.0
+        assert np.isnan(actual.y.where(actual.x > 1).iloc[0])
+        assert np.isnan(actual[["y"]].mask(actual.x < 2).iloc[0, 0])
         actual.loc[1, "y"] = value
-        masked = actual.y.where(actual.x > 1, np.nan)
+        masked = actual.y.where(actual.x > 1, value)
     pd.testing.assert_series_equal(
-        masked._fsproxy_slow, expected.where([False, True, True], np.nan)
+        masked._fsproxy_slow, expected.where([False, True, True], value)
     )
     pd.testing.assert_series_equal(actual.y._fsproxy_slow, expected)
+
+
+@pytest.mark.parametrize("value", [None, pd.NA, pd.NaT])
+@pytest.mark.parametrize("operation", ["where", "mask", "loc"])
+def test_partial_append_boolean_explicit_missing(
+    monkeypatch, value, operation
+):
+    actual = xpd.DataFrame({"x": [1.0, 2.0], "y": [True, False]})
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual.loc[2, "x"] = 3.0
+
+    def replace(frame):
+        if operation == "loc":
+            frame.loc[0, "y"] = value
+            return frame["y"]
+        if operation == "mask":
+            return frame[["y"]].mask(frame.x < 2, value)["y"]
+        return frame.y.where(frame.x > 1, value)
+
+    with pytest.raises(MixedTypeError, match="requires object storage"):
+        replace(actual._fsproxy_wrapped)
+    result = replace(actual)
+    assert result.iloc[0] is value
+    assert result._fsproxy_slow.iloc[0] is value
+    assert np.isnan(result.iloc[2])

@@ -298,12 +298,8 @@ class NumericalColumn(NumericalBaseColumn):
 
     def _cast_setitem_value(self, value: Any) -> plc.Scalar | ColumnBase:
         if is_scalar(value):
-            if (
-                self._is_pandas_object
-                and isinstance(value, (float, np.floating))
-                and np.isnan(value)
-            ):
-                value = None
+            if self._is_pandas_object:
+                value = self._normalize_pandas_object_scalar(value)
             nan_value = isinstance(value, float) and np.isnan(value)
             pandas_compatible = cudf.get_option("mode.pandas_compatible")
             # Only treat ``np.nan`` as null in pandas-compatible mode. In

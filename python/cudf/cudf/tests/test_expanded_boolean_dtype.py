@@ -57,8 +57,12 @@ def test_expanded_boolean_serialize(compatible, filled):
         pd.testing.assert_series_equal(result.dtypes, expected.dtypes)
         selected = result.select_dtypes(include=[result.dtypes["y"]])
         pd.testing.assert_frame_equal(selected.to_pandas(), expected[["y"]])
+        plain = result["y"].astype(bool)
+        expected_plain = expected["y"].astype(bool)
+        pd.testing.assert_series_equal(plain.to_pandas(), expected_plain)
         pd.testing.assert_series_equal(
-            result["y"].astype(bool).to_pandas(), expected["y"].astype(bool)
+            plain.astype(result["y"].dtype).to_pandas(),
+            expected_plain.astype(expected["y"].dtype),
         )
         if not filled:
             assert np.isnan(result.loc[1, "y"])

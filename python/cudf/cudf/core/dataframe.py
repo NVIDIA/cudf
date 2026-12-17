@@ -3887,7 +3887,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
     @_performance_tracking
     def where(
-        self, cond, other=None, inplace: bool = False, axis=None, level=None
+        self,
+        cond,
+        other=no_default,
+        inplace: bool = False,
+        axis=None,
+        level=None,
     ) -> Self | None:
         if axis is not None:
             raise NotImplementedError("axis is not supported.")
@@ -3927,7 +3932,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             cond._set_columns_like(self._data)
 
         # If other was provided, process that next.
-        if isinstance(other, DataFrame):
+        if other is no_default:
+            other_cols = [
+                np.nan if col._is_pandas_object else None
+                for col in self._columns
+            ]
+        elif isinstance(other, DataFrame):
             other_cols = [other._data[col] for col in self._column_names]
         elif is_scalar(other):
             other_cols = [other] * self._num_columns

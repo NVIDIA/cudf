@@ -991,7 +991,9 @@ class Frame(BinaryOperand, Scannable, Serializable):
         )
 
     @_performance_tracking
-    def where(self, cond, other=None, inplace: bool = False) -> Self | None:
+    def where(
+        self, cond, other=no_default, inplace: bool = False
+    ) -> Self | None:
         """
         Replace values where the condition is False.
 
@@ -1004,7 +1006,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
         other: scalar, list of scalars, Series/DataFrame
             Entries where cond is False are replaced with
             corresponding value from other. Callables are not
-            supported. Default is None.
+            supported. Defaults to the missing value for each dtype.
 
             DataFrame expects only Scalar or array like with scalars or
             dataframe with same dimension as self.

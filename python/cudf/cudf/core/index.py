@@ -2785,10 +2785,18 @@ class RangeIndex(Index):
         `dtype` of the range of values in RangeIndex.
 
         By default the dtype is 64 bit signed integer. This is configurable
-        via `default_integer_bitwidth` as 32 bit in `cudf.options`
+        via `default_integer_bitwidth` as 32 bit in `cudf.options` when all
+        labels fit in 32 bits.
         """
-        dtype: np.dtype = np.dtype(np.int64)
-        return _maybe_convert_to_default_type(dtype)
+        dtype = _maybe_convert_to_default_type(np.dtype(np.int64))
+        if dtype == np.dtype(np.int32) and self._range:
+            limits = np.iinfo(np.int32)
+            if not all(
+                limits.min <= value <= limits.max
+                for value in (self.start, self._range[-1])
+            ):
+                return np.dtype(np.int64)
+        return dtype
 
     @property
     def _dtypes(self) -> Generator[tuple[Hashable, np.dtype], None, None]:

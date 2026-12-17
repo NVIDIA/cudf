@@ -492,9 +492,20 @@ class Frame(BinaryOperand, Scannable, Serializable):
         if copy is None:
             copy = True
 
+        def target_dtype(name, col):
+            target = dtype.get(name, col.dtype)
+            # An expanded Boolean already represents pandas object values.
+            if (
+                isinstance(target, np.dtype)
+                and target.kind == "O"
+                and col._is_pandas_object
+            ):
+                return col.dtype
+            return target
+
         def unchanged(name, col):
             # NumPy dtype equality ignores the logical object marker.
-            target = dtype.get(name, col.dtype)
+            target = target_dtype(name, col)
             return target is col.dtype or (
                 target == col.dtype
                 and col._is_pandas_object_dtype(target)
@@ -509,7 +520,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
         casted = (
             col.copy(deep=False)
             if not copy and unchanged(name, col)
-            else col.astype(dtype.get(name, col.dtype), copy=copy)
+            else col.astype(target_dtype(name, col), copy=copy)
             for name, col in self._column_labels_and_values
         )
         ca = self._data._from_columns_like_self(casted, verify=False)
@@ -644,10 +655,6 @@ class Frame(BinaryOperand, Scannable, Serializable):
         # Internal function to implement to_cupy and to_numpy, which are nearly
         # identical except for the attribute they access to generate values.
 
-        has_object_bool = module is np and any(
-            col._is_pandas_object for col in self._columns
-        )
-
         def is_numpy_object_dtype(dtype: Dtype | None) -> bool:
             try:
                 return np.dtype(dtype) == np.dtype("O")
@@ -657,22 +664,6 @@ class Frame(BinaryOperand, Scannable, Serializable):
         def to_array(
             col: ColumnBase, to_dtype: Dtype | None
         ) -> cupy.ndarray | np.ndarray:
-            if has_object_bool and (
-                (
-                    col._is_pandas_object
-                    and (dtype is not None or na_value is not no_default)
-                )
-                or (col.dtype.kind in "Mm" and is_numpy_object_dtype(to_dtype))
-            ):
-                # pandas fills before casting a Series, but after casting a frame.
-                # Box temporal values before filling so NaT can become e.g. None.
-                values = col.to_pandas()
-                source = (
-                    values if self.ndim == 1 else values.to_frame(index=False)
-                )
-                return source.to_numpy(
-                    dtype=to_dtype, copy=copy, na_value=na_value
-                ).ravel()
             if (
                 col.has_nulls()
                 and dtype is not None
@@ -759,9 +750,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
             )
 
         if dtype is None:
-            if has_object_bool:
-                to_dtype = np.dtype(object)
-            elif ncol == 1:
+            if ncol == 1:
                 to_dtype = next(self._dtypes)[1]
                 if (na_value is no_default or na_value is None) and (
                     module is np
@@ -1018,6 +1007,19 @@ class Frame(BinaryOperand, Scannable, Serializable):
                 "copy=False is not supported because conversion to a numpy "
                 "array always copies the data."
             )
+
+        if any(col._is_pandas_object for col in self._columns):
+            # Box the logical columns together so pandas applies na_value
+            # to the whole array. NumPy export doesn't need the index.
+            columns = {
+                i: col.to_pandas() for i, col in enumerate(self._columns)
+            }
+            values = (
+                columns[0]
+                if self.ndim == 1
+                else pd.DataFrame(columns, copy=False)
+            )
+            return values.to_numpy(dtype=dtype, copy=copy, na_value=na_value)
 
         return self._to_array(
             lambda col: col.to_numpy(), np, copy, dtype, na_value

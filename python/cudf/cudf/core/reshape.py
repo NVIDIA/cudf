@@ -587,7 +587,11 @@ def _concat_impl(
 
     elif typ is cudf.Series:
         new_objs = [obj for obj in objs if len(obj)]
-        if len(new_objs) == 1 and not ignore_index:
+        if (
+            len(new_objs) == 1
+            and not ignore_index
+            and not any(obj._column._is_pandas_object for obj in objs)
+        ):
             result = new_objs[0]
             # Promote dtype for empty series with explicit dtypes,
             # e.g. int64 + empty float64 should yield float64.

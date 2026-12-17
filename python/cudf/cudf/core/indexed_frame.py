@@ -313,7 +313,10 @@ class _FrameIndexer:
         # assignment leaves missing values in the unselected columns.
         data = self._frame._data
         if columns_df is None:
-            columns = [_append_new_row(self._frame._column, value)]
+            col = self._frame._column
+            if col._is_pandas_object:
+                value = col._normalize_pandas_object_scalar(value)
+            columns = [_append_new_row(col, value)]
         else:
             columns = []
             for name, col in data.items():
@@ -332,9 +335,10 @@ class _FrameIndexer:
                             "bool", metadata={"cudf_pandas_object": True}
                         ),
                     )
-                columns.append(
-                    _append_new_row(col, value if selected else None)
-                )
+                item = value if selected else None
+                if selected and col._is_pandas_object:
+                    item = col._normalize_pandas_object_scalar(item)
+                columns.append(_append_new_row(col, item))
         self._frame._data = data._from_columns_like_self(columns)
         self._frame._index = idx_copy
 

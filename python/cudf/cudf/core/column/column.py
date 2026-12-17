@@ -736,6 +736,17 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     def dtype(self) -> DtypeObj:
         return self._dtype
 
+    def _as_pandas_object_bool(self, dtype: DtypeObj) -> ColumnBase:
+        # The expanded column's mask represents NaN. Other boolean masks
+        # represent None or pd.NA, which need separate object storage.
+        if self._is_pandas_object:
+            return self
+        if len(self) == 0:
+            return column_empty(0, dtype)
+        if self.dtype.kind != "b" or self.has_nulls():
+            raise MixedTypeError("Mixed boolean values require object storage")
+        return ColumnBase.create(self.plc_column, dtype)
+
     @staticmethod
     def _is_pandas_object_dtype(dtype: DtypeObj) -> bool:
         return (
@@ -765,6 +776,24 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         if isinstance(value, (float, np.floating)) and np.isnan(value):
             return None
         return value
+
+    def _check_pandas_object_replacement(
+        self, other: ColumnBase, cond: ColumnBase | None = None
+    ) -> None:
+        # An unmarked mask can represent None or pd.NA. Only another
+        # expanded boolean guarantees that all missing elements are NaN.
+        if (
+            self._is_pandas_object
+            and not other._is_pandas_object
+            and other.has_nulls(include_nan=True)
+        ):
+            if cond is not None:
+                kept = cond.apply_retention_mask(other.isnull())
+                if not kept.has_nulls() and kept.all():
+                    return
+            raise MixedTypeError(
+                "Preserving explicit missing values requires object storage"
+            )
 
     @cached_property
     def size(self) -> int:
@@ -3306,6 +3335,8 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     def where(
         self, cond: ColumnBase, other: ScalarLike | ColumnBase, inplace: bool
     ) -> ColumnBase:
+        if isinstance(other, ColumnBase):
+            self._check_pandas_object_replacement(other, cond)
         # A sentinel only needs object storage if a row takes that value.
         # Null conditions select the replacement, but all() skips them.
         if (

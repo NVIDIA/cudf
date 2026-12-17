@@ -1622,16 +1622,15 @@ class Series(SingleColumnFrame, IndexedFrame):
         else:
             name = None
 
-        if len(objs) > 1:
+        # Even an empty object-backed boolean contributes to the result
+        # dtype. Combining it with non-booleans requires object storage.
+        object_bool = next(
+            (obj.dtype for obj in objs if obj._column._is_pandas_object),
+            None,
+        )
+        if object_bool is None and len(objs) > 1:
             dtype_mismatch = False
             for obj in objs[1:]:
-                # Even an empty object boolean changes the logical dtype.
-                if (
-                    obj._column._is_pandas_object
-                    != objs[0]._column._is_pandas_object
-                    and obj.dtype == objs[0].dtype
-                ):
-                    dtype_mismatch = True
                 if (
                     obj._is_all_null
                     or len(obj) == 0
@@ -1660,11 +1659,17 @@ class Series(SingleColumnFrame, IndexedFrame):
                 common_dtype = find_common_type([obj.dtype for obj in objs])
                 objs = [obj.astype(common_dtype) for obj in objs]
 
-        col = concat_columns([o._column for o in objs])
+        if object_bool is not None:
+            columns = [
+                o._column._as_pandas_object_bool(object_bool) for o in objs
+            ]
+        else:
+            columns = [o._column for o in objs]
+        col = concat_columns(columns)
 
         if len(objs):
             local_time = col.__dict__.get("_local_time")
-            col = ColumnBase.create(col.plc_column, objs[0].dtype)
+            col = ColumnBase.create(col.plc_column, columns[0].dtype)
             if local_time is not None and isinstance(
                 col, cudf.core.column.datetime.DatetimeTZColumn
             ):

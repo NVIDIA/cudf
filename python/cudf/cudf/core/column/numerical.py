@@ -349,6 +349,20 @@ class NumericalColumn(NumericalBaseColumn):
             )
         else:
             col = as_column(value)
+            if (
+                self._is_pandas_object
+                and isinstance(value, (list, tuple))
+                and col.has_nulls(include_nan=True)
+            ):
+                # The original list still distinguishes NaN from None.
+                items = [
+                    self._normalize_pandas_object_scalar(v) for v in value
+                ]
+                if all(
+                    v is None or isinstance(v, (bool, np.bool_)) for v in items
+                ):
+                    return as_column(items, dtype=self.dtype)
+            self._check_pandas_object_replacement(col)
             if col.dtype.kind == "b" and self.dtype.kind != "b":
                 raise TypeError(
                     f"Invalid value {value} for dtype {self.dtype}"

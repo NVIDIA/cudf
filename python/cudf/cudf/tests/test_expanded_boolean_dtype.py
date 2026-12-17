@@ -7,6 +7,7 @@ import pytest
 
 import cudf
 from cudf.core._compat import PANDAS_GE_31
+from cudf.errors import MixedTypeError
 from cudf.testing._utils import expect_warning_if
 
 
@@ -19,6 +20,37 @@ def _expand_boolean_frame(module):
     ):
         frame.loc[1, "x"] = 2.0
     return frame
+
+
+@pytest.mark.parametrize("value", [None, pd.NA])
+@pytest.mark.parametrize("operation", ["loc", "append", "where", "inplace"])
+def test_expanded_boolean_missing_replacement(value, operation):
+    with cudf.option_context("mode.pandas_compatible", True):
+        series = _expand_boolean_frame(cudf)["y"]
+        with pytest.raises(MixedTypeError, match="requires object storage"):
+            if operation == "loc":
+                series.loc[[0, 1]] = [value, True]
+            elif operation == "append":
+                series.loc[2] = value
+            else:
+                series.where(
+                    [False, False],
+                    [value, True],
+                    inplace=operation == "inplace",
+                )
+        assert series.to_arrow().to_pylist() == [True, None]
+
+
+def test_expanded_boolean_nan_replacement():
+    with cudf.option_context("mode.pandas_compatible", True):
+        series = _expand_boolean_frame(cudf)["y"]
+        kept = series.where([True, False], [None, True])
+        assert kept.to_arrow().to_pylist() == [True, True]
+        series.loc[[0, 1]] = series.iloc[::-1].reset_index(drop=True)
+        assert series.to_arrow().to_pylist() == [None, True]
+        series.loc[[0, 1]] = [False, np.nan]
+        series.loc[2] = np.nan
+        assert series.to_arrow().to_pylist() == [False, None, None]
 
 
 @pytest.mark.parametrize("columns", ["y", ["y"], ["x", "y"]])
@@ -43,6 +75,20 @@ def test_expanded_boolean_to_numpy_options(columns, kwargs):
     np.testing.assert_array_equal(actual, expected, strict=True)
 
 
+@pytest.mark.parametrize("na_value", [None, pd.NA])
+def test_expanded_boolean_to_numpy_mixed_missing(na_value):
+    frame = _expand_boolean_frame(cudf)
+    frame["x"] = [1.0, None]
+    frame["valid_nan"] = cudf.Series([1.0, np.nan], nan_as_null=False)
+    frame["integer"] = cudf.Series([1, None], dtype="Int64")
+    frame["text"] = cudf.Series(["a", None], dtype="string")
+    frame["complete"] = [1, 2]
+    result = frame.to_numpy(na_value=na_value)
+    assert result[0].tolist() == [1.0, True, 1.0, 1, "a", 1]
+    assert all(value is na_value for value in result[1, :-1])
+    assert result[1, -1] == 2
+
+
 @pytest.mark.parametrize("kind", ["datetime64", "timedelta64"])
 def test_expanded_boolean_to_numpy_with_temporal(kind):
     frame = _expand_boolean_frame(cudf)
@@ -61,12 +107,13 @@ def test_expanded_boolean_to_numpy_with_temporal(kind):
             np.testing.assert_equal(flag, value)
 
 
+@pytest.mark.parametrize("dtype", ["bool", "boolean", "bool[pyarrow]"])
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("rows", [slice(None), slice(0), slice(1, None)])
 @pytest.mark.parametrize("as_series", [False, True])
-def test_expanded_boolean_concat(reverse, rows, as_series):
+def test_expanded_boolean_concat(dtype, reverse, rows, as_series):
     def concat(module):
-        plain = module.DataFrame({"y": [False]})
+        plain = module.DataFrame({"y": [False]}, dtype=dtype)
         expanded = _expand_boolean_frame(module).iloc[rows]
         frames = [plain, expanded[["y"]]]
         if reverse:
@@ -81,6 +128,32 @@ def test_expanded_boolean_concat(reverse, rows, as_series):
         pd.testing.assert_series_equal(actual.to_pandas(), expected)
     else:
         pd.testing.assert_frame_equal(actual.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("empty", [0, 1])
+def test_expanded_boolean_concat_empty_series(empty):
+    inputs = [
+        _expand_boolean_frame(cudf)["y"],
+        cudf.Series([False], dtype="boolean", name="y"),
+    ]
+    inputs[empty] = inputs[empty].iloc[:0]
+    actual = cudf.concat(inputs)
+    expected = pd.concat([obj.to_pandas() for obj in inputs])
+    pd.testing.assert_series_equal(actual.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("dtype", ["bool", "boolean", "bool[pyarrow]"])
+@pytest.mark.parametrize("values", [[None], [False, None]])
+@pytest.mark.parametrize("as_series", [False, True])
+def test_expanded_boolean_concat_distinct_nulls(dtype, values, as_series):
+    with cudf.option_context("mode.pandas_compatible", True):
+        expanded = _expand_boolean_frame(cudf)["y"]
+        other = cudf.Series(values, dtype=dtype, name="y")
+        if not as_series:
+            expanded, other = expanded.to_frame(), other.to_frame()
+        for inputs in ([expanded, other], [other, expanded]):
+            with pytest.raises(MixedTypeError):
+                cudf.concat(inputs, ignore_index=True)
 
 
 @pytest.mark.parametrize("as_series", [False, True])
@@ -108,6 +181,20 @@ def test_expanded_boolean_cast_without_copy(as_series, filled):
     if not as_series:
         plain.loc[0, "x"] = 3.0
     pd.testing.assert_frame_equal(actual.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("copy", [False, True])
+def test_expanded_boolean_cast_to_object(compatible, copy):
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        actual = _expand_boolean_frame(cudf)
+        expected = _expand_boolean_frame(pd)
+        result = actual.astype({"y": object}, copy=copy)
+        pd.testing.assert_frame_equal(result.to_pandas(), expected)
+        flags = actual["y"].astype(np.dtype("object"), copy=copy)
+        pd.testing.assert_series_equal(flags.to_pandas(), expected["y"])
+        result.loc[0, "y"] = False
+        pd.testing.assert_frame_equal(actual.to_pandas(), expected)
 
 
 @pytest.mark.parametrize("compatible", [False, True])

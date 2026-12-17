@@ -3333,18 +3333,26 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     def where(
         self, cond: ColumnBase, other: ScalarLike | ColumnBase, inplace: bool
     ) -> ColumnBase:
-        if isinstance(other, ColumnBase):
-            self._check_pandas_object_replacement(other, cond)
-        # A sentinel only needs object storage if a row takes that value.
-        # Null conditions select the replacement, but all() skips them.
-        if (
-            self._is_pandas_object
-            and is_na_like(other)
-            and cond.dtype.kind == "b"
-            and not cond.has_nulls()
-            and cond.all()
-        ):
-            return self.copy()
+        if self._is_pandas_object:
+            if isinstance(other, ColumnBase):
+                self._check_pandas_object_replacement(other, cond)
+                compatible = other.dtype.kind == "b"
+            else:
+                compatible = isinstance(other, (bool, np.bool_)) or (
+                    isinstance(other, (float, np.floating)) and np.isnan(other)
+                )
+            if not compatible:
+                # A null condition selects the replacement, but all() skips it.
+                if (
+                    cond.dtype.kind == "b"
+                    and not cond.has_nulls()
+                    and cond.all()
+                ):
+                    return self.copy()
+                # In-place casts would silently turn integers into booleans.
+                raise MixedTypeError(
+                    "Preserving non-boolean values requires object storage"
+                )
         casted_col, casted_other = self._cast_self_and_other_for_where(
             other, inplace
         )

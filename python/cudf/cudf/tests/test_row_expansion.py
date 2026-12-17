@@ -157,6 +157,18 @@ def test_expanded_boolean_missing_replacement(value, operation):
         assert series.to_arrow().to_pylist() == [True, None]
 
 
+@pytest.mark.parametrize("other", [7, [7, 8]])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_expanded_boolean_integer_replacement(other, inplace):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"x": [1, 2]})
+        frame.loc[0, "flag"] = True
+        series = frame["flag"]
+        with pytest.raises(MixedTypeError, match="requires object storage"):
+            series.where([False, True], other, inplace=inplace)
+        assert series.to_arrow().to_pylist() == [True, None]
+
+
 def test_expanded_boolean_nan_replacement():
     with cudf.option_context("mode.pandas_compatible", True):
         frame = cudf.DataFrame({"x": [1, 2]})

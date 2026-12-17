@@ -364,6 +364,15 @@ def test_loc_expanded_boolean_missing_assignment(monkeypatch, value):
     pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
 
 
+def test_loc_expanded_boolean_inplace_where_integer(monkeypatch):
+    with monkeypatch.context() as context:
+        _, frame = _expand_boolean_row(context)
+        series = frame["y"].copy()
+    series.where([False, True, True], [7, 8, 9], inplace=True)
+    expected = pd.Series([7, False, np.nan], dtype=object, name="y")
+    pd.testing.assert_series_equal(series._fsproxy_slow, expected)
+
+
 @pytest.mark.parametrize("other", [None, pd.NA, pd.NaT])
 def test_loc_expanded_boolean_no_replacement(monkeypatch, other):
     expected, actual = _expand_boolean_row(monkeypatch)

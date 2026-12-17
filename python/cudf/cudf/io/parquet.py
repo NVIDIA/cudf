@@ -862,6 +862,7 @@ def _process_dataset(
 
     # Initialize ds.FilesystemDataset
     if PYARROW_GE_22 and filters is None and not dataset_kwargs:
+        # https://github.com/apache/arrow/issues/50891
         # Listing files and finding hive keys only needs the paths, so
         # pyarrow does not open a file here: it cannot read every footer
         # that libcudf can (e.g. the FILE logical type). Before pyarrow 22

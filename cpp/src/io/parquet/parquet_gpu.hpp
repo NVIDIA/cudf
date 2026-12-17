@@ -411,10 +411,13 @@ struct PageInfo {
   int32_t chunk_row;  // starting row of this page relative to the start of the chunk
   int32_t num_rows;   // number of rows in this page
   // the next four are calculated in compute_page_string_sizes_kernel
-  int32_t num_nulls;       // number of null values (V2 header), but recalculated for string cols
-  int32_t num_valids;      // number of non-null values, taking into account skip_rows/num_rows
-  int32_t start_val;       // index of first value of the string data stream to use
-  int32_t end_val;         // index of last value in string data stream
+  int32_t num_nulls;   // number of null values (V2 header), but recalculated for string cols
+  int32_t num_valids;  // number of non-null values, taking into account skip_rows/num_rows
+  int32_t start_val;   // index of first value of the string data stream to use
+  int32_t end_val;     // index of last value in string data stream
+  // number of non-null values in the entire page, ignoring skip_rows/num_rows. used to validate
+  // fixed-width FLBA payloads, which must hold exactly one record per non-null value.
+  int32_t num_valids_all{};
   int32_t chunk_idx;       // column chunk this page belongs to
   int32_t src_col_schema;  // schema index of this column
   // for nested types, we run a preprocess step in order to determine output
@@ -650,17 +653,13 @@ CUDF_HOST_DEVICE constexpr inline size_t max_RLE_page_size(uint8_t value_bit_wid
 {
   if (value_bit_width == 0) { return 0; }
 
-  // Run length = 4, max(rle/bitpack header) = 5. bitpacking worst case is one byte every 8 values
-  // (because bitpacked runs are a multiple of 8). Don't need to round up the last term since that
-  // overhead is accounted for in the '5'.
-  // TODO: this formula does not take into account the data for RLE runs. The worst realistic case
-  // is repeated runs of 8 bitpacked, 2 RLE values. In this case, the formula would be
-  //   0.8 * (num_values * bw / 8 + num_values / 8) + 0.2 * (num_values / 2 * (1 + (bw+7)/8))
-  // for bw < 8 the above value will be larger than below, but in testing it seems like for low
-  // bitwidths it's hard to get the pathological 8:2 split.
-  // If the encoder starts printing the data corruption warning, then this will need to be
-  // revisited.
-  return 4 + 5 + cuda::ceil_div<size_t, size_t>(num_values * value_bit_width, 8) + (num_values / 8);
+  // Run length = 4, max(rle/bitpack header) = 5. Bitpacking costs one byte every 8 values (because
+  // bitpacked runs are a multiple of 8) plus the data itself. The final bitpacked run is padded
+  // with up to 7 values, which the `num_values + 7` term covers. The minimum repeat-run lengths in
+  // `rle_run_mask` keep RLE runs from costing more than bitpacking the same values, so they do not
+  // raise the bound.
+  return 4 + 5 + cuda::ceil_div<size_t, size_t>((num_values + 7) * value_bit_width, 8) +
+         (num_values / 8);
 }
 
 // Bytes needed for the RLE length field
@@ -853,6 +852,20 @@ CUDF_HOST_DEVICE constexpr bool is_string_col(ColumnChunkDesc const& chunk)
     chunk.physical_type == Type::BYTE_ARRAY and not chunk.is_strings_to_cat;
   auto const fixed_len_byte_array = chunk.physical_type == Type::FIXED_LEN_BYTE_ARRAY;
   return non_hashed_byte_array or fixed_len_byte_array;
+}
+
+/**
+ * @brief Test if the page stores FIXED_LEN_BYTE_ARRAY values as fixed-width records
+ *
+ * PLAIN and BYTE_STREAM_SPLIT non-decimal FLBA pages encode exactly one
+ * `type_length`-byte record per non-null value, so the value payload must hold
+ * (whole-page non-null count) * type_length bytes.
+ */
+CUDF_HOST_DEVICE constexpr bool is_flba_fixed_width_page(PageInfo const& page,
+                                                         ColumnChunkDesc const& chunk)
+{
+  return (page.encoding == Encoding::PLAIN or page.encoding == Encoding::BYTE_STREAM_SPLIT) and
+         chunk.physical_type == Type::FIXED_LEN_BYTE_ARRAY and is_string_col(chunk);
 }
 
 /**

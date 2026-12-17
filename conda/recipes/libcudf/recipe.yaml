@@ -66,6 +66,8 @@ outputs:
           - AWS_SECRET_ACCESS_KEY
           - AWS_SESSION_TOKEN
           - SCCACHE_DIST_AUTH_TOKEN
+          - SCCACHE_S3_RW_MODE
+          - SCCACHE_SKIP_CACHE_CHECK
           # script.env values are included in the build hash. Use runtime passthrough
           # so the random socket path does not invalidate the staging cache.
           - SCCACHE_SERVER_UDS
@@ -84,7 +86,7 @@ outputs:
           RAPIDS_CUDA_VERSION: ${{ env.get("RAPIDS_CUDA_VERSION") }}
           SCCACHE_BUCKET: ${{ env.get("SCCACHE_BUCKET", default="") }}
           SCCACHE_CONF: ${{ env.get("SCCACHE_CONF", default="") }}
-          SCCACHE_DIST_AUTH_TYPE: ${{ env.get("SCCACHE_DIST_AUTH_TYPE", default="token") }}
+          SCCACHE_DIST_AUTH_TYPE: ${{ env.get("SCCACHE_DIST_AUTH_TYPE", default="") }}
           SCCACHE_DIST_FALLBACK_TO_LOCAL_COMPILE: ${{ env.get("SCCACHE_DIST_FALLBACK_TO_LOCAL_COMPILE", default="false") }}
           SCCACHE_DIST_MAX_RETRIES: ${{ env.get("SCCACHE_DIST_MAX_RETRIES", default="inf") }}
           SCCACHE_DIST_REQUEST_TIMEOUT: ${{ env.get("SCCACHE_DIST_REQUEST_TIMEOUT", default="7140") }}
@@ -260,6 +262,8 @@ outputs:
           - AWS_SECRET_ACCESS_KEY
           - AWS_SESSION_TOKEN
           - SCCACHE_DIST_AUTH_TOKEN
+          - SCCACHE_S3_RW_MODE
+          - SCCACHE_SKIP_CACHE_CHECK
           # script.env values are included in the build hash. Use runtime passthrough
           # so the random socket path does not invalidate the staging cache.
           - SCCACHE_SERVER_UDS
@@ -277,7 +281,7 @@ outputs:
           RAPIDS_CUDA_VERSION: ${{ env.get("RAPIDS_CUDA_VERSION") }}
           SCCACHE_BUCKET: ${{ env.get("SCCACHE_BUCKET", default="") }}
           SCCACHE_CONF: ${{ env.get("SCCACHE_CONF", default="") }}
-          SCCACHE_DIST_AUTH_TYPE: ${{ env.get("SCCACHE_DIST_AUTH_TYPE", default="token") }}
+          SCCACHE_DIST_AUTH_TYPE: ${{ env.get("SCCACHE_DIST_AUTH_TYPE", default="") }}
           SCCACHE_DIST_FALLBACK_TO_LOCAL_COMPILE: ${{ env.get("SCCACHE_DIST_FALLBACK_TO_LOCAL_COMPILE", default="false") }}
           SCCACHE_DIST_MAX_RETRIES: ${{ env.get("SCCACHE_DIST_MAX_RETRIES", default="inf") }}
           SCCACHE_DIST_REQUEST_TIMEOUT: ${{ env.get("SCCACHE_DIST_REQUEST_TIMEOUT", default="7140") }}

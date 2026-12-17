@@ -103,8 +103,20 @@ fi
 # Remove existing container with same name if present
 DOCKER_ARGS=(
     --pull=always
-    --volume "$PWD:/repo"
-    --workdir /repo
+    # Matching the Actions workspace path preserves absolute paths in sccache keys.
+    --volume "$PWD:/__w/cudf/cudf"
+    --workdir /__w/cudf/cudf
+    # Local reproductions do not have the CI job's AWS write role.
+    --env CI=false
+    --env GITHUB_WORKSPACE=/__w/cudf/cudf
+    --env CPM_CACHE_DIR=/tmp/cudf-cpm-source-cache
+    --env CPM_SOURCE_CACHE=/tmp/cudf-cpm-source-cache
+    --env RAPIDS_ARTIFACTS_DIR=/__w/cudf/cudf/artifacts
+    --env SCCACHE_S3_NO_CREDENTIALS=true
+    --env SCCACHE_S3_RW_MODE=READ_ONLY
+    --env SCCACHE_SKIP_CACHE_CHECK=true
+    # Match the 8-job recipe default even when the host exposes more CPUs.
+    --env "PARALLEL_LEVEL=${PARALLEL_LEVEL:-8}"
     --env "RAPIDS_BUILD_TYPE=pull-request"
     --env "RAPIDS_REPOSITORY=NVIDIA/cudf"
     --env "RAPIDS_REF_NAME=pull-request/${PR_NUMBER}"
@@ -118,6 +130,10 @@ fi
 
 if [[ -n "$RAPIDS_SHA" ]]; then
     DOCKER_ARGS+=(--env "RAPIDS_SHA=${RAPIDS_SHA}")
+fi
+
+if [[ -n "${RAPIDS_DATETIME_STRING:-}" ]]; then
+    DOCKER_ARGS+=(--env "RAPIDS_DATETIME_STRING=${RAPIDS_DATETIME_STRING}")
 fi
 
 if [[ "$GPU_NEEDED" == "yes" ]]; then
@@ -174,7 +190,11 @@ echo ""
 echo "Running CI script: ${CI_SCRIPT}"
 echo "---"
 CI_EXIT_CODE=0
-docker exec "$CONTAINER_NAME" bash -c "./${CI_SCRIPT}" || CI_EXIT_CODE=$?
+if [[ "$CI_SCRIPT" == "ci/build_conda.sh" || "$CI_SCRIPT" == "ci/build_wheel.sh" ]]; then
+    docker exec "$CONTAINER_NAME" bash -leo pipefail -c "source ./${CI_SCRIPT}" || CI_EXIT_CODE=$?
+else
+    docker exec "$CONTAINER_NAME" bash -leo pipefail -c "./${CI_SCRIPT}" || CI_EXIT_CODE=$?
+fi
 echo "---"
 echo ""
 if [[ $CI_EXIT_CODE -eq 0 ]]; then

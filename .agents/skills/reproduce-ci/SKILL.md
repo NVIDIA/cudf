@@ -25,9 +25,9 @@ Verify all of the following before proceeding. Stop and report if any are missin
 3. **Working directory** is a `cudf` checkout with the correct PR commit checked out.
 
 4. **Consistency check** — Read `scripts/run.sh` and verify it is still consistent with the [guide to reproducing CI](https://docs.nvidia.com/datascience/resources/reproducing-ci/). Key things to check:
-   - Environment variables passed to docker (`RAPIDS_BUILD_TYPE`, `RAPIDS_REPOSITORY`, `RAPIDS_REF_NAME`, `GH_TOKEN`)
-   - The `docker run` flags (`--pull=always`, `--volume $PWD:/repo`, `--workdir /repo`)
-   - The CI script invocation pattern
+   - Environment variables passed to Docker (`RAPIDS_BUILD_TYPE`, `RAPIDS_REPOSITORY`, `RAPIDS_REF_NAME`, `GH_TOKEN`, CPM cache paths, and read-only sccache settings)
+   - The `docker run` flags (`--pull=always`, `--volume $PWD:/__w/cudf/cudf`, `--workdir /__w/cudf/cudf`)
+   - The login Bash invocation and sourced package-build scripts used by the workflow
    - If anything is out of date, modify `run.sh` as needed and inform the user of the changes
 
 ---

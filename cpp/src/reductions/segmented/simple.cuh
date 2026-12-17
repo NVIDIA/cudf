@@ -247,6 +247,50 @@ std::unique_ptr<column> fixed_point_segmented_reduction(
                                   null_count);
 }
 
+template <cudf::concepts::chrono InputType, typename Op>
+std::unique_ptr<column> chrono_segmented_reduction(
+  column_view const& col,
+  device_span<size_type const> offsets,
+  null_policy null_handling,
+  std::optional<std::reference_wrapper<scalar const>> init,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
+{
+  using RepType = typename InputType::rep;
+  column_view const rep_col{data_type{type_to_id<RepType>()},
+                            col.size(),
+                            col.head(),
+                            col.null_mask(),
+                            col.null_count(),
+                            col.offset()};
+
+  std::optional<numeric_scalar<RepType>> init_rep;
+  if (init.has_value()) {
+    if (init.value().get().is_valid(stream)) {
+      using ScalarType = cudf::scalar_type_t<InputType>;
+      auto const val   = static_cast<ScalarType const&>(init.value().get()).value(stream);
+      if constexpr (cudf::is_timestamp<InputType>()) {
+        init_rep.emplace(val.time_since_epoch().count(), true, stream, mr.as_temporary());
+      } else {
+        init_rep.emplace(val.count(), true, stream, mr.as_temporary());
+      }
+    } else {
+      init_rep.emplace(RepType{}, false, stream, mr.as_temporary());
+    }
+  }
+  std::optional<std::reference_wrapper<scalar const>> const rep_init =
+    init_rep.has_value() ? std::optional<std::reference_wrapper<scalar const>>{*init_rep}
+                         : std::nullopt;
+
+  auto result = simple_segmented_reduction<RepType, RepType, Op>(
+    rep_col, offsets, null_handling, rep_init, stream, mr);
+  auto const size       = result->size();
+  auto const null_count = result->null_count();
+  auto contents         = result->release();
+  return std::make_unique<column>(
+    col.type(), size, std::move(*(contents.data)), std::move(*(contents.null_mask)), null_count);
+}
+
 /**
  * @brief Call reduce and return a column of type bool.
  *
@@ -297,9 +341,22 @@ struct same_column_type_dispatcher {
   }
 
  public:
+  template <cudf::concepts::chrono ElementType>
+  std::unique_ptr<column> operator()(column_view const& col,
+                                     device_span<size_type const> offsets,
+                                     null_policy null_handling,
+                                     std::optional<std::reference_wrapper<scalar const>> init,
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
+  {
+    return chrono_segmented_reduction<ElementType, Op>(
+      col, offsets, null_handling, init, stream, mr);
+  }
+
   template <typename ElementType>
     requires(is_supported<ElementType>() and not cudf::concepts::string_view<ElementType> and
-             not cudf::concepts::fixed_point<ElementType>)
+             not cudf::concepts::fixed_point<ElementType> and
+             not cudf::concepts::chrono<ElementType>)
   std::unique_ptr<column> operator()(column_view const& col,
                                      device_span<size_type const> offsets,
                                      null_policy null_handling,

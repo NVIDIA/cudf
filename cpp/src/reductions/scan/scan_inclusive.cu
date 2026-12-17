@@ -18,6 +18,7 @@
 #include <cudf/reduction.hpp>
 #include <cudf/strings/detail/scan.hpp>
 #include <cudf/structs/detail/scan.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/functional>
@@ -113,34 +114,48 @@ struct scan_functor<Op, cudf::struct_view> {
   }
 };
 
-template <cuda::std::same_as<DeviceCount> Op, typename T>
+template <typename Op, cudf::concepts::chrono T>
 struct scan_functor<Op, T> {
   static std::unique_ptr<column> invoke(column_view const& input_view,
                                         bitmask_type const* mask,
                                         cuda::stream_ref stream,
                                         cudf::memory_resources mr)
   {
-    auto output_column = make_numeric_column(data_type{type_to_id<size_type>()},
-                                             input_view.size(),
-                                             cudf::mask_state::UNALLOCATED,
-                                             stream,
-                                             mr);
-    auto result        = output_column->mutable_view();
-
-    auto const begin = make_counting_transform_iterator(
-      0, cuda::proclaim_return_type<size_type>([mask] __device__(auto idx) -> size_type {
-        return static_cast<size_type>(mask == nullptr || bit_is_set(mask, idx));
-      }));
-
-    thrust::inclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
-                           begin,
-                           begin + input_view.size(),
-                           result.data<size_type>());
-
-    CUDF_CHECK_CUDA(stream.get());
-    return output_column;
+    using rep_type = typename T::rep;
+    column_view const rep_input{data_type{type_to_id<rep_type>()},
+                                input_view.size(),
+                                input_view.head(),
+                                input_view.null_mask(),
+                                input_view.null_count(),
+                                input_view.offset()};
+    auto result     = scan_functor<Op, rep_type>::invoke(rep_input, mask, stream, mr);
+    auto const size = result->size();
+    auto contents   = result->release();
+    return std::make_unique<column>(
+      input_view.type(), size, std::move(*(contents.data)), std::move(*(contents.null_mask)), 0);
   }
 };
+
+std::unique_ptr<column> count_scan(size_type size,
+                                   bitmask_type const* mask,
+                                   cuda::stream_ref stream,
+                                   cudf::memory_resources mr)
+{
+  auto output_column = make_numeric_column(
+    data_type{type_to_id<size_type>()}, size, cudf::mask_state::UNALLOCATED, stream, mr);
+  auto result = output_column->mutable_view();
+
+  auto const begin = make_counting_transform_iterator(
+    0, cuda::proclaim_return_type<size_type>([mask] __device__(auto idx) -> size_type {
+      return static_cast<size_type>(mask == nullptr || bit_is_set(mask, idx));
+    }));
+
+  thrust::inclusive_scan(
+    cudf::detail::exec_policy_nosync(stream, mr), begin, begin + size, result.data<size_type>());
+
+  CUDF_CHECK_CUDA(stream.get());
+  return output_column;
+}
 
 /**
  * @brief Dispatcher for running a Scan operation on an input column
@@ -208,7 +223,10 @@ std::unique_ptr<column> scan_inclusive(column_view const& input,
     return std::make_pair(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), size_type{0});
   }();
 
-  auto output = scan_agg_dispatch<scan_dispatcher>(input, agg, mask.data(), stream, mr);
+  auto output = agg.kind == aggregation::COUNT_ALL ? count_scan(input.size(), nullptr, stream, mr)
+                : agg.kind == aggregation::COUNT_VALID
+                  ? count_scan(input.size(), mask.data(), stream, mr)
+                  : scan_agg_dispatch<scan_dispatcher>(input, agg, mask.data(), stream, mr);
   // Use the null mask produced by the op for EWM
   if (agg.kind != aggregation::EWMA) { output->set_null_mask(std::move(mask), null_count); }
 

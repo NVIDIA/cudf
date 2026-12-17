@@ -10,6 +10,7 @@
 #include <cudf/detail/copy.hpp>
 #include <cudf/detail/utilities/cast_functor.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
+#include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/dictionary/detail/iterator.cuh>
 #include <cudf/dictionary/dictionary_column_view.hpp>
@@ -84,6 +85,53 @@ std::unique_ptr<scalar> simple_reduction(column_view const& col,
     col.null_count() < col.size() && (!init.has_value() || init.value().get().is_valid(stream)),
     stream);
   return result;
+}
+
+template <cudf::concepts::chrono ChronoType, typename Op>
+std::unique_ptr<scalar> chrono_reduction(column_view const& col,
+                                         std::optional<std::reference_wrapper<scalar const>> init,
+                                         cuda::stream_ref stream,
+                                         cudf::memory_resources mr)
+{
+  using RepType = typename ChronoType::rep;
+  static_assert(sizeof(ChronoType) == sizeof(RepType) && alignof(ChronoType) == alignof(RepType));
+
+  column_view const rep_col{data_type{type_to_id<RepType>()},
+                            col.size(),
+                            col.head(),
+                            col.null_mask(),
+                            col.null_count(),
+                            col.offset()};
+
+  std::optional<numeric_scalar<RepType>> init_rep;
+  if (init.has_value()) {
+    if (init.value().get().is_valid(stream)) {
+      using ScalarType = cudf::scalar_type_t<ChronoType>;
+      auto const val   = static_cast<ScalarType const&>(init.value().get()).value(stream);
+      if constexpr (cudf::is_timestamp<ChronoType>()) {
+        init_rep.emplace(val.time_since_epoch().count(), true, stream, mr.as_temporary());
+      } else {
+        init_rep.emplace(val.count(), true, stream, mr.as_temporary());
+      }
+    } else {
+      init_rep.emplace(RepType{}, false, stream, mr.as_temporary());
+    }
+  }
+  std::optional<std::reference_wrapper<scalar const>> const rep_init =
+    init_rep.has_value() ? std::optional<std::reference_wrapper<scalar const>>{*init_rep}
+                         : std::nullopt;
+
+  auto result =
+    simple_reduction<RepType, RepType, Op>(rep_col, rep_init, stream, mr.as_temporary());
+  auto const* rep_scalar = static_cast<numeric_scalar<RepType> const*>(result.get());
+  auto result_scalar     = make_fixed_width_scalar(col.type(), stream, mr);
+  auto* chrono_scalar    = static_cast<cudf::scalar_type_t<ChronoType>*>(result_scalar.get());
+  CUDF_CUDA_TRY(
+    cudf::detail::memcpy_async(chrono_scalar->data(), rep_scalar->data(), sizeof(RepType), stream));
+  result_scalar->set_valid_async(
+    col.null_count() < col.size() && (!init.has_value() || init.value().get().is_valid(stream)),
+    stream);
+  return result_scalar;
 }
 
 /**
@@ -318,13 +366,28 @@ struct same_element_type_dispatcher {
     return cudf::detail::get_element(input, minmax_idx, stream, mr);
   }
 
+  template <cudf::concepts::chrono ElementType>
+  std::unique_ptr<scalar> operator()(column_view const& col,
+                                     std::optional<std::reference_wrapper<scalar const>> init,
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
+  {
+    if (!cudf::is_dictionary(col.type())) {
+      return chrono_reduction<ElementType, Op>(col, init, stream, mr);
+    }
+    auto mm = cudf::reduction::detail::minmax(col, stream, mr);
+    return std::is_same_v<Op, cudf::reduction::detail::op::min> ? std::move(mm.first)
+                                                                : std::move(mm.second);
+  }
+
   template <typename ElementType>
   std::unique_ptr<scalar> operator()(column_view const& col,
                                      std::optional<std::reference_wrapper<scalar const>> init,
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr)
     requires(is_supported<ElementType>() and not cudf::concepts::nested<ElementType> and
-             not cudf::concepts::fixed_point<ElementType>)
+             not cudf::concepts::fixed_point<ElementType> and
+             not cudf::concepts::chrono<ElementType>)
   {
     if (!cudf::is_dictionary(col.type())) {
       return simple_reduction<ElementType, ElementType, Op>(col, init, stream, mr);

@@ -188,7 +188,10 @@ categorical_partitions : boolean, default True
     or raw dtypes.
 use_pandas_metadata : boolean, default True
     If True and dataset has custom PANDAS schema metadata, ensure that index
-    columns are also loaded.
+    columns are also loaded. For files read together, a stored index column
+    takes precedence over a RangeIndex. If another selected file explicitly
+    declares no index or names different index columns, the fields remain
+    data columns.
 bytes_per_thread : int, default None
     Determines the number of bytes to be allocated per thread to read the
     files in parallel. When there is a file of large size, we get slightly

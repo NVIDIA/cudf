@@ -1140,7 +1140,7 @@ def read_parquet(
     # will be dropped almost immediately after IO. However,
     # we do NEED these columns for accurate filtering.
     projected_columns = None
-    if ast_filter is None and columns and filters:
+    if ast_filter is None and columns is not None and filters:
         projected_columns = columns
         columns = sorted(
             set(v[0] for v in itertools.chain.from_iterable(filters))
@@ -1172,8 +1172,11 @@ def read_parquet(
     col_names = {_key(name): name for name in df._column_names}
 
     # Apply filters row-wise (if any are defined), and return
-    if ast_filter is None:
-        if not case_sensitive_names and filters:
+    if ast_filter is None and filters:
+        for name in df.index.names:
+            if isinstance(name, str):
+                col_names.setdefault(_key(name), name)
+        if not case_sensitive_names:
             filters = [
                 [
                     (col_names[_key(col)], op, val)
@@ -1183,14 +1186,12 @@ def read_parquet(
             ]
         df = _apply_post_filters(df, filters)
 
-    if projected_columns:
-        # Elements of `projected_columns` may now be in the index.
-        # We must filter these names from our projection. For structs,
-        # only the top-level name needs remapping via col_names
-        projected_columns = [
+    if projected_columns is not None:
+        # The index is already included. Project only the data fields.
+        fields = (
             col_names[_key(col.split(".")[0])] for col in projected_columns
-        ]
-        return df[projected_columns]
+        )
+        return df[[name for name in fields if name in df._data]]
     return df
 
 
@@ -1266,6 +1267,15 @@ def _apply_post_filters(
         "is not": partial(_handle_is, negate=True),
     }
 
+    def filter_column(name: str) -> Series:
+        if name in df._data:
+            return df[name]
+        # Metadata may have promoted a physical field to the index after
+        # row-group pruning. The surviving groups still need row filtering.
+        if name in df.index.names:
+            return df.index.get_level_values(name).to_series(index=df.index)
+        raise ValueError(f"Missing Parquet filter column {name!r}")
+
     # Can re-set the index before returning if we filter
     # out rows from a DataFrame with a default RangeIndex
     # (to reduce memory usage)
@@ -1283,7 +1293,7 @@ def _apply_post_filters(
                 reduce(
                     operator.and_,
                     (
-                        handlers[op](df[column], value)
+                        handlers[op](filter_column(column), value)
                         for (column, op, value) in expr
                     ),
                 )
@@ -1483,11 +1493,15 @@ def _read_parquet(
             del tbl_w_meta
 
             while reader.has_next():
-                columns = reader.read_chunk().tbl.release()
+                chunk = reader.read_chunk()
+                # Per-source counts are host metadata for this chunk only.
+                for i, count in enumerate(chunk.num_rows_per_source):
+                    rows_per_file[i] += count
+                chunk_columns = chunk.tbl.release()
                 # Iterate in reverse to avoid O(n²) cost from popping
                 for i in range(len(concatenated_columns) - 1, -1, -1):
                     concatenated_columns[i] = plc.concatenate.concatenate(
-                        [concatenated_columns[i], columns.pop()]
+                        [concatenated_columns[i], chunk_columns.pop()]
                     )
 
             plc_table = plc.Table(concatenated_columns)
@@ -1507,6 +1521,8 @@ def _read_parquet(
                 filepaths_or_buffers,
                 allow_range_index,
                 use_pandas_metadata,
+                columns=columns,
+                case_sensitive_names=case_sensitive_names,
                 filtered_row_groups=filtered_row_groups,
                 nrows=nrows,
                 skip_rows=skip_rows,
@@ -1556,6 +1572,8 @@ def _read_parquet(
                 filepaths_or_buffers,
                 allow_range_index,
                 use_pandas_metadata,
+                columns=columns,
+                case_sensitive_names=case_sensitive_names,
                 filtered_row_groups=filtered_row_groups,
                 nrows=nrows,
                 skip_rows=skip_rows,
@@ -2788,22 +2806,26 @@ def _parquet_range_index(info) -> RangeIndex | None:
 
 def _process_metadata(
     df: DataFrame,
-    names: Sequence[Hashable],
+    names: Sequence[str],
     per_file_user_data: list,
     rows_per_file: list[int],
     row_groups,
     filepaths_or_buffers,
     allow_range_index: bool,
     use_pandas_metadata: bool,
+    *,
+    columns: Sequence[str] | None,
+    case_sensitive_names: bool,
     filtered_row_groups: bool = False,
     nrows: int = -1,
     skip_rows: int = 0,
 ) -> DataFrame:
     index_col = None
     column_index_type = None
-    index_col_names = None
+    index_col_names = {}
     meta = None
     descriptors = {}
+    first_index = None
     for i, single_file in enumerate(per_file_user_data):
         if b"pandas" not in single_file:
             continue
@@ -2814,13 +2836,27 @@ def _process_metadata(
         )
         if file_is_range_index:
             descriptors[i] = file_index_col[0]
-        elif file_index_col is not None and index_col_names is None:
-            index_col = file_index_col
-            index_col_names = {}
-            for idx_col in index_col:
-                for c in meta["columns"]:
-                    if c["field_name"] == idx_col:
-                        index_col_names[idx_col] = c["name"]
+            continue
+        if file_index_col is None and meta.get("index_columns") != []:
+            continue
+        if i == 0:
+            first_index = file_index_col
+        # Counts reflect selected rows across all chunks. On empty reads
+        # retain the index schema even though no file contributed rows.
+        if len(df) and rows_per_file and not rows_per_file[i]:
+            continue
+        # An explicit empty index_columns list makes the fields data
+        # columns. Keep them as data if the selected files disagree.
+        if index_col is None:
+            index_col = meta["index_columns"]
+            index_col_names = {
+                idx_col: c["name"]
+                for idx_col in index_col
+                for c in meta["columns"]
+                if c["field_name"] == idx_col
+            }
+        elif index_col != meta["index_columns"]:
+            index_col = []
 
     if meta is not None:
         # Physical fields are unique even when an index and data column
@@ -2843,18 +2879,33 @@ def _process_metadata(
             ):
                 df._data[col] = df._data[col].astype(np.dtype("object"))
 
-    # Set the index column
-    if descriptors or index_col:
-        # A stored index takes precedence over a range from another file,
-        # regardless of the order of the fragments.
-        has_physical_index = index_col is not None and set(index_col).issubset(
-            names
+    # An available index field takes precedence over another file's range.
+    has_physical_index = bool(index_col and set(index_col).issubset(names))
+    if (
+        first_index
+        and use_pandas_metadata
+        and first_index != index_col
+        and columns is not None
+    ):
+        # libcudf prepends the first file's index fields to the projection.
+        # Restore the requested data columns in their original order.
+        key = str if case_sensitive_names else str.lower
+        available = {key(col): col for col in names}
+        requested = dict.fromkeys(
+            col if col in available else col.partition(".")[0]
+            for col in map(key, columns)
         )
+        if has_physical_index and index_col is not None:
+            requested.update(dict.fromkeys(map(key, index_col)))
+        names = [available[col] for col in requested if col in available]
+        df = df[names] if names else DataFrame()
+
+    if descriptors or index_col:
         if descriptors and not has_physical_index:
             if not allow_range_index:
                 return df
 
-            # Whole reads require a range in every file. Explicit row groups
+            # Only files contributing rows need ranges. Explicit row groups
             # can fall back to positions separately in each file.
             num_files = len(per_file_user_data)
             single_range = num_files == 1 and (
@@ -2862,7 +2913,11 @@ def _process_metadata(
                 or (use_pandas_metadata and not filtered_row_groups)
             )
             ranges = {}
-            if row_groups is not None or len(descriptors) == num_files:
+            window = skip_rows > 0 or nrows >= 0
+            if row_groups is not None or all(
+                not count or i in descriptors
+                for i, count in enumerate(rows_per_file)
+            ):
                 for i, info in descriptors.items():
                     if single_range or (
                         use_pandas_metadata and info.get("name") is not None
@@ -2911,13 +2966,10 @@ def _process_metadata(
                 if len(idx) != len(df):
                     idx = RangeIndex(skip_rows, skip_rows + len(df))
             else:
-                # The reader reports counts for the first chunk's selected
-                # rows. Partial reads need the full lengths from footers.
-                complete = len(ranges) == num_files
-                partial = (
-                    skip_rows or nrows >= 0 or sum(rows_per_file) != len(df)
-                )
-                if not names or (complete and partial):
+                # Partial reads need the full lengths from footers.
+                if not names or (
+                    ranges and (window or sum(rows_per_file) != len(df))
+                ):
                     footers = plc.io.parquet_metadata.read_parquet_footers(
                         plc.io.SourceInfo(filepaths_or_buffers)
                     )
@@ -2940,25 +2992,25 @@ def _process_metadata(
                     if nrows >= 0:
                         stop = min(stop, start + nrows)
 
-                # Stale lengths in separate fragments can cancel out.
-                if (
-                    complete
-                    and list(map(len, ranges.values())) == rows_per_file
-                ):
-                    # Slice before concatenating to avoid materializing labels
-                    # for rows outside the requested window.
+                # Validate each contributing file before using its labels.
+                # A fragment outside the requested window needs no range.
+                idx = RangeIndex(start, stop)
+                if ranges:
                     parts = []
-                    for labels in ranges.values():
-                        part = labels[start:stop]
-                        if len(part):
-                            parts.append(part)
-                        stop -= len(labels)
-                        if stop <= 0:
-                            break
-                        start = max(0, start - len(labels))
-                    idx = concat(parts) if parts else ranges[0][:0]
-                else:
-                    idx = RangeIndex(start, stop)
+                    for i, size in enumerate(rows_per_file):
+                        if start < min(size, stop):
+                            labels = ranges.get(i)
+                            if labels is None or len(labels) != size:
+                                break
+                            parts.append(labels[start:stop])
+                        start = max(0, start - size)
+                        stop -= size
+                    else:
+                        idx = (
+                            concat(parts)
+                            if parts
+                            else next(iter(ranges.values()))[:0]
+                        )
 
             df.index = idx
         elif has_physical_index:

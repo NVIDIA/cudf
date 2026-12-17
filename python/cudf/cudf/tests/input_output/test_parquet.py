@@ -729,21 +729,95 @@ def test_parquet_metadata_only_range(tmp_path, name, low_memory):
 
 @pytest.mark.parametrize("reverse", [True, False])
 @pytest.mark.parametrize("low_memory", [False, True])
-def test_parquet_physical_index_over_range(tmp_path, reverse, low_memory):
-    paths = [tmp_path / "range.parquet", tmp_path / "physical.parquet"]
-    first = pd.DataFrame(
-        {"x": [1, 2], "k": [3, 4]}, index=pd.RangeIndex(10, 12, name="r")
-    )
+@pytest.mark.parametrize("columns", [None, ["x", "k"], ["x"], []])
+@pytest.mark.parametrize("store_range", [False, True])
+def test_parquet_mixed_index_metadata(
+    tmp_path, reverse, low_memory, columns, store_range
+):
+    paths = [tmp_path / "data.parquet", tmp_path / "physical.parquet"]
+    first = pd.DataFrame({"x": [1, 2], "k": [3, 4]})
+    if store_range:
+        first.index = pd.RangeIndex(10, 12, name="r")
     second = pd.DataFrame({"x": [5, 6], "k": [7, 8]}).set_index("k")
-    first.to_parquet(paths[0])
-    second.to_parquet(paths[1], index=True)
-    frames = [first.set_index("k"), second]
+    first.to_parquet(
+        paths[0], index=None if store_range else False, row_group_size=1
+    )
+    second.to_parquet(paths[1], index=True, row_group_size=1)
+    if store_range:
+        frames = [first.set_index("k"), second]
+    else:
+        frames = [first, second.reset_index()[["x", "k"]]]
     if reverse:
         paths.reverse()
         frames.reverse()
+    groups = [[], [0, 1]] if reverse else [[0, 1], []]
+    window = {"skip_rows": 2} if reverse else {"nrows": 2}
+
+    def check(expected, **kwargs):
+        result = cudf.read_parquet(
+            paths, columns=columns, _chunk_read_limit=1, **kwargs
+        )
+        if columns == []:
+            assert result.shape[1] == 0
+            if PYARROW_GE_26:
+                assert_eq(expected.index, result.index)
+            else:
+                assert len(result) == 0
+        else:
+            assert_eq(expected, result)
+
     with cudf.option_context("io.parquet.low_memory", low_memory):
-        result = cudf.read_parquet(paths)
-    assert_eq(pd.concat(frames), result)
+        if columns is None or "k" in columns:
+            check(pd.concat(frames, ignore_index=not store_range))
+            check(second, row_groups=groups[::-1])
+            check(second, **({"nrows": 2} if reverse else {"skip_rows": 2}))
+        elif not store_range:
+            check(pd.concat(frames, ignore_index=True)[columns])
+        expected = first if columns is None else first[columns]
+        check(expected, row_groups=groups)
+        check(expected, **window)
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_parquet_different_physical_indexes(tmp_path, low_memory):
+    frame = pd.DataFrame({"x": [1, 2], "k": [3, 4]})
+    paths = [tmp_path / "first.parquet", tmp_path / "second.parquet"]
+    for path, name in zip(paths, ["k", "x"], strict=True):
+        table = pa.Table.from_pandas(
+            frame.set_index(name), preserve_index=True
+        )
+        pq.write_table(table.select(["x", "k"]), path)
+    expected = pd.concat([frame, frame], ignore_index=True)
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        assert_eq(expected, cudf.read_parquet(paths))
+        assert_eq(expected[["x"]], cudf.read_parquet(paths, columns=["x"]))
+        assert_eq(
+            frame.set_index("x"),
+            cudf.read_parquet(paths, row_groups=[[], [0]]),
+        )
+        result = cudf.read_parquet(paths, row_groups=[[], [0]], columns=["x"])
+        assert result.shape[1] == 0
+        assert_eq(frame.set_index("x").index, result.index)
+
+
+def test_parquet_empty_physical_index_fragment(tmp_path):
+    paths = [tmp_path / "empty.parquet", tmp_path / "data.parquet"]
+    frame = pd.DataFrame(
+        {"x": [1, 2], "k": [3, 4]}, index=pd.RangeIndex(10, 12, name="r")
+    )
+    frame.set_index("k").iloc[:0].to_parquet(paths[0], index=True)
+    frame.to_parquet(paths[1])
+    assert_eq(frame, cudf.read_parquet(paths))
+
+
+def test_parquet_physical_index_without_pandas_metadata(tmp_path):
+    paths = [tmp_path / "physical.parquet", tmp_path / "raw.parquet"]
+    frame = pd.DataFrame({"x": [1, 2], "k": [3, 4]})
+    frame.set_index("k").to_parquet(paths[0], index=True)
+    pq.write_table(pa.table(frame.to_dict("list")), paths[1])
+    assert_eq(
+        pd.concat([frame, frame]).set_index("k"), cudf.read_parquet(paths)
+    )
 
 
 @pytest.mark.parametrize("columns", [None, []])
@@ -4644,6 +4718,27 @@ def test_parquet_writer_schema_nullability(data, force_nullable_schema):
     assert pa.parquet.read_schema(file_obj).field(0).nullable == (
         force_nullable_schema or df.isnull().any().any()
     )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("columns", [None, ["x"], ["x", "k"], []])
+def test_parquet_filter_on_stored_index(tmp_path, reverse, columns):
+    paths = [tmp_path / "physical.parquet", tmp_path / "plain.parquet"]
+    indexed = pd.DataFrame({"x": [1, 2], "k": [3, 4]}).set_index("k")
+    indexed.to_parquet(paths[0], index=True)
+    pd.DataFrame({"x": [5, 6], "k": [7, 8]}).to_parquet(paths[1], index=False)
+    if reverse:
+        paths.reverse()
+    # The unindexed file is pruned, but one row in the indexed file
+    # must still be filtered out.
+    result = cudf.read_parquet(
+        paths, columns=columns, filters=[("k", "==", 3)]
+    )
+    assert_eq(indexed.iloc[:1].index, result.index)
+    if columns == []:
+        assert result.shape == (1, 0)
+    else:
+        assert_eq(indexed.iloc[:1], result)
 
 
 def test_parquet_read_filter_and_project():

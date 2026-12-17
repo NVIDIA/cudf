@@ -30,7 +30,6 @@ using cudf::io::detail::string_index_pair;
 constexpr int bytestream_buffer_size = 512 * 8 * 2;
 constexpr int bytestream_buffer_mask = (bytestream_buffer_size - 1) >> 2;
 
-// TODO: Should be more efficient with 512 threads per block and circular queue for values
 constexpr int num_warps  = 32;
 constexpr int block_size = 32 * num_warps;
 // Add some margin to look ahead to future rows in case there are many zeroes

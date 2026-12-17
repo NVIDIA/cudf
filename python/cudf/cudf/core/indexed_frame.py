@@ -289,8 +289,10 @@ class _FrameIndexer:
         pending = loc._cast_warnings = []
         loc[key] = value
         if pending:
-            # Snapshot mutable selectors before a warning handler can
-            # change them. Revalidate the labels against the live frame.
+            # Replay the validated values and labels even if a warning
+            # handler mutates the caller's lists or selectors.
+            if isinstance(value, list):
+                value = value.copy()
             row, labels = key if isinstance(key, tuple) else (key, slice(None))
             if isinstance(labels, (list, np.ndarray, cp.ndarray, pd.Series)):
                 labels = labels.copy()
@@ -310,8 +312,12 @@ class _FrameIndexer:
                 )
             candidate = frame._from_data(data, index=frame.index)
             loc = candidate.loc
-            loc._cast_warnings = []
+            replay = loc._cast_warnings = []
             loc[key] = value
+            if any(message not in pending for message in replay):
+                raise RuntimeError(
+                    "A warning handler changed the required dtype promotion"
+                )
         frame._data, frame._index = candidate._data, candidate._index
         return True
 
@@ -334,13 +340,16 @@ class _FrameIndexer:
                 raise MixedTypeError(
                     "Boolean and integer index labels require object storage"
                 )
-            if is_integer(label) and label == idx[-1] + idx.step:
-                return cudf.RangeIndex(
-                    start=idx.start,
-                    stop=idx.stop + idx.step,
-                    step=idx.step,
-                    name=idx.name,
-                )
+            if is_integer(label) and int(label) == int(idx[-1]) + idx.step:
+                label = int(label)
+                limits = np.iinfo(idx.dtype)
+                if limits.min <= label <= limits.max:
+                    return cudf.RangeIndex(
+                        start=idx.start,
+                        stop=idx.stop + idx.step,
+                        step=idx.step,
+                        name=idx.name,
+                    )
             idx = idx._as_int_index()
         index_col = idx._column
         if (
@@ -404,11 +413,7 @@ class _FrameIndexer:
                     )
                 columns = [first]
             else:
-                columns = [
-                    _append_new_row(
-                        col, value, cast_warnings=self._cast_warnings
-                    )
-                ]
+                columns = [self._append_value(col, value)]
         else:
             items = dict(zip(columns_df._column_names, value, strict=True))
             partial = len(items) < self._frame._num_columns or is_scalar(
@@ -431,28 +436,43 @@ class _FrameIndexer:
             return ColumnBase.create(col.plc_column, dtype)
         return col
 
+    def _append_value(self, col, value):
+        # Casting NaN directly to bool produces True. A Series also
+        # normalizes None and pd.NA to NaN on expansion.
+        if col.dtype.kind == "b" and (
+            isinstance(value, (float, np.floating))
+            and np.isnan(value)
+            or self._frame.ndim == 1
+            and (value is None or value is pd.NA)
+        ):
+            return self._append_missing(col)
+        return _append_new_row(col, value, cast_warnings=self._cast_warnings)
+
+    def _append_missing(self, col):
+        if (
+            self._cast_warnings is not None
+            and col._pandas_dtype == np.dtype("bool")
+            and cudf.get_option("mode.pandas_compatible")
+        ):
+            self._cast_warnings.append((col.dtype, np.dtype("object")))
+        return self._promote_expanding_bool(
+            col.append(column_empty(1, dtype=col.dtype))
+        )
+
     def _expanded_columns(self, items, *, partial):
         columns = []
         for name, col in self._frame._data.items():
             selected = name in items
-            if cudf.get_option("mode.pandas_compatible") and isinstance(
-                col.dtype, np.dtype
+            if (
+                selected
+                and items[name] is pd.NA
+                and isinstance(col.dtype, np.dtype)
+                and col.dtype.kind in "biuf"
+                and cudf.get_option("mode.pandas_compatible")
             ):
-                if (
-                    not selected
-                    and col.dtype.kind == "b"
-                    and col._pandas_dtype.kind == "b"
-                    and self._cast_warnings is not None
-                ):
-                    self._cast_warnings.append((col.dtype, np.dtype("object")))
-                if (
-                    selected
-                    and items[name] is pd.NA
-                    and col.dtype.kind in "biuf"
-                ):
-                    raise MixedTypeError(
-                        "Preserving pd.NA requires object storage"
-                    )
+                raise MixedTypeError(
+                    "Preserving pd.NA requires object storage"
+                )
             if (
                 partial
                 and isinstance(col.dtype, np.dtype)
@@ -464,17 +484,14 @@ class _FrameIndexer:
                 # In 3.1 only unassigned integer columns need a NaN.
                 col = col.astype(np.dtype("float64"))
             if selected:
-                new = _append_new_row(
-                    col, items[name], cast_warnings=self._cast_warnings
-                )
+                new = self._append_value(col, items[name])
             elif isinstance(col, CategoricalColumn):
                 codes = col.codes.append(
                     column_empty(1, dtype=col.codes.dtype)
                 )
                 new = ColumnBase.create(codes.plc_column, col.dtype)
             else:
-                new = col.append(column_empty(1, dtype=col.dtype))
-                new = self._promote_expanding_bool(new)
+                new = self._append_missing(col)
             columns.append(new)
         return columns
 

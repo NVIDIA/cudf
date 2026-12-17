@@ -436,15 +436,31 @@ class NumericalColumn(NumericalBaseColumn):
                     get_dtype_of_same_kind(self.dtype, np.dtype(truediv_type))
                 )._binaryop(other, op)
         elif op in cmp_ops:
-            # A nullable boolean operand determines the result even when
-            # the object-backed boolean is on the left.
-            comparison_dtype = (
-                other.dtype
-                if self._is_pandas_object
-                and isinstance(other, ColumnBase)
-                and other.dtype.kind == "b"
-                else self.dtype
-            )
+            comparison_dtype = self.dtype
+            if isinstance(other, NumericalColumn) and (
+                self._is_pandas_object or other._is_pandas_object
+            ):
+                # The numeric operand determines nullable comparison output.
+                expanded, numeric = (
+                    (self, other) if self._is_pandas_object else (other, self)
+                )
+                comparison_dtype = numeric.dtype
+                if (
+                    isinstance(comparison_dtype, pd.ArrowDtype)
+                    and comparison_dtype.kind in "iuf"
+                    and expanded.valid_count
+                ):
+                    # Arrow cannot compare numbers with booleans. An all-null
+                    # object operand instead infers Arrow's null type.
+                    if op not in {"__eq__", "__ne__"}:
+                        raise TypeError(
+                            f"Invalid comparison between dtype={comparison_dtype} and ndarray"
+                        )
+                    return as_column(
+                        op == "__ne__",
+                        dtype=pd.ArrowDtype(pa.bool_()),
+                        length=len(self),
+                    )
             out_dtype = get_dtype_of_same_kind(
                 comparison_dtype, np.dtype(np.bool_)
             )

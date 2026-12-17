@@ -586,7 +586,9 @@ def _concat_impl(
         return result
 
     elif typ is cudf.Series:
-        new_objs = [obj for obj in objs if len(obj)]
+        new_objs = [
+            obj for obj in objs if len(obj) or obj._column._is_pandas_object
+        ]
         if len(new_objs) == 1 and not ignore_index:
             result = new_objs[0]
             # Promote dtype for empty series with explicit dtypes,

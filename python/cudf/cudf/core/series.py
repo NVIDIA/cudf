@@ -1669,13 +1669,11 @@ class Series(SingleColumnFrame, IndexedFrame):
             local_time = col.__dict__.get("_local_time")
             dtype = objs[0].dtype
             if dtype == np.dtype("bool"):
-                # A nonempty object input determines the logical result in
-                # either order, even when every device column stores bool.
+                # Even an empty object input determines the logical dtype.
                 for obj in objs:
-                    if len(obj) and obj.dtype == dtype:
+                    if obj._column._is_pandas_object:
                         dtype = obj.dtype
-                        if obj._column._is_pandas_object:
-                            break
+                        break
             col = ColumnBase.create(col.plc_column, dtype)
             if local_time is not None and isinstance(
                 col, cudf.core.column.datetime.DatetimeTZColumn

@@ -9947,10 +9947,10 @@ def _get_non_null_cols_and_dtypes(col_idxs, list_of_columns):
             # non-null Column with the same name is found.
             if idx not in dtypes:
                 dtypes[idx] = cols[idx].dtype
-            # An object boolean still determines the logical dtype when
-            # a slice contains only missing entries.
-            if cols[idx].null_count != len(cols[idx]) or (
-                len(cols[idx]) and cols[idx]._is_pandas_object
+            # Object booleans affect the dtype even in empty or all-null slices.
+            if (
+                cols[idx].null_count != len(cols[idx])
+                or cols[idx]._is_pandas_object
             ):
                 if idx not in non_null_columns:
                     non_null_columns[idx] = [cols[idx]]

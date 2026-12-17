@@ -325,3 +325,57 @@ def test_loc_expanded_boolean_arithmetic(filled, side):
     expected = add(pd)
     actual = add(xpd)
     pd.testing.assert_series_equal(actual._fsproxy_slow, expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+@pytest.mark.parametrize("dtype", ["bool", "boolean"])
+@pytest.mark.parametrize(
+    "as_frame,value",
+    [
+        (False, None),
+        (False, np.nan),
+        (False, pd.NA),
+        (False, False),
+        (True, np.nan),
+    ],
+)
+def test_loc_append_to_boolean(monkeypatch, dtype, as_frame, value):
+    expected = pd.Series([True], dtype=dtype)
+    actual = xpd.Series([True], dtype=dtype)
+    if as_frame:
+        expected = expected.to_frame()
+        actual = actual.to_frame()
+        value = [value]
+    with warnings.catch_warnings(record=True) as reference:
+        warnings.simplefilter("always")
+        expected.loc[1] = value
+    with (
+        monkeypatch.context() as m,
+        warnings.catch_warnings(record=True) as caught,
+    ):
+        m.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        warnings.simplefilter("always")
+        actual.loc[1] = value
+        assert isinstance(
+            actual._fsproxy_wrapped, (cudf.Series, cudf.DataFrame)
+        )
+    if not as_frame:
+        assert actual.dtype == expected.dtype
+    assert [str(w.message) for w in caught] == [
+        str(w.message) for w in reference
+    ]
+    assert_eq(actual._fsproxy_slow, expected)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 loc assignment dispatch"
+)
+def test_loc_assignment_fallback_logging(monkeypatch, tmp_path):
+    frame = xpd.DataFrame(
+        {"v": [1]}, index=xpd.MultiIndex.from_tuples([("a", "b")])
+    )
+    with monkeypatch.context() as m:
+        m.chdir(tmp_path)
+        m.setenv("LOG_FAST_FALLBACK", "1")
+        frame.loc[("a", "b"), "v"] = 2
+    assert frame._fsproxy_slow.loc[("a", "b"), "v"] == 2

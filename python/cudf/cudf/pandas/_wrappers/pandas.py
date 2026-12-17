@@ -1296,19 +1296,20 @@ def _loc_setitem(self, key, value):
         _warn_incompatible_expansion_dtype,
     )
 
-    def setitem(assign, indexer, key, value):
+    def setitem(assign, args, kwargs):
+        indexer, key, value = args
         pending = []
         if isinstance(indexer, _FrameIndexer):
             # Use a fresh indexer so nested and later calls cannot share warnings.
             indexer = indexer._frame.loc
             indexer._cast_warnings = pending
-        assign(indexer, key, value)
+        assign(indexer, key, value, **kwargs)
         return pending
 
     # pandas delivers promotion warnings after committing the assignment.
     # Keep user hooks outside the retry path, even if they switch backends.
     pending, _ = _fast_slow_function_call(
-        setitem, operator.setitem, self, key, value
+        setitem, operator.setitem, (self, key, value), {}
     )
     for message in pending:
         _warn_incompatible_expansion_dtype(*message)

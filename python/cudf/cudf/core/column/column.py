@@ -1229,7 +1229,8 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         numpy.ndarray
         """
         if is_dtype_obj_numeric(self.dtype) and not (
-            self.has_nulls()
+            self._is_pandas_object
+            or self.has_nulls()
             and is_pandas_nullable_extension_dtype(self.dtype)
             and pd.options.future.distinguish_nan_and_na
         ):

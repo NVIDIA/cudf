@@ -473,29 +473,40 @@ def test_loc_expanded_boolean_cast(copy, filled):
 
 
 @pytest.mark.parametrize("reverse", [True, False])
-def test_loc_expanded_boolean_concat(reverse):
+@pytest.mark.parametrize(
+    "empty,ignore_index", [(False, True), (True, True), (True, False)]
+)
+def test_loc_expanded_boolean_concat(reverse, empty, ignore_index):
     with cudf.option_context("mode.pandas_compatible", True):
         frame = cudf.DataFrame({"a": [1, 2]})
         frame.loc[0, "flag"] = True
         frame.loc[1, "flag"] = False
-        inputs = [cudf.Series([False]), frame["flag"]]
+        expanded = frame["flag"]
+        inputs = [
+            cudf.Series([False]),
+            expanded.iloc[:0] if empty else expanded,
+        ]
         if reverse:
             inputs.reverse()
-        actual = cudf.concat(inputs, ignore_index=True)
+        actual = cudf.concat(inputs, ignore_index=ignore_index)
         expected = pd.concat(
-            [s.to_pandas() for s in inputs], ignore_index=True
+            [s.to_pandas() for s in inputs], ignore_index=ignore_index
         )
         assert actual.dtype == np.dtype("bool")
         pd.testing.assert_series_equal(actual.to_pandas(), expected)
 
 
-@pytest.mark.parametrize("dtype", ["bool", "boolean"])
+@pytest.mark.parametrize(
+    "dtype",
+    ["bool", "boolean", "Int64", "Float64", "int64[pyarrow]", "bool[pyarrow]"],
+)
 @pytest.mark.parametrize("op", ["eq", "ne"])
 def test_loc_expanded_boolean_comparison(dtype, op):
     with cudf.option_context("mode.pandas_compatible", True):
         frame = cudf.DataFrame({"a": [1, 2]})
         frame.loc[0, "flag"] = True
-        plain = cudf.Series([True, False], name="flag", dtype=dtype)
+        values = [True, False] if dtype.startswith("bool") else [1, None]
+        plain = cudf.Series(values, name="flag", dtype=dtype)
         expanded = frame["flag"]
         for lhs, rhs in ((plain, expanded), (expanded, plain)):
             expected = getattr(lhs.to_pandas(), op)(rhs.to_pandas())
@@ -514,15 +525,19 @@ def test_loc_expanded_boolean_comparison(dtype, op):
         ("expanded", "expanded"),
         ("bool", "missing"),
         ("missing", "bool"),
+        ("empty", "bool"),
+        ("bool", "empty"),
     ],
 )
 def test_loc_expanded_boolean_frame_concat(left, right):
     def make_frame(kind):
-        if kind not in {"expanded", "missing"}:
+        if kind not in {"expanded", "missing", "empty"}:
             return cudf.DataFrame({"flag": cudf.Series([False], dtype=kind)})
         frame = cudf.DataFrame({"a": [1, 2]})
         frame.loc[0, "flag"] = True
         frame = frame[["flag"]]
+        if kind == "empty":
+            return frame.iloc[:0]
         return frame.iloc[1:] if kind == "missing" else frame
 
     with cudf.option_context("mode.pandas_compatible", True):
@@ -560,3 +575,71 @@ def test_loc_warning_handler_mutates_column_selector(monkeypatch, box):
 
     assert columns[0] == "b"
     assert_eq(frame, pd.DataFrame({"a": [1.0, 1.5], "b": [2.0, np.nan]}))
+
+
+@pytest.mark.parametrize("width", [32, 64])
+def test_loc_range_extension_at_dtype_limit(width):
+    stop = 2 ** (width - 1)
+    with cudf.option_context("default_integer_bitwidth", width):
+        series = cudf.Series([1], index=cudf.RangeIndex(stop - 1, stop))
+        series.loc[np.uint64(stop)] = 2
+        assert series.index.dtype.kind in "iu"
+        assert series.index.to_arrow().to_pylist() == [stop - 1, stop]
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+def test_loc_warning_handler_mutates_values(monkeypatch):
+    frame = cudf.DataFrame({"a": [1]})
+    values = [1.5]
+
+    def change_value(*args, **kwargs):
+        values[0] = 2
+        frame.at[0, "a"] = 7
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", change_value)
+        frame.loc[1] = values
+    assert values == [2]
+    assert_eq(frame, pd.DataFrame({"a": [7.0, 1.5]}))
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+def test_loc_warning_handler_changes_promotion(monkeypatch):
+    frame = cudf.DataFrame({"a": np.array([1], dtype="int32"), "b": [2.0]})
+
+    def change_dtypes(*args, **kwargs):
+        frame["a"] = frame["a"].astype("float64")
+        frame["b"] = frame["b"].astype("int64")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", change_dtypes)
+        with pytest.raises(RuntimeError, match="dtype promotion"):
+            frame.loc[1] = [1.5, 2.5]
+    assert_eq(frame, pd.DataFrame({"a": [1.0], "b": [2]}))
+
+
+@pytest.mark.parametrize("dtypes", [{}, {"a": "float64"}])
+def test_loc_expanded_boolean_noop_cast_is_independent(dtypes):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"a": [1, 2]})
+        frame.loc[0, "flag"] = True
+        result = frame.astype(dtypes, copy=False)
+        result.at[0, "flag"] = False
+        assert frame.at[0, "flag"]
+        assert not result.at[0, "flag"]
+        assert (
+            frame.dtypes["flag"] == result.dtypes["flag"] == np.dtype(object)
+        )
+
+
+def test_loc_expanded_boolean_to_numpy():
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"a": [1, 2]})
+        frame.loc[0, "flag"] = True
+        for obj in (frame["flag"], frame[["flag"]]):
+            result = obj.to_numpy().ravel()
+            assert result.dtype == np.dtype(object)
+            assert result[0] is True
+            assert np.isnan(result[1])

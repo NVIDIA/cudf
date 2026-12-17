@@ -342,14 +342,26 @@ def _replayable_suffixes(suffixes):
     return suffixes
 
 
+def _merge_with_suffixes(merge, /, *args, **kwargs):
+    if "suffixes" in kwargs:
+        kwargs["suffixes"] = _replayable_suffixes(kwargs["suffixes"])
+    elif len(args) > 9:
+        # Both merge signatures accept suffixes positionally after sort.
+        args = (*args[:9], _replayable_suffixes(args[9]), *args[10:])
+    return merge(*args, **kwargs)
+
+
 class _DataFrameMerge(_MethodProxy):
     def __call__(self, /, *args, **kwargs):
-        if "suffixes" in kwargs:
-            kwargs["suffixes"] = _replayable_suffixes(kwargs["suffixes"])
-        elif len(args) > 9:
-            # DataFrame.merge accepts suffixes positionally after sort.
-            args = (*args[:9], _replayable_suffixes(args[9]), *args[10:])
-        return super().__call__(*args, **kwargs)
+        return _merge_with_suffixes(super().__call__, *args, **kwargs)
+
+
+class _Merge(_FunctionProxy):
+    def __call__(self, /, *args, **kwargs):
+        return _merge_with_suffixes(super().__call__, *args, **kwargs)
+
+
+register_proxy_func(pd.merge)(_Merge(cudf.merge, pd.merge))
 
 
 def _DataFrame_join(

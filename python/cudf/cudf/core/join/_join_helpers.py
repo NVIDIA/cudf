@@ -181,7 +181,8 @@ def _match_join_keys(
             # Casting to integer endpoints could truncate a fractional bound.
             subtype = find_common_type((cat.categories.subtype, other.subtype))
             common_type = IntervalDtype(subtype, other.closed)
-        elif promote:
+        elif promote or (categories.kind == "f" and other.dtype.kind in "iu"):
+            # A narrow float category cannot represent all integer keys.
             common_type = find_common_type((categories, other.dtype))
         else:
             common_type = get_dtype_of_same_kind(other.dtype, categories)

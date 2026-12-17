@@ -162,6 +162,7 @@ def test_unbound_join_delegated_from_pandas_subclass():
             ),
         ),
         "merge",
+        "top_level",
         "positional",
     ],
 )
@@ -178,7 +179,15 @@ def test_one_shot_suffixes_on_fallback(overlap, method):
         left = module.DataFrame({"a": [1]})
         right = module.DataFrame({"a" if overlap else "b": [2]})
         suffixes = Suffixes()
-        if method == "positional":
+        if method == "top_level":
+            result = module.merge(
+                left,
+                right,
+                left_index=True,
+                right_index=True,
+                suffixes=suffixes,
+            )
+        elif method == "positional":
             result = left.merge(
                 right, "inner", None, None, None, True, True, False, suffixes
             )

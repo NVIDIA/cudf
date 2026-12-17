@@ -308,6 +308,15 @@ class Merge:
         suffix = self.lsuffix if left else self.rsuffix
         return name if suffix is None else f"{name}{suffix}"
 
+    def _sort_null_order(self, keys):
+        # Only explicit index-to-index joins use index ordering.
+        # Otherwise pandas sorts NaT by its integer sentinel.
+        index_join = self._left_index_flag and self._right_index_flag
+        return [
+            "first" if not index_join and key.dtype.kind in "mM" else "last"
+            for key in keys
+        ]
+
     def _datetime_key_dtype(self, left, right, size):
         # pandas 3.1 reconciles units only when the join reindexed a
         # side. A key supplied entirely by one side keeps that side's unit.
@@ -335,7 +344,7 @@ class Merge:
             ) and (
                 not (self.sort or self.how == "outer")
                 or sorting.is_sorted(
-                    keys, [True] * len(keys), ["first"] * len(keys)
+                    keys, [True] * len(keys), self._sort_null_order(keys)
                 )
             ):
                 return left
@@ -465,12 +474,19 @@ class Merge:
                 # Left keys retain their exact integer values. Sorting must
                 # follow numeric order, independent of the category codes.
                 if (
-                    isinstance(lcol, CategoricalColumn)
-                    and lcol.categories.dtype.kind in "iu"
+                    (
+                        isinstance(lcol, CategoricalColumn)
+                        or isinstance(rcol, CategoricalColumn)
+                    )
+                    and _value_dtype(lcol.dtype).kind in "iu"
                     and _value_dtype(rcol.dtype).kind == "f"
                     and self.how in {"inner", "left", "leftsemi", "leftanti"}
                 ):
-                    output_lcol = lcol._get_decategorized_column()
+                    output_lcol = (
+                        lcol._get_decategorized_column()
+                        if isinstance(lcol, CategoricalColumn)
+                        else lcol
+                    )
 
             # pandas keeps an *empty* key column at its original dtype even when
             # the other (empty) side has a different numeric/object dtype;
@@ -780,23 +796,28 @@ class Merge:
                     matches_missing,
                     right_rows,
                 )
-                if self._left_index_flag or self._right_join:
-                    rkey.set(right_result, column)
-                else:
+                if not self._left_index_flag and not self._right_join:
                     # Key positions refer to the combined output columns.
+                    named_keys[rkey.name] = (pos, column)
+                elif rkey.name not in self._cols_to_suffix or not self.rsuffix:
+                    rkey.set(right_result, column)
+                elif self.lsuffix:
+                    # Both payloads are suffixed. Preserve their missing
+                    # values and insert the combined key separately.
                     named_keys[rkey.name] = (pos, column)
             elif common_outer_key or (
                 self._right_index_flag and isinstance(lkey, _ColumnIndexer)
             ):
-                lkey.set(
-                    left_result,
-                    fill_missing_key(
-                        lkey.get(left_result),
-                        rkey.get(right_result),
-                        matches_missing,
-                        left_rows,
-                    ),
+                column = fill_missing_key(
+                    lkey.get(left_result),
+                    rkey.get(right_result),
+                    matches_missing,
+                    left_rows,
                 )
+                if lkey.name not in self._cols_to_suffix or not self.lsuffix:
+                    lkey.set(left_result, column)
+                elif self.rsuffix:
+                    named_keys[lkey.name] = (pos, column)
 
         # All left columns appear in the output; right key columns that share a
         # name with a left key *column* are dropped (their values come from the
@@ -808,7 +829,7 @@ class Merge:
         right_items = [
             (name, col)
             for name, col in right_result._column_labels_and_values
-            if name not in named_keys
+            if (name not in named_keys or name in self._cols_to_suffix)
             and not (
                 name in left_result._data
                 and name in self._key_columns_with_same_name
@@ -983,10 +1004,21 @@ class Merge:
         for lkey, rkey, matches_missing in self._key_pairs():
             col = lkey.get(left_result)
             if self._left_unmatched and (
-                lkey.name != rkey.name or isinstance(lkey, _IndexIndexer)
+                lkey.name != rkey.name
+                or isinstance(lkey, _IndexIndexer)
+                or lkey.name in self._cols_to_suffix
             ):
-                # Right-only rows in an outer join have no left key.
-                col = col.fillna(rkey.get(right_result), include_nan=False)
+                # Right-only rows in an outer join have no left key. Sort in
+                # the comparison dtype without widening the output column.
+                other = rkey.get(right_result)
+                if (
+                    col.dtype != other.dtype
+                    and col.dtype.kind in "iuf"
+                    and other.dtype.kind in "iuf"
+                ):
+                    common = find_common_type((col.dtype, other.dtype))
+                    col, other = col.astype(common), other.astype(common)
+                col = col.fillna(other, include_nan=False)
             by.append(_normalize_join_key(col, matches_missing))
         return by
 
@@ -1002,19 +1034,11 @@ class Merge:
             else:
                 to_sort = list(result._columns)
                 index_names = None
-            # Only explicit index-to-index joins use index ordering.
-            # Otherwise pandas sorts NaT by its integer sentinel.
-            index_join = self._left_index_flag and self._right_index_flag
             result_columns = sorting.sort_by_key(
                 to_sort,
                 by,
                 itertools.repeat(True, times=len(by)),
-                (
-                    "first"
-                    if not index_join and key.dtype.kind in "mM"
-                    else "last"
-                    for key in by
-                ),
+                self._sort_null_order(by),
                 stable=True,
             )
             result = result._from_columns_like_self(

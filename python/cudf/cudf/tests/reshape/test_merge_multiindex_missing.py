@@ -286,3 +286,79 @@ def test_merge_large_integer_and_missing_category(large, nan_as_null, other):
     else:
         with pytest.raises(MixedTypeError, match="NaN"):
             left.merge(right, **kwargs)
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right", "outer"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_suffixed_index_join_keeps_payloads(how, reverse):
+    left = pd.DataFrame({"k": [99]}, index=pd.Index([1], name="x"))
+    right = pd.DataFrame({"k": [2]})
+    if reverse:
+        left, right = right, left
+        kwargs = {"left_on": "k", "right_index": True}
+    else:
+        kwargs = {"left_index": True, "right_on": "k"}
+    expected = left.merge(right, how=how, **kwargs)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(left).merge(
+            cudf.from_pandas(right), how=how, **kwargs
+        )
+    assert_eq(actual, expected)
+
+
+def test_sorted_datetime_key_with_missing_integer():
+    left = pd.DataFrame(
+        {
+            "g": pd.array([None, 1], dtype="Int64"),
+            "time": np.array(
+                ["2024-01-01", "2024-01-02"], dtype="datetime64[s]"
+            ),
+        }
+    )
+    right = left.astype({"time": "datetime64[ns]"})
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(left).merge(
+            cudf.from_pandas(right), sort=True
+        )
+    assert_eq(actual, left.merge(right, sort=True))
+
+
+def test_outer_sort_uses_common_dtype_for_distinct_keys():
+    left = pd.DataFrame({"k": np.array([np.nan], dtype="float32"), "g": [0]})
+    right = pd.DataFrame(
+        {"a": [1]},
+        index=pd.MultiIndex.from_tuples([(1e100, 0)], names=["x", "b"]),
+    )
+    kwargs = {
+        "how": "outer",
+        "sort": True,
+        "left_on": ["k", "g"],
+        "right_on": ["x", "b"],
+    }
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(left, nan_as_null=False).merge(
+            cudf.from_pandas(right), **kwargs
+        )
+    assert_eq(actual, left.merge(right, **kwargs))
+
+
+def test_float32_category_compares_integer_keys_without_rounding():
+    integers = pd.DataFrame({"k": [2**24 + 1, 2**24], "row": [0, 1]})
+    floats = pd.DataFrame(
+        {"k": pd.Categorical(np.array([2**24], dtype="float32"))}
+    )
+    left = cudf.from_pandas(integers)
+    right = cudf.from_pandas(floats)
+    # pandas uses object for the mixed numeric key. cuDF keeps the exact
+    # integer values in a numeric column.
+    result = left.merge(right, on="k")
+    assert_eq(
+        result,
+        integers.merge(floats, on="k"),
+        check_dtype=False,
+        check_exact=True,
+    )
+    assert result["k"].dtype == integers["k"].dtype
+    assert cudf.Index(left["k"]).get_indexer(
+        cudf.CategoricalIndex(right["k"])
+    ).tolist() == [1]

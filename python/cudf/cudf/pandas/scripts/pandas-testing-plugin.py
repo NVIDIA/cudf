@@ -2395,7 +2395,6 @@ NODEIDS_THAT_FAIL = {
     "tests/reshape/merge/test_merge.py::TestMergeDtypes::test_merge_incompat_dtypes_are_ok[df1_vals0-df2_vals0]": "assert False",
     "tests/reshape/merge/test_merge.py::TestMergeDtypes::test_merge_incompat_dtypes_are_ok[df1_vals1-df2_vals1]": "assert False",
     "tests/reshape/merge/test_merge.py::test_merge_result_empty_index_and_on": "TODO: Add a reason for failure",
-    "tests/reshape/merge/test_merge.py::test_merge_right_left_index": "TODO: Add a reason for failure",
     "tests/reshape/merge/test_merge.py::test_merge_series[on4-None-None-False-False-None]": "TODO: Add a reason for failure",
     "tests/reshape/merge/test_merge.py::test_merge_series_multilevel": "TODO: Add a reason for failure",
     "tests/reshape/merge/test_merge_index_as_string.py::test_merge_indexes_and_columns_lefton_righton[left_df2-right_df1-left_on0-right_on0-inner]": "TODO: Add a reason for failure",

@@ -736,6 +736,14 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
                 _shape_mismatch_error((size,), (nrows, 1))
             return (value,)
 
+        if (
+            size == 1
+            and width > 1
+            and not (paired or self._uses_single_block(rows, cols, original))
+        ):
+            raise ValueError(
+                "Must have equal len keys and value when setting with an iterable"
+            )
         if size not in (1, width):
             _shape_mismatch_error((size,), (self._row_count(rows), width))
         if isinstance(value, (Series, pd.Series)):

@@ -45,6 +45,28 @@ def test_frame_iloc_single_column_nan_vector(box):
     assert_eq(actual, expected)
 
 
+@pytest.mark.parametrize(
+    "dtype,columns,raises",
+    [
+        (None, slice(None), True),
+        ("Int64", slice(None), True),
+        ("int64", slice(None), False),
+        (None, [0], False),
+    ],
+)
+def test_frame_iloc_singleton_vector_broadcast(dtype, columns, raises):
+    expected = pd.DataFrame({"a": [1, 2], "b": [3.0, 4.0]}, dtype=dtype)
+    actual = cudf.from_pandas(expected)
+    value = np.array([9])
+    for frame in (expected, actual):
+        if raises:
+            with pytest.raises(ValueError, match="equal len"):
+                frame.iloc[:, columns] = value
+        else:
+            frame.iloc[:, columns] = value
+    assert_eq(actual, expected)
+
+
 @pytest.mark.parametrize("rows", [np.array(0), np.array([[0], [1]])])
 def test_frame_iloc_rejects_non_1d_rows_with_list_columns(rows):
     actual = cudf.DataFrame(np.zeros((4, 3)))

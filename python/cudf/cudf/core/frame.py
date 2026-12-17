@@ -491,15 +491,26 @@ class Frame(BinaryOperand, Scannable, Serializable):
     ) -> Self:
         if copy is None:
             copy = True
-        if not copy:
-            if all(
-                dtype.get(col_name, col.dtype) == col.dtype
-                for col_name, col in self._column_labels_and_values
-            ):
-                return self.copy(deep=False)
+
+        def unchanged(name, col):
+            # NumPy dtype equality ignores the logical object marker.
+            target = dtype.get(name, col.dtype)
+            return target is col.dtype or (
+                target == col.dtype
+                and col._is_pandas_object_dtype(target)
+                == col._is_pandas_object
+            )
+
+        if not copy and all(
+            unchanged(name, col)
+            for name, col in self._column_labels_and_values
+        ):
+            return self.copy(deep=False)
         casted = (
-            col.astype(dtype.get(col_name, col.dtype), copy=copy)
-            for col_name, col in self._column_labels_and_values
+            col.copy(deep=False)
+            if not copy and unchanged(name, col)
+            else col.astype(dtype.get(name, col.dtype), copy=copy)
+            for name, col in self._column_labels_and_values
         )
         ca = self._data._from_columns_like_self(casted, verify=False)
         return self._from_data_like_self(ca)

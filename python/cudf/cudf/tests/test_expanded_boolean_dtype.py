@@ -43,6 +43,33 @@ def test_expanded_boolean_concat(reverse, rows, as_series):
         pd.testing.assert_frame_equal(actual.to_pandas(), expected)
 
 
+@pytest.mark.parametrize("as_series", [False, True])
+@pytest.mark.parametrize("filled", [False, True])
+def test_expanded_boolean_cast_without_copy(as_series, filled):
+    def cast(frame, dtype):
+        if as_series:
+            return frame["y"].astype(dtype, copy=False).to_frame()
+        return frame.astype({"y": dtype}, copy=False)
+
+    actual = _expand_boolean_frame(cudf)
+    expected = _expand_boolean_frame(pd)
+    if filled:
+        for frame in (actual, expected):
+            frame.loc[1, "y"] = False
+    plain = cast(actual, bool)
+    expected_plain = expected.astype({"y": bool})
+    if as_series:
+        expected_plain = expected_plain[["y"]]
+    pd.testing.assert_frame_equal(plain.to_pandas(), expected_plain)
+    restored = cast(plain, actual["y"].dtype)
+    pd.testing.assert_frame_equal(
+        restored.to_pandas(), expected_plain.astype({"y": object})
+    )
+    if not as_series:
+        plain.loc[0, "x"] = 3.0
+    pd.testing.assert_frame_equal(actual.to_pandas(), expected)
+
+
 @pytest.mark.parametrize("compatible", [False, True])
 @pytest.mark.parametrize("filled", [False, True])
 def test_expanded_boolean_serialize(compatible, filled):

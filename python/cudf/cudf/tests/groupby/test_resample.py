@@ -385,6 +385,28 @@ def test_resample_zoned_day_empty_bin_min_count(method, min_count):
     assert_eq(actual.reset_index(drop=True), expected.reset_index(drop=True))
 
 
+@pytest.mark.parametrize("method", ["sum", "prod"])
+@pytest.mark.parametrize("numeric", [True, False])
+def test_resample_numeric_only_min_count(method, numeric):
+    source = pd.DataFrame(
+        {"text": ["a", "b", "c"]},
+        index=pd.DatetimeIndex(
+            ["2024-11-02 12:00", "2024-11-04 12:00", "2024-11-04 15:00"],
+            tz="US/Eastern",
+        ),
+    )
+    if numeric:
+        source["v"] = [1.0, 2.0, 3.0]
+
+    def reduce(obj):
+        return obj.resample("D").agg(method, min_count=2, numeric_only=True)
+
+    expected = reduce(source)
+    actual = reduce(cudf.from_pandas(source))
+    assert actual.index.to_arrow().equals(pa.Array.from_pandas(expected.index))
+    assert_eq(actual.reset_index(drop=True), expected.reset_index(drop=True))
+
+
 @pytest.mark.parametrize(
     "agg", ["idxmin", "idxmax", ["idxmin", "sum", "idxmax"]]
 )

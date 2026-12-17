@@ -27,7 +27,8 @@ class _Resampler(GroupBy):
     grouping: "_ResampleGrouping"
 
     def __init__(self, obj, by, axis=None, kind=None):
-        by = _ResampleGrouping(obj, by)
+        if not isinstance(by, _ResampleGrouping):
+            by = _ResampleGrouping(obj, by)
         super().__init__(obj, by=by)
 
     def _restore_freq(self, result: DataFrameOrSeries) -> DataFrameOrSeries:
@@ -52,6 +53,14 @@ class _Resampler(GroupBy):
             and engine is None
             and engine_kwargs is None
         ):
+            # Keep the original bins when selecting numeric values. Ordinary
+            # GroupBy selection drops empty bins and bypasses min_count.
+            if isinstance(self, DataFrameResampler) and kwargs.pop(
+                "numeric_only", False
+            ):
+                return DataFrameResampler(
+                    self.obj._get_numeric_data(), self.grouping
+                )._reduce(func, **kwargs)
             return self._reduce(func, **kwargs)
         result = super().agg(
             func, *args, engine=engine, engine_kwargs=engine_kwargs, **kwargs

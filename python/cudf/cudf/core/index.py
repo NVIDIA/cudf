@@ -3890,8 +3890,14 @@ class DatetimeIndex(Index):
             local = self._frequency_deltas(self._column._local_time)
             if not local or None in local:
                 return None
-            # Beyond the UTC limit, only recover a regular local interval.
-            if not uniques_host and len(local) != 1:
+            # Variable calendar intervals still need the month/year-end
+            # checks below, even when the UTC differences exceed the limit.
+            if (
+                not uniques_host
+                and len(local) > 1
+                and not self.MONTHLY_PERIODS.issuperset(local)
+                and not self.YEARLY_PERIODS.issuperset(local)
+            ):
                 return None
             if all(delta and not delta % day for delta in local):
                 uniques_host = local

@@ -3329,7 +3329,7 @@ class RangeIndex(Index):
     def notna(self) -> cupy.ndarray:
         return cupy.ones(len(self), dtype=bool)
 
-    notnull = isna
+    notnull = notna
 
     @_performance_tracking
     def _minmax(self, meth: str) -> int | float:

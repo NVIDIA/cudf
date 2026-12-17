@@ -2216,7 +2216,8 @@ class IndexedFrame(Frame):
                 )
             )
 
-        if method == "linear":
+        # Column interpolation uses positions for the known range samples.
+        if method == "linear" or isinstance(data.index, RangeIndex):
             interp_index = RangeIndex(self._num_rows)
         else:
             interp_index = data.index

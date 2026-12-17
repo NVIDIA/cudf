@@ -696,13 +696,6 @@ class Frame(BinaryOperand, Scannable, Serializable):
                 # below correctly boxes the host values as Python objects.
                 col = col.astype(cudf.dtype(to_dtype))
 
-            if (
-                module is np
-                and col.dtype.kind in "Mm"
-                and is_numpy_object_dtype(to_dtype)
-            ):
-                # NumPy boxes nanosecond values as integers and NaT as None.
-                return col.to_pandas().to_numpy(dtype=object, copy=copy)
             array = get_array(col)
 
             if (
@@ -841,23 +834,36 @@ class Frame(BinaryOperand, Scannable, Serializable):
                     f"{to_dtype} cannot be exposed as an array"
                 )
 
-        if self.ndim == 1:
-            return to_array(
-                self._columns[0], to_dtype if dtype is None else dtype
+        target = to_dtype if dtype is None else dtype
+        if (
+            module is np
+            and is_numpy_object_dtype(target)
+            and any(
+                dt.kind in "Mm"
+                or (
+                    isinstance(dt, cudf.CategoricalDtype)
+                    and dt.categories.dtype.kind in "Mm"
+                )
+                for _, dt in self._dtypes
             )
+        ):
+            # NumPy boxes nanoseconds as integers. Pandas boxes temporal
+            # scalars first and applies na_value to the resulting array.
+            return self._to_numpy_via_pandas(target, copy, na_value)
+
+        if self.ndim == 1:
+            return to_array(self._columns[0], target)
         else:
             matrix = module.empty(
                 shape=(len(self), ncol),
-                dtype=to_dtype if dtype is None else dtype,
+                dtype=target,
                 order="F",
             )
             for i, col in enumerate(self._columns):
                 # TODO: col.values may fail if there is nullable data or an
                 # unsupported dtype. We may want to catch and provide a more
                 # suitable error.
-                matrix[:, i] = to_array(
-                    col, to_dtype if dtype is None else dtype
-                )
+                matrix[:, i] = to_array(col, target)
             return matrix
 
     @_performance_tracking
@@ -1016,21 +1022,22 @@ class Frame(BinaryOperand, Scannable, Serializable):
             )
 
         if any(col._is_pandas_object for col in self._columns):
-            # Box the logical columns together so pandas applies na_value
-            # to the whole array. NumPy export doesn't need the index.
-            columns = {
-                i: col.to_pandas() for i, col in enumerate(self._columns)
-            }
-            values = (
-                columns[0]
-                if self.ndim == 1
-                else pd.DataFrame(columns, copy=False)
-            )
-            return values.to_numpy(dtype=dtype, copy=copy, na_value=na_value)
+            return self._to_numpy_via_pandas(dtype, copy, na_value)
 
         return self._to_array(
             lambda col: col.to_numpy(), np, copy, dtype, na_value
         )
+
+    def _to_numpy_via_pandas(
+        self, dtype: Dtype | None, copy: bool, na_value
+    ) -> np.ndarray:
+        # Box the logical columns together so pandas applies na_value
+        # to the whole array. NumPy export doesn't need the index.
+        columns = {i: col.to_pandas() for i, col in enumerate(self._columns)}
+        values = (
+            columns[0] if self.ndim == 1 else pd.DataFrame(columns, copy=False)
+        )
+        return values.to_numpy(dtype=dtype, copy=copy, na_value=na_value)
 
     @_performance_tracking
     def where(

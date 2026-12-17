@@ -59,7 +59,9 @@ class _Resampler(GroupBy):
             and not args
             and not kwargs
         ):
-            result = cudf.DataFrame(index=self.grouping.bin_labels)
+            result = self._restore_freq(
+                cudf.DataFrame(index=self.grouping.bin_labels)
+            )
         else:
             result = super().agg(
                 func,
@@ -76,17 +78,7 @@ class _Resampler(GroupBy):
             and result._num_columns == 0
         ):
             result.columns = pd.Index([])
-        if len(self.grouping.bin_labels) != len(result):
-            index = cudf.Index(
-                self.grouping.bin_labels, name=self.grouping.names[0]
-            )
-            return self._restore_freq(
-                result._align_to_index(
-                    index, how="right", sort=False, allow_non_unique=True
-                )
-            )
-        else:
-            return self._restore_freq(result.sort_index())
+        return result
 
     def asfreq(self):
         return self._restore_freq(
@@ -291,8 +283,8 @@ class _ResampleGrouping(_Grouping):
         return col.where(keep, value, inplace=True)
 
     def _complete_reduction(self, result, func, *, min_count=0):
-        # Selected columns return a GroupBy, but their reduced results still
-        # include unobserved time bins. Scans retain the source row index.
+        # Both whole-frame and selected reductions include unobserved
+        # time bins. Scans retain the source row index.
         index = cudf.DatetimeIndex._from_column(
             self.bin_labels._column, name=self.names[0], freq=self._freq
         )

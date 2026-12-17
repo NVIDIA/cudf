@@ -4578,7 +4578,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             reduction_axis = (
                 0 if axis is None else self._get_axis_from_axis_arg(axis)
             )
-            if isinstance(aggs, dict):
+            if is_dict_like(aggs):
                 if reduction_axis == 1:
                     return DataFrame(
                         index=self.index[:0], columns=pd.Index([])

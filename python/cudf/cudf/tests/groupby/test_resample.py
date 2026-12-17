@@ -478,9 +478,9 @@ def test_selected_resampler_empty_bins_use_aggregation(operation):
         )
 
 
-@pytest.mark.parametrize("selection", ["x", ["x"]])
+@pytest.mark.parametrize("selection", [None, "x", ["x"]])
 @pytest.mark.parametrize("min_count", [0, 1])
-def test_selected_resampler_string_sum_empty_bin(selection, min_count):
+def test_resampler_string_sum_empty_bin(selection, min_count):
     frame = pd.DataFrame(
         {"x": pd.array(["abc", None], dtype="string")},
         index=pd.DatetimeIndex(["2020-01-01", "2020-01-03"]),
@@ -491,13 +491,14 @@ def test_selected_resampler_string_sum_empty_bin(selection, min_count):
         if PANDAS_GE_31
         else nullcontext(),
     ):
-        got = (
-            cudf.from_pandas(frame)
-            .resample("D")[selection]
-            .sum(min_count=min_count)
+        got = cudf.from_pandas(frame).resample("D")
+        expected = frame.resample("D")
+        if selection is not None:
+            got = got[selection]
+            expected = expected[selection]
+        assert_eq(
+            got.sum(min_count=min_count), expected.sum(min_count=min_count)
         )
-        expected = frame.resample("D")[selection].sum(min_count=min_count)
-        assert_eq(got, expected)
 
 
 @pytest.mark.parametrize("compatible", [False, True])
@@ -625,10 +626,14 @@ def test_resample_all_null_and_undefined_arithmetic(
             expected.agg(result=("v", operation)),
         )
         for min_count in (0, 1, 2):
-            assert_eq(
-                getattr(got["v"], operation)(min_count=min_count),
-                getattr(expected["v"], operation)(min_count=min_count),
-            )
+            for actual, reference in (
+                (got, expected),
+                (got["v"], expected["v"]),
+            ):
+                assert_eq(
+                    getattr(actual, operation)(min_count=min_count),
+                    getattr(reference, operation)(min_count=min_count),
+                )
 
 
 def test_resample_duration_sum_observed_null_and_empty_bin():

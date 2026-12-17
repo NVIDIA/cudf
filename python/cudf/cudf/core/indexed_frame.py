@@ -4574,6 +4574,14 @@ class IndexedFrame(Frame):
             resampled frequency.  For example, if resampling from
             nanoseconds to milliseconds, the index will be of dtype
             'datetime64[ms]'.
+
+            By default, selecting a tuple from a DataFrame resampler
+            looks up one literal column label. With pandas 3.1 or later
+            and ``mode.pandas_compatible=True``, a tuple selects multiple
+            columns and emits a deprecation warning. This mode checks
+            boolean lists against column labels, too. To filter rows,
+            apply the mask to the DataFrame before resampling so bins
+            are computed from the filtered rows.
         """
         from cudf.core.resample import DataFrameResampler, SeriesResampler
 

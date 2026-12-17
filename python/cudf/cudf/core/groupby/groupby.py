@@ -1274,9 +1274,8 @@ class GroupBy(Serializable, Reducible, Scannable):
             raise NotImplementedError(
                 "Passing args to func is currently not supported."
             )
-        from cudf.core import resample
         from cudf.core.dataframe import DataFrame
-        from cudf.core.resample import _ResampleGrouping
+        from cudf.core.resample import _ResampleGrouping, _Resampler
 
         column_names, columns, normalized_aggs = self._normalize_aggs(
             func, **kwargs
@@ -1305,25 +1304,16 @@ class GroupBy(Serializable, Reducible, Scannable):
         multilevel = _is_multi_agg(func)
         # Only results reindexed to all bins need promotion. The internal
         # min/max for all/any must stay boolean until empty groups are filled.
-        has_empty_bins = (
+        resample_reduction = (
             not is_scan
-            and isinstance(self.grouping, resample._ResampleGrouping)
-            and (
-                isinstance(self, resample._Resampler)
-                or self._selection is not None
-            )
-            and len(self.grouping.bin_labels) > len(result_index)
+            and isinstance(self.grouping, _ResampleGrouping)
+            and (isinstance(self, _Resampler) or self._selection is not None)
         )
+        has_empty_bins = resample_reduction and len(
+            self.grouping.bin_labels
+        ) > len(result_index)
         data = {}
-        resample_reduction = not is_scan and isinstance(
-            self.grouping, _ResampleGrouping
-        )
-        output_kinds = (
-            {}
-            if resample_reduction
-            and (self._selection is not None or func is None)
-            else None
-        )
+        output_kinds = {} if resample_reduction else None
         for col_name, aggs, cols, orig_dtype in zip(
             column_names,
             included_aggregations,
@@ -1658,11 +1648,9 @@ class GroupBy(Serializable, Reducible, Scannable):
             result = self._string_sum(
                 skipna=kwargs.get("skipna", True), min_count=min_count
             )
-            if self._selection is not None:
-                return self.grouping._complete_reduction(
-                    result, "string_sum", min_count=min_count
-                )
-            return result
+            return self.grouping._complete_reduction(
+                result, "string_sum", min_count=min_count
+            )
 
         skipna = kwargs.get("skipna", True)
         agg_op: str | _FirstLastAggSpec = op

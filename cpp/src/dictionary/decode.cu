@@ -4,17 +4,23 @@
  */
 
 #include <cudf/column/column.hpp>
-#include <cudf/detail/gather.cuh>
+#include <cudf/column/column_device_view.cuh>
+#include <cudf/column/column_factories.hpp>
+#include <cudf/detail/gather.hpp>
 #include <cudf/detail/indexalator.cuh>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/dictionary/detail/encode.hpp>
 #include <cudf/dictionary/encode.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/span.hpp>
 
+#include <cuda/buffer>
 #include <cuda/stream>
+#include <thrust/tabulate.h>
 
 namespace cudf {
 namespace dictionary {
@@ -41,19 +47,44 @@ std::unique_ptr<column> decode(dictionary_column_view const& source,
   if (source.is_empty()) return make_empty_column(type_id::EMPTY);
 
   // annotated indices include the offset, size and bitmask from it's parent
-  auto const indices       = source.get_indices_annotated();
-  auto const d_indices     = column_device_view::create(indices, stream, mr.get_temporary_mr());
-  auto const d_iterator    = cudf::detail::indexalator_factory::make_input_iterator(indices);
-  auto const indices_begin = cudf::detail::make_counting_transform_iterator(
-    0, indices_handler_fn{d_iterator, *d_indices, source.keys().size()});
+  auto const indices = source.get_indices_annotated();
 
-  auto table_column = cudf::detail::gather(table_view{{source.keys()}},
-                                           indices_begin,
-                                           indices_begin + source.size(),
-                                           cudf::out_of_bounds_policy::NULLIFY,
-                                           stream,
-                                           mr)
-                        ->release();
+  // Zero-copy fast path when indices are already INT32 and either there are no nulls or keys are
+  // fixed-width (where an in-bounds garbage index at a null row is harmlessly overwritten by the
+  // copied null mask and out-of-bounds indices are skipped by NULLIFY).
+  std::unique_ptr<table> table_result;
+  if (indices.type().id() == type_id::INT32 &&
+      (!source.has_nulls() || is_fixed_width(source.keys().type()))) {
+    auto const policy =
+      source.has_nulls() ? out_of_bounds_policy::NULLIFY : out_of_bounds_policy::DONT_CHECK;
+    table_result =
+      cudf::detail::gather(table_view{{source.keys()}},
+                           cudf::device_span<size_type const>{
+                             indices.data<size_type>(), static_cast<std::size_t>(indices.size())},
+                           policy,
+                           cudf::negative_index_policy::NOT_ALLOWED,
+                           stream,
+                           mr);
+  } else {
+    auto const d_indices  = column_device_view::create(indices, stream, mr.get_temporary_mr());
+    auto const d_iterator = cudf::detail::indexalator_factory::make_input_iterator(indices);
+
+    cuda::device_buffer<size_type> gather_map{
+      stream, mr.get_temporary_mr(), static_cast<std::size_t>(source.size()), cuda::no_init};
+    thrust::tabulate(cudf::detail::exec_policy_nosync(stream, mr),
+                     gather_map.begin(),
+                     gather_map.end(),
+                     indices_handler_fn{d_iterator, *d_indices, source.keys().size()});
+
+    table_result =
+      cudf::detail::gather(table_view{{source.keys()}},
+                           cudf::device_span<size_type const>{gather_map.data(), gather_map.size()},
+                           cudf::out_of_bounds_policy::NULLIFY,
+                           cudf::negative_index_policy::NOT_ALLOWED,
+                           stream,
+                           mr);
+  }
+  auto table_column  = table_result->release();
   auto output_column = std::unique_ptr<column>(std::move(table_column.front()));
 
   // apply any nulls to the output column

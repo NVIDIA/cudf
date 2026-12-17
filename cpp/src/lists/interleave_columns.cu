@@ -6,7 +6,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/concatenate.hpp>
 #include <cudf/detail/copy.hpp>
-#include <cudf/detail/gather.cuh>
+#include <cudf/detail/gather.hpp>
 #include <cudf/detail/get_value.cuh>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/utilities/execution_env.hpp>
@@ -16,6 +16,7 @@
 #include <cudf/table/table_device_view.cuh>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/span.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda/buffer>
@@ -25,6 +26,7 @@
 #include <thrust/copy.h>
 #include <thrust/execution_policy.h>
 #include <thrust/for_each.h>
+#include <thrust/tabulate.h>
 #include <thrust/transform.h>
 
 namespace cudf {
@@ -101,22 +103,30 @@ std::unique_ptr<column> concatenate_and_gather_lists(host_span<column_view const
   auto const num_cols       = columns_to_concat.size();
   auto const num_input_rows = columns_to_concat.front().size();
 
-  // Generate the gather map that interleaves the input columns.
-  auto const iter_gather = cudf::detail::make_counting_transform_iterator(
-    0,
-    cuda::proclaim_return_type<std::size_t>([num_cols, num_input_rows] __device__(auto const idx) {
-      auto const source_col_idx = idx % num_cols;
-      auto const source_row_idx = idx / num_cols;
-      return source_col_idx * num_input_rows + source_row_idx;
-    }));
+  // Materialize the interleave gather map once to reuse the pre-compiled gather in gather.cu.
+  cuda::device_buffer<size_type> gather_map{stream,
+                                            mr.get_temporary_mr(),
+                                            static_cast<std::size_t>(concatenated_col->size()),
+                                            cuda::no_init};
+  thrust::tabulate(cudf::detail::exec_policy_nosync(stream, mr),
+                   gather_map.begin(),
+                   gather_map.end(),
+                   [num_cols       = static_cast<size_type>(num_cols),
+                    num_input_rows = static_cast<size_type>(
+                      num_input_rows)] __device__(size_type const idx) -> size_type {
+                     auto const source_col_idx = idx % num_cols;
+                     auto const source_row_idx = idx / num_cols;
+                     return source_col_idx * num_input_rows + source_row_idx;
+                   });
 
   // The gather API should be able to handle any data type for the input columns.
-  auto result = cudf::detail::gather(table_view{{concatenated_col->view()}},
-                                     iter_gather,
-                                     iter_gather + concatenated_col->size(),
-                                     out_of_bounds_policy::DONT_CHECK,
-                                     stream,
-                                     mr);
+  auto result =
+    cudf::detail::gather(table_view{{concatenated_col->view()}},
+                         device_span<size_type const>{gather_map.data(), gather_map.size()},
+                         out_of_bounds_policy::DONT_CHECK,
+                         negative_index_policy::NOT_ALLOWED,
+                         stream,
+                         mr);
   return std::move(result->release()[0]);
 }
 

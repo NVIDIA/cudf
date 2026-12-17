@@ -58,7 +58,17 @@ from ruamel.yaml import YAML
 yaml = YAML(typ="safe")
 env_path, lock_path = map(Path, sys.argv[1:])
 env = yaml.load(env_path.read_text())
-env["dependencies"].extend(lock_path.read_text().splitlines())
+pip_pins = []
+for spec in lock_path.read_text().splitlines():
+    name, version, build = spec.split("=", 2)
+    if build == "pypi_0":
+        pip_pins.append(f"{name}=={version}")
+    else:
+        env["dependencies"].append(spec)
+if pip_pins:
+    # pip entries in conda's inventory have no matching conda build.
+    pip = next(dep["pip"] for dep in env["dependencies"] if isinstance(dep, dict) and "pip" in dep)
+    pip.extend(pin for pin in pip_pins if pin not in pip)
 yaml.dump(env, env_path)
 PY_LOCK
 fi

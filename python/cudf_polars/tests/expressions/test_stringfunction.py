@@ -1323,11 +1323,10 @@ def test_format_unwrapped_implode_is_unsupported(in_memory_engine: pl.GPUEngine)
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
-def test_format_mismatched_lengths_raise_shape_error():
+def test_format_mismatched_lengths_raise_shape_error(in_memory_engine: pl.GPUEngine):
     q = pl.LazyFrame({"a": ["a", "b", "c"]}).select(
         pl.format("{}{}", pl.col("a"), pl.col("a").head(2))
     )
-    in_memory_engine = pl.GPUEngine(executor="in-memory", raise_on_fail=False)
     with pytest.raises(pl.exceptions.ShapeError):
         q.collect(engine=in_memory_engine)
 

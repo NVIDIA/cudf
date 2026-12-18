@@ -1127,7 +1127,9 @@ class MergeSemi(Merge):
                 SIZE_TYPE_DTYPE,
             ), None
 
-    def _merge_results(self, lhs: DataFrame, rhs: DataFrame, left_rows, right_rows):
+    def _merge_results(
+        self, lhs: DataFrame, rhs: DataFrame, left_rows, right_rows
+    ):
         # semi-join result includes only lhs columns
         keep_index = self._using_left_index or self._using_right_index
         return lhs._data, lhs.index if keep_index else None

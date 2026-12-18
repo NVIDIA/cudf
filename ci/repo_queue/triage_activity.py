@@ -302,6 +302,24 @@ class RoutingEvidence:
                     )
         return (best[1] if best else None), unavailable
 
+    def native_implementation_path(self, number):
+        files = self.get(
+            f"{self.root}/pulls/{number}/files?per_page=30", "changed_files"
+        )
+        # A truncated file list cannot rule out changes in another component.
+        if not files or len(files) >= 30:
+            return None
+        paths = [
+            file["filename"]
+            for file in files
+            if not set(file["filename"].split("/")) & {"test", "tests"}
+        ]
+        if paths and all(
+            path.startswith(("cpp/src/", "cpp/include/")) for path in paths
+        ):
+            return paths[0]
+        return None
+
     def parent(self, issue):
         text = issue.get("body") or ""
         pattern = rf"(?im)^\s*(?:part of|sub[- ]?issue of|parent:?)\s+(?:https://github\.com/{re.escape(self.repository)}/issues/|#)([1-9][0-9]*)\b"

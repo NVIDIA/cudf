@@ -51,6 +51,7 @@ from cudf.api.types import (
     is_integer,
     is_list_like,
     is_scalar,
+    pandas_dtype,
 )
 from cudf.core import indexing_utils, reshape
 from cudf.core._compat import PANDAS_GE_31
@@ -112,6 +113,7 @@ from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     SIZE_TYPE_DTYPE,
     can_convert_to_column,
+    cudf_dtype_to_pa_type,
     dtype_from_pylibcudf_column,
     find_common_type,
     get_dtype_of_same_kind,
@@ -7775,6 +7777,153 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         5  False  2.0
         """
 
+        if PANDAS_GE_31:
+            decimal_types = (Decimal32Dtype, Decimal64Dtype, Decimal128Dtype)
+
+            def split_selectors(selection):
+                if not pd.api.types.is_list_like(selection):  # noqa: TID251
+                    selection = () if selection is None else (selection,)
+                regular = []
+                native = set()
+                for spec in selection:
+                    if isinstance(spec, type) and spec in decimal_types:
+                        native.add(spec)
+                    elif isinstance(spec, decimal_types):
+                        native.add(type(spec))
+                    elif isinstance(spec, (ListDtype, StructDtype)):
+                        native.add(spec)
+                    else:
+                        regular.append(spec)
+                return regular, native
+
+            include, include_native = split_selectors(include)
+            exclude, exclude_native = split_selectors(exclude)
+            overlap = include_native & exclude_native
+            if overlap:
+                raise ValueError(f"include and exclude overlap on {overlap}")
+
+            def native_match(dt, selectors):
+                if isinstance(dt, (ListDtype, StructDtype)):
+                    return dt in selectors
+                return type(dt) in selectors
+
+            specs = [*include, *exclude]
+            exact_categories = any(
+                (
+                    isinstance(spec, CategoricalDtype)
+                    and spec._categories is not None
+                )
+                or (
+                    isinstance(spec, pd.CategoricalDtype)
+                    and spec.categories is not None
+                )
+                for spec in specs
+            )
+
+            def pandas_spec(spec):
+                if (
+                    isinstance(spec, CategoricalDtype)
+                    and spec._categories is None
+                ):
+                    return pd.CategoricalDtype(ordered=spec.ordered)
+                if spec is CategoricalDtype:
+                    return pd.CategoricalDtype
+                if spec is IntervalDtype:
+                    return pd.IntervalDtype
+                if isinstance(spec, (CategoricalDtype, IntervalDtype)):
+                    return spec.to_pandas()
+                return spec
+
+            # pandas 3.1 matches dtype instances exactly. Use its public
+            # matcher once per distinct dtype, leaving the data on device.
+            include = [pandas_spec(spec) for spec in include]
+            exclude = [pandas_spec(spec) for spec in exclude]
+
+            def matched_columns(columns):
+                dtype_ids = {}
+                column_ids = []
+                native_ids = set()
+                for column in columns:
+                    dtype = column.dtype
+                    # Equal pandas dtypes can represent different cuDF types.
+                    included = native_match(dtype, include_native)
+                    if (
+                        isinstance(dtype, CategoricalDtype)
+                        and not exact_categories
+                    ):
+                        dtype = pd.CategoricalDtype(ordered=dtype.ordered)
+                    elif isinstance(dtype, (CategoricalDtype, IntervalDtype)):
+                        dtype = dtype.to_pandas()
+                    elif isinstance(
+                        dtype,
+                        (
+                            Decimal32Dtype,
+                            Decimal64Dtype,
+                            Decimal128Dtype,
+                            ListDtype,
+                            StructDtype,
+                        ),
+                    ):
+                        dtype = (
+                            np.dtype("object")
+                            if cudf.get_option("mode.pandas_compatible")
+                            else pd.ArrowDtype(cudf_dtype_to_pa_type(dtype))
+                        )
+                    key = (dtype, included)
+                    dtype_id = dtype_ids.setdefault(key, len(dtype_ids))
+                    column_ids.append(dtype_id)
+                    if included:
+                        native_ids.add(dtype_id)
+                meta_frame = pd.DataFrame(
+                    {
+                        i: pd.Series([], dtype=dtype)
+                        for (dtype, _), i in dtype_ids.items()
+                    }
+                )
+                if not include and include_native:
+                    selected = set()
+                elif include or exclude or not exclude_native:
+                    selected = set(
+                        meta_frame.select_dtypes(
+                            include=include, exclude=exclude
+                        ).columns
+                    )
+                else:
+                    selected = set(meta_frame.columns)
+
+                if include_native and exclude:
+                    selected.update(
+                        meta_frame[list(native_ids)]
+                        .select_dtypes(exclude=exclude)
+                        .columns
+                    )
+                else:
+                    selected.update(native_ids)
+                return column_ids, selected
+
+            columns = self._columns
+            column_ids, selected = matched_columns(columns)
+            if columns is not self._columns:
+                # A pandas warning hook can replace or resize the frame.
+                # Recompute against the new columns without warning twice.
+                with warnings.catch_warnings():
+                    warnings.filterwarnings(
+                        "ignore",
+                        message="For backward compatibility, 'str' dtypes",
+                        category=pd.errors.Pandas4Warning,
+                    )
+                    column_ids, selected = matched_columns(self._columns)
+            positions = [
+                i
+                for i, (_, dt) in enumerate(self._dtypes)
+                if column_ids[i] in selected
+                and not native_match(dt, exclude_native)
+            ]
+            result = self.iloc[:, positions]
+            if not positions and self._data.rangeindex:
+                result._data.rangeindex = True
+            return result
+
         # Mirrors pandas.DataFrame.select_dtypes:
         # https://github.com/pandas-dev/pandas/blob/main/pandas/core/frame.py
 
@@ -7796,11 +7945,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             """
             if _is_categorical_dtype(entry):
                 return (pd.core.dtypes.dtypes.CategoricalDtypeType,)
-            elif is_decimal32_dtype(entry):
+            elif entry is Decimal32Dtype or is_decimal32_dtype(entry):
                 return (Decimal32Dtype,)
-            elif is_decimal64_dtype(entry):
+            elif entry is Decimal64Dtype or is_decimal64_dtype(entry):
                 return (Decimal64Dtype,)
-            elif is_decimal128_dtype(entry):
+            elif entry is Decimal128Dtype or is_decimal128_dtype(entry):
                 return (Decimal128Dtype,)
             elif (isinstance(entry, str) and entry == "int") or entry is int:
                 # Numpy maps int to different types (int32, int64) on Windows
@@ -7811,7 +7960,27 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             ) or entry is float:
                 # np.dtype("float") coerces to np.float64 from Numpy 1.20
                 return (np.float64, np.float32)
-            return (pd.core.dtypes.common.infer_dtype_from_object(entry),)
+            if isinstance(entry, str):
+                if entry in {"datetimetz", "datetime64tz"}:
+                    return (pd.DatetimeTZDtype.type,)
+                if entry in {"datetime", "timedelta"}:
+                    entry += "64"
+                entry = np.__dict__.get(entry, entry)
+            if isinstance(entry, type) and issubclass(entry, np.generic):
+                return (entry,)
+            dtype = pandas_dtype(entry)
+            if (
+                isinstance(dtype, np.dtype)
+                and dtype.kind in "mM"
+                and np.datetime_data(dtype)[0] not in {"generic", "ns"}
+            ):
+                raise ValueError(
+                    f"{dtype.name!r} is too specific of a frequency, "
+                    f"try passing {dtype.type.__name__!r}"
+                )
+            if isinstance(entry, str) and isinstance(dtype, pd.ArrowDtype):
+                return (dtype.type,)
+            return (getattr(dtype, "numpy_dtype", dtype).type,)
 
         include, exclude = (
             frozenset(

@@ -8,10 +8,12 @@ import os
 import re
 import shutil
 from io import BytesIO, StringIO
+from unittest.mock import patch
 
 import cupy as cp
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import cudf
@@ -1598,6 +1600,291 @@ def test_csv_writer_numeric_data(numeric_types_as_str, tmp_path):
     expect = pd.read_csv(pdf_df_fname)
     got = pd.read_csv(gdf_df_fname)
     assert_eq(expect, got)
+
+
+@pytest.mark.parametrize("chunksize", [None, 1, 2])
+@pytest.mark.parametrize("placement", ["column", "index", "multiindex"])
+def test_csv_writer_naive_datetime_pandas_format(chunksize, placement):
+    times = pd.DatetimeIndex(
+        ["2025-01-01", "2025-01-02 12:34:56.123456789", None],
+        dtype="datetime64[ns]",
+        name="when",
+    )
+    frame = pd.DataFrame({"when": times, "x": [0, 1, 2]})
+    if placement == "index":
+        frame = frame.set_index("when")
+    elif placement == "multiindex":
+        frame = frame.set_index(["when", "x"])
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame).to_csv(
+            chunksize=chunksize, na_rep="missing"
+        )
+    assert actual == frame.to_csv(chunksize=chunksize, na_rep="missing")
+
+
+@pytest.mark.parametrize("codes", [[0], [0, 1]])
+def test_csv_datetime_multiindex_format_uses_referenced_labels(codes):
+    levels = [
+        pd.to_datetime(["2025-01-01", "2025-01-02 12:00:00"], format="mixed"),
+        ["a", "b"],
+    ]
+    labels = [codes, codes]
+    expected = pd.DataFrame(
+        {"x": codes}, index=pd.MultiIndex(levels=levels, codes=labels)
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.DataFrame(
+            {"x": codes}, index=cudf.MultiIndex(levels=levels, codes=labels)
+        )
+        assert actual.to_csv(chunksize=1) == expected.to_csv(chunksize=1)
+
+
+def test_csv_sliced_datetime_multiindex_preserves_validity():
+    dates = pd.to_datetime(
+        ["2025-01-01", None, "2025-01-03 12:00:00.123", None], format="mixed"
+    )
+    idx = pd.MultiIndex.from_arrays([dates, ["a", "b", "c", "d"]])
+    frame = pd.DataFrame({"x": [0, 1, 2, 3]}, index=idx)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = (
+            cudf.from_pandas(frame)
+            .iloc[1:]
+            .to_csv(chunksize=1, na_rep="missing")
+        )
+    assert actual == frame.iloc[1:].to_csv(chunksize=1, na_rep="missing")
+
+
+@pytest.mark.parametrize("compression", [None, "zstd"])
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_csv_datetime_write_prepares_one_chunk_at_a_time(
+    tmp_path, monkeypatch, remote, fail_first, compression
+):
+    import fsspec
+
+    import pylibcudf as plc
+
+    from cudf.core.column.datetime import DatetimeColumn
+
+    fs = fsspec.filesystem("memory" if remote else "file")
+    path = str(tmp_path / "data.csv")
+    fs.pipe(path, b"previous output")
+    frame = pd.DataFrame(
+        {"when": pd.date_range("2025-01-01", periods=3, freq="12h")}
+    )
+    events = []
+    render = DatetimeColumn.as_string_column
+    write = plc.io.csv.write_csv
+
+    def record_render(self, *args, **kwargs):
+        events.append(("render", len(self)))
+        if fail_first:
+            raise MemoryError("formatting failed")
+        return render(self, *args, **kwargs)
+
+    def record_write(options):
+        events.append(("write", None))
+        return write(options)
+
+    monkeypatch.setattr(DatetimeColumn, "as_string_column", record_render)
+    monkeypatch.setattr(plc.io.csv, "write_csv", record_write)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame)
+        if fail_first:
+            with pytest.raises(MemoryError, match="formatting failed"):
+                actual.to_csv(
+                    path, filesystem=fs, chunksize=1, compression=compression
+                )
+            assert fs.cat(path) == b"previous output"
+        else:
+            actual.to_csv(
+                path, filesystem=fs, chunksize=1, compression=compression
+            )
+            assert events == [("render", 1), ("write", None)] * len(frame)
+            data = fs.cat(path)
+            if compression:
+                import zstandard
+
+                with zstandard.ZstdDecompressor().stream_reader(
+                    data
+                ) as reader:
+                    data = reader.read()
+            assert data.decode() == frame.to_csv(chunksize=1)
+
+
+@pytest.mark.parametrize("chunksize,rows", [(1, 3), (None, 50_001)])
+def test_csv_datetime_chunks_reuse_native_file_sink(tmp_path, chunksize, rows):
+    import pylibcudf as plc
+
+    path = tmp_path / "dates.csv"
+    frame = pd.DataFrame(
+        {"when": pd.date_range("2025-01-01", periods=rows, freq="s"), "x": 1}
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame)
+        with patch.object(
+            plc.io.csv, "_ScopedFileSink", wraps=plc.io.csv._ScopedFileSink
+        ) as sinks:
+            actual.to_csv(path, chunksize=chunksize, index=False)
+    sinks.assert_called_once_with(str(path))
+    assert path.read_text() == frame.to_csv(chunksize=chunksize, index=False)
+
+
+@pytest.mark.parametrize("chunksize", [None, 1])
+@pytest.mark.parametrize("placement", ["column", "index", "multiindex"])
+@pytest.mark.parametrize("arrow", [False, True])
+@pytest.mark.parametrize("tz", ["America/New_York", "Asia/Kathmandu"])
+def test_csv_writer_timezone_offsets(
+    tz, arrow, placement, chunksize, monkeypatch
+):
+    from cudf.core.column.datetime import DatetimeTZColumn
+
+    times = (
+        pd.to_datetime(
+            [
+                "2024-11-03 04:00:00",
+                "2024-11-03 05:30:00.123",
+                "2024-11-03 06:30:00.123456",
+                "2024-11-03 07:00:00.123456789",
+                None,
+            ],
+            utc=True,
+            format="mixed",
+        )
+        .as_unit("ns")
+        .tz_convert(tz)
+    )
+    values = pd.Series(
+        times,
+        dtype=pd.ArrowDtype(pa.timestamp("ns", tz)) if arrow else times.dtype,
+    )
+    frame = pd.DataFrame({"when": values, "value": range(len(times))})
+    with cudf.option_context("mode.pandas_compatible", True):
+        ticks = pa.array(times).cast(pa.int64())
+        actual = cudf.DataFrame(
+            {
+                "when": cudf.Series(ticks).astype(values.dtype),
+                "value": range(len(times)),
+            }
+        )
+        if placement != "column":
+            keys = ["when", "value"] if placement == "multiindex" else ["when"]
+            actual = actual.set_index(keys)
+            frame = frame.set_index(keys)
+        expected = frame.to_csv(chunksize=chunksize, na_rep="missing")
+
+        def unexpected_host_conversion(*args, **kwargs):
+            pytest.fail("the CSV writer materialized timezone data in pandas")
+
+        monkeypatch.setattr(
+            DatetimeTZColumn, "to_pandas", unexpected_host_conversion
+        )
+        assert actual.to_csv(chunksize=chunksize, na_rep="missing") == expected
+
+
+@pytest.mark.parametrize(
+    "ticks, tz",
+    [
+        (np.iinfo("int64").max, "Asia/Kathmandu"),
+        (np.iinfo("int64").min + 1, "America/New_York"),
+    ],
+)
+@pytest.mark.parametrize("arrow", [False, True])
+def test_csv_writer_timezone_out_of_bounds(ticks, tz, arrow):
+    dtype = (
+        pd.ArrowDtype(pa.timestamp("ns", tz))
+        if arrow
+        else pd.DatetimeTZDtype("ns", tz)
+    )
+    # pandas 3.0 wraps these values for Arrow dtypes. Its native dtype
+    # reports the same overflow as either backend on pandas 3.1.
+    expected = pd.DataFrame(
+        {"when": pd.array([ticks], dtype=pd.DatetimeTZDtype("ns", tz))}
+    )
+    with pytest.raises(pd.errors.OutOfBoundsDatetime):
+        expected.to_csv(index=False)
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame(
+            {"when": cudf.Series([ticks], dtype="int64").astype(dtype)}
+        )
+        with pytest.raises(pd.errors.OutOfBoundsDatetime):
+            frame.to_csv(index=False)
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("arrow", [False, True])
+def test_csv_datetime_chunk_failure_preserves_destination(
+    tmp_path, remote, arrow
+):
+    import fsspec
+
+    fs = fsspec.filesystem("memory" if remote else "file")
+    path = str(tmp_path / "timestamps.csv")
+    fs.pipe(path, b"original")
+    tz = "Asia/Kathmandu"
+    dtype = (
+        pd.ArrowDtype(pa.timestamp("ns", tz))
+        if arrow
+        else pd.DatetimeTZDtype("ns", tz)
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame(
+            {"when": cudf.Series([0, 2**63 - 1], dtype="int64").astype(dtype)}
+        )
+        with pytest.raises(pd.errors.OutOfBoundsDatetime):
+            frame.to_csv(
+                f"memory://{path}" if remote else path,
+                index=False,
+                chunksize=1,
+            )
+    assert fs.cat(path) == b"original"
+
+
+@pytest.mark.skipif(
+    not os.path.isdir("/proc/self/fd"), reason="requires procfs"
+)
+def test_csv_datetime_chunk_failure_closes_local_file(tmp_path):
+    import pylibcudf as plc
+
+    path = tmp_path / "timestamps.csv"
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        patch.object(
+            plc.io.csv,
+            "write_csv",
+            side_effect=[None, OSError("second chunk")],
+        ),
+        pytest.raises(OSError, match="second chunk") as retained,
+    ):
+        frame = cudf.DataFrame(
+            {"when": pd.to_datetime(["2025-01-01", "2025-01-02"])}
+        )
+        frame.to_csv(path, index=False, chunksize=1)
+
+    assert retained.value.__traceback__ is not None
+    assert not any(
+        os.path.realpath(f"/proc/self/fd/{fd}") == str(path)
+        for fd in os.listdir("/proc/self/fd")
+    )
+
+
+@pytest.mark.parametrize("chunksize", [-8, 0, 1, 2**31 - 1])
+def test_csv_datetime_chunk_size_before_open(tmp_path, chunksize):
+    import fsspec
+
+    fs = fsspec.filesystem("memory")
+    path = str(tmp_path / "timestamps.csv")
+    fs.pipe(path, b"original")
+    frame = pd.DataFrame({"t": [pd.Timestamp("2025-01-01")]})
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame)
+        if chunksize <= 0:
+            with pytest.raises(ValueError, match="chunksize"):
+                actual.to_csv(f"memory://{path}", chunksize=chunksize)
+            assert fs.cat(path) == b"original"
+        else:
+            actual.to_csv(f"memory://{path}", chunksize=chunksize)
+            assert fs.cat(path) == frame.to_csv().encode()
 
 
 def test_csv_writer_datetime_data(tmp_path):

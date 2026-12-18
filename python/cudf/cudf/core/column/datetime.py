@@ -40,6 +40,7 @@ from cudf.core.column.temporal_base import (
 from cudf.core.dtype.validators import is_dtype_obj_datetime_tz
 from cudf.utils.dtypes import (
     _get_base_dtype,
+    _is_fixed_offset_timestamp,
     cudf_dtype_from_pa_type,
     dtype_from_pylibcudf_column,
     dtype_to_pylibcudf_type,
@@ -64,6 +65,7 @@ if TYPE_CHECKING:
     )
     from cudf.core.column.numerical import NumericalColumn
     from cudf.core.column.string import StringColumn
+    from cudf.core.column.timedelta import TimeDeltaColumn
 
 # nanoseconds per time_unit
 _dtype_to_format_conversion = {
@@ -404,6 +406,8 @@ class DatetimeColumn(TemporalBaseColumn):
             isinstance(self.dtype, pd.ArrowDtype)
             and (tz := self.dtype.pyarrow_dtype.tz) is not None
         ):
+            if _is_fixed_offset_timestamp(self.dtype):
+                return pd.DatetimeTZDtype(self.time_unit, tz).tz
             return zoneinfo.ZoneInfo(tz)
         return None
 
@@ -657,15 +661,11 @@ class DatetimeColumn(TemporalBaseColumn):
                 ),
             )
 
-    def as_string_column(self, dtype: DtypeObj) -> StringColumn:
+    def _get_string_format(self) -> str:
         format = _dtype_to_format_conversion.get(
             self.dtype.name, "%Y-%m-%d %H:%M:%S"
         )
         if cudf.get_option("mode.pandas_compatible"):
-            if isinstance(dtype, np.dtype) and dtype.kind == "O":
-                raise TypeError(
-                    f"Cannot astype a datetimelike from {self.dtype} to {dtype}"
-                )
             if format.endswith("f"):
                 sub_second_res_len = 3
             else:
@@ -696,6 +696,21 @@ class DatetimeColumn(TemporalBaseColumn):
                     format = format.split(" ")[0]
             elif not (has_seconds or has_minutes or has_hours):
                 format = format.split(" ")[0]
+        return format
+
+    def as_string_column(
+        self, dtype: DtypeObj, *, format: str | None = None
+    ) -> StringColumn:
+        if (
+            cudf.get_option("mode.pandas_compatible")
+            and isinstance(dtype, np.dtype)
+            and dtype.kind == "O"
+        ):
+            raise TypeError(
+                f"Cannot astype a datetimelike from {self.dtype} to {dtype}"
+            )
+        if format is None:
+            format = self._get_string_format()
         if isinstance(dtype, np.dtype) and dtype.kind == "U":
             dtype = np.dtype("object")
         return self.strftime(format, dtype)
@@ -1117,28 +1132,55 @@ class DatetimeTZColumn(DatetimeColumn):
             ),
         )
 
+    def _utc_offsets(self) -> TimeDeltaColumn:
+        """Return the UTC offset at each timestamp."""
+        if isinstance(self.tz, datetime.timezone):
+            seconds = int(self.tz.utcoffset(None).total_seconds())
+            return cast(
+                "TimeDeltaColumn",
+                as_column(np.timedelta64(seconds, "s"), length=len(self)),
+            )
+        transition_times, offsets = _get_tz_data(str(self.tz))
+        indices = (
+            transition_times.searchsorted(
+                self._utc_time.cast(np.dtype("datetime64[s]")), side="right"
+            )
+            - 1
+        ).clip(0, None)
+        return cast("TimeDeltaColumn", offsets.take(indices, nullify=True))
+
+    def _local_time_from_offsets(
+        self, offsets: TimeDeltaColumn
+    ) -> DatetimeColumn:
+        """Apply UTC offsets, rejecting wall times outside the timestamp range."""
+        utc = self._utc_time
+        local = cast("DatetimeColumn", utc + offsets)
+        zero = np.timedelta64(0, "s")
+        out_of_bounds = ((offsets > zero) & (local < utc)) | (
+            (offsets < zero) & (local > utc)
+        )
+        if not isinstance(self.dtype, pd.ArrowDtype):
+            # Only NumPy-backed timestamps reserve the minimum tick for NaT.
+            out_of_bounds |= (
+                local.astype(np.dtype("int64")) == np.iinfo(np.int64).min
+            )
+        if out_of_bounds.any():
+            raise pd.errors.OutOfBoundsDatetime(
+                "Local time is outside the supported datetime range"
+            )
+        return local
+
     @functools.cached_property
     def _local_time(self) -> DatetimeColumn:
         """Return the local time as naive timestamps."""
-        transition_times, offsets = _get_tz_data(str(self.tz))
-        base_dtype = _get_base_dtype(self.dtype)
-        indices = (
-            # Use the raw cast: transition tables contain sentinel
-            # entries beyond the finer units' bounds that intentionally
-            # wrap around.
-            transition_times.cast(base_dtype).searchsorted(
-                self._utc_time.astype(base_dtype), side="right"
-            )
-            - 1
-        )
-        offsets_from_utc = offsets.take(indices, nullify=True)
-        # Perform the add on the tz-naive UTC view so the result is naive
-        # (``self + offsets`` now preserves tz by default). The local-time
-        # column must be tz-naive to represent the wall-clock values.
-        return cast("DatetimeColumn", self._utc_time + offsets_from_utc)
+        if str(self.tz) == "UTC":
+            return self._utc_time
+        return self._local_time_from_offsets(self._utc_offsets())
 
-    def as_string_column(self, dtype: DtypeObj) -> StringColumn:
-        return self._local_time.as_string_column(dtype)
+    def as_string_column(
+        self, dtype: DtypeObj, *, format: str | None = None
+    ) -> StringColumn:
+        return self._local_time.as_string_column(dtype, format=format)
 
     def strftime(self, format: str, dtype: DtypeObj) -> StringColumn:
         if len(self) == 0:

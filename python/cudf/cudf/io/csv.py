@@ -6,6 +6,8 @@ import csv
 import itertools
 import os
 from collections.abc import Collection, Mapping
+from contextlib import ExitStack, closing
+from functools import partial
 from io import BytesIO, StringIO, TextIOBase
 from typing import TYPE_CHECKING, cast
 
@@ -15,7 +17,10 @@ import pandas as pd
 import pylibcudf as plc
 
 from cudf.api.types import is_scalar
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.column import access_columns
+from cudf.core.column.categorical import CategoricalColumn
+from cudf.core.column.datetime import DatetimeColumn, DatetimeTZColumn
 from cudf.core.dataframe import DataFrame
 from cudf.core.dtypes import (
     CategoricalDtype,
@@ -24,10 +29,12 @@ from cudf.core.dtypes import (
     _BaseDtype,
     dtype as cudf_dtype,
 )
-from cudf.core.index import CategoricalIndex
+from cudf.core.index import CategoricalIndex, Index
+from cudf.core.multiindex import MultiIndex
 from cudf.options import get_option
 from cudf.utils import ioutils
 from cudf.utils.dtypes import (
+    DEFAULT_STRING_DTYPE,
     _maybe_convert_to_default_type,
     dtype_to_pylibcudf_type,
 )
@@ -415,9 +422,12 @@ def to_csv(
     if quoting is None:
         quoting = csv.QUOTE_MINIMAL
 
+    if chunksize is not None and chunksize <= 0:
+        raise ValueError("chunksize must be positive")
+
     if not isinstance(sep, str):
         raise TypeError(f'"sep" must be string, not {type(sep).__name__}')
-    elif len(sep) > 1:
+    elif len(sep) != 1:
         raise TypeError('"sep" must be a 1-character string')
 
     if encoding and encoding != "utf-8":
@@ -492,60 +502,252 @@ def to_csv(
                 f"{dtype} columns."
             )
 
+    # Native CSV uses libcudf's ISO timestamp format. Select the format
+    # once for all fields, including categorical data and index levels.
+    format_datetimes = False
+    if get_option("mode.pandas_compatible"):
+        output_columns = [*(df.index._columns if index else ()), *df._columns]
+        format_datetimes = any(
+            isinstance(
+                col.categories if isinstance(col, CategoricalColumn) else col,
+                DatetimeColumn,
+            )
+            for col in output_columns
+        )
+        if chunksize is None and format_datetimes:
+            # pandas formats each chunk separately, choosing fractional
+            # precision from the timestamps in that chunk.
+            chunksize = max(1, 100_000 // max(len(df._columns), 1))
+
     # TODO: Need to typecast categorical columns to the underlying
     # categories dtype to write the actual data to csv. Remove this
     # workaround once following issue is fixed:
     # https://github.com/NVIDIA/cudf/issues/6661
-    if any(
-        isinstance(dtype, CategoricalDtype) for _, dtype in df._dtypes
-    ) or isinstance(df.index, CategoricalIndex):
+    categorical_index = index and isinstance(df.index, CategoricalIndex)
+    categorical_levels = (
+        index
+        and isinstance(df.index, MultiIndex)
+        and any(
+            isinstance(col, CategoricalColumn) for col in df.index._columns
+        )
+    )
+    if (
+        any(isinstance(dtype, CategoricalDtype) for _, dtype in df._dtypes)
+        or categorical_index
+        or categorical_levels
+    ):
         df = df.copy(deep=False)
         for col_name, col in df._column_labels_and_values:
             if isinstance(col.dtype, CategoricalDtype):
                 df._data[col_name] = col.astype(col.dtype.categories.dtype)
 
-        if isinstance(df.index, CategoricalIndex):
-            df.index = df.index.astype(df.index.categories.dtype)
+        if categorical_index:
+            col = df.index._column
+            df.index = Index._from_column(
+                col.astype(col.categories.dtype),
+                name=df.index.name,
+            )
+        elif categorical_levels:
+            df.index = df.index._from_columns_like_self(
+                [
+                    col.astype(col.categories.dtype)
+                    if isinstance(col, CategoricalColumn)
+                    else col
+                    for col in df.index._columns
+                ]
+            )
 
     rows_per_chunk = chunksize if chunksize else len(df)
 
-    if ioutils.is_fsspec_open_file(path_or_buf):
-        with path_or_buf as file_obj:
-            file_obj = ioutils.get_IOBase_writer(file_obj)
-            _plc_write_csv(
-                df,
-                path_or_buf=file_obj,
-                sep=sep,
-                na_rep=na_rep,
+    chunks = _csv_column_chunks(df, index, rows_per_chunk, format_datetimes)
+    # Prepare the first chunk before a local or remote writer can replace
+    # its destination. Subsequent chunks reuse the same open sink.
+    columns_list = next(chunks)
+    write_chunk = partial(
+        _plc_write_csv,
+        df,
+        sep=sep,
+        na_rep=na_rep,
+        lineterminator=lineterminator,
+        rows_per_chunk=rows_per_chunk,
+        index=index,
+        quoting=quoting,
+        compression=compression,
+    )
+    with ExitStack() as stack:
+        sink = path_or_buf
+        remote_file = ioutils.is_fsspec_open_file(sink)
+        chunked = format_datetimes and 0 < rows_per_chunk < len(df)
+        if chunked and not return_as_string:
+            # Check caller-owned streams as well as file paths before the
+            # first write. A later chunk can overflow its local timestamp.
+            _validate_csv_timezone_bounds(df, index, rows_per_chunk)
+        local_chunked_file = chunked and isinstance(sink, str)
+        if remote_file or local_chunked_file:
+            # Building writer options can also fail. Validate them before
+            # opening the destination, without serializing the first chunk.
+            write_chunk(
+                columns_list,
+                plc.io.SinkInfo([BytesIO()]),
                 header=header,
-                lineterminator=lineterminator,
-                rows_per_chunk=rows_per_chunk,
-                index=index,
-                quoting=quoting,
-                compression=compression,
+                validate_only=True,
             )
-    else:
-        _plc_write_csv(
-            df,
-            path_or_buf=path_or_buf,
-            sep=sep,
-            na_rep=na_rep,
-            header=header,
-            lineterminator=lineterminator,
-            rows_per_chunk=rows_per_chunk,
-            index=index,
-            quoting=quoting,
-            compression=compression,
-        )
+        if remote_file:
+            sink = ioutils.get_IOBase_writer(stack.enter_context(sink))
+        sink_info: plc.io.SinkInfo | plc.io.csv._ScopedFileSink
+        if local_chunked_file:
+            sink_info = stack.enter_context(
+                closing(plc.io.csv._ScopedFileSink(sink))
+            )
+        else:
+            sink_info = plc.io.SinkInfo([sink])
+        while True:
+            write_chunk(columns_list, sink_info, header=header)
+            del columns_list
+            columns_list = next(chunks, None)
+            if columns_list is None:
+                break
+            header = False
 
     if return_as_string:
         path_or_buf.seek(0)
         return path_or_buf.read()
 
 
+def _validate_csv_timezone_bounds(table, index, rows_per_chunk):
+    """Check later chunks before writing to the destination."""
+    columns = [*(table.index._columns if index else ()), *table._columns]
+    bounds = np.iinfo(np.int64)
+    for col in columns:
+        if not isinstance(col, DatetimeTZColumn) or not col.valid_count:
+            continue
+        # A UTC offset is less than a day. Only timestamps near the storage
+        # limits can overflow, so ordinary dates need just one reduction.
+        day = int(np.timedelta64(1, "D") / np.timedelta64(1, col.time_unit))
+        lo, hi = col._utc_time.astype(np.dtype("int64")).minmax()
+        if lo > bounds.min + day and hi < bounds.max - day:
+            continue
+        for start in range(rows_per_chunk, len(col), rows_per_chunk):
+            chunk = col.slice(start, min(start + rows_per_chunk, len(col)))
+            chunk._local_time_from_offsets(chunk._utc_offsets())
+
+
+def _csv_column_chunks(table, index, rows_per_chunk, format_datetimes):
+    columns = [*(table.index._columns if index else ()), *table._columns]
+    if not format_datetimes:
+        yield columns
+        return
+
+    chunk_size = rows_per_chunk if rows_per_chunk > 0 else max(1, len(table))
+    starts = range(0, max(1, len(table)), chunk_size)
+    level_formats = {}
+    if index and isinstance(table.index, MultiIndex):
+        for i, col in enumerate(table.index._columns):
+            if (
+                isinstance(col, DatetimeColumn)
+                and not isinstance(col.dtype, pd.ArrowDtype)
+                and (PANDAS_GE_31 or not isinstance(col, DatetimeTZColumn))
+            ):
+                # pandas chooses one format across the used labels of each
+                # datetime level. ISO formats sort from date to nanoseconds.
+                level_formats[i] = max(
+                    _csv_datetime_format(
+                        col.slice(start, min(start + chunk_size, len(col)))
+                    )
+                    for start in starts
+                )
+    for start in starts:
+        chunk = []
+        end = min(start + chunk_size, len(table))
+        for i, col in enumerate(columns):
+            current = (
+                col
+                if start == 0 and end == len(col)
+                else col.slice(start, end)
+            )
+            if isinstance(current, DatetimeTZColumn):
+                current = _csv_timezone_strings(current, level_formats.get(i))
+            elif isinstance(current, DatetimeColumn):
+                if isinstance(current.dtype, pd.ArrowDtype):
+                    current = _csv_scalar_timestamp_strings(current)
+                else:
+                    current = _csv_timestamp_strings(
+                        current, level_formats.get(i)
+                    )
+            chunk.append(current)
+        yield chunk
+        del chunk, current
+
+
+def _csv_timezone_strings(col, fmt):
+    offsets = col._utc_offsets()
+    local = col._local_time_from_offsets(offsets)
+    if isinstance(col.dtype, pd.ArrowDtype) or not PANDAS_GE_31:
+        text = _csv_scalar_timestamp_strings(local)
+    else:
+        text = _csv_timestamp_strings(local, fmt or _csv_datetime_format(col))
+    # Keep offset seconds for historical zones, and include the sign for UTC.
+    suffix = offsets.strftime("%H:%M:%S", DEFAULT_STRING_DTYPE)
+    suffix = suffix.replace_re(":00$", "").replace_with_backrefs(
+        "^([0-9])", r"+\1"
+    )
+    return text.concatenate([suffix], "", None)
+
+
+def _csv_datetime_format(col):
+    if isinstance(col, DatetimeTZColumn):
+        # Zoned timestamps include a clock even at local midnight. UTC and
+        # local time have the same fractional precision for IANA offsets.
+        return max("%Y-%m-%d %H:%M:%S", col._utc_time._get_string_format())
+    return col._get_string_format()
+
+
+def _csv_timestamp_strings(col, fmt, *, scalar=False):
+    unit = col.time_unit
+    if unit != "ns" and col.valid_count:
+        ticks = col.astype(np.dtype("int64"))
+        lo, hi = ticks.minmax()
+        first = np.datetime64("1000", unit).astype("int64")
+        stop = np.datetime64("10000", unit).astype("int64")
+        if lo < first or hi >= stop:
+            # %Y is four digits and libcudf extracts years into int16.
+            # Shift into 1970-2369 using the Gregorian 400-year cycle.
+            cycle = np.timedelta64(146_097, "D") // np.timedelta64(1, unit)
+            shifted = (ticks % cycle).astype(np.dtype(f"M8[{unit}]"))
+            years = (ticks // cycle) * 400 + shifted.year
+            prefix = years.as_string_column(DEFAULT_STRING_DTYPE)
+            # pandas 3.0 only pads years for scalar timestamps.
+            if PANDAS_GE_31 or scalar:
+                prefix = prefix.zfill(4)
+            suffix = shifted.as_string_column(
+                DEFAULT_STRING_DTYPE,
+                format=(fmt or shifted._get_string_format()).removeprefix(
+                    "%Y"
+                ),
+            )
+            return prefix.concatenate([suffix], "", None)
+    return col.as_string_column(DEFAULT_STRING_DTYPE, format=fmt)
+
+
+def _csv_scalar_timestamp_strings(col):
+    # Arrow timestamps, and zoned timestamps before pandas 3.1, use
+    # scalar precision independently of the other values in the chunk.
+    base = "%Y-%m-%d %H:%M:%S"
+    if col.time_unit == "s":
+        return _csv_timestamp_strings(col, base, scalar=True)
+    nanos = col.time_unit == "ns"
+    result = _csv_timestamp_strings(
+        col, base + (".%9f" if nanos else ".%6f"), scalar=True
+    )
+    if nanos:
+        result = result.replace_with_backrefs(r"(\.[0-9]{6})000$", r"\1")
+    return result.replace_re(r"\.000000$", "")
+
+
 def _plc_write_csv(
     table: DataFrame,
-    path_or_buf=None,
+    columns_list,
+    sink_info: plc.io.SinkInfo | plc.io.csv._ScopedFileSink,
     sep: str = ",",
     na_rep: str = "",
     header: bool = True,
@@ -554,15 +756,9 @@ def _plc_write_csv(
     index: bool = True,
     quoting: int = csv.QUOTE_MINIMAL,
     compression: str | None = None,
+    *,
+    validate_only: bool = False,
 ) -> None:
-    iter_columns = (
-        itertools.chain(table.index._columns, table._columns)
-        if index
-        else table._columns
-    )
-    # Materialize iterator to avoid consuming it during access context setup
-    columns_list = list(iter_columns)
-
     plc_compression = (
         plc.io.types.CompressionType.ZSTD
         if compression == "zstd"
@@ -596,24 +792,28 @@ def _plc_write_csv(
                 if quoting == csv.QUOTE_NONE
                 else plc.io.types.QuoteStyle.MINIMAL
             )
-            plc.io.csv.write_csv(
-                (
-                    plc.io.csv.CsvWriterOptions.builder(
-                        plc.io.SinkInfo([path_or_buf]), plc.Table(columns)
-                    )
-                    .names(col_names)
-                    .na_rep(na_rep)
-                    .include_header(header)
-                    .rows_per_chunk(rows_per_chunk)
-                    .line_terminator(str(lineterminator))
-                    .inter_column_delimiter(str(sep))
-                    .true_value("True")
-                    .false_value("False")
-                    .quoting(quote_style)
-                    .compression(plc_compression)
-                    .build()
+            options = (
+                plc.io.csv.CsvWriterOptions.builder(
+                    sink_info, plc.Table(columns)
                 )
+                .names(col_names)
+                .na_rep(na_rep)
+                .include_header(header)
+                # libcudf rounds up to a multiple of eight in int32.
+                # Keep the Python formatting chunks independent of that limit.
+                .rows_per_chunk(
+                    min(rows_per_chunk, np.iinfo(np.int32).max - 7)
+                )
+                .line_terminator(str(lineterminator))
+                .inter_column_delimiter(str(sep))
+                .true_value("True")
+                .false_value("False")
+                .quoting(quote_style)
+                .compression(plc_compression)
+                .build()
             )
+            if not validate_only:
+                plc.io.csv.write_csv(options)
         except OverflowError as err:
             raise OverflowError(
                 f"Writing CSV file with chunksize={rows_per_chunk} failed. "

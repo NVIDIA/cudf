@@ -49,6 +49,47 @@ def test_large_integer_category_and_fractional_key(large, how):
 
 
 @pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 missing MultiIndex merge keys"
+)
+@pytest.mark.parametrize("index_side", ["left", "right"])
+@pytest.mark.parametrize(
+    "level, first, how",
+    [
+        (pd.CategoricalIndex([1]), 1.5, "inner"),
+        (pd.array([1, None, 2**24 + 1], dtype="Int64"), 1, "outer"),
+        (pd.array([1, None, 1e100], dtype="Float64"), 1, "outer"),
+    ],
+)
+def test_merge_multiindex_numeric_keys(index_side, level, first, how):
+    keys = ["key", "group"]
+    index = pd.MultiIndex.from_arrays([level, [0] * len(level)], names=keys)
+    indexed = pd.DataFrame({"value": range(len(level))}, index=index)
+    data = pd.DataFrame(
+        {"key": np.array([first, np.nan], dtype="float32"), "group": [0, 0]}
+    )
+
+    def merge(data, indexed):
+        if index_side == "right":
+            return data.merge(indexed, left_on=keys, right_index=True, how=how)
+        return indexed.merge(data, left_index=True, right_on=keys, how=how)
+
+    expected = merge(data, indexed)
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = merge(
+            cudf.from_pandas(data, nan_as_null=False),
+            cudf.from_pandas(indexed),
+        )
+    # The empty categorical join has an object key in pandas and a
+    # numeric key in cuDF. Check the widened nullable results exactly.
+    pd.testing.assert_frame_equal(
+        result.to_pandas(),
+        expected,
+        check_exact=True,
+        check_dtype=how == "outer",
+    )
+
+
+@pytest.mark.skipif(
     not PANDAS_GE_31, reason="pandas 3.1 matches missing MultiIndex merge keys"
 )
 @pytest.mark.parametrize("index_side", ["left", "right"])

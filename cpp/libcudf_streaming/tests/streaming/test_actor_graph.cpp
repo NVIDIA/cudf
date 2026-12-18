@@ -214,6 +214,35 @@ TEST(ActorGraph, BuildsIndependentBranches)
   EXPECT_FALSE(std::filesystem::exists(path / "sorted" / "part-2.parquet"));
 }
 
+TEST(ActorGraph, TableActorsComposeWithGenericBuilder)
+{
+  temp_directory temp{"generic_actor_graph"};
+  auto const path  = std::filesystem::path{temp.path()};
+  auto const input = path / "in.parquet";
+  write_input(input);
+
+  graph::generic::actor_graph_builder builder;
+  auto rows   = builder.add(graph::as_actor_spec(graph::parquet_scan({input.string()})));
+  auto sorted = builder.add(graph::as_actor_spec(sort_chunk()), rows);
+  builder.add(graph::as_actor_spec(graph::parquet_directory_sink(path / "sorted", {"key"})),
+              sorted);
+  auto plan = builder.build();
+  rapidsmpf::config::Options options;
+  auto context = rapidsmpf::streaming::Context::from_options(
+    cudf::get_current_device_resource_ref(), rapidsmpf::Logger::from_options(options), options);
+  plan.run(context);
+
+  ints first{4, 5, 8};
+  ints second{1, 2, 3, 6};
+  std::array<cudf::column_view, 2> expected{first, second};
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    auto result =
+      cudf::io::read_parquet(cudf::io::parquet_reader_options::builder(cudf::io::source_info{
+        (path / "sorted" / ("part-" + std::to_string(i) + ".parquet")).string()}));
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(result.tbl->view().column(0), expected[i]);
+  }
+}
+
 TEST(ActorGraph, CustomActorCanDrainSharedInputsSequentially)
 {
   temp_directory temp{"actor_graph_sequential"};
@@ -237,7 +266,7 @@ TEST(ActorGraph, CustomActorCanDrainSharedInputsSequentially)
       EXPECT_EQ(first, (std::vector<std::uint64_t>{0, 1}));
       EXPECT_EQ(first, second);
     },
-    {.metadata = graph::metadata_support::NO_MESSAGES}};
+    {.metadata = {graph::metadata_mode::NO_MESSAGES}}};
   builder.add(graph::discard_sink(), builder.add(std::move(relay), rows, rows));
   builder.build().run();
 }
@@ -264,10 +293,10 @@ TEST(ActorGraph, BoundsOnlyFanoutWithProvenDrainingBranches)
       [](auto metadata) { return metadata; });
   };
   auto noop       = [](graph::actor_io) -> rapidsmpf::streaming::Actor { co_return; };
-  auto const both = graph::actor_requirements{.metadata = graph::metadata_support::BOTH};
+  auto const both = graph::actor_requirements{
+    .metadata = {graph::metadata_mode::NO_MESSAGES, graph::metadata_mode::MESSAGE_BEFORE}};
 
-  for (auto mode :
-       {graph::metadata_mode::NO_MESSAGES, graph::metadata_mode::SINGLE_MESSAGE_FIRST}) {
+  for (auto mode : {graph::metadata_mode::NO_MESSAGES, graph::metadata_mode::MESSAGE_BEFORE}) {
     for (bool unknown : {false, true}) {
       graph::actor_graph_builder builder;
       auto rows  = builder.add(graph::parquet_scan({}));
@@ -293,8 +322,8 @@ TEST(ActorGraph, RejectsInvalidWiring)
 {
   graph::actor_graph_builder first, second;
   auto rows = first.add(graph::parquet_scan({}));
-  EXPECT_THROW(second.add(graph::discard_sink(), rows), cudf::logic_error);
-  EXPECT_THROW(static_cast<void>(first.build()), cudf::logic_error);
+  EXPECT_THROW(second.add(graph::discard_sink(), rows), std::logic_error);
+  EXPECT_THROW(static_cast<void>(first.build()), std::logic_error);
 }
 
 TEST(ActorGraph, RejectsMutationDuringCollectiveReservation)
@@ -306,12 +335,12 @@ TEST(ActorGraph, RejectsMutationDuringCollectiveReservation)
                  builder.add(graph::discard_sink(), rows);
                  return graph::collective_ids{};
                })),
-               cudf::logic_error);
+               std::logic_error);
   EXPECT_THROW(static_cast<void>(builder.build([&](auto) {
                  static_cast<void>(builder.build());
                  return graph::collective_ids{};
                })),
-               cudf::logic_error);
+               std::logic_error);
   EXPECT_NO_THROW(static_cast<void>(builder.build()));
 }
 
@@ -337,7 +366,7 @@ TEST(ActorGraph, MetadataFirstFanoutPreservesChunks)
   auto output = builder.add(std::move(duplicate), rows);
   builder.add(graph::parquet_directory_sink(path / "first", {"left", "right"}), output);
   builder.add(graph::parquet_directory_sink(path / "second", {"left", "right"}), output);
-  builder.build({}, graph::metadata_mode::SINGLE_MESSAGE_FIRST).run();
+  builder.build({}, graph::metadata_mode::MESSAGE_BEFORE).run();
 
   for (auto const& name : {"part-0.parquet", "part-1.parquet"}) {
     auto first  = cudf::io::read_parquet(cudf::io::parquet_reader_options::builder(
@@ -417,7 +446,7 @@ TEST(ActorGraph, RejectsOutOfRangeCollectiveCounts)
                  called = true;
                  return graph::collective_ids{};
                })),
-               cudf::logic_error);
+               std::logic_error);
   EXPECT_FALSE(called);
 }
 
@@ -526,7 +555,7 @@ TEST(ActorGraph, RejectsInconsistentCollectiveDeclarations)
                  std::iota(ids.begin(), ids.end(), rapidsmpf::OpID{1});
                  return graph::collective_ids{std::move(ids), {}};
                })),
-               cudf::logic_error);
+               std::logic_error);
 }
 
 TEST(ActorGraph, DistributedStaticJoins)
@@ -622,14 +651,14 @@ TEST(ActorGraph, RejectsUnsupportedJoinConfiguration)
 {
   EXPECT_THROW(static_cast<void>(graph::join_broadcasted(
                  {0}, {0}, graph::join_kind::LEFT, graph::broadcast_side::LEFT)),
-               cudf::logic_error);
+               std::logic_error);
   graph::actor_graph_builder builder;
   auto lhs    = builder.add(graph::parquet_scan({}));
   auto rhs    = builder.add(graph::parquet_scan({}));
   auto joined = builder.add(graph::join_partitioned({0}, {0}, graph::join_kind::INNER), lhs, rhs);
   builder.add(graph::discard_sink(), joined);
-  EXPECT_THROW(static_cast<void>(builder.build({}, graph::metadata_mode::SINGLE_MESSAGE_FIRST)),
-               cudf::logic_error);
+  EXPECT_THROW(static_cast<void>(builder.build({}, graph::metadata_mode::MESSAGE_BEFORE)),
+               std::logic_error);
 
   graph::actor_graph_builder map_builder;
   auto rows = map_builder.add(graph::parquet_scan({}));
@@ -638,6 +667,6 @@ TEST(ActorGraph, RejectsUnsupportedJoinConfiguration)
                                [](auto bytes) { return bytes; }),
                     rows);
   map_builder.add(graph::discard_sink(), mapped);
-  EXPECT_THROW(static_cast<void>(map_builder.build({}, graph::metadata_mode::SINGLE_MESSAGE_FIRST)),
-               cudf::logic_error);
+  EXPECT_THROW(static_cast<void>(map_builder.build({}, graph::metadata_mode::MESSAGE_BEFORE)),
+               std::logic_error);
 }

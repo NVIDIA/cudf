@@ -14,20 +14,14 @@ from rapidsmpf.communicator.communicator import Communicator
 from rapidsmpf.streaming.core.actor import CppActor
 from rapidsmpf.streaming.core.channel import Channel
 from rapidsmpf.streaming.core.context import Context
-
-class MetadataMode(IntEnum):
-    NO_MESSAGES = ...
-    SINGLE_MESSAGE_FIRST = ...
-
-class MetadataSupport(IntEnum):
-    BOTH = ...
-    NO_MESSAGES = ...
-    SINGLE_MESSAGE_FIRST = ...
-
-class InputProgress(IntEnum):
-    UNSPECIFIED = ...
-    CHUNKWISE = ...
-    DRAIN_FIRST = ...
+from rapidsmpf.streaming.core.fanout import FanoutPolicy
+from rapidsmpf.streaming.experimental.actor_graph import (
+    ActorGraphBuilder as _GraphBuilder,
+    ActorIO as _GenericActorIO,
+    ActorSpec as _ActorSpec,
+    InputProgress as InputProgress,
+    MetadataMode as MetadataMode,
+)
 
 class JoinKind(IntEnum):
     INNER = ...
@@ -39,29 +33,7 @@ class BroadcastSide(IntEnum):
     RIGHT = ...
 
 _Actor = CppActor | Coroutine[Any, Any, None]
-_ActorFactory = Callable[
-    [
-        Context,
-        Channel[TableChunk] | None,
-        Channel[TableChunk] | None,
-        tuple[int, ...],
-        MetadataMode,
-    ],
-    _Actor,
-]
-_MultiInputFactory = Callable[
-    [
-        Context,
-        tuple[Channel[TableChunk], ...],
-        Channel[TableChunk] | None,
-        tuple[int, ...],
-        MetadataMode,
-    ],
-    _Actor,
-]
 _Path = str | PathLike[str]
-
-class DataReference: ...
 
 class ActorIO:
     @property
@@ -71,6 +43,8 @@ class ActorIO:
     @property
     def output(self) -> Channel[TableChunk] | None: ...
     @property
+    def outputs(self) -> tuple[Channel[TableChunk], ...]: ...
+    @property
     def collective_ids(self) -> tuple[int, ...]: ...
     @property
     def metadata_mode(self) -> MetadataMode: ...
@@ -79,56 +53,44 @@ class ActorIO:
     ) -> tuple[int, TableChunk] | None: ...
     async def send(self, chunk: TableChunk, *, sequence: int) -> bool: ...
 
-class ActorSpec:
-    def __init__(
-        self,
-        execute: Callable[[ActorIO], _Actor],
-        *,
-        inputs: int,
-        output: bool = True,
-        collective_id_count: int = 0,
-        metadata: MetadataSupport = MetadataSupport.NO_MESSAGES,
-        progress: InputProgress = InputProgress.UNSPECIFIED,
-    ) -> None: ...
-
-class ActorGraph:
-    def instantiate(self, context: Context) -> list[_Actor]: ...
-    def run(self, context: Context) -> None: ...
-
-class ActorGraphBuilder:
-    def __init__(
-        self, *, metadata_mode: MetadataMode = MetadataMode.NO_MESSAGES
-    ) -> None: ...
-    def add(
-        self,
-        factory: ActorSpec | _ActorFactory | _MultiInputFactory,
-        input: DataReference | tuple[DataReference, ...] | None = None,
-        *,
-        output: bool | None = None,
-        collective_id_count: int = 0,
-    ) -> DataReference | None: ...
-    def build(self, *, collective_ids: Iterable[int] = ()) -> ActorGraph: ...
-
+def table_actor_spec(
+    execute: Callable[[ActorIO], _Actor],
+    *,
+    inputs: int,
+    outputs: int = 1,
+    collective_id_count: int = 0,
+    metadata: Iterable[MetadataMode] = (MetadataMode.NO_MESSAGES,),
+    progress: InputProgress = InputProgress.UNSPECIFIED,
+) -> _ActorSpec: ...
+def ActorGraphBuilder(
+    *,
+    metadata_mode: MetadataMode = MetadataMode.NO_MESSAGES,
+) -> _GraphBuilder: ...
+def table_fanout(
+    io: _GenericActorIO,
+    policy: FanoutPolicy,
+    producer_index: int,
+) -> CppActor: ...
 def parquet_scan(
     paths: Iterable[_Path], *, columns: Iterable[str] = ()
-) -> ActorSpec: ...
+) -> _ActorSpec: ...
 def parquet_directory_sink(
     directory: _Path, column_names: Iterable[str]
-) -> ActorSpec: ...
+) -> _ActorSpec: ...
 def hash_shuffle(
     communicator: Communicator, keys: Iterable[int]
-) -> ActorSpec: ...
-def allgather(communicator: Communicator) -> ActorSpec: ...
+) -> _ActorSpec: ...
+def allgather(communicator: Communicator) -> _ActorSpec: ...
 def join_partitioned(
     left_keys: Iterable[int], right_keys: Iterable[int], *, kind: JoinKind
-) -> ActorSpec: ...
+) -> _ActorSpec: ...
 def join_broadcasted(
     left_keys: Iterable[int],
     right_keys: Iterable[int],
     *,
     kind: JoinKind,
     build_side: BroadcastSide,
-) -> ActorSpec: ...
+) -> _ActorSpec: ...
 def map(
     evaluate: Callable[
         [Context, TableChunk, ChannelMetadata | None], Awaitable[TableChunk]
@@ -137,7 +99,7 @@ def map(
     preserve_metadata: bool = False,
     transform_metadata: Callable[[Context, ChannelMetadata], ChannelMetadata]
     | None = None,
-) -> ActorSpec: ...
+) -> _ActorSpec: ...
 def map_sync(
     evaluate: Callable[
         [Context, AvailableTableChunk, ChannelMetadata | None],
@@ -148,4 +110,4 @@ def map_sync(
     preserve_metadata: bool = False,
     transform_metadata: Callable[[Context, ChannelMetadata], ChannelMetadata]
     | None = None,
-) -> ActorSpec: ...
+) -> _ActorSpec: ...

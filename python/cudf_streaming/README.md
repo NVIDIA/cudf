@@ -11,16 +11,46 @@ pip install cudf-streaming-cu13  # For CUDA 13
 
 ## Experimental actor graphs
 
-Use `cudf_streaming.experimental.actor_graph` to build a graph of native Parquet actors and custom actors. The builder returns references to outputs, inserts fanout for shared outputs, and validates the graph before execution. Fanout defaults to spillable buffering so each branch can advance independently. In either metadata mode, the builder can use bounded fanout when every branch passes through zero or more `CHUNKWISE` actors to a `DRAIN_FIRST` actor. The API may change as we test it with more operators.
+This prototype requires C++ and Python builds containing
+[RapidsMPF #1397](https://github.com/rapidsai/rapidsmpf/pull/1397). Install those
+before building cudf_streaming. The normal package dependencies do not yet provide
+these experimental interfaces.
 
-The graph runs once with a caller-owned RapidsMPF context. Pass a tuple of input references to `add()` for an actor with several ordered inputs. Built-in factories and custom actor specifications declare their ports, supported metadata modes, collective ID counts, and any input progress guarantees. The caller holds the assigned collective IDs until execution finishes. In `MetadataMode.SINGLE_MESSAGE_FIRST`, each producer sends one `ChannelMetadata` message before its table chunks. Each fanout branch reads its own metadata or closes its channel. If a graph fails while a native actor is waiting for memory, the borrowed runner may wait for that request to finish under the context's reservation policy.
+RapidsMPF connects and runs the actors. cudf_streaming provides table actor
+factories for Parquet I/O, maps, shuffles, and static joins. The interfaces are
+experimental and may change.
 
-Wrap a custom Python coroutine with `ActorSpec`. It receives ordered channels, the context, and its assigned IDs through `ActorIO`. The runner handles cleanup of graph channels. `receive()` yields a sequence number and a `TableChunk`, which may still be spilled, and returns `None` at end of input. A metadata-first actor handles metadata on the channel before it starts receiving table chunks.
-
-Declare `InputProgress.CHUNKWISE` for a unary actor with an output that handles one chunk and sends its result before reading the next chunk. It also handles the initial metadata and end of input without waiting on unrelated work. Declare `InputProgress.DRAIN_FIRST` for a unary actor that can receive any initial metadata and drain or close its input while its output remains unread. Both guarantees require progress independent of sibling branches. If an actor has no such guarantee, use the default `UNSPECIFIED`. Both map variants declare `CHUNKWISE`, so their evaluators must be able to finish each call independently of end of input and other branches.
+Given a caller-owned RapidsMPF `context`, compose a pipeline with the generic
+builder:
 
 ```python
-from cudf_streaming.experimental.actor_graph import ActorSpec
+from rapidsmpf.streaming.experimental.actor_graph import ActorGraphBuilder
+from cudf_streaming.experimental.actor_graph import (
+    parquet_scan,
+    parquet_directory_sink,
+)
+
+builder = ActorGraphBuilder()
+rows = builder.add(parquet_scan(["input.parquet"], columns=["key"]))
+builder.add(parquet_directory_sink("output", ["key"]), rows)
+builder.build().run(context)
+```
+
+Each factory declares its required inputs and outputs. Pass a tuple of references
+for an actor with several inputs. Reusing a reference adds fanout. The graph runs
+once, and the caller retains any collective ID reservations until it finishes.
+See the [shared builder guide](https://github.com/rjzamora/rapidsmpf/blob/feature/actor-graph-builder/docs/source/background/actor-graphs.md)
+for metadata modes and fanout guarantees.
+
+### Custom table actors
+
+Use RapidsMPF `ActorSpec` for actors that exchange raw messages. Use `table_actor_spec`
+for table chunk helpers. Given output references `left` and `right`, this actor
+consumes their chunks in order:
+
+```python
+from cudf_streaming.experimental.actor_graph import table_actor_spec
+
 
 async def append(io):
     sequence = 0
@@ -31,15 +61,33 @@ async def append(io):
                 return
             sequence += 1
 
-rows = builder.add(ActorSpec(append, inputs=2), (left, right))
+
+rows = builder.add(table_actor_spec(append, inputs=2), (left, right))
 ```
 
-In C++, wrap a coroutine that takes `actor_io` in an `actor_spec` and use `receive_chunk()` and `send_chunk()` from `experimental/table_actors.hpp`. Both APIs expose the underlying channels and context for algorithms that buffer, sample, or replay their inputs.
+`receive()` returns a sequence number and a `TableChunk`, or `None` at end of input.
+The chunk may be spilled. The actor can access the underlying channels and context
+for metadata, reloading, and memory reservations.
 
-`ActorGraph.run()` starts an asyncio loop for graphs that contain Python coroutine actors. Native actors can run alongside those actors. `map` creates a Python coroutine actor whose evaluator handles reload and reservations. `map_sync` creates a native actor that reserves memory, reloads the chunk, and calls a synchronous Python evaluator. A graph that contains only native actors can call Python this way without starting an asyncio loop. Both map actors require an explicit preservation policy or a metadata transform in metadata-first mode.
+`map` accepts an async Python evaluator. `map_sync` runs a native actor that
+reserves memory, reloads input, and calls a synchronous evaluator. Map evaluators
+must finish each chunk without waiting for end of input or sibling branches.
 
-See the [pointwise Polars example](../cudf_polars/examples/pointwise_streaming_graph.py) for a native Parquet scan, a native map actor that calls a Python projection, and a native directory sink. See the [C++ examples](../../cpp/libcudf_streaming/examples/README.md) for a standalone graph and native Quent tracing.
+### Table metadata and examples
 
-The [static Polars join example](../cudf_polars/examples/static_join_streaming_graph.py) compares shuffle and broadcast layouts for inner, left, and right equijoins. Run it with `rrun -n 2 python python/cudf_polars/examples/static_join_streaming_graph.py /path/to/fresh/shared/scratch --how left`. These actors use `MetadataMode.NO_MESSAGES`. Each collective stream needs at least one typed chunk globally, which can be empty. The current Parquet scan skips empty row groups. Join output columns follow logical left/right order and row order is unspecified.
+In `MESSAGE_BEFORE` mode, producers send one `ChannelMetadata` message before their
+chunks. Maps need an explicit preservation policy or metadata transform. In Python,
+shared outputs also need `fanout_factory=table_fanout`. The table module's
+`ActorGraphBuilder` convenience function supplies this hook automatically while
+native metadata-aware fanout is developed in RapidsMPF.
 
-Use a dedicated communicator because a collective failure can abort it. Treat any rank failure as a failed run. Output parts are published individually, so a failed run may leave partial results on disk.
+See the [pointwise Polars example](../cudf_polars/examples/pointwise_streaming_graph.py)
+for scan, projection, and sink composition, and the
+[static join example](../cudf_polars/examples/static_join_streaming_graph.py) for
+shuffle and broadcast layouts. Static joins currently use `NO_MESSAGES` and require
+at least one typed chunk globally per collective input stream. A dedicated
+communicator is needed because collective failure can abort it. Failed runs may
+leave completed output parts on disk.
+
+The [C++ examples](../../cpp/libcudf_streaming/examples/README.md) cover native
+composition and optional Quent tracing.

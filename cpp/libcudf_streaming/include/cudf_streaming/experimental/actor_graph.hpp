@@ -5,7 +5,7 @@
 #pragma once
 
 #include <rapidsmpf/communicator/communicator.hpp>
-#include <rapidsmpf/streaming/core/actor.hpp>
+#include <rapidsmpf/streaming/experimental/graph.hpp>
 
 #include <array>
 #include <atomic>
@@ -31,43 +31,17 @@ namespace cudf_streaming::experimental {
 
 namespace detail {
 struct actor_graph_access;
-struct graph_connections;
+using graph_connections = rapidsmpf::streaming::experimental::graph_connections;
 }  // namespace detail
 
-enum class metadata_mode { NO_MESSAGES, SINGLE_MESSAGE_FIRST };
-enum class metadata_support { BOTH, NO_MESSAGES, SINGLE_MESSAGE_FIRST };
-
-// Progress guarantees for unary actors, including initial metadata and EOF.
-// Neither guarantee allows waiting on work from a sibling branch.
-enum class input_progress {
-  UNSPECIFIED,
-  // Emits one output chunk per input chunk before requesting the next input.
-  // Keeps draining while its output can advance, or closes its input.
-  CHUNKWISE,
-  // Drains or closes its input even if its output remains unread.
-  DRAIN_FIRST
-};
-
-struct actor_requirements {
-  std::size_t collective_id_count = 0;
-  metadata_support metadata       = metadata_support::NO_MESSAGES;
-  input_progress progress         = input_progress::UNSPECIFIED;
-};
-
+namespace generic        = rapidsmpf::streaming::experimental;
+using metadata_mode      = generic::metadata_mode;
+using metadata_modes     = generic::metadata_modes;
+using input_progress     = generic::input_progress;
+using actor_requirements = generic::actor_requirements;
+using data_reference     = generic::data_reference;
 class actor_graph_builder;
 class graph_observer;
-
-class data_reference {
- public:
-  data_reference(data_reference const&)            = default;
-  data_reference& operator=(data_reference const&) = default;
-
- private:
-  friend class actor_graph_builder;
-  data_reference(std::shared_ptr<char const> owner, std::size_t port);
-  std::shared_ptr<char const> _owner;
-  std::size_t _port;
-};
 
 struct actor_io {
   std::shared_ptr<rapidsmpf::streaming::Context> context;
@@ -100,14 +74,31 @@ using transform_actor        = actor_spec<1, true>;
 using binary_transform_actor = actor_spec<2, true>;
 using sink_actor             = actor_spec<1, false>;
 
-struct collective_ids {
-  std::vector<rapidsmpf::OpID> ids;
-  std::shared_ptr<void> lease;
-};
+/**
+ * @brief Adapt a table actor for use with the RapidsMPF builder.
+ *
+ * The table builder remains available when table graph tracing is required.
+ * @param actor Table actor specification.
+ * @return A RapidsMPF specification with the same channels and requirements.
+ */
+template <std::size_t NumInputs, bool HasOutput>
+[[nodiscard]] generic::actor_spec as_actor_spec(actor_spec<NumInputs, HasOutput> actor)
+{
+  return {.factory =
+            [factory = std::move(actor.factory)](generic::actor_io io) {
+              return factory({std::move(io.context),
+                              std::move(io.inputs),
+                              io.output(),
+                              io.collective_ids,
+                              io.metadata});
+            },
+          .input_count  = NumInputs,
+          .output_count = HasOutput ? 1 : 0,
+          .requirements = std::move(actor.requirements)};
+}
 
-// The execution scope coordinates reservations and setup failure with other
-// ranks. Counts are in graph order, including automatically inserted fanout actors.
-using reserve_collective_ids = std::function<collective_ids(std::span<std::size_t const>)>;
+using collective_ids         = generic::collective_ids;
+using reserve_collective_ids = generic::reserve_collective_ids;
 
 class actor_graph {
  public:
@@ -119,19 +110,18 @@ class actor_graph {
   friend class actor_graph_builder;
   friend struct detail::actor_graph_access;
   [[nodiscard]] detail::graph_connections wire(rapidsmpf::streaming::Context const& context) const;
-  enum class fanout_kind { NONE, BOUNDED, UNBOUNDED };
+  using fanout_kind = generic::fanout_kind;
   struct node {
     actor_factory factory;
     std::vector<std::size_t> inputs;
     bool has_output;
-    actor_requirements requirements{};
     actor_origin origin{};
     fanout_kind fanout = fanout_kind::NONE;
   };
-  actor_graph(std::vector<node> nodes, collective_ids ids, metadata_mode metadata);
+  actor_graph(std::vector<node> nodes, generic::graph_plan plan);
 
   std::vector<node> _nodes;
-  collective_ids _ids;
+  generic::graph_plan _plan;
   metadata_mode _metadata;
   std::atomic<bool> _started{false};
 };
@@ -163,24 +153,13 @@ class actor_graph_builder {
                                   metadata_mode metadata         = metadata_mode::NO_MESSAGES);
 
  private:
-  friend struct detail::actor_graph_access;
-  [[nodiscard]] data_reference add_external(std::span<data_reference const* const> inputs,
-                                            bool has_output,
-                                            actor_requirements requirements);
   data_reference add_native(actor_factory factory,
                             std::span<data_reference const* const> inputs,
                             bool has_output,
                             actor_requirements requirements,
                             actor_origin origin);
-  data_reference register_actor(actor_factory factory,
-                                std::span<data_reference const* const> inputs,
-                                bool has_output,
-                                actor_requirements requirements,
-                                actor_origin origin = {});
-  std::size_t port(data_reference const& input) const;
-  std::shared_ptr<char const> _identity = std::make_shared<char>();
+  generic::actor_graph_builder _builder;
   std::vector<actor_graph::node> _nodes;
-  bool _reserving_collective_ids = false;
 };
 
 }  // namespace cudf_streaming::experimental

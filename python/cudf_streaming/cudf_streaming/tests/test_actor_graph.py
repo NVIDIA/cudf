@@ -11,12 +11,10 @@ from cudf_streaming.channel_metadata import ChannelMetadata
 from cudf_streaming.experimental import actor_graph
 from cudf_streaming.experimental.actor_graph import (
     ActorGraphBuilder,
-    ActorSpec,
     BroadcastSide,
     InputProgress,
     JoinKind,
     MetadataMode,
-    MetadataSupport,
     allgather,
     join_broadcasted,
     join_partitioned,
@@ -24,11 +22,13 @@ from cudf_streaming.experimental.actor_graph import (
     map_sync,
     parquet_directory_sink,
     parquet_scan,
+    table_actor_spec,
 )
 from cudf_streaming.table_chunk import TableChunk
 from cudf_streaming.testing import assert_eq
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.streaming.core.message import Message
+from rapidsmpf.streaming.experimental import actor_graph as generic_graph
 
 
 @pytest.mark.parametrize("preserve", [True, False])
@@ -39,7 +39,7 @@ def test_collective_ids_and_metadata(context, preserve):
     async def source(io):
         assert not io.inputs
         assert io.collective_ids == (17, 23)
-        assert io.metadata_mode == MetadataMode.SINGLE_MESSAGE_FIRST
+        assert io.metadata_mode == MetadataMode.MESSAGE_BEFORE
         await closed.wait()
         await io.output.send_metadata(
             io.context, Message(0, ChannelMetadata(local_count=0))
@@ -49,29 +49,29 @@ def test_collective_ids_and_metadata(context, preserve):
     async def evaluate(ctx, chunk, metadata):
         pytest.fail("map received a chunk from an empty source")
 
-    async def sink(ctx, ch_in, ch_out, ids, mode):
-        assert ch_out is None
-        assert ids in {(29,), (31,)}
-        metadata = await ch_in.recv_metadata(ctx)
+    async def sink(io):
+        assert io.output is None
+        assert io.collective_ids in {(29,), (31,)}
+        metadata = await io.inputs[0].recv_metadata(io.context)
         assert metadata is not None
-        received[ids[0]] = ChannelMetadata.from_message(metadata).duplicated
-        assert await ch_in.recv_metadata(ctx) is None
-        assert await ch_in.recv(ctx) is None
+        received[io.collective_ids[0]] = ChannelMetadata.from_message(
+            metadata
+        ).duplicated
+        assert await io.inputs[0].recv_metadata(io.context) is None
+        assert await io.inputs[0].recv(io.context) is None
 
-    async def closed_branch(ctx, ch_in, ch_out, ids, mode):
-        await ch_in.shutdown(ctx)
+    async def closed_branch(io):
+        await io.inputs[0].shutdown(io.context)
         closed.set()
-        assert await ch_in.recv(ctx) is None
+        assert await io.inputs[0].recv(io.context) is None
 
-    builder = ActorGraphBuilder(
-        metadata_mode=MetadataMode.SINGLE_MESSAGE_FIRST
-    )
+    builder = ActorGraphBuilder(metadata_mode=MetadataMode.MESSAGE_BEFORE)
     root = builder.add(
-        ActorSpec(
+        table_actor_spec(
             source,
             inputs=0,
             collective_id_count=2,
-            metadata=MetadataSupport.SINGLE_MESSAGE_FIRST,
+            metadata={MetadataMode.MESSAGE_BEFORE},
         )
     )
     actor = (
@@ -85,9 +85,35 @@ def test_collective_ids_and_metadata(context, preserve):
         )
     )
     mapped = builder.add(actor, root)
-    builder.add(sink, mapped, output=False, collective_id_count=1)
-    builder.add(sink, mapped, output=False, collective_id_count=1)
-    builder.add(closed_branch, mapped, output=False)
+    builder.add(
+        table_actor_spec(
+            sink,
+            inputs=1,
+            outputs=0,
+            collective_id_count=1,
+            metadata={MetadataMode.MESSAGE_BEFORE},
+        ),
+        mapped,
+    )
+    builder.add(
+        table_actor_spec(
+            sink,
+            inputs=1,
+            outputs=0,
+            collective_id_count=1,
+            metadata={MetadataMode.MESSAGE_BEFORE},
+        ),
+        mapped,
+    )
+    builder.add(
+        table_actor_spec(
+            closed_branch,
+            inputs=1,
+            outputs=0,
+            metadata={MetadataMode.MESSAGE_BEFORE},
+        ),
+        mapped,
+    )
     graph = builder.build(collective_ids=[17, 23, 29, 31, 37])
     graph.run(context)
     assert received == {29: not preserve, 31: not preserve}
@@ -98,26 +124,19 @@ def test_collective_ids_and_metadata(context, preserve):
 def test_builder_initialization_and_output_binding(context):
     completed = []
 
-    async def source(ctx, ch_in, ch_out, ids, mode):
+    async def source(io):
         completed.append("source")
 
-    async def sink(ctx, ch_in, ch_out, ids, mode):
-        assert await ch_in.recv(ctx) is None
+    async def sink(io):
+        assert await io.inputs[0].recv(io.context) is None
         completed.append("sink")
 
-    class SinkOutput:
-        def __init__(self):
-            self.checked = False
-
-        def __bool__(self):
-            assert not self.checked
-            self.checked = True
-            return False
-
     builder = ActorGraphBuilder()
-    rows = builder.add(source)
+    rows = builder.add(table_actor_spec(source, inputs=0))
     builder.__init__()
-    assert builder.add(sink, rows, output=SinkOutput()) is None
+    assert (
+        builder.add(table_actor_spec(sink, inputs=1, outputs=0), rows) is None
+    )
     builder.build().run(context)
     assert set(completed) == {"source", "sink"}
 
@@ -137,16 +156,14 @@ def test_builder_validates_builtin_maps(synchronous, tmp_path):
             )
         return map(evaluate, **kwargs)
 
-    builder = ActorGraphBuilder(
-        metadata_mode=MetadataMode.SINGLE_MESSAGE_FIRST
-    )
+    builder = ActorGraphBuilder(metadata_mode=MetadataMode.MESSAGE_BEFORE)
     rows = builder.add(parquet_scan([]))
     valid_map = actor(preserve_metadata=True)
     with pytest.raises(ValueError, match="Input does not match"):
         builder.add(valid_map)
-    with pytest.raises(ValueError, match="Output does not match"):
+    with pytest.raises(TypeError, match="unexpected keyword"):
         builder.add(valid_map, rows, output=False)
-    with pytest.raises(ValueError, match="declares its own collective ID"):
+    with pytest.raises(TypeError, match="unexpected keyword"):
         builder.add(valid_map, rows, collective_id_count=1)
     with pytest.raises(ValueError, match="needs a metadata policy"):
         builder.add(actor(), rows)
@@ -159,19 +176,19 @@ def test_builder_validates_builtin_maps(synchronous, tmp_path):
 def test_mixed_actor_failure_keeps_context_usable(
     context, tmp_path, fails_in_native
 ):
-    async def failing_source(ctx, ch_in, ch_out, ids, mode):
+    async def failing_source(io):
         raise RuntimeError("injected Python actor failure")
 
-    async def sink(ctx, ch_in, ch_out, ids, mode):
-        assert await ch_in.recv(ctx) is None
+    async def sink(io):
+        assert await io.inputs[0].recv(io.context) is None
 
     builder = ActorGraphBuilder()
     if fails_in_native:
         root = builder.add(parquet_scan([tmp_path / "missing.parquet"]))
-        builder.add(sink, root, output=False)
+        builder.add(table_actor_spec(sink, inputs=1, outputs=0), root)
         error = "Unable to open file"
     else:
-        root = builder.add(failing_source)
+        root = builder.add(table_actor_spec(failing_source, inputs=0))
         builder.add(parquet_directory_sink(tmp_path / "output", ["key"]), root)
         error = "injected Python actor failure"
 
@@ -180,7 +197,10 @@ def test_mixed_actor_failure_keeps_context_usable(
     assert caught.group_contains(RuntimeError, match=error)
 
     builder = ActorGraphBuilder()
-    builder.add(sink, builder.add(parquet_scan([])), output=False)
+    builder.add(
+        table_actor_spec(sink, inputs=1, outputs=0),
+        builder.add(parquet_scan([])),
+    )
     builder.build().run(context)
 
 
@@ -190,16 +210,19 @@ def test_failed_factory_closes_unstarted_actors(context):
     async def source():
         pass
 
-    def bind_source(ctx, ch_in, ch_out, ids, mode):
+    def bind_source(io):
         actor = source()
         unstarted.append(actor)
         return actor
 
-    def bind_sink(ctx, ch_in, ch_out, ids, mode):
+    def bind_sink(io):
         raise RuntimeError("cannot bind sink")
 
     builder = ActorGraphBuilder()
-    builder.add(bind_sink, builder.add(bind_source), output=False)
+    builder.add(
+        table_actor_spec(bind_sink, inputs=1, outputs=0),
+        builder.add(table_actor_spec(bind_source, inputs=0)),
+    )
     with pytest.raises(RuntimeError, match="cannot bind sink"):
         builder.build().instantiate(context)
     assert unstarted[0].cr_frame is None
@@ -267,7 +290,7 @@ def test_join_with_shared_input(
 
 @pytest.mark.parametrize("empty", [False, True], ids=["two-chunks", "empty"])
 @pytest.mark.parametrize(
-    "mode", [MetadataMode.NO_MESSAGES, MetadataMode.SINGLE_MESSAGE_FIRST]
+    "mode", [MetadataMode.NO_MESSAGES, MetadataMode.MESSAGE_BEFORE]
 )
 def test_custom_actor_drains_shared_inputs_sequentially(
     context, parquet_source, empty, mode
@@ -279,7 +302,7 @@ def test_custom_actor_drains_shared_inputs_sequentially(
         assert io.metadata_mode == mode
         async with asyncio.timeout(10):
             for port in range(2):
-                if mode == MetadataMode.SINGLE_MESSAGE_FIRST:
+                if mode == MetadataMode.MESSAGE_BEFORE:
                     channel = io.inputs[port]
                     message = await channel.recv_metadata(io.context)
                     assert message is not None
@@ -297,8 +320,11 @@ def test_custom_actor_drains_shared_inputs_sequentially(
     builder = ActorGraphBuilder(metadata_mode=mode)
     rows = builder.add(parquet_scan([] if empty else [parquet_source]))
     builder.add(
-        ActorSpec(
-            execute, inputs=2, output=False, metadata=MetadataSupport.BOTH
+        table_actor_spec(
+            execute,
+            inputs=2,
+            outputs=0,
+            metadata={MetadataMode.NO_MESSAGES, MetadataMode.MESSAGE_BEFORE},
         ),
         (rows, rows),
     )
@@ -329,12 +355,12 @@ def test_fanout_allows_unary_consumer_to_buffer_until_eof(
     builder = ActorGraphBuilder()
     rows = builder.add(parquet_scan([parquet_source]))
     builder.add(
-        ActorSpec(
-            buffer, inputs=1, output=False, progress=InputProgress.DRAIN_FIRST
+        table_actor_spec(
+            buffer, inputs=1, outputs=0, progress=InputProgress.DRAIN_FIRST
         ),
         rows,
     )
-    builder.add(ActorSpec(consume, inputs=1, output=False), rows)
+    builder.add(table_actor_spec(consume, inputs=1, outputs=0), rows)
     builder.build().run(context)
     assert counts == [2, 2]
 
@@ -368,24 +394,22 @@ def test_drain_first_branches_feed_sequential_consumer(
                     sequence, chunk = item
                     received.append((port, sequence, chunk.shape[0]))
 
-    builder = ActorGraphBuilder(
-        metadata_mode=MetadataMode.SINGLE_MESSAGE_FIRST
-    )
+    builder = ActorGraphBuilder(metadata_mode=MetadataMode.MESSAGE_BEFORE)
     rows = builder.add(parquet_scan([parquet_source]))
     mapped = builder.add(map(forward, preserve_metadata=True), rows)
-    drain = ActorSpec(
+    drain = table_actor_spec(
         drain_then_send,
         inputs=1,
-        metadata=MetadataSupport.SINGLE_MESSAGE_FIRST,
+        metadata={MetadataMode.MESSAGE_BEFORE},
         progress=InputProgress.DRAIN_FIRST,
     )
     branches = (builder.add(drain, mapped), builder.add(drain, rows))
     builder.add(
-        ActorSpec(
+        table_actor_spec(
             consume,
             inputs=2,
-            output=False,
-            metadata=MetadataSupport.SINGLE_MESSAGE_FIRST,
+            outputs=0,
+            metadata={MetadataMode.MESSAGE_BEFORE},
         ),
         branches,
     )
@@ -410,7 +434,9 @@ def test_invalid_input_progress(progress, inputs, error, tmp_path):
 
     builder = ActorGraphBuilder()
     rows = builder.add(parquet_scan([]))
-    actor = ActorSpec(consume, inputs=inputs, output=False, progress=progress)
+    actor = table_actor_spec(
+        consume, inputs=inputs, outputs=0, progress=progress
+    )
     with pytest.raises(ValueError, match=error):
         builder.add(actor, (rows,) * inputs)
     builder.add(parquet_directory_sink(tmp_path, ["key"]), rows)
@@ -421,21 +447,21 @@ def test_left_join_with_typed_empty_build(context, comm, stream):
     dtype = plc.DataType(plc.TypeId.INT32)
 
     def make_source(values):
-        async def source(ctx, ch_in, ch_out, ids, mode):
+        async def source(io):
             table = plc.Table(
                 [plc.Column.from_iterable_of_py(values, dtype, stream)]
             )
             chunk = TableChunk.from_pylibcudf_table(
-                table, stream, exclusive_view=True, br=ctx.br()
+                table, stream, exclusive_view=True, br=io.context.br()
             )
-            await ch_out.send(ctx, Message(0, chunk))
+            await io.output.send(io.context, Message(0, chunk))
 
-        return source
+        return table_actor_spec(source, inputs=0)
 
-    async def sink(ctx, ch_in, ch_out, ids, mode):
-        message = await ch_in.recv(ctx)
+    async def sink(io):
+        message = await io.inputs[0].recv(io.context)
         assert message is not None
-        chunk = TableChunk.from_message(message, br=ctx.br())
+        chunk = TableChunk.from_message(message, br=io.context.br())
         chunk.stream.synchronize()
         actual = chunk.table_view()
         assert (actual.num_rows(), actual.num_columns()) == (1, 2)
@@ -446,7 +472,7 @@ def test_left_join_with_typed_empty_build(context, comm, stream):
         )
         assert right.type() == dtype
         assert right.null_count() == 1
-        assert await ch_in.recv(ctx) is None
+        assert await io.inputs[0].recv(io.context) is None
 
     builder = ActorGraphBuilder()
     probe = builder.add(make_source([7]))
@@ -457,7 +483,7 @@ def test_left_join_with_typed_empty_build(context, comm, stream):
         ),
         (probe, empty),
     )
-    builder.add(sink, joined, output=False)
+    builder.add(table_actor_spec(sink, inputs=1, outputs=0), joined)
     builder.build(collective_ids=[0]).run(context)
 
 
@@ -493,24 +519,22 @@ def test_native_parquet_round_trip(
         chunk = await chunk.make_available_or_wait(ctx, net_memory_delta=0)
         return evaluate(ctx, chunk, metadata)
 
-    async def forward(ctx, ch_in, ch_out, ids, mode):
+    async def forward(io):
         nonlocal worker_thread
         worker_thread = get_ident()
-        metadata = await ch_in.recv_metadata(ctx)
+        metadata = await io.inputs[0].recv_metadata(io.context)
         assert ChannelMetadata.from_message(metadata).duplicated
-        await ch_out.send_metadata(
-            ctx, Message(0, ChannelMetadata(local_count=2))
+        await io.output.send_metadata(
+            io.context, Message(0, ChannelMetadata(local_count=2))
         )
-        await ch_out.drain_metadata(ctx)
-        while (message := await ch_in.recv(ctx)) is not None:
-            await ch_out.send(ctx, message)
+        await io.output.drain_metadata(io.context)
+        while (message := await io.inputs[0].recv(io.context)) is not None:
+            await io.output.send(io.context, message)
 
     def forbid_async_runner(*args, **kwargs):
         pytest.fail("A native graph started the Python actor runner")
 
-    builder = ActorGraphBuilder(
-        metadata_mode=MetadataMode.SINGLE_MESSAGE_FIRST
-    )
+    builder = ActorGraphBuilder(metadata_mode=MetadataMode.MESSAGE_BEFORE)
     rows = builder.add(parquet_scan([parquet_source]))
     if mode == "async":
         mapped = builder.add(map(evaluate_async, preserve_metadata=True), rows)
@@ -529,10 +553,15 @@ def test_native_parquet_round_trip(
             rows,
         )
         if mode == "mixed":
-            mapped = builder.add(forward, mapped)
+            mapped = builder.add(
+                table_actor_spec(
+                    forward, inputs=1, metadata={MetadataMode.MESSAGE_BEFORE}
+                ),
+                mapped,
+            )
         else:
             monkeypatch.setattr(
-                actor_graph, "run_actor_network", forbid_async_runner
+                generic_graph, "run_actor_network", forbid_async_runner
             )
     builder.add(parquet_directory_sink(destination, ["key"]), mapped)
     builder.build().run(context)
@@ -561,33 +590,35 @@ def test_sync_map_reloads_host_chunk(context, stream):
         [plc.Column.from_iterable_of_py([2, 4, 8], stream=stream)]
     )
 
-    async def source(ctx, ch_in, ch_out, ids, mode):
+    async def source(io):
         chunk = TableChunk.from_pylibcudf_table(
-            expected, stream, exclusive_view=False, br=ctx.br()
+            expected, stream, exclusive_view=False, br=io.context.br()
         )
         msg = Message(7, chunk)
-        reservation, _ = ctx.br().reserve(
+        reservation, _ = io.context.br().reserve(
             MemoryType.HOST, msg.copy_cost(), allow_overbooking=True
         )
-        host = TableChunk.from_message(msg.copy(reservation), br=ctx.br())
+        host = TableChunk.from_message(
+            msg.copy(reservation), br=io.context.br()
+        )
         assert not TableChunk.is_available(host)
-        await ch_out.send(ctx, Message(7, host))
+        await io.output.send(io.context, Message(7, host))
 
-    async def sink(ctx, ch_in, ch_out, ids, mode):
-        msg = await ch_in.recv(ctx)
+    async def sink(io):
+        msg = await io.inputs[0].recv(io.context)
         assert msg.sequence_number == 7
-        result = TableChunk.from_message(msg, br=ctx.br())
+        result = TableChunk.from_message(msg, br=io.context.br())
         assert TableChunk.is_available(result)
         assert_eq(result.table_view(), expected)
-        assert await ch_in.recv(ctx) is None
+        assert await io.inputs[0].recv(io.context) is None
 
     builder = ActorGraphBuilder()
-    rows = builder.add(source)
+    rows = builder.add(table_actor_spec(source, inputs=0))
     rows = builder.add(
         map_sync(lambda ctx, chunk, md: chunk, estimate_bytes=lambda _: 0),
         rows,
     )
-    builder.add(sink, rows, output=False)
+    builder.add(table_actor_spec(sink, inputs=1, outputs=0), rows)
     builder.build().run(context)
 
 
@@ -624,3 +655,53 @@ def test_native_callback_failure_keeps_context_usable(
     output = tmp_path / "forwarded"
     build(lambda ctx, chunk, metadata: chunk, output).run(context)
     assert len(list(output.glob("*.parquet"))) == 2
+
+
+@pytest.mark.parametrize("use_builder", [True, False])
+def test_table_factories_with_generic_runtime(
+    context, parquet_source, tmp_path, use_builder
+):
+    from rapidsmpf.streaming.core.actor import run_actor_network
+    from rapidsmpf.streaming.core.fanout import FanoutPolicy
+    from rapidsmpf.streaming.experimental.actor_graph import (
+        ActorGraphBuilder as GenericBuilder,
+        ActorIO as GenericIO,
+        ActorSpec as GenericSpec,
+        MetadataMode as GenericMetadataMode,
+    )
+
+    assert MetadataMode is GenericMetadataMode
+    scan = parquet_scan([parquet_source])
+    assert isinstance(scan, GenericSpec)
+    sinks = [
+        parquet_directory_sink(tmp_path / str(i), ["key"]) for i in range(2)
+    ]
+    mode = GenericMetadataMode.MESSAGE_BEFORE
+    if use_builder:
+        builder = GenericBuilder(
+            metadata_mode=mode, fanout_factory=actor_graph.table_fanout
+        )
+        rows = builder.add(scan)
+        for sink in sinks:
+            builder.add(sink, rows)
+        builder.build().run(context)
+    else:
+        input = context.create_channel()
+        outputs = [context.create_channel() for _ in sinks]
+        actors = [
+            scan.bind(GenericIO(context, (), (input,), metadata_mode=mode))
+        ]
+        actors.append(
+            actor_graph.table_fanout(
+                GenericIO(context, (input,), outputs, metadata_mode=mode),
+                FanoutPolicy.UNBOUNDED,
+                0,
+            )
+        )
+        actors.extend(
+            sink.bind(GenericIO(context, (channel,), (), metadata_mode=mode))
+            for sink, channel in zip(sinks, outputs, strict=True)
+        )
+        run_actor_network(context, actors=actors)
+    for branch in range(2):
+        assert len(list((tmp_path / str(branch)).glob("*.parquet"))) == 2

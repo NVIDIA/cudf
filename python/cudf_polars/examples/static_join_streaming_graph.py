@@ -13,7 +13,6 @@ import polars as pl
 
 import rmm
 from cudf_streaming.experimental.actor_graph import (
-    ActorGraphBuilder,
     BroadcastSide,
     JoinKind,
     allgather,
@@ -29,6 +28,7 @@ from rapidsmpf.communicator.ucxx import barrier
 from rapidsmpf.config import Options, get_environment_variables
 from rapidsmpf.progress_thread import ProgressThread
 from rapidsmpf.streaming.core.context import Context
+from rapidsmpf.streaming.experimental.actor_graph import ActorGraphBuilder
 
 from cudf_polars.dsl import ir
 from cudf_polars.dsl.expressions.base import Col

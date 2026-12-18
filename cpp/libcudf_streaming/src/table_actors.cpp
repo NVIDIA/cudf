@@ -89,7 +89,7 @@ Actor scan_rows(actor_io io,
   auto options      = cudf::io::parquet_reader_options::builder().build();
   if (!columns.empty()) { options.set_column_names(columns); }
   std::vector<decltype(read_footers(std::declval<std::string const&>()))> cached_footers;
-  if (io.metadata == metadata_mode::SINGLE_MESSAGE_FIRST) {
+  if (io.metadata == metadata_mode::MESSAGE_BEFORE) {
     cached_footers.reserve(paths.size());
     std::uint64_t count{};
     for (auto const& path : paths) {
@@ -103,7 +103,7 @@ Actor scan_rows(actor_io io,
   for (std::size_t file = 0; file < paths.size(); ++file) {
     if (io.output->is_shutdown()) { co_return; }
     auto const source  = cudf::io::source_info{paths[file]};
-    auto const footers = io.metadata == metadata_mode::SINGLE_MESSAGE_FIRST
+    auto const footers = io.metadata == metadata_mode::MESSAGE_BEFORE
                            ? std::move(cached_footers[file])
                            : read_footers(paths[file]);
     auto const& groups = footers.front().row_groups;
@@ -165,7 +165,7 @@ Actor map_chunks(actor_io io,
                  metadata_transform const& transform_metadata)
 {
   co_await io.context->executor()->schedule();
-  if (io.metadata == metadata_mode::SINGLE_MESSAGE_FIRST) {
+  if (io.metadata == metadata_mode::MESSAGE_BEFORE) {
     CUDF_EXPECTS(transform_metadata, "Metadata-first map needs a metadata transform");
     auto metadata = co_await receive_metadata(io);
     if (!(co_await send_metadata(io, transform_metadata(std::move(metadata))))) { co_return; }
@@ -226,7 +226,7 @@ Actor write_chunks(actor_io io,
                    std::vector<std::string> const& column_names)
 {
   co_await io.context->executor()->schedule();
-  if (io.metadata == metadata_mode::SINGLE_MESSAGE_FIRST) { co_await receive_metadata(io); }
+  if (io.metadata == metadata_mode::MESSAGE_BEFORE) { co_await receive_metadata(io); }
   std::filesystem::create_directories(directory);
   staging_directory staging{directory / ".cudf-streaming-stage"};
   while (true) {
@@ -259,7 +259,7 @@ Actor write_chunks(actor_io io,
 
 Actor discard_chunks(actor_io io)
 {
-  if (io.metadata == metadata_mode::SINGLE_MESSAGE_FIRST) { co_await receive_metadata(io); }
+  if (io.metadata == metadata_mode::MESSAGE_BEFORE) { co_await receive_metadata(io); }
   while (!(co_await io.input()->receive()).empty()) {}
 }
 }  // namespace
@@ -285,7 +285,7 @@ source_actor parquet_scan(std::vector<std::string> paths, std::vector<std::strin
   return {[paths = std::move(paths), columns = std::move(columns)](actor_io io) {
             return scan_rows(std::move(io), paths, columns);
           },
-          {.metadata = metadata_support::BOTH}};
+          {.metadata = {metadata_mode::NO_MESSAGES, metadata_mode::MESSAGE_BEFORE}}};
 }
 
 transform_actor detail::make_chunk_map(chunk_udf udf,
@@ -294,7 +294,9 @@ transform_actor detail::make_chunk_map(chunk_udf udf,
 {
   CUDF_EXPECTS(udf, "Map needs a callable");
   CUDF_EXPECTS(estimate, "Map needs a memory estimate");
-  auto const support = transform_metadata ? metadata_support::BOTH : metadata_support::NO_MESSAGES;
+  auto const support = transform_metadata
+                         ? metadata_modes{metadata_mode::NO_MESSAGES, metadata_mode::MESSAGE_BEFORE}
+                         : metadata_modes{metadata_mode::NO_MESSAGES};
   return {[udf                = std::move(udf),
            estimate           = std::move(estimate),
            transform_metadata = std::move(transform_metadata)](actor_io io) {
@@ -325,12 +327,14 @@ sink_actor parquet_directory_sink(std::filesystem::path directory,
   return {[directory = std::move(directory), names = std::move(column_names)](actor_io io) {
             return write_chunks(std::move(io), directory, names);
           },
-          {.metadata = metadata_support::BOTH, .progress = input_progress::DRAIN_FIRST}};
+          {.metadata = {metadata_mode::NO_MESSAGES, metadata_mode::MESSAGE_BEFORE},
+           .progress = input_progress::DRAIN_FIRST}};
 }
 
 sink_actor discard_sink()
 {
   return {discard_chunks,
-          {.metadata = metadata_support::BOTH, .progress = input_progress::DRAIN_FIRST}};
+          {.metadata = {metadata_mode::NO_MESSAGES, metadata_mode::MESSAGE_BEFORE},
+           .progress = input_progress::DRAIN_FIRST}};
 }
 }  // namespace cudf_streaming::experimental

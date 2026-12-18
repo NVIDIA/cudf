@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -274,7 +274,7 @@ binary_transform_actor join_partitioned(std::vector<cudf::size_type> left_keys,
                  kind == join_kind::RIGHT ? broadcast_side::LEFT : broadcast_side::RIGHT);
   return {
     [options = std::move(options)](actor_io io) { return join_pairs(std::move(io), options); },
-    {.metadata = metadata_support::NO_MESSAGES},
+    {.metadata = {metadata_mode::NO_MESSAGES}},
     {"Partitioned join", {}}};
 }
 
@@ -286,7 +286,7 @@ binary_transform_actor join_broadcasted(std::vector<cudf::size_type> left_keys,
   auto options = make_options(std::move(left_keys), std::move(right_keys), kind, side);
   return {
     [options = std::move(options)](actor_io io) { return join_broadcast(std::move(io), options); },
-    {.metadata = metadata_support::NO_MESSAGES},
+    {.metadata = {metadata_mode::NO_MESSAGES}},
     {"Broadcast join", {}}};
 }
 

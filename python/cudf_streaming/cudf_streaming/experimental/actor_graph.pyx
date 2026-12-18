@@ -10,6 +10,7 @@ from libc.stdint cimport int32_t
 from libcpp cimport bool as cpp_bool
 from libcpp.memory cimport make_unique, shared_ptr, unique_ptr
 from libcpp.string cimport string
+from libcpp.set cimport set as cpp_set
 from libcpp.utility cimport move
 from libcpp.vector cimport vector
 
@@ -26,76 +27,32 @@ from rapidsmpf.streaming.core.actor cimport CppActor, cpp_Actor
 from rapidsmpf.streaming.core.channel cimport Channel, cpp_Channel
 from rapidsmpf.streaming.core.context cimport Context, cpp_Context
 
-from collections.abc import Coroutine
 from os import fsencode
+from collections.abc import Coroutine
 
 from cudf_streaming.channel_metadata cimport ChannelMetadata, cpp_ChannelMetadata
 from cudf_streaming.table_chunk cimport TableChunk, cpp_TableChunk
-from rapidsmpf.streaming.core.actor import define_actor, run_actor_network
-from rapidsmpf.streaming.core.cancellation import shutdown_channels
 from rapidsmpf.streaming.core.message import Message
-
-cdef extern from "<rapidsmpf/streaming/core/actor.hpp>" nogil:
-    void run_native "rapidsmpf::streaming::run_actor_network"(vector[cpp_Actor]) except +ex_handler
+from rapidsmpf.streaming.experimental.actor_graph cimport (
+    MetadataMode as CMetadataMode,
+    InputProgress as CInputProgress,
+)
+from rapidsmpf.streaming.experimental.actor_graph import (
+    ActorGraphBuilder as _GraphBuilder, ActorSpec as _ActorSpec,
+    MetadataMode, InputProgress,
+)
+from rapidsmpf.streaming.core.fanout import FanoutPolicy
 
 cdef extern from "<cudf_streaming/detail/actor_graph_bindings.hpp>" nogil:
-    cpdef enum class MetadataMode "cudf_streaming::experimental::metadata_mode":
-        NO_MESSAGES
-        SINGLE_MESSAGE_FIRST
-
-    cpdef enum class MetadataSupport "cudf_streaming::experimental::metadata_support":
-        BOTH
-        NO_MESSAGES
-        SINGLE_MESSAGE_FIRST
-
-    cpdef enum class InputProgress "cudf_streaming::experimental::input_progress":
-        UNSPECIFIED
-        CHUNKWISE
-        DRAIN_FIRST
-
     cdef cppclass cpp_actor_requirements "cudf_streaming::experimental::actor_requirements":
         size_t collective_id_count
-        MetadataSupport metadata
-        InputProgress progress
-
-    cdef cppclass cpp_data_reference "cudf_streaming::experimental::data_reference":
-        pass
-
-    cdef cppclass cpp_actor_ports "cudf_streaming::experimental::detail::actor_ports":
-        vector[shared_ptr[cpp_Channel]] inputs
-        shared_ptr[cpp_Channel] output
-        vector[int32_t] collective_ids
-
-    cdef cppclass cpp_fanout_ports "cudf_streaming::experimental::detail::fanout_ports":
-        pass
-
-    cdef cppclass cpp_graph_connections "cudf_streaming::experimental::detail::graph_connections":
-        vector[cpp_actor_ports] actors
-        vector[cpp_fanout_ports] fanouts
-
-    cdef cppclass cpp_actor_graph "cudf_streaming::experimental::actor_graph":
-        pass
-
-    cdef cppclass cpp_actor_graph_builder "cudf_streaming::experimental::actor_graph_builder":
-        pass
+        cpp_set[CMetadataMode] metadata
+        CInputProgress progress
 
     cdef cppclass cpp_actor_factory "cudf_streaming::experimental::actor_factory":
         pass
 
     void require_default_device "cudf_streaming::experimental::detail::require_default_device"() except +ex_handler
-    cpp_bool supports_metadata "cudf_streaming::experimental::detail::supports_metadata"(
-        MetadataSupport, MetadataMode,
-    ) noexcept
-
-cdef extern from "<cudf_streaming/experimental/join_actors.hpp>" nogil:
-    cpdef enum class JoinKind "cudf_streaming::experimental::join_kind":
-        INNER
-        LEFT
-        RIGHT
-
-    cpdef enum class BroadcastSide "cudf_streaming::experimental::broadcast_side":
-        LEFT
-        RIGHT
 
 cdef extern from * nogil:
     """
@@ -107,41 +64,13 @@ cdef extern from * nogil:
     namespace {
     namespace graph = cudf_streaming::experimental;
 
-    auto wire_graph(graph::actor_graph const& built, rapidsmpf::streaming::Context const& context)
-    {
-        return graph::detail::actor_graph_access::wire(built, context);
-    }
-
-    auto register_external(
-        graph::actor_graph_builder& builder, std::vector<graph::data_reference const*> const& inputs,
-        bool output, graph::actor_requirements requirements)
-    {
-        return std::make_unique<graph::data_reference>(
-            graph::detail::actor_graph_access::add_external(
-                builder, inputs, output, requirements));
-    }
-
-    auto freeze_graph(graph::actor_graph_builder& builder, std::vector<rapidsmpf::OpID> ids,
-                      graph::metadata_mode metadata_mode)
-    {
-        return std::unique_ptr<graph::actor_graph>{new graph::actor_graph(
-            builder.build([ids = std::move(ids)](auto counts) mutable {
-                std::size_t needed{};
-                for (auto count : counts) { needed += count; }
-                CUDF_EXPECTS(needed <= ids.size(), "Not enough collective IDs");
-                ids.resize(needed);
-                return graph::collective_ids{std::move(ids), {}};
-            }, metadata_mode))};
-    }
-
     rapidsmpf::streaming::Actor bind_factory(
         graph::actor_factory factory, std::shared_ptr<rapidsmpf::streaming::Context> context,
         std::vector<std::shared_ptr<rapidsmpf::streaming::Channel>> inputs,
         std::shared_ptr<rapidsmpf::streaming::Channel> output,
         std::vector<rapidsmpf::OpID> ids, graph::metadata_mode metadata_mode)
     {
-        co_await graph::detail::bind_native_actor(
-            std::move(factory),
+        co_await factory(
             {std::move(context), std::move(inputs), std::move(output), ids, metadata_mode});
     }
 
@@ -166,10 +95,13 @@ cdef extern from * nogil:
 
     rapidsmpf::streaming::Actor bind_fanout(
         std::shared_ptr<rapidsmpf::streaming::Context> context,
-        graph::detail::fanout_ports const& ports, graph::metadata_mode metadata_mode)
+        std::shared_ptr<rapidsmpf::streaming::Channel> input,
+        std::vector<std::shared_ptr<rapidsmpf::streaming::Channel>> outputs,
+        bool bounded, graph::metadata_mode metadata_mode)
     {
-        return graph::detail::bind_native_actor(graph::detail::make_fanout(ports.outputs, ports.bounded),
-            {std::move(context), {ports.input}, nullptr, {}, metadata_mode});
+        return bind_factory(
+            graph::detail::make_fanout(std::move(outputs), bounded),
+            std::move(context), {std::move(input)}, nullptr, {}, metadata_mode);
     }
 
     auto sink_factory(std::string directory, std::vector<std::string> names)
@@ -219,18 +151,14 @@ cdef extern from * nogil:
     }
     }  // namespace
     """
-    unique_ptr[cpp_data_reference] register_external(
-        cpp_actor_graph_builder&, const vector[const cpp_data_reference*]&, cpp_bool, cpp_actor_requirements
-    ) except +ex_handler
-    cpp_graph_connections wire_graph(const cpp_actor_graph&, const cpp_Context&) except +ex_handler
-    unique_ptr[cpp_actor_graph] freeze_graph(
-        cpp_actor_graph_builder&, vector[int32_t], MetadataMode
-    ) except +ex_handler
     cpp_Actor bind_factory(
         cpp_actor_factory, shared_ptr[cpp_Context], vector[shared_ptr[cpp_Channel]],
-        shared_ptr[cpp_Channel], vector[int32_t], MetadataMode
+        shared_ptr[cpp_Channel], vector[int32_t], CMetadataMode
     ) except +ex_handler
-    cpp_Actor bind_fanout(shared_ptr[cpp_Context], const cpp_fanout_ports&, MetadataMode) except +ex_handler
+    cpp_Actor bind_fanout(
+        shared_ptr[cpp_Context], shared_ptr[cpp_Channel], vector[shared_ptr[cpp_Channel]],
+        cpp_bool, CMetadataMode,
+    ) except +ex_handler
     cdef cppclass native_actor_spec:
         cpp_actor_factory factory
         cpp_actor_requirements requirements
@@ -253,30 +181,27 @@ cdef extern from * nogil:
     ) except +ex_handler
 
 
-cdef class DataReference:
-    """A handle to an output port on one builder."""
-
-    cdef unique_ptr[cpp_data_reference] _handle
-
-    def __init__(self):
-        raise TypeError("Use ActorGraphBuilder.add() to create a data reference")
-
-
 cdef class ActorIO:
     """Channels and execution resources supplied to an actor's coroutine."""
 
     cdef readonly Context context
-    cdef readonly tuple inputs, collective_ids
-    cdef readonly Channel output
-    cdef readonly MetadataMode metadata_mode
+    cdef readonly tuple inputs, outputs, collective_ids
+    cdef readonly CMetadataMode metadata_mode
 
-    def __init__(self, Context context not None, tuple inputs, Channel output,
-                 tuple collective_ids, MetadataMode metadata_mode):
+    def __init__(self, Context context not None, tuple inputs, tuple outputs,
+                 tuple collective_ids, CMetadataMode metadata_mode):
         self.context = context
         self.inputs = inputs
-        self.output = output
+        self.outputs = outputs
         self.collective_ids = collective_ids
         self.metadata_mode = metadata_mode
+
+    @property
+    def output(self):
+        """Return the sole output, or None for a sink."""
+        if len(self.outputs) > 1:
+            raise ValueError("Actor has multiple output channels. Use outputs")
+        return self.outputs[0] if self.outputs else None
 
     async def receive(self, size_t port=0):
         """Receive a sequence number and an owned chunk, or None at EOF."""
@@ -287,60 +212,69 @@ cdef class ActorIO:
         return sequence, TableChunk.from_message(message, br=self.context.br())
 
     async def send(self, TableChunk chunk not None, *, sequence):
-        """Transfer a chunk to the output; return False if the consumer closed it."""
+        """Transfer a chunk to the output. Return False if the consumer closed it."""
         if self.output is None:
             raise ValueError("Actor has no output channel")
         return await self.output.send(self.context, Message(sequence, chunk))
 
 
-cdef CppActor _bind_native(ActorIO io, cpp_actor_factory factory):
+cdef CppActor _bind_native(io, cpp_actor_factory factory):
+    cdef Context context = io.context
     cdef vector[shared_ptr[cpp_Channel]] inputs
     cdef shared_ptr[cpp_Channel] output_handle
     cdef Channel channel
+    cdef Channel output = io.output
     cdef vector[int32_t] ids = io.collective_ids
     require_default_device()
     for channel in io.inputs:
         inputs.push_back(channel._handle)
-    if io.output is not None:
-        output_handle = io.output._handle
+    if output is not None:
+        output_handle = output._handle
     return CppActor.from_handle(make_unique[cpp_Actor](bind_factory(
-        move(factory), io.context._handle, move(inputs), output_handle, move(ids), io.metadata_mode,
+        move(factory), context._handle, move(inputs), output_handle, move(ids), io.metadata_mode,
     )), owner=None)
 
 
-cdef class ActorSpec:
-    """Declare actor ports and requirements, then run ``execute(io)`` once per graph."""
-
+cdef class _NativeFactory:
     cdef native_actor_spec _spec
-    cdef object _execute
-    cdef bint _initialized
 
-    def __init__(self, execute, *, size_t inputs, output=True, size_t collective_id_count=0,
-                 MetadataSupport metadata=MetadataSupport.NO_MESSAGES,
-                 InputProgress progress=InputProgress.UNSPECIFIED):
-        if self._initialized:
-            raise TypeError("ActorSpec has already been initialized")
-        if not callable(execute):
-            raise TypeError("Actor execute must be callable")
-        self._spec.input_count = inputs
-        self._spec.produces_output = bool(output)
-        self._spec.requirements.collective_id_count = collective_id_count
-        self._spec.requirements.metadata = metadata
-        self._spec.requirements.progress = progress
-        self._execute = execute
-        self._initialized = True
-
-    cdef object _bind(self, ActorIO io):
-        if self._execute is not None:
-            return self._execute(io)
+    def bind(self, io):
         return _bind_native(io, self._spec.factory)
 
 
-cdef ActorSpec _native_spec(native_actor_spec native):
-    cdef ActorSpec spec = ActorSpec.__new__(ActorSpec)
-    spec._spec = move(native)
-    spec._initialized = True
-    return spec
+cdef object _native_spec(native_actor_spec native):
+    cdef _NativeFactory state = _NativeFactory.__new__(_NativeFactory)
+    state._spec = move(native)
+    return _ActorSpec(
+        state.bind, inputs=state._spec.input_count,
+        outputs=int(state._spec.produces_output),
+        collective_id_count=state._spec.requirements.collective_id_count,
+        metadata=state._spec.requirements.metadata,
+        progress=state._spec.requirements.progress,
+    )
+
+
+def table_actor_spec(
+    execute, *, inputs, outputs=1, collective_id_count=0,
+    metadata=(MetadataMode.NO_MESSAGES,), progress=InputProgress.UNSPECIFIED,
+):
+    """Adapt a table coroutine to a RapidsMPF actor specification.
+
+    The coroutine receives table-oriented ``ActorIO`` helpers. Use RapidsMPF's
+    ``ActorSpec`` directly for actors that send and receive raw messages.
+    """
+    if not callable(execute):
+        raise TypeError("Actor execute must be callable")
+
+    def bind(io):
+        return execute(ActorIO(
+            io.context, io.inputs, io.outputs, io.collective_ids, io.metadata_mode,
+        ))
+
+    return _ActorSpec(
+        bind, inputs=inputs, outputs=outputs, collective_id_count=collective_id_count,
+        metadata=metadata, progress=progress,
+    )
 
 
 def parquet_scan(paths, *, columns=()):
@@ -379,7 +313,7 @@ def join_broadcasted(left_keys, right_keys, *, JoinKind kind, BroadcastSide buil
 
 async def _map_chunks(ctx, ch_in, ch_out, evaluate, transform_metadata, metadata_mode):
     input_metadata = None
-    if metadata_mode == MetadataMode.SINGLE_MESSAGE_FIRST:
+    if metadata_mode == MetadataMode.MESSAGE_BEFORE:
         initial = await ch_in.recv_metadata(ctx)
         if initial is None:
             raise ValueError("Expected initial ChannelMetadata")
@@ -407,12 +341,13 @@ async def _map_chunks(ctx, ch_in, ch_out, evaluate, transform_metadata, metadata
         del result
 
 
-cdef MetadataSupport _map_metadata_policy(preserve_metadata, transform_metadata):
+cdef object _map_metadata_policy(preserve_metadata, transform_metadata):
     if transform_metadata is not None and (preserve_metadata or not callable(transform_metadata)):
         raise ValueError("Choose either preserve_metadata or a metadata transform")
     return (
-        MetadataSupport.BOTH if transform_metadata is not None or preserve_metadata
-        else MetadataSupport.NO_MESSAGES
+        frozenset({MetadataMode.NO_MESSAGES, MetadataMode.MESSAGE_BEFORE})
+        if transform_metadata is not None or preserve_metadata
+        else frozenset({MetadataMode.NO_MESSAGES})
     )
 
 
@@ -437,7 +372,7 @@ def map(evaluate, *, preserve_metadata=False, transform_metadata=None):
             io.context, io.inputs[0], io.output, evaluate, transform_metadata, io.metadata_mode,
         )
 
-    return ActorSpec(
+    return table_actor_spec(
         bind, inputs=1, progress=InputProgress.CHUNKWISE,
         metadata=_map_metadata_policy(preserve_metadata, transform_metadata),
     )
@@ -544,158 +479,28 @@ def map_sync(evaluate, *, estimate_bytes, preserve_metadata=False, transform_met
         )
         return _bind_native(io, move(native.factory))
 
-    return ActorSpec(
+    return table_actor_spec(
         bind, inputs=1, progress=InputProgress.CHUNKWISE,
         metadata=_map_metadata_policy(preserve_metadata, transform_metadata),
     )
 
 
-@define_actor()
-async def _run_python_actor(context, actor, inputs, output):
-    await actor
-    await shutdown_channels(context, *inputs)
-    if output is not None:
-        await output.drain(context)
+def table_fanout(io, policy, producer_index):
+    """Bind table fanout with the graph's metadata protocol, without a builder."""
+    cdef Context context = io.context
+    cdef Channel input = io.inputs[0]
+    cdef CMetadataMode metadata_mode = io.metadata_mode
+    cdef vector[shared_ptr[cpp_Channel]] channels
+    cdef Channel channel
+    policy = FanoutPolicy(policy)
+    for channel in io.outputs:
+        channels.push_back(channel._handle)
+    return CppActor.from_handle(make_unique[cpp_Actor](bind_fanout(
+        context._handle, input._handle, move(channels),
+        policy == FanoutPolicy.BOUNDED, metadata_mode,
+    )), owner=None)
 
 
-cdef class ActorGraph:
-    """A graph bound once to the caller's RapidsMPF context."""
-
-    cdef unique_ptr[cpp_actor_graph] _handle
-    cdef tuple _factories
-    cdef MetadataMode _metadata_mode
-
-    def __init__(self):
-        raise TypeError("Use ActorGraphBuilder.build() to create a graph")
-
-    def instantiate(self, Context context not None):
-        """Bind actors to a borrowed context for the existing RapidsMPF runner."""
-        cdef unique_ptr[cpp_actor_graph] handle
-        cdef cpp_graph_connections wiring
-        cdef size_t j
-        if not self._handle:
-            raise ValueError("Graph has already been instantiated")
-        handle = move(self._handle)
-        with nogil:
-            wiring = wire_graph(handle.get()[0], context._handle.get()[0])
-        bound = []
-        try:
-            for i, factory in enumerate(self._factories):
-                channels = []
-                for j in range(wiring.actors[i].inputs.size()):
-                    channels.append(Channel.from_handle(wiring.actors[i].inputs[j]))
-                inputs = tuple(channels)
-                ch_out = (
-                    Channel.from_handle(wiring.actors[i].output)
-                    if wiring.actors[i].output else None
-                )
-                ids = tuple(wiring.actors[i].collective_ids)
-                if isinstance(factory, ActorSpec):
-                    actor = (<ActorSpec>factory)._bind(ActorIO(context, inputs, ch_out, ids, self._metadata_mode))
-                else:
-                    ch_in = inputs if len(inputs) > 1 else (inputs[0] if inputs else None)
-                    actor = factory(context, ch_in, ch_out, ids, self._metadata_mode)
-                if not isinstance(actor, (CppActor, Coroutine)):
-                    raise TypeError("Actor factory must return a coroutine or CppActor")
-                bound.append((actor, inputs, ch_out))
-            for i in range(wiring.fanouts.size()):
-                actor = CppActor.from_handle(make_unique[cpp_Actor](
-                    bind_fanout(context._handle, wiring.fanouts[i], self._metadata_mode)
-                ), owner=None)
-                bound.append((actor, None, None))
-        except BaseException:
-            for actor, _, _ in bound:
-                if isinstance(actor, Coroutine):
-                    actor.close()
-            raise
-        return [
-            actor if isinstance(actor, CppActor)
-            else _run_python_actor(context, actor, inputs, ch_out)
-            for actor, inputs, ch_out in bound
-        ]
-
-    def run(self, Context context not None):
-        """Instantiate and run the graph with a borrowed context."""
-        cdef vector[cpp_Actor] handles
-        actors = self.instantiate(context)
-        if all(isinstance(actor, CppActor) for actor in actors):
-            for actor in actors:
-                handles.push_back(move(deref((<CppActor>actor).release_handle())))
-            with nogil:
-                run_native(move(handles))
-        else:
-            run_actor_network(context, actors=actors)
-
-
-cdef class ActorGraphBuilder:
-    """Build an experimental table graph with ordered actor inputs.
-
-    An ``ActorSpec`` declares its ports and receives one ``ActorIO`` object.
-    Legacy callable factories receive ``(context, input, output, collective_ids,
-    metadata_mode)`` and return a coroutine or ``CppActor``. An absent port is passed
-    as ``None``. Several input channels are passed as a tuple in registration order.
-    Custom actors implement the graph's metadata protocol on their ports. In
-    metadata-first mode, a consumer reads the initial message or closes its channel.
-    A custom ``CppActor`` must obey the RapidsMPF channel drain and shutdown protocol.
-    """
-
-    cdef cpp_actor_graph_builder _handle
-    cdef list _factories
-    cdef MetadataMode _metadata_mode
-
-    def __cinit__(self, *, MetadataMode metadata_mode=MetadataMode.NO_MESSAGES):
-        self._factories = []
-        self._metadata_mode = metadata_mode
-
-    def add(self, factory, input=None, *, output=None, size_t collective_id_count=0):
-        """Register an actor and return its output reference, if it has one.
-
-        Use ``collective_id_count`` for legacy callables. An ``ActorSpec`` declares
-        its own input, output, and collective ID requirements.
-        """
-        cdef vector[const cpp_data_reference*] references
-        cdef ActorSpec spec
-        cdef cpp_actor_requirements requirements
-        cdef cpp_bool has_output
-        cdef DataReference result, reference
-        inputs = input if isinstance(input, tuple) else (() if input is None else (input,))
-        if isinstance(factory, ActorSpec):
-            spec = factory
-            if not spec._initialized:
-                raise ValueError("Uninitialized actor specification")
-            if collective_id_count:
-                raise ValueError("ActorSpec declares its own collective ID requirements")
-            if len(inputs) != spec._spec.input_count:
-                raise ValueError("Input does not match the actor specification")
-            has_output = spec._spec.produces_output
-            if output is not None and bool(output) != has_output:
-                raise ValueError("Output does not match the actor specification")
-            requirements = spec._spec.requirements
-            if not supports_metadata(requirements.metadata, self._metadata_mode):
-                raise ValueError("Actor needs a metadata policy compatible with the graph")
-        else:
-            if not callable(factory):
-                raise TypeError("Actor must be an ActorSpec or callable factory")
-            has_output = output is None or bool(output)
-            requirements.collective_id_count = collective_id_count
-            requirements.metadata = MetadataSupport.BOTH
-        for reference in inputs:
-            if reference is None:
-                raise TypeError("Actor inputs must be data references")
-            if not reference._handle:
-                raise ValueError("Uninitialized data reference")
-            references.push_back(reference._handle.get())
-        result = DataReference.__new__(DataReference)
-        result._handle = register_external(self._handle, references, has_output, requirements)
-        self._factories.append(factory)
-        return result if has_output else None
-
-    def build(self, *, collective_ids=()):
-        """Assign IDs from an ordered range the caller holds through execution."""
-        cdef ActorGraph graph = ActorGraph.__new__(ActorGraph)
-        cdef vector[int32_t] ids = list(collective_ids)
-        graph._handle = freeze_graph(self._handle, move(ids), self._metadata_mode)
-        graph._factories = tuple(self._factories)
-        graph._metadata_mode = self._metadata_mode
-        self._factories.clear()
-        return graph
+def ActorGraphBuilder(*, metadata_mode=MetadataMode.NO_MESSAGES):
+    """Create a RapidsMPF builder configured for table metadata fanout."""
+    return _GraphBuilder(metadata_mode=metadata_mode, fanout_factory=table_fanout)

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -155,13 +155,13 @@ transform_actor hash_shuffle(std::shared_ptr<rapidsmpf::Communicator> comm,
   return {[comm = std::move(comm), keys = std::move(keys)](actor_io io) {
             return shuffle_chunks(std::move(io), comm, keys);
           },
-          {.collective_id_count = 1, .metadata = metadata_support::NO_MESSAGES}};
+          {.collective_id_count = 1, .metadata = {metadata_mode::NO_MESSAGES}}};
 }
 
 transform_actor allgather(std::shared_ptr<rapidsmpf::Communicator> comm)
 {
   CUDF_EXPECTS(comm, "Allgather needs a communicator");
   return {[comm = std::move(comm)](actor_io io) { return gather_chunks(std::move(io), comm); },
-          {.collective_id_count = 1, .metadata = metadata_support::NO_MESSAGES}};
+          {.collective_id_count = 1, .metadata = {metadata_mode::NO_MESSAGES}}};
 }
 }  // namespace cudf_streaming::experimental

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -107,7 +107,7 @@ actor_factory make_fanout(std::vector<std::shared_ptr<Channel>> outputs, bool bo
 {
   auto const policy = bounded ? FanoutPolicy::BOUNDED : FanoutPolicy::UNBOUNDED;
   return [outputs = std::move(outputs), policy](actor_io io) {
-    if (io.metadata == metadata_mode::SINGLE_MESSAGE_FIRST) {
+    if (io.metadata == metadata_mode::MESSAGE_BEFORE) {
       return fanout_with_metadata(std::move(io), outputs, policy);
     }
     return rapidsmpf::streaming::actor::fanout(io.context, io.input(), outputs, policy);

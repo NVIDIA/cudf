@@ -14,8 +14,6 @@ import polars as pl
 import rmm
 from cudf_streaming.channel_metadata import ChannelMetadata
 from cudf_streaming.experimental.actor_graph import (
-    ActorGraphBuilder,
-    MetadataMode,
     map_sync,
     parquet_directory_sink,
     parquet_scan,
@@ -24,6 +22,7 @@ from rapidsmpf.communicator.single import new_communicator
 from rapidsmpf.config import Options, get_environment_variables
 from rapidsmpf.progress_thread import ProgressThread
 from rapidsmpf.streaming.core.context import Context
+from rapidsmpf.streaming.experimental.actor_graph import ActorGraphBuilder, MetadataMode
 
 from cudf_polars.dsl import ir
 from cudf_polars.dsl.translate import Translator
@@ -116,7 +115,7 @@ def main():
         with Context.from_options(
             comm.logger, rmm.mr.get_current_device_resource(), options
         ) as ctx:
-            builder = ActorGraphBuilder(metadata_mode=MetadataMode.SINGLE_MESSAGE_FIRST)
+            builder = ActorGraphBuilder(metadata_mode=MetadataMode.MESSAGE_BEFORE)
             execution = ir.IRExecutionContext(
                 get_cuda_stream=ctx.br().stream_pool.get_stream
             )

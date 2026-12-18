@@ -1473,7 +1473,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/categorical/test_category.py::TestCategoricalIndex::test_is_monotonic[data1-non_lexsorted_data1]": "TODO: Add a reason for failure",
     "tests/indexes/categorical/test_constructors.py::TestCategoricalIndexConstructors::test_construction": "TODO: Add a reason for failure",
     "tests/indexes/categorical/test_constructors.py::TestCategoricalIndexConstructors::test_construction_disallows_scalar": "TODO: Add a reason for failure",
-    "tests/indexes/categorical/test_equals.py::TestEquals::test_equals_non_category": "AssertionError: assert not True",
     "tests/indexes/categorical/test_indexing.py::TestContains::test_contains_na_dtype[False]": "TODO: Add a reason for failure",
     "tests/indexes/categorical/test_indexing.py::TestContains::test_contains_nan": "TODO: Add a reason for failure",
     "tests/indexes/datetimelike_/test_drop_duplicates.py::TestDropDuplicatesDatetimeIndex::test_drop_duplicates_metadata[-2h]": "AssertionError: assert <DateOffset: hours=-2> == None",

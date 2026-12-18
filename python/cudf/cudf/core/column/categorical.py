@@ -24,6 +24,7 @@ from cudf.core.column.column import (
     same_dtype_policy,
 )
 from cudf.core.column.utils import access_columns
+from cudf.core.dtype.validators import is_dtype_obj_string
 from cudf.core.dtypes import CategoricalDtype, IntervalDtype
 from cudf.utils.dtypes import (
     SIZE_TYPE_DTYPE,
@@ -31,7 +32,9 @@ from cudf.utils.dtypes import (
     dtype_from_pylibcudf_column,
     dtype_to_pylibcudf_type,
     find_common_type,
+    get_dtype_of_same_kind,
     is_mixed_with_object_dtype,
+    is_pandas_nullable_extension_dtype,
     min_signed_type,
     min_unsigned_type,
 )
@@ -230,7 +233,85 @@ class CategoricalColumn(ColumnBase):
             f"does not support reduction 'any'"
         )
 
+    def _compare_numeric(
+        self, other: ColumnBase, op: str, *, categorical_left: bool
+    ) -> ColumnBase:
+        categories_dtype = self.categories.dtype
+        # Categorical comparisons with ndarray operands return a NumPy bool.
+        # Nullable numeric left operands instead retain their Boolean dtype.
+        nullable_left = (
+            not categorical_left
+            and is_pandas_nullable_extension_dtype(other.dtype)
+        )
+        arrow_left = nullable_left and isinstance(other.dtype, pd.ArrowDtype)
+        # NumPy conversion of an extension array with missing integers
+        # yields float64 or an object array containing pd.NA, depending on
+        # the pandas option. An Arrow left operand compares directly.
+        distinguish = pd.options.future.distinguish_nan_and_na
+        missing_categories = (
+            not arrow_left
+            and self.has_nulls()
+            and is_pandas_nullable_extension_dtype(categories_dtype)
+        )
+        missing_numbers = (
+            categorical_left
+            and is_pandas_nullable_extension_dtype(other.dtype)
+            and other.has_nulls()
+        )
+        if (
+            missing_categories
+            and (
+                categories_dtype.kind == "b"
+                or is_dtype_obj_string(categories_dtype)
+                and getattr(categories_dtype, "na_value", None) is pd.NA
+                or distinguish
+                and categories_dtype.kind in "iuf"
+            )
+        ) or (missing_numbers and (other.dtype.kind == "b" or distinguish)):
+            raise TypeError("boolean value of NA is ambiguous")
+
+        if categories_dtype.kind not in "biuf" or (
+            arrow_left
+            and (categories_dtype.kind == "b") != (other.dtype.kind == "b")
+        ):
+            result = as_column(
+                op == "__ne__", dtype=np.dtype("bool"), length=len(self)
+            )
+            if nullable_left and not arrow_left:
+                result = result.set_mask(
+                    *(self.is_valid() & other.is_valid()).as_mask()
+                )
+        else:
+            values = self._get_decategorized_column()
+            if (
+                missing_categories
+                and categories_dtype.kind in "iu"
+                or missing_numbers
+                and other.dtype.kind in "iu"
+            ):
+                values = values.astype(np.dtype("float64"))
+                if categorical_left:
+                    other = other.astype(np.dtype("float64"))
+            result = other._binaryop(values, op)
+        if nullable_left:
+            return result.astype(
+                get_dtype_of_same_kind(other.dtype, np.dtype("bool"))
+            )
+        return result.fillna(op == "__ne__").astype(np.dtype("bool"))
+
     def _binaryop(self, other: ColumnBinaryOperand, op: str) -> ColumnBase:
+        if (
+            isinstance(other, ColumnBase)
+            and not isinstance(other, CategoricalColumn)
+            and other.dtype.kind in "biuf"
+            and op in {"__eq__", "__ne__"}
+            and (
+                is_pandas_nullable_extension_dtype(self.categories.dtype)
+                or isinstance(other.dtype, pd.BooleanDtype)
+                and self.categories.dtype.kind in "biuf"
+            )
+        ):
+            return self._compare_numeric(other, op, categorical_left=True)
         if isinstance(other, ColumnBase):
             if isinstance(other, CategoricalColumn):
                 if self.dtype == other.dtype:

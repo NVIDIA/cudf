@@ -1133,6 +1133,8 @@ class MultiIndex(Index):
                     _reject_sets(el)
 
         _reject_sets(row_tuple)
+        if is_scalar(row_tuple):
+            row_tuple = (row_tuple,)
         if isinstance(row_tuple, slice):
             if row_tuple.step == 0:
                 raise ValueError("slice step cannot be zero")

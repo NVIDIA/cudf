@@ -44,6 +44,7 @@ timeout 10m python -m pytest \
   --junitxml="${RAPIDS_TESTS_DIR}/junit-dask-cudf.xml" \
   --numprocesses=8 \
   --dist=worksteal \
-  --durations=50 --durations-min=1 \
+  --durations=50 \
+  --durations-min=1 \
   .
 popd

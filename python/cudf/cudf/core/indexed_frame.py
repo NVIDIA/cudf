@@ -153,6 +153,10 @@ doc_binop_template = textwrap.dedent(
     ----------
     other : scalar, sequence, Series, or DataFrame
         Any single or multiple element data structure, or list-like object.
+        In pandas-compatible mode with pandas 3.1 or later, cast a
+        numeric categorical Series with
+        ``other.astype(other.cat.categories.dtype)`` to perform arithmetic
+        on its category values across DataFrame columns.
     axis : int or string
         Only ``0`` is supported for series, ``1`` or ``columns`` supported
         for dataframe

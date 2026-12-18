@@ -84,6 +84,24 @@ def test_nullable_boolean_cast_preserves_sliced_string_mask(
     assert_eq(actual.dropna(), source.dropna().astype(bool).astype(dtype))
 
 
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 adds Series fill_value broadcasting"
+)
+@pytest.mark.parametrize("op", ["add", "sub", "mul"])
+@pytest.mark.parametrize("mismatched", [False, True])
+def test_frame_series_fill_value_preserves_both_missing(op, mismatched):
+    frame = pd.DataFrame({"a": [1.0, np.nan], "b": [np.nan, 4.0]})
+    other = pd.Series(
+        [np.nan, 2.0], index=["a", "c"] if mismatched else ["a", "b"]
+    )
+    expected = getattr(frame, op)(other, fill_value=5)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = getattr(cudf.from_pandas(frame), op)(
+            cudf.from_pandas(other), fill_value=5
+        )
+    assert_eq(actual, expected)
+
+
 @pytest.mark.parametrize(
     "dtype,values", [("Int64", [1, 2]), ("str", ["a", "b"])]
 )
@@ -117,6 +135,54 @@ def test_disjoint_categories_preserve_nullable_float_validity(op):
             cudf.from_pandas(categories),
         )
     assert_eq(actual, op(numbers, categories))
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Series fill-value alignment"
+)
+@pytest.mark.parametrize("frame_dtype", ["float32", "float64"])
+@pytest.mark.parametrize(
+    "series_dtype", ["int32", "int64", "float32", "float64"]
+)
+@pytest.mark.parametrize("labels", [["y"], ["x", "y"], ["x"]])
+@pytest.mark.parametrize("op", ["add", "rsub"])
+def test_frame_series_fill_promotes_aligned_integer_operand(
+    frame_dtype, series_dtype, labels, op
+):
+    frame = pd.DataFrame(
+        {"x": [1.0, np.nan], "z": [2.0, 3.0]}, dtype=frame_dtype
+    )
+    series = pd.Series(
+        range(2, 2 + len(labels)), index=labels, dtype=series_dtype
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = getattr(cudf.from_pandas(frame), op)(
+            cudf.from_pandas(series), axis="columns", fill_value=0.5
+        )
+    assert_eq(
+        actual, getattr(frame, op)(series, axis="columns", fill_value=0.5)
+    )
+
+
+def test_numeric_categorical_series_broadcast_values():
+    pdf = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
+    rhs = pd.Series([10, 20], dtype="category", index=pdf.columns)
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.from_pandas(pdf)
+        other = cudf.from_pandas(rhs)
+        if PANDAS_GE_31:
+            with pytest.raises(TypeError, match="category"):
+                pdf.add(rhs)
+            with pytest.raises(
+                NotImplementedError, match=r"cat\.categories\.dtype"
+            ):
+                frame.add(other)
+        else:
+            assert_eq(frame.add(other), pdf.add(rhs))
+        assert_eq(
+            frame.add(other.astype(other.cat.categories.dtype)),
+            pdf.add(rhs.astype(rhs.cat.categories.dtype)),
+        )
 
 
 @pytest.mark.parametrize("source_dtype", ["float32", "float64"])
@@ -276,6 +342,58 @@ def test_categorical_compare_missing_value(dtype):
                 TypeError, match="boolean value of NA is ambiguous"
             ):
                 lhs == rhs
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical broadcasting"
+)
+@pytest.mark.parametrize(
+    "op", [operator.lt, operator.le, operator.gt, operator.ge]
+)
+@pytest.mark.parametrize("value", [1, None])
+def test_ordered_categorical_series_broadcast(op, value):
+    dtype = pd.CategoricalDtype([2, 1], ordered=True)
+    frame = pd.DataFrame({"a": [2, 1]}, dtype=dtype)
+    series = pd.Series([value], index=frame.columns, dtype=dtype)
+    with cudf.option_context("mode.pandas_compatible", True):
+        assert_eq(
+            op(cudf.from_pandas(frame), cudf.from_pandas(series)),
+            op(frame, series),
+        )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical broadcasting"
+)
+@pytest.mark.parametrize("ordered", [True, False])
+def test_numeric_ordered_categorical_series_broadcast_rejected(ordered):
+    dtype = pd.CategoricalDtype([2, 1], ordered=ordered)
+    frame = pd.DataFrame({"a": [2, 1]})
+    series = pd.Series([1], index=frame.columns, dtype=dtype)
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pytest.raises(TypeError):
+            frame < series
+        with pytest.raises(TypeError):
+            cudf.from_pandas(frame) < cudf.from_pandas(series)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical broadcasting"
+)
+@pytest.mark.parametrize("op", [operator.eq, operator.ne])
+def test_categorical_series_broadcast_mismatched_categories(op):
+    frame = pd.DataFrame({"a": pd.Categorical([1, 2], categories=[1, 2])})
+    series = pd.Series(pd.Categorical([1], categories=[1, 3]), index=["a"])
+    with cudf.option_context("mode.pandas_compatible", True):
+        for lhs, rhs in (
+            (frame, series),
+            (cudf.from_pandas(frame), cudf.from_pandas(series)),
+        ):
+            with pytest.raises(TypeError, match="Categoricals"):
+                op(lhs, rhs)
+            rhs.index = ["b"]
+            with pytest.raises(ValueError):
+                op(lhs, rhs)
 
 
 @pytest.mark.parametrize("method", ["truediv", "rtruediv"])

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import pandas as pd
@@ -11,6 +11,11 @@ from cudf.testing import assert_eq
 @pytest.mark.parametrize(
     "idx1, idx2",
     [
+        (pd.RangeIndex(0, 6, 2), pd.RangeIndex(1, 7, 2)),
+        (pd.RangeIndex(2, 8, 2), pd.RangeIndex(0, 6, 2)),
+        (pd.RangeIndex(0, 12, 4), pd.RangeIndex(1, 13, 4)),
+        (pd.RangeIndex(6, 0, -2), pd.RangeIndex(4, -2, -2)),
+        (pd.RangeIndex(0, 4, 2), pd.RangeIndex(6, -2, -2)),
         (pd.RangeIndex(0, 10), pd.RangeIndex(3, 7)),
         (pd.RangeIndex(0, 10), pd.RangeIndex(10, 20)),
         (pd.RangeIndex(0, 10, 2), pd.RangeIndex(1, 5, 3)),

@@ -366,7 +366,11 @@ if ipython_shell:
 
 
 def _Series_dtype(self):
-    dtype = self._fsproxy_wrapped.dtype
+    dtype = (
+        self._fsproxy_wrapped._column._pandas_dtype
+        if self._fsproxy_state is _State.FAST
+        else self._fsproxy_wrapped.dtype
+    )
     if isinstance(
         dtype,
         (
@@ -436,6 +440,7 @@ Series = make_final_proxy_type(
         "_constructor_expanddim": _FastSlowAttribute("_constructor_expanddim"),
         "_accessors": set(),
         "dtype": property(_Series_dtype),
+        "dtypes": property(_Series_dtype),
         "to_xarray": _to_xarray,
         "attrs": _FastSlowAttribute("attrs"),
         "_mgr": _FastSlowAttribute("_mgr", private=True),

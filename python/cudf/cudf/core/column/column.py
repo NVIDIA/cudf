@@ -736,6 +736,65 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     def dtype(self) -> DtypeObj:
         return self._dtype
 
+    def _as_pandas_object_bool(self, dtype: DtypeObj) -> ColumnBase:
+        # The expanded column's mask represents NaN. Other boolean masks
+        # represent None or pd.NA, which need separate object storage.
+        if self._is_pandas_object:
+            return self
+        if len(self) == 0:
+            return column_empty(0, dtype)
+        if self.dtype.kind != "b" or self.has_nulls():
+            raise MixedTypeError("Mixed boolean values require object storage")
+        return ColumnBase.create(self.plc_column, dtype)
+
+    @staticmethod
+    def _is_pandas_object_dtype(dtype: DtypeObj) -> bool:
+        return (
+            isinstance(dtype, np.dtype)
+            and dtype.kind == "b"
+            and dtype.metadata is not None
+            and bool(dtype.metadata.get("cudf_pandas_object"))
+        )
+
+    @property
+    def _is_pandas_object(self) -> bool:
+        return self._is_pandas_object_dtype(self.dtype)
+
+    @property
+    def _pandas_dtype(self) -> DtypeObj:
+        """Logical dtype for pandas, even after filling the last missing value."""
+        return np.dtype("object") if self._is_pandas_object else self.dtype
+
+    @staticmethod
+    def _normalize_pandas_object_scalar(value: ScalarLike) -> ScalarLike:
+        # The mask on an expanded boolean represents NaN alone. Object
+        # storage is needed to distinguish other missing values from NaN.
+        if is_na_like(value):
+            raise MixedTypeError(
+                "Preserving explicit missing values requires object storage"
+            )
+        if isinstance(value, (float, np.floating)) and np.isnan(value):
+            return None
+        return value
+
+    def _check_pandas_object_replacement(
+        self, other: ColumnBase, cond: ColumnBase | None = None
+    ) -> None:
+        # An unmarked mask can represent None or pd.NA. Only another
+        # expanded boolean guarantees that all missing elements are NaN.
+        if (
+            self._is_pandas_object
+            and not other._is_pandas_object
+            and other.has_nulls(include_nan=True)
+        ):
+            if cond is not None:
+                kept = cond.apply_retention_mask(other.isnull())
+                if not kept.has_nulls() and kept.all():
+                    return
+            raise MixedTypeError(
+                "Preserving explicit missing values requires object storage"
+            )
+
     @cached_property
     def size(self) -> int:
         return self.plc_column.size()
@@ -1190,6 +1249,12 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             # xref https://github.com/NVIDIA/cudf/issues/21120
             # TODO: Revisit using pa_array.to_pandas() once pandas 3.0 is supported
             np_array = pa_array.to_numpy(zero_copy_only=False, writable=True)
+            if self._is_pandas_object:
+                # Arrow uses None for null booleans. pandas expansion uses
+                # object NaN while cuDF retains the boolean mask on device.
+                np_array = np_array.astype(object, copy=False)
+                if pa_array.null_count:
+                    np_array[pd.isna(np_array)] = np.nan
             return pd.Index(
                 np_array,
                 dtype=np_array.dtype,
@@ -1205,7 +1270,8 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         numpy.ndarray
         """
         if is_dtype_obj_numeric(self.dtype) and not (
-            self.has_nulls()
+            self._is_pandas_object
+            or self.has_nulls()
             and is_pandas_nullable_extension_dtype(self.dtype)
             and pd.options.future.distinguish_nan_and_na
         ):
@@ -2345,6 +2411,12 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     def astype(self, dtype: DtypeObj, copy: bool | None = False) -> ColumnBase:
         if self.dtype == dtype:
             result = self
+            # NumPy equality ignores metadata. A boolean cast can either
+            # add the object marker during concatenation or remove it.
+            if self.dtype is not dtype and self.dtype.kind == "b":
+                result = self.as_numerical_column(dtype)
+                if copy:
+                    return result.copy()
         elif isinstance(dtype, CategoricalDtype):
             result = self.as_categorical_column(dtype)
         elif len(self) == 0:
@@ -2773,9 +2845,11 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             frames.extend(dtype_frames)
             header["dtype-is-cudf-serialized"] = True
         except AttributeError:
+            # dtype.str drops metadata such as the logical object marker.
             header["dtype"] = (
                 col_to_serialize.dtype.str
                 if isinstance(col_to_serialize.dtype, np.dtype)
+                and not col_to_serialize.dtype.metadata
                 else pickle.dumps(col_to_serialize.dtype)
             )
             header["dtype-is-cudf-serialized"] = False

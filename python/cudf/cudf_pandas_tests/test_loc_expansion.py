@@ -95,6 +95,61 @@ def test_loc_expansion_warns_once(dtype, value):
     assert_eq(expected, actual._fsproxy_slow)
 
 
+@pytest.mark.parametrize(
+    "dtype,value", [("float64", 2**53 + 1), ("bool", np.nan)]
+)
+def test_loc_first_value(dtype, value, monkeypatch):
+    expected = pd.Series([], dtype=dtype)
+    actual = xpd.Series([], dtype=dtype)
+    with warnings.catch_warnings(record=True) as reference:
+        warnings.simplefilter("always")
+        expected.loc[0] = value
+    with (
+        monkeypatch.context() as m,
+        warnings.catch_warnings(record=True) as caught,
+    ):
+        m.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        warnings.simplefilter("always")
+        actual.loc[0] = value
+    assert [str(w.message) for w in caught] == [
+        str(w.message) for w in reference
+    ]
+    result = actual._fsproxy_slow
+    if dtype == "bool":
+        assert pd.isna(result.iloc[0])
+    else:
+        assert result.iloc[0] == int(value)
+    assert_eq(result, expected)
+
+
+@pytest.mark.parametrize("case", ["mixed", "NA", "bool"])
+def test_loc_object_expansion(case):
+    def expand(module):
+        data = {"x": [True if case == "bool" else 1], "y": [2]}
+        frame = module.DataFrame(data)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            if case == "mixed":
+                frame.loc["0", "new"] = 7
+            elif case == "NA":
+                frame.loc[1] = [pd.NA, 7]
+            else:
+                frame.loc[1, "y"] = 2
+        return frame, [(w.category, str(w.message)) for w in caught]
+
+    expected, reference = expand(pd)
+    actual, caught = expand(xpd)
+    if case == "bool":
+        assert isinstance(actual._fsproxy_wrapped, cudf.DataFrame)
+    assert caught == reference
+    result = actual._fsproxy_slow
+    assert_eq(result, expected)
+    if case == "NA":
+        assert result["x"].iloc[1] is pd.NA
+    elif case == "bool":
+        assert np.isnan(result["x"].iloc[1])
+
+
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
 @pytest.mark.parametrize("raises", [True, False])
 def test_loc_warning_hook_sees_live_series(monkeypatch, raises):
@@ -117,6 +172,100 @@ def test_loc_warning_hook_sees_live_series(monkeypatch, raises):
             obj.loc[1] = 1.5
     assert len(seen) == 1
     assert_eq(obj._fsproxy_slow, pd.Series([1.0, 1.5]))
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+def test_loc_unassigned_boolean_warning_as_error(monkeypatch):
+    frame = xpd.DataFrame({"flag": [True], "a": [1]})
+    with warnings.catch_warnings(), monkeypatch.context() as m:
+        m.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        warnings.simplefilter("error", pd.errors.Pandas4Warning)
+        with pytest.raises(
+            pd.errors.Pandas4Warning, match="incompatible dtype"
+        ):
+            frame.loc[1, "a"] = 2
+
+
+def test_loc_boolean_column_stays_object_after_fill(monkeypatch):
+    expected = pd.DataFrame({"b": [False, True]})
+    actual = xpd.DataFrame({"b": [False, True]})
+    for row, value in enumerate((True, False)):
+        expected.loc[row, "flag"] = value
+        with monkeypatch.context() as m:
+            m.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+            actual.loc[row, "flag"] = value
+            assert actual["flag"].dtype == expected["flag"].dtype
+            assert_eq(actual.dtypes._fsproxy_slow, expected.dtypes)
+            for dtype in ("bool", "object"):
+                selected = actual.select_dtypes(include=dtype)
+                assert_eq(
+                    selected._fsproxy_wrapped,
+                    expected.select_dtypes(include=dtype),
+                )
+            assert_eq(actual._fsproxy_wrapped, expected)
+    assert_eq(actual._fsproxy_slow, expected)
+
+
+def _expand_boolean_row(monkeypatch, size=2):
+    expected = pd.DataFrame({"x": [1.0, 2.0], "y": [True, False]}).iloc[:size]
+    actual = xpd.DataFrame(expected.copy())
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    with warnings.catch_warnings(record=True) as reference:
+        warnings.simplefilter("always")
+        expected.loc[size, "x"] = 3.0
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        actual.loc[size, "x"] = 3.0
+    assert [str(w.message) for w in caught] == [
+        str(w.message) for w in reference
+    ]
+    return expected, actual
+
+
+def test_loc_empty_unassigned_boolean(monkeypatch):
+    expected, actual = _expand_boolean_row(monkeypatch, size=0)
+    assert actual["y"].dtype == expected["y"].dtype
+    pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+@pytest.mark.parametrize("dtype", ["bool", "boolean"])
+@pytest.mark.parametrize(
+    "as_frame,value",
+    [
+        (False, None),
+        (False, np.nan),
+        (False, pd.NA),
+        (False, False),
+        (True, np.nan),
+    ],
+)
+def test_loc_append_to_boolean(monkeypatch, dtype, as_frame, value):
+    expected = pd.Series([True], dtype=dtype)
+    actual = xpd.Series([True], dtype=dtype)
+    if as_frame:
+        expected = expected.to_frame()
+        actual = actual.to_frame()
+        value = [value]
+    with warnings.catch_warnings(record=True) as reference:
+        warnings.simplefilter("always")
+        expected.loc[1] = value
+    with (
+        monkeypatch.context() as m,
+        warnings.catch_warnings(record=True) as caught,
+    ):
+        m.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        warnings.simplefilter("always")
+        actual.loc[1] = value
+        assert isinstance(
+            actual._fsproxy_wrapped, (cudf.Series, cudf.DataFrame)
+        )
+    if not as_frame:
+        assert actual.dtype == expected.dtype
+    assert [str(w.message) for w in caught] == [
+        str(w.message) for w in reference
+    ]
+    assert_eq(actual._fsproxy_slow, expected)
 
 
 @pytest.mark.skipif(

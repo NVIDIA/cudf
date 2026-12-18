@@ -2582,6 +2582,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             return attrs
 
         if _is_scalar_or_zero_d_array(other):
+            if self._num_columns:
+                # All columns share the scalar; copy it from the device once.
+                other = self._normalize_binop_scalar(other)
             rhs = {name: other for name in self._data}
             equal_columns = True
             ca_attributes = _fill_same_ca_attributes(ca_attributes, self._data)
@@ -8624,6 +8627,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             )
 
         corr = cupy.corrcoef(values, rowvar=False)
+        if values.shape[0] and values.dtype.kind == "f":
+            # Centering rounded floating-point means can give an exactly
+            # constant column a nonzero variance.
+            constant = cupy.all(values == values[0], axis=0)
+            corr = cupy.where(
+                constant[:, None] | constant[None, :], cupy.nan, corr
+            )
         cols = self._data.to_pandas_index
         df = DataFrame(cupy.asfortranarray(corr), index=cols)
         df._set_columns_like(self._data)

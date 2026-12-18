@@ -293,22 +293,25 @@ def test_callback_sink_parallel_option(spmd_engine_factory, tmp_path, maintain_o
 
 
 @pytest.mark.spmd
-def test_callback_sink_empty_rank_zero(spmd_engine_factory, tmp_path):
+@pytest.mark.parametrize("stop_after_nonempty", [False, True])
+def test_callback_sink_empty_rank_zero(
+    spmd_engine_factory, tmp_path, stop_after_nonempty
+):
     engine = spmd_engine_factory(StreamingOptions(raise_on_fail=True))
     output = tmp_path / "empty_rank_zero.jsonl"
 
-    def write_batch(batch: pl.DataFrame) -> None:
+    def write_batch(batch: pl.DataFrame) -> bool:
         with output.open("a") as file:
             file.write(json.dumps(batch.to_dict(as_series=False)) + "\n")
+        return stop_after_nonempty and batch.height > 0
 
     values = [] if engine.comm.rank == 0 else [engine.comm.rank]
     df = pl.LazyFrame({"x": pl.Series(values, dtype=pl.Int64)})
     df.sink_batches(write_batch, engine=engine)
     if engine.comm.rank == 0 and engine.comm.nranks > 1:
         batches = [json.loads(line) for line in output.read_text().splitlines()]
-        assert [x for batch in batches for x in batch["x"]] == list(
-            range(1, engine.comm.nranks)
-        )
+        expected = [1] if stop_after_nonempty else list(range(1, engine.comm.nranks))
+        assert [x for batch in batches for x in batch["x"]] == expected
     else:
         assert not output.exists()
 

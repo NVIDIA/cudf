@@ -3024,21 +3024,24 @@ class RangeIndex(Index):
                     and (end_s - step_o <= end_o)
                 ):
                     result = type(self)(start_r, end_r + step_o, step_o)
-            # Checking to determine when the steps are even but one of
-            # the inputs spans across is near half or less then half
-            # the other input. This case needs manipulation to step
-            # size.
+            # Interleaved ranges must differ by exactly half a step.
             elif (
                 step_o == step_s
-                and (step_s % 2 == 0)
-                and (abs(start_s - start_o) <= step_s / 2)
-                and (abs(end_s - end_o) <= step_s / 2)
+                and 2 * abs(start_s - start_o) == step_s
+                and 2 * abs(end_s - end_o) == step_s
             ):
-                result = type(self)(start_r, end_r + step_s / 2, step_s / 2)
+                half_step = step_s // 2
+                result = type(self)(start_r, end_r + half_step, half_step)
             if result is not None:
-                if sort in {None, True} and not result.is_monotonic_increasing:
-                    return result.sort_values()
-                else:
+                if sort in {None, True}:
+                    return result
+                # An unsorted union keeps the left labels first, then
+                # appends new labels in their original order.
+                if self.step < 0:
+                    result = result[::-1]
+                if result._range[: len(self)] == self._range and (
+                    len(result) <= len(self) + 1 or self.step * other.step > 0
+                ):
                     return result
 
         # If all the above optimizations don't cater to the inputs,

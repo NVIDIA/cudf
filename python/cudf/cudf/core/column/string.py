@@ -16,6 +16,7 @@ import pylibcudf as plc
 
 import cudf
 from cudf.api.types import is_scalar
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import binaryop
 from cudf.core.column.column import (
     ColumnBase,
@@ -43,6 +44,7 @@ from cudf.utils.scalar import pa_scalar_to_plc_scalar
 from cudf.utils.temporal import (
     infer_format,
     raise_if_datetime_seconds_out_of_bounds,
+    unit_to_nanoseconds_conversion,
 )
 from cudf.utils.utils import is_na_like
 
@@ -405,7 +407,116 @@ class StringColumn(ColumnBase, Scannable):
             format = infer_format(not_null.element_indexing(0))
         return self.strptime(dtype, format)  # type: ignore[return-value]
 
+    def _arrow_duration_format(self, dtype: pd.ArrowDtype) -> str | None:
+        # libcudf's regex scratch scales with both program size and row
+        # count. Validate column views in batches to bound peak memory.
+        batch = 1 << 16
+        fmt = "%D days %H:%M:%S"
+        if len(self) > batch and not self.is_all_null:
+            # %2f checks for exactly two digits, while %H:%M:%S checks
+            # the ranges. Day counts with up to five digits always fit in ns.
+            width = len(" days HH:MM:SS")
+            suffix = self.slice_strings(-width, None)
+            if (
+                suffix.is_timestamp(" days %2f:%2f:%2f")
+                & suffix.is_timestamp(" days %H:%M:%S")
+            ).all():
+                days = self.slice_strings(0, -width)
+                if (
+                    days.is_all_integer(np.dtype(np.uint32))
+                    and not (
+                        (days.count_bytes() > 5) | days.str_contains("+")
+                    ).any()
+                ):
+                    return fmt
+
+        def matches(pattern: str) -> bool:
+            return all(
+                self.slice(i, min(i + batch, len(self)))
+                .matches_re(pattern + r"\Z", 0)
+                .all()
+                for i in range(0, len(self), batch)
+            )
+
+        # Only the native seconds parser bypasses nanosecond conversion.
+        native_seconds = (
+            dtype.pyarrow_dtype.unit == "s"
+            and not cudf.get_option("mode.pandas_compatible")
+        )
+        # %D reads up to 11 digits. Only significant digits count
+        # toward the int32 day or nanosecond limit.
+        day_pattern = (
+            r"0?[0-9]{1,10} days"
+            if native_seconds
+            else r"0{0,5}[0-9]{1,6} days"
+        )
+        clock = (
+            day_pattern
+            + r" ([01]?[0-9]|2[0-4]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,9})?"
+        )
+        # libcudf negates the entire clock, while pandas negates only days.
+        negative = "-" + day_pattern + r" 00?:00:00(\.0{1,9})?"
+        if not matches(f"({clock}|{negative}|NaT)"):
+            if not matches(f"(-?{day_pattern}|NaT)"):
+                return None
+            fmt = "%D days"
+        magnitude = self.strip(plc.strings.side_type.SideType.LEFT, "-0")
+        if native_seconds:
+            # libcudf parses the unsigned magnitude into a signed int32.
+            ten_digit_days = magnitude.slice_strings(10, 15) == " days"
+            if (
+                ten_digit_days
+                & (magnitude.slice_strings(0, 10) > "2147483647")
+            ).any():
+                return None
+        else:
+            six_digit_days = magnitude.slice_strings(6, 11) == " days"
+            latest = "106751 days 23:47:16.854775807"
+            too_late = six_digit_days & (magnitude > latest)
+            if too_late.any():
+                # A one-digit hour on the last day fits despite sorting
+                # lexicographically after the two-digit cutoff.
+                early_hour = (magnitude.slice_strings(0, 6) == "106751") & (
+                    magnitude.slice_strings(13, 14) == ":"
+                )
+                if (too_late & ~early_hour).any():
+                    return None
+        return fmt
+
     def as_timedelta_column(self, dtype: np.dtype) -> TimeDeltaColumn:
+        compatible = cudf.get_option("mode.pandas_compatible")
+        if isinstance(dtype, pd.ArrowDtype) and (PANDAS_GE_31 or compatible):
+            if compatible and not self._supports_arrow_duration_source(dtype):
+                raise ValueError("Cannot specify a unit for this string dtype")
+            # Bound the width before conversion so long integers cannot
+            # wrap before the precision check below. Allow a leading sign.
+            if (
+                not PANDAS_GE_31
+                or not self.is_all_integer()
+                or (self.count_bytes() > 17).any()
+            ):
+                fmt = self._arrow_duration_format(dtype)
+                if fmt is not None:
+                    return self.strptime(dtype, fmt)  # type: ignore[return-value]
+                raise NotImplementedError(
+                    "Non-integer Arrow duration strings require pandas parsing"
+                )
+            values = self.as_numerical_column(np.dtype(np.int64))
+            if values.null_count < len(values):
+                lower, upper = values.minmax()
+                if lower <= -(2**53) or upper >= 2**53:
+                    # pandas first validates through its nanosecond parser,
+                    # even for a coarser target. Its float precision and bounds
+                    # behavior needs the original parser for large integers.
+                    raise NotImplementedError(
+                        "Large Arrow duration strings require pandas parsing"
+                    )
+            scale = unit_to_nanoseconds_conversion[dtype.pyarrow_dtype.unit]
+            if scale != 1 and (self.slice_strings(0, 1) == "+").any():
+                # A leading plus invalidates Arrow's integer cast. pandas then
+                # interprets the entire column as nanoseconds.
+                values = values // scale
+            return cast("TimeDeltaColumn", values.astype(dtype))
         format = _infer_timedelta_format(self)
         return self.strptime(dtype, format)  # type: ignore[return-value]
 

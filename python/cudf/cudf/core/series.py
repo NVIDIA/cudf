@@ -1438,6 +1438,15 @@ class Series(SingleColumnFrame, IndexedFrame):
     def __getitem__(self, arg):
         if isinstance(arg, slice):
             return self.iloc[arg]
+        elif (
+            isinstance(arg, tuple)
+            and isinstance(self.index, cudf.MultiIndex)
+            and any(
+                isinstance(key, slice) and key != slice(None) for key in arg
+            )
+        ):
+            # Only .loc supports bounded slices inside a MultiIndex tuple.
+            raise TypeError(f"Expected label or tuple of labels, got {arg}")
         elif is_integer(arg) and not (
             (
                 isinstance(self.index.dtype, CategoricalDtype)

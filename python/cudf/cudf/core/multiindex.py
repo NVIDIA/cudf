@@ -18,6 +18,7 @@ import pylibcudf as plc
 import cudf
 from cudf.api.extensions import no_default
 from cudf.api.types import is_integer, is_list_like, is_scalar
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import sorting
 from cudf.core.algorithms import factorize
 from cudf.core.column.column import ColumnBase, as_column
@@ -804,9 +805,244 @@ class MultiIndex(Index):
             ".where is not supported for MultiIndex operations"
         )
 
+    @staticmethod
+    def _is_row_mask(key) -> bool:
+        if isinstance(key, list) or (
+            isinstance(key, (np.ndarray, pd.Index, pd.Series))
+            and key.ndim == 1
+            and key.dtype == np.dtype("O")
+        ):
+            return len(key) > 0 and all(
+                isinstance(item, (bool, np.bool_)) for item in key
+            )
+        return (
+            not is_scalar(key)
+            and getattr(getattr(key, "dtype", None), "kind", None) == "b"
+        )
+
+    @staticmethod
+    def _datetime_bound(level, label, side):
+        # A partial string describes a whole interval in local time.
+        period = pd.Period(label)
+        stamp = period.start_time if side == "left" else period.end_time
+        tz = pd.Timestamp(label).tz
+        stamp = stamp.as_unit(level.unit)
+        if level.tz is not None:
+            # Compare instants in UTC, including bounds with an explicit
+            # offset different from the timezone of the level.
+            return stamp.tz_localize(tz or level.tz).tz_convert(None)
+        if tz is not None:
+            raise ValueError(
+                "The index must be timezone aware when indexing with "
+                "a date string with a UTC offset"
+            )
+        return stamp
+
+    @classmethod
+    def _level_slice_bound(cls, level, label, side):
+        if label is None:
+            return 0 if side == "left" else len(level)
+        if isinstance(level, cudf.DatetimeIndex) and isinstance(label, str):
+            label = cls._datetime_bound(level, label, side)
+            if level.tz is not None:
+                level = level.tz_convert(None)
+        return level.get_slice_bound(label, side)
+
+    @classmethod
+    def _datetime_matches(cls, level, dates, values):
+        # Partial dates can span several codes, even on unsorted levels.
+        if level.tz is not None:
+            dates = dates._utc_time
+        starts = []
+        exact = []
+        matches = None
+        for label in values:
+            if isinstance(label, str):
+                start = cls._datetime_bound(level, label, "left")
+                stop = cls._datetime_bound(level, label, "right")
+                current = ((dates >= start) & (dates <= stop)).fillna(False)
+                starts.append(start)
+            elif pd.isna(label):
+                current = dates.isnull()
+            else:
+                stamp = pd.Timestamp(label)
+                if stamp.tz is not None:
+                    stamp = stamp.tz_convert(None)
+                exact.append(stamp)
+                current = (dates == stamp).fillna(False)
+            if not current.any():
+                raise KeyError(label)
+            matches = current if matches is None else matches | current
+        # Only exact start timestamps determine pandas' requested order.
+        if level.tz is not None:
+            level = level.tz_convert(None)
+        if len(starts) != len(values):
+            # pandas does not coerce a mixed object key to datetimes when ranking.
+            starts = exact
+            if not starts:
+                return matches, ColumnBase.from_range(range(0))
+        wanted = as_column(level.get_indexer(as_column(starts)))
+        return matches, wanted.apply_retention_mask(wanted >= 0)
+
+    @classmethod
+    def _label_matches(cls, level, dates, codes, values):
+        if isinstance(level, cudf.DatetimeIndex):
+            if isinstance(
+                values, (cudf.Index, cudf.Series)
+            ) and is_dtype_obj_string(values.dtype):
+                values = values.to_arrow().to_pylist()
+            if (
+                isinstance(values, list)
+                or (
+                    isinstance(values, (np.ndarray, pd.Index, pd.Series))
+                    and values.dtype.kind in "OUS"
+                )
+            ) and any(isinstance(value, str) for value in values):
+                matches, wanted = cls._datetime_matches(level, dates, values)
+                return matches, wanted, codes
+
+        labels = as_column(values, nan_as_null=True)
+        if labels.null_count:
+            # Imported levels can use the gather sentinel instead
+            # of -1 for a missing value. Normalize for lookup and sorting.
+            codes = codes.clip(-1, None)
+        if labels.null_count == len(labels):
+            wanted = as_column(-1, length=len(labels))
+        else:
+            wanted = as_column(level.get_indexer(labels))
+        # A known label can still be unused in this index.
+        missing = ~wanted.isin(codes) | ((wanted == -1) & labels.notnull())
+        if missing.any():
+            pos = missing.find_first_value(True)
+            if isinstance(values, (cudf.Series, pd.Series)):
+                raise KeyError(values.iloc[pos])
+            raise KeyError(values[pos])
+        matches = codes.isin(wanted)
+        nonmissing = (
+            wanted.apply_retention_mask(labels.notnull())
+            if labels.null_count
+            else wanted
+        )
+        return matches, nonmissing, codes
+
+    def _masked_positions(self, index, row_tuple, max_length):
+        levels = index.levels
+        assert index._codes is not None
+        codes = index._codes.copy()
+
+        def lexsorted(depth):
+            return sorting.is_sorted(
+                codes[:depth],
+                ascending=[True] * depth,
+                na_position=["first"] * depth,
+            )
+
+        bounded = [
+            i
+            for i, key in enumerate(row_tuple)
+            if isinstance(key, slice) and key != slice(None)
+        ]
+        if bounded and not lexsorted(bounded[-1] + 1):
+            raise pd.errors.UnsortedIndexError(
+                f"MultiIndex must be lexsorted through level {bounded[-1]}"
+            )
+
+        # Intersect one selector at a time. Each mask is bounded by the
+        # row count, even for large lists on several sparse levels.
+        selected = None
+        order_keys = []
+        unordered = None  # No multi-label selector yet.
+        before_mask = True
+        for i, key in enumerate(row_tuple):
+            if self._is_row_mask(key):
+                matches = as_column(key)
+                if len(matches) != max_length:
+                    raise ValueError(
+                        "cannot index with a boolean indexer that is not the same length as the index"
+                    )
+                before_mask = False
+            elif isinstance(key, slice):
+                if key == slice(None):
+                    continue
+                if key.step not in (None, 1):
+                    raise NotImplementedError(
+                        "MultiIndex label slicing with a step is not supported"
+                    )
+                start = self._level_slice_bound(levels[i], key.start, "left")
+                stop = self._level_slice_bound(levels[i], key.stop, "right")
+                matches = (codes[i] >= start) & (codes[i] < stop)
+                before_mask = False
+            else:
+                values = (
+                    key
+                    if is_column_like(key)
+                    or (is_list_like(key) and not isinstance(key, tuple))
+                    else [key]
+                )
+                if not len(values):
+                    return ColumnBase.from_range(range(0))
+                matches, wanted, codes[i] = self._label_matches(
+                    levels[i], index._columns[i], codes[i], values
+                )
+                if len(values) > 1:
+                    # All lists can trigger reordering, even after a mask.
+                    unordered = unordered or not wanted.is_monotonic_increasing
+                if (
+                    before_mask
+                    and len(wanted)
+                    and (
+                        len(values) > 1
+                        or isinstance(levels[i], cudf.DatetimeIndex)
+                    )
+                ):
+                    order_keys.append((i, wanted))
+            if selected is None:
+                selected = matches
+            else:
+                selected = selected & matches
+                if (
+                    not isinstance(key, slice)
+                    and not selected.any()
+                    and matches.any()
+                ):
+                    raise KeyError(row_tuple)
+
+        positions = ColumnBase.from_range(range(max_length))
+        if selected is None:
+            return positions
+        positions = positions.apply_retention_mask(selected)
+        if (
+            unordered is None
+            or not order_keys
+            or not len(positions)
+            or (not unordered and lexsorted(index.nlevels))
+        ):
+            return positions
+        ranks = []
+        for i, key in order_keys:
+            # Like pandas, gather by level code so -1 uses the last rank.
+            size = len(levels[i])
+            rank = as_column(size, length=size, dtype=SIZE_TYPE_DTYPE)
+            unique = key.unique()
+            rank[unique] = ColumnBase.from_range(range(len(unique)))
+            ranks.append(rank.take(codes[i].take(positions)))
+        order = sorting.order_by(
+            ranks,
+            ascending=[True] * len(ranks),
+            na_position=["first"] * len(ranks),
+            stable=True,
+        )
+        return positions.take(ColumnBase.create(order, SIZE_TYPE_DTYPE))
+
     @_performance_tracking
     def _compute_validity_mask(self, index, row_tuple, max_length):
         """Computes the valid set of indices of values in the lookup"""
+        if isinstance(row_tuple, tuple) and any(
+            self._is_row_mask(key)
+            or (isinstance(key, slice) and key != slice(None))
+            for key in row_tuple
+        ):
+            return self._masked_positions(index, row_tuple, max_length)
         # An all-wildcard per-level key (every component ``slice(None)``, e.g.
         # ``df.loc[(slice(None), slice(None))]``) is an identity selection of
         # all rows. Handle it directly: skipping every component below would
@@ -815,25 +1051,10 @@ class MultiIndex(Index):
             isinstance(row, slice) and row == slice(None) for row in row_tuple
         ):
             return ColumnBase.from_range(range(max_length))
-        # The join path's pandas-matching semantics (cartesian-product of the
-        # per-level keys, de-duplicated indexer labels, deterministic
-        # result ordering, and strict KeyError for missing labels/combinations)
-        # are intentionally gated on ``mode.pandas_compatible`` rather than
-        # applied unconditionally. Ungating is correctness-safe (the cuDF unit
-        # suite passes either way), but it would change and slow down the
-        # classic (non-compatible) fast path:
-        #   * The deterministic ``sort_values`` was already gated here before
-        #     this code (see the original "deterministic order" comment and the
-        #     ``# TODO: Remove this after merge/join obtain deterministic
-        #     ordering`` note) -- the merge is order-unstable, so the sort is a
-        #     pandas-compat-only cost that classic mode deliberately skips.
-        #   * The per-level membership checks add a GPU scan per level, and the
-        #     multi-level monotonic check needs a host round-trip
-        #     (``to_pandas().apply(tuple, ...)``), on every ``.loc`` call.
-        #   * The classic join preserves its historical behavior (positional
-        #     zip, no dedup, empty-result instead of KeyError on a missing
-        #     combination).
-        pandas_compatible = cudf.get_option("mode.pandas_compatible")
+        # A tuple containing a mask or a bounded slice selects each
+        # remaining level independently in both modes. Keep the legacy
+        # positional lookup for plain list tuples in default mode.
+        cartesian = cudf.get_option("mode.pandas_compatible")
         if type(row_tuple) is tuple and len(row_tuple) <= index.nlevels:
             columns = index._columns[: len(row_tuple)]
             if all(
@@ -875,7 +1096,7 @@ class MultiIndex(Index):
                         raise KeyError(key)
                 raise KeyError(row_tuple)
 
-        if pandas_compatible:
+        if cartesian:
             # Build the lookup as the cartesian product, in key order, of the
             # per-level key lists (pandas semantics). A positional zip of the
             # level lists would only match the diagonal combinations.
@@ -896,7 +1117,6 @@ class MultiIndex(Index):
                 for j, pos in enumerate(positions)
             }
         else:
-            # TODO: A non-slice(None) will probably raise in as_column
             lookup_dict = {
                 i: as_column(row)
                 for i, row in enumerate(row_tuple)
@@ -922,12 +1142,10 @@ class MultiIndex(Index):
             ],
             axis=1,
         )
-        # Sort indices in pandas compatible mode
-        # because we want the indices to be fetched
-        # in a deterministic order.
+        # Sort Cartesian selections deterministically.
         # TODO: Remove this after merge/join
         # obtain deterministic ordering.
-        if pandas_compatible:
+        if cartesian:
             # Drop duplicate lookup keys so that duplicate labels in the
             # indexer do not cause a cartesian explosion in the merge
             # (pandas GH#40978).
@@ -943,9 +1161,11 @@ class MultiIndex(Index):
                     or lookup._columns[0].is_monotonic_increasing
                 )
             else:
-                lookup_monotonic = pd.MultiIndex.from_frame(
-                    lookup.to_pandas()
-                ).is_monotonic_increasing
+                lookup_monotonic = sorting.is_sorted(
+                    lookup._columns,
+                    ascending=[True] * lookup._num_columns,
+                    na_position=["first"] * lookup._num_columns,
+                )
             natural_order = lookup_monotonic and index.is_monotonic_increasing
             lookup_order = "_" + "_".join(map(str, lookup._column_names))
             lookup[lookup_order] = ColumnBase.from_range(range(len(lookup)))
@@ -958,7 +1178,7 @@ class MultiIndex(Index):
         else:
             postprocess = lambda r: r  # noqa: E731
         result = postprocess(lookup.merge(data_table))["idx"]
-        if pandas_compatible:
+        if cartesian:
             # Every requested label (scalar or list element) must exist in its
             # level, and the requested combination must match at least one
             # row; otherwise pandas raises KeyError.
@@ -1035,14 +1255,13 @@ class MultiIndex(Index):
         return self._compute_validity_mask(index, row_tuple, max_length)
 
     @_performance_tracking
-    def _index_and_downcast(self, result, index, index_key, per_level=False):
+    def _index_and_downcast(self, result, indices, index_key, per_level=False):
+        index = result.index
         if isinstance(index_key, (numbers.Number, slice)):
             index_key = (index_key,)
         # A bare slice or list-like of level-0 labels (not a per-level tuple)
-        # keeps every level; only set the index on a DataFrame result.
+        # keeps every level.
         if not isinstance(index_key, tuple):
-            if isinstance(result, cudf.DataFrame):
-                result.index = index
             return result
 
         nlevels = index.nlevels
@@ -1053,16 +1272,35 @@ class MultiIndex(Index):
             # On a 1-level MultiIndex, keep the result as-is (a DataFrame with
             # the MultiIndex preserved) rather than dropping the level or
             # downcasting to a Series.
-            if isinstance(result, cudf.DataFrame):
-                result.index = index
             return result
+
+        if any(
+            is_list_like(key)
+            or self._is_row_mask(key)
+            or (isinstance(key, slice) and key != slice(None))
+            for key in index_key
+        ):
+            # A nested selection keeps every level on pandas 3.0. Pandas
+            # 3.1 drops scalar levels only for list selectors without a
+            # slice or a positional row mask.
+            per_level = (
+                per_level
+                and PANDAS_GE_31
+                and not any(
+                    isinstance(key, slice) or self._is_row_mask(key)
+                    for key in index_key
+                )
+            )
 
         if per_level:
             # Series.loc / DataFrame "Form A" (a single per-level tuple): drop
             # exactly the levels selected by a SCALAR, positionally; keep the
             # levels selected by a slice or a list-like.
-            sel = list(index_key) + [slice(None)] * (nlevels - len(index_key))
-            keep = [i for i, s in enumerate(sel) if not is_scalar(s)]
+            keep = [
+                i
+                for i in range(nlevels)
+                if i >= len(index_key) or not is_scalar(index_key[i])
+            ]
         else:
             # DataFrame two-axis ``loc[rowkey, colkey]``: an all-scalar partial
             # row tuple drops that many LEADING levels (pandas' all-or-nothing
@@ -1092,7 +1330,13 @@ class MultiIndex(Index):
                 )
             return result
 
-        if len(keep) == 1:
+        if len(keep) == nlevels:
+            # A gather retains the row data but can discard the original
+            # level dictionaries, including unused labels and their order.
+            if index._codes is None and self._codes is not None:
+                index._codes = [code.take(indices) for code in self._codes]
+                index._levels = self._levels
+        elif len(keep) == 1:
             result.index = cudf.Index._from_column(
                 cols[keep[0]], name=names[keep[0]]
             )
@@ -1158,7 +1402,7 @@ class MultiIndex(Index):
             indices = cudf.Series(valid_indices)
         result = df.take(indices)
         final = self._index_and_downcast(
-            result, result.index, row_tuple, per_level=per_level
+            result, indices._column, row_tuple, per_level=per_level
         )
         return final
 
@@ -1176,7 +1420,8 @@ class MultiIndex(Index):
             # drop any slice(None) from the end:
             indexer = tuple(
                 itertools.dropwhile(
-                    lambda x: x == slice(None), reversed(indexer)
+                    lambda x: isinstance(x, slice) and x == slice(None),
+                    reversed(indexer),
                 )
             )[::-1]
 

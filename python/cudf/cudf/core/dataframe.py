@@ -355,7 +355,17 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
         if isinstance(key[0], Iterator):
             # Validation and per-column assignment must reuse the same labels.
             key = (list(key[0]), key[1])
+        if isinstance(key[1], Iterator):
+            # Staging and warning retries need the same column selection.
+            key = (key[0], list(key[1]))
 
+        # Distinct NaNs denote the same column. Search the stored labels
+        # because converting wide integers to float can collapse other keys.
+        if isinstance(key[1], (float, np.floating)) and np.isnan(key[1]):
+            for name in self._frame._column_names:
+                if isinstance(name, (float, np.floating)) and np.isnan(name):
+                    key = key[0], name
+                    break
         try:
             columns_df = self._frame._get_columns_by_label(key[1])
         except KeyError:
@@ -401,12 +411,7 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                 try:
                     # Row indexers must be validated even when no columns
                     # are selected. Use the index as a Series in that case.
-                    row_series = (
-                        self._frame[columns_df._column_names[0]]
-                        if columns_df._num_columns
-                        else self._frame.index.to_series()
-                    )
-                    row_key = row_series.loc._loc_to_iloc(key[0])
+                    row_key = self._row_positions(key[0])
                     # Empty positional selections are no-ops before
                     # validating the scalar's dtype. A full-column
                     # assignment can still change an empty frame's dtype.
@@ -442,11 +447,25 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                     if not is_scalar(key[0]):
                         raise
                     if not columns_df._num_columns:
+                        if (
+                            PANDAS_GE_31
+                            and not self._frame._num_columns
+                            and isinstance(key[1], slice)
+                            and key[1] == slice(None)
+                        ):
+                            self._frame.index = self._index_with_new_label(
+                                key[0]
+                            )
                         return
-                    # TODO: There is a potential bug here if the inplace modifications
-                    # done above fail half-way we are left with a partially modified
-                    # frame. Need to handle this case better.
-                    self.append_new_row(key, value, columns_df=columns_df)
+                    if self._try_staged_loc_append(
+                        key[0] if row_only else key, value
+                    ):
+                        return
+                    self.append_new_row(
+                        key,
+                        itertools.repeat(value, columns_df._num_columns),
+                        columns_df=columns_df,
+                    )
 
             elif isinstance(value, cudf.DataFrame):
                 if value.shape != self._frame.loc[key[0]].shape:
@@ -556,6 +575,15 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                                 self._frame[col].loc[key[0]] = value
                             else:
                                 self._frame[col].loc[key[0]] = value[i]
+
+    def _row_positions(self, row):
+        frame = self._frame
+        series = (
+            Series._from_column(frame._columns[0], index=frame.index)
+            if frame._num_columns
+            else frame.index.to_series()
+        )
+        return series.loc._loc_to_iloc(row)
 
 
 class _DataFrameAtIndexer(_DataFrameLocIndexer):

@@ -6,6 +6,7 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/default_stream.hpp>
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/scalar_column_view.hpp>
@@ -534,9 +535,11 @@ TEST_F(ReduceUdf, StringStateAndOutput)
       auto expected_length = na ? wrapper<int32_t>{length} : wrapper<int32_t>{{length}, {valid}};
       cudf::reduce_input inputs[]{input->view()};
 
-      auto result = cudf::reduce(udf, inputs, states, outputs);
+      auto stream = cudf::test::get_default_stream();
+      auto result = cudf::reduce(udf, inputs, states, outputs, {}, stream);
       ASSERT_EQ(result.size(), std::size(outputs));
       if (!test.expected_max.empty()) { EXPECT_NE(result[0]->view().head(), input->view().head()); }
+      stream.synchronize();
       input.reset();  // The result must own its characters after the input is destroyed.
       CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[0], expected_max);
       CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[1], expected_length);

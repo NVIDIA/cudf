@@ -504,10 +504,38 @@ public class DecimalColumnVectorTest extends CudfTestBase {
          ColumnVector rhs = ColumnVector.decimalFromInts(0, 8, -8);
          ColumnVector halfUp = lhs.divideDecimal(rhs, outType, ErrorPolicy.NULLIFY, RoundMode.HALF_UP);
          ColumnVector halfEven = lhs.divideDecimal(rhs, outType, ErrorPolicy.NULLIFY, RoundMode.HALF_EVEN);
+         ColumnVector byDefault = lhs.divideDecimal(rhs, outType, ErrorPolicy.NULLIFY);
          ColumnVector expectedHalfUp = ColumnVector.decimalFromLongs(-2, 13L, -13L);
          ColumnVector expectedHalfEven = ColumnVector.decimalFromLongs(-2, 12L, -12L)) {
       assertColumnsAreEqual(expectedHalfUp, halfUp);
       assertColumnsAreEqual(expectedHalfEven, halfEven);
+      assertColumnsAreEqual(expectedHalfUp, byDefault);
+    }
+  }
+
+  @Test
+  public void testDivideDecimalEmpty() {
+    DType outType = DType.create(DType.DTypeEnum.DECIMAL64, -4);
+    try (ColumnVector lhs = ColumnVector.decimalFromInts(-2);
+         ColumnVector rhs = ColumnVector.decimalFromInts(-1);
+         Scalar scalar = Scalar.fromDecimal(-1, 10);
+         ColumnVector columnColumn = lhs.divideDecimal(rhs, outType, ErrorPolicy.NULLIFY);
+         ColumnVector columnScalar = lhs.divideDecimal(scalar, outType, ErrorPolicy.NULLIFY);
+         ColumnVector scalarColumn = scalar.divideDecimal(rhs, outType, ErrorPolicy.NULLIFY);
+         ColumnVector expected = ColumnVector.decimalFromLongs(-4)) {
+      assertColumnsAreEqual(expected, columnColumn);
+      assertColumnsAreEqual(expected, columnScalar);
+      assertColumnsAreEqual(expected, scalarColumn);
+    }
+  }
+
+  @Test
+  public void testDivideDecimalColumnColumnRowCountMismatch() {
+    DType outType = DType.create(DType.DTypeEnum.DECIMAL32, -1);
+    try (ColumnVector lhs = ColumnVector.decimalFromInts(-1, 25, 35);
+         ColumnVector rhs = ColumnVector.decimalFromInts(0, 2)) {
+      assertThrows(AssertionError.class,
+          () -> lhs.divideDecimal(rhs, outType, ErrorPolicy.NULLIFY).close());
     }
   }
 
@@ -618,9 +646,9 @@ public class DecimalColumnVectorTest extends CudfTestBase {
   public void testDivideDecimalColumnColumnPropagate() {
     DType outType = DType.create(DType.DTypeEnum.DECIMAL32, -1);
     DType intType = DType.create(DType.DTypeEnum.DECIMAL32, 0);
-    // 2.5/2, null/1 and 1.0/null succeed, since null inputs are not errors
+    // 2.5/2, null/0 and 1.0/null succeed, since null inputs are not errors, even over a zero divisor
     try (ColumnVector lhs = ColumnVector.decimalFromBoxedInts(-1, 25, null, 10);
-         ColumnVector rhs = ColumnVector.decimalFromBoxedInts(0, 2, 1, null);
+         ColumnVector rhs = ColumnVector.decimalFromBoxedInts(0, 2, 0, null);
          ColumnVector zeros = ColumnVector.decimalFromBoxedInts(0, 0, 1, null);
          ColumnVector tooLarge = ColumnVector.decimalFromInts(0, 1000000000);
          ColumnVector ones = ColumnVector.decimalFromInts(0, 1);
@@ -645,11 +673,15 @@ public class DecimalColumnVectorTest extends CudfTestBase {
     DType intType = DType.create(DType.DTypeEnum.DECIMAL32, 0);
     // 2.5/1, null/1 and 1.0/1
     try (ColumnVector lhs = ColumnVector.decimalFromBoxedInts(-1, 25, null, 10);
+         ColumnVector nulls = ColumnVector.decimalFromBoxedInts(-1, null, null);
          ColumnVector tooLarge = ColumnVector.decimalFromInts(0, 1000000000);
          Scalar zero = Scalar.fromDecimal(0, 0);
          Scalar one = Scalar.fromDecimal(0, 1);
-         ColumnVector result = lhs.divideDecimal(one, outType, ErrorPolicy.PROPAGATE)) {
+         ColumnVector result = lhs.divideDecimal(one, outType, ErrorPolicy.PROPAGATE);
+         // null/0 is null, since null inputs are not errors, even over a zero divisor
+         ColumnVector nullsOverZero = nulls.divideDecimal(zero, outType, ErrorPolicy.PROPAGATE)) {
       assertColumnsAreEqual(lhs, result);
+      assertColumnsAreEqual(nulls, nullsOverZero);
       assertThrowsWithMessageMatching(CudfException.class, DIVISION_BY_ZERO_AT_ROW_0,
           () -> lhs.divideDecimal(zero, outType, ErrorPolicy.PROPAGATE));
       assertThrowsWithMessageMatching(CudfException.class, OVERFLOW_AT_ROW_0,
@@ -663,12 +695,18 @@ public class DecimalColumnVectorTest extends CudfTestBase {
     DType intType = DType.create(DType.DTypeEnum.DECIMAL32, 0);
     // 1/2, 1/1 and 1/null
     try (Scalar one = Scalar.fromDecimal(0, 1);
+         Scalar nullScalar = Scalar.fromNull(DType.create(DType.DTypeEnum.DECIMAL32, 0));
          Scalar tooLarge = Scalar.fromDecimal(0, 1000000000);
          ColumnVector rhs = ColumnVector.decimalFromBoxedInts(0, 2, 1, null);
          ColumnVector zeros = ColumnVector.decimalFromBoxedInts(0, 0, 1, null);
          ColumnVector result = one.divideDecimal(rhs, outType, ErrorPolicy.PROPAGATE);
-         ColumnVector expected = ColumnVector.decimalFromBoxedInts(-1, 5, 10, null)) {
+         ColumnVector expected = ColumnVector.decimalFromBoxedInts(-1, 5, 10, null);
+         // null/0, null/1 and null/null are null, since null inputs are not errors
+         ColumnVector nullOverZeros = nullScalar.divideDecimal(zeros, outType,
+             ErrorPolicy.PROPAGATE);
+         ColumnVector expectedAllNull = ColumnVector.decimalFromBoxedInts(-1, null, null, null)) {
       assertColumnsAreEqual(expected, result);
+      assertColumnsAreEqual(expectedAllNull, nullOverZeros);
       assertThrowsWithMessageMatching(CudfException.class, DIVISION_BY_ZERO_AT_ROW_0,
           () -> one.divideDecimal(zeros, outType, ErrorPolicy.PROPAGATE));
       // 1000000000/2 fits, so the first overflow is 1000000000/1

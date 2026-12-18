@@ -1453,7 +1453,8 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @param policy  how failing rows are handled
    * @param mode    the rounding mode to use
    * @return a new column of type {@code outType} containing the quotients
-   * @throws CudfException if either input or {@code outType} is not a decimal type, or if
+   * @throws CudfException if either input or {@code outType} is not a decimal type, if
+   *                       {@code rhs} has a different number of rows than this column, or if
    *                       {@code policy} is {@link ErrorPolicy#PROPAGATE} and any row fails
    */
   public final ColumnVector divideDecimal(ColumnView rhs, DType outType, ErrorPolicy policy,

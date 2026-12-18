@@ -3,6 +3,7 @@
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import cudf
@@ -66,3 +67,23 @@ def test_calendar_fields_reject_local_time_overflow(ticks, zone, field):
     actual = cudf.DatetimeIndex(values).tz_localize("UTC").tz_convert(zone)
     with pytest.raises(pd.errors.OutOfBoundsDatetime):
         getattr(actual, field)
+
+
+def test_datetimeindex_explicit_timezone_none():
+    source = pd.date_range("2020-01-01", periods=2, tz="UTC")
+    with pytest.raises(ValueError, match="incompatible with 'tz=None'"):
+        cudf.DatetimeIndex(cudf.from_pandas(source), tz=None)
+    with pytest.raises(ValueError, match="timezone-aware dtype and tz=None"):
+        cudf.DatetimeIndex([], tz=None, dtype=source.dtype)
+    pd.testing.assert_index_equal(
+        cudf.DatetimeIndex(source).to_pandas(), source
+    )
+
+
+def test_datetimeindex_explicit_timezone_none_arrow():
+    dtype = pd.ArrowDtype(pa.timestamp("s", tz="UTC"))
+    source = cudf.from_pandas(pd.Series([0, 1], dtype=dtype))
+    with pytest.raises(ValueError, match="incompatible with 'tz=None'"):
+        cudf.DatetimeIndex(source, tz=None)
+    with pytest.raises(ValueError, match="timezone-aware dtype and tz=None"):
+        cudf.DatetimeIndex([], tz=None, dtype=dtype)

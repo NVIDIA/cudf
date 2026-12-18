@@ -13,7 +13,7 @@
 #include <cudf/detail/sizes_to_offsets_iterator.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/grid_1d.cuh>
-#include <cudf/strings/detail/gather.cuh>
+#include <cudf/strings/detail/gather.hpp>
 #include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/strings_column_view.hpp>
@@ -254,7 +254,7 @@ auto make_strings_children_copy_unmatched(SizeAndExecuteFunction fn,
 
   // copy the rows without a match directly from the input
   copy_unchanged_rows(
-    input, matched.data(), chars.data(), d_out_offsets, char_bytes / strings_count, stream);
+    input, matched.data(), chars.data(), offsets->view(), char_bytes / strings_count, stream);
 
   // run the regex again on only the matched rows to write their output
   fn.d_chars   = chars.data();

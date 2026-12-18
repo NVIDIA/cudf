@@ -12,11 +12,12 @@ rapids-logger "Configuring conda strict channel priority"
 conda config --set channel_priority strict
 
 rapids-logger "Downloading artifacts from previous jobs"
-CPP_CHANNEL=$(rapids-download-from-github "$(rapids-artifact-name conda_cpp libcudf cudf --cuda "$RAPIDS_CUDA_VERSION")")
-PYTHON_CHANNEL=$(rapids-download-from-github "$(rapids-artifact-name conda_python cudf cudf --stable --cuda "$RAPIDS_CUDA_VERSION")")
-PYTHON_NOARCH_CHANNEL=$(rapids-download-from-github "$(rapids-artifact-name conda_python cudf cudf --pure --arch any --cuda "$RAPIDS_CUDA_VERSION")")
+CPP_CHANNEL="${CPP_CHANNEL:-$(rapids-download-from-github "$(rapids-artifact-name conda_cpp libcudf cudf --cuda "$RAPIDS_CUDA_VERSION")")}"
+PYTHON_CHANNEL="${PYTHON_CHANNEL:-$(rapids-download-from-github "$(rapids-artifact-name conda_python cudf cudf --stable --cuda "$RAPIDS_CUDA_VERSION")")}"
+PYTHON_NOARCH_CHANNEL="${PYTHON_NOARCH_CHANNEL:-$(rapids-download-from-github "$(rapids-artifact-name conda_python cudf cudf --pure --arch any --cuda "$RAPIDS_CUDA_VERSION")")}"
 
-rapids-logger "Generate Python testing dependencies"
+CONDA_ENV_NAME="${CONDA_ENV_NAME:-test}"
+rapids-logger "Generate Python testing dependencies (${CONDA_ENV_NAME})"
 
 ENV_YAML_DIR="$(mktemp -d)"
 
@@ -47,11 +48,11 @@ CMD+=(--matrix "${DEPENDENCY_MATRIX}")
 
 "${CMD[@]}" | tee "${ENV_YAML_DIR}/env.yaml"
 
-rapids-mamba-retry env create --yes -f "${ENV_YAML_DIR}/env.yaml" -n test
+rapids-mamba-retry env create --yes -f "${ENV_YAML_DIR}/env.yaml" -n "${CONDA_ENV_NAME}"
 
 # Temporarily allow unbound variables for conda activation.
 set +u
-conda activate test
+conda activate "${CONDA_ENV_NAME}"
 set -u
 
 RESULTS_DIR=${RAPIDS_TESTS_DIR:-"$(mktemp -d)"}

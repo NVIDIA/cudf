@@ -1253,8 +1253,6 @@ NODEIDS_THAT_FAIL = {
     "tests/frame/test_arithmetic.py::TestFrameFlexArithmetic::test_arith_flex_frame_corner[python]": "TODO: Add a reason for failure",
     "tests/frame/test_arithmetic.py::TestFrameFlexArithmetic::test_broadcast_multiindex[numexpr-None]": "TODO: Add a reason for failure",
     "tests/frame/test_arithmetic.py::TestFrameFlexArithmetic::test_broadcast_multiindex[python-None]": "TODO: Add a reason for failure",
-    "tests/frame/test_arithmetic.py::TestFrameFlexArithmetic::test_frame_multiindex_operations_part_align_axis1[numexpr]": "AssertionError: DataFrame.columns are different",
-    "tests/frame/test_arithmetic.py::TestFrameFlexArithmetic::test_frame_multiindex_operations_part_align_axis1[python]": "AssertionError: DataFrame.columns are different",
     "tests/frame/test_arithmetic.py::test_arithmetic_multiindex_align[numexpr]": "TODO: Add a reason for failure",
     "tests/frame/test_arithmetic.py::test_arithmetic_multiindex_align[python]": "TODO: Add a reason for failure",
     "tests/frame/test_arithmetic.py::test_arithmetic_multiindex_column_align[numexpr]": "AssertionError: DataFrame.columns are different",

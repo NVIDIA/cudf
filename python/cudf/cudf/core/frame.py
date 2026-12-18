@@ -7,7 +7,7 @@ import itertools
 import operator
 import warnings
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Self
 
 import cupy
 import numpy as np
@@ -31,6 +31,7 @@ from cudf.core.column import (
     ColumnBase,
     access_columns,
     as_column,
+    column_empty,
     deserialize_columns,
     serialize_columns,
 )
@@ -42,6 +43,7 @@ from cudf.core.dtype.validators import (
 from cudf.core.mixins import BinaryOperand, Scannable
 from cudf.utils.dtypes import (
     _is_dtypes_object_mixed_with_bool_with_numeric_or_datetime_with_timedelta,
+    cudf_dtype_to_pa_type,
     dtype_from_pylibcudf_column,
     find_common_type,
     is_pandas_nullable_extension_dtype,
@@ -62,6 +64,33 @@ if TYPE_CHECKING:
     from cudf._typing import Axis, Dtype, DtypeObj, ScalarLike
     from cudf.core.buffer import Buffer
     from cudf.core.series import Series
+
+
+class _BroadcastFills(NamedTuple):
+    """Fill values converted to each operand's dtype before promotion."""
+
+    left: Any
+    right: Any
+
+
+class _BroadcastScalar(NamedTuple):
+    """A typed scalar that expands only while its result column is computed."""
+
+    value: Any
+    dtype: DtypeObj
+    result_dtype: DtypeObj | None = None
+
+    def to_column(self, size: int) -> ColumnBase:
+        if self.value is pd.NA or self.value is None:
+            return column_empty(size, dtype=self.dtype)
+        if isinstance(self.value, pa.Scalar):
+            scalar = self.value.cast(cudf_dtype_to_pa_type(self.dtype))
+            # Arrow scalar cache keys conflate +0.0 and -0.0.
+            return ColumnBase.create(
+                plc.Column.from_scalar(plc.Scalar.from_arrow(scalar), size),
+                self.dtype,
+            )
+        return as_column(self.value, dtype=self.dtype, length=size)
 
 
 class Frame(BinaryOperand, Scannable, Serializable):
@@ -1791,12 +1820,35 @@ class Frame(BinaryOperand, Scannable, Serializable):
             col,
             (left_column, right_column, reflect, fill_value),
         ) in operands.items():
+            result_dtype = None
+            if isinstance(right_column, _BroadcastScalar):
+                result_dtype = right_column.result_dtype
+                right_column = right_column.to_column(len(left_column))
+                if (
+                    fn == "__floordiv__"
+                    and fill_value is None
+                    and isinstance(right_column.dtype, pd.ArrowDtype)
+                    and right_column.dtype.kind in "iu"
+                    and left_column.dtype.kind in "iu"
+                ):
+                    # A zero divisor cannot raise when every dividend is null.
+                    dividend = right_column if reflect else left_column
+                    if not dividend.valid_count:
+                        output[col] = column_empty(
+                            len(left_column),
+                            dtype=result_dtype or dividend.dtype,
+                        )
+                        continue
             output_mask: Buffer | None = None
             output_null_count: int | None = None
             left_is_column = isinstance(left_column, ColumnBase)
             right_is_column = isinstance(right_column, ColumnBase)
             if fill_value is not None:
                 if left_is_column and right_is_column:
+                    if isinstance(fill_value, _BroadcastFills):
+                        left_fill, right_fill = fill_value
+                    else:
+                        left_fill = right_fill = fill_value
                     # ``has_nulls(include_nan=True)`` covers both validity-mask
                     # nulls and NaN-as-null floats (the latter is how columns
                     # are represented in ``mode.pandas_compatible``).
@@ -1812,12 +1864,23 @@ class Frame(BinaryOperand, Scannable, Serializable):
                         output_mask, output_null_count = (
                             output_validity.as_mask()
                         )
-                        left_column = left_column.fillna(fill_value)
-                        right_column = right_column.fillna(fill_value)
+                        left_column = left_column.fillna(left_fill)
+                        right_column = right_column.fillna(right_fill)
+                        # Arrow checks for zero divisors before the result
+                        # mask is applied. Never divide at a shared null.
+                        if fn == "__floordiv__" and output_null_count:
+                            if reflect:
+                                left_column = left_column.set_mask(
+                                    output_mask, output_null_count
+                                )
+                            else:
+                                right_column = right_column.set_mask(
+                                    output_mask, output_null_count
+                                )
                     elif left_has_nulls:
-                        left_column = left_column.fillna(fill_value)
+                        left_column = left_column.fillna(left_fill)
                     elif right_has_nulls:
-                        right_column = right_column.fillna(fill_value)
+                        right_column = right_column.fillna(right_fill)
                 elif left_is_column:
                     if left_column.has_nulls(include_nan=True):
                         left_column = left_column.fillna(fill_value)
@@ -1848,8 +1911,21 @@ class Frame(BinaryOperand, Scannable, Serializable):
                 )
 
             if output_mask is not None:
+                # Arithmetic itself can produce additional nulls (e.g. 0 / 0).
+                if outcol.has_nulls():
+                    output_mask, output_null_count = (
+                        output_validity & outcol.is_valid()
+                    ).as_mask()
                 outcol = outcol.set_mask(output_mask, output_null_count)
 
+            if result_dtype is not None and outcol.dtype != result_dtype:
+                if outcol.valid_count and not outcol.can_cast_safely(
+                    result_dtype
+                ):
+                    raise pa.ArrowInvalid(
+                        f"Integer out of range for {result_dtype}"
+                    )
+                outcol = outcol.astype(result_dtype)
             output[col] = outcol
 
         return output
@@ -1875,6 +1951,8 @@ class Frame(BinaryOperand, Scannable, Serializable):
 
         data: list[dict[Any, ColumnBase]] = [{} for _ in range(ufunc.nout)]
         for name, (left, right, _, _) in operands.items():
+            if isinstance(right, _BroadcastScalar):
+                right = right.to_column(len(left))
             with access_columns(
                 *(col for col in (left, right) if isinstance(col, ColumnBase)),
                 mode="read",

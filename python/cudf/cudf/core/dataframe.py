@@ -80,6 +80,7 @@ from cudf.core.dtypes import (
     StructDtype,
     recursively_update_struct_names,
 )
+from cudf.core.frame import _BroadcastScalar
 from cudf.core.groupby.groupby import DataFrameGroupBy, groupby_doc_template
 from cudf.core.index import (
     CategoricalIndex,
@@ -2569,6 +2570,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         index = self.index
         fill_requires_key = False
         left_default: Any = False
+        left_default_fill = fill_value
         equal_columns = False
         ca_attributes: dict[str, Any] = {}
 
@@ -2598,10 +2600,89 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     "whose columns & index are same respectively, "
                     "please reindex."
                 )
-            rhs = dict(zip(other_pd_index, other.to_numpy(), strict=True))
-            # For keys in right but not left, perform binops between NaN (not
-            # NULL!) and the right value (result is NaN).
-            left_default = as_column(np.nan, length=len(self))
+            categorical_series = (
+                PANDAS_GE_31
+                and isinstance(other.dtype, CategoricalDtype)
+                and cudf.get_option("mode.pandas_compatible")
+            )
+            if categorical_series:
+                if fn not in _EQUALITY_OPS:
+                    raise NotImplementedError(
+                        "Cannot broadcast a categorical Series in pandas-compatible mode. "
+                        "To operate on the category values, first cast the Series to "
+                        "its cat.categories.dtype."
+                    )
+                for col in lhs.columns:
+                    if isinstance(col.dtype, CategoricalDtype):
+                        if col.dtype != other.dtype:
+                            raise TypeError(
+                                "Categoricals can only be compared with the same type"
+                            )
+                    elif isinstance(col.dtype, np.dtype) and fn not in {
+                        "__eq__",
+                        "__ne__",
+                    }:
+                        raise TypeError(
+                            f"Cannot compare a Categorical for op {fn} with an array"
+                        )
+            aligned_rhs_dtype = other.dtype
+            missing_columns = not other_pd_index.isin(self_pd_columns).all()
+            rhs_values = other.to_numpy()
+            if categorical_series and other._column.has_nulls():
+                # A missing category must compare as a null code. A
+                # scalar NaN cannot be encoded in integer categories.
+                rhs_values = (
+                    _BroadcastScalar(None, other.dtype)
+                    if pd.isna(value)
+                    and name in lhs
+                    and isinstance(lhs[name].dtype, CategoricalDtype)
+                    else value
+                    for name, value in zip(
+                        other_pd_index, rhs_values, strict=True
+                    )
+                )
+            elif PANDAS_GE_31 and fill_value is not None:
+                if (
+                    isinstance(other.dtype, np.dtype)
+                    and other.dtype.kind in "iu"
+                    and not self_pd_columns.isin(other_pd_index).all()
+                ):
+                    # pandas aligns the Series first. An introduced NaN
+                    # promotes every NumPy integer operand to float64.
+                    aligned_rhs_dtype = np.dtype("float64")
+                    rhs_values = rhs_values.astype(aligned_rhs_dtype)
+                rhs_values = (
+                    value
+                    if name in lhs
+                    and isinstance(aligned_rhs_dtype, np.dtype)
+                    and aligned_rhs_dtype.kind in "iuf"
+                    and lhs[name].dtype == aligned_rhs_dtype
+                    and not pd.isna(value)
+                    else _BroadcastScalar(value, aligned_rhs_dtype)
+                    for name, value in zip(
+                        other_pd_index, rhs_values, strict=True
+                    )
+                )
+            if missing_columns:
+                missing_dtype = np.dtype("float64")
+                if PANDAS_GE_31 and fill_value is not None and len(lhs):
+                    first_dtype = lhs.columns[0].dtype
+                    if (
+                        isinstance(first_dtype, np.dtype)
+                        and first_dtype.kind == "f"
+                        and all(
+                            col.dtype == first_dtype for col in lhs.columns
+                        )
+                    ):
+                        missing_dtype = first_dtype
+                left_default = as_column(
+                    np.nan, dtype=missing_dtype, length=len(self)
+                )
+            rhs = dict(zip(other_pd_index, rhs_values, strict=True))
+            if PANDAS_GE_31 and fill_value is not None:
+                for name in lhs:
+                    if name not in rhs:
+                        rhs[name] = _BroadcastScalar(None, aligned_rhs_dtype)
             equal_columns = other_pd_index.equals(self_pd_columns)
             if equal_columns:
                 ca_attributes = _fill_same_ca_attributes(
@@ -2663,7 +2744,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if left_default is not False:
             for k, v in rhs.items():
                 if k not in lhs:
-                    operands[k] = (left_default, v, reflect, None)
+                    operands[k] = (
+                        left_default,
+                        v,
+                        reflect,
+                        left_default_fill
+                        if PANDAS_GE_31 and isinstance(other, Series)
+                        else None,
+                    )
 
         if not equal_columns:
             if isinstance(other, DataFrame):

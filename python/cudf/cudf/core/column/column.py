@@ -1393,7 +1393,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             return False
         elif self is other:
             return True
-        elif check_dtypes and self.dtype != other.dtype:
+        elif check_dtypes and self._pandas_dtype != other._pandas_dtype:
             return False
         elif not check_dtypes and not _can_values_be_equal(
             self.dtype, other.dtype

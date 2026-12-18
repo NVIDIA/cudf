@@ -116,6 +116,22 @@ def test_wide_arrow_scalar_expansion_stays_exact(indexer, dtype, value):
     assert actual["a"].to_arrow().to_pylist() == [1, value]
 
 
+@pytest.mark.parametrize("size", [0, 1])
+def test_loc_append_unselected_boolean(size):
+    expected = pd.DataFrame(
+        {"x": np.arange(size, dtype=float), "flag": np.ones(size, dtype=bool)}
+    )
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        with expect_warning_if(
+            PANDAS_GE_31, pd.errors.Pandas4Warning, match="incompatible dtype"
+        ):
+            frame.loc[size, "x"] = 2.0
+    pd.testing.assert_series_equal(actual.dtypes, expected.dtypes)
+    pd.testing.assert_frame_equal(actual.to_pandas(), expected)
+    assert np.isnan(actual.loc[size, "flag"])
+
+
 @pytest.mark.parametrize("indexer", ["at", "loc"])
 @pytest.mark.parametrize("compatible", [False, True])
 def test_partial_boolean_column_expansion(indexer, compatible):
@@ -557,6 +573,21 @@ def test_loc_expanded_boolean_cast(copy, filled):
         assert result.dtypes["flag"] == np.dtype("bool")
         assert actual.copy(deep=copy).dtypes["flag"] == np.dtype("object")
         assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("as_series", [False, True])
+def test_loc_expanded_boolean_equals(as_series):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"a": [1, 2]})
+        frame.loc[0, "flag"] = True
+        expanded = frame["flag" if as_series else ["flag"]].iloc[:1]
+        plain = expanded.astype(bool)
+        assert not expanded.equals(plain)
+        assert not plain.equals(expanded)
+        assert expanded.equals(expanded.copy())
+        assert expanded._columns[0].equals(
+            plain._columns[0], check_dtypes=False
+        )
 
 
 @pytest.mark.parametrize("dtype", ["bool", "boolean", "bool[pyarrow]"])

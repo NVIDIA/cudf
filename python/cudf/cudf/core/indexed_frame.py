@@ -445,13 +445,11 @@ class _FrameIndexer:
         self._frame._data, self._frame._index = data, idx_copy
 
     @staticmethod
-    def _promote_expanding_bool(col):
-        # Native expansion keeps masked booleans. pandas represents a
-        # partially filled boolean column as object with NaN, even after
-        # the gaps are filled. Record that distinction without changing
-        # device storage or ordinary boolean columns.
-        if col.dtype == np.dtype("bool") and cudf.get_option(
-            "mode.pandas_compatible"
+    def _promote_expanding_bool(col, *, unselected=False):
+        # An omitted column in a new row has NaN as its missing value, even
+        # after the gaps are filled. Retain the boolean mask on the device.
+        if col.dtype == np.dtype("bool") and (
+            unselected or cudf.get_option("mode.pandas_compatible")
         ):
             dtype = np.dtype("bool", metadata={"cudf_pandas_object": True})
             return ColumnBase.create(col.plc_column, dtype)
@@ -475,9 +473,9 @@ class _FrameIndexer:
             col, value, cast_warnings=self._cast_warnings, name=name
         )
 
-    def _append_missing(self, col, name=None):
-        if col._pandas_dtype == np.dtype("bool") and cudf.get_option(
-            "mode.pandas_compatible"
+    def _append_missing(self, col, name=None, *, unselected=False):
+        if col._pandas_dtype == np.dtype("bool") and (
+            unselected or cudf.get_option("mode.pandas_compatible")
         ):
             # With no prior boolean values, pandas 3.1 infers float from NaN.
             empty = PANDAS_GE_31 and not len(col)
@@ -487,7 +485,7 @@ class _FrameIndexer:
             if empty:
                 return column_empty(1, dtype=dtype)
         return self._promote_expanding_bool(
-            col.append(column_empty(1, dtype=col.dtype))
+            col.append(column_empty(1, dtype=col.dtype)), unselected=unselected
         )
 
     def _expanded_columns(self, items, *, partial):
@@ -531,7 +529,7 @@ class _FrameIndexer:
                 )
                 new = ColumnBase.create(codes.plc_column, col.dtype)
             else:
-                new = self._append_missing(col, name)
+                new = self._append_missing(col, name, unselected=True)
             columns.append(new)
         return columns
 

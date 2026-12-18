@@ -4140,6 +4140,43 @@ TEST_F(ParquetReaderTest, FilterWithColumnProjection)
   }
 }
 
+TEST_F(ParquetReaderTest, FilterOnPandasIndexColumn)
+{
+  column_wrapper<int32_t> idx{0, 1, 2, 1};
+  column_wrapper<int64_t> value{10, 11, 12, 13};
+  auto const table = table_view{{idx, value}};
+
+  cudf::io::table_input_metadata metadata(table);
+  metadata.column_metadata[0].set_name("idx");
+  metadata.column_metadata[1].set_name("value");
+
+  auto const filepath = temp_env->get_temp_filepath("FilterOnPandasIndexColumn.parquet");
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, table)
+      .metadata(metadata)
+      .key_value_metadata({{{"pandas", R"("index_columns": ["idx"])"}}})
+      .build());
+
+  // The filter column is also the pandas index column, so it is read once as the index column
+  auto one             = cudf::numeric_scalar<int32_t>{1};
+  auto const lit       = cudf::ast::literal{one};
+  auto const col_ref   = cudf::ast::column_name_reference{"idx"};
+  auto const read_expr = cudf::ast::operation(cudf::ast::ast_operator::EQUAL, col_ref, lit);
+  auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+                           .use_pandas_metadata(true)
+                           .column_names({"value"})
+                           .filter(read_expr)
+                           .build();
+  auto const result = cudf::io::read_parquet(read_opts);
+
+  column_wrapper<int32_t> expected_idx{1, 1};
+  column_wrapper<int64_t> expected_value{11, 13};
+  CUDF_TEST_EXPECT_TABLES_EQUAL(result.tbl->view(), table_view({expected_idx, expected_value}));
+  ASSERT_EQ(result.metadata.schema_info.size(), 2);
+  EXPECT_EQ(result.metadata.schema_info[0].name, "idx");
+  EXPECT_EQ(result.metadata.schema_info[1].name, "value");
+}
+
 TEST_F(ParquetReaderTest, FilterReferenceExpression)
 {
   auto [src, filepath] = create_parquet_with_stats("FilterReferenceExpression.parquet");
@@ -8690,6 +8727,101 @@ TEST_F(ParquetReaderTest, DuplicateColumnSelection)
         .build();
     EXPECT_THROW(cudf::io::read_parquet(read_opts), cudf::logic_error);
   }
+}
+
+TEST_F(ParquetReaderTest, CaseInsensitiveIndices)
+{
+  auto col0 = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2, 3, 4, 5};
+  auto col1 = cudf::test::strings_column_wrapper{"a", "b", "c", "d", "e"};
+  cudf::table_view tbl{{col0, col1}};
+
+  auto filepath = write_parquet_temp_file(tbl, "CaseInsensitiveIndices.parquet", {"a", "A"});
+
+  auto const read_indices = [&](std::vector<cudf::size_type> const& indices) {
+    auto const read_opts =
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+        .case_sensitive_names(false)
+        .column_indices(indices)
+        .build();
+    return cudf::io::read_parquet(read_opts);
+  };
+
+  // Filter `a == 3` by name
+  auto const col_ref   = cudf::ast::column_name_reference("a");
+  auto scalar          = cudf::numeric_scalar<int32_t>(3);
+  auto const literal   = cudf::ast::literal(scalar);
+  auto const filter    = cudf::ast::operation(cudf::ast::ast_operator::EQUAL, col_ref, literal);
+  auto const predicate = cudf::test::fixed_width_column_wrapper<bool>{0, 0, 1, 0, 0}.release();
+  auto const expected  = cudf::apply_retention_mask(tbl, predicate->view());
+  auto const read_indices_with_filter = [&](std::vector<cudf::size_type> const& indices) {
+    auto const read_opts =
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+        .case_sensitive_names(false)
+        .column_indices(indices)
+        .filter(filter)
+        .build();
+    return cudf::io::read_parquet(read_opts);
+  };
+
+  // Index 1 selects `A`, not its first case-insensitive match `a`
+  {
+    auto const result = read_indices({1});
+    ASSERT_EQ(result.tbl->num_columns(), 1);
+    EXPECT_EQ(result.metadata.schema_info[0].name, "A");
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(result.tbl->get_column(0), col1);
+  }
+
+  // The filter column `a` is read although `A` is selected
+  {
+    auto const result = read_indices_with_filter({1});
+    ASSERT_EQ(result.tbl->num_columns(), 1);
+    EXPECT_EQ(result.metadata.schema_info[0].name, "A");
+    CUDF_TEST_EXPECT_TABLES_EQUAL(result.tbl->view(), expected->select({1}));
+  }
+}
+
+TEST_F(ParquetReaderTest, CaseInsensitiveMismatchedSchemas)
+{
+  auto const read_column = [](std::vector<std::string> const& filepaths, std::string const& name) {
+    auto const options = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepaths})
+                           .allow_mismatched_pq_schemas(true)
+                           .case_sensitive_names(false)
+                           .column_names({name})
+                           .build();
+    return cudf::io::read_parquet(options);
+  };
+
+  auto const col0 = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2};
+  auto const col1 = cudf::test::fixed_width_column_wrapper<int32_t>{10, 20};
+  auto const col2 = cudf::test::fixed_width_column_wrapper<int32_t>{30, 40};
+  auto const col3 = cudf::test::fixed_width_column_wrapper<int32_t>{3, 4};
+
+  auto const both_path0 = write_parquet_temp_file(
+    cudf::table_view{{col0, col1}}, "CaseInsensitiveMismatchedBoth0.parquet", {"A", "a"});
+  auto const both_path1 = write_parquet_temp_file(
+    cudf::table_view{{col2, col3}}, "CaseInsensitiveMismatchedBoth1.parquet", {"a", "A"});
+  auto const lower_path = write_parquet_temp_file(
+    cudf::table_view{{col2}}, "CaseInsensitiveMismatchedLower.parquet", {"a"});
+  auto const upper_path = write_parquet_temp_file(
+    cudf::table_view{{col0}}, "CaseInsensitiveMismatchedUpper.parquet", {"A"});
+
+  // `A` matches `a` in the other source ignoring case
+  {
+    auto const result   = read_column({upper_path, lower_path}, "A");
+    auto const expected = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2, 30, 40};
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(result.tbl->view().column(0), expected);
+  }
+
+  // `A` is ambiguous in both or either source, in any source order
+  EXPECT_THROW(std::ignore = read_column({upper_path, both_path1}, "A"), std::invalid_argument);
+  EXPECT_THROW(std::ignore = read_column({both_path0, lower_path}, "A"), std::invalid_argument);
+
+  // `AB` matches both `Ab` and `ab` in the other source ignoring case
+  auto const ab_path0 = write_parquet_temp_file(
+    cudf::table_view{{col0}}, "CaseInsensitiveMismatchedAB0.parquet", {"AB"});
+  auto const ab_path1 = write_parquet_temp_file(
+    cudf::table_view{{col2, col3}}, "CaseInsensitiveMismatchedAB1.parquet", {"Ab", "ab"});
+  EXPECT_THROW(std::ignore = read_column({ab_path0, ab_path1}, "AB"), std::invalid_argument);
 }
 
 template <typename T>

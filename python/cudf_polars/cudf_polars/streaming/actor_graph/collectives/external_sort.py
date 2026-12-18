@@ -16,16 +16,17 @@ sorting it in place, this module:
   precede, and refilling the run(s) that bound the emission. Runs beyond the
   fan-in are merged in passes.
 
-The partition is never resident as a whole. All device allocations go through
-``reserve_memory`` so they wait for the shuffler to spill rather than fail.
+The partition is never resident as a whole. Device allocations that scale with
+the data go through ``reserve_memory`` so they wait for the shuffler to spill
+rather than fail.
 When a partition fits the batch budget, the previous in-memory behaviour is
 used unchanged.
 
 Run pages are uncompressed parquet files, written with ``plc.io.parquet`` and
 deleted as soon as they are read back. Each run gets its own directory under the
-executor's ``sort_run_dir`` (``CUDF_POLARS__EXECUTOR__SORT_RUN_DIR``), else under
-rapidsmpf's spill directory, else under a temporary directory. The run directories
-of a partition are removed when its sort finishes, also when an exception unwinds.
+executor's ``sort_run_dir`` (``CUDF_POLARS__EXECUTOR__SORT_RUN_DIR``), which is
+required with this strategy. The run directories of a partition are removed when
+its sort finishes, also when an exception unwinds.
 Run pages are only ever read by the rank that wrote them, so they do not need
 rapidsmpf's spillable buffers; keeping them out of the ``BufferResource`` also keeps
 the shuffle's spill statistics and spill directory free of sort I/O.
@@ -38,9 +39,9 @@ from __future__ import annotations
 
 import contextlib
 import enum
+import itertools
 import math
 import shutil
-import tempfile
 import uuid
 from collections import deque
 from contextlib import AsyncExitStack
@@ -92,7 +93,7 @@ from cudf_polars.utils.config import get_total_device_memory
 from cudf_polars.utils.cuda_stream import join_cuda_streams
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Iterator, Sequence
 
     from cudf_streaming.channel_metadata import OrderKey
     from rapidsmpf.communicator.communicator import Communicator
@@ -156,13 +157,9 @@ def table_nbytes(table: plc.Table) -> int:
     return sum(column.device_buffer_size() for column in table.columns())
 
 
-def _run_directory(run_dir: str | None, spill_dir: Path | None) -> Path:
-    """A fresh directory for one run's parquet pages (see the module docstring)."""
-    base = run_dir or (str(spill_dir) if spill_dir is not None else None)
-    name = f"cudf-polars-sort-run-{uuid.uuid4().hex[:12]}"
-    if not base or base.strip().lower() == "false":
-        return Path(tempfile.mkdtemp(prefix=name + "-"))
-    path = Path(base) / name
+def _run_directory(run_dir: str) -> Path:
+    """A fresh directory for one run's parquet pages, under ``run_dir``."""
+    path = Path(run_dir) / f"cudf-polars-sort-run-{uuid.uuid4().hex[:12]}"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -173,6 +170,9 @@ def _write_parquet_page(path: Path, table: plc.Table, stream: Stream) -> None:
             plc.io.types.SinkInfo([str(path)]), table
         )
         .compression(plc.io.types.CompressionType.NONE)
+        # Without the arrow schema, durations are stored as parquet TIME_* types,
+        # which narrow duration[ms] to int32 and lose values beyond ~24.8 days.
+        .write_arrow_schema(enabled=True)
         .build()
     )
     plc.io.parquet.write_parquet(options, stream=stream)
@@ -212,7 +212,7 @@ class RunWriter:
         self,
         context: Context,
         page_bytes: int,
-        run_dir: str | None = None,
+        run_dir: str,
         created_dirs: list[Path] | None = None,
     ) -> None:
         self._context = context
@@ -232,9 +232,7 @@ class RunWriter:
         if nrows == 0:
             return
         if self._dir is None:
-            self._dir = _run_directory(
-                self._run_dir, self._context.br().spill_directory
-            )
+            self._dir = _run_directory(self._run_dir)
             if self._created_dirs is not None:
                 self._created_dirs.append(self._dir)
         nbytes = table_nbytes(table)
@@ -404,14 +402,25 @@ async def merge_runs(
         nrows = merged.num_rows()
         if cut >= nrows:
             await emit(merged, stream)
+            del merged
         else:
-            head, rest = plc.copying.split(merged, [cut], stream=stream)
-            if cut > 0:
-                await emit(head.copy(stream=stream), stream)
-            carry = rest.copy(stream=stream)
-            # head and rest are views of merged; drop them with it.
-            del head, rest
-        del merged
+            head_copy: plc.Table | None = None
+            # Owning copies of both halves (a view would pin all of merged);
+            # together about the size of merged, which they replace.
+            reservation = await reserve_memory(
+                context, table_nbytes(merged), net_memory_delta=0
+            )
+            with opaque_memory_usage(reservation):
+                head, rest = plc.copying.split(merged, [cut], stream=stream)
+                if cut > 0:
+                    head_copy = head.copy(stream=stream)
+                carry = rest.copy(stream=stream)
+                # head and rest are views of merged; drop them with it.
+                del head, rest
+            del merged
+            if head_copy is not None:
+                await emit(head_copy, stream)
+                del head_copy
 
         tables = [
             await cursor.load_next(context, ir_context, key_indices, stream)
@@ -424,12 +433,17 @@ async def _unpack_and_merge(
     pieces: Sequence[PackedData],
     order_keys: Sequence[OrderKey],
     stream: Stream,
-) -> plc.Table:
+) -> tuple[plc.Table, Stream]:
     """
     Unpack packed pieces and merge them into one sorted table.
 
     Every piece is a contiguous slice of a locally sorted input chunk (see
     :class:`_ChunkPreparer`), so a k-way merge suffices; no re-sort is needed.
+
+    Returns the table and the stream to use it on. When a single piece holds
+    all rows its view is returned as is, together with that piece's own stream:
+    the view's memory is freed on that stream, so work on the view must be
+    ordered on it too.
     """
     br = context.br()
     # Device-resident pieces unpack as zero-copy views; spilled pieces are
@@ -446,7 +460,7 @@ async def _unpack_and_merge(
     chunks = [c for c in chunks if c.table_view().num_rows() > 0] or chunks[:1]
     if len(chunks) == 1:
         # The view keeps the chunk alive.
-        return chunks[0].table_view()
+        return chunks[0].table_view(), chunks[0].stream
     # The merged output replaces its inputs.
     merge_reservation = await reserve_memory(
         context,
@@ -464,7 +478,7 @@ async def _unpack_and_merge(
         )
     # The inputs are freed on their own streams once dropped.
     join_cuda_streams(downstreams=[c.stream for c in chunks], upstreams=[stream])
-    return merged
+    return merged, stream
 
 
 async def sort_partition(
@@ -474,13 +488,19 @@ async def sort_partition(
     pieces: list[PackedData],
     order_keys: Sequence[OrderKey],
     output_schema: Schema,
-    partition_id: int,
+    sequence_numbers: Iterator[int],
     *,
     batch_bytes: int,
     tracer: ActorTracer | None,
-    run_dir: str | None = None,
+    run_dir: str,
 ) -> _PartitionSort:
-    """Sort one owned partition, given its packed ``pieces``, and send it on ``ch_out``."""
+    """
+    Sort one owned partition, given its packed ``pieces``, and send it on ``ch_out``.
+
+    A partition can be sent as several chunks; each takes the next number from
+    ``sequence_numbers``, which must be shared by all partitions sent on
+    ``ch_out`` so that the numbers stay strictly increasing.
+    """
     ncols_out = len(output_schema)
 
     async def emit(table: plc.Table, stream: Stream) -> None:
@@ -495,7 +515,7 @@ async def sort_partition(
             context,
             ch_out,
             chunk,
-            partition_id,
+            next(sequence_numbers),
             tracer=tracer,
             reservation_context=ir_context.channel_reservation_context(),
         )
@@ -505,8 +525,10 @@ async def sort_partition(
     stream = ir_context.get_cuda_stream()
 
     if total <= batch_bytes:
-        table = await _unpack_and_merge(context, pieces, order_keys, stream)
-        await emit(table, stream)
+        table, table_stream = await _unpack_and_merge(
+            context, pieces, order_keys, stream
+        )
+        await emit(table, table_stream)
         return _PartitionSort.IN_MEMORY
 
     # Run pages are parquet files in per-run directories (see the module
@@ -528,9 +550,13 @@ async def sort_partition(
             nonlocal batch, batch_nbytes
             if not batch:
                 return
-            table = await _unpack_and_merge(context, batch, order_keys, stream)
+            table, table_stream = await _unpack_and_merge(
+                context, batch, order_keys, stream
+            )
             writer = RunWriter(context, page_bytes, run_dir, run_dirs)
-            await writer.write(table, stream, ir_context)
+            # Pages are written synchronously, so the table is done with once
+            # write() returns, whichever stream it is on.
+            await writer.write(table, table_stream, ir_context)
             del table
             runs.append(writer.finish())
             batch, batch_nbytes = [], 0
@@ -901,6 +927,11 @@ async def global_sort_external(
         order_keys = sort_to_order_keys(build_post_sort_ir(ir))
         batch_bytes = batch_bytes_for(executor.target_partition_size)
         any_external = False
+        # One counter across partitions: a partition may be sent as several chunks.
+        sequence_numbers = itertools.count()
+        run_dir = executor.sort_run_dir
+        # StreamingExecutor rejects sort_strategy="external" without a run dir.
+        assert run_dir is not None
         for partition_id in shuffle.local_partitions():
             method = await sort_partition(
                 context,
@@ -909,10 +940,10 @@ async def global_sort_external(
                 shuffle.extract_pieces(partition_id),
                 order_keys,
                 ir.schema,
-                partition_id,
+                sequence_numbers,
                 batch_bytes=batch_bytes,
                 tracer=tracer,
-                run_dir=executor.sort_run_dir,
+                run_dir=run_dir,
             )
             any_external |= method is _PartitionSort.EXTERNAL
         if tracer is not None and any_external:

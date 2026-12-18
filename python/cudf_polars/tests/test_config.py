@@ -424,8 +424,12 @@ def test_sort_strategy_default_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert config.executor.sort_strategy == "in-memory"
     with monkeypatch.context() as m:
         m.setenv("CUDF_POLARS__EXECUTOR__SORT_STRATEGY", "external")
+        with pytest.raises(ValueError, match="sort_run_dir must be set"):
+            ConfigOptions.from_polars_engine(pl.GPUEngine(executor="streaming"))
+        m.setenv("CUDF_POLARS__EXECUTOR__SORT_RUN_DIR", "/tmp/sort-runs")
         config = ConfigOptions.from_polars_engine(pl.GPUEngine(executor="streaming"))
         assert config.executor.sort_strategy == "external"
+        assert config.executor.sort_run_dir == "/tmp/sort-runs"
 
 
 def test_kvikio_nthreads_non_positive_raises() -> None:

@@ -561,13 +561,14 @@ def force_external_sort(monkeypatch):
 
 
 @pytest.fixture
-def engine_large_external(streaming_engine_factory):
+def engine_large_external(streaming_engine_factory, tmp_path_factory):
     return streaming_engine_factory(
         StreamingOptions(
             max_rows_per_partition=2_100,
             fallback_mode="raise",
             raise_on_fail=True,
             sort_strategy="external",
+            sort_run_dir=str(tmp_path_factory.mktemp("sort-runs")),
         ),
     )
 

@@ -322,8 +322,6 @@ class StreamingOptions:
         Directory for disk-backed buffers. When set, the RapidsMPF buffer
         resource gets a disk memory tier whose files live in a subdirectory it
         owns under this path.
-        The external sort (``sort_strategy="external"``) also uses this directory
-        to write intermediate files.
         Env: ``RAPIDSMPF_DISK_SPILL_DIR``.
         Default: disabled.
         Category: rapidsmpf.
@@ -474,18 +472,17 @@ class StreamingOptions:
         local input, range-shuffles it and sorts each received partition in
         device memory. ``"external"`` streams the input into the (disk-spilling)
         shuffler as it arrives and sorts each partition with an external merge
-        sort (sorted runs on disk under ``disk_spill_dir``, or in host memory
-        without one), so neither the full shard nor a full partition is ever
-        resident in device memory.
+        sort (sorted runs written as parquet files under ``sort_run_dir``, which
+        is then required), so neither the full shard nor a full partition is
+        ever resident in device memory.
         Env: ``CUDF_POLARS__EXECUTOR__SORT_STRATEGY``.
         Default: ``"in-memory"``.
         Category: executor.
     sort_run_dir
-        Directory for the external sort's run pages (parquet files); defaults
-        to ``disk_spill_dir``. Use it to keep run pages apart from the
-        shuffler's disk spill.
+        Directory for the external sort's run pages (parquet files). Required
+        when ``sort_strategy="external"``.
         Env: ``CUDF_POLARS__EXECUTOR__SORT_RUN_DIR``.
-        Default: ``None`` (``disk_spill_dir``).
+        Default: ``None``.
         Category: executor.
     sink_to_directory
         Whether multi-partition sink operations should write to a directory
@@ -1156,7 +1153,7 @@ class StreamingOptions:
             help=textwrap.dedent("""\
                 Multi-partition Sort strategy: "in-memory" (default) or "external"
                 (stream into the shuffler; external merge sort per partition with
-                runs under --disk-spill-dir, or in host memory without one).
+                runs under --sort-run-dir, which is then required).
                 Env: CUDF_POLARS__EXECUTOR__SORT_STRATEGY."""),
         )
         g.add_argument(
@@ -1165,8 +1162,8 @@ class StreamingOptions:
             default=None,
             type=str,
             help=textwrap.dedent("""\
-                Directory for the external sort's run pages (default: the
-                rapidsmpf disk_spill_dir). Env: CUDF_POLARS__EXECUTOR__SORT_RUN_DIR."""),
+                Directory for the external sort's run pages; required with
+                --sort-strategy external. Env: CUDF_POLARS__EXECUTOR__SORT_RUN_DIR."""),
         )
         g.add_argument(
             "--parquet-options",

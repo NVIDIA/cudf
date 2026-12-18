@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import gc
+import itertools
 import random
 from typing import TYPE_CHECKING, Any
 
@@ -47,8 +48,13 @@ def force_disk(monkeypatch):
 
 
 @pytest.fixture
-def engine_external(streaming_engine_factory):
-    return streaming_engine_factory(StreamingOptions(**BASE))
+def run_dir(tmp_path_factory) -> Path:
+    return tmp_path_factory.mktemp("sort-runs")
+
+
+@pytest.fixture
+def engine_external(streaming_engine_factory, run_dir):
+    return streaming_engine_factory(StreamingOptions(**BASE, sort_run_dir=str(run_dir)))
 
 
 def _spill_files(spill: Path) -> list[Path]:
@@ -101,12 +107,21 @@ def _dtype_cases():
         True,
         id="datetime_us",
     )
+    # Durations up to ~55 years: duration[ms] values far beyond int32 (~24.8
+    # days), which parquet's TIME_MILLIS would truncate without the arrow schema.
     yield pytest.param(
-        pl.Series("c", [d * 1_000 for d in days], dtype=pl.Int64).cast(
+        pl.Series("c", [d * 86_400_000 for d in days], dtype=pl.Int64).cast(
             pl.Duration("ms")
         ),
         True,
         id="duration_ms",
+    )
+    yield pytest.param(
+        pl.Series("c", [d * 86_400_000_000 for d in days], dtype=pl.Int64).cast(
+            pl.Duration("us")
+        ),
+        True,
+        id="duration_us",
     )
     yield pytest.param(
         pl.Series("c", [x / 1000 for x in ints]).cast(pl.Decimal(18, 3)),
@@ -185,26 +200,49 @@ def _run_sort_recording_pages(engine) -> list[Path]:
     return written
 
 
-def test_external_sort_uses_and_cleans_disk_spill_dir(
-    streaming_engine_factory, force_disk, tmp_path
-) -> None:
-    """Without ``sort_run_dir``, run pages go under the rapidsmpf spill directory."""
-    spill = tmp_path / "spill"
-    spill.mkdir()
-    engine = streaming_engine_factory(
-        StreamingOptions(**BASE, disk_spill_dir=str(spill))
+def test_external_sort_requires_sort_run_dir(streaming_engine_factory) -> None:
+    engine = streaming_engine_factory(StreamingOptions(**BASE))
+    df = pl.LazyFrame({"x": [3, 1, 2]})
+    with pytest.raises(BaseException) as excinfo:
+        df.sort("x").collect(engine=engine)
+    assert "sort_run_dir must be set" in _flatten_exception(excinfo.value)
+
+
+def test_external_sort_rejects_categorical(engine_external) -> None:
+    df = pl.LazyFrame(
+        {"k": [3, 1, 2], "c": pl.Series(["a", "b", "a"], dtype=pl.Categorical)}
     )
-    _require_in_process(engine)
-    written = _run_sort_recording_pages(engine)
-    assert all(p.is_relative_to(spill) for p in written)
-    assert _spill_files(spill) == []
-    assert _sort_run_dirs(spill) == []
+    with pytest.raises(BaseException) as excinfo:
+        df.sort("k").collect(engine=engine_external)
+    assert "does not support Categorical or Enum" in _flatten_exception(excinfo.value)
+    # A top-k sort never takes the external path, so it is allowed.
+    assert_gpu_result_equal(df.sort("k").head(2), engine=engine_external)
+
+
+def test_external_sort_sequence_numbers_increase(
+    engine_external, force_disk, monkeypatch
+) -> None:
+    """A partition sent as several chunks must not reuse a sequence number."""
+    _require_in_process(engine_external)
+    monkeypatch.setattr(es, "_MIN_COALESCE_BYTES", 1)
+    sent: list[int] = []
+    original = es.send_chunk
+
+    async def spy(context, ch_out, chunk, sequence_number, **kwargs):
+        sent.append(sequence_number)
+        await original(context, ch_out, chunk, sequence_number, **kwargs)
+
+    monkeypatch.setattr(es, "send_chunk", spy)
+    df = pl.LazyFrame({"x": list(range(10_000, 0, -1))})
+    assert_gpu_result_equal(df.sort("x"), engine=engine_external)
+    assert len(sent) > 1
+    assert all(a < b for a, b in itertools.pairwise(sent))
 
 
 def test_external_sort_uses_and_cleans_sort_run_dir(
     streaming_engine_factory, force_disk, tmp_path
 ) -> None:
-    """``sort_run_dir`` takes precedence over the rapidsmpf spill directory."""
+    """Run pages go under ``sort_run_dir``, never the rapidsmpf spill directory."""
     spill = tmp_path / "spill"
     runs = tmp_path / "runs"
     spill.mkdir()
@@ -221,11 +259,8 @@ def test_external_sort_uses_and_cleans_sort_run_dir(
 def test_external_sort_releases_run_pages_on_failure(
     streaming_engine_factory, force_disk, tmp_path, monkeypatch
 ) -> None:
-    spill = tmp_path / "spill"
-    spill.mkdir()
-    engine = streaming_engine_factory(
-        StreamingOptions(**BASE, disk_spill_dir=str(spill))
-    )
+    runs = tmp_path / "runs"
+    engine = streaming_engine_factory(StreamingOptions(**BASE, sort_run_dir=str(runs)))
     _require_in_process(engine)
 
     async def boom(*args, **kwargs):
@@ -239,8 +274,7 @@ def test_external_sort_releases_run_pages_on_failure(
     # Run directories are removed when the partition sort unwinds.
     del excinfo
     gc.collect()
-    assert _spill_files(spill) == []
-    assert _sort_run_dirs(spill) == []
+    assert _sort_run_dirs(runs) == []
 
 
 def _flatten_exception(error: BaseException) -> str:
@@ -252,7 +286,7 @@ def _flatten_exception(error: BaseException) -> str:
 
 @pytest.mark.spmd
 def test_external_sort_matches_in_memory_strategy(
-    spmd_engine_factory, force_disk
+    spmd_engine_factory, force_disk, run_dir
 ) -> None:
     """
     A/B of the two strategies on the same engine (multi-rank under rrun).
@@ -263,7 +297,7 @@ def test_external_sort_matches_in_memory_strategy(
     """
     from polars.testing import assert_frame_equal
 
-    external = spmd_engine_factory(StreamingOptions(**BASE))
+    external = spmd_engine_factory(StreamingOptions(**BASE, sort_run_dir=str(run_dir)))
     in_memory = spmd_engine_factory(
         StreamingOptions(**{**BASE, "sort_strategy": "in-memory"})
     )

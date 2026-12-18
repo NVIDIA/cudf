@@ -490,6 +490,10 @@ async def fanout_node_unbounded(
                     tasks_to_wait, return_when=asyncio.FIRST_COMPLETED
                 )
 
+                buffer_context = ir_context.maybe_reservation_context(
+                    ReservationSite.FANOUT_UNBOUNDED_BUFFER
+                )
+
                 # Process completed tasks
                 for task in done:
                     if task is recv_task:
@@ -554,11 +558,16 @@ async def fanout_node_unbounded(
                             for idx, sm in enumerate(output_buffers):
                                 if idx < num_outputs - 1:
                                     # Copy to target memory and insert into spillable buffer
-                                    mid = sm.insert(msg.copy(memory_reservation))
+                                    mid = sm.insert(
+                                        msg.copy(memory_reservation),
+                                        reservation_context=buffer_context,
+                                    )
                                 else:
                                     # Optimization: reuse the original message for last output
                                     # (no copy needed)
-                                    mid = sm.insert(msg)
+                                    mid = sm.insert(
+                                        msg, reservation_context=buffer_context
+                                    )
                                 buffer_ids[idx].append(mid)
 
                             # Don't receive next chunk until at least one send completes
@@ -803,7 +812,12 @@ async def collect_node(
             return
         result.metadata.append(ChannelMetadata.from_message(msg))
 
-        with ChunkStore(context) as buffered:
+        with ChunkStore(
+            context,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.RESULT_MATERIALIZE
+            ),
+        ) as buffered:
             while (msg := await ch_in.recv(context)) is not None:
                 buffered.insert(msg)
             chunks = [TableChunk.from_message(msg, br=context.br()) for msg in buffered]

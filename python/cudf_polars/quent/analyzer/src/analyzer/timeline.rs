@@ -27,6 +27,7 @@ use crate::{
         DATA_CHANNEL_RESOURCE_TYPE, DEVICE_MEMORY_RESOURCE_TYPE, EVALUATE_ENTITY_TYPE,
         PROCESSOR_RESOURCE_TYPE, is_reservable_memory_resource_type, resource_type,
     },
+    spill::SPILL_ENTITY_TYPE,
 };
 
 impl CudfPolarsUiAnalyzer {
@@ -37,8 +38,11 @@ impl CudfPolarsUiAnalyzer {
     ) -> AnalyzerResult<(quent_time::bin::BinnedSpanSec, UiResourceTimeline)> {
         let epoch = self.model.query_epoch(query_id)?;
         let config = request.config().try_into_binned_span(epoch)?;
-        let query_operator_ids = self.query_operator_ids(query_id)?;
         let query_view = self.model.query_view(query_id)?;
+        let query_operator_ids: HashSet<_> = query_view
+            .operators()
+            .map(|operator| operator.id())
+            .collect();
         let engine_id = query_view.engine()?.id();
         let query_worker_ids: HashSet<_> = query_view.workers().map(|worker| worker.id()).collect();
 
@@ -114,28 +118,53 @@ impl CudfPolarsUiAnalyzer {
                 "unknown resource type {resource_type_name:?}"
             )));
         }
-        let expected_entity_type = if is_reservable_memory_resource_type(&resource_type_name) {
-            OCCUPANCY_ENTITY_TYPE
-        } else {
-            EVALUATE_ENTITY_TYPE
-        };
-        if entity_type_name
+        let expected_entity_types: &[&str] =
+            if is_reservable_memory_resource_type(&resource_type_name) {
+                &[OCCUPANCY_ENTITY_TYPE]
+            } else if resource_type_name == DATA_CHANNEL_RESOURCE_TYPE {
+                &[EVALUATE_ENTITY_TYPE, SPILL_ENTITY_TYPE]
+            } else {
+                &[EVALUATE_ENTITY_TYPE]
+            };
+        if let Some(name) = entity_type_name
             .as_deref()
-            .is_some_and(|name| name != expected_entity_type)
+            .filter(|name| !expected_entity_types.contains(name))
         {
             return Err(AnalyzerError::InvalidArgument(format!(
-                "unknown timeline entity type {:?}; expected {expected_entity_type:?}",
-                entity_type_name.unwrap()
+                "unknown timeline entity type {name:?}; expected one of {expected_entity_types:?}"
             )));
         }
+        let includes = |entity_type| {
+            entity_type_name
+                .as_deref()
+                .is_none_or(|name| name == entity_type)
+        };
+        let include_evaluates = includes(EVALUATE_ENTITY_TYPE);
+        let include_spills =
+            resource_type_name == DATA_CHANNEL_RESOURCE_TYPE && includes(SPILL_ENTITY_TYPE);
 
         let evaluates = self.evaluates.iter().filter(|evaluate| {
-            self.evaluate_operator_id(evaluate)
-                .is_some_and(|operator_id| {
-                    query_operator_ids.contains(&operator_id)
-                        && (requested_operator_ids.is_empty()
-                            || requested_operator_ids.contains(&operator_id))
-                })
+            include_evaluates
+                && self
+                    .evaluate_operator_id(evaluate)
+                    .is_some_and(|operator_id| {
+                        query_operator_ids.contains(&operator_id)
+                            && (requested_operator_ids.is_empty()
+                                || requested_operator_ids.contains(&operator_id))
+                    })
+        });
+        let spills = self.spills.iter().filter(|spill| {
+            include_spills
+                && selected_resource_ids.contains(&spill.channel_id)
+                && spill
+                    .selected_operators(
+                        &self.actor_operator_ids,
+                        query_id,
+                        &query_worker_ids,
+                        &query_operator_ids,
+                        &requested_operator_ids,
+                    )
+                    .is_some()
         });
         let resource_type = resource_type(&resource_type_name);
         let occupancies = self.occupancies.iter().filter(|occupancy| {
@@ -163,6 +192,11 @@ impl CudfPolarsUiAnalyzer {
                 },
             )
         });
+        let spill_fsm = |&id| {
+            self.spill(id).map(|spill| {
+                spill.to_ui_fsm(epoch, |actor_id| self.operator_name_for_actor(actor_id))
+            })
+        };
         let data = if entity_type_name.is_some() {
             let mut builder = ResourceTimelineByKeyBuilder::try_new(
                 &resource_type,
@@ -197,6 +231,9 @@ impl CudfPolarsUiAnalyzer {
                     )?;
                 }
             }
+            for spill in spills {
+                builder.try_push("transferring", &spill)?;
+            }
             if is_reservable_memory_resource_type(&resource_type_name) {
                 for occupancy in occupancies {
                     for segment in &occupancy.segments {
@@ -219,6 +256,7 @@ impl CudfPolarsUiAnalyzer {
                         .filter_map(|id| self.occupancy(*id))
                         .map(|occupancy| occupancy.to_ui_fsm(epoch)),
                 )
+                .chain(result.long_entities.iter().filter_map(spill_fsm))
                 .collect();
             let mut capacities_states_values = HashMap::new();
             for ((state_name, capacity_name), values) in result.data {
@@ -257,6 +295,9 @@ impl CudfPolarsUiAnalyzer {
                     })?;
                 }
             }
+            for spill in spills {
+                builder.try_push(&spill)?;
+            }
             if is_reservable_memory_resource_type(&resource_type_name) {
                 for occupancy in occupancies {
                     for segment in &occupancy.segments {
@@ -279,6 +320,7 @@ impl CudfPolarsUiAnalyzer {
                         .filter_map(|id| self.occupancy(*id))
                         .map(|occupancy| occupancy.to_ui_fsm(epoch)),
                 )
+                .chain(result.long_entities.iter().filter_map(spill_fsm))
                 .collect();
             UiResourceTimeline::Binned(ResourceTimelineBinned {
                 config: result.config.try_to_secs_relative(epoch)?,

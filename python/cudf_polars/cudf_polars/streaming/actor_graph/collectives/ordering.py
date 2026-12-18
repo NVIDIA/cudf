@@ -273,7 +273,12 @@ async def extract_orderscheme_partitioning(
     # Collect the first and last row from each non-empty sorted chunk.
     key_indices = [key.column_index for key in order_keys]
     endpoint_rows: list[plc.Table] = []
-    chunks = ChunkStore(context)
+    chunks = ChunkStore(
+        context,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.CHUNK_STORE_INSERT
+        ),
+    )
     stream = ir_context.get_cuda_stream()
     row_indices = plc.Column.from_iterable_of_py(
         [0, -1],
@@ -754,6 +759,10 @@ class _OutputPartitionBuffer:
         later calls.
         """
         stop = pid + 1
+        insert_context = self.ir_context.maybe_reservation_context(
+            ReservationSite.CHUNK_STORE_INSERT
+        )
+
         while not self.input_done and not any(
             pending_pid >= stop for pending_pid in self.pending
         ):
@@ -810,6 +819,7 @@ class _OutputPartitionBuffer:
                         self.pending,
                         piece_pid,
                         _copy_to_owned_chunk(piece, stream, self.context.br()),
+                        insert_context,
                     )
             del chunk, table, piece
         return self.pending.pop(pid, None)
@@ -839,9 +849,10 @@ def _store_chunk(
     stores: dict[int, ChunkStore],
     pid: int,
     chunk: TableChunk,
+    reservation_context: ReservationContext | None,
 ) -> None:
     if pid not in stores:
-        stores[pid] = ChunkStore(context)
+        stores[pid] = ChunkStore(context, reservation_context=reservation_context)
     stores[pid].insert(Message(pid, chunk))
 
 
@@ -1017,7 +1028,9 @@ async def _adjust_ordering_impl(
                     for pid, message in zip(expected_pids, received, strict=True):
                         chunk = TableChunk.from_message(message, br=context.br())
                         if chunk.shape[0] > 0:
-                            _store_chunk(context, remote_pieces, pid, chunk)
+                            _store_chunk(
+                                context, remote_pieces, pid, chunk, remote_context
+                            )
                 pieces_by_source[source_rank] = remote_pieces
 
     # Collect and emit the remaining output partitions for this rank.

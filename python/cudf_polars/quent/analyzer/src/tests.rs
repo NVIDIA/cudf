@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use quent_analyzer::AnalyzerError;
-use quent_dynamic_attributes::{DynamicAttributes, DynamicValue};
+use quent_dynamic_attributes::{DynamicAttribute, DynamicAttributes, DynamicValue};
 use quent_events::{EntityRef, Event, EventModel};
-use quent_query_engine_analyzer::ui::{QuentViewer, UiAnalyzer};
+use quent_query_engine_analyzer::{
+    QueryEngineModel, QueryEntity,
+    ui::{QuentViewer, UiAnalyzer},
+};
 use quent_query_engine_ui::{OperatorFilter, QueryFilter};
 use quent_ui::{
     entities::request::{EntityListRequest, EntityScope, SortDir},
@@ -19,13 +22,15 @@ use crate::{
     CudfPolarsUiAnalyzer, Viewer,
     generated::{
         ActorEvent, ColumnSchema, CudfPolars, CudfPolarsEvent, DataFrameSchema, EngineEvent,
-        EvaluateEvent, Implementation, JoinFilterPushdownDetails, OperatorEvent, OperatorSchemas,
-        OperatorStatistics, PlanEvent, ProcessorEvent, QueryEvent, QueryGroupEvent,
-        ReservableMemory, ReservableMemoryBounds, ReservableMemoryEvent, ReservableMemoryUsage,
-        ReservationOccupancyEvent, RuntimePrefilterStatistics, ThreadPoolEvent, WorkerEvent,
+        EvaluateEvent, Implementation, JoinFilterPushdownDetails, MemoryEventDropsEvent,
+        OperatorEvent, OperatorSchemas, OperatorStatistics, PlanEvent, ProcessorEvent, QueryEvent,
+        QueryGroupEvent, ReservableMemory, ReservableMemoryBounds, ReservableMemoryEvent,
+        ReservableMemoryUsage, ReservationOccupancyEvent, RuntimePrefilterStatistics, SpillEvent,
+        ThreadPoolEvent, WorkerEvent,
     },
     reservation::OCCUPANCY_ENTITY_TYPE,
     resource::{EVALUATE_ENTITY_TYPE, PROCESSOR_RESOURCE_TYPE, reservable_memory_resource_type},
+    spill::SPILL_ENTITY_TYPE,
 };
 
 fn entity_list_request(
@@ -79,6 +84,7 @@ fn extract_engine_with_dropped_counts(
                 CudfPolarsEvent::Worker(WorkerEvent::Exit {
                     seq: 1,
                     dropped_reservation_event_count,
+                    dropped_spill_event_count: 0,
                 }),
             ),
         ]);
@@ -554,6 +560,7 @@ fn builds_query_bundle_from_generated_events() {
             CudfPolarsEvent::Worker(WorkerEvent::Exit {
                 seq: 1,
                 dropped_reservation_event_count: 3,
+                dropped_spill_event_count: 1,
             }),
         ),
         Event::new(
@@ -562,6 +569,7 @@ fn builds_query_bundle_from_generated_events() {
             CudfPolarsEvent::Worker(WorkerEvent::Exit {
                 seq: 1,
                 dropped_reservation_event_count: 5,
+                dropped_spill_event_count: 0,
             }),
         ),
         Event::new(
@@ -570,6 +578,7 @@ fn builds_query_bundle_from_generated_events() {
             CudfPolarsEvent::Worker(WorkerEvent::Exit {
                 seq: 1,
                 dropped_reservation_event_count: 7,
+                dropped_spill_event_count: 2,
             }),
         ),
         Event::new(
@@ -596,6 +605,17 @@ fn builds_query_bundle_from_generated_events() {
             .any(|attribute| {
                 attribute.key == "dropped_reservation_event_count"
                     && attribute.value == Some(DynamicValue::U64(15))
+            })
+    );
+    assert!(
+        bundle
+            .entities
+            .engine
+            .custom_attributes
+            .iter()
+            .any(|attribute| {
+                attribute.key == "dropped_spill_event_count"
+                    && attribute.value == Some(DynamicValue::U64(3))
             })
     );
     assert_eq!(
@@ -1091,4 +1111,590 @@ fn context_inventory_discovers_engine_and_worker_scope() {
 
     let inventory = Viewer::context_inventory(&context).unwrap();
     assert_eq!(inventory.analysis_target_ids, [engine_id].into());
+}
+
+struct SpillFixture {
+    analyzer: CudfPolarsUiAnalyzer,
+    query_id: Uuid,
+    channel_id: Uuid,
+    unspill_channel_id: Uuid,
+    left_operator_id: Uuid,
+    right_operator_id: Uuid,
+    spill_ids: [Uuid; 4],
+    unattributed_spill_id: Uuid,
+    unspill_id: Uuid,
+}
+
+impl SpillFixture {
+    fn query_spill_ids(&self) -> [Uuid; 4] {
+        let [left_to_right, other_to_left, left_to_left, _] = self.spill_ids;
+        [
+            left_to_right,
+            other_to_left,
+            left_to_left,
+            self.unattributed_spill_id,
+        ]
+    }
+}
+
+fn spill_fixture() -> SpillFixture {
+    let engine_id = Uuid::now_v7();
+    let worker_id = Uuid::now_v7();
+    let other_worker_id = Uuid::now_v7();
+    let query_group_id = Uuid::now_v7();
+    let query_ids = [Uuid::now_v7(), Uuid::now_v7()];
+    let plan_ids = [Uuid::now_v7(), Uuid::now_v7()];
+    let left_operator_id = Uuid::now_v7();
+    let right_operator_id = Uuid::now_v7();
+    let other_operator_id = Uuid::now_v7();
+    let left_actor_id = Uuid::now_v7();
+    let right_actor_id = Uuid::now_v7();
+    let other_actor_id = Uuid::now_v7();
+    let device_id = Uuid::now_v7();
+    let host_id = Uuid::now_v7();
+    let channel_id = Uuid::now_v7();
+    let unspill_channel_id = Uuid::now_v7();
+    let spill_ids = [(); 4].map(|_| Uuid::now_v7());
+    let unattributed_spill_id = Uuid::now_v7();
+    let unspill_id = Uuid::now_v7();
+    let mut events = vec![
+        Event::new(
+            engine_id,
+            1,
+            CudfPolarsEvent::Engine(EngineEvent::Init {
+                seq: 0,
+                instance_name: "cudf-polars".to_owned(),
+                implementation: Implementation {
+                    name: "cudf-polars".to_owned(),
+                    version: "test".to_owned(),
+                    backend: "spmd".to_owned(),
+                    custom_attributes: DynamicAttributes::new(),
+                },
+            }),
+        ),
+        Event::new(
+            query_group_id,
+            3,
+            CudfPolarsEvent::QueryGroup(QueryGroupEvent::Declared {
+                instance_name: Some("group".to_owned()),
+                engine: EntityRef::new(engine_id, ()),
+            }),
+        ),
+    ];
+    for (rank, worker) in [worker_id, other_worker_id].into_iter().enumerate() {
+        events.push(Event::new(
+            worker,
+            2,
+            CudfPolarsEvent::Worker(WorkerEvent::Init {
+                seq: 0,
+                instance_name: format!("rank-{rank}"),
+                engine: EntityRef::new(engine_id, ()),
+            }),
+        ));
+    }
+    for (memory_id, memory_type) in [(device_id, "device"), (host_id, "host")] {
+        events.push(Event::new(
+            memory_id,
+            3,
+            CudfPolarsEvent::ReservableMemory(ReservableMemoryEvent::Declared {
+                instance_name: format!("{memory_type} reserved-but-unconsumed bytes"),
+                worker: EntityRef::new(worker_id, ()),
+                memory_type: memory_type.to_owned(),
+                limits: ReservableMemoryBounds { bytes: 1_024 },
+                configured_limit: 1_024,
+            }),
+        ));
+    }
+    for (id, source, target, direction, kind) in [
+        (channel_id, device_id, host_id, "device -> host", "spill"),
+        (
+            unspill_channel_id,
+            host_id,
+            device_id,
+            "host -> device",
+            "unspill",
+        ),
+    ] {
+        events.push(Event::new(
+            id,
+            3,
+            CudfPolarsEvent::DataChannel(crate::generated::DataChannelEvent::Declared {
+                instance_name: format!("rank-0 {direction} {kind}"),
+                channel_type: kind.to_owned(),
+                worker: EntityRef::new(worker_id, ()),
+                source: EntityRef::new(source, ()),
+                target: EntityRef::new(target, ()),
+            }),
+        ));
+    }
+    for (index, (&query_id, &plan_id)) in query_ids.iter().zip(&plan_ids).enumerate() {
+        events.extend([
+            Event::new(
+                query_id,
+                4,
+                CudfPolarsEvent::Query(QueryEvent::Initialized {
+                    seq: 0,
+                    instance_name: format!("iteration-{index}"),
+                    query_group: EntityRef::new(query_group_id, ()),
+                }),
+            ),
+            Event::new(
+                query_id,
+                5,
+                CudfPolarsEvent::Query(QueryEvent::Planning { seq: 1 }),
+            ),
+            Event::new(
+                query_id,
+                6,
+                CudfPolarsEvent::Query(QueryEvent::Executing { seq: 2 }),
+            ),
+            Event::new(
+                plan_id,
+                7,
+                CudfPolarsEvent::Plan(PlanEvent::Declared {
+                    instance_name: format!("logical-{index}"),
+                    query: EntityRef::new(query_id, ()),
+                    parent_plan: None,
+                    worker: Some(EntityRef::new(worker_id, ())),
+                    edges: vec![],
+                }),
+            ),
+            Event::new(
+                query_id,
+                30,
+                CudfPolarsEvent::Query(QueryEvent::Completed { seq: 3 }),
+            ),
+        ]);
+    }
+    for (operator_id, actor_id, plan_id, name) in [
+        (left_operator_id, left_actor_id, plan_ids[0], "left"),
+        (right_operator_id, right_actor_id, plan_ids[0], "right"),
+        (other_operator_id, other_actor_id, plan_ids[1], "other"),
+    ] {
+        events.extend([
+            Event::new(
+                operator_id,
+                8,
+                CudfPolarsEvent::Operator(OperatorEvent::Declared {
+                    plan: EntityRef::new(plan_id, ()),
+                    parent_operators: vec![],
+                    instance_name: name.to_owned(),
+                    type_name: "Scan".to_owned(),
+                    node_id: name.to_owned(),
+                    schemas: OperatorSchemas {
+                        input_schemas: vec![],
+                        output_schema: DataFrameSchema { columns: vec![] },
+                    },
+                }),
+            ),
+            Event::new(
+                actor_id,
+                9,
+                CudfPolarsEvent::Actor(ActorEvent::Started {
+                    seq: 0,
+                    operator: EntityRef::new(operator_id, ()),
+                    worker: EntityRef::new(worker_id, ()),
+                }),
+            ),
+            Event::new(
+                actor_id,
+                10,
+                CudfPolarsEvent::Actor(ActorEvent::Running { seq: 1 }),
+            ),
+        ]);
+    }
+    // Recorded query, trigger and owner actors, and bytes, for each spill.
+    let spills = [
+        (None, Some(left_actor_id), Some(right_actor_id), 100),
+        (
+            Some(query_ids[1]),
+            Some(other_actor_id),
+            Some(left_actor_id),
+            50,
+        ),
+        (
+            Some(query_ids[0]),
+            Some(left_actor_id),
+            Some(left_actor_id),
+            10,
+        ),
+        (
+            Some(query_ids[1]),
+            Some(other_actor_id),
+            Some(other_actor_id),
+            7,
+        ),
+    ];
+    let transfers = spill_ids
+        .into_iter()
+        .zip(spills)
+        .map(|(id, data)| {
+            let reason = if id == spill_ids[0] {
+                "unknown"
+            } else {
+                "device_reservation"
+            };
+            (id, channel_id, reason, data)
+        })
+        .chain([
+            (
+                unattributed_spill_id,
+                channel_id,
+                "periodic",
+                (Some(query_ids[0]), None, None, 3),
+            ),
+            (
+                Uuid::now_v7(),
+                channel_id,
+                "periodic",
+                (Some(query_ids[1]), None, None, 5),
+            ),
+            (
+                Uuid::now_v7(),
+                channel_id,
+                "periodic",
+                (Some(query_ids[1]), None, Some(other_actor_id), 7),
+            ),
+            (
+                Uuid::now_v7(),
+                channel_id,
+                "headroom_request",
+                (Some(query_ids[1]), None, None, 11),
+            ),
+            (
+                unspill_id,
+                unspill_channel_id,
+                "unknown",
+                (Some(query_ids[0]), Some(left_actor_id), None, 20),
+            ),
+            (
+                Uuid::now_v7(),
+                channel_id,
+                "periodic",
+                (None, None, None, 13),
+            ),
+        ]);
+    for (index, (spill_id, channel, reason, (query, trigger, owner, bytes))) in
+        transfers.enumerate()
+    {
+        let start = 11 + 2 * index as u64;
+        events.extend([
+            Event::new(
+                spill_id,
+                start,
+                CudfPolarsEvent::Spill(SpillEvent::Transferring {
+                    seq: 0,
+                    worker: EntityRef::new(worker_id, ()),
+                    query: query.map(|id| EntityRef::new(id, ())),
+                    reason: reason.to_owned(),
+                    trigger: trigger.map(|id| EntityRef::new(id, ())),
+                    owner: owner.map(|id| EntityRef::new(id, ())),
+                    trigger_site: trigger.map(|_| "test.reserve".to_owned()),
+                    owner_site: owner.map(|_| "channel.send".to_owned()),
+                    channel: EntityRef::new(channel, crate::generated::DataChannelUsage { bytes }),
+                }),
+            ),
+            Event::new(
+                spill_id,
+                start + 2,
+                CudfPolarsEvent::Spill(SpillEvent::Completed { seq: 1 }),
+            ),
+        ]);
+    }
+    for (worker, reservation, spill) in [(worker_id, 2, 1), (other_worker_id, 3, 3)] {
+        events.extend([
+            Event::new(
+                Uuid::now_v7(),
+                29,
+                CudfPolarsEvent::MemoryEventDrops(MemoryEventDropsEvent::Recorded {
+                    query: EntityRef::new(query_ids[0], ()),
+                    worker: EntityRef::new(worker, ()),
+                    dropped_reservation_event_count: reservation,
+                    dropped_spill_event_count: spill,
+                }),
+            ),
+            Event::new(
+                worker,
+                31,
+                CudfPolarsEvent::Worker(WorkerEvent::Exit {
+                    seq: 1,
+                    dropped_reservation_event_count: reservation,
+                    dropped_spill_event_count: spill,
+                }),
+            ),
+        ]);
+    }
+    events.push(Event::new(
+        engine_id,
+        32,
+        CudfPolarsEvent::Engine(EngineEvent::Exit { seq: 1 }),
+    ));
+    SpillFixture {
+        analyzer: CudfPolarsUiAnalyzer::try_new(engine_id, events.into_iter()).unwrap(),
+        query_id: query_ids[0],
+        channel_id,
+        unspill_channel_id,
+        left_operator_id,
+        right_operator_id,
+        spill_ids,
+        unattributed_spill_id,
+        unspill_id,
+    }
+}
+
+#[test]
+fn reports_memory_event_statistics_in_query_metadata() {
+    let fixture = spill_fixture();
+    let mut queries: Vec<_> = fixture
+        .analyzer
+        .query_engine_model()
+        .queries()
+        .map(|query| query.to_ui().unwrap())
+        .collect();
+    queries.sort_by(|left, right| left.instance_name.cmp(&right.instance_name));
+    assert_eq!(queries.len(), 2);
+    for (query, bytes) in queries.iter().zip([3, 12]) {
+        assert!(query.custom_attributes.contains(&DynamicAttribute::u64(
+            "bytes_spilled_by_periodic_checks",
+            bytes,
+        )));
+    }
+    for (key, total) in [
+        ("dropped_reservation_event_count", 5),
+        ("dropped_spill_event_count", 4),
+    ] {
+        assert!(
+            queries[0]
+                .custom_attributes
+                .contains(&DynamicAttribute::u64(key, total))
+        );
+        assert!(
+            !queries[1]
+                .custom_attributes
+                .iter()
+                .any(|attr| attr.key == key)
+        );
+    }
+    let bundle = fixture.analyzer.query_bundle(fixture.query_id).unwrap();
+    assert_eq!(
+        bundle.entities.query.custom_attributes,
+        queries[0].custom_attributes
+    );
+}
+
+#[test]
+fn attributes_spills_to_query_operators() {
+    let fixture = spill_fixture();
+    let bundle = fixture.analyzer.query_bundle(fixture.query_id).unwrap();
+    assert!(bundle.entities.fsm_types.contains_key(SPILL_ENTITY_TYPE));
+    assert!(
+        bundle
+            .entities
+            .engine
+            .custom_attributes
+            .iter()
+            .any(|attribute| {
+                attribute.key == "dropped_spill_event_count"
+                    && attribute.value == Some(DynamicValue::U64(4))
+            })
+    );
+    for (operator_id, spilled, unspilled, induced) in [
+        (fixture.left_operator_id, 60, 20, 110),
+        (fixture.right_operator_id, 100, 0, 0),
+    ] {
+        let stats = &bundle.entities.operators[&operator_id]
+            .statistics
+            .as_ref()
+            .unwrap()
+            .custom_statistics;
+        for (name, bytes) in [
+            ("Bytes spilled", spilled),
+            ("Bytes unspilled", unspilled),
+            ("Induced bytes spilled", induced),
+        ] {
+            let stat = stats.iter().find(|stat| stat.value.key == name).unwrap();
+            assert_eq!(stat.value.value, Some(DynamicValue::U64(bytes)), "{name}");
+            assert_eq!(stat.quantity.as_deref(), Some("bytes"));
+        }
+    }
+
+    let mut request = entity_list_request(
+        fixture.query_id,
+        Some(EntityScope::Resource {
+            resource_id: fixture.channel_id,
+        }),
+        vec![],
+        None,
+    );
+    request.entry.window.end = 40e-9;
+    request.entry.filter.entity_type_name = Some(SPILL_ENTITY_TYPE.to_owned());
+    let listed = fixture.analyzer.list_entities(request).unwrap();
+    let unattributed = listed
+        .items
+        .iter()
+        .find(|item| item.entity.fsm.id == fixture.unattributed_spill_id)
+        .unwrap();
+    assert_eq!(unattributed.entity.operator_id, None);
+    assert_eq!(
+        unattributed.entity.fsm.instance_name,
+        format!("periodic spill {}", fixture.unattributed_spill_id)
+    );
+    assert!(
+        unattributed.entity.fsm.transitions[0]
+            .derived_attributes
+            .is_empty()
+    );
+    let mut listed_ids: Vec<_> = listed.items.iter().map(|item| item.entity.fsm.id).collect();
+    listed_ids.sort();
+    let mut expected_ids = fixture.query_spill_ids();
+    expected_ids.sort();
+    assert_eq!(listed_ids, expected_ids);
+
+    let mut request = entity_list_request(
+        fixture.query_id,
+        None,
+        vec![fixture.right_operator_id],
+        None,
+    );
+    request.entry.window.end = 40e-9;
+    request.entry.filter.entity_type_name = Some(SPILL_ENTITY_TYPE.to_owned());
+    let listed = fixture.analyzer.list_entities(request).unwrap();
+    assert_eq!(listed.items.len(), 1);
+    let spill = &listed.items[0].entity.fsm;
+    assert_eq!(spill.id, fixture.spill_ids[0]);
+    assert_eq!(spill.instance_name, format!("unknown spill {}", spill.id));
+    let transferring = &spill.transitions[0];
+    assert!(
+        transferring
+            .attributes
+            .contains(&DynamicAttribute::string("reason", "unknown"))
+    );
+    assert_eq!(
+        transferring.derived_attributes,
+        [
+            DynamicAttribute::string("owner_operator_name", "right"),
+            DynamicAttribute::string("trigger_operator_name", "left"),
+        ]
+    );
+}
+
+#[test]
+fn data_channel_timeline_includes_query_spills_and_unspills() {
+    let fixture = spill_fixture();
+    let request = |resource_id, entity_type_name: Option<&str>, operator_ids| {
+        TimelineRequest::Resource(quent_ui::timeline::request::ResourceTimelineRequest {
+            resource_id,
+            long_entities_threshold_s: Some(1e-9),
+            entity_filter: quent_ui::timeline::request::EntityFilter {
+                entity_type_name: entity_type_name.map(str::to_owned),
+            },
+            application: OperatorFilter { operator_ids },
+            config: quent_ui::timeline::request::TimelineConfig {
+                num_bins: 4,
+                start: 0.0,
+                end: 40e-9,
+            },
+        })
+    };
+    let response = fixture
+        .analyzer
+        .bulk_resource_timeline(BulkTimelineRequest {
+            entries: [
+                (
+                    "spill".to_owned(),
+                    request(fixture.channel_id, Some(SPILL_ENTITY_TYPE), vec![]),
+                ),
+                ("all".to_owned(), request(fixture.channel_id, None, vec![])),
+                (
+                    "filtered".to_owned(),
+                    request(
+                        fixture.channel_id,
+                        Some(SPILL_ENTITY_TYPE),
+                        vec![fixture.right_operator_id],
+                    ),
+                ),
+                (
+                    "unspill".to_owned(),
+                    request(fixture.unspill_channel_id, Some(SPILL_ENTITY_TYPE), vec![]),
+                ),
+                (
+                    "evaluate".to_owned(),
+                    request(fixture.channel_id, Some(EVALUATE_ENTITY_TYPE), vec![]),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            app_params: QueryFilter {
+                query_id: fixture.query_id,
+            },
+        })
+        .unwrap();
+    let BulkTimelinesResponseEntry::Ok { data, .. } = &response.entries["spill"] else {
+        panic!("spill timeline entry failed")
+    };
+    let UiResourceTimeline::BinnedByState(timeline) = data else {
+        panic!("expected a state-keyed spill timeline")
+    };
+    assert!(
+        timeline.capacities_states_values["bytes"]["transferring"]
+            .iter()
+            .any(|&value| value > 0.0)
+    );
+    let mut long_ids: Vec<_> = timeline.long_fsms.iter().map(|fsm| fsm.id).collect();
+    long_ids.sort();
+    let mut expected_ids = fixture.query_spill_ids();
+    expected_ids.sort();
+    assert_eq!(long_ids, expected_ids);
+    let BulkTimelinesResponseEntry::Ok {
+        data: UiResourceTimeline::Binned(all),
+        ..
+    } = &response.entries["all"]
+    else {
+        panic!("expected an unkeyed data channel timeline")
+    };
+    let mut all_ids: Vec<_> = all.long_fsms.iter().map(|fsm| fsm.id).collect();
+    all_ids.sort();
+    assert_eq!(all_ids, expected_ids);
+    assert_eq!(
+        all.capacities_values["bytes"],
+        timeline.capacities_states_values["bytes"]["transferring"]
+    );
+    let BulkTimelinesResponseEntry::Ok {
+        data: UiResourceTimeline::BinnedByState(filtered),
+        ..
+    } = &response.entries["filtered"]
+    else {
+        panic!("expected a state-keyed filtered spill timeline")
+    };
+    let [spill] = filtered.long_fsms.as_slice() else {
+        panic!("expected one spill for the requested operator")
+    };
+    assert_eq!(spill.id, fixture.spill_ids[0]);
+    let BulkTimelinesResponseEntry::Ok { data, .. } = &response.entries["unspill"] else {
+        panic!("unspill timeline entry failed")
+    };
+    let UiResourceTimeline::BinnedByState(timeline) = data else {
+        panic!("expected a state-keyed unspill timeline")
+    };
+    let [unspill] = timeline.long_fsms.as_slice() else {
+        panic!("expected one unspill")
+    };
+    assert_eq!(unspill.id, fixture.unspill_id);
+    assert_eq!(unspill.instance_name, format!("unspill {}", unspill.id));
+    assert!(
+        unspill.transitions[0]
+            .attributes
+            .contains(&DynamicAttribute::string("reason", "unspill"))
+    );
+    assert_eq!(
+        unspill.transitions[0].derived_attributes,
+        [DynamicAttribute::string("trigger_operator_name", "left")]
+    );
+    let BulkTimelinesResponseEntry::Ok { data, .. } = &response.entries["evaluate"] else {
+        panic!("evaluate timeline entry failed")
+    };
+    let UiResourceTimeline::BinnedByState(timeline) = data else {
+        panic!("expected a state-keyed evaluate timeline")
+    };
+    assert!(timeline.long_fsms.is_empty());
 }

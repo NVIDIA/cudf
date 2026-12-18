@@ -307,7 +307,9 @@ entities:
           worker: { scope-ref: Worker }
 
   DataChannel:
-    doc: A concrete data path used by a worker for I/O or inter-rank transfer.
+    doc: >-
+      A concrete data path used by a worker for I/O, inter-rank transfer, or
+      spills and unspills between memory tiers.
     resource:
       bytes: { kind: rate }
     events:
@@ -319,6 +321,21 @@ entities:
           # Channels may connect either storage or device-memory endpoints.
           source: ref
           target: ref
+
+  MemoryEventDrops:
+    doc: >-
+      Count of reservation and spill events dropped by a worker during query
+      execution because too many events were recorded between collections.
+
+      A nonzero count at query exit means the spill or reservation telemetry
+      is incomplete.
+    events:
+      recorded:
+        attributes:
+          query: { scope-ref: Query }
+          worker: { ref: Worker }
+          dropped_reservation_event_count: u64
+          dropped_spill_event_count: u64
 
 fsms:
   Engine:
@@ -338,7 +355,8 @@ fsms:
 
       A nonzero `dropped_reservation_event_count` at exit means reservation
       telemetry is incomplete because some individual events were dropped
-      before they were recorded.
+      before they were recorded. A nonzero `dropped_spill_event_count` means
+      the same for spill telemetry.
     states:
       init:
         initial: true
@@ -349,6 +367,7 @@ fsms:
       exit:
         attributes:
           dropped_reservation_event_count: u64
+          dropped_spill_event_count: u64
 
   Query:
     doc: One collect or sink operation.
@@ -437,3 +456,30 @@ fsms:
           memory: { uses: ReservableMemory }
         to: [held, released]
       released: {}
+
+  Spill:
+    doc: >-
+      One rapidsmpf transfer of buffered data to a slower tier (spill) or
+      back to device memory (unspill).
+
+      `trigger` is the Actor whose request caused the transfer, if any.
+      `owner` is the Actor holding the data that moved. Either may be absent,
+      for example for periodic spilling or unattributed data.
+
+      The duration is observed on the host and does not cover *completion* of
+      the spill or unspill. So `bytes / duration` is just a host-observed rate,
+      and not a transfer bandwidth.
+    states:
+      transferring:
+        initial: true
+        attributes:
+          worker: { scope-ref: Worker }
+          query: { option: { ref: Query } }
+          reason: string
+          trigger: { option: { ref: Actor } }
+          owner: { option: { ref: Actor } }
+          trigger_site: { option: string }
+          owner_site: { option: string }
+          channel: { uses: DataChannel }
+        to: [completed]
+      completed: {}

@@ -16,8 +16,10 @@ from cudf_streaming.channel_metadata import (
     OrderKey,
     Ordering,
 )
-from cudf_streaming.partition_utils import unpack_and_concat
-from cudf_streaming.table_chunk import TableChunk
+from cudf_streaming.table_chunk import (
+    TableChunk,
+    make_table_chunks_available_or_wait,
+)
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.streaming.core.message import Message
 
@@ -28,11 +30,11 @@ from cudf_polars.streaming.actor_graph.collectives.ordering import (
     _send_remote_partition,
     adjust_ordering,
 )
+from cudf_polars.streaming.actor_graph.collectives.slice_exchange import SparseExchange
 from cudf_polars.streaming.actor_graph.utils import ChunkStore, gather_in_task_group
 
 if TYPE_CHECKING:
     from rapidsmpf.communicator.communicator import Communicator
-    from rapidsmpf.memory.packed_data import PackedData
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
     from rmm.pylibrmm.stream import Stream
@@ -731,16 +733,7 @@ def test_adjust_ordering_respects_order_key_metadata(
     _assert_partition_output(output_by_pid, expected)
 
 
-class _RecordingExchange:
-    """Stand-in for ``SparseAlltoall`` that records inserted payloads."""
-
-    def __init__(self) -> None:
-        self.inserted: list[tuple[int, PackedData]] = []
-
-    def insert(self, destination: int, packed: PackedData) -> None:
-        self.inserted.append((destination, packed))
-
-
+@pytest.mark.spmd
 @pytest.mark.parametrize("values", [[], [3, 1, 2]])
 def test_send_remote_partition_spilled_single_piece(
     spmd_engine: SPMDEngine, values: list[int]
@@ -757,29 +750,48 @@ def test_send_remote_partition_spilled_single_piece(
     spilled = chunk.copy(reservation)
     del df, chunk
     assert not TableChunk.is_available(spilled)
-    store = ChunkStore(context)
-    store.insert(Message(0, spilled))
-    exchange = _RecordingExchange()
+    comm = spmd_engine.comm
 
-    with ThreadPoolExecutor(max_workers=1) as executor:
+    async def run() -> pl.DataFrame:
+        with reserve_op_id() as op_id:
+            async with SparseExchange(
+                context,
+                comm,
+                op_id,
+                sources=(comm.rank,),
+                destinations=(comm.rank,),
+                reservation_context=None,
+            ) as exchange:
+                await _send_remote_partition(
+                    context,
+                    comm,
+                    Empty(_SCHEMA),
+                    ir_context,
+                    exchange,
+                    comm.nranks,
+                    comm.rank,
+                    store,
+                )
+                await exchange.finish()
+                with exchange.extract(comm.rank) as received:
+                    (message,) = received
+                    sent = TableChunk.from_message(message, br=context.br())
+                    assert not TableChunk.is_available(sent)
+                    sent, _ = await make_table_chunks_available_or_wait(
+                        context,
+                        sent,
+                        reserve_extra=0,
+                        net_memory_delta=0,
+                        reservation_context=None,
+                    )
+                    return DataFrame.from_table(
+                        sent.table_view(), _NAMES, _DTYPES, sent.stream
+                    ).to_polars()
+
+    with ChunkStore(context) as store, ThreadPoolExecutor(max_workers=1) as executor:
+        store.insert(Message(0, spilled))
         ir_context = IRExecutionContext(
             executor, get_cuda_stream=context.br().stream_pool.get_stream
         )
-        asyncio.run(
-            _send_remote_partition(
-                context,
-                spmd_engine.comm,
-                Empty(_SCHEMA),
-                ir_context,
-                exchange,
-                2,
-                1,
-                store,
-                reservation_context=None,
-            )
-        )
-
-    ((_, packed),) = exchange.inserted
-    table = unpack_and_concat([packed], stream, context.br())
-    result = DataFrame.from_table(table, _NAMES, _DTYPES, stream).to_polars()
+        result = asyncio.run(run())
     assert result.equals(_frame(values))

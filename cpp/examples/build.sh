@@ -73,6 +73,7 @@ for example_name in \
   basic \
   billion_rows \
   hybrid_scan_io \
+  neighbor_list \
   nested_types \
   pack_unpack \
   parquet_inspect \

@@ -703,8 +703,12 @@ class ColumnAccessor(MutableMapping):
 
         old_ncols = len(self)
         self._data[key] = value
-        new_ncols = len(self)
-        self._clear_cache(old_ncols, new_ncols)
+        if len(self) == old_ncols:
+            # A value-only write cannot change the cached column axis.
+            self.__dict__.pop("columns", None)
+            self.__dict__.pop("_grouped_data", None)
+        else:
+            self._clear_cache(old_ncols, len(self))
 
     def _select_by_label_list_like(self, key: tuple) -> Self:
         # Special-casing for boolean mask

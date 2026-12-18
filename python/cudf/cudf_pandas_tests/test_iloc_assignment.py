@@ -1,12 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import pickle
+import sys
 
 import numpy as np
 import pandas as xpd
 import pyarrow as pa
 import pytest
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED
 from cudf.testing import assert_eq
 
@@ -14,6 +17,65 @@ if not LOADED:
     raise ImportError("These tests must be run with cudf.pandas loaded")
 
 pd = xpd._fsproxy_slow
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="New pandas 3.1 block assignment")
+@pytest.mark.parametrize("dtype", ["period[D]", "datetime64[ns, UTC]"])
+@pytest.mark.parametrize("shape", [(2,), (2, 2), (2, 1)])
+def test_datetimelike_iloc_ranges_match_pandas(dtype, shape):
+    def wrap(values):
+        if dtype == "period[D]":
+            return pd.arrays.PeriodArray(values.ravel(), dtype=dtype).reshape(
+                values.shape
+            )
+        return (
+            pd.array(values.ravel().view("datetime64[ns]"))
+            .tz_localize("UTC")
+            .reshape(values.shape)
+        )
+
+    values = np.arange(12, dtype="int64").reshape(4, 3)
+    replacement = np.arange(100, 100 + np.prod(shape), dtype="int64").reshape(
+        shape
+    )
+    expected = pd.DataFrame(wrap(values))
+    actual = xpd.DataFrame(wrap(values))
+    for frame in (expected, actual):
+        if len(shape) == 2:
+            with pytest.raises(ValueError, match="shape mismatch"):
+                frame.iloc[range(2), range(2)] = wrap(replacement)
+        else:
+            frame.iloc[range(2), range(2)] = wrap(replacement)
+    assert_eq(expected, actual._fsproxy_slow)
+
+
+def test_scalar_iloc_with_no_columns_keeps_row_range_compact(monkeypatch):
+    actual = xpd.DataFrame({"a": [1, 2]})
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual.iloc[range(sys.maxsize + 1), []] = 0
+    assert_eq(pd.DataFrame({"a": [1, 2]}), actual._fsproxy_slow)
+
+
+def test_iloc_assignment_method_pickle_roundtrip():
+    frame = xpd.DataFrame({"a": [1, 2]})
+    assign = pickle.loads(pickle.dumps(type(frame.iloc).__setitem__))
+    assign(frame.iloc, (0, 0), 10)
+    assert_eq(frame, pd.DataFrame({"a": [10, 2]}))
+
+    bound = pickle.loads(pickle.dumps(frame.iloc.__setitem__))
+    bound((1, 0), 20)
+    assert bound.__self__[1, 0] == 20
+
+
+def test_iloc_failed_reverse_write_preserves_fallback_input():
+    data = {"a": [1, 2], "b": [3.0, 4.0], "c": ["x", "y"]}
+    expected = pd.DataFrame(data)
+    actual = xpd.DataFrame(data)
+    for frame in (expected, actual):
+        with pytest.raises(ValueError):
+            frame.iloc[::-1, :] = np.array([11, 22])
+    assert_eq(expected, actual._fsproxy_slow)
 
 
 def test_iloc_cannot_write_datetime_into_string_column():

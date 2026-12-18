@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-from libc.stdint cimport int32_t
 from libcpp.memory cimport unique_ptr
 from pylibcudf.exception_handler cimport libcudf_exception_handler
 from pylibcudf.libcudf.column.column cimport column
@@ -14,17 +13,12 @@ from rmm.librmm.memory_resource cimport device_resource_ref
 
 
 cdef extern from "cudf/fixed_point/math_ops.hpp" namespace "cudf" nogil:
-    cpdef enum class decimal_intermediate(int32_t):
-        STANDARD
-        WIDE
-
     cdef unique_ptr[column] divide_decimal(
         const column_view& lhs,
         const column_view& rhs,
         data_type output_type,
         error_policy policy,
         rounding_method method,
-        decimal_intermediate intermediate,
         stream_ref stream,
         device_resource_ref mr
     ) except +libcudf_exception_handler
@@ -35,7 +29,6 @@ cdef extern from "cudf/fixed_point/math_ops.hpp" namespace "cudf" nogil:
         data_type output_type,
         error_policy policy,
         rounding_method method,
-        decimal_intermediate intermediate,
         stream_ref stream,
         device_resource_ref mr
     ) except +libcudf_exception_handler
@@ -46,7 +39,6 @@ cdef extern from "cudf/fixed_point/math_ops.hpp" namespace "cudf" nogil:
         data_type output_type,
         error_policy policy,
         rounding_method method,
-        decimal_intermediate intermediate,
         stream_ref stream,
         device_resource_ref mr
     ) except +libcudf_exception_handler

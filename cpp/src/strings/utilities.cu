@@ -210,6 +210,15 @@ std::pair<int64_t, int64_t> get_first_and_last_offset(cudf::strings_column_view 
   return {first_offset, last_offset};
 }
 
+strings_column_sizes get_strings_column_sizes(strings_column_view const& input,
+                                              cuda::stream_ref stream)
+{
+  auto const non_null_count = input.size() - input.null_count();
+  if (non_null_count == 0) { return {}; }
+  auto const [first, last] = get_first_and_last_offset(input, stream);
+  return {first, last, (last - first) / non_null_count};
+}
+
 }  // namespace detail
 
 cuda::device_buffer<string_view> create_string_vector_from_column(

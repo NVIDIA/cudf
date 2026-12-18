@@ -871,3 +871,31 @@ TEST_F(StringsFindTest, FindInstance)
   results = cudf::strings::find_instance(sv, fancy_es, 4);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, none);
 }
+
+TEST_F(StringsFindTest, FindSlicedWidthHeuristic)
+{
+  constexpr cudf::size_type slice_rows = 32;
+  auto const wide_row                  = std::string(slice_rows * 200, 'x');
+  auto const target                    = cudf::string_scalar{"é"};
+
+  std::vector<std::string> front_rows(slice_rows, "a-é-b-é");
+  front_rows.push_back(wide_row);
+  auto const front_col = cudf::test::strings_column_wrapper(
+    front_rows.begin(), front_rows.end(), cudf::test::iterators::null_at(3));
+
+  std::vector<std::string> tail_rows{wide_row};
+  tail_rows.insert(tail_rows.end(), slice_rows, "a-é-b-é");
+  auto const tail_col = cudf::test::strings_column_wrapper(
+    tail_rows.begin(), tail_rows.end(), cudf::test::iterators::null_at(4));
+
+  for (auto const& sliced : {cudf::slice(front_col, {0, slice_rows}).front(),
+                             cudf::slice(tail_col, {1, 1 + slice_rows}).front()}) {
+    auto const mat    = cudf::column(sliced);
+    auto const sv     = cudf::strings_column_view(sliced);
+    auto const mat_sv = cudf::strings_column_view(mat.view());
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::strings::find(sv, target)->view(),
+                                   cudf::strings::find(mat_sv, target)->view());
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(cudf::strings::rfind(sv, target)->view(),
+                                   cudf::strings::rfind(mat_sv, target)->view());
+  }
+}

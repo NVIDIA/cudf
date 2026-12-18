@@ -6,8 +6,10 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/iterator_utilities.hpp>
 
 #include <cudf/column/column_view.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/strings/slice.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 
@@ -356,4 +358,28 @@ TEST_F(StringsSliceTest, AllEmpty)
   results = cudf::strings::slice_strings(
     strings_view, std::optional<cudf::size_type>(0), std::optional<cudf::size_type>(-1));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, exp_results);
+}
+
+TEST_F(StringsSliceTest, SliceSlicedWidthHeuristic)
+{
+  constexpr cudf::size_type slice_rows = 32;
+  auto const wide_row                  = std::string(slice_rows * 200, 'x');
+
+  std::vector<std::string> front_rows(slice_rows, "a-é-b-c");
+  front_rows.push_back(wide_row);
+  auto const front_col = cudf::test::strings_column_wrapper(
+    front_rows.begin(), front_rows.end(), cudf::test::iterators::null_at(3));
+
+  std::vector<std::string> tail_rows{wide_row};
+  tail_rows.insert(tail_rows.end(), slice_rows, "a-é-b-c");
+  auto const tail_col = cudf::test::strings_column_wrapper(
+    tail_rows.begin(), tail_rows.end(), cudf::test::iterators::null_at(4));
+
+  for (auto const& sliced : {cudf::slice(front_col, {0, slice_rows}).front(),
+                             cudf::slice(tail_col, {1, 1 + slice_rows}).front()}) {
+    auto const mat = cudf::column(sliced);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+      cudf::strings::slice_strings(cudf::strings_column_view(sliced), 1, 5)->view(),
+      cudf::strings::slice_strings(cudf::strings_column_view(mat.view()), 1, 5)->view());
+  }
 }

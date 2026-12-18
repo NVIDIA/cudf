@@ -220,7 +220,7 @@ struct column_to_strings_fn {
   std::unique_ptr<column> operator()(column_view const& column,
                                      host_span<column_name_info const> children_names) const
   {
-    auto child_view            = lists_column_view(column).get_sliced_child(stream_);
+    auto child_view            = lists_column_view(column).get_sliced_child(stream_, mr_);
     auto constexpr child_index = lists_column_view::child_column_index;
 
     auto child_string_with_null = [&]() {
@@ -258,8 +258,8 @@ struct column_to_strings_fn {
   {
     auto structs_view   = structs_column_view{column};
     auto const child_it = cudf::detail::make_counting_transform_iterator(
-      0, [&stream = stream_, &s_v = structs_view](auto const child_idx) {
-        return s_v.get_sliced_child(child_idx, stream);
+      0, [this, &structs_view](auto const child_idx) {
+        return structs_view.get_sliced_child(child_idx, stream_, mr_);
       });
     auto col_string = operator()(child_it,
                                  child_it + column.num_children(),
@@ -406,7 +406,7 @@ void write_json_uncompressed(data_sink* out_sink,
       thrust::tabulate(splits.begin(), splits.end(), [n_rows_per_chunk](auto idx) {
         return (idx + 1) * n_rows_per_chunk;
       });
-      vector_views = cudf::detail::split(table, splits, stream);
+      vector_views = cudf::detail::split(table, splits, stream, mr.as_temporary());
     }
 
     column_to_strings_fn converter{options, stream, mr.as_temporary()};

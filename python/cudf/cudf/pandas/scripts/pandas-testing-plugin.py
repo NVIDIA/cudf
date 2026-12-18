@@ -14,6 +14,7 @@ from statistics import median
 
 import pytest
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas.fast_slow_proxy import (
     _fast_function_call,
     _slow_function_call,
@@ -1554,10 +1555,18 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_range_tz_dateutil": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_range_tz_pytz": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_date_range.py::TestGenRangeGeneration::test_precision_finer_than_offset": "TODO: Add a reason for failure",
-    "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation[ms]": "assert 'DatetimeInde...US/Eastern]')' == 'DatetimeInde...', freq=None)'",
-    "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation[ns]": "assert 'DatetimeInde...US/Eastern]')' == 'DatetimeInde...', freq=None)'",
-    "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation[s]": "assert 'DatetimeInde...US/Eastern]')' == 'DatetimeInde...', freq=None)'",
-    "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation[us]": "assert 'DatetimeInde...US/Eastern]')' == 'DatetimeInde...', freq=None)'",
+    "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation[ms]": "assert 'DatetimeInde...US/Eastern]')' == 'DatetimeInde...', freq=None)'"
+    if not PANDAS_GE_31
+    else None,
+    "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation[ns]": "assert 'DatetimeInde...US/Eastern]')' == 'DatetimeInde...', freq=None)'"
+    if not PANDAS_GE_31
+    else None,
+    "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation[s]": "assert 'DatetimeInde...US/Eastern]')' == 'DatetimeInde...', freq=None)'"
+    if not PANDAS_GE_31
+    else None,
+    "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation[us]": "assert 'DatetimeInde...US/Eastern]')' == 'DatetimeInde...', freq=None)'"
+    if not PANDAS_GE_31
+    else None,
     "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation_to_series[ms]": "AssertionError: assert '0    2011-01..., US/Eastern]' == '0   2011-01-..., US/Eastern]'",
     "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation_to_series[ns]": "AssertionError: assert '0    2011-01..., US/Eastern]' == '0   2011-01-..., US/Eastern]'",
     "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation_to_series[s]": "AssertionError: assert '0    2011-01..., US/Eastern]' == '0   2011-01-..., US/Eastern]'",
@@ -2026,7 +2035,6 @@ NODEIDS_THAT_FAIL = {
     "tests/io/formats/test_format.py::TestSeriesFormatting::test_datetimeindex_highprecision[2017-01-01 23:59:59.999999999]": "AssertionError: assert '2017-01-01 23:59:59.999999999' in '0   2017-01-01 23:59:59.999999\\n1   2017-01-02 23:59:59.9...",
     "tests/io/formats/test_format.py::TestSeriesFormatting::test_datetimeindex_highprecision[2017-01-01 23:59:59.99999999]": "AssertionError: assert '2017-01-01 23:59:59.99999999' in '0   2017-01-01 23:59:59.999999\\n1   2017-01-02 23:59:59.99...",
     "tests/io/formats/test_format.py::TestSeriesFormatting::test_datetimeindex_highprecision[2017-01-01 23:59:59.9999999]": "AssertionError: assert '2017-01-01 23:59:59.9999999' in '0   2017-01-01 23:59:59.999999\\n1   2017-01-02 23:59:59.999...",
-    "tests/io/formats/test_format.py::TestSeriesFormatting::test_east_asian_unicode_series": "TODO: Add a reason for failure",
     "tests/io/formats/test_format.py::TestSeriesFormatting::test_freq_name_separation": "AssertionError: assert 'Freq: D, Name: 0' in '2000-01-01    0.189053\n2000-01-02   -0.522748\n2000-01-03   -0.413064\\...",
     "tests/io/formats/test_ipython_compat.py::TestTableSchemaRepr::test_publishes": "TODO: Add a reason for failure",
     "tests/io/formats/test_ipython_compat.py::TestTableSchemaRepr::test_publishes_not_implemented": "TODO: Add a reason for failure",
@@ -2931,11 +2939,6 @@ NODEIDS_THAT_FAIL = {
     "tests/series/test_constructors.py::TestSeriesConstructors::test_constructor_tuple_of_tuples": "TODO: Add a reason for failure",
     "tests/series/test_constructors.py::TestSeriesConstructors::test_invalid_dtype": "TODO: Add a reason for failure",
     "tests/series/test_constructors.py::test_dict_keys_rangeindex": "AssertionError: Series.index are different",
-    "tests/series/test_formats.py::TestSeriesRepr::test_newline[string=object]": "TODO: Add a reason for failure",
-    "tests/series/test_formats.py::TestSeriesRepr::test_newline[string=str[pyarrow]]": "TODO: Add a reason for failure",
-    "tests/series/test_formats.py::TestSeriesRepr::test_newline[string=str[python]]": "TODO: Add a reason for failure",
-    "tests/series/test_formats.py::TestSeriesRepr::test_newline[string=string[pyarrow]]": "TODO: Add a reason for failure",
-    "tests/series/test_formats.py::TestSeriesRepr::test_newline[string=string[python]]": "TODO: Add a reason for failure",
     "tests/series/test_formats.py::TestSeriesRepr::test_timeseries_repr_object_dtype": "TODO: Add a reason for failure",
     "tests/series/test_iteration.py::TestIteration::test_keys": "TODO: Add a reason for failure",
     "tests/series/test_logical_ops.py::TestSeriesLogicalOps::test_logical_ops_df_compat": "TODO: Add a reason for failure",

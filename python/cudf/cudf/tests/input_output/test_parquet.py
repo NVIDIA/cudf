@@ -5922,6 +5922,27 @@ def test_parquet_dataset_writer_explicit_filesystem(
     assert got == {"a=1": [8, 9], "a=2": [6, 7], "a=3": [4, 5]}
 
 
+@pytest.mark.parametrize("use_url", [False, True])
+def test_parquet_dataset_writer_failed_remote_context(tmp_path, use_url):
+    import fsspec
+
+    fs = fsspec.filesystem("memory")
+    root = f"/{tmp_path.name}/pdw"
+    first = cudf.DataFrame({"p": [0], "x": [1]}, index=[10])
+    with pytest.raises(RuntimeError, match="aborted"):
+        with ParquetDatasetWriter(
+            f"memory://{root}" if use_url else root,
+            partition_cols=["p"],
+            index=True,
+            filesystem=None if use_url else fs,
+        ) as writer:
+            writer.write_table(first)
+            raise RuntimeError("aborted")
+
+    assert not fs.find(root)
+    assert not os.path.exists(writer.path)
+
+
 def test_parquet_writer_pathlike_explicit_filesystem(tmp_path):
     import fsspec
 

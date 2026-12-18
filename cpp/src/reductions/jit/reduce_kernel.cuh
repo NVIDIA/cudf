@@ -12,7 +12,6 @@
 #include <cudf/errc.hpp>
 #include <cudf/types.hpp>
 
-#include <cuda/atomic>
 #include <cuda/cmath>
 #include <cuda/std/algorithm.min.h>
 #include <cuda/std/cstdint>
@@ -261,8 +260,7 @@ __device__ void reduce_kernel(reduce::phase phase,
 
   if (thread_status == detail::evaluation_status::success) { return; }
 
-  cuda::atomic_ref<detail::packed_evaluation_status, cuda::thread_scope_device>{*status}.fetch_min(
-    thread_status, cuda::memory_order_relaxed);
+  atomicMin(reinterpret_cast<unsigned long long*>(status), thread_status);
 }
 
 }  // namespace cudf::jit

@@ -3351,7 +3351,7 @@ class RangeIndex(Index):
     def notna(self) -> cupy.ndarray:
         return cupy.ones(len(self), dtype=bool)
 
-    notnull = isna
+    notnull = notna
 
     @_performance_tracking
     def _minmax(self, meth: str) -> int | float:
@@ -4826,6 +4826,14 @@ class TimedeltaIndex(Index):
         name=None,
         nan_as_null=no_default,
     ):
+        if (
+            PANDAS_GE_31
+            and isinstance(data, (np.ndarray, cupy.ndarray))
+            and data.ndim == 0
+        ):
+            raise ValueError(
+                "Cannot construct TimedeltaArray from 0-dim input"
+            )
         if freq is not None:
             raise NotImplementedError("freq is not yet supported")
 

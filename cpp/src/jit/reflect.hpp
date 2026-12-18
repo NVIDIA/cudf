@@ -12,7 +12,8 @@
 #include <string>
 #include <vector>
 
-namespace cudf::jit {
+namespace CUDF_EXPORT cudf {
+namespace jit {
 
 /// @brief Logical and physical specifications and reflections for a kernel and its UDF.
 struct kernel_reflection {
@@ -81,4 +82,5 @@ struct kernel_reflection {
     std::span<int32_t const> output_table_indices = {});
 };
 
-}  // namespace cudf::jit
+}  // namespace jit
+}  // namespace CUDF_EXPORT cudf

@@ -33,6 +33,7 @@ from cudf.core.column_accessor import ColumnAccessor
 from cudf.core.common import pipe
 from cudf.core.copy_types import GatherMap
 from cudf.core.dtype.validators import (
+    is_dtype_obj_datetime_tz,
     is_dtype_obj_numeric,
     is_dtype_obj_string,
 )
@@ -1398,7 +1399,7 @@ class GroupBy(Serializable, Reducible, Scannable):
                         # key coalescing) re-infer str for object inputs.
                         create_dtype = orig_dtype
                     elif (
-                        isinstance(orig_dtype, pd.DatetimeTZDtype)
+                        is_dtype_obj_datetime_tz(orig_dtype)
                         and isinstance(create_dtype, np.dtype)
                         and create_dtype.kind == "M"
                     ):
@@ -1407,9 +1408,15 @@ class GroupBy(Serializable, Reducible, Scannable):
                         # result comes back as a tz-naive timestamp column.
                         # Reattach the original tz (the values are unchanged
                         # UTC instants, so this is lossless).
-                        create_dtype = pd.DatetimeTZDtype(
-                            np.datetime_data(create_dtype)[0], orig_dtype.tz
-                        )
+                        unit = np.datetime_data(create_dtype)[0]
+                        if isinstance(orig_dtype, pd.ArrowDtype):
+                            create_dtype = pd.ArrowDtype(
+                                pa.timestamp(unit, orig_dtype.pyarrow_dtype.tz)
+                            )
+                        else:
+                            create_dtype = pd.DatetimeTZDtype(
+                                unit, orig_dtype.tz
+                            )
                     else:
                         create_dtype = get_dtype_of_same_kind(
                             orig_dtype, create_dtype

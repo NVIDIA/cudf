@@ -1322,10 +1322,12 @@ class _FastSlowAttribute:
         name: str,
         *,
         private: bool = False,
+        fast: Callable | None = None,
         fast_rejection: Callable[..., str | None] | None = None,
     ):
         self._name = name
         self._private = private
+        self._fast = fast
         self._fast_rejection = fast_rejection
         self._attr = None
         self._doc = None
@@ -1335,8 +1337,11 @@ class _FastSlowAttribute:
         from .module_accelerator import disable_module_accelerator
 
         if self._attr is None:
+            fast_attr: Any
             if self._private:
                 fast_attr = _Unusable()
+            elif self._fast is not None:
+                fast_attr = self._fast
             else:
                 fast_attr = getattr(
                     owner._fsproxy_fast, self._name, _Unusable()

@@ -17,6 +17,7 @@ import pylibcudf as plc
 from cudf.api.types import is_scalar
 from cudf.core.column import access_columns
 from cudf.core.dataframe import DataFrame
+from cudf.core.dtype.validators import is_dtype_obj_datetime_tz
 from cudf.core.dtypes import (
     CategoricalDtype,
     ListDtype,
@@ -24,10 +25,10 @@ from cudf.core.dtypes import (
     _BaseDtype,
     dtype as cudf_dtype,
 )
-from cudf.core.index import CategoricalIndex
 from cudf.options import get_option
 from cudf.utils import ioutils
 from cudf.utils.dtypes import (
+    DEFAULT_STRING_DTYPE,
     _maybe_convert_to_default_type,
     dtype_to_pylibcudf_type,
 )
@@ -392,6 +393,23 @@ def read_csv(
     return df
 
 
+def _csv_column(column, unquoted_chars):
+    dtype = column.dtype
+    if isinstance(dtype, (ListDtype, StructDtype)):
+        raise NotImplementedError(
+            f"Writing to csv format is not yet supported with {dtype} columns."
+        )
+    if isinstance(dtype, CategoricalDtype):
+        # https://github.com/NVIDIA/cudf/issues/6661
+        return column.astype(dtype.categories.dtype)
+    if isinstance(dtype, pd.ArrowDtype) and is_dtype_obj_datetime_tz(dtype):
+        # libcudf would write UTC ticks, dropping the local offset.
+        column = column.astype(DEFAULT_STRING_DTYPE)
+        if any(column.str_contains(char).any() for char in unquoted_chars):
+            raise csv.Error("need to escape, but no escapechar set")
+    return column
+
+
 @_performance_tracking
 @ioutils.doc_to_csv()
 def to_csv(
@@ -485,27 +503,21 @@ def to_csv(
                 "Dataframe doesn't have the labels provided in columns"
             )
 
-    for _, dtype in df._dtypes:
-        if isinstance(dtype, (ListDtype, StructDtype)):
-            raise NotImplementedError(
-                "Writing to csv format is not yet supported with "
-                f"{dtype} columns."
-            )
-
-    # TODO: Need to typecast categorical columns to the underlying
-    # categories dtype to write the actual data to csv. Remove this
-    # workaround once following issue is fixed:
-    # https://github.com/NVIDIA/cudf/issues/6661
-    if any(
-        isinstance(dtype, CategoricalDtype) for _, dtype in df._dtypes
-    ) or isinstance(df.index, CategoricalIndex):
-        df = df.copy(deep=False)
-        for col_name, col in df._column_labels_and_values:
-            if isinstance(col.dtype, CategoricalDtype):
-                df._data[col_name] = col.astype(col.dtype.categories.dtype)
-
-        if isinstance(df.index, CategoricalIndex):
-            df.index = df.index.astype(df.index.categories.dtype)
+    # Prepare the selected columns before opening the writer. Index levels
+    # need the same formatting as data columns.
+    iter_columns = (
+        itertools.chain(df.index._columns, df._columns)
+        if index
+        else df._columns
+    )
+    # Only check unquoted timestamps when the delimiter or line terminator
+    # can occur in the formatted date, time or UTC offset.
+    unquoted_chars = (
+        set(sep + str(lineterminator)).intersection("0123456789- :.+")
+        if quoting == csv.QUOTE_NONE
+        else ()
+    )
+    columns_list = [_csv_column(col, unquoted_chars) for col in iter_columns]
 
     rows_per_chunk = chunksize if chunksize else len(df)
 
@@ -514,6 +526,7 @@ def to_csv(
             file_obj = ioutils.get_IOBase_writer(file_obj)
             _plc_write_csv(
                 df,
+                columns_list,
                 path_or_buf=file_obj,
                 sep=sep,
                 na_rep=na_rep,
@@ -527,6 +540,7 @@ def to_csv(
     else:
         _plc_write_csv(
             df,
+            columns_list,
             path_or_buf=path_or_buf,
             sep=sep,
             na_rep=na_rep,
@@ -545,6 +559,7 @@ def to_csv(
 
 def _plc_write_csv(
     table: DataFrame,
+    columns_list,
     path_or_buf=None,
     sep: str = ",",
     na_rep: str = "",
@@ -555,14 +570,6 @@ def _plc_write_csv(
     quoting: int = csv.QUOTE_MINIMAL,
     compression: str | None = None,
 ) -> None:
-    iter_columns = (
-        itertools.chain(table.index._columns, table._columns)
-        if index
-        else table._columns
-    )
-    # Materialize iterator to avoid consuming it during access context setup
-    columns_list = list(iter_columns)
-
     plc_compression = (
         plc.io.types.CompressionType.ZSTD
         if compression == "zstd"

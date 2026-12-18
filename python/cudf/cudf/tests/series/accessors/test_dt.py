@@ -869,15 +869,7 @@ def test_tz_localize(datetime_types_as_str, all_timezones):
     assert str(s.dtype.tz) == all_timezones
 
 
-def test_localize_ambiguous(
-    request, datetime_types_as_str, ambiguous_timezones
-):
-    request.applymarker(
-        pytest.mark.xfail(
-            condition=(ambiguous_timezones == "America/Metlakatla"),
-            reason="https://www.timeanddate.com/news/time/metlakatla-quits-dst.html",
-        )
-    )
+def test_localize_ambiguous(datetime_types_as_str, ambiguous_timezones):
     s = cudf.Series(
         [
             "2018-11-04 00:30:00",
@@ -898,15 +890,7 @@ def test_localize_ambiguous(
     assert_eq(expect, got)
 
 
-def test_localize_nonexistent(
-    request, datetime_types_as_str, nonexistent_timezones
-):
-    request.applymarker(
-        pytest.mark.xfail(
-            condition=nonexistent_timezones == "America/Grand_Turk",
-            reason="https://www.worldtimezone.com/dst_news/dst_news_turkscaicos03.html",
-        )
-    )
+def test_localize_nonexistent(datetime_types_as_str, nonexistent_timezones):
     s = cudf.Series(
         [
             "2018-03-11 01:30:00",
@@ -936,6 +920,29 @@ def test_delocalize(datetime_types_as_str, limited_timezones):
     expect = psr.dt.tz_localize(limited_timezones).dt.tz_localize(None)
     got = sr.dt.tz_localize(limited_timezones).dt.tz_localize(None)
     assert_eq(expect, got)
+
+
+@pytest.mark.parametrize(
+    "source_zone, target_zone", [("Etc/GMT+1", None), (None, "Etc/GMT-1")]
+)
+def test_localize_arrow_minimum_tick(source_zone, target_zone):
+    dtype = pd.ArrowDtype(pa.timestamp("ns", source_zone))
+    minimum = np.iinfo("int64").min
+    input_tick = minimum + 3600 * 10**9
+    ticks = pa.array([input_tick, None, input_tick + 1], type=pa.int64())
+    expected = pd.Series(ticks.cast(dtype.pyarrow_dtype), dtype=dtype)
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.Series(ticks).astype(dtype).dt.tz_localize(target_zone)
+
+    expected_ticks = expected.dt.tz_localize(
+        target_zone
+    ).array.__arrow_array__()
+    assert result.to_arrow().equals(expected_ticks.combine_chunks())
+    assert result.to_arrow().cast(pa.int64()).to_pylist() == [
+        minimum,
+        None,
+        minimum + 1,
+    ]
 
 
 def test_delocalize_naive():

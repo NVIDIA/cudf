@@ -49,7 +49,12 @@ def test_join_legacy_suffix_warning(kwargs):
 @pytest.mark.parametrize("preferred", [False, True])
 @pytest.mark.parametrize(
     "suffixes",
-    [("_left", "_right"), (None, "_right"), np.array(["_left", "_right"])],
+    [
+        ("_left", "_right"),
+        (None, "_right"),
+        np.array(["_left", "_right"]),
+        pd.Index(["_left", "_right"]),
+    ],
 )
 def test_join_suffix_values(how, preferred, suffixes):
     left = pd.DataFrame({"a": [1.0, 2.0]})

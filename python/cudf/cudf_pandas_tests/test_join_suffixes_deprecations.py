@@ -3,7 +3,6 @@
 
 import warnings
 
-import numpy as np
 import pandas as xpd
 import pytest
 
@@ -18,24 +17,16 @@ if not LOADED:
 pd = xpd._fsproxy_slow
 
 
-def test_join_omitted_suffixes_is_quiet(monkeypatch):
-    left = xpd.DataFrame({"a": [1.0]})
-    right = xpd.DataFrame({"b": [2.0]})
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        with monkeypatch.context() as context:
-            context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-            result = left.join(right)
-    assert not caught
-    assert result.to_dict() == {"a": {0: 1.0}, "b": {0: 2.0}}
-
-
 def test_pipe_unbound_join(monkeypatch):
     left = pd.DataFrame({"a": [1]})
     right = pd.DataFrame({"b": [2]})
     expected = left.pipe(pd.DataFrame.join, right)
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-    result = xpd.DataFrame(left).pipe(xpd.DataFrame.join, xpd.DataFrame(right))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = xpd.DataFrame(left).pipe(
+            xpd.DataFrame.join, xpd.DataFrame(right)
+        )
     assert_eq(result._fsproxy_fast, expected)
 
 
@@ -49,6 +40,13 @@ def test_pipe_join_warning_as_error(monkeypatch):
             warnings.simplefilter("error", pd.errors.Pandas4Warning)
             with pytest.raises(pd.errors.Pandas4Warning, match="lsuffix"):
                 left.pipe(module.DataFrame.join, right, lsuffix="_left")
+            with pytest.raises(ValueError, match="Cannot specify both"):
+                left.pipe(
+                    module.DataFrame.join,
+                    right,
+                    lsuffix="",
+                    suffixes=("_left", "_right"),
+                )
 
 
 def _join_with_warnings(module, kwargs, call="direct"):
@@ -92,43 +90,6 @@ def test_join_legacy_warning_count_including_cpu_fallback(kwargs, call):
     assert_eq(actual._fsproxy_slow, expected)
     assert actual_warnings == expected_warnings
     assert len(actual_warnings) == int(PANDAS_GE_31)
-
-
-@pytest.mark.parametrize(
-    "suffixes",
-    [
-        ("_left", "_right"),
-        (None, "_right"),
-        np.array(["_left", "_right"]),
-        pd.Index(["_left", "_right"]),
-    ],
-)
-def test_join_preferred_suffixes(suffixes, monkeypatch):
-    kwargs = {"suffixes": suffixes}
-    if not PANDAS_GE_31:
-        with pytest.raises(
-            TypeError, match="unexpected keyword argument 'suffixes'"
-        ):
-            _join_with_warnings(xpd, kwargs)
-        return
-    with disable_module_accelerator():
-        expected, expected_warnings = _join_with_warnings(pd, kwargs)
-    with monkeypatch.context() as context:
-        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-        actual, actual_warnings = _join_with_warnings(xpd, kwargs)
-    assert_eq(actual._fsproxy_slow, expected)
-    assert actual_warnings == expected_warnings == []
-
-
-@pytest.mark.parametrize("legacy", [{"lsuffix": ""}, {"rsuffix": "_right"}])
-def test_join_suffix_conflict_has_no_warning(legacy):
-    error = ValueError if PANDAS_GE_31 else TypeError
-    frame = xpd.DataFrame({"a": [1.0]})
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        with pytest.raises(error):
-            frame.join(frame, suffixes=("_left", "_right"), **legacy)
-    assert not caught
 
 
 def test_pipe_unbound_join_backend_frame(monkeypatch):

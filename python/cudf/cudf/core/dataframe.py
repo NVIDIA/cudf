@@ -409,7 +409,10 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                 self._frame.index = (
                     idx if idx is not None else cudf.RangeIndex(len(new_ser))
                 )
-            self._frame._data.insert(key[1], new_ser._column)
+            col = new_ser._column
+            if not (isinstance(key[0], slice) and key[0] == slice(None)):
+                col = self._promote_expanding_bool(col)
+            self._frame._data.insert(key[1], col)
         else:
             if is_scalar(value):
                 try:
@@ -748,7 +751,7 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
             data.label_dtype = frame._data.to_pandas_index.insert(
                 0, name
             ).dtype
-        data.insert(name, series._column)
+        data.insert(name, self._promote_expanding_bool(series._column))
         frame._data, frame._index = data, index
 
 
@@ -1703,7 +1706,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         string                 str
         dtype: object
         """
-        result_dict = dict(self._dtypes)
+        result_dict = self._reported_dtypes()
         if cudf.get_option("mode.pandas_compatible"):
             for key, value in result_dict.items():
                 if isinstance(
@@ -1720,10 +1723,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         f"Column '{key}' has {type(value).__name__}, which is not supported in pandas."
                     )
 
-        result = pd.Series(
+        return pd.Series(
             result_dict, index=self._data.to_pandas_index, dtype="object"
         )
-        return result
+
+    def _reported_dtypes(self):
+        return {key: col._pandas_dtype for key, col in self._data.items()}
 
     @property
     def ndim(self) -> int:
@@ -8011,6 +8016,16 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             ) or entry is float:
                 # np.dtype("float") coerces to np.float64 from Numpy 1.20
                 return (np.float64, np.float32)
+            elif isinstance(entry, np.dtype):
+                return (entry.type,)
+            elif (
+                isinstance(entry, str) and entry == "number"
+            ) or entry is np.number:
+                return (np.number,)
+            elif entry in ("bool", bool, np.bool_):
+                return (np.bool_,)
+            elif entry in ("object", object, np.object_):
+                return (np.object_,)
             return (pd.core.dtypes.common.infer_dtype_from_object(entry),)
 
         include, exclude = (
@@ -8034,6 +8049,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             )
 
         def dtype_predicate(dtype, dtypes_set):
+            if isinstance(dtype, (ListDtype, StructDtype)):
+                # Nested data exports to pandas as object columns.
+                return np.object_ in dtypes_set
             if _is_categorical_dtype(dtype):
                 # cudf's CategoricalDtype.type is the categories' scalar
                 # type, so it must not participate in the generic matching
@@ -8065,13 +8083,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 )
             )
 
+        dtypes = self._reported_dtypes()
         if (
             np.object_ in include
             and str not in include
             and str not in exclude
             and any(
                 isinstance(dtype, pd.StringDtype) and dtype.na_value is np.nan
-                for _, dtype in self._dtypes
+                for dtype in dtypes.values()
             )
         ):
             warnings.warn(
@@ -8084,9 +8103,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 stacklevel=2,
             )
 
+            # User warning hooks can add, remove, or replace columns.
+            dtypes = self._reported_dtypes()
+
         to_select = [
             label
-            for label, dtype in self._dtypes
+            for label, dtype in dtypes.items()
             if (not include or dtype_predicate(dtype, include))
             and (not exclude or not dtype_predicate(dtype, exclude))
         ]

@@ -102,8 +102,10 @@ class NumericalColumn(NumericalBaseColumn):
 
     @property
     def _PANDAS_NA_VALUE(self) -> ScalarLike:
-        """Float columns return np.nan as NA value in pandas compatibility mode."""
-        if self.dtype.kind == "f" and isinstance(self.dtype, np.dtype):
+        """NumPy floats and expanded pandas booleans use NaN for missing values."""
+        if isinstance(self.dtype, np.dtype) and (
+            self.dtype.kind == "f" or self._pandas_dtype == np.dtype("object")
+        ):
             return np.nan
         return super()._PANDAS_NA_VALUE
 
@@ -288,12 +290,16 @@ class NumericalColumn(NumericalBaseColumn):
 
     def element_indexing(self, index: int) -> ScalarLike | None:
         result = super().element_indexing(index)
+        if result is np.nan and self.dtype.kind == "b":
+            return result
         if isinstance(result, (int, float, bool)):
             return self.dtype.type(result)
         return result
 
     def _cast_setitem_value(self, value: Any) -> plc.Scalar | ColumnBase:
         if is_scalar(value):
+            if self._is_pandas_object:
+                value = self._normalize_pandas_object_scalar(value)
             nan_value = isinstance(value, float) and np.isnan(value)
             pandas_compatible = cudf.get_option("mode.pandas_compatible")
             # Only treat ``np.nan`` as null in pandas-compatible mode. In
@@ -307,7 +313,7 @@ class NumericalColumn(NumericalBaseColumn):
                 or value is None
                 or (nan_value and pandas_compatible)
             ):
-                if self.dtype.kind == "b" and pandas_compatible:
+                if self._pandas_dtype.kind == "b" and pandas_compatible:
                     # pandas raises TypeError when setting a null into bool
                     # because bool dtype cannot hold NA without dtype change.
                     raise TypeError(
@@ -343,6 +349,20 @@ class NumericalColumn(NumericalBaseColumn):
             )
         else:
             col = as_column(value)
+            if (
+                self._is_pandas_object
+                and isinstance(value, (list, tuple))
+                and col.has_nulls(include_nan=True)
+            ):
+                # The original list still distinguishes NaN from None.
+                items = [
+                    self._normalize_pandas_object_scalar(v) for v in value
+                ]
+                if all(
+                    v is None or isinstance(v, (bool, np.bool_)) for v in items
+                ):
+                    return as_column(items, dtype=self.dtype)
+            self._check_pandas_object_replacement(col)
             if col.dtype.kind == "b" and self.dtype.kind != "b":
                 raise TypeError(
                     f"Invalid value {value} for dtype {self.dtype}"
@@ -930,7 +950,22 @@ class NumericalColumn(NumericalBaseColumn):
 
     def as_numerical_column(self, dtype: DtypeObj) -> NumericalColumn:
         if dtype == self.dtype:
-            return self
+            if (
+                self.dtype is dtype
+                or self._is_pandas_object
+                == self._is_pandas_object_dtype(dtype)
+            ):
+                return self
+            # Missing entries of an object boolean are NaN, and bool(NaN)
+            # is True. Keep the source column's mask and metadata intact.
+            col = (
+                self.fillna(True)
+                if self._is_pandas_object and self.has_nulls()
+                else self
+            )
+            return cast(
+                "NumericalColumn", ColumnBase.create(col.plc_column, dtype)
+            )
 
         if cudf.get_option("mode.pandas_compatible"):
             if (

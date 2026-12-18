@@ -424,6 +424,14 @@ class _FrameIndexer:
                         )
                     elif col.dtype.kind == "b" and first.dtype.kind != "b":
                         self._cast_warnings[None] = (col.dtype, first.dtype)
+                elif (
+                    not PANDAS_GE_31
+                    and col.dtype.kind == "b"
+                    and pd.isna(value)
+                ):
+                    first = self._promote_expanding_bool(
+                        column_empty(1, col.dtype)
+                    )
                 columns = [first]
             else:
                 columns = [self._append_value(col, value)]
@@ -436,7 +444,24 @@ class _FrameIndexer:
         data = self._frame._data._from_columns_like_self(columns)
         self._frame._data, self._frame._index = data, idx_copy
 
+    @staticmethod
+    def _promote_expanding_bool(col):
+        # Native expansion keeps masked booleans. pandas represents a
+        # partially filled boolean column as object with NaN, even after
+        # the gaps are filled. Record that distinction without changing
+        # device storage or ordinary boolean columns.
+        if col.dtype == np.dtype("bool") and cudf.get_option(
+            "mode.pandas_compatible"
+        ):
+            dtype = np.dtype("bool", metadata={"cudf_pandas_object": True})
+            return ColumnBase.create(col.plc_column, dtype)
+        return col
+
     def _append_value(self, col, value, name=None):
+        if col._is_pandas_object:
+            value = col._normalize_pandas_object_scalar(value)
+            if value is None:
+                return self._append_missing(col, name)
         # Casting NaN directly to bool produces True. An ordinary boolean
         # Series also normalizes None and pd.NA to NaN on expansion.
         if col.dtype.kind == "b" and (
@@ -451,7 +476,19 @@ class _FrameIndexer:
         )
 
     def _append_missing(self, col, name=None):
-        return col.append(column_empty(1, dtype=col.dtype))
+        if col._pandas_dtype == np.dtype("bool") and cudf.get_option(
+            "mode.pandas_compatible"
+        ):
+            # With no prior boolean values, pandas 3.1 infers float from NaN.
+            empty = PANDAS_GE_31 and not len(col)
+            dtype = np.dtype("float64" if empty else "object")
+            if self._cast_warnings is not None:
+                self._cast_warnings[name] = (col.dtype, dtype)
+            if empty:
+                return column_empty(1, dtype=dtype)
+        return self._promote_expanding_bool(
+            col.append(column_empty(1, dtype=col.dtype))
+        )
 
     def _expanded_columns(self, items, *, partial):
         columns = []

@@ -415,6 +415,21 @@ class NumericalColumn(NumericalBaseColumn):
             "__eq__",
             "__ne__",
         }
+        if isinstance(other, cudf.core.column.CategoricalColumn):
+            if op in {
+                "__eq__",
+                "__ne__",
+            } and is_pandas_nullable_extension_dtype(other.categories.dtype):
+                return other._compare_numeric(self, op, categorical_left=False)
+            if cudf.get_option("mode.pandas_compatible") and op not in {
+                "NULL_EQUALS",
+                "NULL_NOT_EQUALS",
+                "__eq__",
+                "__ne__",
+            }:
+                raise TypeError(
+                    f"Cannot perform {op} with an operand of dtype category"
+                )
         out_dtype = None
         if op in {"__truediv__", "__rtruediv__"}:
             # Check before promotion erases the BooleanDtype.

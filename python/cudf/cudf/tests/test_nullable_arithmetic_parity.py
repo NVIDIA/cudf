@@ -84,6 +84,41 @@ def test_nullable_boolean_cast_preserves_sliced_string_mask(
     assert_eq(actual.dropna(), source.dropna().astype(bool).astype(dtype))
 
 
+@pytest.mark.parametrize(
+    "dtype,values", [("Int64", [1, 2]), ("str", ["a", "b"])]
+)
+def test_categorical_extension_categories_equals(dtype, values):
+    categories = pd.Index(values, dtype=dtype)
+    first = pd.Series(pd.Categorical.from_codes([0, -1, 1], categories))
+    second = pd.Series(pd.Categorical.from_codes([1, -1, 0], categories))
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(first)
+        assert actual.equals(cudf.from_pandas(first))
+        assert not actual.equals(cudf.from_pandas(second))
+        assert_eq(actual == values[0], first == values[0])
+        numbers = pd.Series([1, 0, 1])
+        assert_eq(cudf.from_pandas(numbers) == actual, numbers == first)
+        assert_eq(actual == cudf.from_pandas(numbers), first == numbers)
+
+
+@pytest.mark.parametrize("op", [operator.eq, operator.ne])
+def test_disjoint_categories_preserve_nullable_float_validity(op):
+    numbers = pd.Series(
+        pd.arrays.FloatingArray(
+            np.array([np.nan, np.nan, 1.0]), np.array([False, True, False])
+        )
+    )
+    categories = pd.Series(
+        pd.Categorical.from_codes([0, 0, -1], pd.Index(["x"], dtype="str"))
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = op(
+            cudf.from_pandas(numbers, nan_as_null=False),
+            cudf.from_pandas(categories),
+        )
+    assert_eq(actual, op(numbers, categories))
+
+
 @pytest.mark.parametrize("source_dtype", ["float32", "float64"])
 @pytest.mark.parametrize(
     "target_dtype", [None, "Float32", "Float64", "float32[pyarrow]"]
@@ -148,6 +183,99 @@ def test_nullable_cumsum_valid_nan(skipna, masked):
         expected = values.cumsum(skipna=skipna)
         assert_eq(actual, expected)
         assert_eq(actual.isna(), expected.isna())
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("op", [operator.eq, operator.ne])
+def test_nullable_categorical_numeric_comparison(reverse, op):
+    cat = pd.Series(
+        pd.Categorical.from_codes(
+            [0, 1, -1], categories=pd.Index([1, 2], dtype="Int64")
+        )
+    )
+    numeric = pd.Series([1, None, 0], dtype="Int64")
+    left, right = (numeric, cat) if reverse else (cat, numeric)
+    assert_eq(
+        op(cudf.from_pandas(left), cudf.from_pandas(right)), op(left, right)
+    )
+
+
+@pytest.mark.parametrize("dtype", ["int64", "Int64"])
+@pytest.mark.parametrize("op", [operator.add, operator.mul])
+def test_numeric_categorical_arithmetic_raises(dtype, op):
+    numbers = pd.Series([1, 2], dtype=dtype)
+    categories = pd.Series([1, 2], dtype="category")
+    with pytest.raises(TypeError):
+        op(numbers, categories)
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pytest.raises(TypeError):
+            op(cudf.from_pandas(numbers), cudf.from_pandas(categories))
+
+
+@pytest.mark.parametrize("op", [operator.eq, operator.ne])
+@pytest.mark.parametrize("categorical_left", [False, True])
+@pytest.mark.parametrize(
+    "dtype,missing",
+    [
+        ("int64", None),
+        ("int64", "category"),
+        ("Int64", "category"),
+        ("Int64", "number"),
+        ("int64[pyarrow]", "category"),
+        ("int64[pyarrow]", "number"),
+    ],
+)
+@pytest.mark.parametrize("distinguish", [False, True])
+def test_numeric_categorical_comparison_missing(
+    op, categorical_left, dtype, missing, distinguish
+):
+    with (
+        pd.option_context("future.distinguish_nan_and_na", distinguish),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        categories = pd.Series(
+            pd.Categorical.from_codes(
+                [0, -1 if missing == "category" else 0],
+                categories=pd.Index([2**53 + 1], dtype="Int64"),
+            )
+        )
+        numbers = pd.Series(
+            [2**53, None if missing == "number" else 0], dtype=dtype
+        )
+        left, right = (
+            (categories, numbers)
+            if categorical_left
+            else (numbers, categories)
+        )
+        lhs, rhs = cudf.from_pandas(left), cudf.from_pandas(right)
+        try:
+            expected = op(left, right)
+        except TypeError:
+            with pytest.raises(
+                TypeError, match="boolean value of NA is ambiguous"
+            ):
+                op(lhs, rhs)
+        else:
+            assert_eq(op(lhs, rhs), expected)
+
+
+@pytest.mark.parametrize(
+    "dtype", ["Float64", "double[pyarrow]", "boolean", "bool[pyarrow]"]
+)
+def test_categorical_compare_missing_value(dtype):
+    with pd.option_context("future.distinguish_nan_and_na", True):
+        left = pd.Series(
+            pd.Categorical.from_codes([0, 0], pd.Index([1], dtype="Int64"))
+        )
+        right = pd.Series([1, None], dtype=dtype)
+        for lhs, rhs in (
+            (left, right),
+            (cudf.from_pandas(left), cudf.from_pandas(right)),
+        ):
+            with pytest.raises(
+                TypeError, match="boolean value of NA is ambiguous"
+            ):
+                lhs == rhs
 
 
 @pytest.mark.parametrize("method", ["truediv", "rtruediv"])

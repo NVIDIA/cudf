@@ -269,7 +269,9 @@ path : str, list of str, file-like object or None
     to write parts of the dataframe to different files.
     For index-only frames, ``engine="pyarrow"`` accepts writable buffers
     and returns Parquet bytes if ``path=None``.
-    The engine can also replace an existing file.
+    The engine writes a single file to a buffer or existing file and
+    creates a dataset at a new path. Dataset options such as
+    ``basename_template`` require a directory path.
 compression : {{'snappy', 'ZSTD', 'LZ4', 'GZIP', None}}, default 'snappy'
     Name of the compression to use; case insensitive.
     Use ``None`` for no compression.
@@ -281,9 +283,11 @@ index : bool, default None
     ``RangeIndex`` will be stored as a range in the metadata so it
     doesn't require much space and is faster. Other indexes will
     be included as columns in the file output.
-    When writing index-only frames to buffers or existing files with
-    ``engine="pyarrow"``, a nonempty frame needs a physical index.
-    ``index=None`` writes a ``RangeIndex`` as a column and ``index=False`` raises.
+    With ``engine="pyarrow"``, nonempty frames without data columns need
+    a physical index to preserve their rows. In this case, ``index=None``
+    writes a ``RangeIndex`` as a column and ``index=False`` raises. For
+    nonempty, unpartitioned frames with data columns, this engine also
+    stores a named ``RangeIndex`` as a column when ``index=None``.
 partition_cols : list, optional, default None
     Column names by which to partition the dataset
     Columns are partitioned in the order they are given.

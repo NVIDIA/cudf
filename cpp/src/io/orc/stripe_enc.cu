@@ -181,7 +181,6 @@ static __device__ uint32_t byte_rle(
     __syncthreads();
     if (t == 0) {
       // Find the start of an identical 3-byte sequence
-      // TBD: The two loops below could be eliminated using more ballot+ffs using warp0
       literal_run = 0;
       repeat_run  = 0;
       while (literal_run < maxvals) {

@@ -25,12 +25,13 @@ if TYPE_CHECKING:
 
     from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.context import Context
 
 
 @dataclass(frozen=True)
 class SliceRoute:
-    """A half-open row slice sent to one remote rank."""
+    """A half-open row slice sent to one rank."""
 
     destination: int
     start: int
@@ -39,10 +40,12 @@ class SliceRoute:
 
 class SparseExchange:
     """
-    Send remote row slices and whole chunks through a sparse all-to-all.
+    Send row slices and whole chunks through a sparse all-to-all.
 
     Each destination must list the sender as a source. Callers must derive
-    both peer sets from the same collective plan.
+    both peer sets from the same collective plan. Peer lists must be unique.
+    The current rank may appear in both peer sets, or neither. Chunks from
+    each source are extracted in insertion order after finishing the exchange.
     """
 
     def __init__(
@@ -53,10 +56,12 @@ class SparseExchange:
         *,
         sources: Sequence[int],
         destinations: Sequence[int],
+        reservation_context: ReservationContext | None,
     ) -> None:
         sources = tuple(sources)
         destinations = tuple(destinations)
         self.context = context
+        self.reservation_context = reservation_context
         self.destinations = frozenset(destinations)
         self._pending_sources = set(sources)
         self._exchange = (
@@ -66,6 +71,7 @@ class SparseExchange:
                 collective_id,
                 srcs=sources,
                 dsts=destinations,
+                reservation_context=reservation_context,
             )
             if sources or destinations
             else None
@@ -96,7 +102,7 @@ class SparseExchange:
         chunk: AvailableTableChunk,
         routes: Sequence[SliceRoute],
     ) -> None:
-        """Insert remote row slices without consuming an available chunk."""
+        """Insert row slices without consuming an available chunk."""
         if self._finish_task is not None or self._finished or self._closed:
             raise RuntimeError("Cannot insert after finishing a sparse exchange")
         if not routes:
@@ -136,7 +142,7 @@ class SparseExchange:
             )
 
     async def insert_chunk(self, destination: int, chunk: TableChunk) -> None:
-        """Consume and send one whole chunk to a remote rank."""
+        """Consume and send one whole chunk to a rank, which may be local."""
         if self._finish_task is not None or self._finished or self._closed:
             raise RuntimeError("Cannot insert after finishing a sparse exchange")
         if destination not in self.destinations:
@@ -153,9 +159,15 @@ class SparseExchange:
                 chunk,
                 reserve_extra=pack_cost,
                 net_memory_delta=0,
+                reservation_context=self.reservation_context,
             )
         else:
-            reservation = await reserve_memory(self.context, size=0, net_memory_delta=0)
+            reservation = await reserve_memory(
+                self.context,
+                size=0,
+                net_memory_delta=0,
+                reservation_context=self.reservation_context,
+            )
         self._exchange.insert(destination, chunk.into_packed_data(reservation))
 
     def start_finish(self) -> None:
@@ -208,7 +220,7 @@ class SparseExchange:
         return result
 
     async def aclose(self) -> None:
-        """Finish insertion and release all unconsumed remote payloads."""
+        """Finish insertion and release all unconsumed payloads."""
         if self._closed:
             return
         try:

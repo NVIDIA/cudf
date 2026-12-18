@@ -375,7 +375,10 @@ def _lower_ir_pwise(
     if preserve_partitioning and len(children) == 1:
         partition = partition_info[children[0]]
     else:
-        partition = PartitionInfo(count=max(counts))
+        partition = PartitionInfo(
+            count=max(counts),
+            compact=all(partition_info[c].compact for c in children),
+        )
 
     # Return reconstructed node and partition-info dict
     new_node = ir.reconstruct(children)
@@ -435,10 +438,10 @@ def _(
         new_node, partition_info = _lower_ir_pwise(ir, rec)
         # Collapse down to single partition
         inter = Repartition(new_node.schema, new_node)
-        partition_info[inter] = PartitionInfo(count=1)
+        partition_info[inter] = PartitionInfo(count=1, compact=True)
         # Slice reduced partition
         new_node = ir.reconstruct([inter])
-        partition_info[new_node] = PartitionInfo(count=1)
+        partition_info[new_node] = PartitionInfo(count=1, compact=True)
         return new_node, partition_info
 
     # Fallback

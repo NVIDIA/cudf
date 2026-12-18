@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from cudf_polars.dsl.ir import IR
 
@@ -20,6 +20,8 @@ class Repartition(IR):
     duplicated input is concatenated locally. Lowering records an output
     count of one in PartitionInfo.
     """
+
+    drains_input_first: ClassVar[bool] = True
 
     __slots__ = ()
     _non_child = ("schema",)

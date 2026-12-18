@@ -255,6 +255,28 @@ def test_dataset_options_preserve_rows_and_callbacks(tmp_path):
     )
 
 
+def test_literal_dataset_root_and_transaction(tmp_path):
+    import fsspec
+
+    path = f"/{tmp_path.name}/batch-*"
+    fs = fsspec.filesystem("memory")
+    with fs.transaction:
+        for i, index in enumerate((None, True)):
+            cudf.DataFrame(
+                {"a": [i]}, index=cudf.RangeIndex(i, i + 1)
+            ).to_parquet(
+                "memory://" + path,
+                engine="pyarrow",
+                filesystem=fs,
+                index=index,
+                basename_template=f"{i}-{{i}}.parquet",
+            )
+    assert not fs.exists(path.replace("*", "0"))
+    assert pq.read_table(path, filesystem=fs).column(
+        "__index_level_0__"
+    ).to_pylist() == [0, 1]
+
+
 def test_index_only_existing_schema_mismatch(tmp_path):
     frame = cudf.DataFrame(index=cudf.RangeIndex(3, name="rows"))
     pq.write_to_dataset(frame.to_arrow(preserve_index=True), tmp_path)
@@ -963,6 +985,144 @@ def test_index_only_fsspec_seed_cleanup_failure(tmp_path, monkeypatch):
     fs.rm(path, recursive=True)
 
 
+@pytest.fixture(params=["raw", "wrapped"])
+def transaction_filesystem(request):
+    import fsspec
+    import pyarrow.fs as pafs
+
+    fs = fsspec.filesystem("file", skip_instance_cache=True)
+    if request.param == "wrapped":
+        return fs, pafs.PyFileSystem(pafs.FSSpecHandler(fs))
+    return fs, fs
+
+
+@pytest.mark.parametrize("name", [None, "row"])
+def test_index_only_dataset_transaction(
+    tmp_path, transaction_filesystem, name
+):
+    fs, destination = transaction_filesystem
+    path = tmp_path / "out"
+    seed = cudf.DataFrame(index=cudf.RangeIndex(0, name=name))
+    batch = cudf.DataFrame(index=cudf.Index([4, 5], name=name))
+    with pytest.raises(RuntimeError, match="abort"), fs.transaction:
+        for frame in (seed, batch):
+            frame.to_parquet(path, engine="pyarrow", filesystem=destination)
+        raise RuntimeError("abort")
+    assert not list(path.iterdir())
+    with fs.transaction:
+        for frame in (seed, batch):
+            frame.to_parquet(path, engine="pyarrow", filesystem=destination)
+        assert not list(path.iterdir())
+    first, second = path.iterdir()
+    assert pq.read_schema(first).names == pq.read_schema(second).names
+    pd.testing.assert_index_equal(
+        pq.read_table(path).to_pandas().index, pd.Index([4, 5], name=name)
+    )
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_index_only_transaction_ambiguous_label(
+    tmp_path, transaction_filesystem, explicit
+):
+    fs, destination = transaction_filesystem
+    path = tmp_path / "out"
+    seed = cudf.DataFrame(index=cudf.RangeIndex(0))
+    batch = cudf.DataFrame(index=cudf.Index([7], name="row\nname"))
+    schema = (
+        pa.Table.from_pandas(seed.to_pandas(), preserve_index=True).schema
+        if explicit
+        else None
+    )
+    # Both indexes map to __index_level_0__ but only one is unnamed.
+    with pytest.raises(ValueError, match="logical index"), fs.transaction:
+        for frame in (seed, batch):
+            frame.to_parquet(
+                path, engine="pyarrow", filesystem=destination, schema=schema
+            )
+    assert not list(path.iterdir())
+
+    if explicit:
+        schema = pq.read_schema(
+            BytesIO(batch.to_parquet(None, engine="pyarrow"))
+        )
+    with fs.transaction:
+        batch.to_parquet(
+            path, engine="pyarrow", filesystem=destination, schema=schema
+        )
+    assert pq.read_table(path).to_pandas().index.name == batch.index.name
+
+
+def test_index_only_transaction_index_type(tmp_path, transaction_filesystem):
+    fs, destination = transaction_filesystem
+    path = tmp_path / "out"
+
+    def write(directory, part, value, dtype):
+        frame = cudf.DataFrame(
+            index=cudf.Index([value], dtype=dtype, name="row")
+        )
+        frame.to_parquet(
+            directory,
+            engine="pyarrow",
+            filesystem=destination,
+            basename_template=f"{part}-{{i}}.parquet",
+        )
+
+    with pytest.raises(ValueError, match="index type"), fs.transaction:
+        write(path, "a", 1, "int8")
+        write(path, "b", 12345, "int64")
+    assert not list(path.iterdir())
+
+    # Aborting releases the pending schema. Other paths are independent.
+    with fs.transaction:
+        write(path, "a", 1, "int64")
+        write(path, "b", 12345, "int64")
+        write(tmp_path / "other", "a", 1, "int8")
+    assert pq.read_table(path).to_pandas().index.tolist() == [1, 12345]
+
+
+def test_index_only_transaction_timestamp_unit(
+    tmp_path, transaction_filesystem
+):
+    fs, destination = transaction_filesystem
+    frame = cudf.DataFrame(
+        index=cudf.DatetimeIndex(
+            ["2026-01-01"], dtype="datetime64[ns]", name="row"
+        )
+    )
+    with pytest.raises(ValueError, match="index type"), fs.transaction:
+        for unit in ["ms", "us"]:
+            frame.to_parquet(
+                tmp_path,
+                engine="pyarrow",
+                filesystem=destination,
+                coerce_timestamps=unit,
+                basename_template=f"{unit}-{{i}}.parquet",
+            )
+    assert not list(tmp_path.iterdir())
+
+
+def test_index_only_transaction_delete_matching(
+    tmp_path, transaction_filesystem
+):
+    fs, destination = transaction_filesystem
+    old = tmp_path / "part=7" / "old.parquet"
+    old.parent.mkdir()
+    old.write_bytes(b"original")
+    frame = cudf.DataFrame(
+        index=cudf.MultiIndex.from_arrays([[7], [3]], names=["part", "row"])
+    )
+    with pytest.raises(ValueError, match="delete_matching"), fs.transaction:
+        frame.to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            filesystem=destination,
+            partition_cols=["part"],
+            existing_data_behavior="delete_matching",
+        )
+    assert old.read_bytes() == b"original"
+    assert list(old.parent.iterdir()) == [old]
+
+
 def test_index_only_empty_directory_retry_with_fsspec(tmp_path):
     import fsspec
 
@@ -1251,6 +1411,31 @@ def test_index_only_spark_name(tmp_path, target):
     table = pq.read_table(path, filesystem=fs)
     assert table.column_names == table.schema.pandas_metadata["index_columns"]
     pd.testing.assert_frame_equal(table.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_index_only_transaction_rejects_collector(
+    tmp_path, transaction_filesystem, existing
+):
+    fs, destination = transaction_filesystem
+    path = tmp_path / "output"
+    if existing:
+        path.write_bytes(b"original")
+    frame = cudf.DataFrame(index=cudf.RangeIndex(2 if existing else 0))
+    metadata = []
+    with fs.transaction:
+        with pytest.raises(ValueError, match="metadata_collector"):
+            frame.to_parquet(
+                path,
+                engine="pyarrow",
+                filesystem=destination,
+                metadata_collector=metadata,
+            )
+    assert not metadata
+    if existing:
+        assert path.read_bytes() == b"original"
+    else:
+        assert not path.exists()
 
 
 def test_index_only_failed_metadata_append(tmp_path):

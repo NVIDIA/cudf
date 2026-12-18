@@ -30,6 +30,7 @@ import cupy
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 from numba_cuda_mlir import cuda
 from nvtx import annotate
 from pandas.io.formats import console
@@ -80,7 +81,7 @@ from cudf.core.dtypes import (
     StructDtype,
     recursively_update_struct_names,
 )
-from cudf.core.frame import _BroadcastScalar
+from cudf.core.frame import _BroadcastFills, _BroadcastScalar
 from cudf.core.groupby.groupby import DataFrameGroupBy, groupby_doc_template
 from cudf.core.index import (
     CategoricalIndex,
@@ -113,6 +114,7 @@ from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     SIZE_TYPE_DTYPE,
     can_convert_to_column,
+    cudf_dtype_to_pa_type,
     dtype_from_pylibcudf_column,
     find_common_type,
     get_dtype_of_same_kind,
@@ -2569,6 +2571,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         lhs, rhs = self._data, other
         index = self.index
         fill_requires_key = False
+        broadcast_fills = {}
         left_default: Any = False
         left_default_fill = fill_value
         equal_columns = False
@@ -2626,63 +2629,352 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                             f"Cannot compare a Categorical for op {fn} with an array"
                         )
             aligned_rhs_dtype = other.dtype
+            nullable_series = (
+                PANDAS_GE_31
+                and is_pandas_nullable_extension_dtype(other.dtype)
+                and other.dtype.kind in "biuf"
+            )
             missing_columns = not other_pd_index.isin(self_pd_columns).all()
-            rhs_values = other.to_numpy()
-            if categorical_series and other._column.has_nulls():
-                # A missing category must compare as a null code. A
-                # scalar NaN cannot be encoded in integer categories.
-                rhs_values = (
-                    _BroadcastScalar(None, other.dtype)
-                    if pd.isna(value)
-                    and name in lhs
-                    and isinstance(lhs[name].dtype, CategoricalDtype)
-                    else value
-                    for name, value in zip(
-                        other_pd_index, rhs_values, strict=True
-                    )
+            if nullable_series:
+                # Filling an extension array with pd.NA leaves its mask intact.
+                if fill_value is pd.NA:
+                    fill_value = None
+                bitwise = fn in {"__and__", "__or__", "__xor__"}
+                aligned_bool = (
+                    bitwise
+                    and other.dtype.kind == "b"
+                    and len(self_pd_columns) == len(other_pd_index)
+                    and other_pd_index.is_unique
+                    and (
+                        other_pd_index.get_indexer(self_pd_columns) >= 0
+                    ).all()
                 )
-            elif PANDAS_GE_31 and fill_value is not None:
-                if (
-                    isinstance(other.dtype, np.dtype)
-                    and other.dtype.kind in "iu"
-                    and not self_pd_columns.isin(other_pd_index).all()
-                ):
-                    # pandas aligns the Series first. An introduced NaN
-                    # promotes every NumPy integer operand to float64.
-                    aligned_rhs_dtype = np.dtype("float64")
-                    rhs_values = rhs_values.astype(aligned_rhs_dtype)
-                rhs_values = (
-                    value
-                    if name in lhs
-                    and isinstance(aligned_rhs_dtype, np.dtype)
-                    and aligned_rhs_dtype.kind in "iuf"
-                    and lhs[name].dtype == aligned_rhs_dtype
-                    and not pd.isna(value)
-                    else _BroadcastScalar(value, aligned_rhs_dtype)
-                    for name, value in zip(
-                        other_pd_index, rhs_values, strict=True
-                    )
+
+                complete_bool = aligned_bool and not other._column.has_nulls()
+
+                native_bool = (
+                    complete_bool
+                    and isinstance(other.dtype, pd.BooleanDtype)
+                    and not cudf.get_option("mode.pandas_compatible")
                 )
-            if missing_columns:
-                missing_dtype = np.dtype("float64")
-                if PANDAS_GE_31 and fill_value is not None and len(lhs):
-                    first_dtype = lhs.columns[0].dtype
+
+                def _native_integer_bitwise(dtype):
+                    # A boolean scalar acts as 0 or 1 on native integers.
+                    # Casting the integer to bool would discard its bits.
+                    return (
+                        native_bool
+                        and dtype.kind in "iu"
+                        and not isinstance(dtype, pd.ArrowDtype)
+                    )
+
+                for col in lhs.columns:
+                    if col.dtype.kind != "b" and other.dtype.kind != "b":
+                        continue
+                    if _native_integer_bitwise(col.dtype):
+                        continue
                     if (
-                        isinstance(first_dtype, np.dtype)
-                        and first_dtype.kind == "f"
-                        and all(
-                            col.dtype == first_dtype for col in lhs.columns
+                        aligned_bool
+                        and col.dtype == np.dtype(bool)
+                        and isinstance(other.dtype, pd.ArrowDtype)
+                    ):
+                        continue
+                    if col.dtype == other.dtype and (
+                        bitwise or fn in _EQUALITY_OPS
+                    ):
+                        continue
+                    if (
+                        complete_bool
+                        and not col.has_nulls()
+                        and (
+                            col.dtype == np.dtype(bool)
+                            or (
+                                col.dtype.kind in "iu"
+                                and not isinstance(col.dtype, pd.ArrowDtype)
+                                and isinstance(other.dtype, pd.BooleanDtype)
+                            )
                         )
                     ):
-                        missing_dtype = first_dtype
-                left_default = as_column(
-                    np.nan, dtype=missing_dtype, length=len(self)
+                        continue
+                    if bitwise and (
+                        col.dtype.kind != other.dtype.kind
+                        or isinstance(col.dtype, pd.ArrowDtype)
+                        or isinstance(other.dtype, pd.ArrowDtype)
+                    ):
+                        # Boolean extension arrays use Kleene null logic and
+                        # dtype-dependent dispatch for mixed boolean/integer
+                        # operands, which the numeric broadcast cannot retain.
+                        raise NotImplementedError(
+                            "Nullable boolean bitwise broadcasting is not supported"
+                        )
+                    if (
+                        fn in _EQUALITY_OPS
+                        and col.dtype.kind == other.dtype.kind == "b"
+                        and not is_pandas_nullable_extension_dtype(col.dtype)
+                    ):
+                        continue
+                    if isinstance(col.dtype, pd.ArrowDtype) or isinstance(
+                        other.dtype, pd.ArrowDtype
+                    ):
+                        if fn in _EQUALITY_OPS:
+                            raise NotImplementedError(
+                                "Mixed boolean Arrow comparisons are not supported"
+                            )
+                        raise TypeError(
+                            f"operation '{fn[2:-2]}' not supported for dtype "
+                            f"'{col.dtype}' with dtype '{other.dtype}'"
+                        )
+                    if col.dtype.kind == other.dtype.kind == "b":
+                        if fn == "__sub__":
+                            raise TypeError(
+                                "numpy boolean subtract is not supported"
+                            )
+                        if fn in {
+                            "__truediv__",
+                            "__floordiv__",
+                            "__mod__",
+                            "__pow__",
+                        }:
+                            raise NotImplementedError(
+                                f"operator '{fn[2:-2]}' not implemented for bool dtypes"
+                            )
+
+                # Promotion depends only on the two dtypes. Resolve each
+                # distinct left dtype once for this Series broadcast.
+                @functools.cache
+                def _nullable_dtype(left):
+                    right = other.dtype
+                    source = left if isinstance(left, pd.ArrowDtype) else right
+                    left_numpy = getattr(left, "numpy_dtype", left)
+                    if bitwise and right.kind == "b":
+                        return right
+                    if left.kind == "b":
+                        dtype = right.numpy_dtype
+                    elif right.kind == "b":
+                        dtype = left_numpy
+                    elif isinstance(source, pd.ArrowDtype):
+                        if left.kind in "iu" and right.kind in "iu":
+                            if (
+                                fn == "__floordiv__"
+                                and left.kind == right.kind
+                            ):
+                                # Arrow floor division returns the dividend's
+                                # dtype. Don't widen it or narrow the divisor.
+                                return get_dtype_of_same_kind(
+                                    source, left_numpy
+                                )
+                            if fn == "__truediv__":
+                                return pd.ArrowDtype(pa.float64())
+                        # Arrow promotes integer/float pairs to the float's
+                        # width, including int64 combined with float32.
+                        return pd.ArrowDtype(
+                            pc.add(
+                                pa.array([], type=cudf_dtype_to_pa_type(left)),
+                                pa.array(
+                                    [], type=cudf_dtype_to_pa_type(right)
+                                ),
+                            ).type
+                        )
+                    else:
+                        dtype = find_common_type(
+                            [left_numpy, right.numpy_dtype]
+                        )
+                    return get_dtype_of_same_kind(source, dtype)
+
+                def _nullable_operand(col: ColumnBase) -> ColumnBase:
+                    if col.dtype.kind not in "biuf" or _native_integer_bitwise(
+                        col.dtype
+                    ):
+                        return col
+                    dtype = _nullable_dtype(col.dtype)
+                    if fill_value is not None and isinstance(
+                        dtype, pd.ArrowDtype
+                    ):
+                        # NumPy NaNs are missing for fill, while an Arrow
+                        # operand can contain valid NaNs alongside nulls.
+                        col = col._prepare_for_null_handling()
+                    if (
+                        isinstance(dtype, pd.ArrowDtype)
+                        and dtype.kind == "i"
+                        and col.dtype.kind == "u"
+                        and col.valid_count
+                        and not col.can_cast_safely(dtype)
+                    ):
+                        raise pa.ArrowInvalid(
+                            "Unsigned integer out of range for int64"
+                        )
+                    return col.astype(dtype)
+
+                if fill_value is not None and len(self):
+                    # A narrower operand rounds its fill before promotion.
+                    def _converted_fill(col, *, missing_labels=False):
+                        if is_pandas_nullable_extension_dtype(col.dtype) and (
+                            missing_labels or col.has_nulls()
+                        ):
+                            col._validate_fillna_value(fill_value)
+                            if col.dtype.kind == "f":
+                                return col.dtype.numpy_dtype.type(fill_value)
+                        return fill_value
+
+                    right_fill = _converted_fill(
+                        other._column,
+                        missing_labels=not self_pd_columns.isin(
+                            other_pd_index
+                        ).all(),
+                    )
+                    broadcast_fills = {
+                        name: _BroadcastFills(_converted_fill(col), right_fill)
+                        for name, col in lhs.items()
+                    }
+                lhs = lhs._from_columns_like_self(
+                    _nullable_operand(col) for col in lhs.columns
                 )
+                if missing_columns:
+                    missing_dtype = (
+                        np.dtype("bool")
+                        if fn in {"__and__", "__or__", "__xor__"}
+                        and other.dtype.kind == "b"
+                        else np.dtype(np.float64)
+                    )
+                    frame_dtypes = [dtype for _, dtype in self._dtypes]
+                    if frame_dtypes and all(
+                        not isinstance(dtype, pd.ArrowDtype)
+                        and dtype.kind in "iuf"
+                        for dtype in frame_dtypes
+                    ):
+                        common_dtype = find_common_type(
+                            [
+                                getattr(dtype, "numpy_dtype", dtype)
+                                for dtype in frame_dtypes
+                            ]
+                        )
+                        if common_dtype.kind == "f":
+                            missing_dtype = common_dtype
+                    # Fill an alignment column in its original NumPy dtype.
+                    if left_default_fill is not None and len(self):
+                        left_default_fill = missing_dtype.type(
+                            left_default_fill
+                        )
+                    # pandas aligns missing DataFrame columns using NaN,
+                    # whose NumPy boolean value is True for bitwise ops.
+                    left_default = _nullable_operand(
+                        as_column(True, dtype=missing_dtype, length=len(self))
+                        if missing_dtype.kind == "b"
+                        else column_empty(len(self), dtype=missing_dtype)
+                    )
+                # Preserve extension dtype and nulls while broadcasting each
+                # value, matching pandas' extension-array operands.
+                values = (
+                    other.to_arrow()
+                    if isinstance(other.dtype, pd.ArrowDtype)
+                    and other.dtype.kind == "f"
+                    else other.to_pandas().array
+                )
+
+                def _broadcast_scalar(name, value):
+                    if name not in lhs:
+                        return _BroadcastScalar(value, left_default.dtype)
+                    dtype = lhs[name].dtype
+                    if _native_integer_bitwise(dtype):
+                        return value
+                    if dtype.kind not in "biuf":
+                        return _BroadcastScalar(value, other.dtype)
+                    if (
+                        fn == "__floordiv__"
+                        and not reflect
+                        and other.dtype.kind == "b"
+                        and value is pd.NA
+                        and isinstance(self._data[name].dtype, np.dtype)
+                        and self._data[name].dtype.kind in "iu"
+                    ):
+                        return _BroadcastScalar(value, pd.Float64Dtype())
+                    result_dtype = None
+                    if (
+                        isinstance(dtype, pd.ArrowDtype)
+                        and other.dtype.kind in "iu"
+                    ):
+                        if value is not pd.NA:
+                            if dtype.kind == "f":
+                                value = float(value)
+                            elif (
+                                dtype.kind == "i"
+                                and value > np.iinfo(np.int64).max
+                            ):
+                                raise pa.ArrowInvalid(
+                                    "Unsigned integer out of range for int64"
+                                )
+                            elif (
+                                dtype.kind == "u"
+                                and value > np.iinfo(np.int64).max
+                            ):
+                                # Avoid Arrow inferring int64 for a Python int.
+                                value = np.uint64(value)
+                    return _BroadcastScalar(value, dtype, result_dtype)
+
+                rhs_values = (
+                    _broadcast_scalar(name, value)
+                    for name, value in zip(other_pd_index, values, strict=True)
+                )
+            else:
+                rhs_values = other.to_numpy()
+                if categorical_series and other._column.has_nulls():
+                    # A missing category must compare as a null code. A
+                    # scalar NaN cannot be encoded in integer categories.
+                    rhs_values = (
+                        _BroadcastScalar(None, other.dtype)
+                        if pd.isna(value)
+                        and name in lhs
+                        and isinstance(lhs[name].dtype, CategoricalDtype)
+                        else value
+                        for name, value in zip(
+                            other_pd_index, rhs_values, strict=True
+                        )
+                    )
+                elif PANDAS_GE_31 and fill_value is not None:
+                    if (
+                        isinstance(other.dtype, np.dtype)
+                        and other.dtype.kind in "iu"
+                        and not self_pd_columns.isin(other_pd_index).all()
+                    ):
+                        # pandas aligns the Series first. An introduced NaN
+                        # promotes every NumPy integer operand to float64.
+                        aligned_rhs_dtype = np.dtype("float64")
+                        rhs_values = rhs_values.astype(aligned_rhs_dtype)
+                    rhs_values = (
+                        value
+                        if name in lhs
+                        and isinstance(aligned_rhs_dtype, np.dtype)
+                        and aligned_rhs_dtype.kind in "iuf"
+                        and lhs[name].dtype == aligned_rhs_dtype
+                        and not pd.isna(value)
+                        else _BroadcastScalar(value, aligned_rhs_dtype)
+                        for name, value in zip(
+                            other_pd_index, rhs_values, strict=True
+                        )
+                    )
+                if missing_columns:
+                    missing_dtype = np.dtype("float64")
+                    if PANDAS_GE_31 and fill_value is not None and len(lhs):
+                        first_dtype = lhs.columns[0].dtype
+                        if (
+                            isinstance(first_dtype, np.dtype)
+                            and first_dtype.kind == "f"
+                            and all(
+                                col.dtype == first_dtype for col in lhs.columns
+                            )
+                        ):
+                            missing_dtype = first_dtype
+                    left_default = as_column(
+                        np.nan, dtype=missing_dtype, length=len(self)
+                    )
             rhs = dict(zip(other_pd_index, rhs_values, strict=True))
-            if PANDAS_GE_31 and fill_value is not None:
+            if PANDAS_GE_31 and (fill_value is not None or nullable_series):
                 for name in lhs:
                     if name not in rhs:
-                        rhs[name] = _BroadcastScalar(None, aligned_rhs_dtype)
+                        rhs[name] = (
+                            _broadcast_scalar(name, pd.NA)
+                            if nullable_series
+                            else _BroadcastScalar(None, aligned_rhs_dtype)
+                        )
             equal_columns = other_pd_index.equals(self_pd_columns)
             if equal_columns:
                 ca_attributes = _fill_same_ca_attributes(
@@ -2736,7 +3028,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 v,
                 rhs.get(k, fill_value),
                 reflect,
-                fill_value if (not fill_requires_key or k in rhs) else None,
+                broadcast_fills.get(k, fill_value)
+                if (not fill_requires_key or k in rhs)
+                else None,
             )
             for k, v in lhs.items()
         }

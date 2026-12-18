@@ -24,7 +24,8 @@ EXITCODE=0
 trap "EXITCODE=1" ERR
 
 if [[ "${RUN_PYLIBCUDF_TESTS}" == "true" || "${RUN_CUDF_TESTS}" == "true" || "${RUN_CUDF_BENCHMARK_TESTS}" == "true" ]]; then
-  CONDA_ENV_NAME=test source ./ci/test_python_common.sh test_python_pylibcudf test_python_cudf
+  CONDA_ENV_NAME="test"
+  source ./ci/test_python_common.sh test_python_pylibcudf test_python_cudf
 
   rapids-logger "Check GPU usage"
   nvidia-smi
@@ -90,7 +91,8 @@ fi
 if [[ "${RUN_DASK_CUDF_TESTS}" == "true" || "${RUN_CUDF_STREAMING_TESTS}" == "true" ]]; then
   # Use a separate env so test_python_other (e.g. deltalake/pyarrow) does not
   # conflict with test_python_cudf's oldest-deps pins.
-  CONDA_ENV_NAME=test-other source ./ci/test_python_common.sh test_python_other
+  CONDA_ENV_NAME="test-other"
+  source ./ci/test_python_common.sh test_python_other
 
   rapids-logger "Check GPU usage"
   nvidia-smi

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -368,9 +368,10 @@ class CudfReadParquetPyarrowFS(ReadParquetPyarrowFS):
         from dask.dataframe.io.utils import _is_local_fs
 
         # Use host for remote filesystem only
-        # (Unless we are using kvikio-S3)
+        # (Unless we are using kvikio-S3 or kvikio-Azure)
         return _is_local_fs(self.fs) or (
-            self.fs.type_name == "s3" and cudf.get_option("kvikio_remote_io")
+            self.fs.type_name in ("s3", "abfs")
+            and cudf.get_option("kvikio_remote_io")
         )
 
     def _filtered_task(self, name, index: int):

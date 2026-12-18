@@ -6,8 +6,10 @@ import copyreg
 import datetime
 import functools
 import inspect
+import itertools
 import os
 import pickle
+from collections.abc import Iterable, Mapping, Sequence, Set
 
 import pandas as pd
 
@@ -38,7 +40,13 @@ from pandas.tseries.holiday import (
 )
 
 import cudf
+from cudf.api.extensions import no_default
 from cudf.core._compat import PANDAS_GE_31
+from cudf.core.common import pipe
+from cudf.core.dataframe import (
+    _resolve_join_suffixes,
+    _warn_legacy_join_suffixes,
+)
 
 from ... import testing as cudf_testing
 from ..annotation import nvtx
@@ -49,6 +57,7 @@ from ..fast_slow_proxy import (
     _FastSlowAttribute,
     _FunctionProxy,
     _maybe_wrap_result,
+    _MethodProxy,
     _setattr_fsproxy_no_mirror,
     _State,
     _Unusable,
@@ -302,6 +311,91 @@ def _ExcelWriter__init__(self, *args, **kwargs):
     pass
 
 
+class _DataFramePipe(_MethodProxy):
+    def __call__(self, frame, /, *args, **kwargs):
+        if not is_proxy_object(frame):
+            return super().__call__(frame, *args, **kwargs)
+        # Pass a shallow copy like pandas, keeping it proxied so fallback
+        # retries only the failing operation and never the whole callback.
+        return pipe(frame.copy(deep=False), *args, **kwargs)
+
+
+class _JoinSuffixes:
+    """Replay a one-shot suffix pair on fallback, only if labels overlap."""
+
+    def __init__(self, suffixes):
+        self._suffixes = suffixes
+
+    def __iter__(self):
+        self._suffixes, current = itertools.tee(self._suffixes)
+        return current
+
+
+def _replayable_suffixes(suffixes):
+    if (
+        isinstance(suffixes, Iterable)
+        and not isinstance(suffixes, (Sequence, Mapping, Set))
+        and not hasattr(suffixes, "ndim")
+    ):
+        suffixes = _JoinSuffixes(suffixes)
+    return suffixes
+
+
+def _merge_with_suffixes(merge, /, *args, **kwargs):
+    if "suffixes" in kwargs:
+        kwargs["suffixes"] = _replayable_suffixes(kwargs["suffixes"])
+    elif len(args) > 9:
+        # Both merge signatures accept suffixes positionally after sort.
+        args = (*args[:9], _replayable_suffixes(args[9]), *args[10:])
+    return merge(*args, **kwargs)
+
+
+class _DataFrameMerge(_MethodProxy):
+    def __call__(self, /, *args, **kwargs):
+        return _merge_with_suffixes(super().__call__, *args, **kwargs)
+
+
+class _Merge(_FunctionProxy):
+    def __call__(self, /, *args, **kwargs):
+        return _merge_with_suffixes(super().__call__, *args, **kwargs)
+
+
+register_proxy_func(pd.merge)(_Merge(cudf.merge, pd.merge))
+
+
+def _DataFrame_join(
+    join,
+    /,
+    self,
+    other,
+    on=None,
+    how="left",
+    lsuffix=no_default,
+    rsuffix=no_default,
+    sort=False,
+    validate=None,
+    *,
+    suffixes=no_default,
+):
+    suffixes = _resolve_join_suffixes(lsuffix, rsuffix, suffixes)
+    _warn_legacy_join_suffixes(lsuffix, rsuffix)
+    suffixes = _replayable_suffixes(suffixes)
+    return join(
+        self,
+        other,
+        on=on,
+        how=how,
+        sort=sort,
+        validate=validate,
+        suffixes=suffixes,
+    )
+
+
+class _DataFrameJoin(_MethodProxy):
+    def __call__(self, /, *args, **kwargs):
+        return _DataFrame_join(super().__call__, *args, **kwargs)
+
+
 def _groupby_fast_rejection(*args, **kwargs):
     # cuDF rejects literal observed=False before inspecting the data.
     if kwargs.get("observed") is False:
@@ -316,6 +410,11 @@ DataFrame = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=cudf.from_pandas,
     additional_attributes={
+        "pipe": _FastSlowAttribute("pipe", method_proxy=_DataFramePipe),
+        "merge": _FastSlowAttribute("merge", method_proxy=_DataFrameMerge),
+        "join": _FastSlowAttribute(
+            "join", method_proxy=_DataFrameJoin if PANDAS_GE_31 else None
+        ),
         "groupby": _FastSlowAttribute(
             "groupby", fast_rejection=_groupby_fast_rejection
         ),

@@ -118,7 +118,8 @@ def test_concat_preserves_order_uneven_children(
     engine = streaming_engine_factory(
         StreamingOptions(max_rows_per_partition=max_rows_per_partition)
     )
-    big = pl.LazyFrame({"a": range(100), "b": [str(i % 7) for i in range(100)]})
+    # Seventeen rows produce three uneven chunks at the seven-row limit.
+    big = pl.LazyFrame({"a": range(17), "b": [str(i % 7) for i in range(17)]})
     small = pl.LazyFrame({"a": [-1, -2, -3], "b": ["x", "y", "z"]})
     empty = big.filter(pl.col("a") < 0)
     q = pl.concat([big, small, empty, big.select(pl.col("a") * 2, "b")])

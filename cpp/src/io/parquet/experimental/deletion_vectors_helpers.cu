@@ -29,7 +29,6 @@
 #include <memory>
 #include <numeric>
 #include <queue>
-#include <stdexcept>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -83,10 +82,6 @@ std::unique_ptr<cudf::column> compute_row_index_column(
       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
       0);
   }
-
-  CUDF_EXPECTS(std::ranges::all_of(row_group_num_rows, [](auto n) { return n >= 0; }),
-               "Encountered a negative row group row count",
-               std::invalid_argument);
 
   auto row_group_span_offsets =
     cudf::detail::make_host_vector<size_type>(row_group_num_rows.size() + 1, stream);

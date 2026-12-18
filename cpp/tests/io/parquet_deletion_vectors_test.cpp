@@ -24,6 +24,7 @@
 #include <roaring/roaring.h>
 #include <roaring/roaring64.h>
 
+#include <stdexcept>
 #include <utility>
 
 namespace {
@@ -725,6 +726,9 @@ TEST_F(ParquetDeletionVectorsTest, EmptyRowGroups)
   EXPECT_THROW(
     static_cast<void>(cudf::io::parquet::experimental::read_parquet(options, empty_info, stream)),
     std::invalid_argument);
+  EXPECT_THROW(
+    cudf::io::parquet::experimental::chunked_parquet_reader(0, 0, options, empty_info, stream, mr),
+    std::invalid_argument);
 }
 
 // Test fixture for deletion vectors delete count API
@@ -757,6 +761,14 @@ TEST_F(DeletionVectorsCountTests, EmptyRowGroups)
       deletion_vector_info, max_chunk_rows, stream);
     EXPECT_EQ(result, 1);
   }
+
+  // The counts sum to 3, so the first group alone can fill the chunk.
+  auto info               = deletion_vector_info;
+  info.row_group_offsets  = {300, 305};
+  info.row_group_num_rows = {5, -2};
+  EXPECT_THROW(
+    static_cast<void>(cudf::io::parquet::experimental::compute_num_deleted_rows(info, 3, stream)),
+    std::invalid_argument);
 }
 
 TEST_F(DeletionVectorsCountTests, NoRowIndex)

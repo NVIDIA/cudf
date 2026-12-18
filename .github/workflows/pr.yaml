@@ -33,7 +33,6 @@ jobs:
       - wheel-tests-cudf-polars
       - cudf-polars-polars-tests
       - devcontainer
-      - unit-tests-cudf-pandas
       - pandas-tests
       - pandas-tests-summary
       - third-party-integration-tests-cudf-pandas
@@ -742,7 +741,8 @@ jobs:
       fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheels ||
       fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_cudf ||
       fromJSON(needs.changed-files.outputs.changed_file_groups).test_wheel_dask_cudf ||
-      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_dask_cudf
+      fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_dask_cudf ||
+      fromJSON(needs.changed-files.outputs.changed_file_groups).unit_tests_cudf_pandas
     with:
       build_type: pull-request
       script: >-
@@ -776,6 +776,9 @@ jobs:
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheels ||
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_cudf ||
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_wheel_dask_cudf
+        }}
+        RUN_CUDF_PANDAS_UNIT_TESTS=${{
+        fromJSON(needs.changed-files.outputs.changed_file_groups).unit_tests_cudf_pandas
         }}
         ci/test_wheel_cudf.sh
       # https://github.com/NVIDIA/cudf/issues/23498
@@ -864,26 +867,6 @@ jobs:
         sccache --zero-stats;
         build-all -j0 --verbose -DBUILD_BENCHMARKS=ON;
         sccache --show-adv-stats;
-  unit-tests-cudf-pandas:
-    needs: [wheel-build, changed-files]
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-      packages: read
-      pull-requests: read
-    uses: rapidsai/shared-workflows/.github/workflows/wheels-test.yaml@main
-    if: fromJSON(needs.changed-files.outputs.changed_file_groups).unit_tests_cudf_pandas
-    with:
-      # This selects the latest supported Python + CUDA minor versions for each ARCH/CUDA major version combo
-      # Filter out GB300 due to https://github.com/NVIDIA/cudf/issues/23498
-      matrix_filter: >-
-        group_by([(.ARCH), (.CUDA_VER|split(".")|map(tonumber)|.[0])]) |
-        map(max_by([(.PY_VER|split(".")|map(tonumber)), (.CUDA_VER|split(".")|map(tonumber))])) |
-        map(select(.GPU != "gb300" and .GPU != "gh200"))
-      build_type: pull-request
-      script: ci/cudf_pandas_scripts/run_tests.sh
-      matrix_type: pull-request
   third-party-integration-tests-cudf-pandas:
     needs: [conda-build, changed-files]
     permissions:

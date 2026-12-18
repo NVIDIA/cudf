@@ -12,6 +12,7 @@ RUN_PYLIBCUDF_TESTS="${RUN_PYLIBCUDF_TESTS:-true}"
 RUN_CUDF_TESTS="${RUN_CUDF_TESTS:-true}"
 RUN_CUDF_STREAMING_TESTS="${RUN_CUDF_STREAMING_TESTS:-true}"
 RUN_DASK_CUDF_TESTS="${RUN_DASK_CUDF_TESTS:-false}"
+RUN_CUDF_PANDAS_UNIT_TESTS="${RUN_CUDF_PANDAS_UNIT_TESTS:-false}"
 
 # uv's shared cache reuses the nightly wheel across the isolated test environments.
 CUPY_NIGHTLY="${CUPY_NIGHTLY:-false}"
@@ -231,5 +232,18 @@ if [[ "${RUN_DASK_CUDF_TESTS}" == "true" && "$(arch)" == "x86_64" ]]; then
     .
   popd
 
+  deactivate
+fi
+
+if [[ "${RUN_CUDF_PANDAS_UNIT_TESTS}" == "true" ]]; then
+  if [[ -z "${CUDF_WHEELHOUSE:-}" ]]; then
+    CUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_python cudf cudf --pure --arch any --cuda "$RAPIDS_CUDA_VERSION")")
+  fi
+  export LIBCUDF_WHEELHOUSE PYLIBCUDF_WHEELHOUSE CUDF_WHEELHOUSE
+
+  rapids-logger "Run cudf.pandas unit tests"
+  uv venv --python "$(command -v python)" cudf-pandas-env
+  . cudf-pandas-env/bin/activate
+  ./ci/cudf_pandas_scripts/run_tests.sh
   deactivate
 fi

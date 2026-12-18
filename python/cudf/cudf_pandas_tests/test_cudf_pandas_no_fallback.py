@@ -190,3 +190,22 @@ def test_no_fallback_in_named_agg(dataframe):
         min_b=pd.NamedAgg(column="b", aggfunc="min"),
         max_c=pd.NamedAgg(column="c", aggfunc="max"),
     )
+
+
+def test_timestamp_conversion_prevents_fallback(tmp_path, monkeypatch):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK")
+    old = tmp_path / "existing.parquet"
+    pq.write_table(pa.table({"value": [1]}), old)
+    before = old.read_bytes()
+    frame = pd.DataFrame(
+        index=pd.DatetimeIndex(["2023-01-01 00:00:00.000001"])
+    )
+    with pytest.raises(pa.ArrowInvalid):
+        frame.to_parquet(old, engine="pyarrow", coerce_timestamps="ms")
+    assert old.read_bytes() == before
+    with pytest.raises(TypeError):
+        frame.to_parquet(old, engine="pyarrow", invalid_writer_option=7)
+    assert old.read_bytes() == before

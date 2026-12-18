@@ -7,6 +7,7 @@
 #include <cudf/detail/replace.hpp>
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/strings/detail/strings_column_factories.cuh>
+#include <cudf/strings/string_view.cuh>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>

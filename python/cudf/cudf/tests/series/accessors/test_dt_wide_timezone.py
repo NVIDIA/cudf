@@ -113,7 +113,15 @@ def test_format_negative_years_native(unit, fmt, expected):
 
 @pytest.mark.parametrize("unit", ["s", "ms", "us"])
 @pytest.mark.parametrize(
-    "fmt", [None, "%Y-%m-%d", "%Y-%m-%d %H:%M:%S.%f", "%Y/%%Y/%Y %f %N"]
+    "fmt",
+    [
+        None,
+        "%Y-%m-%d",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S.%f",
+        "%Y/%%Y/%Y %f %N",
+        "%m-%d",
+    ],
 )
 def test_strftime_mixed_astronomical_years(unit, fmt):
     values = np.array(
@@ -131,7 +139,7 @@ def test_strftime_mixed_astronomical_years(unit, fmt):
     expected = pd.DatetimeIndex(values)
     actual = cudf.DatetimeIndex(values)
     with cudf.option_context("mode.pandas_compatible", True):
-        if not PANDAS_GE_31 and fmt == "%Y/%%Y/%Y %f %N":
+        if not PANDAS_GE_31 and fmt in {"%Y/%%Y/%Y %f %N", "%m-%d"}:
             for source in (expected, actual):
                 with pytest.raises(
                     NotImplementedError, match="strftime not yet supported"

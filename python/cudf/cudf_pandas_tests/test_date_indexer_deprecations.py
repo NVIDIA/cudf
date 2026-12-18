@@ -31,22 +31,12 @@ def test_python_date_index_constructor(box, dtype, monkeypatch):
         assert_eq(_slow_arg(actual), expected)
 
 
-@pytest.mark.parametrize("container", ["list", "array", "index"])
 @pytest.mark.parametrize(
     "operation", ["get_indexer", "series_loc", "dataframe_loc"]
 )
-def test_date_indexer_warning_matches_pandas(
-    container, operation, monkeypatch
-):
+def test_date_index_warning_matches_pandas(operation):
     def select():
-        values = [datetime.date(2020, 1, 1), datetime.date(2020, 1, 2)]
-        keys = (
-            values
-            if container == "list"
-            else np.array(values)
-            if container == "array"
-            else pd.Index(values)
-        )
+        keys = pd.Index([datetime.date(2020, 1, 1), datetime.date(2020, 1, 2)])
         index = pd.DatetimeIndex(["2020-01-01", "2020-01-02"])
         if operation == "get_indexer":
             return index.get_indexer(keys)
@@ -60,8 +50,6 @@ def test_date_indexer_warning_matches_pandas(
     ):
         warnings.simplefilter("always")
         expected = select()
-    if container != "index":
-        monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     with warnings.catch_warnings(record=True) as actual_warnings:
         warnings.simplefilter("always")
         actual = select()

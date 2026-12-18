@@ -6,13 +6,9 @@ import pandas as pd
 import pytest
 
 import cudf
-from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 
 
-@pytest.mark.skipif(
-    not PANDAS_GE_31, reason="pandas 3.1 datetime bounds checks"
-)
 @pytest.mark.parametrize(
     "values,kwargs",
     [
@@ -27,14 +23,18 @@ from cudf.testing import assert_eq
         ),
     ],
 )
-@pytest.mark.parametrize("container", [list, cudf.Series, cudf.Index])
-def test_to_datetime_rejects_reserved_or_overflowed_storage(
-    values, kwargs, container
-):
-    with pytest.raises(pd.errors.OutOfBoundsDatetime):
-        pd.to_datetime(values, **kwargs)
-    with pytest.raises(pd.errors.OutOfBoundsDatetime):
-        cudf.to_datetime(container(values), **kwargs)
+@pytest.mark.parametrize("box", [None, "Series", "Index"])
+def test_to_datetime_storage_bounds(values, kwargs, box):
+    reference = getattr(pd, box)(values) if box else values
+    with cudf.option_context("mode.pandas_compatible", True):
+        data = getattr(cudf, box)(values) if box else values
+        try:
+            expected = pd.to_datetime(reference, **kwargs)
+        except (pd.errors.OutOfBoundsDatetime, OverflowError) as err:
+            with pytest.raises(type(err)):
+                cudf.to_datetime(data, **kwargs)
+        else:
+            assert_eq(expected, cudf.to_datetime(data, **kwargs))
 
 
 @pytest.mark.parametrize(

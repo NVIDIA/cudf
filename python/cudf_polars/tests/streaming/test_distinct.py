@@ -10,17 +10,17 @@ import polars as pl
 
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.testing.asserts import assert_gpu_result_equal
+from cudf_polars.testing.engine_utils import MEDIUM_MAX_ROWS_PER_PARTITION
 
 
 @pytest.fixture(scope="module")
 def df() -> pl.LazyFrame:
-    # Each of the 50 keys appears in both default SPMD partitions.
+    keys = range(50)
+    # Give each key enough occurrences to span the largest default partition.
+    repeats = 1 + len(range(0, MEDIUM_MAX_ROWS_PER_PARTITION, len(keys)))
+    x = list(keys) * repeats
     return pl.LazyFrame(
-        {
-            "x": list(range(50)) * 2,
-            "y": list(range(10)) * 10,
-            "z": [1.0, 2.0, 3.0, 4.0, 5.0] * 20,
-        }
+        {"x": x, "y": [i % 10 for i in x], "z": [float(i % 5 + 1) for i in x]}
     )
 
 

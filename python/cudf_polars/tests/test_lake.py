@@ -320,40 +320,26 @@ _LAKE_PREDICATE_CASES = [
 ]
 
 
-def _scan_lake_predicate(
-    request: pytest.FixtureRequest,
-    table: str,
-    predicate: pl.Expr,
-) -> pl.LazyFrame:
+@pytest.fixture(params=_LAKE_PREDICATE_CASES, ids=lambda case: case[0])
+def lake_predicate_query(request: pytest.FixtureRequest) -> pl.LazyFrame:
+    table, predicate = request.param
     scan = pl.scan_iceberg if table.endswith("iceberg") else pl.scan_delta
     return scan(request.getfixturevalue(table)).filter(predicate).sort("a")
 
 
-@pytest.mark.parametrize("table, predicate", _LAKE_PREDICATE_CASES)
 def test_scan_lake_predicate(
-    request: pytest.FixtureRequest,
-    engine: pl.GPUEngine,
-    table: str,
-    predicate: pl.Expr,
+    lake_predicate_query: pl.LazyFrame, engine: pl.GPUEngine
 ) -> None:
-    assert_gpu_result_equal(
-        _scan_lake_predicate(request, table, predicate), engine=engine
-    )
+    assert_gpu_result_equal(lake_predicate_query, engine=engine)
 
 
 # Hybrid scans of these small files have the same file-per-partition plan
 # in both SPMD modes.
 @pytest.mark.engine_params(["spmd", "dask", "ray"])
-@pytest.mark.parametrize("table, predicate", _LAKE_PREDICATE_CASES)
 def test_scan_lake_hybrid_predicate(
-    request: pytest.FixtureRequest,
-    hybrid_lake_engine: StreamingEngine,
-    table: str,
-    predicate: pl.Expr,
+    lake_predicate_query: pl.LazyFrame, hybrid_lake_engine: StreamingEngine
 ) -> None:
-    assert_gpu_result_equal(
-        _scan_lake_predicate(request, table, predicate), engine=hybrid_lake_engine
-    )
+    assert_gpu_result_equal(lake_predicate_query, engine=hybrid_lake_engine)
 
 
 @pytest.fixture(scope="module")

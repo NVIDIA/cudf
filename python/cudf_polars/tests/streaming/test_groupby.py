@@ -35,7 +35,10 @@ from cudf_polars.streaming.actor_graph.collectives import (
 from cudf_polars.streaming.actor_graph.collectives.shuffle import ShuffleManager
 from cudf_polars.streaming.actor_graph.core import evaluate_logical_plan
 from cudf_polars.testing.asserts import assert_gpu_result_equal
-from cudf_polars.testing.engine_utils import warns_on_spmd
+from cudf_polars.testing.engine_utils import (
+    MEDIUM_MAX_ROWS_PER_PARTITION,
+    warns_on_spmd,
+)
 from cudf_polars.utils.config import Cluster, ConfigOptions
 
 
@@ -64,7 +67,7 @@ def df() -> pl.LazyFrame:
 def compact_groupby_frame() -> pl.LazyFrame:
     # Keep all group keys and multiple partitions in both default SPMD modes.
     # The larger frame remains available for tests with strategy thresholds.
-    return _groupby_frame(62)
+    return _groupby_frame(max(50, MEDIUM_MAX_ROWS_PER_PARTITION) + 1)
 
 
 @pytest.fixture

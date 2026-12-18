@@ -291,21 +291,26 @@ def test_shutdown_skips_when_ray_not_initialized() -> None:
     assert engine._rank_actors is None
 
 
+@pytest.mark.usefixtures("_shared_ray_engine")
 def test_gathers_are_in_rank_order(
-    reset_engine: RayEngine, monkeypatch: pytest.MonkeyPatch
+    ray_num_ranks: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The reset tests already provide isolated actors. Reuse them to avoid
-    # starting and stopping another pair just to check gather ordering.
-    actors = reset_engine.rank_actors
-    reported = ray.get([actor.get_info.remote() for actor in actors])
-    assert sorted(rank for rank, _ in reported) == [0, 1]
-    ascending = sorted(range(len(actors)), key=lambda i: reported[i][0])
-    expected = [reported[i][1].pid for i in ascending]
+    # A failed reset can leave its actors blocked in a collective. Use fresh
+    # actors for this test while keeping the worker's Ray runtime running.
+    with (
+        RayEngine(
+            engine_options={"allow_gpu_sharing": True},
+            num_ranks=ray_num_ranks,
+        ) as engine,
+        monkeypatch.context() as patch,
+    ):
+        actors = engine.rank_actors
+        reported = ray.get([actor.get_info.remote() for actor in actors])
+        assert sorted(rank for rank, _ in reported) == list(range(ray_num_ranks))
+        ascending = sorted(range(len(actors)), key=lambda i: reported[i][0])
+        expected = [reported[i][1].pid for i in ascending]
 
-    # Reverse actor positions so an incorrectly position-ordered gather fails.
-    # Restore the list before the fixture shuts down the actors.
-    monkeypatch.setattr(
-        reset_engine, "_rank_actors", [actors[i] for i in reversed(ascending)]
-    )
-    assert [info.pid for info in reset_engine.gather_cluster_info()] == expected
-    assert reset_engine._run(os.getpid) == expected
+        # Reverse actor positions so an incorrectly position-ordered gather fails.
+        patch.setattr(engine, "_rank_actors", [actors[i] for i in reversed(ascending)])
+        assert [info.pid for info in engine.gather_cluster_info()] == expected
+        assert engine._run(os.getpid) == expected

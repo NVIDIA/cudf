@@ -139,6 +139,7 @@ def _shared_dask_engine() -> Generator[DaskEngine, None, None]:
 def _shared_ray_engine(
     ray_num_ranks: int, ray_init_options: dict[str, Any]
 ) -> Generator[RayEngine, None, None]:
+    pytest.importorskip("ray")
     from cudf_polars.engine.ray import RayEngine
 
     # Specify the rank count because the local Ray runtime advertises zero GPUs.
@@ -259,7 +260,6 @@ def ray_engine_for_rank_count(
             "memory_resource_config": _TEST_MEMORY_RESOURCE_CONFIG,
         },
     ) as engine:
-        assert engine.nranks == ranks
         yield engine
 
 

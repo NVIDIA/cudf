@@ -55,8 +55,11 @@ RAPIDS_TESTS_DIR=${RAPIDS_TESTS_DIR:-"${RESULTS_DIR}/test-results"}/
 mkdir -p "${RAPIDS_TESTS_DIR}"
 
 test_timeout=90m
-if [[ ${RAPIDS_BUILD_TYPE:-} == pull-request && -n ${NUM_SHARDS} ]]; then
+if [[ -n ${NUM_SHARDS} ]]; then
     test_timeout=30m
+    if [[ ${RAPIDS_BUILD_TYPE:-} == pull-request ]]; then
+        test_timeout=15m
+    fi
 fi
 
 if [[ ${PANDAS_TESTS_BRANCH} == pr ]]; then

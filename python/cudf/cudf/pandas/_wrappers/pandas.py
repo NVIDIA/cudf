@@ -6,6 +6,7 @@ import copyreg
 import datetime
 import functools
 import inspect
+import operator
 import os
 import pickle
 
@@ -1283,22 +1284,57 @@ _DataFrameIlocIndexer = make_intermediate_proxy_type(
     pd.core.indexing._iLocIndexer,
 )
 
+
+def _loc_setitem(self, key, value):
+    from cudf.core.indexed_frame import (
+        _FrameIndexer,
+        _warn_incompatible_expansion_dtype,
+    )
+
+    def setitem(assign, args, kwargs):
+        indexer, key, value = args
+        pending = {}
+        if isinstance(indexer, _FrameIndexer):
+            # Use a fresh indexer so nested and later calls cannot share warnings.
+            indexer = indexer._frame.loc
+            indexer._cast_warnings = pending
+        assign(indexer, key, value, **kwargs)
+        return list(pending.values())
+
+    # pandas delivers promotion warnings after committing the assignment.
+    # Keep user hooks outside the retry path, even if they switch backends.
+    pending, _ = _fast_slow_function_call(
+        setitem, operator.setitem, (self, key, value), {}
+    )
+    for message in pending:
+        _warn_incompatible_expansion_dtype(*message)
+
+
 _SeriesLocIndexer = make_intermediate_proxy_type(
     "_SeriesLocIndexer",
     cudf.core.series._SeriesLocIndexer,
     pd.core.indexing._LocIndexer,
+    additional_attributes={"__setitem__": _loc_setitem}
+    if PANDAS_GE_31
+    else {},
 )
 
 _DataFrameLocIndexer = make_intermediate_proxy_type(
     "_DataFrameLocIndexer",
     cudf.core.dataframe._DataFrameLocIndexer,
     pd.core.indexing._LocIndexer,
+    additional_attributes={"__setitem__": _loc_setitem}
+    if PANDAS_GE_31
+    else {},
 )
 
 _LocIndexer = make_intermediate_proxy_type(
     "_LocIndexer",
     cudf.core.dataframe._DataFrameLocIndexer,
     pd.core.indexing._LocIndexer,
+    additional_attributes={"__setitem__": _loc_setitem}
+    if PANDAS_GE_31
+    else {},
 )
 
 _AtIndexer = make_intermediate_proxy_type(

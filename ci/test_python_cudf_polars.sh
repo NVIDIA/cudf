@@ -40,4 +40,5 @@ rapids-logger "pytest cudf-polars"
   --cov-fail-under=100 \
   --cov-report=xml:"${RAPIDS_COVERAGE_DIR}/cudf-polars-coverage.xml" \
   --cov-report=term-missing:skip-covered \
-  --durations=50 --durations-min=1
+  --durations=50 \
+  --durations-min=1

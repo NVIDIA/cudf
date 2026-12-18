@@ -14,7 +14,7 @@
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
-#include <cudf/strings/detail/gather.cuh>
+#include <cudf/strings/detail/gather.hpp>
 #include <cudf/strings/detail/replace.hpp>
 #include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/strings/detail/strings_column_factories.cuh>
@@ -503,8 +503,12 @@ std::unique_ptr<column> replace_string_parallel(strings_column_view const& input
     auto const d_out_offsets =
       cudf::detail::offsetalator_factory::make_input_iterator(offsets_column->view());
     // rows without a target are copied unchanged
-    copy_unchanged_rows(
-      input, matched.data(), chars.data(), d_out_offsets, char_bytes / strings_count, stream);
+    copy_unchanged_rows(input,
+                        matched.data(),
+                        chars.data(),
+                        offsets_column->view(),
+                        char_bytes / strings_count,
+                        stream);
 
     // write pass: only rows with a target do any work. It is still launched over every row
     // so each warp handles neighboring rows.

@@ -138,7 +138,7 @@ public final class DType {
   /**
    * Dictionary-encoded column with STRING keys. Columns of this type are only created natively,
    * by {@link ColumnView#dictionaryEncode()}, {@link ColumnVector#makeDictionary} or the Parquet
-   * reader ({@link ParquetOptions.Builder#withOutputDictColumns}). Those entry points, plus
+   * reader ({@link ParquetOptions.Builder#withDict32EncodedColumns}). Those entry points, plus
    * {@link ColumnView}'s native view construction and the Arrow IPC reader, reject dictionaries
    * whose keys are not STRING. Any new entry point that can produce a dictionary must do the same.
    */

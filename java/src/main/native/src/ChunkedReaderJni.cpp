@@ -35,7 +35,7 @@ Java_ai_rapids_cudf_ParquetChunkedReader_create(JNIEnv* env,
                                                 jlongArray addrs_sizes,
                                                 jint unit,
                                                 jint overflow_policy,
-                                                jboolean output_dict_columns)
+                                                jobjectArray dict32_encoded_columns)
 {
   JNI_NULL_CHECK(env, j_col_binary_read, "Null col_binary_read", nullptr);
   bool read_buffer = true;
@@ -80,9 +80,10 @@ Java_ai_rapids_cudf_ParquetChunkedReader_create(JNIEnv* env,
     if (n_filter_col_names.size() > 0) {
       opts_builder = opts_builder.column_names(n_filter_col_names.as_cpp_vector());
     }
-    if (output_dict_columns) {
+    cudf::jni::native_jstringArray n_dict32_encoded_columns(env, dict32_encoded_columns);
+    if (!n_dict32_encoded_columns.is_null()) {
       // An empty list selects every flat STRING column.
-      opts_builder.dict32_encoded_columns({});
+      opts_builder.dict32_encoded_columns(n_dict32_encoded_columns.as_cpp_vector());
     }
     auto const read_opts =
       opts_builder.convert_strings_to_categories(false)
@@ -114,7 +115,7 @@ Java_ai_rapids_cudf_ParquetChunkedReader_createWithDataSource(JNIEnv* env,
                                                               jint unit,
                                                               jint overflow_policy,
                                                               jlong ds_handle,
-                                                              jboolean output_dict_columns)
+                                                              jobjectArray dict32_encoded_columns)
 {
   JNI_NULL_CHECK(env, j_col_binary_read, "Null col_binary_read", 0);
   JNI_NULL_CHECK(env, ds_handle, "Null DataSouurce", 0);
@@ -138,9 +139,10 @@ Java_ai_rapids_cudf_ParquetChunkedReader_createWithDataSource(JNIEnv* env,
     if (n_filter_col_names.size() > 0) {
       opts_builder = opts_builder.column_names(n_filter_col_names.as_cpp_vector());
     }
-    if (output_dict_columns) {
+    cudf::jni::native_jstringArray n_dict32_encoded_columns(env, dict32_encoded_columns);
+    if (!n_dict32_encoded_columns.is_null()) {
       // An empty list selects every flat STRING column.
-      opts_builder.dict32_encoded_columns({});
+      opts_builder.dict32_encoded_columns(n_dict32_encoded_columns.as_cpp_vector());
     }
     auto const read_opts =
       opts_builder.convert_strings_to_categories(false)

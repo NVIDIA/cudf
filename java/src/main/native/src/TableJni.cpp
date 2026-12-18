@@ -2192,7 +2192,7 @@ Java_ai_rapids_cudf_Table_readParquetFromDataSource(JNIEnv* env,
                                                     jint unit,
                                                     jint overflow_policy,
                                                     jlong ds_handle,
-                                                    jboolean output_dict_columns)
+                                                    jobjectArray dict32_encoded_columns)
 {
   JNI_NULL_CHECK(env, ds_handle, "no data source handle given", 0);
   JNI_NULL_CHECK(env, j_col_binary_read, "null col_binary_read", 0);
@@ -2211,9 +2211,10 @@ Java_ai_rapids_cudf_Table_readParquetFromDataSource(JNIEnv* env,
     if (n_filter_col_names.size() > 0) {
       builder = builder.column_names(n_filter_col_names.as_cpp_vector());
     }
-    if (output_dict_columns) {
+    cudf::jni::native_jstringArray n_dict32_encoded_columns(env, dict32_encoded_columns);
+    if (!n_dict32_encoded_columns.is_null()) {
       // An empty list selects every flat STRING column.
-      builder.dict32_encoded_columns({});
+      builder.dict32_encoded_columns(n_dict32_encoded_columns.as_cpp_vector());
     }
 
     cudf::io::parquet_reader_options opts =
@@ -2228,15 +2229,16 @@ Java_ai_rapids_cudf_Table_readParquetFromDataSource(JNIEnv* env,
   JNI_CATCH(env, NULL);
 }
 
-JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_readParquet(JNIEnv* env,
-                                                                   jclass,
-                                                                   jobjectArray filter_col_names,
-                                                                   jbooleanArray j_col_binary_read,
-                                                                   jstring inputfilepath,
-                                                                   jlongArray addrs_and_sizes,
-                                                                   jint unit,
-                                                                   jint overflow_policy,
-                                                                   jboolean output_dict_columns)
+JNIEXPORT jlongArray JNICALL
+Java_ai_rapids_cudf_Table_readParquet(JNIEnv* env,
+                                      jclass,
+                                      jobjectArray filter_col_names,
+                                      jbooleanArray j_col_binary_read,
+                                      jstring inputfilepath,
+                                      jlongArray addrs_and_sizes,
+                                      jint unit,
+                                      jint overflow_policy,
+                                      jobjectArray dict32_encoded_columns)
 {
   JNI_NULL_CHECK(env, j_col_binary_read, "null col_binary_read", 0);
   bool read_buffer = true;
@@ -2275,9 +2277,10 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_readParquet(JNIEnv* env,
     if (n_filter_col_names.size() > 0) {
       builder = builder.column_names(n_filter_col_names.as_cpp_vector());
     }
-    if (output_dict_columns) {
+    cudf::jni::native_jstringArray n_dict32_encoded_columns(env, dict32_encoded_columns);
+    if (!n_dict32_encoded_columns.is_null()) {
       // An empty list selects every flat STRING column.
-      builder.dict32_encoded_columns({});
+      builder.dict32_encoded_columns(n_dict32_encoded_columns.as_cpp_vector());
     }
 
     cudf::io::parquet_reader_options opts =

@@ -305,7 +305,7 @@ public class DeletionVector {
                                             rowGroupOffsets,
                                             rowGroupNumRows,
                                             areRetentionVectors,
-                                            opts.isOutputDictColumns());
+                                            opts.getDict32EncodedColumns());
     return Table.fromRowCountAndColumns(columnHandles);
   }
 
@@ -452,7 +452,7 @@ public class DeletionVector {
         opts.getIncludeColumnNames(), opts.getReadBinaryAsString(), inputFilePaths,
           dataBufferAddrsSizes, rowGroups, opts.timeUnit().typeId.getNativeId(),
           bitmapAddrsSizes, deletionVectorRowCounts, rowGroupOffsets, rowGroupNumRows, areRetentionVectors,
-          opts.isOutputDictColumns());
+          opts.getDict32EncodedColumns());
       readerHandle = handles[0];
       if (readerHandle == 0) {
         throw new IllegalStateException("Cannot create native chunked Parquet reader object.");
@@ -546,7 +546,7 @@ public class DeletionVector {
                                                 long[] rowGroupOffsets,
                                                 int[] rowGroupNumRows,
                                                 boolean areRetentionVectors,
-                                                boolean outputDictColumns)
+                                                String[] dict32EncodedColumns)
     throws CudfException;
 
   private static native long[] createParquetChunkedReader(long chunkReadLimit,
@@ -562,7 +562,7 @@ public class DeletionVector {
                                                                long[] rowGroupOffsets,
                                                                int[] rowGroupNumRows,
                                                                boolean areRetentionVectors,
-                                                               boolean outputDictColumns)
+                                                               String[] dict32EncodedColumns)
     throws CudfException;
 
   private static native boolean parquetChunkedReaderHasNext(long readerHandle) throws CudfException;

@@ -263,10 +263,12 @@ Write a DataFrame to the parquet format.
 
 Parameters
 ----------
-path : str or list of str
+path : str, list of str, file-like object or None
     File path or Root Directory path. Will be used as Root Directory path
     while writing a partitioned dataset. Use list of str with partition_offsets
     to write parts of the dataframe to different files.
+    For index-only frames, ``engine="pyarrow"`` accepts writable buffers
+    and returns Parquet bytes if ``path=None``.
 compression : {{'snappy', 'ZSTD', 'LZ4', 'GZIP', None}}, default 'snappy'
     Name of the compression to use; case insensitive.
     Use ``None`` for no compression.
@@ -278,6 +280,9 @@ index : bool, default None
     ``RangeIndex`` will be stored as a range in the metadata so it
     doesn't require much space and is faster. Other indexes will
     be included as columns in the file output.
+    When writing index-only frames to buffers with
+    ``engine="pyarrow"``, a nonempty frame needs a physical index.
+    ``index=None`` writes a ``RangeIndex`` as a column and ``index=False`` raises.
 partition_cols : list, optional, default None
     Column names by which to partition the dataset
     Columns are partitioned in the order they are given.
@@ -378,7 +383,6 @@ file_columns : set, optional, default None
 **kwargs
     Additional parameters will be passed to execution engines other
     than ``cudf``.
-
 
 See Also
 --------

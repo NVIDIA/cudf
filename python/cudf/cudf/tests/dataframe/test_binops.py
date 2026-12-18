@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import operator
 
+import cupy as cp
 import numpy as np
 import pandas as pd
 import pytest
@@ -732,3 +733,26 @@ def test_binop_dot_nullable_extension_dtype_with_nulls_not_supported(
         other = cudf.Series([1, None], index=["a", "b"], dtype="Int32")
     with pytest.raises(NotImplementedError, match="nullable extension"):
         df.dot(other)
+
+
+@pytest.mark.parametrize("method", ["add", "rsub"])
+@pytest.mark.parametrize("width", [0, 8])
+def test_dataframe_broadcast_device_scalar_once(monkeypatch, method, width):
+    expected = pd.DataFrame(
+        np.arange(3 * width, dtype="int16").reshape(3, width)
+    )
+    actual = cudf.from_pandas(expected)
+    device = cp.array(2, dtype="int16")
+    asnumpy = cp.asnumpy
+    copies = 0
+
+    def counted(value, *args, **kwargs):
+        nonlocal copies
+        if value is device:
+            copies += 1
+        return asnumpy(value, *args, **kwargs)
+
+    monkeypatch.setattr(cp, "asnumpy", counted)
+    result = getattr(actual, method)(device)
+    assert copies == int(width > 0)
+    assert_eq(getattr(expected, method)(np.int16(2)), result)

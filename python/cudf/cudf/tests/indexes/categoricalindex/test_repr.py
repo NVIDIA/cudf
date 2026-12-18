@@ -72,3 +72,15 @@ def test_interval_categories_with_null_repr(closed):
     assert str(source.categories[0]) in result
     assert "<NA>" in result
     assert "name='nan'" in result
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical repr layout"
+)
+@pytest.mark.parametrize(
+    "values", [["a", "bb", "ccc"], ["あ", "いい", "ううう"]]
+)
+@pytest.mark.parametrize("name", [None, "letters"])
+def test_truncated_categorical_index_repr(values, name):
+    expected = pd.CategoricalIndex(values * 100, name=name)
+    assert repr(cudf.from_pandas(expected)) == repr(expected)

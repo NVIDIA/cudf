@@ -14,24 +14,26 @@ from cudf.testing import assert_eq
     not PANDAS_GE_31, reason="pandas 3.1 matches missing MultiIndex merge keys"
 )
 @pytest.mark.parametrize("index_side", ["left", "right"])
-@pytest.mark.parametrize("how", ["inner", "left", "outer"])
+@pytest.mark.parametrize("how", ["inner", "left", "right", "outer"])
 @pytest.mark.parametrize("integer_level", [False, True])
 def test_merge_multiindex_matches_numpy_nan_and_null(
     index_side, how, integer_level
 ):
     data = {
-        "key1": [1.0, np.nan, 3.0],
+        "key1": np.array([1.0, np.nan, 3.0], dtype="float32"),
         "key2": ["a", "b", "c"],
         "val": [10, 20, 30],
     }
-    index = pd.MultiIndex.from_arrays(
-        [data["key1"], data["key2"]], names=["key1", "key2"]
-    )
     if integer_level:
         index = pd.MultiIndex(
             levels=[[1, 3], ["a", "b", "c"]],
             codes=[[0, -1, 1], [0, 1, 2]],
             names=["key1", "key2"],
+        )
+    else:
+        # Keeping the unmatched index key requires widening the float32 column.
+        index = pd.MultiIndex.from_arrays(
+            [[1.0, np.nan, 1e100], data["key2"]], names=["key1", "key2"]
         )
     column_frame = pd.DataFrame(data)
     index_frame = pd.DataFrame({"data": [100, 200, 300]}, index=index)

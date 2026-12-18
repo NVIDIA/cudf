@@ -2993,3 +2993,14 @@ def test_concat_empty_timezone_and_timedelta(empty_first):
         pytest.raises(NotImplementedError, match="object dtype"),
     ):
         cudf.concat([cudf.from_pandas(frame) for frame in inputs])
+
+
+def test_concat_same_timezone():
+    parts = [
+        pd.Series([stamp])
+        for stamp in pd.date_range("2024", periods=2, tz="UTC")
+    ]
+    result = cudf.concat(
+        [cudf.from_pandas(part) for part in parts], ignore_index=True
+    )
+    assert_eq(result, pd.concat(parts, ignore_index=True))

@@ -72,22 +72,6 @@ def test_categorical_nullable_categories_numpy_comparison(
         assert_eq(actual._fsproxy_slow, expected)
 
 
-@pytest.mark.parametrize("dtype", ["boolean", "bool[pyarrow]"])
-def test_categorical_comparison_with_missing_boolean(dtype):
-    left = pd.Series(
-        pd.Categorical([1, 2], categories=pd.Index([1, 2], dtype="Int64"))
-    )
-    right = pd.Series([True, None], dtype=dtype)
-    for lhs, rhs in (
-        (left, right),
-        (xpd.Series(left)._fsproxy_fast, xpd.Series(right)._fsproxy_fast),
-    ):
-        with pytest.raises(
-            TypeError, match="boolean value of NA is ambiguous"
-        ):
-            lhs == rhs
-
-
 @pytest.mark.parametrize("op", [operator.eq, operator.ne])
 @pytest.mark.parametrize("categorical_left", [False, True])
 @pytest.mark.parametrize(

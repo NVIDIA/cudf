@@ -1850,8 +1850,9 @@ def test_csv_writer_timezone_out_of_bounds(ticks, tz, arrow):
 
 @pytest.mark.parametrize("as_index", [False, True])
 @pytest.mark.parametrize("na_rep", ["NaT", "2024-01-01", "missing"])
-def test_csv_writer_timezone_categorical_replacement(as_index, na_rep):
-    times = pd.DatetimeIndex(["2024-11-03 08:00", None], tz="America/New_York")
+@pytest.mark.parametrize("tz", ["America/New_York", "UTC", "US/Pacific"])
+def test_csv_writer_timezone_categorical_replacement(as_index, na_rep, tz):
+    times = pd.DatetimeIndex(["2024-11-03 08:00", None], tz=tz)
     source = pd.DataFrame({"when": pd.Categorical(times), "value": [1, 2]})
     if as_index:
         source = source.set_index("when")

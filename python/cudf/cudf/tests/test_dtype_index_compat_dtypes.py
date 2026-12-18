@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from decimal import Decimal
+
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -80,3 +82,10 @@ def test_convert_dtypes_exact_int64_bounds(kind, value):
     expected = getattr(pd, kind)(data)
     got = cudf.from_pandas(expected).convert_dtypes()
     assert_eq(expected.convert_dtypes(), got)
+
+
+def test_nonfinite_decimal_explicit_float():
+    values = [Decimal("1.25"), Decimal("NaN")]
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.Series(values, dtype="float64")
+    assert_eq(pd.Series(values, dtype="float64"), actual)

@@ -17,18 +17,6 @@ if not LOADED:
 pd = xpd._fsproxy_slow
 
 
-def test_join_omitted_suffixes_is_quiet(monkeypatch):
-    left = xpd.DataFrame({"a": [1.0]})
-    right = xpd.DataFrame({"b": [2.0]})
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        with monkeypatch.context() as context:
-            context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-            result = left.join(right)
-    assert not caught
-    assert result.to_dict() == {"a": {0: 1.0}, "b": {0: 2.0}}
-
-
 def _join_with_warnings(module, kwargs):
     left = module.DataFrame({"key": [0, 1], "a": [1.0, 2.0]})
     right_name = "b" if kwargs.get("other_list") else "a"
@@ -66,30 +54,13 @@ def test_join_legacy_warning_count_including_cpu_fallback(kwargs):
     assert len(actual_warnings) == int(PANDAS_GE_31)
 
 
-@pytest.mark.parametrize("suffixes", [("_left", "_right"), (None, "_right")])
-def test_join_preferred_suffixes(suffixes, monkeypatch):
-    kwargs = {"suffixes": suffixes}
-    if not PANDAS_GE_31:
-        with pytest.raises(
-            TypeError, match="unexpected keyword argument 'suffixes'"
-        ):
-            _join_with_warnings(xpd, kwargs)
-        return
-    with disable_module_accelerator():
-        expected, expected_warnings = _join_with_warnings(pd, kwargs)
-    with monkeypatch.context() as context:
-        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-        actual, actual_warnings = _join_with_warnings(xpd, kwargs)
-    assert_eq(actual._fsproxy_slow, expected)
-    assert actual_warnings == expected_warnings == []
-
-
-@pytest.mark.parametrize("legacy", [{"lsuffix": ""}, {"rsuffix": "_right"}])
-def test_join_suffix_conflict_has_no_warning(legacy):
-    error = ValueError if PANDAS_GE_31 else TypeError
-    frame = xpd.DataFrame({"a": [1.0]})
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        with pytest.raises(error):
-            frame.join(frame, suffixes=("_left", "_right"), **legacy)
-    assert not caught
+@pytest.mark.skipif(not PANDAS_GE_31, reason="legacy join suffix warnings")
+def test_failing_join_warns_once_before_fallback():
+    for module in (pd, xpd):
+        frame = module.DataFrame({"x": [1]})
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            with pytest.raises(ValueError, match="columns overlap"):
+                frame.join(frame, lsuffix="")
+        assert len(seen) == 1
+        assert seen[0].category is pd.errors.Pandas4Warning

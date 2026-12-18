@@ -508,11 +508,14 @@ def test_iloc_numpy_integer_row_position():
     assert_eq(expected, actual)
 
 
+@pytest.mark.parametrize("datetime", [False, True])
 @pytest.mark.parametrize("shape", [(2,), (2, 1), (2, 2)])
-def test_iloc_datetime_array_rectangle(shape):
+def test_iloc_array_rectangle(shape, datetime):
     from zoneinfo import ZoneInfo
 
     def array(values):
+        if not datetime:
+            return values.copy()
         return (
             pd.array(values.ravel().view("datetime64[ns]"))
             .tz_localize(ZoneInfo("UTC"))

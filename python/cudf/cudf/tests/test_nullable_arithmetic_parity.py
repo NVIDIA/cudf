@@ -130,21 +130,16 @@ def test_disjoint_categories_preserve_nullable_float_validity(op):
     assert_eq(actual, op(numbers, categories))
 
 
-@pytest.mark.skipif(not PANDAS_GE_31, reason="nullable Series broadcast")
 @pytest.mark.parametrize("compatible", [False, True])
 @pytest.mark.parametrize("op", [operator.eq, operator.ne])
-def test_frame_comparison_with_arrow_boolean_series(compatible, op):
+@pytest.mark.parametrize("dtype", ["bool", "bool[pyarrow]"])
+def test_frame_comparison_with_boolean_series(compatible, op, dtype):
+    if not PANDAS_GE_31 and dtype == "bool[pyarrow]":
+        pytest.skip("pandas 3.1 nullable Series broadcast")
     frame = pd.DataFrame({"a": [True, False], "b": [False, True]})
-    series = pd.Series(
-        [True, False], index=frame.columns, dtype="bool[pyarrow]"
-    )
+    series = pd.Series([True, False], index=frame.columns, dtype=dtype)
     with cudf.option_context("mode.pandas_compatible", compatible):
-        actual = op(
-            cudf.DataFrame(frame),
-            cudf.Series(
-                [True, False], index=frame.columns, dtype=series.dtype
-            ),
-        )
+        actual = op(cudf.from_pandas(frame), cudf.from_pandas(series))
     assert_eq(actual, op(frame, series), check_dtype=compatible)
 
 
@@ -202,10 +197,11 @@ def test_numeric_categorical_series_broadcast_values():
 @pytest.mark.parametrize("op", [operator.and_, operator.or_, operator.xor])
 @pytest.mark.parametrize("compatible", [False, True])
 @pytest.mark.parametrize("reordered", [False, True])
-def test_arrow_boolean_series_broadcast(op, compatible, reordered):
+@pytest.mark.parametrize("dtype", ["boolean", "bool[pyarrow]"])
+def test_boolean_series_broadcast(op, compatible, reordered, dtype):
     frame = pd.DataFrame({"b": [True, False], "a": [False, True]})
     labels = frame.columns[::-1] if reordered else frame.columns
-    series = pd.Series([True, False], index=labels, dtype="bool[pyarrow]")
+    series = pd.Series([True, False], index=labels, dtype=dtype)
     with cudf.option_context("mode.pandas_compatible", compatible):
         actual = op(cudf.from_pandas(frame), cudf.from_pandas(series))
     assert_eq(op(frame, series), actual)
@@ -275,3 +271,20 @@ def test_float_narrowing_checks_finite_values_with_valid_nan(finite, expected):
             values, dtype="Float64", nan_as_null=False
         )._column
         assert column.can_cast_safely(pd.Float32Dtype()) == expected
+
+
+@pytest.mark.parametrize("dtype", ["boolean", "bool[pyarrow]"])
+def test_categorical_comparison_with_missing_boolean(dtype):
+    left = pd.Series(
+        pd.Categorical([1, 2], categories=pd.Index([1, 2], dtype="Int64"))
+    )
+    right = pd.Series([True, None], dtype=dtype)
+    with cudf.option_context("mode.pandas_compatible", True):
+        for lhs, rhs in (
+            (left, right),
+            (cudf.from_pandas(left), cudf.from_pandas(right)),
+        ):
+            with pytest.raises(
+                TypeError, match="boolean value of NA is ambiguous"
+            ):
+                lhs == rhs

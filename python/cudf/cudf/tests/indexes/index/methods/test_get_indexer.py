@@ -186,3 +186,15 @@ def test_get_indexer_pd_na_inexact_target(values, target):
     for obj in (index, cudf.from_pandas(index)):
         with pytest.raises(TypeError):
             obj.get_indexer(target, method="pad")
+
+
+@pytest.mark.parametrize("method", ["pad", "backfill", "nearest"])
+def test_get_indexer_nonmissing_targets_still_match_pandas(method):
+    source = pd.Index([1.0, 2.0, 3.0])
+    target = [0.0, 2.5, 3.0]
+    np.testing.assert_array_equal(
+        source.get_indexer(target, method=method),
+        cp.asnumpy(
+            cudf.from_pandas(source).get_indexer(target, method=method)
+        ),
+    )

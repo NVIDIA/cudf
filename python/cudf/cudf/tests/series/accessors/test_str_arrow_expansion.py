@@ -53,3 +53,16 @@ def test_arrow_case_insensitive_extract_defers_unsupported_backend(pattern):
             source.str.extract(pattern, flags=re.IGNORECASE)
     result = source.str.extract(pattern, flags=re.IGNORECASE)
     assert result.iloc[:, 0].to_arrow().to_pylist() == ["A", "b", None]
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow string regex extraction"
+)
+@pytest.mark.parametrize("pattern", [r"([ab])(\d)", r"(?P<letter>[ab])(\d)"])
+@pytest.mark.parametrize("flags", [0, re.IGNORECASE])
+def test_arrow_extract_mixed_groups_and_flags(pattern, flags):
+    dtype = pd.ArrowDtype(pa.string())
+    source = pd.Series(["A1", "b2", None, "c3"], dtype=dtype)
+    expected = source.str.extract(pattern, flags=flags)
+    actual = cudf.from_pandas(source).str.extract(pattern, flags=flags)
+    assert_eq(expected, actual)

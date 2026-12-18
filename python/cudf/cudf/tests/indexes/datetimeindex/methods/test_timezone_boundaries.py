@@ -17,9 +17,10 @@ from cudf.testing import assert_eq
 def test_timezone_bounds_fallback_before_localization(unit):
     offset = np.timedelta64(9 * 3600 + 18 * 60 + 59, "s")
     ticks = np.iinfo(np.int64).min + int(offset // np.timedelta64(1, unit))
-    index = cudf.DatetimeIndex(
-        np.array([ticks], dtype="int64").view(f"M8[{unit}]")
-    )
+    values = np.array([ticks], dtype="int64").view(f"M8[{unit}]")
+    with pytest.raises(pd.errors.OutOfBoundsDatetime, match="underflows past"):
+        pd.DatetimeIndex(values).tz_localize("Asia/Tokyo")
+    index = cudf.DatetimeIndex(values)
     with cudf.option_context("mode.pandas_compatible", True):
         with pytest.raises(NotImplementedError, match="near datetime bounds"):
             index.tz_localize("Asia/Tokyo")
@@ -45,8 +46,8 @@ def test_timezone_localization_normal_range_stays_supported(unit):
     "freq,start", [("W-SUN", "2020-03-01"), ("2W-MON", "2020-03-02")]
 )
 def test_weekly_frequency_retains_anchor(freq, start):
-    index = cudf.date_range(start, periods=3, freq=freq)
-    expected = pd.date_range(start, periods=3, freq=freq)
+    index = cudf.date_range(start, periods=8, freq=freq)
+    expected = pd.date_range(start, periods=8, freq=freq)
     expected_freq = pd.tseries.frequencies.to_offset(freq)
     assert_eq(expected, index)
     assert index.freq == expected_freq

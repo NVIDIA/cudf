@@ -327,3 +327,10 @@ def test_string_repr(data, item, request):
     expect = str(expect_out)
     got = str(got_out)
     assert expect == got
+
+
+@pytest.mark.parametrize("name", [0.55555555, np.float32(0.55555555)])
+def test_float_series_name_display_precision(name):
+    expected = pd.Series([1.0], name=name)
+    with pd.option_context("display.precision", 3):
+        assert repr(cudf.from_pandas(expected)) == repr(expected)

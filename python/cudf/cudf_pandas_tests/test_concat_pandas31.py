@@ -43,18 +43,3 @@ def test_concat_aware_and_naive_nat(reverse, ignore_index):
     assert_eq(expected, actual._fsproxy_slow)
     assert actual.min() == expected.min() == timestamp
     assert actual.max() == expected.max() == timestamp
-
-
-def test_concat_same_timezone_retains_gpu():
-    first = xpd.Series(
-        xpd.date_range("2024-05-13", periods=1, tz=zoneinfo.ZoneInfo("UTC"))
-    )
-    second = xpd.Series(
-        xpd.date_range("2024-05-14", periods=1, tz=zoneinfo.ZoneInfo("UTC"))
-    )
-    result = xpd.concat([first, second], ignore_index=True)
-    assert isinstance(result._fsproxy_wrapped, cudf.Series)
-    expected = pd.concat(
-        [first._fsproxy_slow, second._fsproxy_slow], ignore_index=True
-    )
-    assert_eq(expected, result._fsproxy_slow)

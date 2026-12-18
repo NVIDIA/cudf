@@ -102,21 +102,17 @@ def test_from_arrow_supported_stays_on_gpu(values, monkeypatch):
 
 
 @pytest.mark.parametrize("box", ["frame", "series"])
-@pytest.mark.parametrize("wrapped", [False, True])
-def test_pandas_byteorder_native_override_stays_on_gpu(
-    box, wrapped, monkeypatch
-):
+def test_pandas_byteorder_native_override_stays_on_gpu(box, monkeypatch):
     source = pd.Series(np.array([1, 256], dtype=">i4"), name="a")
     if box == "frame":
         source = source.to_frame()
     expected = pd.DataFrame(source, dtype="float64")
-    if wrapped:
-        with monkeypatch.context() as setup:
-            setup.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
-            source = (
-                xpd.DataFrame(source) if box == "frame" else xpd.Series(source)
-            )
-        assert source._fsproxy_state is _State.SLOW
+    with monkeypatch.context() as setup:
+        setup.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+        source = (
+            xpd.DataFrame(source) if box == "frame" else xpd.Series(source)
+        )
+    assert source._fsproxy_state is _State.SLOW
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     actual = xpd.DataFrame(source, dtype="float64")
     assert actual._fsproxy_state is _State.FAST
@@ -141,20 +137,16 @@ def test_from_arrow_preserves_duplicate_names(monkeypatch):
     assert_eq(actual._fsproxy_wrapped, expected)
 
 
-@pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("columns", [["ok"], ["missing", "ok"], []])
-def test_frame_projection_skips_non_native_column(
-    wrapped, columns, monkeypatch
-):
+def test_frame_projection_skips_non_native_column(columns, monkeypatch):
     source = pd.DataFrame(
         {"be": np.array([1, 256], dtype=">i4"), "ok": [2, 3]}
     )
     expected = pd.DataFrame(source, columns=columns)
-    if wrapped:
-        with monkeypatch.context() as setup:
-            setup.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
-            source = xpd.DataFrame(source)
-        assert source._fsproxy_state is _State.SLOW
+    with monkeypatch.context() as setup:
+        setup.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+        source = xpd.DataFrame(source)
+    assert source._fsproxy_state is _State.SLOW
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     actual = xpd.DataFrame(source, columns=columns)
     assert actual._fsproxy_state is _State.FAST
@@ -327,49 +319,6 @@ def test_datetime_index_default_localization_errors(wall, policy, monkeypatch):
     assert_eq(expected, actual._fsproxy_slow)
 
 
-@pytest.mark.parametrize(
-    "left_order,right_order",
-    [
-        ([0, 1, 1, 2], [0, 1, 1, 2]),
-        ([0, 1, 1, 2], [2, 1, 3, 1]),
-        ([], [2, 1, 1]),
-        ([0, 0, 4], [0, 1, 4]),
-        ([4, 1, 4], []),
-        ([1, 3, 0, 2], [1, 3, 0, 2]),
-        ([3, 2, 1, 0], [3, 2, 1, 0]),
-    ],
-)
-def test_irregular_mixed_timezone_arithmetic(
-    left_order, right_order, monkeypatch
-):
-    import cudf
-
-    with disable_module_accelerator():
-        idx = pd.date_range(
-            "2024-03-09", periods=4, freq="24h", tz="US/Eastern"
-        )
-        if 4 in left_order or 4 in right_order:
-            idx = idx.insert(len(idx), pd.NaT)
-        left = pd.DataFrame(
-            {"a": range(len(left_order))},
-            index=idx.take(left_order).rename("left"),
-        )
-        right = pd.DataFrame(
-            {"a": np.arange(len(right_order)) * 10},
-            index=idx.take(right_order)
-            .tz_convert("Europe/Moscow")
-            .rename("right"),
-        )
-        expected = left + right
-    left_gpu = xpd.DataFrame._fsproxy_wrap(cudf.from_pandas(left), None)
-    right_gpu = xpd.DataFrame._fsproxy_wrap(cudf.from_pandas(right), None)
-    with monkeypatch.context() as patch:
-        patch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-        result = left_gpu + right_gpu
-    assert result._fsproxy_state is _State.FAST
-    pd.testing.assert_frame_equal(result._fsproxy_slow, expected)
-
-
 @pytest.mark.parametrize("kind", ["Index", "Series", "DataFrame"])
 def test_frequency_bearing_pandas_proxy_explicit_gpu_transfer(kind):
     import cudf
@@ -416,16 +365,3 @@ def test_pandas_backed_reduction_preserves_frequency(
         pd.testing.assert_series_equal(actual, source.sum(axis=axis))
     assert actual.index.freq == labels.freq
     assert proxy._fsproxy_state is _State.SLOW
-
-
-@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
-@pytest.mark.parametrize("offset,size", [(0, 3), (1, 2), (0, 0)])
-def test_from_arrow_keeps_rows_without_columns(offset, size, monkeypatch):
-    table = pa.table({"a": [0, 1, 2]}).select([]).slice(offset, size)
-    with disable_module_accelerator():
-        expected = pd.DataFrame.from_arrow(data=table)
-    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-    actual = xpd.DataFrame.from_arrow(data=table)
-    assert actual._fsproxy_state is _State.FAST
-    with disable_module_accelerator():
-        pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)

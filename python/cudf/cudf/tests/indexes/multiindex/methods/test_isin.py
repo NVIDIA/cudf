@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -95,6 +96,7 @@ def test_isin_multiindex(data, values, level, err):
     "values",
     [
         [("foo", "one", "B"), ("bar",)],
+        np.array([("foo", "one", "B"), ("bar",)], dtype=object),
         [("foo", "one")],
         [("foo", "one", "B"), ("bar", "two", "A", "x")],
     ],
@@ -103,16 +105,11 @@ def test_multiindex_isin_rejects_each_malformed_tuple(values):
     source = pd.MultiIndex.from_product(
         [["foo", "bar"], ["one", "two"], ["A", "B"]]
     )
-    with pytest.raises(
-        ValueError,
-        match=r"MultiIndex\.isin expects an iterable of tuples of length 3",
-    ):
+    with pytest.raises(ValueError) as expected:
         source.isin(values)
-    with pytest.raises(
-        ValueError,
-        match=r"MultiIndex\.isin expects an iterable of tuples of length 3",
-    ):
+    with pytest.raises(ValueError) as actual:
         cudf.from_pandas(source).isin(values)
+    assert str(actual.value) == str(expected.value)
 
 
 @pytest.mark.skipif(

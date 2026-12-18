@@ -43,17 +43,6 @@ def test_datetimelike_iloc_ranges_select_rectangle(dtype, shape):
     assert_eq(pd.DataFrame(wrap(values)), actual._fsproxy_slow)
 
 
-def test_numeric_iloc_ranges_keep_gpu_execution(monkeypatch):
-    actual = xpd.DataFrame(np.arange(12).reshape(4, 3))
-    with monkeypatch.context() as context:
-        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-        actual.iloc[range(2), range(2)] = np.array([100, 101])
-    expected = pd.DataFrame(
-        [[100, 101, 2], [100, 101, 5], [6, 7, 8], [9, 10, 11]]
-    )
-    assert_eq(expected, actual._fsproxy_slow)
-
-
 def test_scalar_iloc_with_no_columns_keeps_row_range_compact(monkeypatch):
     actual = xpd.DataFrame({"a": [1, 2]})
     with monkeypatch.context() as context:

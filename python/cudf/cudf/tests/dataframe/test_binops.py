@@ -913,3 +913,34 @@ def test_frame_arithmetic_aligns_aware_timezones(right_zone):
             pd.testing.assert_frame_equal(result.to_pandas(), expected)
         assert str(lhs.index.tz) == "US/Eastern"
         assert str(rhs.index.tz) == right_zone
+
+
+@pytest.mark.parametrize(
+    "left_order,right_order",
+    [
+        ([0, 1, 1, 2], [0, 1, 1, 2]),
+        ([0, 1, 1, 2], [2, 1, 3, 1]),
+        ([], [2, 1, 1]),
+        ([0, 0, 4], [0, 1, 4]),
+        ([4, 1, 4], []),
+        ([1, 3, 0, 2], [1, 3, 0, 2]),
+        ([3, 2, 1, 0], [3, 2, 1, 0]),
+    ],
+)
+def test_irregular_mixed_timezone_arithmetic(left_order, right_order):
+    idx = pd.date_range("2024-03-09", periods=4, freq="24h", tz="US/Eastern")
+    if 4 in left_order or 4 in right_order:
+        idx = idx.insert(len(idx), pd.NaT)
+    left = pd.DataFrame(
+        {"a": range(len(left_order))},
+        index=idx.take(left_order).rename("left"),
+    )
+    right = pd.DataFrame(
+        {"a": np.arange(len(right_order)) * 10},
+        index=idx.take(right_order)
+        .tz_convert("Europe/Moscow")
+        .rename("right"),
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.from_pandas(left) + cudf.from_pandas(right)
+    pd.testing.assert_frame_equal(result.to_pandas(), left + right)

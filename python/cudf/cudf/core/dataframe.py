@@ -5175,9 +5175,40 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     continue
                 target = source._data[name].dtype
                 if mixed_index:
-                    continue
-                other = right._data[rk].dtype if rk in right._data else None
+                    if target.kind != "M":
+                        continue
+                    other = (
+                        lkey.get(self).dtype
+                        if left_index
+                        else rkey.get(right).dtype
+                    )
+                else:
+                    other = (
+                        right._data[rk].dtype if rk in right._data else None
+                    )
                 if (
+                    isinstance(target, np.dtype)
+                    and isinstance(other, np.dtype)
+                    and target.kind == other.kind == "M"
+                    and target != other
+                    and how not in {"leftsemi", "leftanti"}
+                ):
+                    # A separately suffixed column retains its source unit.
+                    label = merge._output_name(
+                        name, left=merge._right_index_flag
+                    )
+                    if label != name:
+                        name = label
+                    else:
+                        target = merge._datetime_key_dtype(
+                            target,
+                            other,
+                            len(result),
+                            column_on_right=left_index,
+                        )
+                elif mixed_index:
+                    continue
+                elif (
                     how in {"right", "outer"}
                     and isinstance(target, np.dtype)
                     and (other is None or isinstance(other, np.dtype))

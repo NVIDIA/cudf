@@ -132,7 +132,14 @@ def _match_join_keys(
     elif (ltype.kind == "M" and rtype.kind == "M") or (
         ltype.kind == "m" and rtype.kind == "m"
     ):
+        # An empty key can adopt the other unit without risking overflow.
+        if not len(rcol):
+            return lcol, rcol.astype(ltype)
+        if not len(lcol):
+            return lcol.astype(rtype), rcol
+        # Compare at the finer resolution without filling NaT with an integer.
         common_type = max(ltype, rtype)
+        return lcol.astype(common_type), rcol.astype(common_type)
     elif ltype.kind in "mM" and not rcol.fillna(0).can_cast_safely(ltype):
         raise TypeError(
             f"Cannot join between {ltype} and {rtype}, please type-cast both "

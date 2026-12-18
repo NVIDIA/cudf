@@ -166,6 +166,7 @@ class Merge:
         # each side; computed in ``perform_merge``. Only nulls *introduced*
         # by the join trigger pandas' int -> float64 upcast (a column may
         # already hold cudf-native nulls before the merge).
+        self._left_all_unmatched = self._right_all_unmatched = False
         self._left_unmatched = False
         self._right_unmatched = False
         # If the user requests that the result is sorted or we're in
@@ -300,6 +301,50 @@ class Merge:
             return name
         suffix = self.lsuffix if left else self.rsuffix
         return name if suffix is None else f"{name}{suffix}"
+
+    def _datetime_key_dtype(self, column, other, size, *, column_on_right):
+        # pandas 3.1 reconciles units only when the join reindexed a
+        # side. A key supplied entirely by one side keeps that side's unit.
+        left, right = (other, column) if column_on_right else (column, other)
+        if not PANDAS_GE_31:
+            # Right joins swap the inputs before computing gather maps.
+            unmatched = (
+                self._right_unmatched
+                if self._right_join != column_on_right
+                else self._left_unmatched
+            )
+            if not unmatched:
+                return column
+        elif self.how == "left" and self._right_index_flag:
+            # A left join onto an index always reindexes the lookup side.
+            if not size:
+                return right if self.sort else column
+            return column if self._right_all_unmatched else max(left, right)
+        elif not size:
+            if (
+                not len(self.lhs)
+                and not len(self.rhs)
+                and (self.how == "outer" or self._right_join and self.sort)
+            ):
+                return column
+            return right
+        elif size == len(self.lhs) == len(self.rhs):
+            keys = [lk.get(self.lhs) for lk in self._left_keys]
+            if all(
+                col.equals(rk.get(self.rhs))
+                for col, rk in zip(keys, self._right_keys, strict=True)
+            ) and (
+                not (self.sort or self.how == "outer")
+                or sorting.is_sorted(
+                    keys, [True] * len(keys), self._sort_null_order(keys)
+                )
+            ):
+                return column
+        if self._right_all_unmatched:
+            return right if self._right_join else left
+        if self._left_all_unmatched:
+            return left if self._right_join else right
+        return max(left, right)
 
     def _gather_maps(self, left_cols, right_cols):
         # Produce gather maps for the join, optionally reordering to
@@ -467,20 +512,17 @@ class Merge:
             left_rows, right_rows = self._gather_maps(
                 left_join_cols, right_join_cols
             )
-            if self.how not in {"inner", "leftsemi", "leftanti"}:
+            if self.how in {"left", "outer"} and len(left_rows):
                 # libcudf marks unmatched rows in a gather map with a negative
                 # out-of-bounds sentinel; gathering with such a map nullifies
                 # that side's columns at those rows.
-                self._left_unmatched = (
-                    left_rows is not None
-                    and len(left_rows) > 0
-                    and left_rows.minmax()[0] < 0
-                )
-                self._right_unmatched = (
-                    right_rows is not None
-                    and len(right_rows) > 0
-                    and right_rows.minmax()[0] < 0
-                )
+                if self.how == "outer":
+                    lo, hi = left_rows.minmax()
+                    self._left_unmatched = lo < 0
+                    self._left_all_unmatched = hi < 0
+                lo, hi = right_rows.minmax()
+                self._right_unmatched = lo < 0
+                self._right_all_unmatched = hi < 0
             gather_kwargs = {
                 "keep_index": self._using_left_index
                 or self._using_right_index,

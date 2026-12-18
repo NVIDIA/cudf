@@ -322,10 +322,12 @@ class CudfEngine(ArrowDatasetEngine):
     ):
         preserve_index = False
         if len(index_cols) and set(index_cols).issubset(set(df.columns)):
-            if len(index_cols) == 1:
-                df.index = df.pop(index_cols[0])
+            df = df.copy(deep=False)
+            keys = [df.pop(name) for name in index_cols]
+            if len(keys) == 1:
+                df.index = keys[0]
             else:
-                df = df.set_index(index_cols)
+                df = df.set_index(keys)
             preserve_index = True
         if partition_on:
             md = write_to_dataset(

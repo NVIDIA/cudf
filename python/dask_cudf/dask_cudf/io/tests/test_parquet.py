@@ -122,13 +122,27 @@ def test_roundtrip_from_dask_cudf(tmpdir, write_meta):
     dd.assert_eq(gddf, gddf2)
 
 
-def test_read_parquet_integer_index_column(tmp_path):
+@pytest.mark.parametrize("filesystem", ["fsspec", "arrow"])
+@pytest.mark.parametrize("blocksize", ["default", None])
+def test_read_parquet_integer_index_column(tmp_path, filesystem, blocksize):
     df = pd.DataFrame({"key": np.arange(4, dtype="int32"), "x": range(4)})
     df.to_parquet(tmp_path / "data.parquet", index=False)
-    result = dask_cudf.read_parquet(str(tmp_path), index="key").compute()
+    result = dask_cudf.read_parquet(
+        str(tmp_path), index="key", filesystem=filesystem, blocksize=blocksize
+    ).compute()
+    assert list(result.columns) == ["x"]
     pd.testing.assert_index_equal(
         result.index.to_pandas(), pd.Index(df["key"]), exact=True
     )
+
+
+def test_roundtrip_integer_index(tmp_path):
+    index = pd.Index(np.arange(10, 14, dtype="int32"), name="key")
+    df = cudf.DataFrame({"x": range(4)}, index=index)
+    dask_cudf.from_cudf(df, npartitions=1).to_parquet(str(tmp_path))
+
+    result = dask_cudf.read_parquet(str(tmp_path)).compute()
+    pd.testing.assert_index_equal(result.index.to_pandas(), index, exact=True)
 
 
 def test_roundtrip_none_rangeindex(tmpdir):

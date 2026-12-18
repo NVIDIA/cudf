@@ -27,7 +27,8 @@ class _Resampler(GroupBy):
     grouping: "_ResampleGrouping"
 
     def __init__(self, obj, by, axis=None, kind=None):
-        by = _ResampleGrouping(obj, by)
+        if not isinstance(by, _ResampleGrouping):
+            by = _ResampleGrouping(obj, by)
         super().__init__(obj, by=by)
 
     def _restore_freq(self, result: DataFrameOrSeries) -> DataFrameOrSeries:
@@ -44,30 +45,73 @@ class _Resampler(GroupBy):
         return result
 
     def agg(self, func, *args, engine=None, engine_kwargs=None, **kwargs):
+        if (
+            isinstance(func, str)
+            and func in {"sum", "prod"}
+            and "min_count" in kwargs
+            and not args
+            and engine is None
+            and engine_kwargs is None
+        ):
+            # Keep the original bins when selecting numeric values. Ordinary
+            # GroupBy selection drops empty bins and bypasses min_count.
+            if isinstance(self, DataFrameResampler) and kwargs.pop(
+                "numeric_only", False
+            ):
+                return DataFrameResampler(
+                    self.obj._get_numeric_data(), self.grouping
+                )._reduce(func, **kwargs)
+            return self._reduce(func, **kwargs)
         result = super().agg(
             func, *args, engine=engine, engine_kwargs=engine_kwargs, **kwargs
         )
-        if len(self.grouping.bin_labels) != len(result):
-            index = cudf.Index(
-                self.grouping.bin_labels, name=self.grouping.names[0]
-            )
-            return self._restore_freq(
-                result._align_to_index(
-                    index, how="right", sort=False, allow_non_unique=True
-                )
-            )
-        else:
+        return self._restore_freq(result)
+
+    def _string_sum(self, *, skipna: bool, min_count: int):
+        # String concatenation bypasses GroupBy.agg and its bin completion.
+        result = super()._string_sum(skipna=skipna, min_count=min_count)
+        if len(result) == len(self.grouping.bin_labels):
             return self._restore_freq(result.sort_index())
+        result = self._align_to_bins(result)
+        if skipna and min_count <= 0:
+            # Even an all-null observed group already reduced to "".
+            result = result.fillna("")
+        return self._restore_freq(result)
+
+    def _align_to_bins(self, result: DataFrameOrSeries) -> DataFrameOrSeries:
+        return result._align_to_index(
+            self.grouping.bin_labels,
+            how="right",
+            sort=False,
+            allow_non_unique=True,
+        )
+
+    def _complete_bins(self, result, kinds):
+        if kinds is None:
+            return result.sort_index()
+
+        labels = self.grouping.bin_labels
+        observed = result.index
+        result = self._align_to_bins(result)
+        # Use resolved aggregation kinds for callables and mixed results.
+        # Only fill inserted bins. An observed sum may legitimately be NaN.
+        keep = None
+        for (name, col), kind in zip(
+            result._column_labels_and_values, kinds.values(), strict=True
+        ):
+            if kind in {"SUM", "COUNT", "SIZE", "NUNIQUE"}:
+                value = pd.Timedelta(0) if col.dtype.kind == "m" else 0
+            elif kind == "PRODUCT":
+                value = 1
+            else:
+                continue
+            if keep is None:
+                keep = labels._column.isin(observed._column)
+            result._data[name] = col.where(keep, value, inplace=True)
+        return result
 
     def asfreq(self):
-        return self._restore_freq(
-            self.obj._align_to_index(
-                self.grouping.bin_labels,
-                how="right",
-                sort=False,
-                allow_non_unique=True,
-            )
-        )
+        return self._restore_freq(self._align_to_bins(self.obj))
 
     def size(self):
         # GroupBy.size bypasses _Resampler.agg and so doesn't pick up the
@@ -76,16 +120,7 @@ class _Resampler(GroupBy):
         # the freq.
         result = super().size()
         if len(self.grouping.bin_labels) != len(result):
-            index = cudf.Index(
-                self.grouping.bin_labels, name=self.grouping.names[0]
-            )
-            result = (
-                result._align_to_index(
-                    index, how="right", sort=False, allow_non_unique=True
-                )
-                .fillna(0)
-                .astype(result.dtype)
-            )
+            result = self._align_to_bins(result).fillna(0).astype(result.dtype)
         return self._restore_freq(result.sort_index())
 
     def _scan_fill(
@@ -106,14 +141,7 @@ class _Resampler(GroupBy):
 
         # filter the result to only include the values corresponding
         # to the bin labels:
-        return self._restore_freq(
-            filled._align_to_index(
-                self.grouping.bin_labels,
-                how="right",
-                sort=False,
-                allow_non_unique=True,
-            )
-        )
+        return self._restore_freq(self._align_to_bins(filled))
 
     def serialize(self):
         header, frames = super().serialize()
@@ -221,7 +249,8 @@ class _ResampleGrouping(_Grouping):
         # convert freq to a pd.DateOffset:
         offset = pd.tseries.frequencies.to_offset(freq)
 
-        if offset.freqstr == "M" or offset.freqstr.startswith("W-"):
+        weekly = isinstance(offset, pd.offsets.Week)
+        if offset.freqstr == "M" or weekly:
             label = "right" if label is None else label
             closed = "right" if closed is None else closed
         else:
@@ -286,12 +315,20 @@ class _ResampleGrouping(_Grouping):
         result_type = key_column.dtype
         cast_key_column = key_column.astype(result_type)
         cast_bin_labels = bin_labels.astype(result_type)
+        edges = cast_bin_labels
+        if weekly and closed == "right":
+            # A weekly bin includes the whole anchor day. Compare local
+            # dates without localizing a potentially nonexistent midnight.
+            if cast_key_column.tz is not None:
+                cast_key_column = cast_key_column.tz_localize(None)
+                edges = edges.tz_localize(None)
+            cast_key_column = cast_key_column.floor("D")
 
         # bin the key column:
         bin_numbers = cast_key_column.label_bins(
-            left_edge=cast_bin_labels[:-1]._column,
+            left_edge=edges[:-1]._column,
             left_inclusive=closed == "left",
-            right_edge=cast_bin_labels[1:]._column,
+            right_edge=edges[1:]._column,
             right_inclusive=closed == "right",
         )
 
@@ -390,6 +427,10 @@ def _get_timestamp_range_edges(
             # might contain a DST transition (23H, 24H, or 25H).
             # So "pretend" the dates are naive when adjusting the endpoints
             first = first.tz_localize(None)
+            # Zoned days use calendar boundaries. For a right-closed bin,
+            # include the preceding midnight even if data starts mid-day.
+            if index_tz is not None and closed == "right":
+                first = first.normalize()
             last = last.tz_localize(None)
             if isinstance(origin, pd.Timestamp):
                 origin = origin.tz_localize(None)

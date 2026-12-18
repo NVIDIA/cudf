@@ -1298,6 +1298,11 @@ class GroupBy(Serializable, Reducible, Scannable):
             )
             and len(self.grouping.bin_labels) > len(result_index)
         )
+        bin_kinds = (
+            {}
+            if has_empty_bins and isinstance(self, resample._Resampler)
+            else None
+        )
         data = {}
         for col_name, aggs, cols, orig_dtype in zip(
             column_names,
@@ -1313,6 +1318,8 @@ class GroupBy(Serializable, Reducible, Scannable):
                     key = (col_name, agg_name)
                 else:
                     key = col_name
+                if bin_kinds is not None:
+                    bin_kinds[key] = agg_kind
 
                 create_dtype = dtype_from_pylibcudf_column(plc_result)
                 cast_dtype = None
@@ -1557,6 +1564,8 @@ class GroupBy(Serializable, Reducible, Scannable):
             # the output, regardless of ``as_index``.
             return self._mimic_pandas_order(result)
 
+        if isinstance(self, resample._Resampler):
+            return self._complete_bins(result, bin_kinds)
         return result
 
     def _reduce_numeric_only(self, op: str):

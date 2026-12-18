@@ -29,12 +29,16 @@ def test_index_only_empty_struct_preserves_type(tmp_path, use_buffer):
     assert pq.read_schema(destination).types == [dtype.to_arrow()]
 
 
-def test_index_only_buffer_preserves_attrs():
-    frame = cudf.DataFrame(index=cudf.Index([4, 5], name="row"))
+@pytest.mark.parametrize("index", [True, None, False])
+def test_index_only_buffer_preserves_attrs(index):
+    labels = cudf.Index([4, 5], name="row") if index else cudf.RangeIndex(0)
+    frame = cudf.DataFrame(index=labels)
     frame.attrs = {"unit": "ms"}
-    destination = BytesIO()
-    frame.to_parquet(destination, engine="pyarrow", index=True)
-    assert pd.read_parquet(destination, engine="pyarrow").attrs == frame.attrs
+    data = frame.to_parquet(None, engine="pyarrow", index=index)
+    assert isinstance(data, bytes)
+    result = pd.read_parquet(BytesIO(data), engine="pyarrow")
+    assert result.attrs == frame.attrs
+    assert result.index.tolist() == labels.to_arrow().to_pylist()
 
 
 def test_index_only_empty_range_is_metadata_only():

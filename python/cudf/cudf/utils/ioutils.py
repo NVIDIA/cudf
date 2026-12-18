@@ -1941,9 +1941,11 @@ def get_reader_filepath_or_buffer(
             if _use_kvikio_remote_io_for_s3(fs):
                 filepaths_or_buffers = [f"s3://{fpath}" for fpath in paths]
             elif _use_kvikio_remote_io_for_azure(fs):
-                # `fsspec.core.get_fs_token_paths()` called above strips the
-                # scheme from each path. For Azure it also strips the storage
-                # account. Therefore `fpath` is "<container>/<blob>".
+                # An implementation detail of `fsspec` and `adlfs`:
+                # `fsspec.core.get_fs_token_paths()` called above passes each
+                # path to `AzureBlobFileSystem._strip_protocol()` in `adlfs,
+                # which removes the scheme and the storage account (if any).
+                # Therefore `fpath` is always "<container>/<blob>".
                 filepaths_or_buffers = [
                     f"https://{fs.account_name}.blob.core.windows.net/{fpath}"
                     for fpath in paths

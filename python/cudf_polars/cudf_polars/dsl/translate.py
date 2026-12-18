@@ -1524,17 +1524,27 @@ def _translate_function(
             segments: list[expr.Expr] = []
             text = format_string.encode("utf-8")
             previous_offset = 0
+            is_streaming = isinstance(
+                translator.config_options.executor, config.StreamingExecutor
+            )
+            has_streaming_unsupported_input = False
             for offset, child in zip(offsets, input_exprs, strict=True):
                 literal = text[previous_offset:offset].decode("utf-8")
                 if literal:
                     segments.append(expr.Literal(string_dtype, literal))
-                if any(
-                    plc.traits.is_floating_point(operand.dtype.plc_type)
-                    for operand in traversal([child])
-                ):
-                    raise NotImplementedError(
-                        "Formatting floating-point values is not supported"
-                    )
+                for operand in traversal([child]):
+                    if plc.traits.is_floating_point(operand.dtype.plc_type):
+                        raise NotImplementedError(
+                            "Formatting floating-point values is not supported"
+                        )
+                    if is_streaming and (
+                        isinstance(operand, expr.LiteralColumn)
+                        or (
+                            isinstance(operand, expr.UnaryFunction)
+                            and operand.name in {"drop_nulls", "unique"}
+                        )
+                    ):
+                        has_streaming_unsupported_input = True
                 formatted_child: expr.Expr
                 if child.dtype != string_dtype:
                     formatted_child = expr.Cast(string_dtype, strict=False, value=child)
@@ -1551,16 +1561,7 @@ def _translate_function(
                 ("", False, True),
                 *segments,
             )
-            if isinstance(
-                translator.config_options.executor, config.StreamingExecutor
-            ) and any(
-                isinstance(operand, expr.LiteralColumn)
-                or (
-                    isinstance(operand, expr.UnaryFunction)
-                    and operand.name in {"drop_nulls", "unique"}
-                )
-                for operand in traversal(segments)
-            ):
+            if has_streaming_unsupported_input:
                 raise NotImplementedError(
                     "Formatting Series literals or length-changing expressions "
                     "is not supported by the streaming executor"

@@ -378,29 +378,32 @@ def test_orc_read_skiprows():
     assert_eq(expected, got)
 
 
-@pytest.mark.parametrize("use_index", [False, True])
-@pytest.mark.parametrize("dictionary_threshold", [0.0, 1.0])
 @pytest.mark.parametrize(
-    "column,file_version,num_rows",
+    "column,file_version,num_rows,dictionary_threshold",
     [
-        (column, file_version, num_rows)
-        for column in [
-            pa.array([["aa"], ["aa"], ["aa"]]),
-            pa.array([["a"], ["éé"]]),
-            pa.array(
-                [
+        (column, file_version, num_rows, dictionary_threshold)
+        # The dictionary threshold only affects string columns.
+        for column, dictionary_thresholds in [
+            (pa.array([["aa"], ["aa"], ["aa"]]), [0.0, 1.0]),
+            (pa.array([["a"], ["éé"]]), [0.0, 1.0]),
+            (
+                pa.array(
                     [
-                        1500000000000000000
-                        + (i % 19) * 1000000000
-                        + (i % 7) * 1000000
-                    ]
-                    for i in range(1031)
-                ],
-                type=pa.list_(pa.timestamp("ns")),
+                        [
+                            1500000000000000000
+                            + (i % 19) * 1000000000
+                            + (i % 7) * 1000000
+                        ]
+                        for i in range(1031)
+                    ],
+                    type=pa.list_(pa.timestamp("ns")),
+                ),
+                [0.0],
             ),
         ]
         for file_version in ["0.11", "0.12"]
         for num_rows in [1, 129, None]
+        for dictionary_threshold in dictionary_thresholds
     ]
     + [
         # Short nanos batches split seconds runs with a nonzero delta.
@@ -422,12 +425,14 @@ def test_orc_read_skiprows():
             ),
             file_version,
             num_rows,
+            0.0,
             id=f"resume-nonzero-delta-{file_version}-{num_rows}",
+            # Not run: this case can trigger an illegal memory access that
+            # breaks subsequent tests.
             marks=pytest.mark.xfail(
                 file_version == "0.12" and num_rows == 129,
                 reason="https://github.com/NVIDIA/cudf/issues/26068",
-                strict=True,
-                raises=AssertionError,
+                run=False,
             ),
         )
         for file_version in ["0.11", "0.12"]

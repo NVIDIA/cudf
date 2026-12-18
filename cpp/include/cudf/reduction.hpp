@@ -318,8 +318,8 @@ using reduce_input = std::variant<column_view, scalar_column_view, user_data>;
  * is the identity state.
  *
  * State and output types must be fixed-width or strings. String state and outputs are views of
- * device memory that the caller or the callbacks own, and that memory must stay alive until
- * `cudf::reduce` returns.
+ * device memory that the caller or the callbacks own, and that memory must stay alive until the
+ * work on `stream` completes.
  *
  * With `null_aware::YES`, inputs, state and outputs are passed as `cuda::std::optional<T>`, and an
  * empty optional is a null. Row indices, user data and `selected` are never optional. With

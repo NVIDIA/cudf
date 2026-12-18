@@ -120,11 +120,26 @@ def test_loc_empty_columns_new_row(index, two_axes):
     not PANDAS_GE_31,
     reason="pandas 3.1 retains string EA metadata on expansion",
 )
-@pytest.mark.parametrize("storage", ["python", "pyarrow"])
-@pytest.mark.parametrize("na_value", [pd.NA, np.nan])
-def test_loc_expansion_preserves_string_dtype(storage, na_value):
-    source = pd.Series(
-        ["a", None, "b"],
-        dtype=pd.StringDtype(storage=storage, na_value=na_value),
-    )
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pd.StringDtype(storage=storage, na_value=na_value)
+        for storage in ("python", "pyarrow")
+        for na_value in (pd.NA, np.nan)
+    ]
+    + [pd.ArrowDtype(pa.string())],
+)
+def test_loc_expansion_preserves_string_dtype(dtype):
+    source = pd.Series(["a", None, "b"], dtype=dtype)
+    _assert_loc_expansion(source.to_frame(), 3, ["c"])
     _assert_loc_expansion(source, 3, "c")
+
+
+def test_loc_append_list_preserves_columns_and_validates_length():
+    expected = pd.DataFrame({"a": [1], "b": ["one"]})
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.loc[1] = [2, "two"]
+        with pytest.raises(ValueError, match="mismatched columns"):
+            frame.loc[2] = [3]
+    assert_eq(expected, actual)

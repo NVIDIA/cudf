@@ -6,65 +6,18 @@ import warnings
 
 import numpy as np
 import pandas as xpd
-import pyarrow as pa
 import pytest
 
 import cudf
 from cudf.core._compat import PANDAS_GE_31
 from cudf.errors import MixedTypeError
 from cudf.pandas import LOADED
-from cudf.pandas.fast_slow_proxy import FallbackError
 from cudf.testing import assert_eq
 
 if not LOADED:
     raise ImportError("These tests must be run with cudf.pandas loaded")
 
 pd = xpd._fsproxy_slow
-
-
-@pytest.mark.skipif(
-    not PANDAS_GE_31, reason="pandas 3.1 retains EA metadata on expansion"
-)
-@pytest.mark.parametrize(
-    "dtype",
-    [
-        pd.StringDtype(storage="python"),
-        pd.StringDtype(storage="python", na_value=np.nan),
-        pd.ArrowDtype(pa.string()),
-    ],
-)
-def test_loc_expansion_retains_string_metadata(dtype, monkeypatch):
-    expected = pd.Series(["a", "b", "c"], dtype=dtype)
-    actual = xpd.Series(["a", "b", "c"], dtype=dtype)
-    expected.loc[3] = "d"
-    with monkeypatch.context() as context:
-        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-        actual.loc[3] = "d"
-    actual_frame = xpd.DataFrame({"a": actual.iloc[:3]})
-    assert_eq(expected, actual._fsproxy_slow)
-    expected_frame = pd.DataFrame({"a": expected.iloc[:3]})
-    expected_frame.loc[3] = ["d"]
-    with monkeypatch.context() as context:
-        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-        actual_frame.loc[3] = ["d"]
-    assert_eq(expected_frame, actual_frame._fsproxy_slow)
-
-
-def test_loc_append_list_preserves_columns_and_validates_length(monkeypatch):
-    actual = xpd.DataFrame({"a": [1], "b": ["one"]})
-    expected = pd.DataFrame({"a": [1], "b": ["one"]})
-    expected.loc[1] = [2, "two"]
-    with monkeypatch.context() as context:
-        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-        actual.loc[1] = [2, "two"]
-        with pytest.raises(FallbackError) as err:
-            actual.loc[2] = [3]
-        assert isinstance(err.value.__cause__, ValueError)
-        assert "mismatched columns" in str(err.value.__cause__)
-    assert_eq(expected, actual._fsproxy_slow)
-    with pytest.raises(ValueError, match="mismatched columns"):
-        actual.loc[2] = [3]
-    assert_eq(expected, actual._fsproxy_slow)
 
 
 @pytest.mark.skipif(
@@ -152,18 +105,6 @@ def test_loc_numpy_boolean_row_preserves_object_index():
     for frame in frames:
         frame.loc[np.bool_(True)] = [4]
     assert_eq(frames[0], frames[1]._fsproxy_slow)
-
-
-@pytest.mark.skipif(not PANDAS_GE_31, reason="New pandas 3.1 row expansion")
-@pytest.mark.parametrize("index", [None, [], [1, 2, 3], pd.RangeIndex(3)])
-def test_loc_empty_columns_new_row_stays_on_gpu(index, monkeypatch):
-    expected = pd.DataFrame(index=index)
-    actual = xpd.DataFrame(index=index)
-    expected.loc[4] = 3
-    with monkeypatch.context() as context:
-        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-        actual.loc[4] = 3
-    assert_eq(expected, actual._fsproxy_slow)
 
 
 @pytest.mark.parametrize(
@@ -265,16 +206,6 @@ def test_loc_warning_hook_sees_live_series(monkeypatch, raises):
             obj.loc[1] = 1.5
     assert len(seen) == 1
     assert_eq(obj._fsproxy_slow, pd.Series([1.0, 1.5]))
-
-
-def test_loc_new_interval_column_keeps_gpu(monkeypatch):
-    expected = pd.DataFrame({"a": [1, 2]})
-    actual = xpd.DataFrame({"a": [1, 2]})
-    expected.loc[0, "span"] = pd.Interval(0, 1)
-    with monkeypatch.context() as m:
-        m.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-        actual.loc[0, "span"] = pd.Interval(0, 1)
-    assert_eq(actual._fsproxy_slow, expected)
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")

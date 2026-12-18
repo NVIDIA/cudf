@@ -9,13 +9,13 @@ package ai.rapids.cudf;
 
 /**
  * How an operation handles rows that fail, such as a division by zero or an overflow.
- * PROPAGATE : the operation throws a {@link CudfException} if any row fails.
- * NULLIFY : rows that fail are null in the output.
  *
  * NOTE: This must be kept in sync with `cudf::error_policy` in cudf/types.hpp!
  */
 public enum ErrorPolicy {
+  /** The operation throws a {@link CudfException} if any row fails. */
   PROPAGATE(0),
+  /** Rows that fail are null in the output. */
   NULLIFY(1);
 
   final int nativeId;

@@ -4,6 +4,7 @@
 import warnings
 from contextlib import nullcontext
 
+import cupy as cp
 import numpy as np
 import pandas as pd
 import pytest
@@ -752,3 +753,166 @@ def test_selected_resampler_numeric_only_min_count(op, min_count):
         else nullcontext(),
     ):
         assert_eq(reduce(cudf.from_pandas(frame)), reduce(frame))
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize(
+    "box", [np.array, cp.array, pd.Index, pd.Series, cudf.Index, cudf.Series]
+)
+def test_resampler_array_mask_keeps_original_bins(box):
+    dates = pd.date_range("2026-01-01", periods=3, freq="h").to_numpy()
+    frame = pd.DataFrame({True: [1, 2, 3], False: [4, 5, 6]}, index=dates)
+    mask = [True, True, False]
+    expected = frame.resample("D")[np.array(mask)].mean()
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame).resample("D")[box(mask)].mean()
+    assert_eq(actual, expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize("op", ["sum", "prod", "mean", "min", "max"])
+@pytest.mark.parametrize("retained", [True, False])
+def test_resampler_short_mask_missing_values(op, retained):
+    frame = pd.DataFrame(
+        {
+            True: [1.0, 2.0, 3.0],
+            False: [4.0, 5.0, 6.0],
+            "x": [2.0, np.nan, 8.0],
+        },
+        index=pd.date_range("2026-01-01", periods=3, freq="h").to_numpy(),
+    )
+    mask = [True, retained, not retained]
+    with cudf.option_context("mode.pandas_compatible", True):
+        expected = frame.resample("D")[mask]
+        actual = cudf.from_pandas(frame).resample("D")[mask]
+        if retained:
+            err = AssertionError if op in ("min", "max") else ValueError
+            for obj in (expected, actual):
+                with pytest.raises(
+                    err, match=r"len\(index\) != len\(labels\)"
+                ):
+                    getattr(obj, op)()
+        else:
+            assert_eq(getattr(actual, op)(), getattr(expected, op)())
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize(
+    "dtype, op, error",
+    [
+        ("int64", "var", ValueError),
+        ("float64", "std", ValueError),
+        ("float64", "first", AssertionError),
+        ("float64", "last", AssertionError),
+        ("int32", "last", AssertionError),
+        ("Int64", "first", AssertionError),
+        ("category", "last", AssertionError),
+        ("datetime64[us]", "first", AssertionError),
+        ("timedelta64[us]", "last", AssertionError),
+        ("Int64", "sum", ValueError),
+        ("int64[pyarrow]", "prod", ValueError),
+        ("datetime64[us]", "var", TypeError),
+        ("datetime64[us]", "mean", ValueError),
+        ("datetime64[us]", "min", AssertionError),
+        ("timedelta64[us]", "prod", TypeError),
+        ("timedelta64[us]", "sum", ValueError),
+        ("timedelta64[us]", "std", ValueError),
+    ],
+)
+def test_masked_resample_length_check(dtype, op, error):
+    frame = pd.DataFrame(
+        {True: [1, 2, 3], False: [4, 5, 6]},
+        dtype=dtype,
+        index=pd.date_range("2026-01-01", periods=3, freq="h").to_numpy(),
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        for obj in (frame, cudf.from_pandas(frame)):
+            selected = obj.resample("D")[[True, True, False]]
+            message = (
+                "does not support"
+                if error is TypeError
+                else r"len\(index\) != len\(labels\)"
+            )
+            with pytest.raises(error, match=message):
+                getattr(selected, op)()
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize("op, rule", [("first", "2h"), ("last", "D")])
+@pytest.mark.parametrize("dtype", ["int64[pyarrow]", "string[python]"])
+def test_masked_resample_first_last_missing_endpoint(dtype, op, rule):
+    frame = pd.DataFrame(
+        {True: [1, 2, 3], False: [4, 5, 6]},
+        dtype=dtype,
+        index=pd.date_range("2026-01-01", periods=3, freq="h").to_numpy(),
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        for obj in (frame, cudf.from_pandas(frame)):
+            selected = obj.resample(rule)[[True, True, False]]
+            with pytest.raises(IndexError):
+                getattr(selected, op)(skipna=False)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize(
+    "mask", [[False, False], [True, False, False, False, False]]
+)
+def test_masked_resample_missing_bins(mask):
+    frame = pd.DataFrame(
+        {False: range(len(mask)), True: range(len(mask))},
+        index=pd.date_range(
+            "2026-01-01", periods=len(mask), freq="h"
+        ).to_numpy(),
+    )
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pd.option_context("future.infer_freq_returns_offset", True),
+    ):
+        expected = frame.resample("2h")[mask]
+        actual = cudf.from_pandas(frame).resample("2h")[mask]
+        restored = type(actual).deserialize(*actual.serialize())
+        for obj in (actual, restored):
+            assert_eq(obj.size(), expected.size())
+        for obj in (expected, actual):
+            with pytest.raises(IndexError):
+                obj.sum()
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize("op", ["sum", "prod"])
+@pytest.mark.parametrize("min_count", [1, 3, 4])
+@pytest.mark.parametrize("skipna", [True, False])
+def test_masked_resample_min_count(op, min_count, skipna):
+    frame = pd.DataFrame(
+        {True: [1, 2, 3], False: [4, 5, 6]},
+        index=pd.date_range("2026-01-01", periods=3, freq="h").to_numpy(),
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        expected = frame.resample("D")[[True, True, False]]
+        actual = cudf.from_pandas(frame).resample("D")[[True, True, False]]
+        assert_eq(
+            getattr(actual, op)(min_count=min_count, skipna=skipna),
+            getattr(expected, op)(min_count=min_count, skipna=skipna),
+        )
+        for obj in (expected, actual):
+            with pytest.raises(ValueError):
+                obj.count()
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize("dtype", ["Int64", "int64[pyarrow]"])
+def test_masked_resample_single_row_count(dtype):
+    frame = pd.DataFrame(
+        {False: [1, None, 3], True: [4, 5, 6]},
+        index=pd.date_range("2026-01-01", periods=3, freq="h").to_numpy(),
+        dtype=dtype,
+    )
+    mask = [False, True, False]
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pd.option_context("future.infer_freq_returns_offset", True),
+    ):
+        assert_eq(
+            cudf.from_pandas(frame).resample("2h")[mask].count(),
+            frame.resample("2h")[mask].count(),
+        )

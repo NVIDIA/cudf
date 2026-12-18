@@ -181,6 +181,43 @@ def test_resampler_literal_tuple_matches_pandas(components, monkeypatch):
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize("box", [list, tuple, np.array, "Series", "Index"])
+@pytest.mark.parametrize(
+    "mask,op",
+    [
+        ([False, True], "sum"),
+        ([False, True], "count"),
+        ([False, False], "size"),
+        ([False, True, True, True], "sum"),
+        ([False, True, True, True], "size"),
+        ([False, True, True, True], "mean"),
+    ],
+)
+def test_resampler_boolean_row_subset_keeps_bins(box, mask, op, monkeypatch):
+    dates = pd.date_range("2024-01-01", periods=len(mask)).to_numpy()
+    if len(mask) > 2:
+        dates = dates[::-1].copy()
+    data = {True: range(len(mask)), False: range(5, 5 + len(mask))}
+
+    def select(module):
+        source = module.DataFrame(data, index=dates)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", pd.errors.Pandas4Warning)
+            key = (
+                getattr(module, box)(mask)
+                if isinstance(box, str)
+                else box(mask)
+            )
+            return getattr(source.resample("2D")[key], op)()
+
+    expected = select(pd)
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        result = select(xpd)
+    assert_eq(expected, result._fsproxy_slow)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
 @pytest.mark.parametrize(
     "key,error_type",
     [
@@ -223,3 +260,38 @@ def test_resampler_prefix_validated_before_dispatch(
         errors.append(str(error.value))
     assert errors[0] == errors[1]
     assert not logged
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize("op", ["cumsum", "cumprod", "cummin", "cummax"])
+def test_masked_resampler_null_scan(monkeypatch, op):
+    dates = pd.date_range("2026-01-01", periods=3, freq="h").to_numpy()
+    data = {True: [1.0, np.nan, 3.0], False: [4.0, 5.0, 6.0]}
+
+    def scan(module):
+        frame = module.DataFrame(data, index=dates)
+        return frame.resample("D")[[True, True, False]].agg(op)
+
+    expected = scan(pd)
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        result = scan(xpd)
+    assert_eq(expected, result._fsproxy_slow)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize("op", ["first", "last"])
+@pytest.mark.parametrize(
+    "dtype", ["int64[pyarrow]", "string[python]", "string[pyarrow]"]
+)
+def test_masked_resampler_first_last_extensions(monkeypatch, op, dtype):
+    index = pd.date_range("2026-01-01", periods=3, freq="h").to_numpy()
+
+    data = {True: [1, 2, 3], False: [4, 5, 6]}
+    frame = pd.DataFrame(data, dtype=dtype, index=index)
+    expected = getattr(frame.iloc[:2].resample("D"), op)()
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        source = xpd.DataFrame(data, dtype=dtype, index=index)
+        result = getattr(source.resample("D")[[True, True, False]], op)()
+    assert_eq(expected, result._fsproxy_slow)

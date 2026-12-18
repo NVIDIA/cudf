@@ -48,6 +48,9 @@ class Literal(Expr):
         self.children = ()
         self.is_pointwise = True
 
+    def has_only_literal_leaves(self) -> bool:  # noqa: D102
+        return True
+
     def do_evaluate(
         self, df: DataFrame, *, context: ExecutionContext = ExecutionContext.FRAME
     ) -> Column:

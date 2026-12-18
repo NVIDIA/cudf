@@ -677,11 +677,7 @@ def decompose_single_agg(
                 aggs,
                 named_expr.reconstruct(agg.reconstruct([p.value for p in posts])),
             )
-        elif all(
-            isinstance(node, expr.Literal)
-            for node in traversal([agg])
-            if not node.children
-        ) and (is_top or agg.all_pointwise()):
+        elif agg.has_only_literal_leaves() and (is_top or agg.all_pointwise()):
             # Keep scalar expressions available for post-evaluation, including
             # when they are operands of another grouped expression.
             return [], named_expr

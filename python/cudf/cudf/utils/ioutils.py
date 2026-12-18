@@ -395,8 +395,16 @@ file_columns : set, optional, default None
 
 Notes
 -----
-Outside a transaction, remote file replacements use a staging object
-in the destination directory. Apply the
+When writing index-only frames with ``engine="pyarrow"``, use a single
+writer to initialize a dataset. An empty first batch at a new path or
+empty directory creates a readable fragment with a generated filename
+or the supplied ``basename_template``. Partitioning and other dataset
+options use Arrow's dataset writer, which emits no fragment for empty
+input. Appending requires a compatible physical index. An empty batch
+written with ``index=False`` does not establish one.
+
+Outside a transaction, remote file replacements and initial empty
+fragments use a staging object in the destination directory. Apply the
 same access restrictions to keys beginning with ``.cudf-parquet-`` as
 to the destination. The staging object contains the full index, schema
 and frame attributes. The backend determines whether the final copy

@@ -2075,7 +2075,11 @@ def _parquet_arrow_filesystem(filesystem):
 
 def _write_staged_parquet_file(table, path, filesystem, *args, **kwargs):
     import pyarrow.parquet as pq
+    from pyarrow import fs
 
+    local = isinstance(
+        filesystem, fs.LocalFileSystem
+    ) or ioutils._is_local_filesystem(filesystem)
     filesystem = _parquet_arrow_filesystem(filesystem)
     # Dataset discovery ignores hidden files, including a partial fragment
     # left behind if the process exits before it can run cleanup.
@@ -2084,9 +2088,22 @@ def _write_staged_parquet_file(table, path, filesystem, *args, **kwargs):
     )
     try:
         pq.write_table(table, staged, *args, filesystem=filesystem, **kwargs)
-        # A remote move may copy and then fail to delete the source.
-        # Publication succeeds as soon as the copy completes.
-        filesystem.copy_file(staged, path)
+        if local:
+            # Catch an initializer that finished during staging. The
+            # caller still needs to serialize the check and rename.
+            if any(
+                not name.startswith(_PARQUET_STAGE_PREFIX)
+                for name in os.listdir(os.path.dirname(path) or ".")
+            ):
+                raise _UnsafeWriteError(
+                    "Parquet dataset was initialized during staging"
+                )
+            filesystem.move(staged, path)
+            staged = None
+        else:
+            # A remote move may copy and then fail to delete the source.
+            # Publication succeeds as soon as the copy completes.
+            filesystem.copy_file(staged, path)
     finally:
         if staged is not None:
             with suppress(OSError):
@@ -2333,8 +2350,11 @@ def to_parquet(
                 else:
                     directory = filesystem.isdir(path)
                     file = not directory and filesystem.isfile(path)
+            # Arrow's dataset writer emits no fragment for an empty table.
             single_file = False
-            if index_only and (file or not isinstance(path, str)):
+            if index_only and (
+                file or not len(df) or not isinstance(path, str)
+            ):
                 dataset_options = inspect.signature(
                     ds.write_dataset
                 ).parameters.keys() - {
@@ -2344,15 +2364,34 @@ def to_parquet(
                     "file_options",
                     "schema",
                 }
+                if isinstance(path, str) and not file and not len(df):
+                    dataset_options.discard("basename_template")
                 single_file = (
                     partition_cols is None
                     and kwargs.keys().isdisjoint(dataset_options)
                 )
-                if not single_file:
+                if single_file and directory:
+                    # A previous attempt may have created the directory
+                    # without writing its first empty fragment.
+                    entries = (
+                        filesystem.get_file_info(fs.FileSelector(path))
+                        if isinstance(filesystem, fs.FileSystem)
+                        else filesystem.ls(path, detail=False)
+                    )
+                    single_file = all(
+                        posixpath.basename(
+                            entry.path
+                            if isinstance(entry, fs.FileInfo)
+                            else entry
+                        ).startswith(_PARQUET_STAGE_PREFIX)
+                        for entry in entries
+                    )
+                if not single_file and not isinstance(path, str):
                     raise _UnsafeWriteError(
                         "PyArrow dataset options require a directory path"
                     )
-            if index is None and (len(df) or not single_file):
+            new_dataset = single_file and not file and isinstance(path, str)
+            if index is None and (len(df) or not single_file or new_dataset):
                 index = True
             backend, target = _parquet_file_backend(filesystem, path)
             in_transaction = index_only and getattr(backend, "_intrans", False)
@@ -2362,7 +2401,7 @@ def to_parquet(
                     raise _UnsafeWriteError(
                         "metadata_collector cannot track fsspec transaction commits"
                     )
-                if not single_file:
+                if not single_file or new_dataset:
                     raise _UnsafeWriteError(
                         "Index-only Parquet dataset writes require a filesystem outside an fsspec transaction"
                     )
@@ -2396,6 +2435,28 @@ def to_parquet(
                                 "metadata_collector.append must be callable"
                             )
                         kwargs["metadata_collector"] = []
+                    if new_dataset:
+                        # Arrow's dataset writer skips empty tables. Seed a
+                        # fragment so the next batch still appends.
+                        template = kwargs.pop("basename_template", None)
+                        if template is None:
+                            basename = _generate_filename()
+                        elif (
+                            not isinstance(template, str)
+                            or template.count("{i}") != 1
+                            or "/" in template
+                            or template.startswith((".", "_"))
+                        ):
+                            raise pa.ArrowInvalid(
+                                "Invalid basename_template for an empty dataset"
+                            )
+                        else:
+                            basename = template.replace("{i}", "0")
+                        if isinstance(filesystem, fs.FileSystem):
+                            filesystem.create_dir(path)
+                        else:
+                            filesystem.makedirs(path, exist_ok=True)
+                        path = posixpath.join(path, basename)
                     current = None
                     if file and (
                         isinstance(filesystem, fs.LocalFileSystem)
@@ -2410,7 +2471,9 @@ def to_parquet(
                                 "Cannot replace a Parquet file with multiple hard links. "
                                 "Pass an open file to write in place."
                             )
-                    if not in_transaction and file and current is None:
+                    if not in_transaction and (
+                        new_dataset or (file and current is None)
+                    ):
                         _write_staged_parquet_file(
                             pa_table, path, filesystem, *args, **kwargs
                         )
@@ -2427,7 +2490,7 @@ def to_parquet(
                                     pa_table, output, *args, **kwargs
                                 )
                             _publish_local_parquet(staged, path, current)
-                    elif file:
+                    elif file or new_dataset:
                         # A caller-supplied filesystem owns its transaction,
                         # even when it ultimately writes to a local path.
                         sink = pa.BufferOutputStream()
@@ -2440,6 +2503,8 @@ def to_parquet(
                     if collector is not None:
                         for metadata in kwargs["metadata_collector"]:
                             try:
+                                if new_dataset:
+                                    metadata.set_file_path(basename)
                                 append_metadata(metadata)
                             except Exception as err:
                                 err.add_note(

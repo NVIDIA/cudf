@@ -58,24 +58,26 @@ __forceinline__ __device__ uint4 load_uint4(char const* ptr)
 }
 
 /**
- * @brief Cooperatively copy one string with a full warp, using aligned 16-byte stores.
+ * @brief Cooperatively copy one string with a group of lanes, using aligned 16-byte stores.
  *
- * The byte copies at either end keep unaligned loads within the input string. All warp lanes
- * participate, including when the string is too short for vectorized copies.
+ * The byte copies at either end keep unaligned loads within the input string. All lanes of the
+ * group participate, including when the string is too short for vectorized copies.
  *
+ * @tparam group_size Number of lanes copying the string, a full warp by default
  * @param in_start First character of the input string
  * @param out_chars Output character buffer
  * @param out_start First output byte for this string
  * @param out_end One past the last output byte for this string
  * @param alignment_offset Output buffer address modulo `sizeof(uint4)`
- * @param warp_lane Lane within the warp
+ * @param lane Lane within the group
  */
+template <int group_size = cudf::detail::warp_size>
 __forceinline__ __device__ void copy_string_warp(char const* in_start,
                                                  char* out_chars,
                                                  int64_t out_start,
                                                  int64_t out_end,
                                                  std::size_t alignment_offset,
-                                                 std::size_t warp_lane)
+                                                 std::size_t lane)
 {
   constexpr size_t out_datatype_size = sizeof(uint4);
   constexpr size_t in_datatype_size  = sizeof(uint);
@@ -89,22 +91,23 @@ __forceinline__ __device__ void copy_string_warp(char const* in_start,
     (out_end - in_datatype_size + alignment_offset) / out_datatype_size * out_datatype_size -
     alignment_offset;
 
-  for (int64_t ichar = out_start_aligned + warp_lane * out_datatype_size; ichar < out_end_aligned;
-       ichar += cudf::detail::warp_size * out_datatype_size) {
+  for (int64_t ichar = out_start_aligned + lane * out_datatype_size; ichar < out_end_aligned;
+       ichar += group_size * out_datatype_size) {
     // The bounds already align out_chars + ichar; avoid converting back to a uint4 index.
     *cuda::std::bit_cast<uint4*>(out_chars + ichar) = load_uint4(in_start + (ichar - out_start));
   }
 
   if (out_end_aligned <= out_start_aligned) {
-    for (auto ichar = out_start + warp_lane; ichar < out_end; ichar += cudf::detail::warp_size) {
+    for (auto ichar = out_start + lane; ichar < out_end; ichar += group_size) {
       out_chars[ichar] = in_start[ichar - out_start];
     }
   } else {
-    if (out_start + warp_lane < out_start_aligned) {
-      out_chars[out_start + warp_lane] = in_start[warp_lane];
+    for (auto ichar = out_start + lane; ichar < out_start_aligned; ichar += group_size) {
+      out_chars[ichar] = in_start[ichar - out_start];
     }
-    auto const ichar = out_end_aligned + warp_lane;
-    if (ichar < out_end) { out_chars[ichar] = in_start[ichar - out_start]; }
+    for (auto ichar = out_end_aligned + lane; ichar < out_end; ichar += group_size) {
+      out_chars[ichar] = in_start[ichar - out_start];
+    }
   }
 }
 

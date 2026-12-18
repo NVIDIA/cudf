@@ -17,6 +17,7 @@
 #include <cudf/io/orc_types.hpp>
 #include <cudf/lists/lists_column_view.hpp>
 #include <cudf/logger.hpp>
+#include <cudf/strings/detail/gather.cuh>
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -586,14 +587,19 @@ static __device__ uint32_t store_string_data(
   // Each group of threads copies its long strings together
   auto const copy_group =
     cooperative_groups::tiled_partition<copy_group_size>(cooperative_groups::this_thread_block());
-  auto long_strings = copy_group.ballot(len >= cooperative_min_bytes);
+  auto const out_chars        = reinterpret_cast<char*>(dst);
+  auto const alignment_offset = reinterpret_cast<std::uintptr_t>(out_chars) % sizeof(uint4);
+  auto long_strings           = copy_group.ballot(len >= cooperative_min_bytes);
   while (long_strings != 0) {
-    auto const source = __ffs(long_strings) - 1;
-    memcpy_block<copy_group_size, false, uint64_t>(
-      dst + copy_group.shfl(pos, source),
+    auto const source    = __ffs(long_strings) - 1;
+    auto const out_start = static_cast<int64_t>(copy_group.shfl(pos, source));
+    cudf::strings::detail::copy_string_warp<copy_group_size>(
       strenc->str_data[t - copy_group.thread_rank() + source],
-      copy_group.shfl(len, source),
-      copy_group);
+      out_chars,
+      out_start,
+      out_start + copy_group.shfl(len, source),
+      alignment_offset,
+      copy_group.thread_rank());
     long_strings &= long_strings - 1;
   }
   return char_count;

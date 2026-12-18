@@ -164,8 +164,8 @@ endif()
 # * test options ----------------------------------------------------------------------------------
 
 # GPU reservation: these tests use more than 1 GB of GPU memory, so they reserve the whole GPU
-set(_cudf_full_gpu_tests COPYING_TEST JOIN_TEST LARGE_STRINGS_CSV_TEST LARGE_STRINGS_TEST
-                         PARQUET_LARGE_INPUT_TEST RESHAPE_TEST
+set(_cudf_full_gpu_tests COMPRESSION_TEST COPYING_TEST JOIN_TEST LARGE_STRINGS_CSV_TEST
+                         LARGE_STRINGS_TEST PARQUET_LARGE_INPUT_TEST RESHAPE_TEST
 )
 foreach(_cudf_gpu_test IN LISTS _cudf_full_gpu_tests)
   rapids_test_gpu_requirements(

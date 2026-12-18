@@ -14,6 +14,8 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <rmm/cuda_device.hpp>
+
 #include <cuda/buffer>
 
 #include <io/utilities/hostdevice_vector.hpp>
@@ -25,6 +27,7 @@
 #include <nvcomp/zstd.h>
 
 #include <algorithm>
+#include <limits>
 #include <mutex>
 #include <numeric>
 #include <ranges>
@@ -401,9 +404,16 @@ bool is_aligned(void const* ptr, std::uintptr_t alignment) noexcept
 }
 
 // GZIP and DEFLATE scratch is proportional to the number of chunks times the largest chunk, so a
-// single launch over a whole file can need many times the input size. Launches larger than this
-// gain little throughput.
-constexpr size_t max_compress_scratch_bytes = size_t{4} << 30;
+// single launch over a whole file can need many times the input size. Splitting slows down
+// compression, and an eighth of the device memory keeps the slowdown small on GPUs of all sizes.
+// Scratch of other codecs is proportional to the input size, so they are not split.
+[[nodiscard]] size_t max_compress_scratch_bytes(compression_type compression)
+{
+  if (compression != compression_type::GZIP and compression != compression_type::DEFLATE) {
+    return std::numeric_limits<size_t>::max();
+  }
+  return rmm::available_device_memory().second / 8;
+}
 
 struct compress_sub_batch {
   size_t begin;
@@ -418,7 +428,8 @@ std::vector<compress_sub_batch> plan_compress_sub_batches(compression_type compr
                                                           host_span<size_t const> input_sizes,
                                                           cuda::stream_ref stream)
 {
-  auto const num_chunks = input_sizes.size();
+  auto const max_scratch_bytes = max_compress_scratch_bytes(compression);
+  auto const num_chunks        = input_sizes.size();
   std::vector<compress_sub_batch> sub_batches;
   std::vector<size_t> max_sizes(num_chunks);
   std::vector<size_t> total_sizes(num_chunks);
@@ -437,12 +448,12 @@ std::vector<compress_sub_batch> plan_compress_sub_batches(compression_type compr
     // Querying the scratch size is slow for some codecs, so binary search for the largest fit
     auto end           = num_chunks;
     auto end_temp_size = temp_size(end);
-    if (end_temp_size > max_compress_scratch_bytes) {
+    if (end_temp_size > max_scratch_bytes) {
       auto lo = begin + 1;
       auto hi = end - 1;
       while (lo < hi) {
         auto const mid = lo + (hi - lo + 1) / 2;
-        if (temp_size(mid) <= max_compress_scratch_bytes) {
+        if (temp_size(mid) <= max_scratch_bytes) {
           lo = mid;
         } else {
           hi = mid - 1;

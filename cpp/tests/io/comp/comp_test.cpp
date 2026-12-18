@@ -10,6 +10,7 @@
 #include "io/utilities/hostdevice_vector.hpp"
 
 #include <cudf_test/base_fixture.hpp>
+#include <cudf_test/large_memory.hpp>
 #include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/testing_main.hpp>
 
@@ -20,6 +21,8 @@
 #include <cudf/io/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
+
+#include <rmm/cuda_device.hpp>
 
 #include <cuda/buffer>
 #include <cuda/iterator>
@@ -739,6 +742,8 @@ struct DeviceCompressScratchTest : public cudf::test::BaseFixture {
 
 TEST_F(DeviceCompressScratchTest, LargeBatch)
 {
+  // Uses an eighth of the device memory, whatever its size
+  CUDF_TEST_REQUIRE_DEVICE_MEMORY_OR_SKIP(0);
   auto constexpr compression = cudf::io::compression_type::GZIP;
   if (not cudf::io::detail::is_device_compression_supported(compression)) {
     GTEST_SKIP() << "Device GZIP compression is disabled";
@@ -750,7 +755,10 @@ TEST_F(DeviceCompressScratchTest, LargeBatch)
   // chunk among many small ones needs a split, while the inputs and outputs stay small
   constexpr size_t large_chunk_size = 1 << 20;
   constexpr size_t small_chunk_size = 1 << 10;
-  constexpr size_t num_chunks       = 1024;
+  // Scratch is limited to an eighth of the device memory, so the full batch needs twice that
+  auto const num_chunks = rmm::available_device_memory().second / 4 /
+                          cudf::io::detail::get_compression_scratch_size(
+                            compression, 1, large_chunk_size, large_chunk_size, stream);
   auto const input   = cudf::host_span<uint8_t const>{roundtrip_input().data(), large_chunk_size};
   auto const d_input = cudf::detail::make_device_buffer_async(input, stream, mr);
   auto const chunk_size = [&](size_t i) { return i == 0 ? large_chunk_size : small_chunk_size; };

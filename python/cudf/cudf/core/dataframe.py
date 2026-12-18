@@ -93,6 +93,8 @@ from cudf.core.index import (
 )
 from cudf.core.indexed_frame import (
     IndexedFrame,
+    _append_new_row,
+    _can_promote_expanding_integer,
     _check_duplicate_level_names,
     _FrameIndexer,
     _indices_from_labels,
@@ -369,6 +371,8 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
         try:
             columns_df = self._frame._get_columns_by_label(key[1])
         except KeyError:
+            if is_scalar(key[0]) and is_scalar(key[1]) and is_scalar(value):
+                return self._insert_scalar_column(*key, value)
             if not self._frame.empty and isinstance(key[0], slice):
                 indexer = indexing_utils.find_label_range_or_mask(
                     key[0], self._frame.index
@@ -466,6 +470,115 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                         itertools.repeat(value, columns_df._num_columns),
                         columns_df=columns_df,
                     )
+
+            elif (
+                row_only
+                and is_scalar(key[0])
+                and isinstance(value, (list, tuple))
+                and all(is_scalar(item) for item in value)
+            ):
+                if not columns_df._num_columns:
+                    try:
+                        self._row_positions(key[0])
+                    except KeyError:
+                        if not PANDAS_GE_31:
+                            raise ValueError(
+                                "cannot set a frame with no defined columns"
+                            ) from None
+                        self._frame.index = self._index_with_new_label(key[0])
+                    else:
+                        if value:
+                            raise ValueError(
+                                "Must have equal len keys and value when setting with an iterable"
+                            )
+                    return
+                if len(value) != columns_df._num_columns:
+                    raise ValueError(
+                        "cannot set a row with mismatched columns"
+                    )
+                try:
+                    positions = self._row_positions(key[0])
+                except KeyError:
+                    pass
+                else:
+                    for col, item in zip(
+                        columns_df._column_names, value, strict=True
+                    ):
+                        self._frame[col].iloc[positions] = item
+                    return
+                if self._try_staged_loc_append(key[0], value):
+                    return
+                if len(self._frame):
+                    self.append_new_row(key, value, columns_df=columns_df)
+                else:
+                    # pandas infers the row's common dtype before splitting it
+                    # into columns. Mixed object rows infer each scalar separately.
+                    row = pd.Series(value)
+                    dtype = (
+                        None
+                        if row.dtype == np.dtype("object")
+                        else cudf.dtype(row.dtype)
+                    )
+                    columns = [as_column([item], dtype=dtype) for item in row]
+                    if self._cast_warnings is not None:
+                        for i, (old, new) in enumerate(
+                            zip(self._frame._columns, columns, strict=True)
+                        ):
+                            if is_pandas_nullable_extension_dtype(old.dtype):
+                                if new.dtype.kind not in "Mm" and pd.isna(
+                                    row.iloc[i]
+                                ):
+                                    columns[i] = column_empty(
+                                        1, dtype=old.dtype
+                                    )
+                                    continue
+                                if (
+                                    isinstance(old.dtype, pd.Float32Dtype)
+                                    and new.dtype.kind == "f"
+                                ):
+                                    columns[i] = _append_new_row(
+                                        old,
+                                        row.iloc[i],
+                                        cast_warnings=self._cast_warnings,
+                                        name=self._frame._column_names[i],
+                                    )
+                                    continue
+                                if (
+                                    new.dtype.kind == old.dtype.kind
+                                    or new.dtype.kind in "iu"
+                                    and old.dtype.kind in "iu"
+                                ) and new.can_cast_safely(old.dtype):
+                                    columns[i] = new.astype(old.dtype)
+                                    continue
+                            if (
+                                old.dtype != new.dtype
+                                and old.dtype != np.dtype("object")
+                                and not new.is_all_null
+                            ):
+                                if (
+                                    isinstance(old, CategoricalColumn)
+                                    and row.iloc[i] in old.categories
+                                ):
+                                    columns[i] = as_column(
+                                        [row.iloc[i]], dtype=old.dtype
+                                    )
+                                elif (
+                                    old.dtype.kind in "iu"
+                                    and new.dtype.kind == "f"
+                                ):
+                                    columns[i] = _append_new_row(
+                                        old,
+                                        row.iloc[i],
+                                        cast_warnings=self._cast_warnings,
+                                        name=self._frame._column_names[i],
+                                    )
+                                elif not new.can_cast_safely(old.dtype):
+                                    self._cast_warnings[
+                                        self._frame._column_names[i]
+                                    ] = (old.dtype, new.dtype)
+                    data = self._frame._data._from_columns_like_self(columns)
+                    index = self._index_with_new_label(key[0])
+                    self._frame._data, self._frame._index = data, index
 
             elif isinstance(value, cudf.DataFrame):
                 if value.shape != self._frame.loc[key[0]].shape:
@@ -585,6 +698,59 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
         )
         return series.loc._loc_to_iloc(row)
 
+    def _insert_scalar_column(self, row, name, value):
+        frame = self._frame
+        try:
+            positions = self._row_positions(row)
+        except KeyError:
+            positions = len(frame)
+            index = self._index_with_new_label(row)
+            data = frame._data._from_columns_like_self(
+                self._expanded_columns({}, partial=True)
+            )
+        else:
+            index = frame.index
+            data = frame._data._from_columns_like_self(frame._columns)
+        # A typed scatter needs one value per matching row for duplicate labels.
+        scatter = isinstance(value, (pa.Scalar, pd.Interval))
+        size = (
+            len(positions)
+            if scatter and isinstance(positions, ColumnBase)
+            else 1
+        )
+        value_col = as_column(value, length=size)
+        dtype = value_col.dtype
+        if (
+            isinstance(dtype, np.dtype)
+            and dtype.kind in "iu"
+            and _can_promote_expanding_integer(value_col, value)
+        ):
+            dtype = np.dtype("float64")
+            if not scatter:
+                # Arrow's scalar cast rejects even exact integers above 2**53.
+                value = float(value)
+        elif (
+            isinstance(value, pd.Interval)
+            and isinstance(dtype, IntervalDtype)
+            and dtype.subtype.kind in "iu"
+            and all(
+                int(float(bound)) == int(bound)
+                for bound in (value.left, value.right)
+            )
+        ):
+            dtype = IntervalDtype(np.dtype("float64"), closed=dtype.closed)
+            value_col = value_col.astype(dtype)
+        series = Series._from_column(
+            column_empty(len(index), dtype), index=index
+        )
+        series.iloc[positions] = value_col if scatter else value
+        if not len(data):
+            data.label_dtype = frame._data.to_pandas_index.insert(
+                0, name
+            ).dtype
+        data.insert(name, series._column)
+        frame._data, frame._index = data, index
+
 
 class _DataFrameAtIndexer(_DataFrameLocIndexer):
     @_performance_tracking
@@ -599,6 +765,12 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
         indexing_utils.validate_scalar_key(
             key, "Invalid call for scalar access (getting)!"
         )
+        if not isinstance(key, tuple):
+            raise pd.errors.InvalidIndexError(
+                ".at-based indexing can only have scalar indexers; use .loc instead"
+                if PANDAS_GE_31
+                else f"You can only assign a scalar value not a {type(value)}"
+            )
         return super().__setitem__(key, value)
 
 

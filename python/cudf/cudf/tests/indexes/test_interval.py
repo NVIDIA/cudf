@@ -482,3 +482,13 @@ def test_interval_equality_eq_respects_closed(closed):
     result = s == s
     expected = cudf.Series([True, True])
     assert_eq(result, expected)
+
+
+def test_interval_to_pandas_parent_mask():
+    intervals = cudf.IntervalIndex.from_breaks([1, 10, 20, 30], closed="left")
+    mask = cudf.Series([1, None, 3])._column.mask
+    column = intervals._column.set_mask(mask, null_count=1)
+    result = column.to_pandas()
+    assert result[0] == pd.Interval(1, 10, closed="left")
+    assert pd.isna(result[1])
+    assert result[2] == pd.Interval(20, 30, closed="left")

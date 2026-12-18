@@ -11,6 +11,19 @@ import pytest
 import cudf
 from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
+from cudf.testing._utils import expect_warning_if
+
+
+@pytest.mark.parametrize("name", ["x", "new", float("nan")])
+def test_loc_expansion_preserves_unassigned_columns(name):
+    label = float("nan") if pd.isna(name) else "x"
+    expected = pd.DataFrame({label: [1, 2], "y": [3, 4]}, index=["a", "b"])
+    expected.index.name = "rows"
+    expected.columns.name = "fields"
+    actual = cudf.from_pandas(expected)
+    expected.loc["c", name] = 7
+    actual.loc["c", name] = 7
+    assert_eq(expected, actual)
 
 
 @pytest.mark.parametrize("indexer", ["at", "loc"])
@@ -49,6 +62,17 @@ def test_wide_integers_survive_partial_expansion(
                 original,
                 None if role == "unselected" else int(value),
             ]
+
+
+@pytest.mark.parametrize("row", [0, 1])
+def test_at_new_column_preserves_wide_integer(row):
+    original = cudf.DataFrame({"a": [1]})
+    wide = np.uint64(2**64 - 1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        original.at[row, "new"] = wide
+    assert original["new"].dtype == np.dtype("uint64")
+    assert original["new"].to_arrow().to_pylist() == [None] * row + [int(wide)]
 
 
 @pytest.mark.parametrize("indexer", ["at", "loc"])
@@ -91,6 +115,28 @@ def test_wide_arrow_scalar_expansion_stays_exact(indexer, dtype, value):
     assert actual["a"].to_arrow().to_pylist() == [1, value]
 
 
+@pytest.mark.parametrize(
+    "label", [np.int64(2), np.uint8(2), True, np.bool_(True)]
+)
+def test_loc_range_extension_integer_and_boolean_labels(label):
+    boolean = isinstance(label, (bool, np.bool_))
+    source = pd.DataFrame({"v": list(range(1 if boolean else 2))})
+    frame = cudf.from_pandas(source)
+    if isinstance(label, bool):
+        for obj in (source, frame):
+            with pytest.raises(KeyError, match="single bool"):
+                obj.loc[label] = [4]
+    elif isinstance(label, np.bool_):
+        with pytest.raises(TypeError, match="object storage"):
+            frame.loc[label] = [4]
+        assert_eq(source, frame)
+    else:
+        source.loc[label] = [4]
+        frame.loc[label] = [4]
+        assert isinstance(frame.index, cudf.RangeIndex)
+        assert_eq(source, frame)
+
+
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
 def test_series_loc_append_rechecks_row_created_by_warning(monkeypatch):
     series = cudf.Series([1])
@@ -111,6 +157,62 @@ def test_series_loc_append_rechecks_row_created_by_warning(monkeypatch):
 
     assert len(seen) == 1
     assert_eq(series, pd.Series([7, 2]))
+
+
+def test_loc_expansion_keeps_distinct_column_labels():
+    labels = pd.Index([2**53, 2**53 + 1, 1.5], dtype=object)
+    frame = cudf.DataFrame([[1, 2, 3]], columns=labels)
+    frame.loc[1] = 7
+    pd.testing.assert_index_equal(frame.columns, labels)
+    assert [col.to_arrow().to_pylist() for col in frame._columns] == [
+        [1, 7],
+        [2, 7],
+        [3, 7],
+    ]
+
+
+@pytest.mark.parametrize("same_key", [False, True])
+def test_loc_nan_column_with_wide_labels(same_key):
+    nan = float("nan")
+    frame = cudf.DataFrame({2**53: [1], 2**53 + 1: [2], nan: [3]})
+    frame.loc[0, nan if same_key else float("nan")] = 7
+    assert [col.to_arrow().to_pylist() for col in frame._columns] == [
+        [1],
+        [2],
+        [7],
+    ]
+
+
+def test_loc_list_row_updates_nan():
+    frame = cudf.DataFrame(
+        {"a": [1]}, index=cudf.Index([np.nan], nan_as_null=False)
+    )
+    frame.loc[np.nan] = [9]
+    assert_eq(frame, pd.DataFrame({"a": [9]}, index=[np.nan]))
+
+
+def test_loc_new_column_mixed_index_is_atomic():
+    frame = cudf.DataFrame({"a": [1]})
+    with pytest.raises(TypeError, match="object storage"):
+        frame.loc["0", "new"] = 7
+    assert_eq(frame, pd.DataFrame({"a": [1]}))
+
+
+def test_loc_new_column_preserves_local_times():
+    times = cudf.Series(["2006-03-20 12:00"], dtype="datetime64[s]")
+    frame = times.dt.tz_localize("America/New_York").to_frame("ts")
+    expected = frame.to_pandas()
+    frame.loc[0, "new"] = 1
+    expected.loc[0, "new"] = 1
+    assert_eq(frame, expected)
+
+
+def test_loc_new_interval_column():
+    expected = pd.DataFrame({"a": [1]})
+    actual = cudf.from_pandas(expected)
+    for frame in [expected, actual]:
+        frame.loc[0, "span"] = pd.Interval(0, 1)
+    assert_eq(actual, expected)
 
 
 @pytest.mark.skipif(
@@ -137,6 +239,117 @@ def test_loc_expansion_old_null_still_warns():
     assert series.to_arrow().to_pylist() == [1, None]
 
 
+@pytest.mark.parametrize("first", [False, True])
+def test_loc_append_ordered_categorical(first):
+    if first and not PANDAS_GE_31:
+        pytest.skip("pandas 3.1 retains compatible categories")
+    grade = pd.Categorical(
+        [] if first else ["low"], categories=["low", "high"], ordered=True
+    )
+    expected = pd.DataFrame({"grade": grade})
+    if not first:
+        expected["a"] = 1
+    actual = cudf.from_pandas(expected)
+    for obj in (expected, actual):
+        if first:
+            obj.loc[0] = ["high"]
+        else:
+            obj.loc[1, "a"] = 2
+    assert_eq(actual, expected)
+    assert actual["grade"].min() == expected["grade"].min()
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 restores extension dtypes"
+)
+@pytest.mark.parametrize(
+    "dtype,value",
+    [
+        ("Int64", 1),
+        ("Int32", None),
+        ("Int64", pd.NA),
+        ("Int64", np.nan),
+        ("boolean", True),
+        ("Float32", 1.5),
+    ],
+)
+def test_loc_first_row_keeps_extension_dtype(dtype, value):
+    expected = pd.DataFrame({"a": pd.Series([], dtype=dtype)})
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.loc[0] = [value]
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("size", [0, 1])
+@pytest.mark.parametrize("value", [1.5, np.pi, 16777217.0])
+def test_loc_float32_expansion(size, value):
+    expected = pd.DataFrame({"a": pd.Series([1] * size, dtype="Float32")})
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        with expect_warning_if(
+            PANDAS_GE_31 and value == 16777217.0,
+            pd.errors.Pandas4Warning,
+            match="incompatible dtype",
+        ):
+            frame.loc[size] = [value]
+    pd.testing.assert_frame_equal(
+        actual.to_pandas(), expected, check_exact=True
+    )
+
+
+@pytest.mark.parametrize("index", [["r"], ["r", "s"], ["r", "r", "s"]])
+def test_loc_new_arrow_string_column(index):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"a": range(len(index))}, index=index)
+        frame.loc["r", "new"] = pa.scalar("x")
+    assert frame["new"].to_arrow().to_pylist() == [
+        "x" if label == "r" else None for label in index
+    ]
+
+
+@pytest.mark.parametrize("left", [2**53, 2**53 + 1])
+@pytest.mark.parametrize("size", [1, 2])
+def test_loc_new_wide_interval_column(left, size):
+    span = pd.Interval(left, left + 1)
+    # pandas expands through float64, collapsing one of these bounds.
+    with cudf.option_context("mode.pandas_compatible", False):
+        frame = cudf.DataFrame({"a": range(size)})
+        frame.loc[0, "span"] = span
+    result = frame["span"]
+    assert result.dtype.subtype == np.dtype("int64")
+    assert result.to_arrow().to_pylist() == [
+        {"left": left, "right": left + 1},
+        *([None] if size > 1 else []),
+    ]
+    converted = result.to_pandas()
+    assert converted.iloc[0] == span
+    if size > 1:
+        assert pd.isna(converted.iloc[1])
+
+
+@pytest.mark.parametrize("row", [0, 1])
+@pytest.mark.parametrize("values", [[], (), [1]])
+def test_loc_zero_columns_list_assignment(row, values):
+    expected = pd.DataFrame(index=[0])
+    actual = cudf.from_pandas(expected)
+    try:
+        expected.loc[row] = values
+    except ValueError as error:
+        with pytest.raises(ValueError, match=str(error)):
+            actual.loc[row] = values
+    else:
+        actual.loc[row] = values
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("value", [10**18, 2**53 + 2, np.uint64(2**63)])
+def test_loc_new_column_exact_integer(value):
+    frame = cudf.DataFrame({"a": [1]}, index=["r"])
+    frame.loc["r", "new"] = value
+    assert int(frame.at["r", "new"]) == int(value)
+
+
 @pytest.mark.parametrize("label", [np.uint64(2**63), np.uint64(2**63 + 1)])
 def test_loc_wide_label_does_not_overwrite_narrow_index(label):
     series = cudf.Series([1], index=cudf.Index([0], dtype="int8"))
@@ -153,6 +366,14 @@ def test_loc_expansion_with_column_iterator():
     assert_eq(actual, expected)
 
 
+def test_loc_empty_interval_row():
+    expected = pd.DataFrame(columns=["span"])
+    actual = cudf.DataFrame(columns=["span"])
+    for frame in (expected, actual):
+        frame.loc[0] = [pd.Interval(0, 1)]
+    assert_eq(actual, expected)
+
+
 @pytest.mark.parametrize("width", [32, 64])
 @pytest.mark.parametrize("gap", [0, 1])
 def test_loc_range_extension_at_dtype_limit(width, gap):
@@ -164,10 +385,32 @@ def test_loc_range_extension_at_dtype_limit(width, gap):
         assert series.index.to_arrow().to_pylist() == [stop - 1, stop + gap]
 
 
+@pytest.mark.parametrize("dtype", ["int64", "Int8", "UInt8"])
+@pytest.mark.parametrize("label", [0.0, 0.5, np.float32(-0.5), 256])
+def test_loc_numeric_label_on_integer_index(dtype, label):
+    expected = pd.DataFrame(
+        {"a": [10, 20, 30]}, index=pd.Index([0, 2, 5], dtype=dtype)
+    )
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.loc[label, "new"] = 7
+    assert_eq(actual, expected)
+
+
 @pytest.mark.parametrize("label", [0.0, 0.5, 256])
 def test_series_loc_nullable_integer_index(label):
     expected = pd.Series([10, 20, 30], index=pd.Index([0, 2, 5], dtype="Int8"))
     actual = cudf.from_pandas(expected)
     for series in (expected, actual):
         series.loc[label] = 7
+    assert_eq(actual, expected)
+
+
+def test_loc_new_column_float32_index():
+    expected = pd.DataFrame(
+        {"a": [10]}, index=pd.Index([1.0], dtype="float32")
+    )
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.loc[1.0 + 2**-25, "new"] = 7
     assert_eq(actual, expected)

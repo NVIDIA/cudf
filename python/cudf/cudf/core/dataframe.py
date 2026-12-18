@@ -4565,6 +4565,31 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             * Not supporting: ``axis``, ``*args``, ``**kwargs``
 
         """
+        if (
+            PANDAS_GE_31
+            and isinstance(aggs, Iterable)
+            and not isinstance(aggs, (str, bytes))
+            and hasattr(aggs, "__len__")
+            and len(aggs) == 0
+        ):
+            reduction_axis = (
+                0 if axis is None else self._get_axis_from_axis_arg(axis)
+            )
+            if is_dict_like(aggs):
+                if reduction_axis == 1:
+                    return DataFrame(
+                        index=self.index[:0], columns=pd.Index([])
+                    )
+                return DataFrame(
+                    index=pd.Index([]), columns=self._data.to_pandas_index[:0]
+                )
+            if reduction_axis == 1:
+                return DataFrame(index=self.index, columns=pd.Index([]))
+            return DataFrame(
+                index=pd.Index([]),
+                columns=self._data.to_pandas_index,
+                dtype=np.dtype("object"),
+            )
         dtypes = [dtype for _, dtype in self._dtypes]
         common_dtype = find_common_type(dtypes)
         if common_dtype.kind != "b" and any(
@@ -7256,10 +7281,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if (
             reduction_axis == 2
             and op in {"kurtosis", "skew"}
-            and self._num_rows < 4
-            and self._num_columns > 1
+            and source._num_columns
+            and all(is_dtype_obj_numeric(col.dtype) for col in source._columns)
         ):
-            return getattr(concat_columns(source._columns), op)(**kwargs)
+            columns = source._columns
+            if not all(col.dtype == columns[0].dtype for col in columns):
+                # Booleans participate as zero and one in numeric moments.
+                moment_dtype = (
+                    np.dtype("float64")
+                    if any(col.dtype.kind == "b" for col in columns)
+                    else find_common_type([col.dtype for col in columns])
+                )
+                columns = tuple(col.astype(moment_dtype) for col in columns)
+            return getattr(concat_columns(columns), op)(**kwargs)
         elif reduction_axis == 1:
             return source._apply_cupy_method_axis_1(op, **kwargs)
         else:

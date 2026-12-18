@@ -708,6 +708,50 @@ def test_chunked_parquet_reader_with_pre_materialized_metadata(
     assert result.equals(expected)
 
 
+@pytest.mark.parametrize(
+    "env_vars",
+    [
+        {
+            "LIBCUDF_HOST_DECOMPRESSION": "OFF",
+            "LIBCUDF_NVCOMP_POLICY": "ALWAYS",
+        },
+        {"LIBCUDF_HOST_DECOMPRESSION": "OFF", "LIBCUDF_NVCOMP_POLICY": "OFF"},
+        {"LIBCUDF_HOST_DECOMPRESSION": "ON"},
+    ],
+)
+@pytest.mark.parametrize("compression", ["snappy", "zstd", "gzip"])
+@pytest.mark.parametrize("data_page_version", ["1.0", "2.0"])
+def test_read_parquet_page_size_mismatch(
+    monkeypatch, env_vars, compression, data_page_version
+):
+    for key, value in env_vars.items():
+        monkeypatch.setenv(key, value)
+    # The values compress with every codec, and the nulls add definition
+    # levels, which V1 compresses with the values and V2 stores before them
+    sink = io.BytesIO()
+    write_table(
+        pa.table({"s": ["a" * 40, None, "b"]}),
+        sink,
+        compression=compression,
+        use_dictionary=False,
+        write_statistics=False,
+        store_schema=False,
+        data_page_version=data_page_version,
+    )
+    data = bytearray(sink.getvalue())
+    # Byte 7 is the page's uncompressed size as a one-byte zigzag varint, so
+    # adding 2 declares one byte more than the page holds
+    assert data[6] == 0x15
+    assert data[7] < 0x7E
+    data[7] += 2
+    source = io.BytesIO(data)
+    options = plc.io.parquet.ParquetReaderOptions.builder(
+        plc.io.SourceInfo([source])
+    ).build()
+    with pytest.raises(RuntimeError, match="Error during decompression"):
+        plc.io.parquet.read_parquet(options)
+
+
 def test_file_metadata_from_bytes(
     table_data: tuple[plc.io.types.TableWithMetadata, pa.Table],
     binary_source_or_sink: str | os.PathLike[str] | io.BytesIO,

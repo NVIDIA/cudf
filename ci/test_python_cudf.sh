@@ -8,11 +8,11 @@ RUN_PYLIBCUDF_TESTS="${RUN_PYLIBCUDF_TESTS:-true}"
 RUN_CUDF_TESTS="${RUN_CUDF_TESTS:-true}"
 RUN_CUDF_BENCHMARK_TESTS="${RUN_CUDF_BENCHMARK_TESTS:-true}"
 
-pylibcudf_timeout=40m
-cudf_timeout=40m
+pylibcudf_timeout=10m
+cudf_timeout=20m
 if [[ ${RAPIDS_BUILD_TYPE:-} == pull-request ]]; then
-  pylibcudf_timeout=10m
-  cudf_timeout=20m
+  pylibcudf_timeout=5m
+  cudf_timeout=15m
 fi
 
 # Support invoking test_python_cudf.sh outside the script directory
@@ -65,7 +65,7 @@ fi
 
 if [[ "${RUN_CUDF_BENCHMARK_TESTS}" == "true" ]]; then
   rapids-logger "pytest for cudf benchmarks"
-  timeout 40m ./ci/run_cudf_pytest_benchmarks.sh \
+  timeout 10m ./ci/run_cudf_pytest_benchmarks.sh \
     --benchmark-disable \
     --numprocesses=8 \
     --dist=worksteal \
@@ -76,7 +76,7 @@ if [[ "${RUN_CUDF_BENCHMARK_TESTS}" == "true" ]]; then
     --durations=50 --durations-min=1
 
   rapids-logger "pytest for cudf benchmarks using pandas"
-  timeout 40m ./ci/run_cudf_pandas_pytest_benchmarks.sh \
+  timeout 15m ./ci/run_cudf_pandas_pytest_benchmarks.sh \
     --benchmark-disable \
     --numprocesses=8 \
     --dist=worksteal \

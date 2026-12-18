@@ -21,8 +21,7 @@ import time
 import traceback
 import uuid
 from collections import defaultdict
-from concurrent.futures import wait
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from statistics import mean
@@ -99,7 +98,6 @@ except ImportError:
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
-    from concurrent.futures import Future, ThreadPoolExecutor
 
     from cudf_polars.engine.options import StreamingOptions
     from cudf_polars.quent import QuentConfig
@@ -1220,8 +1218,8 @@ def _collect_io_summaries(
 def run_polars_query_iteration(
     q_id: int,
     iteration: int,
-    result: pl.DataFrame,
-    duration: float,
+    q: pl.LazyFrame,
+    run_config: RunConfig,
     run_options: RunOptions,
     engine: pl.GPUEngine | None,
     expected: pl.DataFrame | None,
@@ -1229,7 +1227,11 @@ def run_polars_query_iteration(
     prepare_validation_result: Callable[[pl.DataFrame], pl.DataFrame] | None = None,
     result_casts: list[pl.Expr] | None = None,
 ) -> SuccessRecord:
-    """Validate the result and collect the iteration statistics."""
+    """Run a single query iteration. Caller must wrap in try/except."""
+    result, duration = execute_query(
+        q_id, iteration, q, run_config, run_options, engine
+    )
+
     if expected is not None and prepare_validation_result is not None:
         result = prepare_validation_result(result)
 
@@ -1290,15 +1292,8 @@ def run_polars_query(
     prepare_validation_result: Callable[[pl.DataFrame], pl.DataFrame] | None = None,
     *,
     duckdb_connection: duckdb.DuckDBPyConnection | None = None,
-    duckdb_executor: ThreadPoolExecutor | None = None,
 ) -> QueryRunResult:
-    """
-    Run all iterations for a single query. Caller must wrap in try/except.
-
-    A single-worker ``duckdb_executor`` can overlap DuckDB with iteration 0.
-    Leave ``duckdb_executor`` unset for benchmarking. This function needs
-    exclusive use of ``duckdb_connection``.
-    """
+    """Run all iterations for a single query. Caller must wrap in try/except."""
     q = query_result.frame
 
     print_query_plan(
@@ -1322,7 +1317,6 @@ def run_polars_query(
         casts.extend(benchmark.EXPECTED_CASTS_TIMESTAMP.get(q_id, []))
 
     expected: pl.DataFrame | None = None
-    deferred_reference: Callable[[], pl.DataFrame] | None = None
     validation_method = run_config.validation_method
     if validation_method is not None:
         match validation_method.expected_source:
@@ -1332,32 +1326,14 @@ def run_polars_query(
                 duckdb_queries_cls = benchmark().duckdb_queries
                 get_ddb = getattr(duckdb_queries_cls, f"q{q_id}")
                 base_sql = get_ddb(run_config)
-                if duckdb_connection is None:
-                    expected = execute_duckdb_query(
-                        base_sql,
-                        run_config.dataset_path,
-                        query_set=duckdb_queries_cls.name,
-                        suffix=run_config.suffix,
-                        run_config=run_config,
-                    ).with_columns(*casts)
-                else:
-
-                    def collect_reference(
-                        connection: duckdb.DuckDBPyConnection = duckdb_connection,
-                    ) -> pl.DataFrame:
-                        result = connection.sql(base_sql).pl()
-                        assert isinstance(result, pl.DataFrame)
-                        return result.with_columns(*casts)
-
-                    if (
-                        duckdb_executor is not None
-                        and run_config.iterations > 0
-                        and run_config.io_mode != "cold"
-                        and run_options.output_expected_directory is None
-                    ):
-                        deferred_reference = collect_reference
-                    else:
-                        expected = collect_reference()
+                expected = execute_duckdb_query(
+                    base_sql,
+                    run_config.dataset_path,
+                    query_set=duckdb_queries_cls.name,
+                    suffix=run_config.suffix,
+                    run_config=run_config,
+                    connection=duckdb_connection,
+                ).with_columns(*casts)
             case "duckdb-disk":
                 expected = pl.read_parquet(
                     validation_method.expected_file(q_id)
@@ -1376,7 +1352,7 @@ def run_polars_query(
     query_records: list[SuccessRecord | FailedRecord] = []
     iteration_failures: list[tuple[int, int]] = []
     validation_failed = False
-    record: SuccessRecord | FailedRecord | None
+    record: SuccessRecord | FailedRecord
 
     for i in range(run_config.iterations):
         if i > 0 and run_config.sleep_between_iterations > 0:
@@ -1401,55 +1377,28 @@ def run_polars_query(
                         ),
                     )
                 )
-        reference_future: Future[pl.DataFrame] | None = None
-        execution = failure = None
         try:
-            if i == 0 and deferred_reference is not None:
-                assert duckdb_executor is not None
-                reference_future = duckdb_executor.submit(deferred_reference)
-            try:
-                execution = execute_query(q_id, i, q, run_config, run_options, engine)
-            except Exception:
-                failure = traceback.format_exc()
-
-            # A reference error invalidates the whole query, even if execution failed.
-            if reference_future is not None:
-                expected = reference_future.result()
-                reference_future = None
-        finally:
-            # An interrupt must not leave the worker using the shared connection.
-            if reference_future is not None and not reference_future.cancel():
-                wait((reference_future,))
-
-        record = None
-        if execution is not None:
-            result, duration = execution
-            try:
-                record = run_polars_query_iteration(
-                    q_id=q_id,
-                    iteration=i,
-                    result=result,
-                    duration=duration,
-                    run_options=run_options,
-                    engine=engine,
-                    expected=expected,
-                    query_result=query_result,
-                    prepare_validation_result=prepare_validation_result,
-                    result_casts=casts if casts else None,
-                )
-            except Exception:
-                failure = traceback.format_exc()
-
-        if record is None:
-            assert failure is not None
+            record = run_polars_query_iteration(
+                q_id=q_id,
+                iteration=i,
+                q=q,
+                run_config=run_config,
+                run_options=run_options,
+                engine=engine,
+                expected=expected,
+                query_result=query_result,
+                prepare_validation_result=prepare_validation_result,
+                result_casts=casts if casts else None,
+            )
+        except Exception:
             print(f"❌ query={q_id} iteration={i} failed!")
-            print(failure)
+            print(traceback.format_exc())
             iteration_failures.append((q_id, i))
             record = FailedRecord(
                 query=q_id,
                 iteration=i,
                 status="error",
-                traceback=failure,
+                traceback=traceback.format_exc(),
             )
 
         else:
@@ -2143,10 +2092,15 @@ def execute_duckdb_query(
     suffix: str = ".parquet",
     query_set: str = "pdsh",
     run_config: RunConfig | None = None,
+    connection: duckdb.DuckDBPyConnection | None = None,
 ) -> pl.DataFrame:
-    """Execute a query with DuckDB."""
-    with duckdb_query_connection(
-        dataset_path, suffix=suffix, query_set=query_set, run_config=run_config
+    """Execute a query, optionally borrowing a connection with dataset views."""
+    with (
+        duckdb_query_connection(
+            dataset_path, suffix=suffix, query_set=query_set, run_config=run_config
+        )
+        if connection is None
+        else nullcontext(connection)
     ) as conn:
         result = conn.sql(query).pl()
         assert isinstance(result, pl.DataFrame)

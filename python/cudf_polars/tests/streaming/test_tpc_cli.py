@@ -6,19 +6,14 @@
 from __future__ import annotations
 
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import Mock
 
 import pytest
-
-import polars as pl
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-from cudf_polars.streaming.benchmarks import utils
 from cudf_polars.streaming.benchmarks.pdsds import PDSDSPolarsQueries
 from cudf_polars.streaming.benchmarks.pdsh import PDSHQueries
 from cudf_polars.streaming.benchmarks.utils import (
@@ -234,52 +229,3 @@ def test_run_config_checks_rapidsmpf_options_at_startup(
     vars(args).update({"query_set": PDSDSPolarsQueries.name})
     with pytest.raises(ValueError, match="RAPIDSMPF_NOT_A_REAL_OPTION"):
         RunConfig.from_args(args)
-
-
-def test_run_polars_query_duckdb_reference_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    duckdb = pytest.importorskip("duckdb")
-    config = RunConfig(
-        engine_name="polars-cpu",
-        queries=[1],
-        query_set="pdsh",
-        dataset_path=tmp_path,
-        scale_factor=1,
-        suffix=".parquet",
-        frontend="polars-cpu",
-        iterations=2,
-        validation_method=utils.ValidationMethod("duckdb", "polars", {}, None),
-        command_line="",
-        capture_env_vars="",
-    )
-    benchmark = Mock(
-        EXPECTED_CASTS={},
-        return_value=SimpleNamespace(
-            duckdb_queries=SimpleNamespace(q1=lambda _: "SELECT * FROM missing_table")
-        ),
-    )
-    execute = Mock(side_effect=RuntimeError("iteration failed"))
-    monkeypatch.setattr(utils, "execute_query", execute)
-
-    with (
-        duckdb.connect(config={"threads": 1}) as conn,
-        ThreadPoolExecutor(max_workers=1) as executor,
-    ):
-        submit = Mock(wraps=executor.submit)
-        monkeypatch.setattr(executor, "submit", submit)
-        with pytest.raises(duckdb.CatalogException, match="missing_table"):
-            utils.run_polars_query(
-                1,
-                utils.QueryResult(pl.LazyFrame({"value": [1]}), sort_by=None),
-                benchmark,
-                config,
-                utils.RunOptions(),
-                None,
-                "float",
-                "date",
-                duckdb_connection=conn,
-                duckdb_executor=executor,
-            )
-        execute.assert_called_once()
-        submit.assert_called_once()

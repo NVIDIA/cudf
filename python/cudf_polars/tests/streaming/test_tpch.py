@@ -22,11 +22,11 @@ from cudf_polars.streaming.benchmarks.utils import (
 from cudf_polars.testing.engine_utils import warns_on_spmd
 
 if TYPE_CHECKING:
+    from duckdb import DuckDBPyConnection
     from pytest_subtests import SubTests
 
     from cudf_polars.engine.spmd import SPMDEngine
     from cudf_polars.streaming.benchmarks.utils import RunOptions, ValidationMethod
-    from tests.streaming.conftest import TPCDuckDBConnection
 
 TPCH_SUFFIX = "/*.parquet"
 
@@ -109,7 +109,7 @@ def test_tpch_query(
     tpch_date_type: str,
     tpc_spmd_engine: SPMDEngine,
     tpc_run_options: RunOptions,
-    tpc_duckdb_connection: TPCDuckDBConnection,
+    tpc_duckdb_connection: DuckDBPyConnection,
 ) -> None:
     reason = PDSHQueries.EXPECTED_FAILURES_TPCH.get(q_id)
     if reason is not None:
@@ -125,7 +125,6 @@ def test_tpch_query(
     query_result = getattr(PDSHQueries, f"q{q_id}")(tpc_run_config)
 
     with ctx:
-        duckdb_connection, duckdb_executor = tpc_duckdb_connection
         qr = run_polars_query(
             q_id=q_id,
             query_result=query_result,
@@ -135,8 +134,7 @@ def test_tpch_query(
             engine=tpc_spmd_engine,
             numeric_type=tpch_numeric_type,
             date_type=tpch_date_type,
-            duckdb_connection=duckdb_connection,
-            duckdb_executor=duckdb_executor,
+            duckdb_connection=tpc_duckdb_connection,
         )
 
     if reason is not None:

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import os
-from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -149,24 +148,18 @@ def tpc_validation_method(tpc_run_options: RunOptions) -> ValidationMethod:
     )
 
 
-type TPCDuckDBConnection = tuple[DuckDBPyConnection, ThreadPoolExecutor]
-
-
 @pytest.fixture(scope="module")
 def tpc_duckdb_connection(
     tpc_run_config: RunConfig,
-) -> Generator[TPCDuckDBConnection, None, None]:
+) -> Generator[DuckDBPyConnection, None, None]:
     # Each benchmark module reads the same dataset across queries.
-    with (
-        duckdb_query_connection(
-            tpc_run_config.dataset_path,
-            suffix=tpc_run_config.suffix,
-            query_set=tpc_run_config.query_set,
-            run_config=tpc_run_config,
-        ) as connection,
-        ThreadPoolExecutor(max_workers=1) as executor,
-    ):
-        yield connection, executor
+    with duckdb_query_connection(
+        tpc_run_config.dataset_path,
+        suffix=tpc_run_config.suffix,
+        query_set=tpc_run_config.query_set,
+        run_config=tpc_run_config,
+    ) as connection:
+        yield connection
 
 
 @pytest.fixture(scope="session")

@@ -3,6 +3,7 @@
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import cudf
@@ -320,3 +321,143 @@ def test_resample_size_matches_pandas_with_empty_buckets():
         check_dtype=False,
         check_index_type=False,
     )
+
+
+@pytest.mark.parametrize("closed", ["left", "right"])
+@pytest.mark.parametrize("hour", [0, 12])
+@pytest.mark.parametrize("method", ["mean", "size", "count"])
+@pytest.mark.parametrize("tz", ["UTC", "US/Eastern"])
+def test_resample_zoned_days_across_dst(closed, hour, method, tz):
+    dates = pd.date_range(
+        pd.Timestamp(2024, 11, 2, hour),
+        periods=4,
+        freq="D",
+        tz=tz,
+    )
+    source = pd.Series([1.0, 2.0], index=dates[[0, -1]])
+    actual = cudf.from_pandas(source)
+    kwargs = {"rule": "D", "closed": closed, "label": "right"}
+    expected = getattr(source.resample(**kwargs), method)()
+    result = getattr(actual.resample(**kwargs), method)()
+    assert result.index.to_arrow().equals(pa.Array.from_pandas(expected.index))
+    assert_eq(
+        result.reset_index(drop=True),
+        expected.reset_index(drop=True),
+        check_dtype=False,
+    )
+
+
+@pytest.mark.parametrize("rule", ["W-MON", "2W-MON", "W-SUN"])
+@pytest.mark.parametrize("closed", [None, "left"])
+def test_resample_weekly_anchor_day(rule, closed):
+    # This range includes both occurrences of 02:30 on October 27.
+    index = pd.date_range(
+        "2013-09-30 00:30", "2013-11-02", freq="30min", tz="Europe/Paris"
+    )
+    source = pd.Series(range(len(index)), index=index)
+    expected = source.resample(rule, closed=closed).count()
+    actual = cudf.from_pandas(source).resample(rule, closed=closed).count()
+    assert actual.index.to_arrow().equals(pa.Array.from_pandas(expected.index))
+    assert_eq(actual.reset_index(drop=True), expected.reset_index(drop=True))
+
+
+@pytest.mark.parametrize("frame", [False, True])
+@pytest.mark.parametrize("method", ["sum", "prod", "nunique", "mixed"])
+def test_resample_zoned_day_empty_bin_identities(frame, method):
+    index = pd.DatetimeIndex(["2024-11-02 12:00"], tz="US/Eastern")
+    source = pd.Series([1.0], index=index, name="v")
+    if frame:
+        source = source.to_frame()
+
+    def reduce(obj):
+        grouped = obj.resample("D", closed="right", label="right")
+        if method == "mixed":
+            return grouped.agg(["sum", "prod", "nunique", "count", "mean"])
+        if method == "nunique":
+            return grouped.nunique()
+        return grouped.agg(method)
+
+    expected = reduce(source)
+    actual = reduce(cudf.from_pandas(source))
+    assert actual.index.to_arrow().equals(pa.Array.from_pandas(expected.index))
+    assert_eq(actual.reset_index(drop=True), expected.reset_index(drop=True))
+
+
+@pytest.mark.parametrize("method", ["sum", "prod"])
+@pytest.mark.parametrize("min_count", [1, 2])
+def test_resample_zoned_day_empty_bin_min_count(method, min_count):
+    index = pd.DatetimeIndex(["2024-11-02 12:00"], tz="US/Eastern")
+    source = pd.Series([1.0], index=index)
+
+    def reduce(obj):
+        return obj.resample("D", closed="right", label="right").agg(
+            method, min_count=min_count
+        )
+
+    expected = reduce(source)
+    actual = reduce(cudf.from_pandas(source))
+    assert_eq(actual.reset_index(drop=True), expected.reset_index(drop=True))
+
+
+@pytest.mark.parametrize("frame", [False, True])
+@pytest.mark.parametrize("min_count", [0, 1, 2])
+@pytest.mark.parametrize("tz", [None, "US/Eastern"])
+def test_resample_string_sum_empty_bins(frame, min_count, tz):
+    index = pd.DatetimeIndex(
+        ["2024-11-02", "2024-11-04", "2024-11-04", "2024-11-05"],
+        name="when",
+        tz=tz,
+    )
+    source = pd.Series(["a", "b", "c", None], index=index, dtype="string")
+    if frame:
+        source = source.to_frame(name="text")
+
+    expected = source.resample("D").agg("sum", min_count=min_count)
+    actual = (
+        cudf.from_pandas(source).resample("D").agg("sum", min_count=min_count)
+    )
+    assert actual.index.freq == expected.index.freq
+    assert actual.index.name == expected.index.name
+    assert actual.index.to_arrow().equals(pa.Array.from_pandas(expected.index))
+    assert_eq(actual.reset_index(drop=True), expected.reset_index(drop=True))
+
+
+@pytest.mark.parametrize("method", ["sum", "prod"])
+@pytest.mark.parametrize("numeric", [True, False])
+def test_resample_numeric_only_min_count(method, numeric):
+    source = pd.DataFrame(
+        {"text": ["a", "b", "c"]},
+        index=pd.DatetimeIndex(
+            ["2024-11-02 12:00", "2024-11-04 12:00", "2024-11-04 15:00"],
+            tz="US/Eastern",
+        ),
+    )
+    if numeric:
+        source["v"] = [1.0, 2.0, 3.0]
+
+    def reduce(obj):
+        return obj.resample("D").agg(method, min_count=2, numeric_only=True)
+
+    expected = reduce(source)
+    actual = reduce(cudf.from_pandas(source))
+    assert actual.index.to_arrow().equals(pa.Array.from_pandas(expected.index))
+    assert_eq(actual.reset_index(drop=True), expected.reset_index(drop=True))
+
+
+@pytest.mark.parametrize(
+    "agg", ["idxmin", "idxmax", ["idxmin", "sum", "idxmax"]]
+)
+def test_resample_empty_bin_extrema_labels(agg):
+    index = pd.DatetimeIndex(
+        ["2024-01-01 01:00", "2024-01-01 02:00", "2024-01-03 01:00"]
+    )
+    source = pd.Series([3, 1, 9], index=index, name="v")
+    # pandas resamplers do not expose idxmin or idxmax. Get the labels
+    # for observed days from GroupBy, then add the missing day.
+    sums = source.resample("D").sum()
+    expected = source.groupby(index.normalize()).agg(agg).reindex(sums.index)
+    if isinstance(agg, list):
+        expected["sum"] = sums
+    actual = cudf.from_pandas(source).resample("D").agg(agg)
+    assert actual.index.to_arrow().equals(pa.Array.from_pandas(expected.index))
+    assert_eq(actual.reset_index(drop=True), expected.reset_index(drop=True))

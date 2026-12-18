@@ -559,6 +559,49 @@ def test_loc_expanded_boolean_cast(copy, filled):
         assert_eq(actual, expected)
 
 
+@pytest.mark.parametrize("dtype", ["bool", "boolean", "bool[pyarrow]"])
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize(
+    "empty,ignore_index",
+    [(None, True), ("expanded", True), ("expanded", False), ("plain", False)],
+)
+def test_loc_expanded_boolean_concat(dtype, reverse, empty, ignore_index):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"a": [1, 2]})
+        frame.loc[0, "flag"] = True
+        frame.loc[1, "flag"] = False
+        expanded = frame["flag"]
+        plain = cudf.Series([False], dtype=dtype)
+        inputs = [
+            plain.iloc[:0] if empty == "plain" else plain,
+            expanded.iloc[:0] if empty == "expanded" else expanded,
+        ]
+        if reverse:
+            inputs.reverse()
+        actual = cudf.concat(inputs, ignore_index=ignore_index)
+        expected = pd.concat(
+            [s.to_pandas() for s in inputs], ignore_index=ignore_index
+        )
+        assert actual.dtype == np.dtype("bool")
+        pd.testing.assert_series_equal(actual.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("dtype", ["bool", "boolean", "bool[pyarrow]"])
+@pytest.mark.parametrize("values", [[None], [False, None]])
+@pytest.mark.parametrize("as_series", [False, True])
+def test_loc_expanded_boolean_concat_distinct_nulls(dtype, values, as_series):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"a": [1, 2]})
+        frame.loc[0, "flag"] = True
+        expanded = frame["flag"]
+        other = cudf.Series(values, dtype=dtype, name="flag")
+        if not as_series:
+            expanded, other = expanded.to_frame(), other.to_frame()
+        for inputs in ([expanded, other], [other, expanded]):
+            with pytest.raises(MixedTypeError):
+                cudf.concat(inputs, ignore_index=True)
+
+
 @pytest.mark.parametrize(
     "dtype",
     ["bool", "boolean", "Int64", "Float64", "int64[pyarrow]", "bool[pyarrow]"],
@@ -576,6 +619,55 @@ def test_loc_expanded_boolean_comparison(dtype, op):
             actual = getattr(lhs, op)(rhs)
             assert_eq(actual, expected)
         assert expanded.isna().sum() == 1
+
+
+@pytest.mark.parametrize(
+    "left,right",
+    [
+        ("bool", "expanded"),
+        ("boolean", "expanded"),
+        ("bool[pyarrow]", "expanded"),
+        ("expanded", "bool"),
+        ("expanded", "expanded"),
+        ("bool", "missing"),
+        ("missing", "bool"),
+        ("empty", "bool"),
+        ("bool", "empty"),
+    ],
+)
+def test_loc_expanded_boolean_frame_concat(left, right):
+    def make_frame(kind):
+        if kind not in {"expanded", "missing", "empty"}:
+            return cudf.DataFrame({"flag": cudf.Series([False], dtype=kind)})
+        frame = cudf.DataFrame({"a": [1, 2]})
+        frame.loc[0, "flag"] = True
+        frame = frame[["flag"]]
+        if kind == "empty":
+            return frame.iloc[:0]
+        return frame.iloc[1:] if kind == "missing" else frame
+
+    with cudf.option_context("mode.pandas_compatible", True):
+        inputs = [make_frame(left), make_frame(right)]
+        expected = pd.concat(
+            [f.to_pandas() for f in inputs], ignore_index=True
+        )
+        actual = cudf.concat(inputs, ignore_index=True)
+        pd.testing.assert_frame_equal(actual.to_pandas(), expected)
+        assert actual.dtypes["flag"] == np.dtype("object")
+        assert_eq(actual.astype("bool"), expected.astype("bool"))
+
+
+def test_loc_expanded_boolean_in_frame_constructor():
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"a": [1, 2]})
+        frame.loc[0, "flag"] = True
+        rows = [
+            cudf.Series([False], index=[1], name="plain"),
+            frame["flag"].iloc[1:],
+        ]
+        expected = pd.DataFrame([s.to_pandas() for s in rows])
+        actual = cudf.DataFrame(rows)
+        pd.testing.assert_frame_equal(actual.to_pandas(), expected)
 
 
 def test_loc_empty_interval_row():
@@ -666,6 +758,17 @@ def test_loc_expanded_boolean_noop_cast_is_independent(dtypes):
         )
 
 
+def test_loc_expanded_boolean_to_numpy():
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"a": [1, 2]})
+        frame.loc[0, "flag"] = True
+        for obj in (frame["flag"], frame[["flag"]]):
+            result = obj.to_numpy().ravel()
+            assert result.dtype == np.dtype(object)
+            assert result[0] is True
+            assert np.isnan(result[1])
+
+
 @pytest.mark.parametrize("dtype", ["int64", "Int8", "UInt8"])
 @pytest.mark.parametrize("label", [0.0, 0.5, np.float32(-0.5), 256])
 def test_loc_numeric_label_on_integer_index(dtype, label):
@@ -704,6 +807,76 @@ def test_select_dtypes_float64_does_not_match_integer():
         assert_eq(
             actual.select_dtypes(include=np.dtype("float64")), actual[["f"]]
         )
+
+
+@pytest.mark.parametrize("na_value", [None, pd.NA])
+def test_loc_expanded_boolean_to_numpy_mixed_missing(na_value):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"x": [1.0, None]})
+        frame.loc[0, "flag"] = True
+        frame["valid_nan"] = cudf.Series([1.0, np.nan], nan_as_null=False)
+        frame["integer"] = cudf.Series([1, None], dtype="Int64")
+        frame["text"] = cudf.Series(["a", None], dtype="string")
+        frame["complete"] = [1, 2]
+        result = frame.to_numpy(na_value=na_value)
+    assert result[0].tolist() == [1.0, True, 1.0, 1, "a", 1]
+    assert all(value is na_value for value in result[1, :-1])
+    assert result[1, -1] == 2
+
+
+@pytest.mark.parametrize("kind", ["datetime64", "timedelta64"])
+def test_loc_expanded_boolean_to_numpy_with_temporal(kind):
+    expected = pd.DataFrame(
+        {"time": np.array([1, "NaT"], dtype=f"{kind}[ns]")}
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(expected)
+        for frame in (expected, actual):
+            frame.loc[0, "flag"] = True
+        result = actual.to_numpy()
+        for value in (None, pd.NA, np.nan, -1, "missing"):
+            temporal, flag = actual.to_numpy(na_value=value)[1]
+            if value is None or value is pd.NA:
+                assert temporal is flag is value
+            else:
+                np.testing.assert_equal(temporal, value)
+                np.testing.assert_equal(flag, value)
+    assert result[0, 0] == expected.to_numpy()[0, 0]
+    assert result[1, 0] is pd.NaT
+    assert result[0, 1] is True
+    assert np.isnan(result[1, 1])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "rows", [slice(None), slice(1), slice(1, None), slice(0)]
+)
+def test_loc_expanded_boolean_melt(reverse, rows):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"plain": [False, True]})
+        frame.loc[0, "flag"] = True
+        source = pd.DataFrame(
+            {
+                "flag": pd.Series([True, np.nan], dtype=object),
+                "plain": [False, True],
+            }
+        )
+        names = ["flag", "plain"] if reverse else ["plain", "flag"]
+        expected = source.iloc[rows].melt(value_vars=names)
+        actual = frame.iloc[rows].melt(value_vars=names)
+        pd.testing.assert_frame_equal(actual.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_loc_empty_expanded_boolean_concat_with_numbers(reverse):
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({"a": [1, 2]})
+        frame.loc[0, "flag"] = True
+        inputs = [cudf.Series([42]), frame["flag"].iloc[:0]]
+        if reverse:
+            inputs.reverse()
+        with pytest.raises(MixedTypeError):
+            cudf.concat(inputs, ignore_index=True)
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")

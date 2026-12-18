@@ -9977,7 +9977,11 @@ def _get_non_null_cols_and_dtypes(col_idxs, list_of_columns):
             # non-null Column with the same name is found.
             if idx not in dtypes:
                 dtypes[idx] = cols[idx].dtype
-            if cols[idx].null_count != len(cols[idx]):
+            # Object booleans affect the dtype even in empty or all-null slices.
+            if (
+                cols[idx].null_count != len(cols[idx])
+                or cols[idx]._is_pandas_object
+            ):
                 if idx not in non_null_columns:
                     non_null_columns[idx] = [cols[idx]]
                 else:
@@ -9999,7 +10003,12 @@ def _find_common_dtypes_and_categories(
         dtypes[idx] = cols[0].dtype
         # If all the non-null dtypes are int/float, find a common dtype
         if all(is_dtype_obj_numeric(col.dtype) for col in cols):
-            dtypes[idx] = find_common_type([col.dtype for col in cols])
+            dtype = find_common_type([col.dtype for col in cols])
+            if dtype.kind == "b":
+                dtype = next(
+                    (col.dtype for col in cols if col._is_pandas_object), dtype
+                )
+            dtypes[idx] = dtype
         # If all categorical dtypes, combine the categories
         elif all(isinstance(col.dtype, CategoricalDtype) for col in cols):
             # Combine and de-dupe the categories
@@ -10020,11 +10029,14 @@ def _cast_cols_to_common_dtypes(col_idxs, list_of_columns, dtypes, categories):
     # and back-fill missing columns with all-null columns
     for idx in col_idxs:
         dtype = dtypes[idx]
+        object_bool = ColumnBase._is_pandas_object_dtype(dtype)
         for cols in list_of_columns:
             # If column not in this df, fill with an all-null column
             if idx >= len(cols) or cols[idx] is None:
                 n = len(next(x for x in cols if x is not None))
                 cols[idx] = column_empty(row_count=n, dtype=dtype)
+            elif object_bool:
+                cols[idx] = cols[idx]._as_pandas_object_bool(dtype)
             else:
                 # If column is categorical, rebase the codes with the
                 # combined categories, and cast the new codes to the

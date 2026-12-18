@@ -198,6 +198,27 @@ def test_to_numpy_object_dtype_boxes_values(constructor, data, dtype):
         assert not isinstance(value, str)
 
 
+@pytest.mark.parametrize("kind", ["datetime64", "timedelta64"])
+@pytest.mark.parametrize("layout", ["single", "mixed", "categorical"])
+def test_to_numpy_object_temporal_na_value(kind, layout):
+    frame = pd.DataFrame({"t": np.array([1, "NaT"], dtype=f"{kind}[ns]")})
+    if layout == "mixed":
+        frame["x"] = [1.0, np.nan]
+    elif layout == "categorical":
+        frame["t"] = frame["t"].astype("category")
+    actual = cudf.from_pandas(frame)
+    result = actual.to_numpy(dtype=object)
+    assert result[0, 0] == frame.iat[0, 0]
+    assert result[1, 0] is pd.NaT
+
+    for value in (None, pd.NA, np.nan, "missing"):
+        result = actual.to_numpy(dtype=object, na_value=value)
+        expected = frame.to_numpy(dtype=object, na_value=value)
+        tm.assert_numpy_array_equal(result, expected)
+        if value is None or value is pd.NA:
+            assert all(cell is value for cell in result[1])
+
+
 @pytest.mark.parametrize("constructor", ["DataFrame", "Series"])
 @pytest.mark.parametrize(
     "data",

@@ -374,9 +374,16 @@ def find_common_type(dtypes: Iterable[DtypeObj]) -> DtypeObj:
             return find_common_type(non_cat_dtypes)
 
     # Aggregate same types
-    dtypes = set(dtypes)
-    if len(dtypes) == 1:
-        return dtypes.pop()
+    unique_dtypes = set(dtypes)
+    if len(unique_dtypes) == 1:
+        common = unique_dtypes.pop()
+        # NumPy ignores the logical object marker in equality and hashing.
+        if isinstance(common, np.dtype) and common.kind == "b":
+            for dtype in dtypes:
+                if cudf.core.column.ColumnBase._is_pandas_object_dtype(dtype):
+                    return dtype
+        return common
+    dtypes = unique_dtypes
 
     if any(
         isinstance(dtype, cudf.core.dtypes.DecimalDtype) for dtype in dtypes

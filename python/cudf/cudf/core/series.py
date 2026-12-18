@@ -1626,10 +1626,15 @@ class Series(SingleColumnFrame, IndexedFrame):
     def _concat(cls, objs, axis: Axis = 0, index: bool = True) -> Self:
         # Concatenate index if not provided
         if index is True:
-            if isinstance(objs[0].index, cudf.MultiIndex):
-                result_index = cudf.MultiIndex._concat([o.index for o in objs])
+            indexes = [o.index for o in objs]
+            # An empty flat index contributes no labels and must not
+            # select the flat concat path for nonempty MultiIndexes.
+            if len({idx.nlevels for idx in indexes}) > 1:
+                indexes = [idx for idx in indexes if len(idx)] or indexes
+            if isinstance(indexes[0], cudf.MultiIndex):
+                result_index = cudf.MultiIndex._concat(indexes)
             else:
-                result_index = Index._concat([o.index for o in objs])
+                result_index = Index._concat(indexes)
         elif index is False:
             result_index = None
         else:
@@ -1641,7 +1646,23 @@ class Series(SingleColumnFrame, IndexedFrame):
         else:
             name = None
 
-        if len(objs) > 1:
+        object_bool = next(
+            (obj.dtype for obj in objs if obj._column._is_pandas_object),
+            None,
+        )
+        # Native cuDF can drop an empty boolean to keep integer storage.
+        # In compatibility mode it contributes object dtype, so retain it
+        # to let cudf.pandas fall back for mixed types.
+        if object_bool is not None and not cudf.get_option(
+            "mode.pandas_compatible"
+        ):
+            nonempty = [obj for obj in objs if len(obj)]
+            if nonempty and all(obj.dtype.kind != "b" for obj in nonempty):
+                objs = [
+                    obj for obj in objs if not obj._column._is_pandas_object
+                ]
+                object_bool = None
+        if object_bool is None and len(objs) > 1:
             dtype_mismatch = False
             for obj in objs[1:]:
                 if (
@@ -1672,11 +1693,17 @@ class Series(SingleColumnFrame, IndexedFrame):
                 common_dtype = find_common_type([obj.dtype for obj in objs])
                 objs = [obj.astype(common_dtype) for obj in objs]
 
-        col = concat_columns([o._column for o in objs])
+        if object_bool is not None:
+            columns = [
+                o._column._as_pandas_object_bool(object_bool) for o in objs
+            ]
+        else:
+            columns = [o._column for o in objs]
+        col = concat_columns(columns)
 
         if len(objs):
             local_time = col.__dict__.get("_local_time")
-            col = ColumnBase.create(col.plc_column, objs[0].dtype)
+            col = ColumnBase.create(col.plc_column, columns[0].dtype)
             if local_time is not None and isinstance(
                 col, cudf.core.column.datetime.DatetimeTZColumn
             ):

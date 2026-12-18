@@ -27,7 +27,7 @@ from cudf_polars.dsl import expr, ir
 from cudf_polars.dsl.expressions.base import ExecutionContext
 from cudf_polars.dsl.expressions.rolling import grouped_cumulative_expr
 from cudf_polars.dsl.to_ast import insert_colrefs, split_join_predicate
-from cudf_polars.dsl.traversal import traversal
+from cudf_polars.dsl.traversal import CachingVisitor, traversal
 from cudf_polars.dsl.utils.aggregations import decompose_single_agg
 from cudf_polars.dsl.utils.groupby import rewrite_groupby
 from cudf_polars.dsl.utils.groupby_dynamic import rewrite_groupby_dynamic
@@ -46,7 +46,7 @@ if TYPE_CHECKING:
 
     from polars import GPUEngine
 
-    from cudf_polars.typing import NodeTraverser, Slice as Zlice
+    from cudf_polars.typing import GenericTransformer, NodeTraverser, Slice as Zlice
 
 _ARRAY_PASSTHROUGH_ERROR = "Only pass-through of Array columns is supported"
 _NULL_PASSTHROUGH_ERROR = "Only pass-through of Null columns is supported"
@@ -99,35 +99,57 @@ def _align_decimal_float_for_comparison(
     return operands
 
 
-def _contains_array_input(expression: expr.Expr) -> bool:
-    """Return whether an expression consumes an Array-typed input."""
+def _has_array_input(
+    node: expr.Expr, rec: GenericTransformer[expr.Expr, bool, None]
+) -> bool:
+    """Return whether a descendant of ``node`` is an Array-typed input."""
     # Array columns that are direct inputs of an ArrayFunction are consumed by it.
-    allowed = {
-        id(child)
-        for node in traversal([expression])
-        if isinstance(node, expr.ArrayFunction)
+    is_array_function = isinstance(node, expr.ArrayFunction)
+    return any(
+        (
+            _contains_dtype(child.dtype.polars_type, (pl.Array,))
+            and not (is_array_function and isinstance(child, expr.Col))
+        )
+        or rec(child)
         for child in node.children
-        if isinstance(child, expr.Col)
+    )
+
+
+def _has_null_column_input(
+    node: expr.Expr, rec: GenericTransformer[expr.Expr, bool, None]
+) -> bool:
+    """Return whether an expression reads a column of the Null dtype."""
+    return (
+        isinstance(node, expr.Col) and isinstance(node.dtype.polars_type, pl.Null)
+    ) or any(rec(child) for child in node.children)
+
+
+def _has_categorical_input(
+    node: expr.Expr, rec: GenericTransformer[expr.Expr, bool, None]
+) -> bool:
+    """Return whether an expression consumes a Categorical or Enum input."""
+    return _contains_dtype(node.dtype.polars_type, (pl.Categorical, pl.Enum)) or any(
+        rec(child) for child in node.children
+    )
+
+
+def _has_time_input(
+    node: expr.Expr, rec: GenericTransformer[expr.Expr, bool, None]
+) -> bool:
+    """
+    Whether a descendant of ``node`` is a Time expression used as an input.
+
+    Inputs of ``dt.time()`` and ``dt.combine()`` are not checked, since
+    they were validated when those expressions were translated.
+    """
+    is_time_consumer = isinstance(node, expr.TemporalFunction) and node.name in {
+        expr.TemporalFunction.Name.Time,
+        expr.TemporalFunction.Name.Combine,
     }
     return any(
-        _contains_dtype(node.dtype.polars_type, (pl.Array,)) and id(node) not in allowed
-        for node in traversal([expression])
-    )
-
-
-def _contains_null_column_input(expression: expr.Expr) -> bool:
-    """Return whether an expression reads a column of the Null dtype."""
-    return any(
-        isinstance(node, expr.Col) and isinstance(node.dtype.polars_type, pl.Null)
-        for node in traversal([expression])
-    )
-
-
-def _contains_categorical_input(expression: expr.Expr) -> bool:
-    """Return whether an expression consumes a Categorical or Enum input."""
-    return any(
-        _contains_dtype(node.dtype.polars_type, (pl.Categorical, pl.Enum))
-        for node in traversal([expression])
+        (not is_time_consumer and _contains_dtype(child.dtype.polars_type, (pl.Time,)))
+        or rec(child)
+        for child in node.children
     )
 
 
@@ -247,6 +269,18 @@ class Translator:
         self._internal_name_gen: Generator[str, None, None] | None = None
         self._list_literals_as_elements: bool = False
         self._num_unwrapped_implodes: int = 0
+        self._has_array_input: GenericTransformer[expr.Expr, bool, None] = (
+            CachingVisitor(_has_array_input, state=None)
+        )
+        self._has_categorical_input: GenericTransformer[expr.Expr, bool, None] = (
+            CachingVisitor(_has_categorical_input, state=None)
+        )
+        self._has_time_input: GenericTransformer[expr.Expr, bool, None] = (
+            CachingVisitor(_has_time_input, state=None)
+        )
+        self._has_null_column_input: GenericTransformer[expr.Expr, bool, None] = (
+            CachingVisitor(_has_null_column_input, state=None)
+        )
 
     def translate_ir(self, *, n: int | None = None) -> ir.IR:
         """
@@ -433,11 +467,14 @@ class Translator:
         except Exception as e:
             self.errors.append(e)
             return expr.ErrorExpr(dtype, str(e))
-        if not is_array_passthrough and _contains_array_input(translated):
+        if not is_array_passthrough and (
+            _contains_dtype(translated.dtype.polars_type, (pl.Array,))
+            or self._has_array_input(translated)
+        ):
             error = NotImplementedError(_ARRAY_PASSTHROUGH_ERROR)
             self.errors.append(error)
             return expr.ErrorExpr(dtype, str(error))
-        if not is_column and _contains_categorical_input(translated):
+        if not is_column and self._has_categorical_input(translated):
             error = NotImplementedError(
                 "Only pass-through of Categorical/Enum columns is supported"
             )
@@ -454,7 +491,7 @@ class Translator:
         )
         if (
             _contains_dtype(dtype.polars_type, (pl.Time,)) and not is_time_passthrough
-        ) or _contains_time_input(translated):
+        ) or self._has_time_input(translated):
             error = NotImplementedError(
                 "Only dt.time(), dt.combine() and pass-through of Time columns "
                 "are supported"
@@ -469,7 +506,7 @@ class Translator:
                 and isinstance(translated.children[0], expr.Col)
             )
         )
-        if not is_null_passthrough and _contains_null_column_input(translated):
+        if not is_null_passthrough and self._has_null_column_input(translated):
             error = NotImplementedError(_NULL_PASSTHROUGH_ERROR)
             self.errors.append(error)
             return expr.ErrorExpr(dtype, str(error))
@@ -1419,25 +1456,6 @@ def translate_named_expr(
             schema=schema,
             allow_passthrough=allow_passthrough,
         ),
-    )
-
-
-def _contains_time_input(node: expr.Expr) -> bool:
-    """
-    Whether a descendant of ``node`` is a Time expression used as an input.
-
-    Inputs of ``dt.time()`` and ``dt.combine()`` are not checked, since
-    they were validated when those expressions were translated.
-    """
-    return any(
-        _contains_dtype(child.dtype.polars_type, (pl.Time,))
-        for parent in traversal([node])
-        if not (
-            isinstance(parent, expr.TemporalFunction)
-            and parent.name
-            in {expr.TemporalFunction.Name.Time, expr.TemporalFunction.Name.Combine}
-        )
-        for child in parent.children
     )
 
 

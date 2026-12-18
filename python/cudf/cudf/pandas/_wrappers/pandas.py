@@ -498,13 +498,39 @@ def _Index_values(self):
     return _fast_slow_function_call(getattr, self, "values")[0]
 
 
+def _construct_index(cls, args, kwargs):
+    if PANDAS_GE_31 and cls is cudf.Index:
+        data = args[0] if args else kwargs.get("data")
+        dtype = args[1] if len(args) > 1 else kwargs.get("dtype")
+        if (
+            dtype is None
+            and isinstance(data, (list, tuple))
+            and any(
+                isinstance(value, datetime.date)
+                and not isinstance(value, datetime.datetime)
+                for value in data
+            )
+            and cudf.api.types.infer_dtype(
+                np.asarray(data, dtype=object), skipna=True
+            )
+            == "date"
+        ):
+            # pandas infers object, not datetime64. Let the normal column
+            # constructor validate whether that dtype can hold these dates.
+            if len(args) > 1:
+                args = (data, object, *args[2:])
+            else:
+                kwargs = {**kwargs, "dtype": object}
+    return cls(*args, **kwargs)
+
+
 def Index__new__(cls, *args, **kwargs):
     # Call fast/slow constructor
     # This takes care of running __init__ as well, but must be paired
     # with a removal of the defaulted __init__ that
     # make_final_proxy_type provides.
     self, _ = _fast_slow_function_call(
-        lambda cls, args, kwargs: cls(*args, **kwargs),
+        _construct_index,
         cls,
         args,
         kwargs,

@@ -23,6 +23,7 @@ import pylibcudf as plc
 import cudf
 from cudf.api.extensions import no_default
 from cudf.api.types import (
+    infer_dtype,
     is_float,
     is_hashable,
     is_integer,
@@ -94,6 +95,35 @@ if TYPE_CHECKING:
     from cudf.core.multiindex import MultiIndex
     from cudf.core.series import Series
     from cudf.core.tools.datetimes import DateOffset
+
+
+def _as_indexer_column(index, key):
+    if (
+        index.dtype.kind == "M"
+        and isinstance(key, np.ndarray)
+        and key.ndim == 1
+        and key.dtype == np.dtype("object")
+        and infer_dtype(key, skipna=True) == "date"
+    ):
+        # as_column can infer date storage from a Python sequence.
+        key = key.tolist()
+    return as_column(key)
+
+
+def _warn_pandas_31_date_indexer(indexer, *, infer: bool) -> None:
+    if (
+        PANDAS_GE_31
+        and isinstance(indexer, (list, tuple, np.ndarray))
+        and infer_dtype(indexer, skipna=True) == "date"
+    ):
+        _warn_pandas_31_deprecation(
+            "Inferring datetime64 from data containing datetime.date objects "
+            "is deprecated. In a future version, these will be left as object "
+            "dtype. Use pd.to_datetime to explicitly convert to datetime64."
+            if infer
+            else "Indexing a DatetimeIndex with a sequence of datetime.date "
+            "objects is deprecated. Use Timestamp objects instead."
+        )
 
 
 def ensure_index(index_like: Any, nan_as_null=no_default) -> Index:
@@ -1928,7 +1958,11 @@ class Index(SingleColumnFrame):
         if isinstance(target, (list, tuple)) and method is not None:
             needle = as_column(target, nan_as_null=False).nans_to_nulls()
         else:
-            needle = as_column(target)
+            needle = _as_indexer_column(self, target)
+        if self.dtype.kind == "M":
+            _warn_pandas_31_date_indexer(
+                target, infer=isinstance(target, np.ndarray)
+            )
         result = as_column(
             -1,
             length=len(needle),

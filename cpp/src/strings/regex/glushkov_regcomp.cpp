@@ -243,26 +243,6 @@ bool position_matches_char(gkprog const& gp, uint32_t const p, uint8_t const c)
 }
 
 /**
- * @brief Returns true if positions @p p and @p q can match a common character.
- *
- * Iterates all ASCII characters for an exact answer.  For non-ASCII input the
- * function is conservative: if either side is a wildcard type (ANY/ANYNL/
- * CCLASS/NCCLASS) it may match non-ASCII code points, so overlap is assumed.
- */
-bool positions_nonascii_overlap(gkprog const& gp, uint32_t const p, uint32_t const q);
-
-bool positions_chars_overlap(gkprog const& gp, uint32_t const p, uint32_t const q)
-{
-  for (int c = 0; c < GLUSHKOV_ASCII_TABLE_SIZE; ++c) {
-    if (position_matches_char(gp, p, static_cast<uint8_t>(c)) &&
-        position_matches_char(gp, q, static_cast<uint8_t>(c))) {
-      return true;
-    }
-  }
-  return positions_nonascii_overlap(gp, p, q);
-}
-
-/**
  * @brief Returns true if positions @p p and @p q may match a common non-ASCII character.
  *
  * Conservative: if either side is a wildcard type (ANY/ANYNL/CCLASS/NCCLASS),
@@ -284,6 +264,24 @@ bool positions_nonascii_overlap(gkprog const& gp, uint32_t const p, uint32_t con
     return (gp.pos_insts[p].type != CHAR);
   }
   return false;
+}
+
+/**
+ * @brief Returns true if positions @p p and @p q can match a common character.
+ *
+ * Iterates all ASCII characters for an exact answer.  For non-ASCII input the
+ * function is conservative: if either side is a wildcard type (ANY/ANYNL/
+ * CCLASS/NCCLASS) it may match non-ASCII code points, so overlap is assumed.
+ */
+bool positions_chars_overlap(gkprog const& gp, uint32_t const p, uint32_t const q)
+{
+  for (int c = 0; c < GLUSHKOV_ASCII_TABLE_SIZE; ++c) {
+    if (position_matches_char(gp, p, static_cast<uint8_t>(c)) &&
+        position_matches_char(gp, q, static_cast<uint8_t>(c))) {
+      return true;
+    }
+  }
+  return positions_nonascii_overlap(gp, p, q);
 }
 
 /**

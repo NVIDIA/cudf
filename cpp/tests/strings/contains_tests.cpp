@@ -18,6 +18,7 @@
 #include <cudf/strings/contains.hpp>
 #include <cudf/strings/extract.hpp>
 #include <cudf/strings/regex/regex_program.hpp>
+#include <cudf/strings/replace_re.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -26,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <ranges>
 #include <span>
 #include <string>
@@ -1800,4 +1802,51 @@ TEST_F(StringsContainsTests, SlicedWithNulls)
   results               = cudf::strings::matches_re(sv, *prog);
   auto expected_matches = cudf::test::fixed_width_column_wrapper<bool>({0, 1, 0, 0, 1, 0}, nulls);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_matches);
+}
+
+TEST_F(StringsContainsTests, LiteralAlternationsMatchThompson)
+{
+  // A pattern that is only literals separated by | uses a literal-set search when the Glushkov
+  // engine does not support it. The results must match the same alternation in a group, which
+  // is not a literal pattern and so uses the regex engines.
+  auto input =
+    cudf::test::strings_column_wrapper({"the cache miss was a miss",
+                                        "cache",
+                                        "abcabc ab",
+                                        "",
+                                        "no match here",
+                                        "\u00e9t\u00e9 \u00e9",
+                                        "retry after timeout; retry",
+                                        "xyz",
+                                        "missed cachet"},
+                                       {true, true, true, true, true, true, true, false, true});
+  auto sv = cudf::strings_column_view(input);
+
+  // the second list has more than 64 characters so the Glushkov engine never supports it
+  auto const lists = std::vector<std::string>{
+    "cache|cache miss|miss|ab|abc|b|\u00e9",
+    "timeout|retry|cache|miss|upstream|refused|reset|throttled|quota|denied|expired|invalid|"
+    "checksum|replica|lag|deadlock|rollback|evicted|overflow|stale"};
+  auto const repl = cudf::string_scalar("<w>");
+
+  for (auto const& list : lists) {
+    for (bool const disable_glushkov : {false, true}) {
+      SCOPED_TRACE(list + (disable_glushkov ? " without Glushkov" : ""));
+      if (disable_glushkov) { setenv("LIBCUDF_DISABLE_GLUSHKOV", "1", 1); }
+      auto const prog     = cudf::strings::regex_program::create(list);
+      auto const expected = cudf::strings::regex_program::create("(?:" + list + ")");
+      unsetenv("LIBCUDF_DISABLE_GLUSHKOV");
+
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::contains_re(sv, *prog),
+                                     *cudf::strings::contains_re(sv, *expected));
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::matches_re(sv, *prog),
+                                     *cudf::strings::matches_re(sv, *expected));
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::count_re(sv, *prog),
+                                     *cudf::strings::count_re(sv, *expected));
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::replace_re(sv, *prog, repl),
+                                     *cudf::strings::replace_re(sv, *expected, repl));
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::replace_re(sv, *prog, repl, 1),
+                                     *cudf::strings::replace_re(sv, *expected, repl, 1));
+    }
+  }
 }

@@ -12,9 +12,40 @@
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace cudf {
 namespace strings {
+namespace {
+
+/**
+ * @brief Returns the alternatives of a pattern made only of literals separated by `|`
+ *
+ * @return The literals in pattern order, or an empty vector if the pattern has fewer than two
+ *         alternatives, an empty alternative, or any regex metacharacter
+ */
+std::vector<std::string> literal_alternatives(std::string_view pattern, regex_flags flags)
+{
+  if (is_ignorecase(flags)) { return {}; }
+  constexpr std::string_view metacharacters = "\\^$.?*+()[]{}";
+  std::vector<std::string> literals;
+  std::size_t begin = 0;
+  while (true) {
+    auto const end     = pattern.find('|', begin);
+    auto const literal = pattern.substr(begin, end == std::string_view::npos ? end : end - begin);
+    if (literal.empty() || literal.find_first_of(metacharacters) != std::string_view::npos) {
+      return {};
+    }
+    literals.emplace_back(literal);
+    if (end == std::string_view::npos) { break; }
+    begin = end + 1;
+  }
+  if (literals.size() < 2) { return {}; }
+  return literals;
+}
+
+}  // namespace
 
 std::unique_ptr<regex_program> regex_program::create(std::string_view pattern,
                                                      regex_flags flags,
@@ -36,6 +67,7 @@ regex_program::regex_program(std::string_view pattern, regex_flags flags, captur
 {
   auto const* env = std::getenv("LIBCUDF_DISABLE_GLUSHKOV");
   if (env == nullptr) { _impl->glushkov_prog = detail::build_glushkov_program(_impl->prog); }
+  if (!_impl->glushkov_prog) { _impl->literals = literal_alternatives(pattern, flags); }
 }
 
 std::string regex_program::pattern() const { return _pattern; }

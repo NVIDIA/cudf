@@ -6,11 +6,23 @@
 #pragma once
 
 #include <cudf/aggregation.hpp>
+#include <cudf/column/column.hpp>
+#include <cudf/column/column_view.hpp>
+#include <cudf/column/scalar_column_view.hpp>
 #include <cudf/scalar/scalar.hpp>
+#include <cudf/types.hpp>
+#include <cudf/udf.hpp>
+#include <cudf/user_data.hpp>
+#include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <memory>
 #include <optional>
+#include <span>
+#include <string_view>
+#include <variant>
+#include <vector>
 
 /**
  * @file
@@ -267,6 +279,91 @@ namespace reduction {
  */
 bool is_valid_aggregation(data_type source, aggregation::Kind kind);
 }  // namespace reduction
+
+/**
+ * @brief An input to `cudf::reduce`, which is a column, a broadcast scalar or a user data pointer.
+ *
+ * The referenced device memory must stay alive until the reduction completes on the stream.
+ */
+using reduce_input = std::variant<column_view, scalar_column_view, user_data>;
+
+/**
+ * @brief Device callbacks that define a user-defined reduction.
+ *
+ * Each callback returns a `cudf::errc` and takes the parameters below. An ellipsis stands for one
+ * parameter per field, in the order the fields are given.
+ *
+ * | Callback | Parameters |
+ * |----------|------------|
+ * | init | state pointers... |
+ * | filter | [row index,] bool* selected, filter input values... |
+ * | update | [row index,] state pointers..., input values... |
+ * | merge | destination state pointers..., source state values... |
+ * | finalize | output pointers..., state values... |
+ *
+ * The `init` callback must set every state field to the identity of the reduction, even when it
+ * returns an error. The `update` and `merge` callbacks must be associative and commutative, because
+ * rows and partial states are combined in an unspecified order.
+ *
+ * The `filter` callback selects the rows passed to `update`. When it is empty, every row is
+ * selected and no filter inputs may be given. A row is skipped when the filter returns an error or
+ * does not select it.
+ *
+ * An error does not stop later callbacks, so callbacks must always leave the state valid. The error
+ * is thrown after the reduction completes, with the row index for filter and update errors.
+ *
+ * Dictionary inputs pass their key values, and string inputs pass `cudf::string_view`. Scalars and
+ * user data are passed to every row. The row count comes from the first column in `inputs`, or else
+ * from the first column in `filter_inputs`. With no column inputs, there are no rows and the result
+ * is the identity state.
+ *
+ * State and output types must be fixed-width or strings. String state and outputs are views of
+ * device memory that the caller or the callbacks own, and that memory must stay alive until the
+ * work on `stream` completes.
+ *
+ * With `null_aware::YES`, inputs, state and outputs are passed as `cuda::std::optional<T>`, and an
+ * empty optional is a null. Row indices, user data and `selected` are never optional. With
+ * `null_aware::NO`, values are passed as plain types, rows with a null input are skipped, and the
+ * outputs have no null mask.
+ *
+ * Callbacks are linked by symbol name only, so a callback whose signature does not match the
+ * parameters above causes undefined behavior.
+ */
+struct reduce_udf {
+  lto_fragments fragments{};                  ///< Fragments that define the callbacks
+  std::string_view init{};                    ///< Symbol that initializes the state
+  std::string_view update{};                  ///< Symbol that adds a row to the state
+  std::string_view merge{};                   ///< Symbol that merges two states
+  std::string_view finalize{};                ///< Symbol that writes the outputs from the state
+  std::string_view filter{};                  ///< Optional symbol that selects rows
+  null_aware is_null_aware = null_aware::NO;  ///< Whether values are passed as optionals
+  bool indexed_update      = false;           ///< Whether `update` takes the row index first
+  bool indexed_filter      = false;           ///< Whether `filter` takes the row index first
+};
+
+/**
+ * @brief Reduces the input rows to one single-row column per output type.
+ *
+ * @throws std::invalid_argument if input lengths differ, a type is unsupported, or filter inputs
+ * are given without a filter
+ * @throws cudf::evaluation_error if a callback returns an error
+ * @param udf Callbacks that define the reduction
+ * @param inputs Inputs passed to `update`
+ * @param state_types Types of the state fields
+ * @param outputs Types of the output columns
+ * @param filter_inputs Inputs passed to `filter`
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Device memory resources used to allocate the returned columns and temporary memory
+ * @return One single-row column per output type
+ */
+std::vector<std::unique_ptr<column>> reduce(
+  reduce_udf const& udf,
+  std::span<reduce_input const> inputs,
+  std::span<data_type const> state_types,
+  std::span<data_type const> outputs,
+  std::span<reduce_input const> filter_inputs = {},
+  cuda::stream_ref stream                     = cudf::get_default_stream(),
+  cudf::memory_resources mr                   = cudf::get_current_device_resource_ref());
 
 /** @} */  // end of group
 

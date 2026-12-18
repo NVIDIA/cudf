@@ -1,0 +1,99 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "jit/column_accessor.cuh"
+#include "jit/type_list.cuh"
+#include "reductions/jit/reduce_kernel.cuh"
+
+#include <cudf/column/column_device_view_base.cuh>
+#include <cudf/errc.hpp>
+#include <cudf/types.hpp>
+
+#pragma nv_hdrstop  // Generated kernel configuration and UDF declarations vary per compilation.
+
+#include <cudf/detail/kernel_instance.cuh>
+
+namespace cudf {
+
+extern "C" {
+
+using reduce_init_udf_type = CUDF_REDUCE_INIT_UDF_TYPE;
+
+__device__ reduce_init_udf_type __cudf_reduce_init;
+
+using reduce_filter_udf_type = CUDF_REDUCE_FILTER_UDF_TYPE;
+
+__device__ reduce_filter_udf_type __cudf_reduce_filter;
+
+using reduce_update_udf_type = CUDF_REDUCE_UPDATE_UDF_TYPE;
+
+__device__ reduce_update_udf_type __cudf_reduce_update;
+
+using reduce_merge_udf_type = CUDF_REDUCE_MERGE_UDF_TYPE;
+
+__device__ reduce_merge_udf_type __cudf_reduce_merge;
+
+using reduce_finalize_udf_type = CUDF_REDUCE_FINALIZE_UDF_TYPE;
+
+__device__ reduce_finalize_udf_type __cudf_reduce_finalize;
+
+__device__ errc __cudf_all_true(bool* selected)
+{
+  *selected = true;
+  return errc::SUCCESS;
+}
+
+__device__ errc __cudf_all_true_indexed(size_type, bool* selected)
+{
+  return __cudf_all_true(selected);
+}
+
+static_assert(sizeof(CUDF_REDUCE_STATE) == CUDF_REDUCE_STATE_SIZE &&
+                alignof(CUDF_REDUCE_STATE) == CUDF_REDUCE_STATE_ALIGNMENT,
+              "Fatal error: reduction state layout mismatch");
+
+__global__ void cudf_kernel_entry(jit::reduce::phase phase,
+                                  bool finalize_inline,
+                                  size_type num_rows,
+                                  column_device_view_core const* __restrict__ inputs,
+                                  column_device_view_core const* __restrict__ filter_inputs,
+                                  mutable_column_device_view_core const* __restrict__ outputs,
+                                  void const* __restrict__ partials,
+                                  void* __restrict__ results,
+                                  void* __restrict__ scratch,
+                                  detail::packed_evaluation_status* __restrict__ status)
+{
+  CUDF_KERNEL_INSTANCE(
+    phase,
+    finalize_inline,
+    num_rows,
+    inputs,
+    filter_inputs,
+    outputs,
+    static_cast<CUDF_REDUCE_STATE const*>(partials),
+    static_cast<CUDF_REDUCE_STATE*>(results),
+    static_cast<CUDF_REDUCE_STATE*>(scratch),
+    status,
+    __cudf_reduce_init,
+    [](size_type row, auto... args) {
+#if CUDF_REDUCE_FILTER_INDEXED
+      return __cudf_reduce_filter(row, args...);
+#else
+      return __cudf_reduce_filter(args...);
+#endif
+    },
+    [](size_type row, auto... args) {
+#if CUDF_REDUCE_UPDATE_INDEXED
+      return __cudf_reduce_update(row, args...);
+#else
+      return __cudf_reduce_update(args...);
+#endif
+    },
+    __cudf_reduce_merge,
+    __cudf_reduce_finalize);
+}
+}
+
+}  // namespace cudf

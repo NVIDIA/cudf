@@ -2389,8 +2389,6 @@ NODEIDS_THAT_FAIL = {
     "tests/reshape/concat/test_series.py::TestSeriesConcat::test_concat_series_axis1": "TODO: Add a reason for failure",
     "tests/reshape/concat/test_sort.py::TestConcatSort::test_concat_sort_none_raises": "TODO: Add a reason for failure",
     "tests/reshape/merge/test_join.py::TestJoin::test_join_multiindex": "TODO: Add a reason for failure",
-    "tests/reshape/merge/test_join.py::test_join_empty[False-cross-empty]": "TODO: Add a reason for failure",
-    "tests/reshape/merge/test_join.py::test_join_empty[True-cross-empty]": "TODO: Add a reason for failure",
     "tests/reshape/merge/test_merge.py::TestMerge::test_join_append_timedeltas": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='d') are different",
     "tests/reshape/merge/test_merge.py::TestMerge::test_merge_datetime64tz_with_dst_transition": "ValueError: Inferred frequency None from passed values does not conform to passed frequency h",
     "tests/reshape/merge/test_merge.py::TestMerge::test_merge_left_empty_right_notempty": "TODO: Add a reason for failure",

@@ -184,6 +184,8 @@ row_groups : int, or list, or a list of lists default None
     for each input. Rows are returned in input order, and in the given
     row-group order within each input; row groups are not sorted or
     deduplicated, so repeated indices are read multiple times.
+    With pandas metadata enabled, explicit row groups retain the labels of
+    a valid, non-default RangeIndex, even when reading a single file.
 
     .. note::
        When ``filters`` are also provided, the given order and any repeated

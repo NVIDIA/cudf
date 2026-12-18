@@ -5092,8 +5092,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         .. pandas-compat::
             :meth:`pandas.DataFrame.merge`
 
-            DataFrames merges in cuDF result in non-deterministic row
-            ordering.
+            Row order may differ from pandas.
+
+            A left merge of an integer index level (plain or categorical)
+            with a floating-point column raises ``MixedTypeError`` if the
+            output key needs both a valid NaN and an integer that cannot
+            be represented exactly in float64. By default, ``cudf.pandas``
+            falls back to pandas in this case.
         """
         if indicator:
             raise NotImplementedError(

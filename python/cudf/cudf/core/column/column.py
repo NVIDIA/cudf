@@ -4179,6 +4179,7 @@ def concat_columns(objs: Sequence[ColumnBase]) -> ColumnBase:
     # Find the first non-null column:
     head = next((obj for obj in objs if obj.null_count != len(obj)), objs[0])
 
+    object_dtype = None
     replacement_cols: dict[int, ColumnBase] = {}
     for i, obj in enumerate(objs):
         # Check that all columns are the same type:
@@ -4190,6 +4191,9 @@ def concat_columns(objs: Sequence[ColumnBase]) -> ColumnBase:
                 )
             else:
                 raise ValueError("All columns must be the same type")
+        elif obj._is_pandas_object:
+            # NumPy dtype equality ignores this marker, even on empty inputs.
+            object_dtype = obj.dtype
     if replacement_cols:
         if len(replacement_cols) == len(objs):
             new_objs: Sequence[ColumnBase] = list(replacement_cols.values())
@@ -4218,7 +4222,7 @@ def concat_columns(objs: Sequence[ColumnBase]) -> ColumnBase:
             f"Result of concat cannot have size > {SIZE_TYPE_DTYPE}_MAX"
         )
     elif newsize == 0:
-        return column_empty(0, head.dtype)
+        return column_empty(0, object_dtype or head.dtype)
 
     # Filter out inputs that have 0 length, then concatenate.
     objs_with_len = [o for o in new_objs if len(o)]
@@ -4229,7 +4233,7 @@ def concat_columns(objs: Sequence[ColumnBase]) -> ColumnBase:
             plc.concatenate.concatenate(
                 [col.plc_column for col in objs_with_len]
             ),
-            objs_with_len[0].dtype,
+            object_dtype or objs_with_len[0].dtype,
         )
     # Preserve cached `_local_time` for DatetimeTZColumn when every input has
     # it. The stored UTC values produced by `tz_localize` can be inaccurate

@@ -77,24 +77,23 @@ kernel build_join_filter_kernel(transform_udf const& udf,
     input_table_indices.push_back(static_cast<int32_t>(i));
   }
 
-  auto specs      = cudf::jit::make_input_specs(inputs);
-  auto reflection = cudf::jit::reflect(true,
-                                       specs,
-                                       std::span<transform_output_spec const>{},
-                                       input_table_sources,
-                                       input_table_indices);
-  auto name       = rtcx::reflect_template("join::jit::filter_join_kernel",
+  auto specs           = jit::kernel_reflection::make(udf.is_null_aware,
+                                            inputs,
+                                            std::array{transform_output{data_type{type_id::BOOL8}}},
+                                                      {},
+                                            index_count,
+                                            input_table_sources,
+                                            input_table_indices);
+  auto const& physical = specs.physical;
+  auto name            = rtcx::reflect_template("join::jit::filter_join_kernel",
                                      rtcx::reflect(is_null_aware),
-                                     type_to_name(jit::physical_type_of(data_type{type_id::BOOL8})),
-                                     reflection.input_accessors);
-  std::array outputs{transform_output_spec{.type = type_id::BOOL8}};
-  auto udf_signature =
-    cudf::jit::reflect_udf_signature(is_null_aware, specs, outputs, true, index_count);
-  auto kernel_fragment = cudf::jit::get_udf_kernel_fragment(
-    "cudf/cpp/src/join/jit/filter_join_kernel.cu", name, udf_signature, udf.indexed);
-  auto const fragment_name = jit::udf_kernel_fragment_name(name, udf_signature, udf.indexed);
-  auto adapter             = get_udf_adapter(
-    udf.symbol, jit::udf_entry_point, is_null_aware, specs, outputs, true, index_count);
+                                     type_to_name(data_type{physical.outputs.front().type}),
+                                     physical.input_accessors);
+  auto kernel_fragment = jit::get_udf_kernel_fragment(
+    "cudf/cpp/src/join/jit/filter_join_kernel.cu", name, physical.udf_signature, udf.indexed);
+  auto const fragment_name =
+    jit::udf_kernel_fragment_name(name, physical.udf_signature, udf.indexed);
+  auto adapter = get_udf_adapter(udf.symbol, jit::udf_entry_point, physical.parameters);
 
   std::vector<rtcx::memory_fragment> fragments{{.data = kernel_fragment->view(),
                                                 .type = rtcx::binary_type::LTO_IR,

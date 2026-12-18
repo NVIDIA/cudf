@@ -3,9 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "jit/reflect.hpp"
-
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/strings.hpp>
 #include <cudf/udf.hpp>
 #include <cudf/utilities/error.hpp>
 
@@ -29,6 +28,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -500,38 +500,29 @@ compiled_fragment compile_cuda_to_lto_ir(char const* source_code,
 
 rtcx::blob get_udf_adapter(std::string_view symbol,
                            std::string_view target_symbol,
-                           bool is_null_aware,
-                           std::span<transform_input_spec const> inputs,
-                           std::span<transform_output_spec const> outputs,
-                           bool use_physical_types,
-                           int32_t index_count)
+                           std::span<std::string const> parameters)
 {
   // Skip the adapter if the UDF already exports the entry point.
   if (symbol == target_symbol) { return {}; }
 
-  auto parameters = jit::reflect_udf_parameter_types(
-    is_null_aware, inputs, outputs, use_physical_types, index_count);
-  auto append = [&](std::string& target, size_t i, bool with_type) {
-    if (!target.empty()) { target += ", "; }
-    if (with_type) { target += parameters[i] + " "; }
-    target += std::format("arg_{}", i);
-  };
-  std::string declarations;
-  std::string arguments;
-  for (size_t i = 0; i < parameters.size(); ++i) {
-    append(declarations, i, true);
-    append(arguments, i, false);
-  }
-  auto source = std::format(R"CUDA(
-#include <cudf/udf_includes.hpp>
-#pragma nv_hdrstop
-#undef {0}
+  auto indices      = std::views::iota(size_t{0}, parameters.size());
+  auto declarations = detail::string_join(
+    indices, [&](auto i) { return std::format("{} arg_{}", parameters[i], i); }, ", ");
+  auto arguments =
+    detail::string_join(indices, [](auto i) { return std::format("arg_{}", i); }, ", ");
 
-namespace adapted {{
+  // Forward the UDF arguments to the adapted function.
+  auto source = std::format(R"CUDA(
+#include <jit/udf_abi.cuh>
+#pragma nv_hdrstop
+
+namespace cudf::jit::abi::adapted {{
 extern "C" __device__ cudf::errc {0}({1});
 }}
 
-extern "C" __device__ cudf::errc {3}({1}) {{ return adapted::{0}({2}); }}
+namespace cudf::jit::abi {{
+extern "C" __device__ cudf::errc {3}({1}) {{ return ::cudf::jit::abi::adapted::{0}({2}); }}
+}}
 )CUDA",
                             symbol,
                             declarations,

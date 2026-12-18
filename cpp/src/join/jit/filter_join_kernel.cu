@@ -11,9 +11,9 @@
 
 #include <cuda/std/algorithm.min.h>
 #include <cuda/std/limits>
-#include <cuda/std/optional>
 
 #include <jit/column_accessor.cuh>
+#include <jit/prediction.cuh>
 #include <jit/type_list.cuh>
 
 #pragma nv_hdrstop  // The above headers are used by the kernel below and need to be included before
@@ -54,38 +54,30 @@ __device__ void filter_join_kernel(cudf::thread_index_type num_pairs,
     // Row of each accessor's table: left (0), right (1), or the pair index for extra inputs (2).
     size_type const indices[]{left_row, right_row, static_cast<size_type>(i)};
 
-    if constexpr (is_null_aware) {
-      // Null-aware path: pass optional<T> inputs, get optional<bool> result
-      cuda::std::optional<OutputType> result{false};
-      auto row_status = Accessors::map([&]<typename... A>() {
-        return operation(
-          left_row, right_row, &result, A::nullable_element(columns, indices[A::table_index])...);
-      });
-      thread_status =
-        cuda::std::min(thread_status, detail::evaluation_status::make(row_status, left_row));
-      predicate_results[i] = result.has_value() && result.value();
-    } else {
-      // Non-null-aware path: if any input is null, predicate is false
-      auto any_null = Accessors::map(
-        [&]<typename... A>() { return (A::is_null(columns, indices[A::table_index]) || ...); });
+    if constexpr (!is_null_aware) {
+      auto any_null =
+        Accessors::any([&]<typename A> { return A::is_null(columns, indices[A::table_index]); });
       if (any_null) {
         predicate_results[i] = false;
         continue;
       }
-      OutputType result = false;
-      auto row_status   = Accessors::map([&]<typename... A>() {
-        return operation(
-          left_row, right_row, &result, A::element(columns, indices[A::table_index])...);
-      });
-      thread_status =
-        cuda::std::min(thread_status, detail::evaluation_status::make(row_status, left_row));
-      predicate_results[i] = result;
     }
+
+    cudf::jit::predication<is_null_aware, OutputType> result;
+    auto row_status = Accessors::map([&]<typename... A>() {
+      return operation(left_row,
+                       right_row,
+                       &result.value,
+                       A::template get<is_null_aware>(columns, indices[A::table_index])...);
+    });
+    thread_status =
+      cuda::std::min(thread_status, detail::evaluation_status::make(row_status, left_row));
+    predicate_results[i] = result.unwrap();
   }
 
   if (thread_status == detail::evaluation_status::success) { return; }
 
-  atomicMin(reinterpret_cast<unsigned long long*>(status), thread_status);
+  atomicMin(status, thread_status);
 }
 
 }  // namespace cudf::join::jit

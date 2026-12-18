@@ -522,9 +522,11 @@ function(precompile_fixed_width_kernel_fragments)
       ARRAY_IDS
       ${FRAGMENT_NAME}_FILE_INDEX
       ${FRAGMENT_NAME}_INSTANCE
+      ${FRAGMENT_NAME}_IS_INDEXED
       ARRAY_VALUES
       ${FILE_INDEX}
       "${INSTANCE}"
+      0
     )
 
   endforeach()
@@ -555,9 +557,11 @@ function(precompile_fixed_width_kernel_fragments)
         ARRAY_IDS
         ${FRAGMENT_NAME}_FILE_INDEX
         ${FRAGMENT_NAME}_INSTANCE
+        ${FRAGMENT_NAME}_IS_INDEXED
         ARRAY_VALUES
         ${FILE_INDEX}
         "${INSTANCE}"
+        0
       )
     endforeach()
   endforeach()
@@ -608,9 +612,11 @@ function(precompile_string_kernel_fragments)
         ARRAY_IDS
         ${FRAGMENT_NAME}_FILE_INDEX
         ${FRAGMENT_NAME}_INSTANCE
+        ${FRAGMENT_NAME}_IS_INDEXED
         ARRAY_VALUES
         ${FILE_INDEX}
         "${INSTANCE}"
+        0
       )
     endforeach()
   endforeach()

@@ -13,9 +13,6 @@
 
 namespace CUDF_EXPORT cudf {
 
-struct transform_input_spec;
-struct transform_output_spec;
-
 struct [[nodiscard]] jit_bundle_t {
  private:
   std::string install_dir_;
@@ -124,11 +121,7 @@ rtcx::blob get_kernel_fragment(std::string const& name,
 /// @brief Gets a forwarding adapter, or null if the UDF already exports target_symbol.
 rtcx::blob get_udf_adapter(std::string_view symbol,
                            std::string_view target_symbol,
-                           bool is_null_aware,
-                           std::span<transform_input_spec const> inputs,
-                           std::span<transform_output_spec const> outputs,
-                           bool use_physical_types,
-                           int32_t index_count);
+                           std::span<std::string const> parameters);
 
 /**
  * @brief Gets a kernel by linking together embedded binary fragments

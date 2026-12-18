@@ -1975,6 +1975,9 @@ TEST_F(StringsContainsTests, AnchorsMatchThompson)
       SCOPED_TRACE(pattern + " flags=" + std::to_string(static_cast<int>(f)));
       auto const gk_prog = cudf::strings::regex_program::create(pattern, f);
       auto const th_prog = create_thompson_program(pattern, f);
+      // the working-memory estimate is 0 only for a program that uses the Glushkov engine
+      EXPECT_EQ(gk_prog->compute_working_memory_size(1), 0);
+      EXPECT_GT(th_prog->compute_working_memory_size(1), 0);
 
       CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::contains_re(sv, *gk_prog),
                                      *cudf::strings::contains_re(sv, *th_prog));

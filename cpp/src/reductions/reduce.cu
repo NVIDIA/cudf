@@ -9,6 +9,7 @@
 #include "jit/reflect.hpp"
 #include "jit/util.hpp"
 #include "reductions/jit/reduce_kernel.cuh"
+#include "reductions/layout.hpp"
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
@@ -17,8 +18,6 @@
 #include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
-#include <cudf/detail/utilities/integer_utils.hpp>
-#include <cudf/detail/utilities/layout.hpp>
 #include <cudf/detail/utilities/strings.hpp>
 #include <cudf/errc.hpp>
 #include <cudf/null_mask.hpp>
@@ -30,6 +29,7 @@
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda/buffer>
+#include <cuda/cmath>
 #include <cuda/std/cstddef>
 #include <cuda/std/optional>
 #include <cuda/std/tuple>
@@ -57,7 +57,6 @@ namespace cudf {
 namespace {
 
 constexpr int32_t default_block_size    = 8 * detail::warp_size;
-constexpr int32_t max_block_size        = 1024;  // CUDA's maximum threads per block.
 constexpr int32_t reduction_table_index = 0;
 
 constexpr size_t small_state_bytes       = 64;
@@ -133,7 +132,12 @@ void perform_checks(reduce_udf const& udf,
                      std::invalid_argument);
         rows = view->size();
       }
+      if (std::holds_alternative<user_data>(input)) { continue; }
       auto const view = as_column_view(input);
+      CUDF_EXPECTS(is_fixed_width(view.type()) || is_dictionary(view.type()) ||
+                     view.type().id() == type_id::STRING,
+                   "JIT reduction inputs must be fixed-width, dictionary or string columns",
+                   std::invalid_argument);
       if (is_dictionary(view.type())) {
         CUDF_EXPECTS(view.num_children() == 2,
                      "Dictionary inputs must contain indices and keys children",
@@ -143,18 +147,16 @@ void perform_checks(reduce_udf const& udf,
   }
 }
 
-constexpr int32_t block_size_from_layout(detail::layout const& layout)
+// Wider states use smaller blocks to limit register pressure, and the widest skip warp shuffles.
+reduction_launch_config launch_config_of(detail::layout const& layout)
 {
-  // Select block size based on the layout size.
-  if (layout.size <= small_state_bytes) return default_block_size;
-  if (layout.size <= medium_state_bytes) return default_block_size / 2;
-  if (layout.size <= max_shuffle_state_bytes) return default_block_size / 4;
-  return detail::warp_size;
-}
-
-bool use_warp_reduce(detail::layout const& layout)
-{
-  return layout.size <= max_shuffle_state_bytes;
+  auto block_size = layout.size <= small_state_bytes         ? default_block_size
+                    : layout.size <= medium_state_bytes      ? default_block_size / 2
+                    : layout.size <= max_shuffle_state_bytes ? default_block_size / 4
+                                                             : detail::warp_size;
+  return {.block_size  = block_size,
+          .state_bytes = layout.size,
+          .warp_reduce = layout.size <= max_shuffle_state_bytes};
 }
 
 struct reflection {
@@ -169,27 +171,25 @@ struct reflection {
   struct kernel {
     std::vector<std::string> state_types{};
     detail::layout state_layout{};
-    int32_t block_size = default_block_size;
-    bool warp_reduce   = true;
+    reduction_launch_config config{};
     std::string instance{};
     std::vector<struct callback> callbacks{};
   };
 
   static std::vector<std::string> value_parameters(std::span<std::string const> types,
-                                                   std::span<uint8_t const> is_optional)
+                                                   bool optional)
   {
     std::vector<std::string> result;
-    for (size_t i = 0; i < types.size(); ++i) {
-      auto type = types[i];
-      result.push_back(is_optional[i] && type != "cudf::voidptr_t"
-                         ? rtcx::reflect_template("cuda::std::optional", types[i])
+    for (auto const& type : types) {
+      result.push_back(optional && type != "cudf::voidptr_t"
+                         ? rtcx::reflect_template("cuda::std::optional", type)
                          : type);
     }
     return result;
   }
 
   static std::pair<std::vector<std::string>, std::string> inputs(
-    std::span<reduce_input const> inputs, std::span<uint8_t const> is_optional)
+    std::span<reduce_input const> inputs, bool optional)
   {
     std::vector<std::string> input_types;
     std::vector<std::string> accessors;
@@ -211,12 +211,12 @@ struct reflection {
                                                  rtcx::reflect(reduction_table_index)));
     }
 
-    return {value_parameters(input_types, is_optional),
+    return {value_parameters(input_types, optional),
             rtcx::reflect_template("cudf::jit::type_list", accessors)};
   }
 
   static std::pair<std::vector<std::string>, std::string> outputs(
-    std::span<data_type const> outputs, std::span<uint8_t const> is_optional)
+    std::span<data_type const> outputs, bool optional)
   {
     std::vector<std::string> output_types;
     std::vector<std::string> accessors;
@@ -231,29 +231,26 @@ struct reflection {
         rtcx::reflect(false),
         rtcx::reflect(reduction_table_index)));
     }
-    return {value_parameters(output_types, is_optional),
+    return {value_parameters(output_types, optional),
             rtcx::reflect_template("cudf::jit::type_list", accessors)};
   }
 
-  static std::vector<std::string> state(std::span<data_type const> states,
-                                        std::span<uint8_t const> is_optional)
+  static std::vector<std::string> state(std::span<data_type const> states, bool optional)
   {
     std::vector<std::string> state_types;
     for (auto type : states) {
       state_types.push_back(type_to_name(jit::physical_type_of(type)));
     }
-    return value_parameters(state_types, is_optional);
+    return value_parameters(state_types, optional);
   }
 
-  static detail::layout state_layout(std::span<data_type const> states,
-                                     std::span<uint8_t const> is_optional)
+  static detail::layout state_layout(std::span<data_type const> states, bool optional)
   {
     auto layout = states.empty() ? detail::layout_of<cuda::std::tuple<>> : detail::layout{};
-    for (size_t i = 0; i < states.size(); ++i) {
-      auto field_layout = type_dispatcher(jit::physical_type_of(states[i]), [&]<typename T> {
-        return is_optional[i] ? detail::layout_of<cuda::std::optional<T>> : detail::layout_of<T>;
-      });
-      layout            = layout.extend(field_layout);
+    for (auto type : states) {
+      layout = layout.extend(type_dispatcher(jit::physical_type_of(type), [&]<typename T> {
+        return optional ? detail::layout_of<cuda::std::optional<T>> : detail::layout_of<T>;
+      }));
     }
     return layout.aligned();
   }
@@ -284,19 +281,12 @@ struct reflection {
                               std::span<data_type const> outputs,
                               bool optional_values)
   {
-    std::vector<uint8_t> input_is_optional(inputs.size(), optional_values);
-    std::vector<uint8_t> filter_input_is_optional(filter_inputs.size(), optional_values);
-    std::vector<uint8_t> state_is_optional(states.size(), optional_values);
-    std::vector<uint8_t> output_is_optional(outputs.size(), optional_values);
-
-    auto [input_types, input_accessors] = reflection::inputs(inputs, input_is_optional);
-    auto [filter_types, filter_accessors] =
-      reflection::inputs(filter_inputs, filter_input_is_optional);
-    auto [output_types, output_accessors] = reflection::outputs(outputs, output_is_optional);
-    auto state_types                      = reflection::state(states, state_is_optional);
-    auto layout                           = reflection::state_layout(states, state_is_optional);
-    auto block_size                       = block_size_from_layout(layout);
-    auto warp_reduce                      = use_warp_reduce(layout);
+    auto [input_types, input_accessors]   = reflection::inputs(inputs, optional_values);
+    auto [filter_types, filter_accessors] = reflection::inputs(filter_inputs, optional_values);
+    auto [output_types, output_accessors] = reflection::outputs(outputs, optional_values);
+    auto state_types                      = reflection::state(states, optional_values);
+    auto layout                           = reflection::state_layout(states, optional_values);
+    auto config                           = launch_config_of(layout);
 
     auto pointer_type    = [](auto const& type) { return type + "*"; };
     auto output_pointers = output_types | std::views::transform(pointer_type);
@@ -307,16 +297,15 @@ struct reflection {
     return {
       .state_types  = state_types,
       .state_layout = layout,
-      .block_size   = block_size,
-      .warp_reduce  = warp_reduce,
+      .config       = config,
       .instance =
         rtcx::reflect_template("cudf::jit::reduce_kernel",
                                rtcx::reflect(optional_values),
                                input_accessors,
                                filter_accessors,
                                output_accessors,
-                               rtcx::reflect(block_size),
-                               rtcx::reflect(warp_reduce),
+                               rtcx::reflect(config.block_size),
+                               rtcx::reflect(config.warp_reduce),
                                rtcx::reflect_template("cudf::jit::reduce::state", state_types)),
       .callbacks = {
         callback(
@@ -402,8 +391,8 @@ std::pair<kernel, reduction_launch_config> get_kernel(reduce_udf const& udf,
 
   auto spec = reflection::kernel(udf, inputs, filter_inputs, state_types, types, optional_values);
 
-  // The kernel depends only on canonical physical types and fixed callback entry points.
-  // Symbol forwarding is compiled separately; user-supplied UDF fragments are linked unchanged.
+  // The kernel depends only on physical types and fixed callback entry points. A separate adapter
+  // forwards those entry points to the user symbols, so user fragments link unchanged.
 
   auto type_defines = detail::string_join(
     spec.callbacks,
@@ -448,8 +437,7 @@ std::pair<kernel, reduction_launch_config> get_kernel(reduce_udf const& udf,
     fragments.push_back({fragment.data, jit::as_rtcx_binary_type(fragment.type), nullptr});
   }
 
-  return {get_lto_linked_kernel(path, {}, fragments),
-          {spec.block_size, spec.state_layout.size, spec.warp_reduce}};
+  return {get_lto_linked_kernel(path, {}, fragments), spec.config};
 }
 
 // Own all staging and device storage until output metadata has been read back.
@@ -474,9 +462,6 @@ struct scope_t {
   cuda::host_buffer<string_view> host_strings;
   cuda::host_buffer<detail::packed_evaluation_status> host_errors;
   cuda::device_buffer<detail::packed_evaluation_status> errors;
-  cuda::device_buffer<std::byte> partials;
-  cuda::device_buffer<std::byte> result;
-  cuda::device_buffer<std::byte> scratch;
   size_t filter_offset;
   cuda::stream_ref stream;
   memory_resources mr;
@@ -522,9 +507,6 @@ struct scope_t {
         cuda::no_init),
       host_errors(stream, get_pinned_memory_resource(), num_segments, cuda::no_init),
       errors(stream, mr.get_temporary_mr(), num_segments, cuda::no_init),
-      partials(stream, mr.get_temporary_mr(), state_buffer_env),
-      result(stream, mr.get_temporary_mr(), state_buffer_env),
-      scratch(stream, mr.get_temporary_mr(), state_buffer_env),
       filter_offset(inputs.size()),
       stream(stream),
       mr(mr)
@@ -647,38 +629,22 @@ void launch_reduce(kernel_ref kernel,
   auto stream = scope.stream;
   auto mr     = scope.mr.get_temporary_mr();
 
-  CUDF_EXPECTS(config.block_size >= detail::warp_size && config.block_size <= max_block_size &&
-                 (config.block_size & (config.block_size - 1)) == 0,
-               "Reduction block size must be a power of two between 32 and 1024",
-               std::invalid_argument);
-  CUDF_EXPECTS(
-    config.state_bytes > 0, "Reduction state size must be positive", std::invalid_argument);
-  CUDF_EXPECTS(num_rows >= 0, "Reduction row count must be nonnegative", std::invalid_argument);
-
+  // Small inputs use one block, which also finalizes, so no merge launch is needed. Larger grids
+  // are capped at the occupancy recommendation, and the grid-stride loop covers the remaining rows.
   auto occupancy = kernel.max_occupancy_config(0, config.block_size);
+  auto grid =
+    num_rows <= config.block_size * single_block_rows_per_thread
+      ? 1
+      : std::min<int32_t>(cuda::ceil_div(num_rows, config.block_size), occupancy.min_grid_size);
 
-  // Use a work-per-thread cutoff to keep small inputs in one block and avoid a merge launch.
-  // For larger inputs, cap the grid at the occupancy recommendation; grid-stride iteration
-  // covers the remaining rows while bounding partial-state storage and subsequent merge work.
-  auto grid = num_rows <= config.block_size * single_block_rows_per_thread
-                ? 1
-                : std::min<int32_t>(detail::div_rounding_up_safe(num_rows, config.block_size),
-                                    occupancy.min_grid_size);
-
-  // Empty inputs still need one block to initialize and finalize the identity state.
-  grid             = std::max(1, grid);
-  auto needs_merge = grid > 1;
-
-  scope.partials = cuda::device_buffer<std::byte>(
-    stream, mr, grid * config.state_bytes, cuda::no_init, state_buffer_env);
-  scope.result =
-    cuda::device_buffer<std::byte>(stream, mr, config.state_bytes, cuda::no_init, state_buffer_env);
-  scope.scratch = cuda::device_buffer<std::byte>(
-    stream,
-    mr,
-    config.warp_reduce ? 0 : config.state_bytes * grid * config.block_size,
-    cuda::no_init,
-    state_buffer_env);
+  // Deallocation is stream ordered, so these buffers outlive the launches below.
+  auto make_states = [&](size_t count) {
+    return cuda::device_buffer<std::byte>(
+      stream, mr, count * config.state_bytes, cuda::no_init, state_buffer_env);
+  };
+  auto partials = make_states(grid);
+  auto result   = make_states(1);
+  auto scratch  = make_states(config.warp_reduce ? 0 : grid * config.block_size);
 
   auto launch = [&](jit::reduce::phase phase,
                     bool finalize_inline,
@@ -698,15 +664,14 @@ void launch_reduce(kernel_ref kernel,
                        scope.output_views.data(),
                        source,
                        destination,
-                       scope.scratch.data(),
+                       scratch.data(),
                        scope.errors.data());
   };
 
-  launch(jit::reduce::phase::REDUCE, !needs_merge, num_rows, grid, nullptr, scope.partials.data());
+  launch(jit::reduce::phase::REDUCE, grid == 1, num_rows, grid, nullptr, partials.data());
 
-  if (needs_merge) {
-    launch(
-      jit::reduce::phase::GRID_MERGE, true, grid, 1, scope.partials.data(), scope.result.data());
+  if (grid > 1) {
+    launch(jit::reduce::phase::GRID_MERGE, true, grid, 1, partials.data(), result.data());
   }
 }
 

@@ -15,6 +15,7 @@
 #include <cudf/reduction.hpp>
 #include <cudf/udf.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/wrappers/timestamps.hpp>
 
 #include <rmm/cuda_device.hpp>
 
@@ -23,6 +24,7 @@
 #include <cudf_reduce_test_embed.hpp>
 
 #include <cstdint>
+#include <format>
 #include <iterator>
 #include <memory>
 #include <span>
@@ -124,26 +126,71 @@ TEST_F(ReduceUdf, ScalarOnly)
 
 TEST_F(ReduceUdf, WideOptionalState)
 {
-  constexpr int32_t fields      = 48;
-  constexpr int64_t sum_weights = fields * (fields + 1) / 2;
-  std::vector<cudf::data_type> states(fields, cudf::data_type{type_id::INT64});
+  // 8, 24 and 48 optional int64 fields use 128- and 64-thread blocks and the scratch reduction.
   cudf::data_type outputs[]{cudf::data_type{type_id::INT64}};
-  cudf::reduce_udf udf{.fragments     = lto_fragments(),
-                       .init          = "wide_init",
-                       .update        = "wide_update",
-                       .merge         = "wide_merge",
-                       .finalize      = "wide_finalize",
-                       .is_null_aware = cudf::null_aware::YES};
+  for (int32_t fields : {8, 24, 48}) {
+    SCOPED_TRACE(fields);
+    auto symbol = [&](std::string_view callback) {
+      return std::format("wide{}_{}", fields, callback);
+    };
+    auto init = symbol("init"), update = symbol("update"), merge = symbol("merge"),
+         finalize = symbol("finalize");
+    std::vector<cudf::data_type> states(fields, cudf::data_type{type_id::INT64});
+    cudf::reduce_udf udf{.fragments     = lto_fragments(),
+                         .init          = init,
+                         .update        = update,
+                         .merge         = merge,
+                         .finalize      = finalize,
+                         .is_null_aware = cudf::null_aware::YES};
+    int64_t const sum_weights = fields * (fields + 1) / 2;
 
-  for (int32_t rows : {0, 257, 100'003}) {
-    SCOPED_TRACE(rows);
-    std::vector<int32_t> values(rows, 1);
-    wrapper<int32_t> input(values.begin(), values.end());
-    cudf::reduce_input inputs[]{input};
-    auto result = cudf::reduce(udf, inputs, states, outputs);
-    ASSERT_EQ(result.size(), 1);
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[0], (wrapper<int64_t>{{rows * sum_weights}, {true}}));
+    for (int32_t rows : {0, 257, 100'003}) {
+      SCOPED_TRACE(rows);
+      std::vector<int32_t> values(rows, 1);
+      wrapper<int32_t> input(values.begin(), values.end());
+      cudf::reduce_input inputs[]{input};
+      auto result = cudf::reduce(udf, inputs, states, outputs);
+      ASSERT_EQ(result.size(), 1);
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[0], (wrapper<int64_t>{{rows * sum_weights}, {true}}));
+    }
   }
+}
+
+TEST_F(ReduceUdf, FloatAndTimestampState)
+{
+  // Enough rows to merge partial states, which passes each state by value.
+  constexpr int32_t rows = 100'003;
+
+  std::vector<double> halves(rows, 0.5);
+  wrapper<double> doubles(halves.begin(), halves.end());
+  cudf::reduce_input double_inputs[]{doubles};
+  data_type double_types[]{data_type{type_id::FLOAT64}};
+  cudf::reduce_udf double_sum{.fragments = lto_fragments(),
+                              .init      = "double_sum_init",
+                              .update    = "double_sum_update",
+                              .merge     = "double_sum_merge",
+                              .finalize  = "double_sum_finalize"};
+  auto result = cudf::reduce(double_sum, double_inputs, double_types, double_types);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[0], wrapper<double>{rows * 0.5});
+
+  // Negative timestamps check that the signed comparison survives the physical type.
+  std::vector<int64_t> ticks(rows);
+  for (int32_t i = 0; i < rows; ++i) {
+    ticks[i] = -1000 - i;
+  }
+  ticks.back() = -10;
+  cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t> timestamps(ticks.begin(),
+                                                                                 ticks.end());
+  cudf::reduce_input timestamp_inputs[]{timestamps};
+  data_type timestamp_types[]{data_type{type_id::TIMESTAMP_MILLISECONDS}};
+  cudf::reduce_udf timestamp_max{.fragments = lto_fragments(),
+                                 .init      = "timestamp_max_init",
+                                 .update    = "timestamp_max_update",
+                                 .merge     = "timestamp_max_merge",
+                                 .finalize  = "timestamp_max_finalize"};
+  result = cudf::reduce(timestamp_max, timestamp_inputs, timestamp_types, timestamp_types);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *result[0], (cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t>{-10}));
 }
 
 TEST_F(ReduceUdf, NullHandling)
@@ -333,6 +380,9 @@ TEST_F(ReduceUdf, Assertions)
 
   // Input columns must have matching row counts.
   EXPECT_THROW(cudf::reduce(udf, mismatched, state_types, output_types), std::invalid_argument);
+  // A misspelled callback symbol fails to link.
+  EXPECT_THROW(cudf::reduce(sum_count_avg_udf("missing_update"), inputs, state_types, output_types),
+               std::exception);
   // Supplying filter inputs requires an explicit predicate, even when lengths match.
   EXPECT_THROW(cudf::reduce(udf, inputs, state_types, output_types, inputs), std::invalid_argument);
   auto filtered   = udf;
@@ -345,6 +395,13 @@ TEST_F(ReduceUdf, UnsupportedTypes)
 {
   wrapper<int32_t> values{1, 2, 3};
   cudf::reduce_input inputs[]{values};
+  // Inputs must be fixed-width, dictionary or string columns.
+  cudf::test::lists_column_wrapper<int32_t> lists{{1, 2}, {3}};
+  cudf::reduce_input list_inputs[]{lists};
+  EXPECT_THROW(
+    cudf::reduce(sum_count_avg_udf("sum_update"), list_inputs, state_types, output_types),
+    std::invalid_argument);
+
   for (auto type : {type_id::EMPTY, type_id::DICTIONARY32, type_id::LIST, type_id::STRUCT}) {
     SCOPED_TRACE(static_cast<int32_t>(type));
     data_type unsupported[]{data_type{type}};

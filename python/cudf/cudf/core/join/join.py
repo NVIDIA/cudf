@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import itertools
+from collections.abc import Iterable, Mapping, Set
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -12,6 +13,7 @@ from pandas.errors import MergeError
 import pylibcudf as plc
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import sorting
 from cudf.core.column import ColumnBase, access_columns
 from cudf.core.copy_types import GatherMap
@@ -34,6 +36,19 @@ if TYPE_CHECKING:
 
 
 class Merge:
+    @staticmethod
+    def _validate_suffixes(suffixes):
+        # Leave ordered iterators untouched until overlapping columns need them.
+        if (
+            not isinstance(suffixes, Iterable)
+            or isinstance(suffixes, (str, bytes, Mapping, Set))
+            or getattr(suffixes, "ndim", 1) == 0
+        ):
+            raise TypeError(
+                f"Passing 'suffixes' as a {type(suffixes)}, is not supported. "
+                "Provide 'suffixes' as a tuple instead."
+            )
+
     @staticmethod
     def _joiner(
         lhs: list[ColumnBase],
@@ -103,7 +118,7 @@ class Merge:
             are to be used as join keys in order.
         how : string
             The type of join. Possible values are
-            'inner', 'outer', 'left', 'leftsemi' and 'leftanti'
+            'inner', 'outer', 'left', 'right', 'leftsemi' and 'leftanti'
         sort : bool
             Boolean flag indicating if the output Frame is to be
             sorted on the output's join keys, in left to right order.
@@ -111,6 +126,13 @@ class Merge:
             Left and right suffixes specified together, unpacked into lsuffix
             and rsuffix.
         """
+        # A scalar label such as 0 or "" still specifies a join key.
+        on = _coerce_to_tuple(on) if on is not None else ()
+        left_on = _coerce_to_tuple(left_on) if left_on is not None else ()
+        right_on = _coerce_to_tuple(right_on) if right_on is not None else ()
+        self._right_join = how == "right"
+        if self._right_join:
+            how = "left"
         self._validate_merge_params(
             lhs,
             rhs,
@@ -122,6 +144,12 @@ class Merge:
             how=how,
             suffixes=suffixes,
         )
+
+        # Execute a right join as a left join with swapped operands.
+        if self._right_join:
+            lhs, rhs = rhs, lhs
+            left_on, right_on = right_on, left_on
+            left_index, right_index = right_index, left_index
 
         self.lhs = lhs.copy(deep=False)
         self.rhs = rhs.copy(deep=False)
@@ -170,7 +198,6 @@ class Merge:
             "left",
             "right",
         }
-        self.lsuffix, self.rsuffix = suffixes
 
         # Record whether the caller passed the ``left_index``/``right_index``
         # boolean flags. This is distinct from ``_using_{left,right}_index``
@@ -186,34 +213,22 @@ class Merge:
         # don't have any other args, so we can apply it directly to left_on and
         # right_on.
         self._using_left_index = bool(left_index)
-        left_on = (
-            lhs.index._column_names
-            if left_index
-            else left_on
-            if left_on
-            else on
-        )
+        left_on = lhs.index._column_names if left_index else left_on or on
         self._using_right_index = bool(right_index)
-        right_on = (
-            rhs.index._column_names
-            if right_index
-            else right_on
-            if right_on
-            else on
-        )
+        right_on = rhs.index._column_names if right_index else right_on or on
 
         if left_on or right_on:
             self._left_keys = [
                 _ColumnIndexer(name=on)
                 if not self._using_left_index and on in lhs._data
                 else _IndexIndexer(name=on)
-                for on in (_coerce_to_tuple(left_on) if left_on else [])
+                for on in left_on
             ]
             self._right_keys = [
                 _ColumnIndexer(name=on)
                 if not self._using_right_index and on in rhs._data
                 else _IndexIndexer(name=on)
-                for on in (_coerce_to_tuple(right_on) if right_on else [])
+                for on in right_on
             ]
             if len(self._left_keys) != len(self._right_keys):
                 raise ValueError(
@@ -233,12 +248,14 @@ class Merge:
             # order -- and hence the sorted output of an outer merge --
             # vary with the process hash seed). A cross join has no keys:
             # same-named columns are kept from both sides and suffixed.
-            right_names = set(rhs._column_names)
+            first, second = (rhs, lhs) if self._right_join else (lhs, rhs)
             on_names = (
                 []
                 if how == "cross"
                 else [
-                    name for name in lhs._column_names if name in right_names
+                    name
+                    for name in first._column_names
+                    if name in second._data
                 ]
             )
             self._left_keys = [_ColumnIndexer(name=on) for on in on_names]
@@ -246,21 +263,35 @@ class Merge:
             self._using_left_index = False
             self._using_right_index = False
 
-        self._key_columns_with_same_name = (
-            set(_coerce_to_tuple(on))
-            if on
-            else {
-                lkey.name
-                for lkey, rkey in zip(
-                    self._left_keys, self._right_keys, strict=True
+        self._key_columns_with_same_name = {
+            lk.name
+            for lk, rk in zip(self._left_keys, self._right_keys, strict=True)
+            if not (left_index or right_index) and lk.name == rk.name
+        }
+
+        # Duplicate key columns are removed before validating suffixes.
+        self._cols_to_suffix = (
+            set(lhs._data) & set(rhs._data)
+        ) - self._key_columns_with_same_name
+        self.lsuffix = self.rsuffix = None
+        if self._cols_to_suffix:
+            self.lsuffix, self.rsuffix = suffixes
+            if not (self.lsuffix or self.rsuffix):
+                raise ValueError(
+                    "there are overlapping columns but "
+                    "lsuffix and rsuffix are not defined"
                 )
-                if lkey.name == rkey.name
-                and not (
-                    isinstance(lkey, _IndexIndexer)
-                    or isinstance(rkey, _IndexIndexer)
-                )
-            }
-        )
+            if self._right_join:
+                self.lsuffix, self.rsuffix = self.rsuffix, self.lsuffix
+
+    def _output_name(self, name, *, left):
+        if name not in self._cols_to_suffix or self.how in {
+            "leftsemi",
+            "leftanti",
+        }:
+            return name
+        suffix = self.lsuffix if left else self.rsuffix
+        return name if suffix is None else f"{name}{suffix}"
 
     def _gather_maps(self, left_cols, right_cols):
         # Produce gather maps for the join, optionally reordering to
@@ -311,6 +342,18 @@ class Merge:
                 stable=True,
             )
         ]
+
+    def _key_pairs(self):
+        for left_key, right_key in zip(
+            self._left_keys, self._right_keys, strict=True
+        ):
+            matches_missing = PANDAS_GE_31 and (
+                isinstance(left_key, _IndexIndexer)
+                and isinstance(self.lhs.index, cudf.MultiIndex)
+                or isinstance(right_key, _IndexIndexer)
+                and isinstance(self.rhs.index, cudf.MultiIndex)
+            )
+            yield left_key, right_key, matches_missing
 
     def perform_merge(self) -> DataFrame:
         left_join_cols = []
@@ -551,62 +594,42 @@ class Merge:
         # Merge the DataFrames `left_result` and `right_result` into a single
         # `DataFrame`, suffixing column names if necessary.
 
-        # If two key columns have the same name, a single output column appears
-        # in the result. For all non-outer join types, the key column from the
-        # rhs is simply dropped. For outer joins, the two key columns are
-        # combined by filling nulls in the left key column with corresponding
-        # values from the right key column:
-        if self.how == "outer":
-            for lkey, rkey in zip(
-                self._left_keys, self._right_keys, strict=True
+        # Fill the surviving key column from the opposite side. A named
+        # index level can supply the key even without an explicit index flag.
+        named_keys = {}
+        for pos, (lkey, rkey, _) in enumerate(self._key_pairs()):
+            common_outer_key = self.how == "outer" and lkey.name == rkey.name
+            if (
+                isinstance(lkey, _IndexIndexer)
+                and isinstance(rkey, _ColumnIndexer)
+                and (self._left_index_flag or lkey.name == rkey.name)
             ):
-                if lkey.name == rkey.name:
-                    # fill nulls in lhs from values in the rhs
-                    lkey.set(
-                        left_result,
-                        lkey.get(left_result).fillna(rkey.get(right_result)),
-                    )
-
-        # For a single-flag mixed merge (left_on + right_index, or
-        # left_index + right_on), pandas fills the surviving column key with
-        # the opposite frame's index values for the unmatched rows.
-        if self._left_index_flag != self._right_index_flag:
-            for lkey, rkey in zip(
-                self._left_keys, self._right_keys, strict=True
+                if rkey.name in named_keys:
+                    continue
+                key, other = rkey, lkey
+                primary, secondary = right_result, left_result
+                insert = not self._left_index_flag and not self._right_join
+            elif common_outer_key or (
+                self._right_index_flag and isinstance(lkey, _ColumnIndexer)
             ):
-                if self._right_index_flag and isinstance(lkey, _ColumnIndexer):
-                    lkey.set(
-                        left_result,
-                        lkey.get(left_result).fillna(rkey.get(right_result)),
-                    )
-                elif self._left_index_flag and isinstance(
-                    rkey, _ColumnIndexer
-                ):
-                    rkey.set(
-                        right_result,
-                        rkey.get(right_result).fillna(lkey.get(left_result)),
-                    )
+                key, other = lkey, rkey
+                primary, secondary = left_result, right_result
+                insert = False
+            else:
+                continue
 
-        # All columns from the left table make it into the output. Non-key
-        # columns that share a name with a column in the right table are
-        # suffixed with the provided suffix.
-        common_names = set(left_result._column_names) & set(
-            right_result._column_names
-        )
-
-        cols_to_suffix = (
-            common_names
-            if self.how == "cross"
-            else common_names - self._key_columns_with_same_name
-        )
-
-        def _suffixed(name, suffix):
-            # Mirror pandas: a ``None`` suffix leaves the label (and its type,
-            # e.g. an integer column name) unchanged, while a string suffix is
-            # appended (coercing the label to a string).
-            if name in cols_to_suffix and suffix is not None:
-                return f"{name}{suffix}"
-            return name
+            # Even an empty suffix converts a numeric label to a string.
+            if not insert and key.name in self._cols_to_suffix:
+                on_left = key is lkey
+                if self._output_name(key.name, left=not on_left) == key.name:
+                    # The other payload keeps the label, so skip key conversion.
+                    continue
+                insert = self._output_name(key.name, left=on_left) != key.name
+            column = key.get(primary).fillna(other.get(secondary))
+            if insert:
+                named_keys[key.name] = (pos, column)
+            else:
+                key.set(primary, column)
 
         # All left columns appear in the output; right key columns that share a
         # name with a left key *column* are dropped (their values come from the
@@ -618,19 +641,21 @@ class Merge:
         right_items = [
             (name, col)
             for name, col in right_result._column_labels_and_values
-            if name not in common_names
-            or self.how == "cross"
-            or name not in self._key_columns_with_same_name
+            if (name not in named_keys or name in self._cols_to_suffix)
+            and not (
+                name in left_result._data
+                and name in self._key_columns_with_same_name
+            )
         ]
         left_names = [name for name, _ in left_items]
         right_names = [name for name, _ in right_items]
-        llabels = [_suffixed(name, self.lsuffix) for name in left_names]
-        rlabels = [_suffixed(name, self.rsuffix) for name in right_names]
+        llabels = [self._output_name(name, left=True) for name in left_names]
+        rlabels = [self._output_name(name, left=False) for name in right_names]
 
         # pandas raises MergeError when suffixing would introduce a duplicate
         # column label that was not already duplicated in the inputs.
         self._check_duplicate_output_labels(
-            left_names, right_names, llabels, rlabels, cols_to_suffix
+            left_names, right_names, llabels, rlabels, self._cols_to_suffix
         )
 
         # pandas permits some duplicate output labels (e.g. two ``B_x`` columns
@@ -661,6 +686,30 @@ class Merge:
                 strict=True,
             )
         }
+
+        if self._right_join:
+            # Undo the swap using the original column order. A named level
+            # with no column on the original left goes at its key position.
+            order = [
+                self._output_name(name, left=False)
+                for name in self.rhs._column_names
+            ]
+            order.extend(
+                name
+                for name in llabels
+                if name not in self._key_columns_with_same_name
+            )
+            # Index-only pairs count toward the key's insertion position.
+            for pos, (lk, rk, _) in enumerate(self._key_pairs()):
+                if (
+                    isinstance(lk, _ColumnIndexer)
+                    and isinstance(rk, _IndexIndexer)
+                    and lk.name == rk.name
+                    and not self._right_index_flag
+                    and lk.name not in order
+                ):
+                    named_keys.setdefault(lk.name, (pos, data[lk.name]))
+            data = {name: data[name] for name in order}
 
         # determine if the result has multiindex columns.  The result
         # of a join has a MultiIndex as its columns if:
@@ -731,15 +780,17 @@ class Merge:
             if index_side_unmatched:
                 index = self._promote_index_with_nulls(index)
 
-        # Construct result from data and index:
-        return (
-            left_result._data.__class__(
-                data=data,
-                multiindex=multiindex_columns,
-                rangeindex=rangeindex_columns,
-            ),
-            index,
+        output = left_result._data.__class__(
+            data=data,
+            multiindex=multiindex_columns,
+            rangeindex=rangeindex_columns,
         )
+        for name, (pos, column) in named_keys.items():
+            # pandas assigns a generated label only to newly inserted keys.
+            output.insert(
+                name or f"key_{pos}", column, loc=min(pos, len(output))
+            )
+        return output, index
 
     def _sort_result(self, result: DataFrame) -> DataFrame:
         # Pandas sorts on the key columns in the
@@ -817,13 +868,7 @@ class Merge:
                 f"right_index parameter must be of type bool, not "
                 f"{type(right_index)}"
             )
-        # ``suffixes`` must be an ordered pair; pandas rejects unordered/mapping
-        # containers such as sets and dicts.
-        if not isinstance(suffixes, (list, tuple)):
-            raise TypeError(
-                f"Passing 'suffixes' as a {type(suffixes)}, is not supported. "
-                "Provide 'suffixes' as a tuple instead."
-            )
+        Merge._validate_suffixes(suffixes)
         # We must actually support the requested merge type
         if how not in {
             "left",
@@ -848,9 +893,6 @@ class Merge:
                     'Can only pass argument "on" OR "left_index" '
                     'and "right_index", not a combination of both.'
                 )
-            else:
-                # the validity of 'on' being checked by _Indexer
-                return
         elif left_on and left_index:
             raise ValueError(
                 'Can only pass argument "left_on" OR "left_index" not both.'
@@ -860,31 +902,18 @@ class Merge:
                 'Can only pass argument "right_on" OR "right_index" not both.'
             )
 
-        # Can't merge on a column name that is present in both a frame and its
-        # indexes.
+        # Internal MultiIndex labels can be integers for unnamed levels.
+        # Only actual level names can make a column reference ambiguous.
+        for frame, keys in ((lhs, on or left_on), (rhs, on or right_on)):
+            for key in keys:
+                if key in frame._data and key in frame.index.names:
+                    raise ValueError(
+                        f"'{key}' is both an index level and a "
+                        "column label, which is ambiguous."
+                    )
         if on:
-            for key in on:
-                if (key in lhs._data and key in lhs.index._data) or (
-                    key in rhs._data and key in rhs.index._data
-                ):
-                    raise ValueError(
-                        f"{key} is both an index level and a "
-                        "column label, which is ambiguous."
-                    )
-        if left_on:
-            for key in left_on:
-                if key in lhs._data and key in lhs.index._data:
-                    raise ValueError(
-                        f"{key} is both an index level and a "
-                        "column label, which is ambiguous."
-                    )
-        if right_on:
-            for key in right_on:
-                if key in rhs._data and key in rhs.index._data:
-                    raise ValueError(
-                        f"{key} is both an index level and a "
-                        "column label, which is ambiguous."
-                    )
+            # Explicit keys can refer to levels even without common columns.
+            return
 
         # Can't merge on unnamed Series
         if (isinstance(lhs, Series) and not lhs.name) or (
@@ -900,22 +929,6 @@ class Merge:
             and len(same_named_columns) == 0
         ):
             raise ValueError("No common columns to perform merge on")
-
-        lsuffix, rsuffix = suffixes
-        for name in same_named_columns:
-            if name == left_on == right_on:
-                continue
-            elif left_on and right_on:
-                if (name in left_on and name in right_on) and (
-                    left_on.index(name) == right_on.index(name)
-                ):
-                    continue
-            else:
-                if not (lsuffix or rsuffix):
-                    raise ValueError(
-                        "there are overlapping columns but "
-                        "lsuffix and rsuffix are not defined"
-                    )
 
         if (
             isinstance(lhs, DataFrame)

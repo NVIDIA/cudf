@@ -11,6 +11,47 @@ from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 
 
+@pytest.mark.parametrize("ufunc", [np.isnan, np.isfinite, np.sqrt])
+def test_dataframe_ufunc_keeps_each_column_mask(ufunc):
+    expected_source = pd.DataFrame(
+        {"a": [1, None, 3], "b": [None, 2, 3]}, dtype="Int64"
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = ufunc(cudf.from_pandas(expected_source))
+    expected = ufunc(expected_source)
+    if isinstance(expected, tuple):
+        for left, right in zip(expected, actual, strict=True):
+            assert_eq(left, right)
+    else:
+        assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow ufunc semantics"
+)
+@pytest.mark.parametrize("ufunc", [np.isnan, np.isfinite, np.sqrt, np.modf])
+@pytest.mark.parametrize("physical_dtype", [pa.float32(), pa.float64()])
+def test_arrow_ufunc_distinguishes_nan_and_na(ufunc, physical_dtype):
+    with (
+        pd.option_context("future.distinguish_nan_and_na", True),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        expected_source = pd.DataFrame(
+            {"a": [1.0, np.nan, None], "b": [None, 4.0, np.nan]},
+            dtype=pd.ArrowDtype(physical_dtype),
+        )
+        if ufunc is np.modf:
+            expected_source = expected_source["a"]
+        actual_source = cudf.from_pandas(expected_source, nan_as_null=False)
+        actual = ufunc(actual_source)
+        expected = ufunc(expected_source)
+        if isinstance(expected, tuple):
+            for left, right in zip(expected, actual, strict=True):
+                assert_eq(left, right)
+        else:
+            assert_eq(expected, actual)
+
+
 @pytest.mark.skipif(
     not PANDAS_GE_31, reason="pandas 3.1 Arrow NaN/NA semantics"
 )
@@ -47,6 +88,45 @@ def test_arrow_dropna_and_sum(distinguish):
         assert_eq(actual.dropna(), expected.dropna())
         assert_eq(
             actual.dropna(axis=1, thresh=2), expected.dropna(axis=1, thresh=2)
+        )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow NaN/NA semantics"
+)
+@pytest.mark.parametrize("distinguish", [True, False])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_mixed_arrow_comparison_preserves_valid_nan(distinguish, reverse):
+    with (
+        pd.option_context("future.distinguish_nan_and_na", distinguish),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        left = pd.Series([np.nan, 1.0, 1.0])
+        right = pd.Series([1.0, 1.0, None], dtype="double[pyarrow]")
+        actual_left = cudf.from_pandas(left, nan_as_null=False)
+        actual_right = cudf.from_pandas(right, nan_as_null=False)
+        if reverse:
+            left, right = right, left
+            actual_left, actual_right = actual_right, actual_left
+        assert_eq(actual_left == actual_right, left == right)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow NaN/NA semantics"
+)
+@pytest.mark.parametrize("distinguish", [True, False])
+def test_arrow_arithmetic_result_validity(distinguish):
+    with (
+        pd.option_context("future.distinguish_nan_and_na", distinguish),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        source = pd.Series([np.nan, None, 3.0], dtype="double[pyarrow]")
+        result = cudf.from_pandas(source, nan_as_null=False) + 1.0
+        expected = source + 1.0
+        assert_eq(result, expected)
+        assert (
+            result.to_arrow().is_valid().to_pylist()
+            == expected.array.__arrow_array__().is_valid().to_pylist()
         )
 
 
@@ -137,6 +217,42 @@ def test_arrow_float_cast_preserves_source_validity(nan_as_null):
     not PANDAS_GE_31, reason="pandas 3.1 masked float NaN policy"
 )
 @pytest.mark.parametrize("dtype", ["Float32", "Float64"])
+@pytest.mark.parametrize(
+    "create_distinct,compute_distinct",
+    [(False, True), (True, False), (True, True)],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_masked_float_binary_operations_preserve_validity(
+    dtype, create_distinct, compute_distinct, reverse
+):
+    option = "future.distinguish_nan_and_na"
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pd.option_context(option, create_distinct):
+            source = pd.Series([np.nan, 1.0, pd.NA], dtype=dtype)
+            actual = cudf.from_pandas(source, nan_as_null=False)
+        other = pd.Series([1.0, np.nan, 2.0])
+        gpu_other = cudf.from_pandas(other, nan_as_null=False)
+        with pd.option_context(option, compute_distinct):
+            lhs, rhs = (other, source) if reverse else (source, other)
+            gpu_lhs, gpu_rhs = (
+                (gpu_other, actual) if reverse else (actual, gpu_other)
+            )
+            for expected, result in (
+                (lhs == rhs, gpu_lhs == gpu_rhs),
+                (lhs < rhs, gpu_lhs < gpu_rhs),
+                (lhs + rhs, gpu_lhs + gpu_rhs),
+                (source + 1, actual + 1),
+            ):
+                assert_eq(result, expected)
+                assert result.to_arrow().is_valid().to_pylist() == (
+                    expected.array.__arrow_array__().is_valid().to_pylist()
+                )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 masked float NaN policy"
+)
+@pytest.mark.parametrize("dtype", ["Float32", "Float64"])
 @pytest.mark.parametrize("distinguish", [False, True])
 @pytest.mark.parametrize("skipna", [False, True])
 def test_masked_float_scalar_reductions(dtype, distinguish, skipna):
@@ -186,3 +302,20 @@ def test_nullable_float_hasnans_uses_current_bitmap_policy(dtype):
             missing = not compatible and dtype == "Float64"
             assert actual.hasnans is missing
             assert index.hasnans is missing
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow ufunc semantics"
+)
+@pytest.mark.parametrize("distinguish", [False, True])
+def test_arrow_ufunc_invalid_result(distinguish):
+    with (
+        pd.option_context("future.distinguish_nan_and_na", distinguish),
+        cudf.option_context("mode.pandas_compatible", True),
+        np.errstate(invalid="ignore"),
+    ):
+        source = pd.Series([-1.0, 4.0], dtype="double[pyarrow]")
+        expected = np.sqrt(source)
+        actual = np.sqrt(cudf.from_pandas(source))
+        assert_eq(actual.isna(), expected.isna())
+        assert_eq(actual, expected)

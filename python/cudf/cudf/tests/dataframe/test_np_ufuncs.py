@@ -5,10 +5,12 @@ import operator
 from functools import reduce
 
 import numpy as np
+import pandas as pd
 import pytest
 from packaging.version import parse
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 from cudf.testing._utils import (
     gen_rand_ufunc_input,
@@ -132,3 +134,31 @@ def test_ufunc_dataframe(request, numpy_ufunc, has_nulls, indexed):
             else:
                 expect[mask] = np.nan
         assert_eq(got, expect, check_exact=False)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="configurable masked float NaNs")
+@pytest.mark.parametrize("distinguish", [False, True])
+@pytest.mark.parametrize("dtype", ["Int16", "UInt64", "Float32", "Float64"])
+@pytest.mark.parametrize("box", [pd.Index, pd.Series])
+def test_nullable_transcendental_result_mask(distinguish, dtype, box):
+    values = [0, 2, None]
+    if dtype.startswith("Float"):
+        values.append(np.nan)
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pd.option_context("future.distinguish_nan_and_na", True),
+    ):
+        source = box(pd.array(values, dtype=dtype), name="value")
+        native = cudf.from_pandas(source)
+        with (
+            pd.option_context("future.distinguish_nan_and_na", distinguish),
+            np.errstate(invalid="ignore"),
+        ):
+            expected = np.arcsin(source)
+            actual = np.arcsin(native)
+            assert actual.dtype == expected.dtype
+            assert (
+                actual.to_arrow().is_null().to_pylist()
+                == expected.isna().tolist()
+            )
+            assert_eq(actual, expected)

@@ -534,7 +534,6 @@ def print_plugin_entries(
     *,
     include_indirect: bool,
 ) -> None:
-    skipped = frozenset(plugin["NODEIDS_TO_SKIP"]) if plugin else frozenset()
     skipped_paths = tuple(plugin["NODEIDS_PATHS_TO_SKIP"]) if plugin else ()
     collected_by_test = defaultdict(list)
     for node_id in collected:
@@ -550,16 +549,18 @@ def print_plugin_entries(
         )
         if not flagged:
             continue
+        candidates = {
+            node_id: test.skip_reason
+            for test in flagged
+            for node_id in collected_by_test.get(test.test_id, ())
+            if plugin is None or plugin["_nodeid_skip_reason"](node_id) is None
+        }
+        if not candidates:
+            continue
         if len(flagged) == len(tests):
             paths[file] = flagged[0].skip_reason
             continue
-        node_ids.update(
-            (node_id, test.skip_reason)
-            for test in flagged
-            for node_id in collected_by_test.get(test.test_id, ())
-            if node_id not in skipped
-            and not any(node_id.startswith(path) for path in skipped_paths)
-        )
+        node_ids.update(candidates)
     print(  # noqa: T201
         "# NODEIDS_PATHS_TO_SKIP candidates (every test function in the "
         "file is flagged)"

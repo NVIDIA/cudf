@@ -70,7 +70,7 @@ rm -rf "${REPO_ROOT}/java/target"
 
 pushd "${REPO_ROOT}/java" >/dev/null
 set +e
-timeout 30m mvn -B test -Ppackaged-jar-tests \
+timeout 15m mvn -B test -Ppackaged-jar-tests \
   "-Dcudf.jar.path=${PRODUCT_JAR}" \
   "-DCUDF_JNI_ENABLE_PROFILING=OFF"
 EXITCODE=$?

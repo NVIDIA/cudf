@@ -1,14 +1,87 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import operator
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import cudf
 from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        operator.eq,
+        operator.ne,
+        operator.lt,
+        operator.le,
+        operator.gt,
+        operator.ge,
+    ],
+)
+@pytest.mark.parametrize("left_dtype", ["int64", "float64"])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        "Int8",
+        "UInt64",
+        "Float32",
+        pd.ArrowDtype(pa.int32()),
+        pd.ArrowDtype(pa.float64()),
+    ],
+)
+def test_numpy_series_comparison_with_nullable_series(op, left_dtype, dtype):
+    left = pd.Series([1, 2, 3], dtype=left_dtype)
+    if left_dtype == "float64":
+        left.iloc[0] = np.nan
+    right = pd.Series([1, 2, None], dtype=dtype)
+    expected = op(left, right)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = op(cudf.from_pandas(left), cudf.from_pandas(right))
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "dtype", ["bool", "boolean", pd.ArrowDtype(pa.bool_())]
+)
+@pytest.mark.parametrize(
+    "data", [[[True, None], [False, None]], [[None, None], [None, None]]]
+)
+def test_boolean_frame_constructor_preserves_nullable_mask(dtype, data):
+    expected = pd.DataFrame(data, dtype=dtype)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.DataFrame(data, dtype=dtype)
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("source_dtype", ["str", "string"])
+@pytest.mark.parametrize("dtype", ["boolean", pd.ArrowDtype(pa.bool_())])
+@pytest.mark.parametrize("start,stop", [(0, 6), (1, 5), (2, 6)])
+def test_nullable_boolean_cast_preserves_sliced_string_mask(
+    source_dtype, dtype, start, stop
+):
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = (
+            cudf.Series(["", None, "x", "", None, "y"], dtype=source_dtype)
+            .iloc[start:stop]
+            .astype(dtype)
+        )
+    # cuDF uses string truthiness here. pandas rejects these strings
+    # with TypeError (boolean) or ArrowInvalid (bool[pyarrow]).
+    source = pd.Series(
+        ["", None, "x", "", None, "y"], dtype=source_dtype
+    ).iloc[start:stop]
+    with pytest.raises(
+        pa.ArrowInvalid if isinstance(dtype, pd.ArrowDtype) else TypeError
+    ):
+        source.astype(dtype)
+    assert_eq(actual.isna(), source.isna())
+    assert_eq(actual.dropna(), source.dropna().astype(bool).astype(dtype))
 
 
 @pytest.mark.parametrize("source_dtype", ["float32", "float64"])
@@ -75,3 +148,18 @@ def test_nullable_cumsum_valid_nan(skipna, masked):
         expected = values.cumsum(skipna=skipna)
         assert_eq(actual, expected)
         assert_eq(actual.isna(), expected.isna())
+
+
+@pytest.mark.parametrize("method", ["truediv", "rtruediv"])
+@pytest.mark.parametrize("other", [False, np.bool_(True), pd.NA, 2])
+def test_nullable_boolean_division(method, other):
+    series = pd.Series([True, False, None], dtype="boolean")
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(series)
+        try:
+            expected = getattr(series, method)(other)
+        except NotImplementedError:
+            with pytest.raises(NotImplementedError, match="bool dtypes"):
+                getattr(actual, method)(other)
+        else:
+            assert_eq(expected, getattr(actual, method)(other))

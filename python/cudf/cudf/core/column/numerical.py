@@ -417,6 +417,19 @@ class NumericalColumn(NumericalBaseColumn):
         }
         out_dtype = None
         if op in {"__truediv__", "__rtruediv__"}:
+            # Check before promotion erases the BooleanDtype.
+            if isinstance(self.dtype, pd.BooleanDtype) and (
+                isinstance(other, (bool, np.bool_))
+                or other is pd.NA
+                or (
+                    isinstance(other, NumericalColumn)
+                    and other.dtype.kind == "b"
+                    and not isinstance(other.dtype, pd.ArrowDtype)
+                )
+            ):
+                raise NotImplementedError(
+                    f"operator '{op[2:-2]}' not implemented for bool dtypes"
+                )
             # Division with integer types results in a suitable float.
             if truediv_type := int_float_dtype_mapping.get(
                 self.dtype.numpy_dtype.type
@@ -463,6 +476,15 @@ class NumericalColumn(NumericalBaseColumn):
             if isinstance(other, pa.Scalar)
             else other.dtype
         )
+        if (
+            op in cmp_ops
+            and not isinstance(other, cudf.core.column.CategoricalColumn)
+            and not is_pandas_nullable_extension_dtype(self.dtype)
+            and is_pandas_nullable_extension_dtype(other_cudf_dtype)
+        ):
+            out_dtype = get_dtype_of_same_kind(
+                other_cudf_dtype, np.dtype(np.bool_)
+            )
         self_is_arrow = isinstance(self.dtype, pd.ArrowDtype)
         other_is_arrow = isinstance(other_cudf_dtype, pd.ArrowDtype)
         if self_is_arrow or other_is_arrow:
@@ -681,9 +703,11 @@ class NumericalColumn(NumericalBaseColumn):
         if (
             is_pandas_nullable_extension_dtype(out_dtype)
             and out_dtype.kind == "f"
+            and not (
+                distinguish_arrow_nan(out_dtype)
+                or distinguish_masked_float_nan(out_dtype)
+            )
         ):
-            # If the output dtype is a pandas nullable extension type,
-            # we need to ensure that the result is a NumericalColumn.
             res = res.nans_to_nulls()
         if op in {"__truediv__", "__floordiv__"}:
             rhs_all_zero = False
@@ -701,11 +725,8 @@ class NumericalColumn(NumericalBaseColumn):
                     rhs_all_zero = rhs_value == 0
                     if rhs_all_zero:
                         rhs_has_negative_zero = np.signbit(rhs_value)
-            if (
-                rhs_all_zero
-                and not res.dtype.kind == "b"
-                or res.null_count == 0
-            ):
+            # CuPy cannot view a masked result as a dense array.
+            if res.null_count == 0:
                 result_values = res.values
                 if result_values.size != 0:
                     result_is_inf = cp.isinf(result_values)
@@ -768,7 +789,7 @@ class NumericalColumn(NumericalBaseColumn):
         elif (
             cudf.get_option("mode.pandas_compatible")
             and op in cmp_ops
-            and not is_pandas_nullable_extension_dtype(self.dtype)
+            and not is_pandas_nullable_extension_dtype(out_dtype)
             and self.dtype.kind != "b"
         ):
             # For numeric dtypes, pandas converts nulls to NaN and the

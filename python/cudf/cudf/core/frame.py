@@ -24,6 +24,7 @@ from cudf.api.types import (
     is_scalar,
     is_string_dtype,
 )
+from cudf.core._compat import uses_float_validity
 from cudf.core._internals import copying, sorting
 from cudf.core.abc import Serializable
 from cudf.core.column import (
@@ -1872,19 +1873,14 @@ class Frame(BinaryOperand, Scannable, Serializable):
 
         from cudf.utils.dtypes import get_dtype_of_same_kind
 
-        with access_columns(
-            *(
-                col
-                for left, right, _, _ in operands.values()
-                for col in (left, right)
-                if isinstance(col, ColumnBase)
-            ),
-            mode="read",
-            scope="internal",
-        ):
-            mask = None
-            data: list[dict[Any, ColumnBase]] = [{} for _ in range(ufunc.nout)]
-            for name, (left, right, _, _) in operands.items():
+        data: list[dict[Any, ColumnBase]] = [{} for _ in range(ufunc.nout)]
+        for name, (left, right, _, _) in operands.items():
+            with access_columns(
+                *(col for col in (left, right) if isinstance(col, ColumnBase)),
+                mode="read",
+                scope="internal",
+            ):
+                mask = None
                 cupy_inputs = []
                 source_dtype = None
                 for inp in (left, right) if ufunc.nin == 2 else (left,):
@@ -1918,10 +1914,16 @@ class Frame(BinaryOperand, Scannable, Serializable):
                         if source_dtype is not None
                         else None
                     )
-                    data[i][name] = as_column(
-                        out, dtype=target_dtype
+                    result = as_column(
+                        out, dtype=target_dtype, nan_as_null=False
                     ).set_mask(mask_buff, null_count)
-            return data
+                    if (
+                        uses_float_validity(target_dtype)
+                        and not pd.options.future.distinguish_nan_and_na
+                    ):
+                        result = result.nans_to_nulls()
+                    data[i][name] = result
+        return data
 
     # Unary logical operators
     @_performance_tracking

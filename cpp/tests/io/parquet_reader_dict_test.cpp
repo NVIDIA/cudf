@@ -870,9 +870,9 @@ TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsUnselectedNamesThrowWithoutIgn
   }
 }
 
-// Two STRING columns whose names differ only in case
 TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsCaseMatching)
 {
+  // Two STRING columns whose names differ only in case
   auto lower = cudf::test::strings_column_wrapper{"x", "y", "x", "y"};
   auto upper = cudf::test::strings_column_wrapper{"P", "Q", "P", "Q"};
 
@@ -890,11 +890,15 @@ TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsCaseMatching)
   for (bool case_sensitive : {true, false}) {
     SCOPED_TRACE(::testing::Message() << "case_sensitive=" << case_sensitive);
 
-    // "A" matches `A`, or the first output column `a` when case-insensitive
-    auto const tbl     = cudf::io::read_parquet(make_options(case_sensitive, {"A"})).tbl;
-    auto const encoded = case_sensitive ? 1 : 0;
-    expect_dictionary_of(input.column(encoded), tbl->view().column(encoded));
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(input.column(1 - encoded), tbl->view().column(1 - encoded));
+    // "A" matches `A`, or is ambiguous and throws when case-insensitive
+    if (case_sensitive) {
+      auto const tbl = cudf::io::read_parquet(make_options(case_sensitive, {"A"})).tbl;
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(lower, tbl->view().column(0));
+      expect_dictionary_of(upper, tbl->view().column(1));
+    } else {
+      EXPECT_THROW(std::ignore = cudf::io::read_parquet(make_options(case_sensitive, {"A"})),
+                   std::invalid_argument);
+    }
   }
 
   // Columns {A, a}: "a" matches the second selected column
@@ -905,10 +909,10 @@ TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsCaseMatching)
   expect_dictionary_of(lower, tbl->view().column(1));
 }
 
-// An INT32 `a` and a STRING `A`: a case-insensitive "A" matches `a` and throws instead of
-// falling through to `A`
 TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsCaseMatchingMixedTypes)
 {
+  // An INT32 `a` and a STRING `A`: "A" matches the only string column `A`, and throws if only `a`
+  // is selected
   auto lower = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2, 3, 4};
   auto upper = cudf::test::strings_column_wrapper{"P", "Q", "P", "Q"};
 
@@ -927,14 +931,8 @@ TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsCaseMatchingMixedTypes)
     SCOPED_TRACE(::testing::Message() << "case_sensitive=" << case_sensitive);
 
     // All columns
-    {
-      auto const options = make_options(case_sensitive);
-      if (case_sensitive) {
-        expect_dictionary_of(upper, cudf::io::read_parquet(options).tbl->view().column(1));
-      } else {
-        EXPECT_THROW(std::ignore = cudf::io::read_parquet(options), cudf::data_type_error);
-      }
-    }
+    expect_dictionary_of(
+      upper, cudf::io::read_parquet(make_options(case_sensitive)).tbl->view().column(1));
 
     // Column "A" by name, which a case-insensitive selection resolves to `a`
     {
@@ -947,4 +945,26 @@ TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsCaseMatchingMixedTypes)
       }
     }
   }
+}
+
+TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsCaseMatchingBinary)
+{
+  // `A` is read as binary, so a case-insensitive "a" only matches the STRING `a`
+  auto upper = cudf::test::strings_column_wrapper{"P", "Q", "P", "Q"};
+  auto lower = cudf::test::strings_column_wrapper{"x", "y", "x", "y"};
+
+  auto const filepath =
+    temp_env->get_temp_filepath("Dict32EncodedColumnsCaseMatchingBinary.parquet");
+  write_parquet(cudf::table_view{{upper, lower}}, filepath, {"A", "a"});
+
+  auto binary = cudf::io::reader_column_schema{};
+  binary.set_convert_binary_to_strings(false);
+  auto const options = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+                         .set_column_schema({binary, cudf::io::reader_column_schema{}})
+                         .case_sensitive_names(false)
+                         .dict32_encoded_columns({"a"})
+                         .build();
+  auto const tbl = cudf::io::read_parquet(options).tbl;
+  EXPECT_EQ(tbl->view().column(0).type().id(), cudf::type_id::LIST);
+  expect_dictionary_of(lower, tbl->view().column(1));
 }

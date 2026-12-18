@@ -9,6 +9,8 @@
 #include <cudf_test/iterator_utilities.hpp>
 
 #include <cudf/column/column.hpp>
+#include <cudf/copying.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 
@@ -264,20 +266,150 @@ TEST_F(TextTokenizeTest, VocabularyLongStrings)
 
 TEST_F(TextTokenizeTest, VocabularyLongStringsSingleCharacter)
 {
-  std::string const long_token(300, 'b');
-  std::vector<std::string> vocabulary_strings{"a", "é", long_token};
+  // Keep the average byte length above the warp-per-string threshold.
+  std::string const warp_tok1(31, 'a');
+  std::string const warp_tok2 = std::string(32, 'a') + "é";
+  std::string const long_token(2048, 'b');
+  std::vector<std::string> vocabulary_strings{
+    "a", "é", "b", "dog", "cat", warp_tok1, warp_tok2, long_token};
   cudf::test::strings_column_wrapper vocabulary(vocabulary_strings.begin(),
                                                 vocabulary_strings.end());
   auto vocab = nvtext::load_vocabulary(cudf::strings_column_view(vocabulary));
 
-  std::vector<std::string> input_strings{"a", "é", long_token};
-  cudf::test::strings_column_wrapper input(input_strings.begin(), input_strings.end());
-  auto results = nvtext::tokenize_with_vocabulary(
-    cudf::strings_column_view(input), *vocab, cudf::string_scalar(" "));
+  std::vector<std::string> input_strings{"a",
+                                         "é",
+                                         "a é b",
+                                         "é b",
+                                         "a ",
+                                         " a",
+                                         " ",
+                                         "   ",
+                                         "",
+                                         "",
+                                         "dog ",
+                                         "  cat",
+                                         warp_tok1 + " b",
+                                         warp_tok2,
+                                         long_token};
+  auto validity = cudf::test::iterators::null_at(9);
+  cudf::test::strings_column_wrapper input(input_strings.begin(), input_strings.end(), validity);
 
   using LCW = cudf::test::lists_column_wrapper<cudf::size_type>;
-  LCW expected({{0}, {1}, {2}});
+  LCW expected({{0}, {1}, {0, 1, 2}, {1, 2}, {0}, {0}, {}, {}, {}, {}, {3}, {4}, {5, 2}, {6}, {7}},
+               validity);
+
+  auto results = nvtext::tokenize_with_vocabulary(
+    cudf::strings_column_view(input), *vocab, cudf::string_scalar(" "));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+
+  results = nvtext::tokenize_with_vocabulary(
+    cudf::strings_column_view(input), *vocab, cudf::string_scalar(""));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+}
+
+TEST_F(TextTokenizeTest, VocabularyLongStringsSliced)
+{
+  std::string const long_token(1536, 'b');
+  std::vector<std::string> vocabulary_strings{"a", "é", "b", "cat", "dog", long_token};
+  cudf::test::strings_column_wrapper vocabulary(vocabulary_strings.begin(),
+                                                vocabulary_strings.end());
+  auto vocab = nvtext::load_vocabulary(cudf::strings_column_view(vocabulary));
+
+  using LCW        = cudf::test::lists_column_wrapper<cudf::size_type>;
+  auto const space = cudf::string_scalar(" ");
+
+  {
+    // Non-zero slice offset exceeding the length of the first sliced row ("é").
+    auto validity = cudf::test::iterators::null_at(12);
+    cudf::test::strings_column_wrapper input({"p0",
+                                              "p1",
+                                              "p2",
+                                              "p3",
+                                              "p4",
+                                              "p5",
+                                              "é",
+                                              "a é b",
+                                              "cat ",
+                                              "  a x",
+                                              " ",
+                                              "",
+                                              "",
+                                              long_token,
+                                              "tail"},
+                                             validity);
+    auto const sliced = cudf::slice(input, {6, 14}).front();
+    auto results =
+      nvtext::tokenize_with_vocabulary(cudf::strings_column_view(sliced), *vocab, space);
+    LCW expected({{1}, {0, 1, 2}, {3}, {0, -1}, {}, {}, {}, {5}},
+                 cudf::test::iterators::null_at(6));
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+
+    auto const front_shifted = cudf::slice(input, {1, 14}).front();
+    results =
+      nvtext::tokenize_with_vocabulary(cudf::strings_column_view(front_shifted), *vocab, space);
+    LCW expected_shifted(
+      {{-1}, {-1}, {-1}, {-1}, {-1}, {1}, {0, 1, 2}, {3}, {0, -1}, {}, {}, {}, {5}},
+      cudf::test::iterators::null_at(11));
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_shifted);
+  }
+
+  {
+    // Multi-byte UTF-8 delimiter on a sliced wide column.
+    cudf::test::strings_column_wrapper input({"prefix", "aébéa", "é", "aé", long_token});
+    auto const sliced = cudf::slice(input, {1, 5}).front();
+    auto results      = nvtext::tokenize_with_vocabulary(
+      cudf::strings_column_view(sliced), *vocab, cudf::string_scalar("é"));
+    LCW expected({{0, 2, 0}, {}, {0}, {5}});
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+  }
+
+  {
+    // Zero-byte slice taken from a wide parent column.
+    auto validity = cudf::test::iterators::null_at(2);
+    cudf::test::strings_column_wrapper input({long_token, "", "", ""}, validity);
+    auto const sliced = cudf::slice(input, {1, 4}).front();
+    auto results =
+      nvtext::tokenize_with_vocabulary(cudf::strings_column_view(sliced), *vocab, space);
+    LCW expected({{}, {}, {}}, cudf::test::iterators::null_at(1));
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+  }
+
+  {
+    // Wide column containing only delimiters (total_count == 0).
+    auto validity = cudf::test::iterators::null_at(3);
+    cudf::test::strings_column_wrapper input({std::string(200, ' '), std::string(200, ' '), "", ""},
+                                             validity);
+    auto results =
+      nvtext::tokenize_with_vocabulary(cudf::strings_column_view(input), *vocab, space);
+    LCW expected({{}, {}, {}, {}}, validity);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+  }
+
+  {
+    // Interior (with and without delimiters) and trailing null rows retaining non-empty bytes.
+    auto col = cudf::test::strings_column_wrapper(
+                 {"a é b", "hello world", "dog", "HIDDEN", "cat", long_token})
+                 .release();
+    auto mask = cudf::create_null_mask(col->size(), cudf::mask_state::ALL_VALID);
+    cudf::set_null_mask(mask.data(), 1, 2, false);
+    cudf::set_null_mask(mask.data(), 3, 4, false);
+    col->set_null_mask(std::move(mask), 2);
+
+    auto results =
+      nvtext::tokenize_with_vocabulary(cudf::strings_column_view(col->view()), *vocab, space);
+    LCW expected({{0, 1, 2}, {}, {4}, {}, {3}, {5}}, cudf::test::iterators::nulls_at({1, 3}));
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+
+    auto trailing = cudf::test::strings_column_wrapper({"a é b", long_token, "hidden"}).release();
+    auto trailing_mask = cudf::create_null_mask(trailing->size(), cudf::mask_state::ALL_VALID);
+    cudf::set_null_mask(trailing_mask.data(), 2, 3, false);
+    trailing->set_null_mask(std::move(trailing_mask), 1);
+
+    results =
+      nvtext::tokenize_with_vocabulary(cudf::strings_column_view(trailing->view()), *vocab, space);
+    LCW expected_trailing({{0, 1, 2}, {5}, {}}, cudf::test::iterators::null_at(2));
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_trailing);
+  }
 }
 
 TEST_F(TextTokenizeTest, TokenizeErrors)

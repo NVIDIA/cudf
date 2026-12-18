@@ -15,11 +15,15 @@
 
 #include <cuda/stream>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace cudf::io::detail {
 
 enum class gzip_header_included { NO, YES };
+
+/// Size of the trailer (CRC32 and uncompressed size) that ends each GZIP member
+constexpr std::size_t gzip_trailer_size = 8;
 
 /**
  * @brief Interface for decompressing GZIP-compressed data

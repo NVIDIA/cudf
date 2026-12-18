@@ -773,6 +773,8 @@ std::unique_ptr<Base> make_merge_tdigest_aggregation(int max_centroids = 1000);
 /**
  * @brief Factory to create a BITWISE_AGG aggregation.
  *
+ * Only integral input columns are supported; dictionary columns are not supported.
+ *
  * @param op The bitwise operation to perform on the input column
  * @return A BITWISE_AGG aggregation object
  */

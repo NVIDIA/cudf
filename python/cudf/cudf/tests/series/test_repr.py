@@ -329,7 +329,9 @@ def test_string_repr(data, item, request):
     assert expect == got
 
 
-@pytest.mark.parametrize("name", [("x", "y"), "x, dtype: y", 0.55555555])
+@pytest.mark.parametrize(
+    "name", [("x", "y"), "x, dtype: y", 0.55555555, np.float32(0.55555555)]
+)
 @pytest.mark.parametrize("length", [3, 9, 15])
 @pytest.mark.parametrize("show_dimensions", [False, True, "truncate"])
 def test_series_repr_formatted_name(name, length, show_dimensions):

@@ -82,3 +82,15 @@ def test_categorical_repr_nan_name(name):
     text = repr(index)
     assert "'categories=', 'nan', <NA>" in text
     assert f"name={name!r}" in text
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical repr layout"
+)
+@pytest.mark.parametrize(
+    "values", [["a", "bb", "ccc"], ["あ", "いい", "ううう"]]
+)
+@pytest.mark.parametrize("name", [None, "letters"])
+def test_truncated_categorical_index_repr(values, name):
+    expected = pd.CategoricalIndex(values * 100, name=name)
+    assert repr(cudf.from_pandas(expected)) == repr(expected)

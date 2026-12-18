@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Tests for bind_to_gpu() and HardwareBindingPolicy."""
 
@@ -12,6 +12,8 @@ from unittest.mock import MagicMock, call, patch
 
 import distributed
 import pytest
+
+from cudf_polars.engine import hardware_binding
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -77,128 +79,62 @@ def _run_in_subprocess(target: Callable[[], None], timeout_seconds: int) -> None
         proc.close()
 
 
-def _reset_bind_state() -> None:
-    """Reset the module-level bind state so each subprocess starts clean."""
-    from cudf_polars.engine import hardware_binding
-
-    hardware_binding._bind_done = False
-
-
-# ---------------------------------------------------------------------------
-# Subprocess test bodies. These must be module-level so they pickle across
-# the spawn boundary.
-# ---------------------------------------------------------------------------
+@pytest.fixture
+def fake_bind(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    # Mock the system call and restore the flag for other tests in this worker.
+    monkeypatch.setattr(hardware_binding, "_bind_done", False)
+    mock_bind = MagicMock()
+    monkeypatch.setattr(hardware_binding, "bind", mock_bind)
+    return mock_bind
 
 
-def _body_bind_called_once() -> None:
-    _reset_bind_state()
-    with patch("cudf_polars.engine.hardware_binding.bind") as mock_bind:
-        from cudf_polars.engine.hardware_binding import (
-            HardwareBindingPolicy,
-            bind_to_gpu,
-        )
-
-        policy = HardwareBindingPolicy()
-        bind_to_gpu(policy)
-        bind_to_gpu(policy)
-        assert mock_bind.call_count == 1
-
-
-def test_bind_called_once(timeout_seconds: int) -> None:
+def test_bind_called_once(fake_bind: MagicMock) -> None:
     """bind() is called exactly once even when bind_to_gpu() is called twice."""
-    _run_in_subprocess(_body_bind_called_once, timeout_seconds)
+    policy = hardware_binding.HardwareBindingPolicy()
+    hardware_binding.bind_to_gpu(policy)
+    hardware_binding.bind_to_gpu(policy)
+    fake_bind.assert_called_once()
 
 
-def _body_bind_falls_back_to_gpu_0() -> None:
-    _reset_bind_state()
-    mock_bind = MagicMock(side_effect=[RuntimeError("no CUDA_VISIBLE_DEVICES"), None])
-    with patch(
-        "cudf_polars.engine.hardware_binding.bind",
-        mock_bind,
-    ):
-        from cudf_polars.engine.hardware_binding import (
-            HardwareBindingPolicy,
-            bind_to_gpu,
-        )
-
-        policy = HardwareBindingPolicy()
-        bind_to_gpu(policy)
-        bind_kw = {
-            "cpu": policy.cpu,
-            "memory": policy.memory,
-            "network": policy.network,
-        }
-        assert mock_bind.call_count == 2
-        assert mock_bind.call_args_list == [
-            call(**bind_kw),
-            call(gpu_id=0, **bind_kw),
-        ]
-
-
-def test_bind_falls_back_to_gpu_0(timeout_seconds: int) -> None:
+def test_bind_falls_back_to_gpu_0(fake_bind: MagicMock) -> None:
     """When bind() raises RuntimeError, falls back to gpu_id=0."""
-    _run_in_subprocess(_body_bind_falls_back_to_gpu_0, timeout_seconds)
+    fake_bind.side_effect = [RuntimeError("no CUDA_VISIBLE_DEVICES"), None]
+    policy = hardware_binding.HardwareBindingPolicy()
+    hardware_binding.bind_to_gpu(policy)
+    bind_kw = {"cpu": policy.cpu, "memory": policy.memory, "network": policy.network}
+    assert fake_bind.call_args_list == [call(**bind_kw), call(gpu_id=0, **bind_kw)]
 
 
-def _body_bind_raise_on_fail_propagates_exception() -> None:
-    _reset_bind_state()
-    mock_bind = MagicMock(side_effect=RuntimeError("binding failed"))
-    with patch(
-        "cudf_polars.engine.hardware_binding.bind",
-        mock_bind,
-    ):
-        from cudf_polars.engine.hardware_binding import (
-            HardwareBindingPolicy,
-            bind_to_gpu,
-        )
-
-        with pytest.raises(RuntimeError, match="binding failed"):
-            bind_to_gpu(HardwareBindingPolicy(raise_on_fail=True))
-
-
-def test_bind_raise_on_fail_propagates_exception(timeout_seconds: int) -> None:
+def test_bind_raise_on_fail_propagates_exception(fake_bind: MagicMock) -> None:
     """raise_on_fail=True lets RuntimeError from bind() propagate."""
-    _run_in_subprocess(_body_bind_raise_on_fail_propagates_exception, timeout_seconds)
-
-
-def _body_bind_raise_on_fail_false_suppresses_exception() -> None:
-    _reset_bind_state()
-    mock_bind = MagicMock(side_effect=RuntimeError("binding failed"))
-    with patch(
-        "cudf_polars.engine.hardware_binding.bind",
-        mock_bind,
-    ):
-        from cudf_polars.engine.hardware_binding import (
-            HardwareBindingPolicy,
-            bind_to_gpu,
+    fake_bind.side_effect = RuntimeError("binding failed")
+    with pytest.raises(RuntimeError, match="binding failed"):
+        hardware_binding.bind_to_gpu(
+            hardware_binding.HardwareBindingPolicy(raise_on_fail=True)
         )
 
-        bind_to_gpu(HardwareBindingPolicy(raise_on_fail=False))
 
-
-def test_bind_raise_on_fail_false_suppresses_exception(timeout_seconds: int) -> None:
+def test_bind_raise_on_fail_false_suppresses_exception(fake_bind: MagicMock) -> None:
     """raise_on_fail=False silently ignores RuntimeError from bind()."""
-    _run_in_subprocess(
-        _body_bind_raise_on_fail_false_suppresses_exception, timeout_seconds
+    fake_bind.side_effect = RuntimeError("binding failed")
+    hardware_binding.bind_to_gpu(
+        hardware_binding.HardwareBindingPolicy(raise_on_fail=False)
     )
 
 
 def _body_bind_thread_safe(timeout_seconds: int) -> None:
     import threading
 
-    _reset_bind_state()
-    with patch("cudf_polars.engine.hardware_binding.bind") as mock_bind:
-        from cudf_polars.engine.hardware_binding import (
-            HardwareBindingPolicy,
-            bind_to_gpu,
-        )
-
-        policy = HardwareBindingPolicy()
+    with (
+        patch.object(hardware_binding, "_bind_done", new=False),
+        patch.object(hardware_binding, "bind") as mock_bind,
+    ):
+        policy = hardware_binding.HardwareBindingPolicy()
         barrier = threading.Barrier(8, timeout=timeout_seconds)
 
         def _call_bind() -> None:
             barrier.wait()
-            bind_to_gpu(policy)
+            hardware_binding.bind_to_gpu(policy)
 
         threads = [threading.Thread(target=_call_bind) for _ in range(8)]
         for t in threads:
@@ -211,60 +147,32 @@ def _body_bind_thread_safe(timeout_seconds: int) -> None:
 
 def test_bind_thread_safe(timeout_seconds: int) -> None:
     """Concurrent calls from multiple threads result in exactly one bind() call."""
+    # Keep the concurrency check killable if a locking regression hangs.
     _run_in_subprocess(
         functools.partial(_body_bind_thread_safe, timeout_seconds), timeout_seconds
     )
 
 
-def _body_bind_done_flag_set() -> None:
-    from cudf_polars.engine import hardware_binding
-
-    _reset_bind_state()
-    assert not hardware_binding._bind_done
-    with patch("cudf_polars.engine.hardware_binding.bind"):
-        hardware_binding.bind_to_gpu(hardware_binding.HardwareBindingPolicy())
-        assert hardware_binding._bind_done
-
-
-def test_bind_done_flag_set(timeout_seconds: int) -> None:
+@pytest.mark.usefixtures("fake_bind")
+def test_bind_done_flag_set() -> None:
     """_bind_done is True after bind_to_gpu() succeeds."""
-    _run_in_subprocess(_body_bind_done_flag_set, timeout_seconds)
+    assert not hardware_binding._bind_done
+    hardware_binding.bind_to_gpu(hardware_binding.HardwareBindingPolicy())
+    assert hardware_binding._bind_done
 
 
-def _body_bind_disabled() -> None:
-    _reset_bind_state()
-    with patch("cudf_polars.engine.hardware_binding.bind") as mock_bind:
-        from cudf_polars.engine.hardware_binding import (
-            HardwareBindingPolicy,
-            bind_to_gpu,
-        )
-
-        bind_to_gpu(HardwareBindingPolicy(enabled=False))
-        mock_bind.assert_not_called()
-
-
-def test_bind_disabled(timeout_seconds: int) -> None:
+def test_bind_disabled(fake_bind: MagicMock) -> None:
     """enabled=False skips binding entirely."""
-    _run_in_subprocess(_body_bind_disabled, timeout_seconds)
+    hardware_binding.bind_to_gpu(hardware_binding.HardwareBindingPolicy(enabled=False))
+    fake_bind.assert_not_called()
 
 
-def _body_bind_enable_once_false() -> None:
-    _reset_bind_state()
-    with patch("cudf_polars.engine.hardware_binding.bind") as mock_bind:
-        from cudf_polars.engine.hardware_binding import (
-            HardwareBindingPolicy,
-            bind_to_gpu,
-        )
-
-        policy = HardwareBindingPolicy(enable_once=False)
-        bind_to_gpu(policy)
-        bind_to_gpu(policy)
-        assert mock_bind.call_count == 2
-
-
-def test_bind_enable_once_false(timeout_seconds: int) -> None:
+def test_bind_enable_once_false(fake_bind: MagicMock) -> None:
     """enable_once=False allows repeated bind() calls."""
-    _run_in_subprocess(_body_bind_enable_once_false, timeout_seconds)
+    policy = hardware_binding.HardwareBindingPolicy(enable_once=False)
+    hardware_binding.bind_to_gpu(policy)
+    hardware_binding.bind_to_gpu(policy)
+    assert fake_bind.call_count == 2
 
 
 # ---------------------------------------------------------------------------

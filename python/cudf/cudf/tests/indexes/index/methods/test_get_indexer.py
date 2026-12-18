@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import pandas as pd
@@ -37,6 +37,53 @@ def test_get_indexer_single_unique_numeric(data, method):
         with cudf.option_context("mode.pandas_compatible", True):
             got = gi.get_indexer(key, method=method)
         assert_eq(expected, got, check_dtype=True)
+
+
+@pytest.mark.parametrize("closed", ["right", "both"])
+def test_get_indexer_categorical_intervals(closed):
+    index = pd.IntervalIndex.from_tuples([(0.5, 1), (1, 2.25), (3, 4)])
+    target = pd.CategoricalIndex(
+        pd.IntervalIndex.from_tuples([(0, 1), (1, 2), (3, 4)], closed=closed)
+    )
+    assert_eq(
+        index.get_indexer(target),
+        cudf.from_pandas(index).get_indexer(cudf.from_pandas(target)),
+    )
+
+
+@pytest.mark.parametrize("has_null", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("both_categorical", [False, True])
+def test_get_indexer_all_null_categorical_intervals(
+    has_null, reverse, both_categorical
+):
+    categories = pd.IntervalIndex.from_tuples([(0, 1)])
+    index = categories.insert(1, None) if has_null else categories
+    if both_categorical:
+        index = pd.CategoricalIndex(index)
+    target = pd.CategoricalIndex([None], categories=categories)
+    if reverse:
+        index, target = target, index
+    assert_eq(
+        index.get_indexer(target),
+        cudf.from_pandas(index).get_indexer(cudf.from_pandas(target)),
+    )
+
+
+@pytest.mark.parametrize(
+    "float_index, integer_index",
+    [
+        (cudf.Index, cudf.CategoricalIndex),
+        (cudf.CategoricalIndex, cudf.CategoricalIndex),
+        (cudf.CategoricalIndex, cudf.Index),
+    ],
+)
+def test_get_indexer_large_integer_categories(float_index, integer_index):
+    floats = float_index([float(2**53), 0.5])
+    integers = integer_index([2**53 + 1, 2**53])
+    assert floats.get_indexer(integers).tolist() == [-1, 0]
+    assert integers.get_indexer(floats).tolist() == [1, -1]
+    assert integers[:1].get_indexer(floats).tolist() == [-1, -1]
 
 
 @pytest.mark.parametrize(

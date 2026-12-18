@@ -252,8 +252,9 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   /**
    * Dictionary-encode this STRING column. The result is a DICTIONARY32 column with INT32 indices
-   * and STRING keys holding each distinct non-null value once. Keys are in order of first
-   * appearance, not sorted. Nulls in this column are nulls in the result.
+   * and STRING keys holding each distinct non-null value once. Keys are in no particular order,
+   * and encoding the same column twice may order them differently. Nulls in this column are nulls
+   * in the result.
    *
    * @return a new DICTIONARY32 column
    * @throws IllegalArgumentException if this column is not STRING

@@ -33,11 +33,17 @@ from cudf.core.join._join_helpers import (
     _ColumnIndexer,
     _decode_categorical_key,
     _IndexIndexer,
+    _integer_float_rounding_mask,
     _match_join_keys,
     _value_dtype,
 )
+from cudf.errors import MixedTypeError
 from cudf.options import get_option
-from cudf.utils.dtypes import SIZE_TYPE_DTYPE, find_common_type
+from cudf.utils.dtypes import (
+    SIZE_TYPE_DTYPE,
+    dtype_to_pandas_nullable_extension_type,
+    find_common_type,
+)
 
 if TYPE_CHECKING:
     from cudf.core.dataframe import DataFrame
@@ -725,6 +731,31 @@ class Merge:
         def fill_missing_key(primary, secondary, matches_missing, rows):
             if self._empty_column_side:
                 return secondary if len(primary) else primary
+            # A left join can take exact integers from the indexed side
+            # if the column key cannot represent an unmatched value.
+            if (
+                self.how == "left"
+                and self._right_unmatched
+                and secondary.dtype.kind in "iu"
+                and secondary.dtype.itemsize == 8
+                and (
+                    primary.dtype.kind == "f"
+                    or (self._left_index_flag and secondary.null_count)
+                )
+                and _integer_float_rounding_mask(secondary).any()
+            ):
+                if primary.nan_count:
+                    raise MixedTypeError(
+                        "A merge key cannot represent both NaN and an "
+                        "integer that loses precision in float64."
+                    )
+                if secondary.null_count:
+                    # Keep masked integers exact through pandas conversion.
+                    dtype = dtype_to_pandas_nullable_extension_type(
+                        secondary.dtype
+                    )
+                    return secondary.astype(dtype)
+                return secondary
             if (
                 matches_missing
                 and isinstance(primary.dtype, np.dtype)

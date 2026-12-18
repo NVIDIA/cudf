@@ -721,8 +721,8 @@ gkprog_device::cohort_find(string_view const d_str,
 {
   // The cohorts are disjoint non-empty sets of state bits, so there can be no more than this.
   constexpr int max_cohorts = sizeof(glushkov_state_t) * 8;
-  glushkov_state_t cohort_state[max_cohorts];
-  int32_t cohort_start[max_cohorts];
+  cuda::std::array<glushkov_state_t, max_cohorts> cohort_state;
+  cuda::std::array<int32_t, max_cohorts> cohort_start;
   int num_cohorts = 0;  // in start order; dead cohorts are removed
 
   auto const size_bytes = d_str.size_bytes();

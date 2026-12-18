@@ -5,6 +5,7 @@ channels:
 - rapidsai
 - conda-forge
 dependencies:
+- adlfs
 - binutils
 - boto3>=1.21.21
 - breathe>=4.35.0

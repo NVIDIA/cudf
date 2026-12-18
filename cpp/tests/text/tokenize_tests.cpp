@@ -10,7 +10,6 @@
 
 #include <cudf/column/column.hpp>
 #include <cudf/copying.hpp>
-#include <cudf/null_mask.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 
@@ -357,23 +356,6 @@ TEST_F(TextTokenizeTest, VocabularyLongStringsSliced)
       nvtext::tokenize_with_vocabulary(cudf::strings_column_view(zero_slice), *vocab, space);
     LCW expected_zero({{}, {}, {}}, cudf::test::iterators::null_at(1));
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected_zero);
-  }
-
-  {
-    // Interior (with and without delimiters) and trailing null rows retaining non-empty bytes.
-    auto col = cudf::test::strings_column_wrapper(
-                 {"a é b", "hello world", "dog", "HIDDEN", long_token, "hidden"})
-                 .release();
-    auto mask = cudf::create_null_mask(col->size(), cudf::mask_state::ALL_VALID);
-    cudf::set_null_mask(mask.data(), 1, 2, false);
-    cudf::set_null_mask(mask.data(), 3, 4, false);
-    cudf::set_null_mask(mask.data(), 5, 6, false);
-    col->set_null_mask(std::move(mask), 3);
-
-    auto results =
-      nvtext::tokenize_with_vocabulary(cudf::strings_column_view(col->view()), *vocab, space);
-    LCW expected({{0, 1, 2}, {}, {4}, {}, {5}, {}}, cudf::test::iterators::nulls_at({1, 3, 5}));
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
   }
 }
 

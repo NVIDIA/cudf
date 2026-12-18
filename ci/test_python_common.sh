@@ -12,11 +12,14 @@ rapids-logger "Configuring conda strict channel priority"
 conda config --set channel_priority strict
 
 rapids-logger "Downloading artifacts from previous jobs"
-CPP_CHANNEL=$(rapids-download-from-github "$(rapids-artifact-name conda_cpp libcudf cudf --cuda "$RAPIDS_CUDA_VERSION")")
-PYTHON_CHANNEL=$(rapids-download-from-github "$(rapids-artifact-name conda_python cudf cudf --stable --cuda "$RAPIDS_CUDA_VERSION")")
-PYTHON_NOARCH_CHANNEL=$(rapids-download-from-github "$(rapids-artifact-name conda_python cudf cudf --pure --arch any --cuda "$RAPIDS_CUDA_VERSION")")
+CPP_CHANNEL="${CPP_CHANNEL:-$(rapids-download-from-github "$(rapids-artifact-name conda_cpp libcudf cudf --cuda "$RAPIDS_CUDA_VERSION")")}"
+PYTHON_CHANNEL="${PYTHON_CHANNEL:-$(rapids-download-from-github "$(rapids-artifact-name conda_python cudf cudf --stable --cuda "$RAPIDS_CUDA_VERSION")")}"
+PYTHON_NOARCH_CHANNEL="${PYTHON_NOARCH_CHANNEL:-$(rapids-download-from-github "$(rapids-artifact-name conda_python cudf cudf --pure --arch any --cuda "$RAPIDS_CUDA_VERSION")")}"
+export CPP_CHANNEL PYTHON_CHANNEL PYTHON_NOARCH_CHANNEL
 
-rapids-logger "Generate Python testing dependencies"
+CONDA_ENV_NAME="${CONDA_ENV_NAME:-test}"
+CONDA_ACTIVATE="${CONDA_ACTIVATE:-true}"
+rapids-logger "Generate Python testing dependencies (${CONDA_ENV_NAME})"
 
 ENV_YAML_DIR="$(mktemp -d)"
 
@@ -47,16 +50,20 @@ CMD+=(--matrix "${DEPENDENCY_MATRIX}")
 
 "${CMD[@]}" | tee "${ENV_YAML_DIR}/env.yaml"
 
-rapids-mamba-retry env create --yes -f "${ENV_YAML_DIR}/env.yaml" -n test
+rapids-mamba-retry env create --yes -f "${ENV_YAML_DIR}/env.yaml" -n "${CONDA_ENV_NAME}"
 
-# Temporarily allow unbound variables for conda activation.
-set +u
-conda activate test
-set -u
+if [[ "${CONDA_ACTIVATE}" == "true" ]]; then
+  # Temporarily allow unbound variables for conda activation.
+  set +u
+  conda activate "${CONDA_ENV_NAME}"
+  set -u
+fi
 
 RESULTS_DIR=${RAPIDS_TESTS_DIR:-"$(mktemp -d)"}
 RAPIDS_TESTS_DIR=${RAPIDS_TESTS_DIR:-"${RESULTS_DIR}/test-results"}/
 RAPIDS_COVERAGE_DIR=${RAPIDS_COVERAGE_DIR:-"${RESULTS_DIR}/coverage-results"}
 mkdir -p "${RAPIDS_TESTS_DIR}" "${RAPIDS_COVERAGE_DIR}"
 
-rapids-print-env
+if [[ "${CONDA_ACTIVATE}" == "true" ]]; then
+  rapids-print-env
+fi

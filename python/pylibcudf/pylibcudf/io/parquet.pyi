@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Mapping, Sequence
+
 from rmm.pylibrmm.memory_resource import DeviceMemoryResource
 
 from pylibcudf.expressions import Expression
@@ -22,8 +23,18 @@ from pylibcudf.types import DataType, TypeId
 from pylibcudf.utils import CudaStreamLike
 
 class _ParquetSourceInfo(SourceInfo):
-    rows_per_file: list[int]
-    rows_per_group: list[list[int]]
+    @property
+    def rows_per_file(self) -> list[int]: ...
+    @property
+    def rows_per_group(self) -> list[list[int]]: ...
+    @property
+    def fieldless_files(self) -> set[int]: ...
+    def _set_counts(
+        self,
+        rows_per_file: list[int],
+        rows_per_group: list[list[int]],
+        fieldless_files: set[int],
+    ) -> None: ...
 
 class ParquetReaderOptions:
     def __init__(self): ...

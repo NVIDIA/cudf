@@ -86,14 +86,16 @@ cdef class _ParquetSourceInfo(SourceInfo):
 
     cdef readonly list rows_per_file
     cdef readonly list rows_per_group
+    cdef readonly set fieldless_files
 
     cdef void _collect_counts(
         self, const vector[cpp_FileMetaData]& footers, bool include_row_groups
     ):
         cdef size_t i, j
         cdef int64_t count
-        self.rows_per_file = []
-        self.rows_per_group = []
+        cdef list rows_per_file = []
+        cdef list rows_per_group = []
+        cdef set fieldless_files = set()
         for i in range(footers.size()):
             count = footers[i].num_rows
             # Match libcudf's fallback for files with no file-level total.
@@ -103,10 +105,19 @@ cdef class _ParquetSourceInfo(SourceInfo):
                     for j in range(footers[i].row_groups.size())
                 ]
                 if include_row_groups:
-                    self.rows_per_group.append(groups)
+                    rows_per_group.append(groups)
                 if count == 0:
                     count = sum(groups)
-            self.rows_per_file.append(count)
+            if count == 0 and footers[i].schema.size() == 1:
+                fieldless_files.add(i)
+            rows_per_file.append(count)
+        self._set_counts(rows_per_file, rows_per_group, fieldless_files)
+
+    def _set_counts(self, rows_per_file, rows_per_group, fieldless_files):
+        """Publish the complete counts once all source footers are available."""
+        self.rows_per_file = rows_per_file
+        self.rows_per_group = rows_per_group
+        self.fieldless_files = fieldless_files
 
 
 def _warn_deprecated(api_name, new_api):
@@ -132,7 +143,7 @@ cdef void _prepare_parquet_metadata(
 
     if parquet_metadatas is None:
         # Read from the same open sources as the payload, even when another
-        # process replaces a path during the read. Only counts escape to Python.
+        # process replaces a path during the read.
         with nogil:
             footers = move(
                 cpp_read_parquet_footers(

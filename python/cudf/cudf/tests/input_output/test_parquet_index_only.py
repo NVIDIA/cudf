@@ -50,6 +50,28 @@ def test_index_only_empty_range_is_metadata_only():
     assert schema.pandas_metadata["index_columns"][0]["kind"] == "range"
 
 
+@pytest.mark.parametrize("use_buffer", [False, True])
+@pytest.mark.parametrize("row_count", [0, 2])
+def test_pyarrow_empty_column_multiindex_writes_parquet(
+    tmp_path, use_buffer, row_count
+):
+    expected = pd.DataFrame(
+        index=pd.RangeIndex(row_count, name="row"),
+        columns=pd.MultiIndex(levels=[["unused"], []], codes=[[], []]),
+    )
+    destination = BytesIO() if use_buffer else tmp_path / "empty.parquet"
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(expected).to_parquet(destination, engine="pyarrow")
+    reference = BytesIO()
+    expected.to_parquet(
+        reference, engine="pyarrow", index=True if row_count else None
+    )
+    pd.testing.assert_frame_equal(
+        pq.read_table(destination).to_pandas(),
+        pq.read_table(reference).to_pandas(),
+    )
+
+
 @pytest.mark.parametrize("dataset", [False, True])
 @pytest.mark.parametrize("multi", [False, True])
 @pytest.mark.parametrize(
@@ -362,6 +384,21 @@ def test_partition_replacement_uses_target_schema(tmp_path, field):
         else "overwrite_or_ignore",
     )
     assert pq.ParquetFile(old).read()["v"].to_pylist() == [2]
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("name", ["café", r"a\b"])
+def test_index_only_default_append_and_projection(tmp_path, compatible, name):
+    path = tmp_path / "dataset"
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        for start, stop in [(10, 10), (10, 11), (11, 12)]:
+            frame = cudf.DataFrame(
+                index=cudf.RangeIndex(start, stop, name=name)
+            )
+            frame.to_parquet(path, engine="pyarrow")
+        result = cudf.read_parquet(path, columns=[])
+    assert result.index.name == name
+    assert sorted(result.index.to_arrow().to_pylist()) == [10, 11]
 
 
 @pytest.mark.parametrize("dataset", [False, True])
@@ -841,6 +878,116 @@ def test_index_only_storage_options_with_buffer():
     assert pq.read_table(sink.getvalue()).num_rows == 2
 
 
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("template", [None, "part-{i}.parquet"])
+def test_index_only_empty_basename_template(tmp_path, retry, template):
+    path = tmp_path / "out"
+    if retry:
+        # An interrupted first write can leave just the directory.
+        path.mkdir()
+    options = {"basename_template": template} if template is not None else {}
+    metadata = []
+    frame = cudf.DataFrame(index=cudf.Index([], dtype="int64", name="row"))
+    frame.to_parquet(
+        path, engine="pyarrow", metadata_collector=metadata, **options
+    )
+    (fragment,) = path.iterdir()
+    if template is not None:
+        assert fragment.name == "part-0.parquet"
+    assert metadata[0].row_group(0).column(0).file_path == fragment.name
+    assert pq.read_table(path).to_pandas().index.name == "row"
+    cudf.DataFrame(index=cudf.Index([3], name="row")).to_parquet(
+        path, engine="pyarrow"
+    )
+    assert pq.read_table(path).to_pandas().index.tolist() == [3]
+
+
+@pytest.mark.parametrize("use_fsspec", [False, True])
+def test_index_only_interrupted_empty_dataset(
+    tmp_path, monkeypatch, use_fsspec
+):
+    import fsspec
+
+    path = tmp_path / "out"
+    frame = cudf.DataFrame(index=cudf.Index([], dtype="int64", name="row"))
+    metadata = []
+    options = {
+        "engine": "pyarrow",
+        "filesystem": fsspec.filesystem("file") if use_fsspec else None,
+        "metadata_collector": metadata,
+        "basename_template": "part-{i}.parquet",
+    }
+
+    def interrupt(table, where, **kwargs):
+        with open(where, "wb") as f:
+            f.write(b"PAR1")
+        raise OSError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pq, "write_table", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            frame.to_parquet(path, **options)
+    assert not list(path.iterdir())
+    assert metadata == []
+
+    # A process killed before cleanup can leave a hidden staging file.
+    (path / ".cudf-parquet-abandoned").write_bytes(b"PAR1")
+    frame.to_parquet(path, **options)
+    assert pq.read_table(path).to_pandas().index.name == "row"
+    assert metadata[0].row_group(0).column(0).file_path == "part-0.parquet"
+
+
+def test_index_only_fsspec_seed_cleanup_failure(tmp_path, monkeypatch):
+    import fsspec
+
+    fs = fsspec.filesystem("memory", skip_instance_cache=True)
+    path = str(tmp_path / "out")
+
+    def deny_delete(*args, **kwargs):
+        raise PermissionError("cannot delete staged object")
+
+    frame = cudf.DataFrame(index=cudf.RangeIndex(0, name="row"))
+    metadata = []
+    with monkeypatch.context() as patch:
+        patch.setattr(fs, "rm", deny_delete)
+        frame.to_parquet(
+            path,
+            engine="pyarrow",
+            filesystem=fs,
+            metadata_collector=metadata,
+            basename_template="part-{i}.parquet",
+        )
+    assert metadata[0].row_group(0).column(0).file_path == "part-0.parquet"
+    assert pq.read_table(path, filesystem=fs).to_pandas().index.name == "row"
+    assert any(".cudf-parquet-" in name for name in fs.ls(path, detail=False))
+    fs.rm(path, recursive=True)
+
+
+def test_index_only_empty_directory_retry_with_fsspec(tmp_path):
+    import fsspec
+
+    fs = fsspec.filesystem("memory")
+    path = f"/{tmp_path.name}/out"
+    fs.makedirs(path)
+    frame = cudf.DataFrame(index=cudf.Index([], dtype="int64", name="row"))
+    for _ in range(2):
+        frame.to_parquet(path, filesystem=fs, engine="pyarrow")
+    assert len(fs.ls(path)) == 1
+    assert pq.read_table(path, filesystem=fs).to_pandas().index.name == "row"
+
+
+@pytest.mark.parametrize(
+    "template", ["plain.parquet", "../bad-{i}", "a-{i}-{i}"]
+)
+def test_index_only_empty_invalid_basename(tmp_path, template):
+    frame = cudf.DataFrame(index=cudf.RangeIndex(0))
+    with pytest.raises(ValueError, match="basename_template"):
+        frame.to_parquet(
+            tmp_path / "out", engine="pyarrow", basename_template=template
+        )
+    assert not list(tmp_path.iterdir())
+
+
 def test_index_only_file_transaction(tmp_path):
     import fsspec
 
@@ -1028,6 +1175,37 @@ def test_index_only_reopened_partition_preserves_survivor(
             == len(data) + 1
         )
     assert survivor.read_bytes() == before
+
+
+@pytest.mark.parametrize("use_fsspec", [False, True])
+def test_index_only_empty_dataset_competing_initializer(
+    tmp_path, monkeypatch, use_fsspec
+):
+    import fsspec
+
+    filesystem = fsspec.filesystem("file") if use_fsspec else None
+    frame = cudf.DataFrame(index=cudf.RangeIndex(0))
+    write_table = pq.write_table
+    other = tmp_path / "other.parquet"
+
+    def write_first(*args, **kwargs):
+        write_table(*args, **kwargs)
+        # A second writer initialized the directory during staging.
+        write_table(
+            pa.table({"different": pa.array([], type=pa.string())}), other
+        )
+
+    monkeypatch.setattr(pq, "write_table", write_first)
+    metadata = []
+    with pytest.raises(ValueError, match="initialized"):
+        frame.to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            filesystem=filesystem,
+            metadata_collector=metadata,
+        )
+    assert metadata == []
+    assert list(tmp_path.iterdir()) == [other]
 
 
 @pytest.mark.parametrize(

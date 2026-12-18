@@ -32,7 +32,7 @@ python -c "import narwhals; print(narwhals.show_versions())"
 rapids-logger "Run narwhals tests for cuDF"
 PYTHONPATH="${CI_DIR}${PYTHONPATH:+:${PYTHONPATH}}" \
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
-    timeout 15m \
+    timeout 5m \
     python -m pytest \
     --cache-clear \
     -p xdist \
@@ -48,7 +48,7 @@ CUDF_POLARS__EXECUTOR__FALLBACK_MODE=silent \
 PYTHONPATH="${CI_DIR}${PYTHONPATH:+:${PYTHONPATH}}" \
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
 NARWHALS_POLARS_GPU=1 \
-    timeout 15m \
+    timeout 5m \
     python -m pytest \
     --cache-clear \
     --junitxml="${RAPIDS_TESTS_DIR}/junit-cudf-polars-narwhals.xml" \
@@ -63,7 +63,7 @@ rapids-logger "Run narwhals tests for cuDF Pandas"
 PYTHONPATH="${CI_DIR}${PYTHONPATH:+:${PYTHONPATH}}" \
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
 NARWHALS_DEFAULT_CONSTRUCTORS=pandas \
-    timeout 15m \
+    timeout 5m \
     python -m pytest \
     -p cudf.pandas \
     --cache-clear \

@@ -16,11 +16,12 @@ from cudf_polars.testing.engine_utils import warns_on_spmd
 
 @pytest.fixture(scope="module")
 def df():
+    # Repeat every key across the default SPMD partition boundary.
     return pl.LazyFrame(
         {
-            "x": range(150),
-            "y": list(range(30)) * 5,
-            "z": [1.0, 2.0, 3.0, 4.0, 5.0] * 30,
+            "x": range(80),
+            "y": [i % 30 for i in range(80)],
+            "z": [1.0, 2.0, 3.0, 4.0, 5.0] * 16,
         }
     )
 

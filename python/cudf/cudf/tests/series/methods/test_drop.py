@@ -162,3 +162,63 @@ def test_series_drop_raises():
     actual = gs.drop("p", errors="ignore")
 
     assert_eq(actual, expect)
+
+
+@pytest.mark.parametrize("frame", [False, True])
+@pytest.mark.parametrize("tz", [None, "US/Pacific"])
+@pytest.mark.parametrize(
+    "locations",
+    [[], [0], [0, 1], [4, 5], [1, 0], [0, 0], [0, 5], [2], list(range(6))],
+)
+def test_drop_datetime_labels_frequency(frame, tz, locations):
+    index = pd.date_range(
+        "2020-11-01", periods=6, freq="h", tz=tz, name="when"
+    )
+    expected = pd.Series(range(len(index)), index=index, name="values")
+    result = cudf.from_pandas(expected)
+    if frame:
+        expected = expected.to_frame()
+        result = result.to_frame()
+    labels = index[locations]
+    labels = labels.append(pd.DatetimeIndex([index[0] - pd.Timedelta(days=1)]))
+    actual = result.drop(cudf.from_pandas(labels), errors="ignore")
+    expected = expected.drop(labels, errors="ignore")
+    assert_eq(actual, expected)
+    assert actual.index.freq == expected.index.freq
+
+
+@pytest.mark.parametrize("errors", ["ignore", "raise"])
+@pytest.mark.parametrize("frame", [True, False])
+@pytest.mark.parametrize("tz", [None, "UTC"])
+@pytest.mark.parametrize(
+    "labels", [[123], [], [pd.Timedelta(days=1)], "opposite_tz"]
+)
+def test_drop_datetime_incompatible_labels(frame, tz, labels, errors):
+    index = pd.date_range("2020-01-01", periods=3, freq="D", tz=tz, name="row")
+    expected = pd.Series(range(3), index=index, name="data")
+    if frame:
+        expected = expected.to_frame()
+    actual = cudf.from_pandas(expected)
+    if labels == "opposite_tz":
+        labels = index.tz_localize("UTC" if tz is None else None)[:1]
+    if len(labels) and errors == "raise":
+        for obj in (expected, actual):
+            with pytest.raises(KeyError):
+                obj.drop(labels, errors=errors)
+    else:
+        expected = expected.drop(labels, errors=errors)
+        actual = actual.drop(labels, errors=errors)
+        assert_eq(expected, actual)
+        assert actual.index.freq == expected.index.freq
+
+
+@pytest.mark.parametrize("errors", ["raise", "ignore"])
+def test_drop_datetime_labels_in_different_timezone(errors):
+    index = pd.date_range("2020-11-01", periods=5, freq="h", tz="US/Pacific")
+    expected = pd.Series(range(len(index)), index=index)
+    actual = cudf.from_pandas(expected)
+    labels = index[:2].tz_convert("Asia/Tokyo").as_unit("ns")
+    actual = actual.drop(labels, errors=errors)
+    expected = expected.drop(labels, errors=errors)
+    assert_eq(expected, actual)
+    assert actual.index.freq == expected.index.freq

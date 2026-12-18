@@ -210,6 +210,16 @@ std::pair<int64_t, int64_t> get_first_and_last_offset(cudf::strings_column_view 
   return {first_offset, last_offset};
 }
 
+bool avg_bytes_below_threshold(cudf::strings_column_view const& input,
+                               size_type threshold,
+                               cuda::stream_ref stream)
+{
+  auto const non_null_count = input.size() - input.null_count();
+  if (non_null_count == 0) { return true; }
+  auto const [first_offset, last_offset] = get_first_and_last_offset(input, stream);
+  return ((last_offset - first_offset) / non_null_count) < threshold;
+}
+
 }  // namespace detail
 
 cuda::device_buffer<string_view> create_string_vector_from_column(

@@ -13,6 +13,7 @@
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/strings/detail/split_utils.cuh>
 #include <cudf/strings/detail/strings_column_factories.cuh>
+#include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/split/split.hpp>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/strings/strings_column_view.hpp>
@@ -253,9 +254,10 @@ std::unique_ptr<table> split_impl(strings_column_view const& input,
   auto d_strings            = column_device_view::create(input.parent(), stream, mr.as_temporary());
   auto temp_mr              = mr.as_temporary();
   auto const non_null_count = input.size() - input.null_count();
+  auto const use_per_row =
+    non_null_count > 0 && avg_bytes_below_threshold(input, AVG_CHAR_BYTES_THRESHOLD, stream);
   if (delimiter.size() == 0) {
-    if (non_null_count > 0 &&
-        (input.chars_size(stream) / non_null_count) < AVG_CHAR_BYTES_THRESHOLD) {
+    if (use_per_row) {
       auto [offsets, tokens] = split_ws_per_row<Forward>(*d_strings, max_tokens, stream, temp_mr);
       auto results           = build_table_from_tokens(input, offsets->view(), tokens, stream, mr);
       return (results->num_columns() == 0) ? make_all_null_table(input.size(), stream, mr)
@@ -270,8 +272,7 @@ std::unique_ptr<table> split_impl(strings_column_view const& input,
                                          : std::move(results);
   }
 
-  if (non_null_count > 0 &&
-      (input.chars_size(stream) / non_null_count) < AVG_CHAR_BYTES_THRESHOLD) {
+  if (use_per_row) {
     auto [offsets, tokens] =
       split_per_row<Forward>(*d_strings, delimiter.value(stream), max_tokens, stream, temp_mr);
     return build_table_from_tokens(input, offsets->view(), tokens, stream, mr);

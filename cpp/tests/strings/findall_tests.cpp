@@ -148,6 +148,9 @@ TEST_F(StringsFindallTests, AlternationPriority)
   check("(?:foo|foobar)bar", {"foobarbar", "foobar"}, LCW({{"foobar"}, {"foobar"}}));
   check("(?:a|ab)(?:c|bcd)", {"abcd", "abc"}, LCW({{"abcd"}, {"abc"}}));
   check("(?:é|éè)è", {"éèè", "éè"}, LCW({{"éè"}, {"éè"}}));
+  // different non-ASCII literals do not overlap
+  check("(?:é|éè)ü", {"éèü", "éü"}, LCW({{"éèü"}, {"éü"}}));
+  check("(?:é|è)+", {"éèx", "xè"}, LCW({{"éè"}, {"è"}}));
   // the first alternative is a prefix of the second but nothing follows the group
   check("(?:a|ab)", {"abb", "ab"}, LCW({{"a"}, {"a"}}));
   check("foo|foobar", {"foobar", "fo"}, LCW({{"foo"}, {}}));

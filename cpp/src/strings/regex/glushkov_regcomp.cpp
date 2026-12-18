@@ -231,6 +231,8 @@ bool position_matches_char(gkprog const& gp, uint32_t const p, uint8_t const c)
 {
   switch (gp.pos_insts[p].type) {
     case CHAR: return gp.pos_insts[p].u1.c == static_cast<char32_t>(c);
+    // 'N' = EXT_NEWLINE: reject all ASCII newlines (\n, \r)
+    // default: reject only \n (matches Thompson NFA behaviour)
     case ANY: return (gp.pos_insts[p].u1.c == 'N') ? (c != '\n' && c != '\r') : (c != '\n');
     case ANYNL: return true;
     case CCLASS:
@@ -245,11 +247,16 @@ bool position_matches_char(gkprog const& gp, uint32_t const p, uint8_t const c)
 /**
  * @brief Returns true if positions @p p and @p q may match a common non-ASCII character.
  *
- * Conservative: if either side is a wildcard type (ANY/ANYNL/CCLASS/NCCLASS),
+ * Two literals overlap only if they are the same code point. Otherwise the check
+ * is conservative: if either side is a wildcard type (ANY/ANYNL/CCLASS/NCCLASS),
  * it may match non-ASCII code points, so overlap is assumed.
  */
 bool positions_nonascii_overlap(gkprog const& gp, uint32_t const p, uint32_t const q)
 {
+  // Two literals overlap only if they are the same code point
+  if (gp.pos_insts[p].type == CHAR && gp.pos_insts[q].type == CHAR) {
+    return gp.pos_insts[p].u1.c == gp.pos_insts[q].u1.c;
+  }
   // Non-ASCII: conservative overlap if both positions are non-CHAR types
   bool const p_nonascii =
     (gp.pos_insts[p].type != CHAR) || (gp.pos_insts[p].u1.c >= GLUSHKOV_ASCII_TABLE_SIZE);
@@ -266,73 +273,15 @@ bool positions_nonascii_overlap(gkprog const& gp, uint32_t const p, uint32_t con
   return false;
 }
 
-/**
- * @brief Returns true if positions @p p and @p q can match a common character.
- *
- * Iterates all ASCII characters for an exact answer.  For non-ASCII input the
- * function is conservative: if either side is a wildcard type (ANY/ANYNL/
- * CCLASS/NCCLASS) it may match non-ASCII code points, so overlap is assumed.
- */
-bool positions_chars_overlap(gkprog const& gp, uint32_t const p, uint32_t const q)
-{
-  for (int c = 0; c < GLUSHKOV_ASCII_TABLE_SIZE; ++c) {
-    if (position_matches_char(gp, p, static_cast<uint8_t>(c)) &&
-        position_matches_char(gp, q, static_cast<uint8_t>(c))) {
-      return true;
-    }
-  }
-  return positions_nonascii_overlap(gp, p, q);
-}
-
-/**
- * @brief Returns true if the frontier contains a priority conflict that
- *        Glushkov's bit-order cannot represent.
- *
- * Two rules:
- *   Rule 1 – ACCEPT before later char: an ACCEPT item appears before a CHAR_POS
- *             item in Thompson priority order → the accepted path has higher
- *             priority than a continuation that Glushkov cannot kill correctly.
- *   Rule 2 – non-monotone gpos + char overlap: two CHAR_POS items appear with
- *             the higher-priority one at a larger gpos (inverted bit order), AND
- *             they can match a common character → priority_kill picks the wrong
- *             alternative when both are active.
- */
-bool frontier_has_priority_conflict(std::vector<frontier_item> const& items, gkprog const& gp)
-{
-  // Rule 1: ACCEPT before a later CHAR_POS. A frontier ending in ACCEPT (the
-  // normal "end of pattern" case) is not a priority conflict.
-  bool seen_accept = false;
-  for (auto const& item : items) {
-    if (item.kind == frontier_item::ACCEPT) { seen_accept = true; }
-    if (item.kind == frontier_item::CHAR_POS && seen_accept) { return true; }
-  }
-
-  // Rule 2: non-monotone gpos pair with character overlap
-  for (size_t i = 0; i < items.size(); ++i) {
-    if (items[i].kind != frontier_item::CHAR_POS) continue;
-    for (size_t j = i + 1; j < items.size(); ++j) {
-      if (items[j].kind != frontier_item::CHAR_POS) continue;
-      // items[i] has higher Thompson priority than items[j].
-      // If items[i].gpos > items[j].gpos, bit order is inverted.
-      if (items[i].gpos > items[j].gpos) {
-        if (positions_chars_overlap(
-              gp, static_cast<uint32_t>(items[i].gpos), static_cast<uint32_t>(items[j].gpos))) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
-}
-
 /// overlap[p] has bit q set if positions p and q can match a common character
 using overlap_masks = std::array<glushkov_state_t, GLUSHKOV_MAX_STATES>;
 
 /**
  * @brief Builds the character-overlap bitmask for every pair of positions.
  *
- * Equivalent to calling positions_chars_overlap for every pair but uses the
- * precomputed ASCII reach table so it is fast enough to call on every compile.
+ * Uses the precomputed ASCII reach table for ASCII characters and
+ * positions_nonascii_overlap for the rest, so it is fast enough to call on
+ * every compile.
  */
 overlap_masks build_overlap_masks(gkprog const& gp)
 {
@@ -354,6 +303,45 @@ overlap_masks build_overlap_masks(gkprog const& gp)
     }
   }
   return overlap;
+}
+
+/**
+ * @brief Returns true if the frontier contains a priority conflict that
+ *        Glushkov's bit-order cannot represent.
+ *
+ * Two rules:
+ *   Rule 1 – ACCEPT before later char: an ACCEPT item appears before a CHAR_POS
+ *             item in Thompson priority order → the accepted path has higher
+ *             priority than a continuation that Glushkov cannot kill correctly.
+ *   Rule 2 – non-monotone gpos + char overlap: two CHAR_POS items appear with
+ *             the higher-priority one at a larger gpos (inverted bit order), AND
+ *             they can match a common character → priority_kill picks the wrong
+ *             alternative when both are active.
+ */
+bool frontier_has_priority_conflict(std::vector<frontier_item> const& items,
+                                    overlap_masks const& overlap)
+{
+  // Rule 1: ACCEPT before a later CHAR_POS. A frontier ending in ACCEPT (the
+  // normal "end of pattern" case) is not a priority conflict.
+  bool seen_accept = false;
+  for (auto const& item : items) {
+    if (item.kind == frontier_item::ACCEPT) { seen_accept = true; }
+    if (item.kind == frontier_item::CHAR_POS && seen_accept) { return true; }
+  }
+
+  // Rule 2: non-monotone gpos pair with character overlap
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (items[i].kind != frontier_item::CHAR_POS) continue;
+    for (size_t j = i + 1; j < items.size(); ++j) {
+      if (items[j].kind != frontier_item::CHAR_POS) continue;
+      // items[i] has higher Thompson priority than items[j].
+      // If items[i].gpos > items[j].gpos, bit order is inverted.
+      auto const hi = static_cast<uint32_t>(items[i].gpos);
+      auto const lo = static_cast<uint32_t>(items[j].gpos);
+      if (hi > lo && ((overlap[hi] >> lo) & 1)) { return true; }
+    }
+  }
+  return false;
 }
 
 /**
@@ -468,8 +456,10 @@ void build_shift_masks(gkprog& gp)
   for (uint32_t p = 0; p < gp.num_states; ++p) {
     glushkov_state_t follow = gp.follow_table[p];
     while (follow) {
-      auto const q     = std::countr_zero(follow);
-      auto const q_bit = follow & (~follow + 1);  // lowest set bit; same as 1 << q
+      auto const q = std::countr_zero(follow);
+      // lowest set bit, same as 1 << q; avoids a shift that clang-analyzer
+      // (core.BitwiseShift) cannot prove is less than 64
+      auto const q_bit = follow & (~follow + 1);
       follow &= follow - 1;
 
       int32_t const span = static_cast<int32_t>(q) - static_cast<int32_t>(p);
@@ -611,34 +601,18 @@ std::unique_ptr<gkprog> build_glushkov_program(reprog const& prog)
   // glushkov_compute_reach into a single array lookup for ASCII input.
   for (int32_t c = 0; c < GLUSHKOV_ASCII_TABLE_SIZE; ++c) {
     for (uint32_t p = 0; p < gp->num_states; ++p) {
-      bool matches = false;
-      switch (gp->pos_insts[p].type) {
-        case CHAR: matches = (gp->pos_insts[p].u1.c == static_cast<char32_t>(c)); break;
-        case ANY: {
-          // 'N' = EXT_NEWLINE: reject all ASCII newlines (\n, \r)
-          // default: reject only \n (matches Thompson NFA behaviour)
-          matches = (gp->pos_insts[p].u1.c == 'N') ? (c != '\n' && c != '\r') : (c != '\n');
-          break;
-        }
-        case ANYNL: matches = true; break;
-        case CCLASS:
-        case NCCLASS: {
-          bool const m = host_reclass_match_ascii(gp->classes[gp->pos_insts[p].u1.cls_id],
-                                                  static_cast<uint8_t>(c));
-          matches      = (gp->pos_insts[p].type == CCLASS) ? m : !m;
-          break;
-        }
-        default: break;
+      if (position_matches_char(*gp, p, static_cast<uint8_t>(c))) {
+        gp->reach_ascii[c] |= glushkov_state_t(1) << p;
       }
-      if (matches) { gp->reach_ascii[c] |= glushkov_state_t(1) << p; }
     }
   }
 
   // ---- Step 5b: Detect Thompson priority conflicts ------------------------
   // Verify that Glushkov's bit-order priority agrees with Thompson's branch-
   // priority order for every ε-frontier in the NFA.  If a conflict is found
-  // (Rule 1: accept before char; Rule 2: inverted gpos pair with char overlap),
-  // the pattern cannot be correctly simulated by Glushkov → fall back.
+  // (Rule 1: accept before char; Rule 2: inverted gpos pair with char overlap;
+  // Rule 3: priority inversion over several steps), the pattern cannot be
+  // correctly simulated by Glushkov → fall back.
   {
     auto const overlap = build_overlap_masks(*gp);
     std::vector<std::pair<uint32_t, uint32_t>> priority_pairs;
@@ -647,7 +621,7 @@ std::unique_ptr<gkprog> build_glushkov_program(reprog const& prog)
 
     // Check start frontier
     ordered_eps_frontier(prog.get_start_inst(), prog, inst_to_pos, seen, items);
-    if (frontier_has_priority_conflict(items, *gp)) { return nullptr; }
+    if (frontier_has_priority_conflict(items, overlap)) { return nullptr; }
     add_frontier_pairs(items, overlap, priority_pairs);
 
     // Check follow frontier for each char-consuming position
@@ -657,7 +631,7 @@ std::unique_ptr<gkprog> build_glushkov_program(reprog const& prog)
       seen.clear();
       items.clear();
       ordered_eps_frontier(next_id, prog, inst_to_pos, seen, items);
-      if (frontier_has_priority_conflict(items, *gp)) { return nullptr; }
+      if (frontier_has_priority_conflict(items, overlap)) { return nullptr; }
       add_frontier_pairs(items, overlap, priority_pairs);
     }
 

@@ -8,6 +8,7 @@ from collections.abc import Iterable, Mapping, Set
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import pandas as pd
 from pandas.errors import MergeError
 
 import pylibcudf as plc
@@ -28,11 +29,18 @@ from cudf.core.join._join_helpers import (
     _match_join_keys,
 )
 from cudf.options import get_option
-from cudf.utils.dtypes import SIZE_TYPE_DTYPE
+from cudf.utils.dtypes import SIZE_TYPE_DTYPE, find_common_type
 
 if TYPE_CHECKING:
     from cudf.core.dataframe import DataFrame
     from cudf.core.index import Index
+
+
+def _normalize_join_key(col: ColumnBase, matches_missing: bool) -> ColumnBase:
+    # Match and sort missing keys together without changing the output mask.
+    if matches_missing and isinstance(col.dtype, np.dtype):
+        return col.nans_to_nulls()
+    return col
 
 
 class Merge:
@@ -208,6 +216,13 @@ class Merge:
         # treated like a column and yields a default RangeIndex.
         self._left_index_flag = left_index
         self._right_index_flag = right_index
+        indexed, source = (lhs, rhs) if left_index else (rhs, lhs)
+        self._mixed_multiindex = (
+            left_index != right_index
+            and isinstance(indexed.index, cudf.MultiIndex)
+            and how in {"inner", "left", "outer"}
+        )
+        self._empty_column_side = self._mixed_multiindex and not len(source)
 
         # At this point validation guarantees that if on is not None we
         # don't have any other args, so we can apply it directly to left_on and
@@ -358,10 +373,11 @@ class Merge:
     def perform_merge(self) -> DataFrame:
         left_join_cols = []
         right_join_cols = []
+        output_keys = []
+        keep_rows = self._mixed_multiindex
 
-        for left_key, right_key in zip(
-            self._left_keys, self._right_keys, strict=True
-        ):
+        for left_key, right_key, matches_missing in self._key_pairs():
+            keep_rows |= matches_missing
             lcol = left_key.get(self.lhs)
             rcol = right_key.get(self.rhs)
             if len(lcol) and len(rcol):
@@ -385,16 +401,32 @@ class Merge:
                         f"{rcol.dtype} columns for key '{left_key.name}'. "
                         "If you wish to proceed you should use pd.concat"
                     )
-            lcol_casted, rcol_casted = _match_join_keys(lcol, rcol, self.how)
-            # The common-typed columns are always used to compute the join
-            # maps; the columns written into the output frame may differ.
+            # Match retained NumPy NaNs against the missing MultiIndex codes
+            # before any cast to integer. Preserve the original data mask on
+            # output when matching needs a different representation.
+            lmatch = _normalize_join_key(lcol, matches_missing)
+            # A NaN cannot match a non-nullable integer key. Mask it for
+            # the left join's integer cast without changing the payload.
+            mask_nan = (
+                self.how == "left"
+                and rcol.dtype.kind == "f"
+                and lcol.dtype.kind in "iu"
+                and not lcol.has_nulls()
+            )
+            rmatch = _normalize_join_key(rcol, matches_missing or mask_nan)
+            # Even a left join uses the common dtype to order an unpaired
+            # MultiIndex. Its original levels still supply the output.
+            lcol_casted, rcol_casted = _match_join_keys(
+                lmatch,
+                rmatch,
+                "outer" if self._empty_column_side else self.how,
+            )
             left_join_cols.append(lcol_casted)
             right_join_cols.append(rcol_casted)
-            # ``_match_join_keys`` returns the keys unchanged (still
-            # categorical) when both sides share the same categories, and
-            # otherwise decategorizes them -- matching pandas, which keeps the
-            # result categorical only when the category sets match.
-            output_lcol, output_rcol = lcol_casted, rcol_casted
+            if self._empty_column_side:
+                continue
+            output_lcol = lcol if lmatch is not lcol else lcol_casted
+            output_rcol = rcol if rmatch is not rcol else rcol_casted
 
             # pandas keeps an *empty* key column at its original dtype even when
             # the other (empty) side has a different numeric/object dtype;
@@ -412,11 +444,16 @@ class Merge:
                 if (l_numeric and r_objlike) or (l_objlike and r_numeric):
                     output_lcol, output_rcol = lcol, rcol
 
+            output_keys.append((left_key, right_key, output_lcol, output_rcol))
+
+        # A repeated key must use its original values for every comparison.
+        for left_key, right_key, output_lcol, output_rcol in output_keys:
             left_key.set(self.lhs, output_lcol)
             right_key.set(self.rhs, output_rcol)
 
         from cudf.core.dataframe import DataFrame
 
+        left_rows = right_rows = None
         if self.how == "cross":
             lib_table = plc.join.cross_join(
                 plc.Table(
@@ -487,7 +524,10 @@ class Merge:
                 if left_rows is not None
                 else DataFrame._from_data({})
             )
-            del left_rows
+            # Only unmatched MultiIndex rows need the maps for coalescing
+            # keys or recovering row labels. Release large maps promptly.
+            if not (keep_rows and self._left_unmatched):
+                left_rows = None
             right_result = (
                 self.rhs._gather(
                     GatherMap.from_column_unchecked(
@@ -498,10 +538,30 @@ class Merge:
                 if right_rows is not None
                 else DataFrame._from_data({})
             )
-            del right_rows
-        result = DataFrame._from_data(
-            *self._merge_results(left_result, right_result)
+            if not (keep_rows and self._right_unmatched):
+                right_rows = None
+        data, index = self._merge_results(
+            left_result, right_result, left_rows, right_rows
         )
+        if self._mixed_multiindex:
+            if self._right_index_flag:
+                source, indexed_result = self.lhs, right_result
+                rows = left_rows
+            else:
+                source, indexed_result = self.rhs, left_result
+                rows = right_rows
+            if self._empty_column_side:
+                if self.how != "left" or self._left_index_flag:
+                    index = indexed_result.index
+            elif rows is not None:
+                # pandas takes -1 as the last source index label in a
+                # mixed MultiIndex join, even though data cells stay null.
+                index = source.index._gather(
+                    rows.clip(-1, None), check_bounds=False
+                )
+            del rows
+        del left_rows, right_rows
+        result = DataFrame._from_data(data, index)
         if self.how == "cross" and result._num_columns == 0:
             from cudf.core.index import RangeIndex
 
@@ -510,8 +570,24 @@ class Merge:
             # carry. Rebuild the result with the row count captured above.
             result = DataFrame._from_data({}, index=RangeIndex(cross_num_rows))
 
-        if self.sort:
-            result = self._sort_result(result)
+        if self.sort and self.how != "cross":
+            if (
+                self._empty_column_side
+                and self.preserve_key_order
+                and len(result)
+            ):
+                # All indexed rows survive in input order. Sort by their
+                # comparison keys, keeping the original labels for output.
+                by = (
+                    left_join_cols
+                    if self._left_index_flag
+                    else right_join_cols
+                )
+            else:
+                by = self._sort_keys(left_result, right_result, index)
+            result = self._sort_result(
+                result, by, keep_index=index is not None
+            )
         # Mirror pandas' merge `__finalize__` with `input_objs`: propagate
         # attrs only when both inputs have equal non-empty attrs, and AND
         # ``allows_duplicate_labels`` across inputs.
@@ -524,6 +600,20 @@ class Merge:
             and self.rhs.flags.allows_duplicate_labels
         )
         return result
+
+    def _sort_null_order(self, keys):
+        # Only explicit index-to-index joins use index ordering.
+        # NumPy-backed temporal keys sort by their NaT integer sentinel.
+        # Arrow-backed timestamps and durations use a separate null group.
+        index_join = self._left_index_flag and self._right_index_flag
+        return [
+            "first"
+            if not index_join
+            and key.dtype.kind in "mM"
+            and not isinstance(key.dtype, pd.ArrowDtype)
+            else "last"
+            for key in keys
+        ]
 
     @staticmethod
     def _check_duplicate_output_labels(
@@ -590,14 +680,41 @@ class Merge:
         col = Merge._promote_column_with_nulls(col)
         return cudf.Index._from_column(col, name=None)
 
-    def _merge_results(self, left_result: DataFrame, right_result: DataFrame):
+    def _merge_results(
+        self,
+        left_result: DataFrame,
+        right_result: DataFrame,
+        left_rows,
+        right_rows,
+    ):
         # Merge the DataFrames `left_result` and `right_result` into a single
         # `DataFrame`, suffixing column names if necessary.
+
+        def fill_missing_key(primary, secondary, matches_missing, rows):
+            if self._empty_column_side:
+                return secondary if len(primary) else primary
+            if (
+                matches_missing
+                and isinstance(primary.dtype, np.dtype)
+                and primary.dtype.kind == "f"
+            ):
+                # A matched key may itself be null or a valid NaN.
+                if rows is None:
+                    return primary
+                if (
+                    is_dtype_obj_numeric(secondary.dtype)
+                    and secondary.dtype.kind in "iuf"
+                ):
+                    primary = primary.astype(
+                        find_common_type((primary.dtype, secondary.dtype))
+                    )
+                return primary.where(rows >= 0, secondary, inplace=False)
+            return primary.fillna(secondary)
 
         # Fill the surviving key column from the opposite side. A named
         # index level can supply the key even without an explicit index flag.
         named_keys = {}
-        for pos, (lkey, rkey, _) in enumerate(self._key_pairs()):
+        for pos, (lkey, rkey, matches_missing) in enumerate(self._key_pairs()):
             common_outer_key = self.how == "outer" and lkey.name == rkey.name
             if (
                 isinstance(lkey, _IndexIndexer)
@@ -608,12 +725,14 @@ class Merge:
                     continue
                 key, other = rkey, lkey
                 primary, secondary = right_result, left_result
+                rows = right_rows
                 insert = not self._left_index_flag and not self._right_join
             elif common_outer_key or (
                 self._right_index_flag and isinstance(lkey, _ColumnIndexer)
             ):
                 key, other = lkey, rkey
                 primary, secondary = left_result, right_result
+                rows = left_rows
                 insert = False
             else:
                 continue
@@ -625,7 +744,9 @@ class Merge:
                     # The other payload keeps the label, so skip key conversion.
                     continue
                 insert = self._output_name(key.name, left=on_left) != key.name
-            column = key.get(primary).fillna(other.get(secondary))
+            column = fill_missing_key(
+                key.get(primary), other.get(secondary), matches_missing, rows
+            )
             if insert:
                 named_keys[key.name] = (pos, column)
             else:
@@ -792,25 +913,54 @@ class Merge:
             )
         return output, index
 
-    def _sort_result(self, result: DataFrame) -> DataFrame:
-        # Pandas sorts on the key columns in the
-        # same order as given in 'on'. If the indices are used as
-        # keys, the index will be sorted. If one index is specified,
-        # the key columns on the other side will be used to sort.
-        # In pandas-compatible mode, tie-breaking for multiple equal
-        # sort keys is to produce output in input dataframe order.
-        # This is taken care of by using a stable sort here, and (in
-        # pandas-compat mode) reordering the gather maps before
-        # producing the input result.
+    def _sort_keys(
+        self,
+        left_result: DataFrame,
+        right_result: DataFrame,
+        index: Index | None,
+    ) -> list[ColumnBase]:
+        if (
+            index is not None
+            and self._left_index_flag
+            and self._right_index_flag
+        ):
+            is_multiindex = isinstance(index, cudf.MultiIndex)
+            return [
+                _normalize_join_key(col, is_multiindex and col.has_nulls())
+                for col in index._columns
+            ]
+
+        # Read the gathered keys in "on" order. Named index levels need
+        # not survive in the result, and the default index has no key data.
         by: list[Any] = []
-        if self._using_left_index and self._using_right_index:
-            by.extend(result.index._columns)
-        if not self._using_left_index:
-            by.extend([result._data[col.name] for col in self._left_keys])
-        if not self._using_right_index:
-            by.extend([result._data[col.name] for col in self._right_keys])
+        for lkey, rkey, matches_missing in self._key_pairs():
+            col = lkey.get(left_result)
+            if self._left_unmatched and (
+                lkey.name != rkey.name
+                or isinstance(lkey, _IndexIndexer)
+                or (
+                    isinstance(rkey, _IndexIndexer)
+                    and lkey.name in right_result._data
+                )
+            ):
+                # Right-only rows in an outer join have no left key. Sort in
+                # the comparison dtype without widening the output column.
+                other = rkey.get(right_result)
+                if (
+                    col.dtype != other.dtype
+                    and col.dtype.kind in "iuf"
+                    and other.dtype.kind in "iuf"
+                ):
+                    common = find_common_type((col.dtype, other.dtype))
+                    col, other = col.astype(common), other.astype(common)
+                col = col.fillna(other, include_nan=False)
+            by.append(_normalize_join_key(col, matches_missing))
+        return by
+
+    def _sort_result(
+        self, result: DataFrame, by: list[ColumnBase], *, keep_index: bool
+    ) -> DataFrame:
         if by:
-            keep_index = self._using_left_index or self._using_right_index
             if keep_index:
                 to_sort = list(
                     itertools.chain(result.index._columns, result._columns)
@@ -823,7 +973,7 @@ class Merge:
                 to_sort,
                 by,
                 itertools.repeat(True, times=len(by)),
-                itertools.repeat("last", times=len(by)),
+                self._sort_null_order(by),
                 stable=True,
             )
             result = result._from_columns_like_self(
@@ -977,6 +1127,9 @@ class MergeSemi(Merge):
                 SIZE_TYPE_DTYPE,
             ), None
 
-    def _merge_results(self, lhs: DataFrame, rhs: DataFrame):
+    def _merge_results(
+        self, lhs: DataFrame, rhs: DataFrame, left_rows, right_rows
+    ):
         # semi-join result includes only lhs columns
-        return lhs._data, lhs.index
+        keep_index = self._using_left_index or self._using_right_index
+        return lhs._data, lhs.index if keep_index else None

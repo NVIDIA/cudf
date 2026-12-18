@@ -26,6 +26,7 @@ from cudf.core.column.temporal_base import (
     TemporalBaseColumn,
     _raise_on_invalid_ordering_scalar,
 )
+from cudf.core.dtypes import Decimal128Dtype
 from cudf.errors import MixedTypeError
 from cudf.utils.dtypes import (
     cudf_dtype_from_pa_type,
@@ -48,6 +49,16 @@ if TYPE_CHECKING:
     )
     from cudf.core.column.numerical import NumericalColumn
     from cudf.core.column.string import StringColumn
+
+
+def _integer_bounds(column: ColumnBase) -> tuple[int, int]:
+    with column.access(mode="read", scope="internal"):
+        low, high = plc.reduce.minmax(column.plc_column)
+        lo, hi = low.to_py(), high.to_py()
+    if lo is None:
+        return 0, 0
+    assert isinstance(lo, int) and isinstance(hi, int)
+    return lo, hi
 
 
 @functools.cache
@@ -121,9 +132,67 @@ class TimeDeltaColumn(TemporalBaseColumn):
             return False
         return super().__contains__(item.to_numpy())
 
+    def _check_mul_overflow(self, other: pa.Scalar | ColumnBase) -> None:
+        limit = np.iinfo(np.int64).max
+
+        def max_abs(column: ColumnBase) -> int:
+            lo, hi = _integer_bounds(column)
+            if hi > limit:
+                # pandas converts unsigned factors to int64 before multiplying.
+                raise pd.errors.OutOfBoundsTimedelta(
+                    "Overflow in int64 multiplication"
+                )
+            return max(abs(lo), abs(hi))
+
+        if isinstance(other, pa.Scalar):
+            if not other.is_valid:
+                return
+            factor = abs(int(other.as_py()))
+        else:
+            factor = max_abs(other)
+
+        if factor <= 1:
+            return
+        ticks = self.astype(self._UNDERLYING_DTYPE)
+        if max_abs(ticks) * factor <= limit:
+            return
+        if not isinstance(other, pa.Scalar):
+            # The extrema might occur on different rows. Only then check the
+            # exact products, ignoring pairs containing a missing value.
+            dtype = Decimal128Dtype(38, 0)
+            products = ticks.astype(dtype) * other.astype(dtype)
+            if products.is_all_null:
+                return
+            lo, hi = products.minmax()
+            if -limit <= lo and hi <= limit:
+                return
+        raise pd.errors.OutOfBoundsTimedelta(
+            "Overflow in int64 multiplication"
+        )
+
     def _binaryop(self, other: ColumnBinaryOperand, op: str) -> ColumnBase:
         reflect, op = self._check_reflected_op(op)
         _raise_on_invalid_ordering_scalar(self.dtype, other, op)
+        if (
+            PANDAS_GE_31
+            and op == "__mul__"
+            and not isinstance(self.dtype, pd.ArrowDtype)
+            and isinstance(other, (float, np.floating))
+            and other.is_integer()
+        ):
+            other = int(other)
+        if (
+            PANDAS_GE_31
+            and op == "__mul__"
+            and not isinstance(self.dtype, pd.ArrowDtype)
+            and isinstance(other, (int, np.integer))
+            and not np.iinfo(np.int64).min
+            <= int(other)
+            <= np.iinfo(np.int64).max
+        ):
+            raise pd.errors.OutOfBoundsTimedelta(
+                "Overflow in int64 multiplication"
+            )
         other = self._normalize_binop_operand(other)
         if other is NotImplemented:
             return NotImplemented
@@ -209,6 +278,14 @@ class TimeDeltaColumn(TemporalBaseColumn):
                     .astype(self.dtype)
                 )
             if op in {"__mul__", "__mod__", "__truediv__", "__floordiv__"}:
+                if (
+                    PANDAS_GE_31
+                    and op == "__mul__"
+                    and other_cudf_dtype.kind in "iu"
+                    and not isinstance(self.dtype, pd.ArrowDtype)
+                    and not isinstance(other_cudf_dtype, pd.ArrowDtype)
+                ):
+                    self._check_mul_overflow(other)
                 out_dtype = self.dtype
             elif op in {"__eq__", "__ne__", "NULL_EQUALS", "NULL_NOT_EQUALS"}:
                 if isinstance(other, ColumnBase) and not isinstance(

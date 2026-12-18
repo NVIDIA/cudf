@@ -344,35 +344,21 @@ TYPED_TEST(FixedPointDivideDecimalTest, RescaledDividendWiderThanRep)
   auto constexpr max = max_digits<T>();
   auto const scale   = numeric::scale_type{0};
 
-  // max / 2.0 rescales max to max * 10, which overflows the dividend's type. The standard
-  // intermediate holds it in an unsigned 64-bit or 128-bit integer, except for decimal128, where
-  // it overflows 128 bits and is null.
+  // max / 2.0 rescales max to max * 10, which overflows the dividend's type. It is held in an
+  // unsigned 64-bit or 128-bit integer, except for decimal128, where it overflows 128 bits and is
+  // held in 256 bits.
   auto const lhs      = fp_wrapper<T>{{max}, scale};
   auto const rhs      = fp_wrapper<T>{{20}, numeric::scale_type{-1}};
   auto const expected = fp_wrapper<T>{{max / 2 + 1}, scale};
 
-  auto const result =
-    cudf::divide_decimal(lhs, rhs, decimal_type<T>(scale), nullify, cudf::rounding_method::HALF_UP);
-
-  auto const standard_error = error_of([&] {
-    return cudf::divide_decimal(
-      lhs, rhs, decimal_type<T>(scale), propagate, cudf::rounding_method::HALF_UP);
-  });
-  if constexpr (std::is_same_v<T, numeric::decimal128>) {
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(fp_wrapper<T>({0}, {0}, scale), *result);
-    EXPECT_EQ(standard_error, cudf::errc::ARITHMETIC_OVERFLOW);
-  } else {
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *result);
-    EXPECT_EQ(standard_error, cudf::errc::SUCCESS);
-  }
-
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected,
-                                 *cudf::divide_decimal(lhs,
-                                                       rhs,
-                                                       decimal_type<T>(scale),
-                                                       propagate,
-                                                       cudf::rounding_method::HALF_UP,
-                                                       cudf::decimal_intermediate::WIDE));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    expected,
+    *cudf::divide_decimal(
+      lhs, rhs, decimal_type<T>(scale), nullify, cudf::rounding_method::HALF_UP));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    expected,
+    *cudf::divide_decimal(
+      lhs, rhs, decimal_type<T>(scale), propagate, cudf::rounding_method::HALF_UP));
 }
 
 TYPED_TEST(FixedPointDivideDecimalTest, OutputScaleRescaleOverflow)
@@ -602,17 +588,6 @@ TEST(FixedPointDivideDecimalMixedWidthTest, ScalarOfDifferentWidth)
     *cudf::divide_decimal(*scalar, column, type, nullify));
 }
 
-template <typename Lhs, typename Rhs>
-std::unique_ptr<cudf::column> divide_wide(
-  Lhs const& lhs,
-  Rhs const& rhs,
-  cudf::data_type output_type,
-  cudf::rounding_method method = cudf::rounding_method::HALF_UP)
-{
-  return cudf::divide_decimal(
-    lhs, rhs, output_type, nullify, method, cudf::decimal_intermediate::WIDE);
-}
-
 __int128_t pow10_128(int32_t exponent)
 {
   return numeric::detail::ipow<__int128_t, numeric::Radix::BASE_10>(exponent);
@@ -704,43 +679,25 @@ TYPED_TEST(FixedPointDivideDecimalTest, MatchesReference)
     return mask.empty() || cudf::bit_is_set(mask.data(), i);
   };
 
-  // Exponents from -40 to 80, through the wide path's multi-step rescaling. Rows of the standard
-  // intermediate may be null where the reference isn't, but must otherwise match it.
-  auto wide_only = 0;
+  // Exponents from -40 to 80, through the 256-bit path's multi-step rescaling
   for (auto const method : {cudf::rounding_method::HALF_UP, cudf::rounding_method::HALF_EVEN}) {
     for (int32_t scale = 40; scale >= -80; --scale) {
-      auto const type     = decimal_type<T>(numeric::scale_type{scale});
-      auto const standard = cudf::divide_decimal(lhs, rhs, type, nullify, method);
-      auto const wide     = divide_wide(lhs, rhs, type, method);
-      auto const [standard_data, standard_mask] = cudf::test::to_host<T>(*standard);
-      auto const [wide_data, wide_mask]         = cudf::test::to_host<T>(*wide);
-      for (cudf::size_type i = 0; i < standard->size(); ++i) {
+      auto const type         = decimal_type<T>(numeric::scale_type{scale});
+      auto const result       = cudf::divide_decimal(lhs, rhs, type, nullify, method);
+      auto const [data, mask] = cudf::test::to_host<T>(*result);
+      for (cudf::size_type i = 0; i < result->size(); ++i) {
         auto const expected = reference_quotient(
           lhs_data[i], rhs_data[i], -scale, cuda::std::numeric_limits<Rep>::digits10, method);
-        ASSERT_EQ(expected.has_value(), is_valid(wide_mask, i))
-          << "scale " << scale << ", row " << i;
+        ASSERT_EQ(expected.has_value(), is_valid(mask, i)) << "scale " << scale << ", row " << i;
         if (expected.has_value()) {
-          EXPECT_EQ(*expected, wide_data[i].value()) << "scale " << scale << ", row " << i;
-        }
-        if (is_valid(standard_mask, i)) {
-          ASSERT_TRUE(expected.has_value()) << "scale " << scale << ", row " << i;
-          EXPECT_EQ(*expected, standard_data[i].value()) << "scale " << scale << ", row " << i;
-        } else if (expected.has_value()) {
-          ++wide_only;
+          EXPECT_EQ(*expected, data[i].value()) << "scale " << scale << ", row " << i;
         }
       }
     }
   }
-
-  // Only decimal128 has quotients that fit but whose rescaled dividend overflows 128 bits
-  if constexpr (std::is_same_v<T, numeric::decimal128>) {
-    EXPECT_GT(wide_only, 0);
-  } else {
-    EXPECT_EQ(wide_only, 0);
-  }
 }
 
-TEST(FixedPointDivideDecimalWideTest, RescaledDividendWiderThan128Bits)
+TEST(FixedPointDivideDecimal256BitTest, RescaledDividendWiderThan128Bits)
 {
   auto const ten_10 = pow10_128(10);
   auto const ten_20 = pow10_128(20);
@@ -753,24 +710,19 @@ TEST(FixedPointDivideDecimalWideTest, RescaledDividendWiderThan128Bits)
     cudf::make_fixed_point_scalar<numeric::decimal128>(ten_10, numeric::scale_type{-10});
   auto const rhs_scalar =
     cudf::make_fixed_point_scalar<numeric::decimal128>(ten_20, numeric::scale_type{-20});
-  auto const all_null = dec128_wrapper{{0, 0, 0}, {0, 0, 0}, numeric::scale_type{-20}};
-
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(all_null, *cudf::divide_decimal(lhs, rhs, type, nullify));
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(all_null, *cudf::divide_decimal(lhs, *rhs_scalar, type, nullify));
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(all_null, *cudf::divide_decimal(*lhs_scalar, rhs, type, nullify));
 
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
     dec128_wrapper({ten_20, -ten_20, -3 * ten_20}, numeric::scale_type{-20}),
-    *divide_wide(lhs, rhs, type));
+    *cudf::divide_decimal(lhs, rhs, type, nullify));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
     dec128_wrapper({ten_20, -ten_20, 3 * ten_20}, numeric::scale_type{-20}),
-    *divide_wide(lhs, *rhs_scalar, type));
+    *cudf::divide_decimal(lhs, *rhs_scalar, type, nullify));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
     dec128_wrapper({ten_20, ten_20, -ten_20}, numeric::scale_type{-20}),
-    *divide_wide(*lhs_scalar, rhs, type));
+    *cudf::divide_decimal(*lhs_scalar, rhs, type, nullify));
 }
 
-TEST(FixedPointDivideDecimalWideTest, ThirtyEightDigitDividend)
+TEST(FixedPointDivideDecimal256BitTest, ThirtyEightDigitDividend)
 {
   auto constexpr max = max_digits<numeric::decimal128>();
   auto const type    = decimal_type<numeric::decimal128>(numeric::scale_type{-37});
@@ -779,13 +731,11 @@ TEST(FixedPointDivideDecimalWideTest, ThirtyEightDigitDividend)
   auto const lhs = dec128_wrapper{{max, -max}, numeric::scale_type{0}};
   auto const rhs = dec128_wrapper{{3 * pow10_128(37), 3 * pow10_128(37)}, numeric::scale_type{0}};
 
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(dec128_wrapper({0, 0}, {0, 0}, numeric::scale_type{-37}),
-                                 *cudf::divide_decimal(lhs, rhs, type, nullify));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(dec128_wrapper({max / 3, -max / 3}, numeric::scale_type{-37}),
-                                 *divide_wide(lhs, rhs, type));
+                                 *cudf::divide_decimal(lhs, rhs, type, nullify));
 }
 
-TEST(FixedPointDivideDecimalWideTest, LargestExponents)
+TEST(FixedPointDivideDecimal256BitTest, LargestExponents)
 {
   using Rep              = __int128_t;
   auto constexpr max     = max_digits<numeric::decimal128>();
@@ -798,7 +748,8 @@ TEST(FixedPointDivideDecimalWideTest, LargestExponents)
     Rep{5'877'471'754'111'437'539} * pow10_128(19) + Rep{8'436'826'861'112'283'891};
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
     dec128_wrapper({quotient, -quotient}, numeric::scale_type{-76}),
-    *divide_wide(lhs, rhs, decimal_type<numeric::decimal128>(numeric::scale_type{-76})));
+    *cudf::divide_decimal(
+      lhs, rhs, decimal_type<numeric::decimal128>(numeric::scale_type{-76}), nullify));
 
   // From an exponent of 77, every quotient has more than 38 digits. Exponents beyond 80 are
   // clamped.
@@ -807,11 +758,12 @@ TEST(FixedPointDivideDecimalWideTest, LargestExponents)
   for (int32_t scale : {-77, -80, -81, -200}) {
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(
       dec128_wrapper({0, 0}, {0, 0}, numeric::scale_type{scale}),
-      *divide_wide(ones, big, decimal_type<numeric::decimal128>(numeric::scale_type{scale})));
+      *cudf::divide_decimal(
+        ones, big, decimal_type<numeric::decimal128>(numeric::scale_type{scale}), nullify));
   }
 }
 
-TEST(FixedPointDivideDecimalWideTest, QuotientLimit)
+TEST(FixedPointDivideDecimal256BitTest, QuotientLimit)
 {
   auto constexpr max = max_digits<numeric::decimal128>();
 
@@ -820,18 +772,20 @@ TEST(FixedPointDivideDecimalWideTest, QuotientLimit)
   auto const rhs = dec128_wrapper{{10, 9}, numeric::scale_type{0}};
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
     dec128_wrapper({max, 0}, {1, 0}, numeric::scale_type{-1}),
-    *divide_wide(lhs, rhs, decimal_type<numeric::decimal128>(numeric::scale_type{-1})));
+    *cudf::divide_decimal(
+      lhs, rhs, decimal_type<numeric::decimal128>(numeric::scale_type{-1}), nullify));
 
   // max * 10^38 / 1 is at least 2^128, so the quotient doesn't fit
   auto const one = dec128_wrapper{{1}, numeric::scale_type{0}};
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
     dec128_wrapper({0}, {0}, numeric::scale_type{-38}),
-    *divide_wide(dec128_wrapper{{max}, numeric::scale_type{0}},
-                 one,
-                 decimal_type<numeric::decimal128>(numeric::scale_type{-38})));
+    *cudf::divide_decimal(dec128_wrapper{{max}, numeric::scale_type{0}},
+                          one,
+                          decimal_type<numeric::decimal128>(numeric::scale_type{-38}),
+                          nullify));
 }
 
-TEST(FixedPointDivideDecimalWideTest, RoundingTies)
+TEST(FixedPointDivideDecimal256BitTest, RoundingTies)
 {
   using Rep          = __int128_t;
   auto constexpr max = max_digits<numeric::decimal128>();
@@ -845,16 +799,16 @@ TEST(FixedPointDivideDecimalWideTest, RoundingTies)
     auto const type  = decimal_type<numeric::decimal128>(scale);
     auto const rhs = dec128_wrapper{{divisor, divisor, -divisor, -divisor}, numeric::scale_type{0}};
 
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(dec128_wrapper({0, 0, 0, 0}, {0, 0, 0, 0}, scale),
-                                   *cudf::divide_decimal(lhs, rhs, type, nullify));
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(dec128_wrapper({half, -half, -(half - 1), half - 1}, scale),
-                                   *divide_wide(lhs, rhs, type, cudf::rounding_method::HALF_UP));
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(dec128_wrapper({half, -half, -(half - 2), half - 2}, scale),
-                                   *divide_wide(lhs, rhs, type, cudf::rounding_method::HALF_EVEN));
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+      dec128_wrapper({half, -half, -(half - 1), half - 1}, scale),
+      *cudf::divide_decimal(lhs, rhs, type, nullify, cudf::rounding_method::HALF_UP));
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+      dec128_wrapper({half, -half, -(half - 2), half - 2}, scale),
+      *cudf::divide_decimal(lhs, rhs, type, nullify, cudf::rounding_method::HALF_EVEN));
   }
 }
 
-TEST(FixedPointDivideDecimalWideTest, NarrowerOperands)
+TEST(FixedPointDivideDecimal256BitTest, NarrowerOperands)
 {
   using Rep            = __int128_t;
   auto constexpr max32 = max_digits<numeric::decimal32>();
@@ -865,27 +819,23 @@ TEST(FixedPointDivideDecimalWideTest, NarrowerOperands)
   auto const rhs64  = fp_wrapper<numeric::decimal64>{{30, 30}, numeric::scale_type{0}};
   auto const type21 = decimal_type<numeric::decimal128>(numeric::scale_type{-21});
   auto const q64    = Rep{max64 / 3} * pow10_128(20);
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(dec128_wrapper({0, 0}, {0, 0}, numeric::scale_type{-21}),
-                                 *cudf::divide_decimal(lhs64, rhs64, type21, nullify));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(dec128_wrapper({q64, -q64}, numeric::scale_type{-21}),
-                                 *divide_wide(lhs64, rhs64, type21));
+                                 *cudf::divide_decimal(lhs64, rhs64, type21, nullify));
 
   // decimal32 operands into a decimal128 output: max32 * 10^37 / max32 = 10^37
   auto const lhs32  = fp_wrapper<numeric::decimal32>{{max32}, numeric::scale_type{0}};
   auto const rhs32  = fp_wrapper<numeric::decimal32>{{max32}, numeric::scale_type{0}};
   auto const type37 = decimal_type<numeric::decimal128>(numeric::scale_type{-37});
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(dec128_wrapper({0}, {0}, numeric::scale_type{-37}),
-                                 *cudf::divide_decimal(lhs32, rhs32, type37, nullify));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(dec128_wrapper({pow10_128(37)}, numeric::scale_type{-37}),
-                                 *divide_wide(lhs32, rhs32, type37));
+                                 *cudf::divide_decimal(lhs32, rhs32, type37, nullify));
 
   // With only decimal32 types, a dividend that overflows 64 bits never gives a quotient that fits
   auto const type11 = decimal_type<numeric::decimal32>(numeric::scale_type{-11});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(fp_wrapper<numeric::decimal32>({0}, {0}, numeric::scale_type{-11}),
-                                 *divide_wide(lhs32, rhs32, type11));
+                                 *cudf::divide_decimal(lhs32, rhs32, type11, nullify));
 }
 
-TEST(FixedPointDivideDecimalWideTest, NarrowerOutput)
+TEST(FixedPointDivideDecimal256BitTest, NarrowerOutput)
 {
   using Rep            = __int128_t;
   auto constexpr max64 = max_digits<numeric::decimal64>();
@@ -898,13 +848,11 @@ TEST(FixedPointDivideDecimalWideTest, NarrowerOutput)
     auto const scale    = numeric::scale_type{-exponent};
     auto const type     = decimal_type<OutT>(scale);
     auto const quotient = static_cast<typename OutT::rep>(pow10_128(exponent));
-    auto const all_null = fp_wrapper<OutT>({0, 0}, {0, 0}, scale);
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(all_null, *cudf::divide_decimal(lhs, rhs, type, nullify));
+    auto const result   = cudf::divide_decimal(lhs, rhs, type, nullify);
     if (fits) {
-      CUDF_TEST_EXPECT_COLUMNS_EQUAL(fp_wrapper<OutT>({quotient, -quotient}, scale),
-                                     *divide_wide(lhs, rhs, type));
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(fp_wrapper<OutT>({quotient, -quotient}, scale), *result);
     } else {
-      CUDF_TEST_EXPECT_COLUMNS_EQUAL(all_null, *divide_wide(lhs, rhs, type));
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(fp_wrapper<OutT>({0, 0}, {0, 0}, scale), *result);
     }
   };
   check.template operator()<numeric::decimal64>(17, true);
@@ -918,10 +866,10 @@ TEST(FixedPointDivideDecimalWideTest, NarrowerOutput)
   auto const type  = decimal_type<numeric::decimal64>(numeric::scale_type{-25});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
     fp_wrapper<numeric::decimal64>({Rep{max64 / 3}}, numeric::scale_type{-25}),
-    *divide_wide(lhs64, rhs25, type));
+    *cudf::divide_decimal(lhs64, rhs25, type, nullify));
 }
 
-TEST(FixedPointDivideDecimalWideTest, RemainderHighWordEqualsDivisorHighWord)
+TEST(FixedPointDivideDecimal256BitTest, RemainderHighWordEqualsDivisorHighWord)
 {
   using Rep = __int128_t;
 
@@ -946,10 +894,10 @@ TEST(FixedPointDivideDecimalWideTest, RemainderHighWordEqualsDivisorHighWord)
                    numeric::scale_type{-19}};
   auto const type = decimal_type<numeric::decimal128>(numeric::scale_type{-19});
 
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected,
-                                 *divide_wide(lhs, rhs, type, cudf::rounding_method::HALF_UP));
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected,
-                                 *divide_wide(lhs, rhs, type, cudf::rounding_method::HALF_EVEN));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    expected, *cudf::divide_decimal(lhs, rhs, type, nullify, cudf::rounding_method::HALF_UP));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    expected, *cudf::divide_decimal(lhs, rhs, type, nullify, cudf::rounding_method::HALF_EVEN));
 }
 
 TEST(FixedPointDivideDecimalErrorTest, InvalidInputs)

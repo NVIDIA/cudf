@@ -7,7 +7,6 @@
 
 #include <cudf/errc.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
-#include <cudf/fixed_point/math_ops.hpp>
 #include <cudf/round.hpp>
 #include <cudf/utilities/export.hpp>
 
@@ -189,8 +188,8 @@ __device__ __noinline__ cuda::std::expected<OutRep, errc> divide_and_round_wide(
  * `lhs * 10^exponent / rhs`, computed exactly and then rounded using `method`, where
  * `exponent = lhs scale - rhs scale - output scale`.
  *
- * With `decimal_intermediate::STANDARD`, `lhs * 10^exponent` must also fit in the magnitude type of
- * `CompRep`.
+ * If `lhs * 10^exponent` overflows the magnitude type of `CompRep` but the quotient could still
+ * fit in `OutRep`, the dividend is rescaled in 256 bits instead.
  *
  * @tparam OutRep The representation type of the output
  * @tparam RhsRep The representation type of the divisor, before widening
@@ -199,18 +198,15 @@ __device__ __noinline__ cuda::std::expected<OutRep, errc> divide_and_round_wide(
  * @param rhs The divisor's representation
  * @param exponent The power of 10 to rescale the quotient by
  * @param method The rounding method to use
- * @param intermediate The width of the intermediate value used to rescale the dividend
  * @return `errc::DIVISION_BY_ZERO` if `rhs` is zero, `errc::ARITHMETIC_OVERFLOW` if the rounded
- * quotient has more digits than `OutRep` can always hold or the rescaled dividend does not fit in
- * the intermediate, else the quotient's representation at the output scale
+ * quotient has more digits than `OutRep` can always hold, else the quotient's representation at
+ * the output scale
  */
 template <typename OutRep, typename RhsRep, typename CompRep>
-__device__ inline cuda::std::expected<OutRep, errc> divide_and_round(
-  CompRep lhs,
-  CompRep rhs,
-  int32_t exponent,
-  rounding_method method,
-  decimal_intermediate intermediate)
+__device__ inline cuda::std::expected<OutRep, errc> divide_and_round(CompRep lhs,
+                                                                     CompRep rhs,
+                                                                     int32_t exponent,
+                                                                     rounding_method method)
 {
   using U = division_magnitude_t<CompRep>;
 
@@ -229,12 +225,11 @@ __device__ inline cuda::std::expected<OutRep, errc> divide_and_round(
       // An overflowing dividend is at least 2^64 (or 2^128), so unless the divisor or the output
       // is 128 bits wide, the quotient has more digits than the output can hold.
       if constexpr (sizeof(OutRep) == sizeof(__int128_t) || sizeof(RhsRep) == sizeof(__int128_t)) {
-        if (intermediate == decimal_intermediate::WIDE) {
-          return divide_and_round_wide<OutRep>(
-            magnitude(lhs), magnitude(rhs), exponent, negative, method);
-        }
+        return divide_and_round_wide<OutRep>(
+          magnitude(lhs), magnitude(rhs), exponent, negative, method);
+      } else {
+        return cuda::std::unexpected{errc::ARITHMETIC_OVERFLOW};
       }
-      return cuda::std::unexpected{errc::ARITHMETIC_OVERFLOW};
     }
   } else if (!checked_power<U>(factor, -exponent) || cuda::mul_overflow(divisor, divisor, factor)) {
     // The divisor is more than twice the largest possible dividend, so the quotient rounds to 0.

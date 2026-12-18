@@ -120,7 +120,6 @@ struct divide_decimal_fn {
   decimal_operand<RhsRep> rhs;
   int32_t exponent;
   rounding_method method;
-  decimal_intermediate intermediate;
   OutRep* output;
   bool* output_valid;
   packed_evaluation_status* status;
@@ -135,7 +134,7 @@ struct divide_decimal_fn {
       return;
     }
     auto const quotient = ops::divide_and_round<OutRep, RhsRep>(
-      static_cast<CompRep>(*l), static_cast<CompRep>(*r), exponent, method, intermediate);
+      static_cast<CompRep>(*l), static_cast<CompRep>(*r), exponent, method);
     output[i]       = quotient.value_or(OutRep{0});
     output_valid[i] = quotient.has_value();
     if (!quotient.has_value()) {
@@ -161,7 +160,6 @@ std::unique_ptr<column> divide_decimal_impl(decimal_operand<typename LhsT::rep> 
                                             size_type size,
                                             error_policy policy,
                                             rounding_method method,
-                                            decimal_intermediate intermediate,
                                             cuda::stream_ref stream,
                                             cudf::memory_resources mr)
 {
@@ -182,7 +180,6 @@ std::unique_ptr<column> divide_decimal_impl(decimal_operand<typename LhsT::rep> 
                         rhs,
                         exponent,
                         method,
-                        intermediate,
                         result->mutable_view().begin<OutRep>(),
                         valid.data(),
                         status.data()});
@@ -270,7 +267,6 @@ std::unique_ptr<column> divide_decimal_column_scalar(column_view const& col,
                                                      data_type output_type,
                                                      error_policy policy,
                                                      rounding_method method,
-                                                     decimal_intermediate intermediate,
                                                      cuda::stream_ref stream,
                                                      cudf::memory_resources mr)
 {
@@ -292,27 +288,11 @@ std::unique_ptr<column> divide_decimal_column_scalar(column_view const& col,
       auto const col_op = make_column_operand<ColT>(*d_col, col.has_nulls());
       auto const s_op   = make_scalar_operand<ScalarT>(s);
       if constexpr (ScalarIsLhs) {
-        return divide_decimal_impl<LhsT, RhsT, OutT>(s_op,
-                                                     col_op,
-                                                     exponent,
-                                                     output_type,
-                                                     col.size(),
-                                                     policy,
-                                                     method,
-                                                     intermediate,
-                                                     stream,
-                                                     mr);
+        return divide_decimal_impl<LhsT, RhsT, OutT>(
+          s_op, col_op, exponent, output_type, col.size(), policy, method, stream, mr);
       } else {
-        return divide_decimal_impl<LhsT, RhsT, OutT>(col_op,
-                                                     s_op,
-                                                     exponent,
-                                                     output_type,
-                                                     col.size(),
-                                                     policy,
-                                                     method,
-                                                     intermediate,
-                                                     stream,
-                                                     mr);
+        return divide_decimal_impl<LhsT, RhsT, OutT>(
+          col_op, s_op, exponent, output_type, col.size(), policy, method, stream, mr);
       }
     });
 }
@@ -324,7 +304,6 @@ std::unique_ptr<column> divide_decimal(column_view const& lhs,
                                        data_type output_type,
                                        error_policy policy,
                                        rounding_method method,
-                                       decimal_intermediate intermediate,
                                        cuda::stream_ref stream,
                                        cudf::memory_resources mr)
 {
@@ -351,7 +330,6 @@ std::unique_ptr<column> divide_decimal(column_view const& lhs,
         lhs.size(),
         policy,
         method,
-        intermediate,
         stream,
         mr);
     });
@@ -362,12 +340,10 @@ std::unique_ptr<column> divide_decimal(column_view const& lhs,
                                        data_type output_type,
                                        error_policy policy,
                                        rounding_method method,
-                                       decimal_intermediate intermediate,
                                        cuda::stream_ref stream,
                                        cudf::memory_resources mr)
 {
-  return divide_decimal_column_scalar<false>(
-    lhs, rhs, output_type, policy, method, intermediate, stream, mr);
+  return divide_decimal_column_scalar<false>(lhs, rhs, output_type, policy, method, stream, mr);
 }
 
 std::unique_ptr<column> divide_decimal(scalar const& lhs,
@@ -375,12 +351,10 @@ std::unique_ptr<column> divide_decimal(scalar const& lhs,
                                        data_type output_type,
                                        error_policy policy,
                                        rounding_method method,
-                                       decimal_intermediate intermediate,
                                        cuda::stream_ref stream,
                                        cudf::memory_resources mr)
 {
-  return divide_decimal_column_scalar<true>(
-    rhs, lhs, output_type, policy, method, intermediate, stream, mr);
+  return divide_decimal_column_scalar<true>(rhs, lhs, output_type, policy, method, stream, mr);
 }
 
 }  // namespace detail
@@ -390,12 +364,11 @@ std::unique_ptr<column> divide_decimal(column_view const& lhs,
                                        data_type output_type,
                                        error_policy policy,
                                        rounding_method method,
-                                       decimal_intermediate intermediate,
                                        cuda::stream_ref stream,
                                        cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  return detail::divide_decimal(lhs, rhs, output_type, policy, method, intermediate, stream, mr);
+  return detail::divide_decimal(lhs, rhs, output_type, policy, method, stream, mr);
 }
 
 std::unique_ptr<column> divide_decimal(column_view const& lhs,
@@ -403,12 +376,11 @@ std::unique_ptr<column> divide_decimal(column_view const& lhs,
                                        data_type output_type,
                                        error_policy policy,
                                        rounding_method method,
-                                       decimal_intermediate intermediate,
                                        cuda::stream_ref stream,
                                        cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  return detail::divide_decimal(lhs, rhs, output_type, policy, method, intermediate, stream, mr);
+  return detail::divide_decimal(lhs, rhs, output_type, policy, method, stream, mr);
 }
 
 std::unique_ptr<column> divide_decimal(scalar const& lhs,
@@ -416,12 +388,11 @@ std::unique_ptr<column> divide_decimal(scalar const& lhs,
                                        data_type output_type,
                                        error_policy policy,
                                        rounding_method method,
-                                       decimal_intermediate intermediate,
                                        cuda::stream_ref stream,
                                        cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  return detail::divide_decimal(lhs, rhs, output_type, policy, method, intermediate, stream, mr);
+  return detail::divide_decimal(lhs, rhs, output_type, policy, method, stream, mr);
 }
 
 }  // namespace cudf

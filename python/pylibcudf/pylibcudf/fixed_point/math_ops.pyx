@@ -5,13 +5,8 @@ from libcpp.utility cimport move
 from pylibcudf.libcudf.column.column cimport column
 from pylibcudf.libcudf.column.column_view cimport column_view
 from pylibcudf.libcudf.fixed_point.math_ops cimport (
-    decimal_intermediate,
     divide_decimal as cpp_divide_decimal,
 )
-
-from pylibcudf.libcudf.fixed_point.math_ops import \
-    decimal_intermediate as DecimalIntermediate
-
 from pylibcudf.libcudf.round cimport rounding_method
 from pylibcudf.libcudf.scalar.scalar cimport scalar
 from pylibcudf.libcudf.types cimport error_policy
@@ -31,7 +26,6 @@ if TYPE_CHECKING:
 from rmm.librmm.cuda_stream_ref cimport stream_ref
 
 __all__ = [
-    "DecimalIntermediate",
     "divide_decimal",
     "divide_decimal_column_scalar",
     "divide_decimal_scalar_column",
@@ -63,7 +57,6 @@ cpdef Column divide_decimal(
     DataType output_type,
     error_policy policy,
     rounding_method round_method = rounding_method.HALF_UP,
-    decimal_intermediate intermediate = decimal_intermediate.STANDARD,
     object stream: CudaStreamLike | None = None,
     DeviceMemoryResource mr=None
 ):
@@ -89,15 +82,6 @@ cpdef Column divide_decimal(
         How to round the quotient to the scale of ``output_type``.
         Can be one of { RoundingMethod.HALF_UP, RoundingMethod.HALF_EVEN }
         (default RoundingMethod.HALF_UP)
-    intermediate : DecimalIntermediate, optional
-        The width of the intermediate value used to rescale the dividend.
-        With DecimalIntermediate.STANDARD, a row also has an error if the
-        magnitude of the rescaled dividend does not fit in an unsigned 64-bit
-        integer (if all three types are DECIMAL32) or an unsigned 128-bit
-        integer (otherwise).
-        DecimalIntermediate.WIDE uses 256 bits, so a row has an error only for
-        a zero divisor or a quotient that does not fit ``output_type``.
-        (default DecimalIntermediate.STANDARD)
     stream : Stream | None
         CUDA stream on which to perform the operation.
     mr : DeviceMemoryResource | None
@@ -133,7 +117,6 @@ cpdef Column divide_decimal(
             output_type.c_obj,
             policy,
             round_method,
-            intermediate,
             _cs,
             mr.get_mr()
         )
@@ -147,7 +130,6 @@ cpdef Column divide_decimal_column_scalar(
     DataType output_type,
     error_policy policy,
     rounding_method round_method = rounding_method.HALF_UP,
-    decimal_intermediate intermediate = decimal_intermediate.STANDARD,
     object stream: CudaStreamLike | None = None,
     DeviceMemoryResource mr=None
 ):
@@ -173,15 +155,6 @@ cpdef Column divide_decimal_column_scalar(
         How to round the quotient to the scale of ``output_type``.
         Can be one of { RoundingMethod.HALF_UP, RoundingMethod.HALF_EVEN }
         (default RoundingMethod.HALF_UP)
-    intermediate : DecimalIntermediate, optional
-        The width of the intermediate value used to rescale the dividend.
-        With DecimalIntermediate.STANDARD, a row also has an error if the
-        magnitude of the rescaled dividend does not fit in an unsigned 64-bit
-        integer (if all three types are DECIMAL32) or an unsigned 128-bit
-        integer (otherwise).
-        DecimalIntermediate.WIDE uses 256 bits, so a row has an error only for
-        a zero divisor or a quotient that does not fit ``output_type``.
-        (default DecimalIntermediate.STANDARD)
     stream : Stream | None
         CUDA stream on which to perform the operation.
     mr : DeviceMemoryResource | None
@@ -217,7 +190,6 @@ cpdef Column divide_decimal_column_scalar(
             output_type.c_obj,
             policy,
             round_method,
-            intermediate,
             _cs,
             mr.get_mr()
         )
@@ -231,7 +203,6 @@ cpdef Column divide_decimal_scalar_column(
     DataType output_type,
     error_policy policy,
     rounding_method round_method = rounding_method.HALF_UP,
-    decimal_intermediate intermediate = decimal_intermediate.STANDARD,
     object stream: CudaStreamLike | None = None,
     DeviceMemoryResource mr=None
 ):
@@ -257,15 +228,6 @@ cpdef Column divide_decimal_scalar_column(
         How to round the quotient to the scale of ``output_type``.
         Can be one of { RoundingMethod.HALF_UP, RoundingMethod.HALF_EVEN }
         (default RoundingMethod.HALF_UP)
-    intermediate : DecimalIntermediate, optional
-        The width of the intermediate value used to rescale the dividend.
-        With DecimalIntermediate.STANDARD, a row also has an error if the
-        magnitude of the rescaled dividend does not fit in an unsigned 64-bit
-        integer (if all three types are DECIMAL32) or an unsigned 128-bit
-        integer (otherwise).
-        DecimalIntermediate.WIDE uses 256 bits, so a row has an error only for
-        a zero divisor or a quotient that does not fit ``output_type``.
-        (default DecimalIntermediate.STANDARD)
     stream : Stream | None
         CUDA stream on which to perform the operation.
     mr : DeviceMemoryResource | None
@@ -301,7 +263,6 @@ cpdef Column divide_decimal_scalar_column(
             output_type.c_obj,
             policy,
             round_method,
-            intermediate,
             _cs,
             mr.get_mr()
         )

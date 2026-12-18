@@ -836,3 +836,43 @@ def test_mixed_zone_interleaved_ticks(descending, series):
     expected = left + right
     assert result.index.freq == expected.index.freq
     assert_eq(result, expected, check_dtype=False)
+
+
+@pytest.mark.parametrize(
+    "left_order,right_order",
+    [
+        ([0], [1]),
+        ([4, 0], [1]),
+        ([0, 1], [0]),
+        ([0, 1], [1, 2]),
+        ([0, 1, 1, 2], [0, 1, 1, 2]),
+        ([0, 1, 1, 2], [2, 1, 3, 1]),
+        ([], [2, 1, 1]),
+        ([0, 0, 4], [0, 1, 4]),
+        ([4, 1, 4], []),
+        ([1, 3, 0, 2], [1, 3, 0, 2]),
+        ([3, 2, 1, 0], [3, 2, 1, 0]),
+    ],
+)
+@pytest.mark.parametrize("series", [False, True])
+def test_irregular_mixed_timezone_arithmetic(left_order, right_order, series):
+    idx = pd.date_range("2024-03-09", periods=4, freq="24h", tz="US/Eastern")
+    if 4 in left_order or 4 in right_order:
+        idx = idx.insert(len(idx), pd.NaT)
+    left = pd.DataFrame(
+        {"a": range(len(left_order))},
+        index=idx.take(left_order).rename("left"),
+    )
+    right = pd.DataFrame(
+        {"a": np.arange(len(right_order)) * 10},
+        index=idx.take(right_order)
+        .tz_convert("Europe/Moscow")
+        .rename("right"),
+    )
+    # Isolate alignment from frequency inference on empty or reversed takes.
+    left.index.freq = right.index.freq = None
+    if series:
+        left, right = left["a"], right["a"]
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.from_pandas(left) + cudf.from_pandas(right)
+        assert_eq(result, left + right)

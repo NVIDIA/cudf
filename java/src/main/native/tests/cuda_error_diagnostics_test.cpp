@@ -36,17 +36,17 @@ int failures{};
 
 class active_driver_guard {
  public:
-  explicit active_driver_guard(fake_driver& driver) : previous_driver{active_driver}
+  explicit active_driver_guard(fake_driver& driver) : _previous_driver{active_driver}
   {
     active_driver = &driver;
   }
-  ~active_driver_guard() { active_driver = previous_driver; }
+  ~active_driver_guard() { active_driver = _previous_driver; }
 
   active_driver_guard(active_driver_guard const&)            = delete;
   active_driver_guard& operator=(active_driver_guard const&) = delete;
 
  private:
-  fake_driver* previous_driver;
+  fake_driver* _previous_driver;
 };
 
 void expect(bool condition, char const* message)
@@ -149,6 +149,7 @@ void test_unavailable_driver_library()
 
   expect(result.state == cuda_driver_probe_state::library_unavailable, "library unavailable state");
   expect(result.detail == "library unavailable", "dynamic loader error");
+  expect(!result.initialization_status.has_value(), "no initialization status without cuInit");
   expect(driver.close_count == 0, "unopened library is not closed");
 }
 
@@ -181,6 +182,27 @@ void test_driver_initialization_failure()
   expect(driver.close_count == 1, "opened library is closed after initialization failure");
 }
 
+void test_optional_error_symbols()
+{
+  fake_driver driver;
+  active_driver_guard guard{driver};
+  driver.init_status = CUDA_ERROR_SYSTEM_DRIVER_MISMATCH;
+
+  driver.missing_symbol = "cuGetErrorName";
+  auto result           = probe_cuda_driver(fake_loader);
+  expect(result.state == cuda_driver_probe_state::initialization_failed,
+         "cuGetErrorName is optional");
+  expect(result.detail == "CUDA Driver API error (803): fake driver error",
+         "generic error name without cuGetErrorName");
+
+  driver.missing_symbol = "cuGetErrorString";
+  result                = probe_cuda_driver(fake_loader);
+  expect(result.state == cuda_driver_probe_state::initialization_failed,
+         "cuGetErrorString is optional");
+  expect(result.detail == "CUDA_ERROR_SYSTEM_DRIVER_MISMATCH (803)",
+         "no description without cuGetErrorString");
+}
+
 void test_driver_version_and_device_count()
 {
   fake_driver driver;
@@ -191,6 +213,7 @@ void test_driver_version_and_device_count()
   auto const result = probe_cuda_driver(fake_loader);
 
   expect(result.state == cuda_driver_probe_state::initialized, "initialized state");
+  expect(result.initialization_status == CUDA_SUCCESS, "successful initialization status");
   expect(result.driver_version == 12080, "driver version");
   expect(result.device_count == 2, "device count");
   expect(driver.close_count == 1, "opened library is closed after successful probe");
@@ -221,15 +244,38 @@ void test_diagnostic_formatting()
   expect_contains(message, "container runtime or device plugin");
 
   message = format_cuda_initialization_diagnostic(
-    {cuda_driver_probe_state::initialized, {}, 0, 13000, 0}, 13000);
+    {cuda_driver_probe_state::symbols_unavailable, "cuInit, cuDeviceGetCount"}, 13000);
+  expect_contains(message, "missing required symbol(s): cuInit, cuDeviceGetCount.");
+  expect_contains(message, "installation may be incomplete or incompatible");
+
+  message = format_cuda_initialization_diagnostic(
+    {cuda_driver_probe_state::initialized, {}, CUDA_SUCCESS, 13000, 0}, 13000);
   expect_contains(message, "visible devices: 0");
+  expect_contains(message, "No CUDA device is visible");
   expect_contains(message, "CUDA_VISIBLE_DEVICES");
 
   message = format_cuda_initialization_diagnostic(
-    {cuda_driver_probe_state::initialized, {}, 0, 12080, 1}, 13000);
+    {cuda_driver_probe_state::initialized, {}, CUDA_SUCCESS, 12080, 1}, 13000);
   expect_contains(message, "driver supports CUDA 12.8 (12080)");
   expect_contains(message, "rejected this older driver");
   expect_contains(message, "compatible cuDF CUDA artifact");
+
+  message = format_cuda_initialization_diagnostic(
+    {cuda_driver_probe_state::initialized, {}, CUDA_SUCCESS, 13000, 1}, 13000);
+  expect_contains(message, "driver supports CUDA 13.0 (13000)");
+  expect_contains(message, "still rejected the accessible driver");
+
+  message = format_cuda_initialization_diagnostic(
+    {cuda_driver_probe_state::initialized, {}, CUDA_SUCCESS, 0, 1}, 0);
+  expect_contains(message, "bundled CUDA runtime 0;");
+  expect_contains(message, "driver supports CUDA 0;");
+
+  message = format_cuda_initialization_diagnostic(
+    {cuda_driver_probe_state::initialized, "cuDeviceGetCount failed with X", CUDA_SUCCESS, 13000},
+    13000);
+  expect_contains(message, "initialized; driver supports CUDA 13.0 (13000); cuDeviceGetCount");
+  expect_contains(message,
+                  "failed with X. Verify GPU visibility and driver/runtime compatibility.");
 
   message = format_cuda_initialization_diagnostic({cuda_driver_probe_state::initialization_failed,
                                                    "CUDA_ERROR_SYSTEM_DRIVER_MISMATCH (803)",
@@ -242,6 +288,7 @@ void test_diagnostic_formatting()
                                                    CUDA_ERROR_NO_DEVICE},
                                                   13000);
   expect_contains(message, "No CUDA device is visible");
+  expect_contains(message, "CUDA_VISIBLE_DEVICES");
 
   message =
     format_cuda_initialization_diagnostic({cuda_driver_probe_state::initialization_failed,
@@ -249,12 +296,20 @@ void test_diagnostic_formatting()
                                            CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE},
                                           13000);
   expect_contains(message, "forward-compatibility configuration is not supported");
+
+  message = format_cuda_initialization_diagnostic({cuda_driver_probe_state::initialization_failed,
+                                                   "CUDA_ERROR_UNKNOWN (999)",
+                                                   CUDA_ERROR_UNKNOWN},
+                                                  13000);
+  expect_contains(message, "cuInit failed with CUDA_ERROR_UNKNOWN (999). Verify the driver");
 }
 
 void test_other_cuda_errors_unchanged()
 {
   expect(augment_cuda_error_message("invalid value", cudaErrorInvalidValue) == "invalid value",
          "non-initialization CUDA error message");
+  expect(augment_cuda_error_message(nullptr, cudaErrorInvalidValue).empty(),
+         "null CUDA error message");
 }
 
 void test_insufficient_driver_diagnostic_is_cached_thread_safely()
@@ -286,6 +341,7 @@ int main()
   test_unavailable_driver_library();
   test_missing_required_symbols();
   test_driver_initialization_failure();
+  test_optional_error_symbols();
   test_driver_version_and_device_count();
   test_query_failures();
   test_diagnostic_formatting();

@@ -25,9 +25,9 @@ enum class cuda_driver_probe_state {
 struct cuda_driver_probe_result {
   cuda_driver_probe_result(cuda_driver_probe_state state,
                            std::string detail,
-                           int initialization_status         = 0,
-                           std::optional<int> driver_version = std::nullopt,
-                           std::optional<int> device_count   = std::nullopt)
+                           std::optional<int> initialization_status = std::nullopt,
+                           std::optional<int> driver_version        = std::nullopt,
+                           std::optional<int> device_count          = std::nullopt)
     : state{state},
       detail{std::move(detail)},
       initialization_status{initialization_status},
@@ -38,7 +38,7 @@ struct cuda_driver_probe_result {
 
   cuda_driver_probe_state state;
   std::string detail;
-  int initialization_status{};
+  std::optional<int> initialization_status;
   std::optional<int> driver_version;
   std::optional<int> device_count;
 };
@@ -50,10 +50,10 @@ struct dynamic_loader {
   int (*close)(void*);
 };
 
-cuda_driver_probe_result probe_cuda_driver(dynamic_loader const& loader);
+[[nodiscard]] cuda_driver_probe_result probe_cuda_driver(dynamic_loader const& loader);
 
-std::string format_cuda_initialization_diagnostic(cuda_driver_probe_result const& probe,
-                                                  int runtime_version);
+[[nodiscard]] std::string format_cuda_initialization_diagnostic(
+  cuda_driver_probe_result const& probe, int runtime_version);
 
 }  // namespace detail
 
@@ -62,7 +62,9 @@ std::string format_cuda_initialization_diagnostic(cuda_driver_probe_result const
  *
  * Only `cudaErrorInsufficientDriver` messages are changed. The diagnostic is computed once per
  * process and does not use the CUDA Runtime API, which may already be in a failed state.
+ *
+ * @throws std::bad_alloc if the message cannot be allocated
  */
-std::string augment_cuda_error_message(char const* message, cudaError_t status);
+[[nodiscard]] std::string augment_cuda_error_message(char const* message, cudaError_t status);
 
 }  // namespace cudf::jni

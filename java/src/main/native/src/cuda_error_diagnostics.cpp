@@ -62,9 +62,16 @@ std::string generic_guidance()
          "incompatible with the bundled CUDA runtime.";
 }
 
+std::string no_device_guidance()
+{
+  return "No CUDA device is visible. Verify the container GPU assignment, device plugin or "
+         "runtime class, and CUDA_VISIBLE_DEVICES.";
+}
+
 detail::dynamic_loader const system_loader{dlopen, dlsym, dlerror, dlclose};
 
-std::string const& cached_cuda_initialization_diagnostic() noexcept
+// Not noexcept: the fallback can also fail to allocate. A throw leaves the cache unset.
+std::string const& cached_cuda_initialization_diagnostic()
 {
   static std::string const diagnostic = [] {
     try {
@@ -126,7 +133,7 @@ cuda_driver_probe_result probe_cuda_driver(dynamic_loader const& loader)
             static_cast<int>(init_status)};
   }
 
-  cuda_driver_probe_result result{cuda_driver_probe_state::initialized, {}};
+  cuda_driver_probe_result result{cuda_driver_probe_state::initialized, {}, CUDA_SUCCESS};
   int driver_version{};
   auto const driver_version_status = get_driver_version(&driver_version);
   if (driver_version_status == CUDA_SUCCESS) {
@@ -169,8 +176,7 @@ std::string format_cuda_initialization_diagnostic(cuda_driver_probe_result const
     case cuda_driver_probe_state::initialization_failed:
       out << "libcuda.so.1 was loaded, but cuInit failed with " << probe.detail << ". ";
       if (probe.initialization_status == CUDA_ERROR_NO_DEVICE) {
-        out << "No CUDA device is visible. Verify the container GPU assignment, device plugin or "
-               "runtime class, and CUDA_VISIBLE_DEVICES.";
+        out << no_device_guidance();
       } else if (probe.initialization_status == CUDA_ERROR_SYSTEM_DRIVER_MISMATCH) {
         out << "The NVIDIA kernel and user-mode driver components do not match.";
       } else if (probe.initialization_status == CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE) {
@@ -188,8 +194,7 @@ std::string format_cuda_initialization_diagnostic(cuda_driver_probe_result const
       if (probe.device_count.has_value()) {
         out << "; visible devices: " << *probe.device_count << ". ";
         if (*probe.device_count == 0) {
-          out << "No CUDA device is visible. Verify the container GPU assignment, device plugin "
-                 "or runtime class, and CUDA_VISIBLE_DEVICES.";
+          out << no_device_guidance();
         } else if (probe.driver_version.has_value() && *probe.driver_version < runtime_version) {
           out << "The CUDA runtime rejected this older driver. Upgrade the host driver or use a "
                  "compatible cuDF CUDA artifact.";

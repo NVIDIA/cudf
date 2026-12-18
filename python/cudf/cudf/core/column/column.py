@@ -3520,8 +3520,9 @@ def as_column(
                 arbitrary = arbitrary.array
             if dtype is None:
                 dtype = arbitrary.dtype
+            pa_array = pa.array(arbitrary, from_pandas=True)
             return as_column(
-                pa.array(arbitrary, from_pandas=True),
+                pa_array,
                 nan_as_null=nan_as_null,
                 dtype=dtype,
                 length=length,

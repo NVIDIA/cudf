@@ -651,6 +651,10 @@ class DatetimeColumn(TemporalBaseColumn):
                 "Cannot use .astype to convert from timezone-naive dtype to timezone-aware dtype. "
                 "Use tz_localize instead."
             )
+        if isinstance(dtype, pd.ArrowDtype) and pa.types.is_date(
+            dtype.pyarrow_dtype
+        ):
+            raise NotImplementedError(f"cuDF does not yet support {dtype}")
         target_unit = (
             np.datetime_data(dtype)[0]
             if isinstance(dtype, np.dtype)
@@ -1516,22 +1520,16 @@ class DatetimeTZColumn(DatetimeColumn):
                 casted = self
             return casted.tz_convert(str(dtype.tz))
         elif isinstance(dtype, pd.ArrowDtype):
-            if dtype.pyarrow_dtype.unit != self.time_unit:
-                casted_plc = (
-                    super()
-                    .as_datetime_column(_get_base_dtype(dtype))
-                    .plc_column
-                )
-                casted = cast(
-                    "DatetimeTZColumn", ColumnBase.create(casted_plc, dtype)
-                )
-            else:
-                casted = self
-            if dtype.pyarrow_dtype.tz != self.tz:
+            if dtype.pyarrow_dtype.tz != str(self.tz):
                 raise NotImplementedError(
                     "Casting to a different timezone with ArrowDtype is not supported."
                 )
-            return casted
+            column: DatetimeColumn = self
+            if dtype.pyarrow_dtype.unit != self.time_unit:
+                column = super().as_datetime_column(_get_base_dtype(dtype))
+            return cast(
+                "DatetimeTZColumn", ColumnBase.create(column.plc_column, dtype)
+            )
         raise TypeError(
             "Cannot use .astype to convert from timezone-aware dtype to timezone-naive dtype. "
             "Use tz_localize(None) instead."

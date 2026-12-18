@@ -83,10 +83,17 @@ class TemporalBaseColumn(ColumnBase, Scannable):
         "cummin",
         "cummax",
     }
-    _PANDAS_NA_VALUE = pd.NaT
     _UNDERLYING_DTYPE: np.dtype[np.int64] = np.dtype(np.int64)
     _NP_SCALAR: ClassVar[type[np.datetime64] | type[np.timedelta64]]
     _PD_SCALAR: pd.Timestamp | pd.Timedelta
+
+    @property
+    def _PANDAS_NA_VALUE(self) -> ScalarLike:
+        if isinstance(self.dtype, pd.ArrowDtype) and pa.types.is_timestamp(
+            self.dtype.pyarrow_dtype
+        ):
+            return self.dtype.na_value
+        return pd.NaT
 
     def __contains__(self, item: np.datetime64 | np.timedelta64) -> bool:
         """
@@ -295,6 +302,14 @@ class TemporalBaseColumn(ColumnBase, Scannable):
 
     def element_indexing(self, index: int) -> ScalarLike:
         result = super().element_indexing(index)
+        # NaT is a datetime subclass but has no timezone to convert.
+        if result is pd.NaT:
+            return result
+        if isinstance(result, datetime.datetime) and isinstance(
+            self.dtype, pd.DatetimeTZDtype
+        ):
+            # Arrow may box UTC with a different tzinfo than the source.
+            result = result.astimezone(self.dtype.tz)
         if isinstance(result, (datetime.datetime, datetime.timedelta)):
             return self._PD_SCALAR(result).as_unit(self.time_unit)
         return result
@@ -423,15 +438,23 @@ class TemporalBaseColumn(ColumnBase, Scannable):
         else:
             return False
 
+    def _box_reduction(self, value: ScalarLike) -> pd.Timestamp | pd.Timedelta:
+        result = self._PD_SCALAR(value, unit=self.time_unit).as_unit(
+            self.time_unit
+        )
+        # Timestamp reductions use UTC ticks. Restore the original timezone.
+        if (tz := getattr(self, "tz", None)) is not None:
+            return result.tz_localize("UTC").tz_convert(tz)
+        return result
+
     def mean(
         self, skipna: bool = True, min_count: int = 0, **kwargs: Any
     ) -> pd.Timestamp | pd.Timedelta:
-        return self._PD_SCALAR(
+        return self._box_reduction(
             self.astype(self._UNDERLYING_DTYPE).mean(
                 skipna=skipna, min_count=min_count, **kwargs
-            ),
-            unit=self.time_unit,
-        ).as_unit(self.time_unit)
+            )
+        )
 
     def std(
         self, skipna: bool = True, min_count: int = 0, **kwargs: Any
@@ -448,12 +471,11 @@ class TemporalBaseColumn(ColumnBase, Scannable):
     def median(
         self, skipna: bool = True, min_count: int = 0, **kwargs: Any
     ) -> pd.Timestamp | pd.Timedelta:
-        return self._PD_SCALAR(
+        return self._box_reduction(
             self.astype(self._UNDERLYING_DTYPE).median(
                 skipna=skipna, min_count=min_count, **kwargs
-            ),
-            unit=self.time_unit,
-        ).as_unit(self.time_unit)
+            )
+        )
 
     def cov(self, other: Self) -> float:
         if not isinstance(other, type(self)):
@@ -487,12 +509,5 @@ class TemporalBaseColumn(ColumnBase, Scannable):
             return_scalar=return_scalar,
         )
         if return_scalar:
-            ts = self._PD_SCALAR(result, unit=self.time_unit).as_unit(
-                self.time_unit
-            )
-            # For tz-aware datetimes the underlying int64 stores UTC; the
-            # scalar above is tz-naive, so re-attach the original tz.
-            if (tz := getattr(self, "tz", None)) is not None:
-                ts = ts.tz_localize("UTC").tz_convert(tz)
-            return ts
+            return self._box_reduction(result)
         return result.astype(self.dtype)

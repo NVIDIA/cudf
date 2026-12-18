@@ -85,6 +85,20 @@ def test_loc_append_partial_row(key):
     assert_eq(expected, actual)
 
 
+@pytest.mark.parametrize("values", [[1, 2], (1, 2.5), [1, "two"]])
+def test_empty_frame_first_list_row_infers_dtypes(values):
+    expected = pd.DataFrame(
+        {k: pd.Series([], dtype="float64") for k in ("a", "b")}
+    )
+    _assert_loc_expansion(expected, 0, values)
+
+
+@pytest.mark.parametrize("value", [1.0, 1.5])
+def test_empty_integer_column_first_float_row(value):
+    expected = pd.DataFrame({"x": pd.Series([], dtype="int64")})
+    _assert_loc_expansion(expected, 0, [value])
+
+
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 dtype inference")
 def test_loc_expansion_preserves_unrepresentable_float():
     source = cudf.Series([1], dtype="float32")
@@ -100,3 +114,32 @@ def test_loc_expansion_preserves_unrepresentable_float():
 def test_loc_empty_columns_new_row(index, two_axes):
     key = (4, slice(None)) if two_axes else 4
     _assert_loc_expansion(pd.DataFrame(index=index), key, 3)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31,
+    reason="pandas 3.1 retains string EA metadata on expansion",
+)
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pd.StringDtype(storage=storage, na_value=na_value)
+        for storage in ("python", "pyarrow")
+        for na_value in (pd.NA, np.nan)
+    ]
+    + [pd.ArrowDtype(pa.string())],
+)
+def test_loc_expansion_preserves_string_dtype(dtype):
+    source = pd.Series(["a", None, "b"], dtype=dtype)
+    _assert_loc_expansion(source.to_frame(), 3, ["c"])
+    _assert_loc_expansion(source, 3, "c")
+
+
+def test_loc_append_list_preserves_columns_and_validates_length():
+    expected = pd.DataFrame({"a": [1], "b": ["one"]})
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.loc[1] = [2, "two"]
+        with pytest.raises(ValueError, match="mismatched columns"):
+            frame.loc[2] = [3]
+    assert_eq(expected, actual)

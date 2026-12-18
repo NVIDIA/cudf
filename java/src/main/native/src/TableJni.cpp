@@ -14,11 +14,13 @@
 
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column.hpp>
+#include <cudf/column/column_factories.hpp>
 #include <cudf/concatenate.hpp>
 #include <cudf/contiguous_split.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/utilities/cuda.hpp>
 #include <cudf/dictionary/dictionary_column_view.hpp>
+#include <cudf/dictionary/dictionary_factories.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/groupby.hpp>
 #include <cudf/interop.hpp>
@@ -61,6 +63,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <iterator>
 #include <span>
 
 namespace cudf {
@@ -225,11 +228,10 @@ class native_arrow_ipc_writer_handle final {
       }
     } else if (cview.type().id() == cudf::type_id::DICTIONARY32) {
       // to_arrow_schema reads the keys' metadata from children_meta[0]. Like a LIST child, the
-      // keys do not consume a column name. An empty dictionary may have no children.
-      if (cview.num_children() == 2) {
-        col_meta.children_meta = {build_one_column_meta(
-          cview.child(cudf::dictionary_column_view::keys_column_index), idx, false)};
-      }
+      // keys do not consume a column name. Dictionaries without children are replaced before
+      // export (see with_string_keyed_empty_dictionaries), so both children exist here.
+      col_meta.children_meta = {build_one_column_meta(
+        cview.child(cudf::dictionary_column_view::keys_column_index), idx, false)};
     }
     return col_meta;
   }
@@ -1156,6 +1158,58 @@ bool has_non_string_dictionary(arrow::DataType const& type)
     if (has_non_string_dictionary(*field->type())) { return true; }
   }
   return false;
+}
+
+bool has_childless_dictionary(cudf::column_view const& view)
+{
+  if (view.type().id() == cudf::type_id::DICTIONARY32) { return view.num_children() == 0; }
+  return std::any_of(view.child_begin(), view.child_end(), [](cudf::column_view const& child) {
+    return has_childless_dictionary(child);
+  });
+}
+
+// libcudf represents some empty DICTIONARY32 columns without children, and exports those to
+// Arrow with INT64 values, which Java cannot read back. Returns `view` with each such column, at
+// any depth, replaced by an empty dictionary with INT32 indices and STRING keys. Replacements are
+// added to `owned`, which must outlive the returned view.
+cudf::column_view with_string_keyed_empty_dictionaries(
+  cudf::column_view const& view, std::vector<std::unique_ptr<cudf::column>>& owned)
+{
+  if (!has_childless_dictionary(view)) { return view; }
+  if (view.type().id() == cudf::type_id::DICTIONARY32) {
+    owned.push_back(cudf::make_dictionary_column(cudf::make_empty_column(cudf::type_id::STRING),
+                                                 cudf::make_empty_column(cudf::type_id::INT32)));
+    return owned.back()->view();
+  }
+  std::vector<cudf::column_view> children;
+  children.reserve(view.num_children());
+  std::transform(view.child_begin(),
+                 view.child_end(),
+                 std::back_inserter(children),
+                 [&owned](cudf::column_view const& child) {
+                   return with_string_keyed_empty_dictionaries(child, owned);
+                 });
+  return cudf::column_view{view.type(),
+                           view.size(),
+                           view.head(),
+                           view.null_mask(),
+                           view.null_count(),
+                           view.offset(),
+                           std::move(children)};
+}
+
+cudf::table_view with_string_keyed_empty_dictionaries(
+  cudf::table_view const& table, std::vector<std::unique_ptr<cudf::column>>& owned)
+{
+  std::vector<cudf::column_view> columns;
+  columns.reserve(table.num_columns());
+  std::transform(table.begin(),
+                 table.end(),
+                 std::back_inserter(columns),
+                 [&owned](cudf::column_view const& column) {
+                   return with_string_keyed_empty_dictionaries(column, owned);
+                 });
+  return cudf::table_view{columns};
 }
 
 }  // namespace
@@ -3008,9 +3062,11 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Table_convertCudfToArrowTable(JNIEnv
     // The pointer to the shared_ptr<> is returned as a jlong.
     using result_t = std::shared_ptr<arrow::Table>;
 
-    auto got_arrow_schema = cudf::to_arrow_schema(*tview, state->get_column_metadata(*tview));
+    std::vector<std::unique_ptr<cudf::column>> replacements;
+    auto const exported   = cudf::jni::with_string_keyed_empty_dictionaries(*tview, replacements);
+    auto got_arrow_schema = cudf::to_arrow_schema(exported, state->get_column_metadata(exported));
     cudf::jni::set_nullable(got_arrow_schema.get());
-    auto got_arrow_array = cudf::to_arrow_host(*tview);
+    auto got_arrow_array = cudf::to_arrow_host(exported);
     auto batch =
       arrow::ImportRecordBatch(&got_arrow_array->array, got_arrow_schema.get()).ValueOrDie();
     auto result = arrow::Table::FromRecordBatches({batch}).ValueOrDie();

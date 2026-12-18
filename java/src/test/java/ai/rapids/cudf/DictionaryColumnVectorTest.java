@@ -293,6 +293,62 @@ public class DictionaryColumnVectorTest extends CudfTestBase {
     assertEquals(expectedValues, actual);
   }
 
+  /**
+   * A DICTIONARY32 column without children, top-level or nested in a STRUCT, written first to an
+   * Arrow IPC stream must not fix the stream's dictionary values to a non-string type.
+   */
+  @Test
+  void testArrowIPCRoundTripChildlessEmptyDictionary() throws IOException {
+    File file = File.createTempFile("empty-dictionary", ".arrow");
+    file.deleteOnExit();
+    String[] values = {"b", null, "a"};
+    ArrowIPCWriterOptions options = ArrowIPCWriterOptions.builder()
+        .withColumnNames("d")
+        .withColumnNames("s", "sd")
+        .build();
+    try (ColumnVector childless = ColumnVector.empty(
+             new HostColumnVector.BasicType(true, DType.DICTIONARY32));
+         ColumnView emptyStructView = ColumnView.makeStructView(0, childless);
+         ColumnVector emptyStruct = emptyStructView.copyToColumnVector();
+         Table emptyTable = new Table(childless, emptyStruct);
+         ColumnVector strings = ColumnVector.fromStrings(values);
+         ColumnVector dict = strings.dictionaryEncode();
+         ColumnView structView = ColumnView.makeStructView(dict);
+         ColumnVector struct = structView.copyToColumnVector();
+         Table table = new Table(dict, struct);
+         TableWriter writer = Table.writeArrowIPCChunked(options, file)) {
+      assertEquals(0, childless.getNumChildren());
+      writer.write(emptyTable);
+      writer.write(table);
+    }
+    List<String> topLevel = new ArrayList<>();
+    List<String> nested = new ArrayList<>();
+    int tables = 0;
+    try (StreamedTableReader reader = Table.readArrowIPCChunked(file)) {
+      Table t;
+      while ((t = reader.getNextIfAvailable()) != null) {
+        tables++;
+        try (Table read = t;
+             ColumnView nestedDict = read.getColumn(1).getChildColumnView(0);
+             ColumnVector decoded = read.getColumn(0).dictionaryDecode();
+             ColumnVector nestedDecoded = nestedDict.dictionaryDecode();
+             HostColumnVector host = decoded.copyToHost();
+             HostColumnVector nestedHost = nestedDecoded.copyToHost()) {
+          assertEquals(DType.DICTIONARY32, read.getColumn(0).getType());
+          assertEquals(DType.STRUCT, read.getColumn(1).getType());
+          assertEquals(DType.DICTIONARY32, nestedDict.getType());
+          for (int i = 0; i < host.getRowCount(); i++) {
+            topLevel.add(host.isNull(i) ? null : host.getJavaString(i));
+            nested.add(nestedHost.isNull(i) ? null : nestedHost.getJavaString(i));
+          }
+        }
+      }
+    }
+    assertTrue(tables > 0);
+    assertEquals(Arrays.asList(values), topLevel);
+    assertEquals(Arrays.asList(values), nested);
+  }
+
   @Test
   void testArrowIPCReadRejectsNonStringDictionary() throws IOException {
     File file = File.createTempFile("int-dictionary", ".arrow");

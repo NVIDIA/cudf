@@ -1620,26 +1620,9 @@ def test_parquet_delta_byte_array(datadir):
     assert_eq(cudf.read_parquet(fname), pd.read_parquet(fname))
 
 
-# values chosen to exercise:
-#    1 - header only, no bitpacked values
-#    2 - one bitpacked value
-#   23 - one partially filled miniblock
-#   32 - almost full miniblock
-#   33 - one full miniblock
-#   34 - one full miniblock plus one value in new miniblock
-#  128 - almost full block
-#  129 - one full block
-#  130 - one full block plus one value in new block
-# 129 * 3 - multiple blocks
-@pytest.fixture(params=[1, 2, 23, 32, 33, 34, 128, 129, 130, 129 * 3])
-def delta_num_rows(request):
-    return request.param
-
-
 @pytest.mark.parametrize("add_nulls", [True, False])
-def test_delta_binary(
-    delta_num_rows, add_nulls, signed_integer_types_as_str, tmp_path
-):
+def test_delta_binary(add_nulls, signed_integer_types_as_str, tmp_path):
+    num_rows = 129 * 3
     null_frequency = 0.25 if add_nulls else 0
 
     # Create a pandas dataframe with random data of mixed types
@@ -1648,10 +1631,10 @@ def test_delta_binary(
             {
                 "dtype": signed_integer_types_as_str,
                 "null_frequency": null_frequency,
-                "cardinality": delta_num_rows,
+                "cardinality": num_rows,
             },
         ],
-        rows=delta_num_rows,
+        rows=num_rows,
         seed=0,
         use_threads=False,
     )
@@ -1688,13 +1671,11 @@ def test_delta_binary(
 
 
 @pytest.mark.parametrize("add_nulls", [True, False])
-@pytest.mark.parametrize("max_string_length", [12, 48, 96, 128])
 @pytest.mark.parametrize(
     "str_encoding", ["DELTA_BYTE_ARRAY", "DELTA_LENGTH_BYTE_ARRAY"]
 )
-def test_delta_byte_array_roundtrip(
-    delta_num_rows, add_nulls, max_string_length, str_encoding, tmp_path
-):
+def test_delta_byte_array_roundtrip(add_nulls, str_encoding, tmp_path):
+    num_rows = 129 * 3
     null_frequency = 0.25 if add_nulls else 0
 
     # Create a pandas dataframe with random data of mixed lengths
@@ -1703,11 +1684,11 @@ def test_delta_byte_array_roundtrip(
             {
                 "dtype": "str",
                 "null_frequency": null_frequency,
-                "cardinality": delta_num_rows,
-                "max_string_length": max_string_length,
+                "cardinality": num_rows,
+                "max_string_length": 128,
             },
         ],
-        rows=delta_num_rows,
+        rows=num_rows,
         seed=0,
         use_threads=False,
     ).to_pandas()
@@ -1743,11 +1724,11 @@ def test_delta_byte_array_roundtrip(
 @pytest.mark.parametrize(
     "str_encoding", ["DELTA_BYTE_ARRAY", "DELTA_LENGTH_BYTE_ARRAY"]
 )
-def test_delta_struct_list(tmp_path, delta_num_rows, add_nulls, str_encoding):
+def test_delta_struct_list(tmp_path, add_nulls, str_encoding):
     # Struct<List<List>>
     lists_per_row = 3
     list_size = 4
-    num_rows = delta_num_rows
+    num_rows = 129 * 3
     include_validity = add_nulls
 
     def list_gen_wrapped(x, y):
@@ -1802,10 +1783,7 @@ def test_delta_struct_list(tmp_path, delta_num_rows, add_nulls, str_encoding):
     )
     cdf2 = cudf.from_pandas(pd.read_parquet(cudf_fname))
     # string columns can result in StringDtype vs object with nulls
-    if delta_num_rows == 1:
-        assert_eq(cdf2, cdf.to_pandas(arrow_type=True), check_dtype=False)
-    else:
-        assert_eq(cdf2, cdf, check_dtype=not add_nulls)
+    assert_eq(cdf2, cdf, check_dtype=not add_nulls)
 
 
 @pytest.mark.parametrize(

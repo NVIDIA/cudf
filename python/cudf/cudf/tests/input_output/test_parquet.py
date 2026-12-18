@@ -4053,7 +4053,8 @@ def test_parquet_fieldless_range(tmp_path, low_memory, columns, window):
     paths = [tmp_path / "a.parquet", tmp_path / "b.parquet"]
     pd.DataFrame(index=first).to_parquet(paths[0])
     pd.DataFrame(index=second).to_parquet(paths[1])
-    kwargs = {"skip_rows": 2, "nrows": 2} if window else {}
+    # Select three rows across the gap to require a materialized index.
+    kwargs = {"skip_rows": 2, "nrows": 3} if window else {}
     with cudf.option_context("io.parquet.low_memory", low_memory):
         result = cudf.read_parquet(paths, columns=columns, **kwargs)
     if columns is not None and not PYARROW_GE_26:
@@ -4061,7 +4062,7 @@ def test_parquet_fieldless_range(tmp_path, low_memory, columns, window):
     else:
         expected = first.append(second)
         assert result.shape[1] == 0
-        assert_eq(expected[2:4] if window else expected, result.index)
+        assert_eq(expected[2:5] if window else expected, result.index)
 
 
 def test_parquet_empty_projection_with_stale_fieldless_metadata(tmp_path):
@@ -4110,6 +4111,54 @@ def test_parquet_mixed_index_metadata(tmp_path, reverse, columns, low_memory):
                 _check_range_projection(result, first, columns)
             else:
                 assert_eq(first if columns is None else first[columns], result)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("columns", [None, ["x", "k"], ["x"], []])
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_parquet_explicit_no_index(tmp_path, reverse, columns, low_memory):
+    paths = [tmp_path / "physical.parquet", tmp_path / "plain.parquet"]
+    indexed = pd.DataFrame({"x": [1, 2], "k": [3, 4]}).set_index("k")
+    plain = pd.DataFrame({"x": [5, 6], "k": [7, 8]})
+    indexed.to_parquet(paths[0], index=True)
+    plain.to_parquet(paths[1], index=False)
+    frames = [indexed.reset_index()[["x", "k"]], plain]
+    if reverse:
+        paths.reverse()
+        frames.reverse()
+    expected = pd.concat(frames, ignore_index=True)
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(paths, columns=columns)
+        if columns == []:
+            _check_range_projection(result, expected, columns)
+        else:
+            assert_eq(
+                expected if columns is None else expected[columns], result
+            )
+        groups = [[], [0]] if reverse else [[0], []]
+        assert_eq(indexed, cudf.read_parquet(paths, row_groups=groups))
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_parquet_different_physical_indexes(tmp_path, low_memory):
+    frame = pd.DataFrame({"x": [1, 2], "k": [3, 4]})
+    paths = [tmp_path / "first.parquet", tmp_path / "second.parquet"]
+    for path, name in zip(paths, ["k", "x"], strict=True):
+        table = pa.Table.from_pandas(
+            frame.set_index(name), preserve_index=True
+        )
+        pq.write_table(table.select(["x", "k"]), path)
+    expected = pd.concat([frame, frame], ignore_index=True)
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        assert_eq(expected, cudf.read_parquet(paths))
+        assert_eq(expected[["x"]], cudf.read_parquet(paths, columns=["x"]))
+        assert_eq(
+            frame.set_index("x"),
+            cudf.read_parquet(paths, row_groups=[[], [0]]),
+        )
+        result = cudf.read_parquet(paths, row_groups=[[], [0]], columns=["x"])
+        assert result.shape[1] == 0
+        assert_eq(frame.set_index("x").index, result.index)
 
 
 @pytest.mark.parametrize("low_memory", [False, True])
@@ -4552,15 +4601,36 @@ def test_parquet_range_hive_index_types(tmp_path, indexes, labels):
         )
 
 
-def test_parquet_range_hive_boolean_index(tmp_path):
+@pytest.mark.parametrize("engine", ["cudf", "pyarrow"])
+@pytest.mark.parametrize(
+    "name,second,expected",
+    [(None, 1, [0, 1]), (None, "y", ["x", "y"]), ("row", "y", ["x", "y"])],
+)
+def test_parquet_hive_categorical_index(
+    tmp_path, engine, name, second, expected
+):
+    paths = [tmp_path / "p=a" / "0.parquet", tmp_path / "p=b" / "1.parquet"]
+    for i, (path, label) in enumerate(zip(paths, ["x", second], strict=True)):
+        path.parent.mkdir()
+        index = pd.CategoricalIndex([label], name=name)
+        pd.DataFrame({"v": [i]}, index=index).to_parquet(path)
+    with _hide_pyarrow_parquet_cpu_warnings(engine):
+        result = cudf.read_parquet(paths, engine=engine)
+    assert result.index.name == name
+    assert result.index.to_pandas().tolist() == expected
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_parquet_range_hive_boolean_index(tmp_path, compatible):
     paths = [tmp_path / "p=a" / "0.parquet", tmp_path / "p=b" / "1.parquet"]
     for path in paths:
         path.parent.mkdir()
-    pd.DataFrame({"v": [0]}, index=[True]).to_parquet(paths[0])
-    pd.DataFrame({"v": [1]}).to_parquet(paths[1])
-    with cudf.option_context("mode.pandas_compatible", True):
+    pd.DataFrame({"v": [0, 1]}, index=[True, False]).to_parquet(paths[0])
+    pd.DataFrame({"v": [2]}).to_parquet(paths[1])
+    with cudf.option_context("mode.pandas_compatible", compatible):
         result = cudf.read_parquet(paths)
-    assert_eq(result["v"], pd.Series([0, 1], name="v"))
+    labels = [0, 1, 2] if compatible else [1, 0, 2]
+    assert_eq(result["v"], pd.Series([0, 1, 2], index=labels, name="v"))
 
 
 @pytest.mark.parametrize("low_memory", [False, True])
@@ -4766,6 +4836,85 @@ def test_parquet_writer_schema_nullability(data, force_nullable_schema):
     assert pa.parquet.read_schema(file_obj).field(0).nullable == (
         force_nullable_schema or df.isnull().any().any()
     )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("columns", [None, ["x"], ["x", "k"], []])
+@pytest.mark.parametrize("name", ["k", None])
+def test_parquet_filter_on_stored_index(tmp_path, reverse, columns, name):
+    paths = [tmp_path / "physical.parquet", tmp_path / "plain.parquet"]
+    indexed = pd.DataFrame({"x": [1, 2]}, index=pd.Index([3, 4], name=name))
+    indexed.to_parquet(paths[0], index=True)
+    key = name or "__index_level_0__"
+    if columns == ["x", "k"]:
+        columns = ["x", key]
+    pd.DataFrame({"x": [5, 6], key: [7, 8]}).to_parquet(paths[1], index=False)
+    if reverse:
+        paths.reverse()
+    # The unindexed file is pruned, but one row in the indexed file
+    # must still be filtered out.
+    result = cudf.read_parquet(
+        paths, columns=columns, filters=[(key, "==", 3)]
+    )
+    assert_eq(indexed.iloc[:1].index, result.index)
+    if columns == []:
+        assert result.shape == (1, 0)
+    else:
+        assert_eq(indexed.iloc[:1], result)
+
+
+@pytest.mark.parametrize(
+    "role,filters,expected",
+    [
+        ("absent", [("x", "in", [2, 4])], [2, 4]),
+        (
+            "absent",
+            [[("__index_level_0__", "==", 20)], [("x", "==", 4)]],
+            [2, 4],
+        ),
+        ("absent", [("__index_level_0__", "is", None)], [3, 4]),
+        ("absent", [("__index_level_0__", "in", [None])], [3, 4]),
+        (
+            "absent",
+            [("__index_level_0__", "in", [None]), ("p", "==", "b")],
+            [3, 4],
+        ),
+        ("data", [("x", "in", [2, 4])], [2, 4]),
+        ("data", [("__index_level_0__", "in", [20, 41])], [2, 4]),
+        ("index", [("x", "in", [2, 4])], [2, 4]),
+    ],
+)
+def test_parquet_filter_hive_stored_index(tmp_path, role, filters, expected):
+    first, second = tmp_path / "p=a", tmp_path / "p=b"
+    first.mkdir()
+    second.mkdir()
+    key = "__index_level_0__"
+    pd.DataFrame({"x": [1, 2]}, index=[10, 20]).to_parquet(
+        first / "0.parquet", index=True
+    )
+    other = pd.DataFrame({"x": [3, 4]}, index=[30, 40])
+    if role == "data":
+        other[key] = [31, 41]
+    other.to_parquet(second / "1.parquet", index=role == "index")
+
+    result = cudf.read_parquet(tmp_path, filters=filters).sort_values("x")
+    assert result["x"].to_arrow().to_pylist() == expected
+    if role == "data":
+        # The first label can select a row without becoming a data value.
+        assert result[key].to_arrow().to_pylist() == [None, 41]
+    else:
+        assert set(result.columns) == {"x", "p"}
+
+
+def test_parquet_filter_hive_partition_shares_index_name(tmp_path):
+    frame = cudf.DataFrame(
+        {"p": ["a", "a"], "x": [1, 2]},
+        index=cudf.Index(["first", "second"], name="p"),
+    )
+    frame.to_parquet(str(tmp_path), partition_cols=["p"], index=True)
+    result = cudf.read_parquet(tmp_path, filters=[("x", "==", 2)])
+    assert result["p"].to_arrow().to_pylist() == ["a"]
+    assert_eq(result.index, pd.Index(["second"], name="p"))
 
 
 def test_parquet_read_filter_and_project():

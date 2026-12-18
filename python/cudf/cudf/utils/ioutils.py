@@ -195,29 +195,40 @@ categorical_partitions : boolean, default True
     or raw dtypes.
 use_pandas_metadata : boolean, default True
     If True and dataset has custom PANDAS schema metadata, ensure that index
-    columns are also loaded. If Hive partitions have incompatible index
-    types or different numbers of index levels, cuDF uses a positional
-    index for the combined result.
+    columns are also loaded. For files read together, a stored index column
+    takes precedence over a RangeIndex. If another selected file explicitly
+    declares no index or names different index columns, the fields remain
+    data columns. Within one file list or Hive partition, this includes
+    values stored as index labels in some files. Writing the result with
+    ``index=False`` still exports these columns. Use consistent index
+    declarations or select the data columns to export explicitly.
+
+    If Hive partitions have incompatible index types or different numbers
+    of index levels, cuDF uses a positional index for the combined result.
 
     Older cuDF Hive files can store grouping offsets as ordinary RangeIndex
-    labels. These can overlap with positions assigned to files without an
-    index. Use ``reset_index(drop=True)`` after reading for unique row positions.
+    labels. These can repeat across separate writes or overlap with positions
+    assigned to files without an index. Use ``reset_index(drop=True)`` after
+    reading for unique row positions.
 bytes_per_thread : int, default None
     Determines the number of bytes to be allocated per thread to read the
     files in parallel. When there is a file of large size, we get slightly
     better throughput by decomposing it and transferring multiple "blocks"
     in parallel (using a python thread pool). Default allocation is
     {bytes_per_thread} bytes.
-skiprows : int, default None
-    If not None, the number of rows to skip from the start of the file.
-
-    .. note::
-       This option is not supported when the low-memory mode is on.
+skip_rows : int, default None
+    Number of rows to skip from the start of a nonpartitioned dataset.
 nrows : int, default None
-    If not None, the total number of rows to read.
+    Maximum number of rows to read from a nonpartitioned dataset.
 
-    .. note:
-       This option is not supported when the low-memory mode is on.
+    Files with no physical columns can store their row counts in pandas
+    RangeIndex metadata. If the selected labels cannot form one RangeIndex,
+    the index needs eight bytes per row even in low-memory mode. Use
+    ``nrows`` to bound the number of labels read.
+
+    Hive partition columns also allocate storage for each recovered row.
+    To limit a read when you do not need partition columns, pass
+    ``dataset_kwargs={{"partitioning": None}}`` together with ``nrows``.
 allow_mismatched_pq_schemas : boolean, default False
     If True, enables reading (matching) columns specified in `columns` and `filters`
     options from the input files with otherwise mismatched schemas.

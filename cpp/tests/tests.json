@@ -574,6 +574,12 @@
         "search/search_test.cpp"
       ]
     },
+    "SELECTION_TEST": {
+      "srcs": [
+        "selection/row_selection_tests.cpp",
+        "selection/compose_tests.cpp"
+      ]
+    },
     "SORT_TEST": {
       "srcs": [
         "sort/rank_test.cpp",

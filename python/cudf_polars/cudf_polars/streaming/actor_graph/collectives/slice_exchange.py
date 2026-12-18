@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class SliceRoute:
-    """A half-open row slice sent to one remote rank."""
+    """A half-open row slice sent to one rank."""
 
     destination: int
     start: int
@@ -40,10 +40,12 @@ class SliceRoute:
 
 class SparseExchange:
     """
-    Send remote row slices and whole chunks through a sparse all-to-all.
+    Send row slices and whole chunks through a sparse all-to-all.
 
     Each destination must list the sender as a source. Callers must derive
-    both peer sets from the same collective plan.
+    both peer sets from the same collective plan. Peer lists must be unique.
+    The current rank may appear in both peer sets, or neither. Chunks from
+    each source are extracted in insertion order after finishing the exchange.
     """
 
     def __init__(
@@ -100,7 +102,7 @@ class SparseExchange:
         chunk: AvailableTableChunk,
         routes: Sequence[SliceRoute],
     ) -> None:
-        """Insert remote row slices without consuming an available chunk."""
+        """Insert row slices without consuming an available chunk."""
         if self._finish_task is not None or self._finished or self._closed:
             raise RuntimeError("Cannot insert after finishing a sparse exchange")
         if not routes:
@@ -140,7 +142,7 @@ class SparseExchange:
             )
 
     async def insert_chunk(self, destination: int, chunk: TableChunk) -> None:
-        """Consume and send one whole chunk to a remote rank."""
+        """Consume and send one whole chunk to a rank, which may be local."""
         if self._finish_task is not None or self._finished or self._closed:
             raise RuntimeError("Cannot insert after finishing a sparse exchange")
         if destination not in self.destinations:
@@ -218,7 +220,7 @@ class SparseExchange:
         return result
 
     async def aclose(self) -> None:
-        """Finish insertion and release all unconsumed remote payloads."""
+        """Finish insertion and release all unconsumed payloads."""
         if self._closed:
             return
         try:

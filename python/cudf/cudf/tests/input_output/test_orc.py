@@ -2138,7 +2138,7 @@ def test_orc_reader_desynced_timestamp(datadir, inputfile):
 
 
 @pytest.mark.parametrize("compression", ["LZ4", "SNAPPY", "ZLIB", "ZSTD"])
-def test_orc_decompression(set_decomp_env_vars, compression):
+def test_orc_decompression(compression):
     # Skip if the compression type is not supported for reading
     if not is_supported_read_orc(compression):
         pytest.skip(

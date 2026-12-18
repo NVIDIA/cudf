@@ -5493,9 +5493,7 @@ def test_parquet_reader_empty_compressed_page(datadir):
 
 
 @pytest.mark.parametrize("compression", ["brotli", "gzip", "snappy", "zstd"])
-def test_parquet_decompression(
-    set_decomp_env_vars, pdf_day_timestamps, compression
-):
+def test_parquet_decompression(pdf_day_timestamps, compression):
     # Skip if the compression type is not supported for reading
     if not is_supported_read_parquet(compression.upper()):
         pytest.skip(

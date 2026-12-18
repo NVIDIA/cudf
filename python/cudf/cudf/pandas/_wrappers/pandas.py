@@ -309,6 +309,25 @@ def _groupby_fast_rejection(*args, **kwargs):
     return None
 
 
+_assign = _FunctionProxy(cudf.DataFrame.assign, pd.DataFrame.assign)
+
+
+@functools.wraps(pd.DataFrame.assign)
+def _DataFrame_assign(self, **kwargs):
+    frame = self._fsproxy_wrapped
+    if (isinstance(frame, cudf.DataFrame) and frame._data.multiindex) or (
+        isinstance(frame, pd.DataFrame)
+        and isinstance(frame.columns, pd.MultiIndex)
+    ):
+        # Copying can transfer a pandas-backed frame to the GPU. Dispatch
+        # each write separately to avoid replaying earlier callbacks.
+        result = self.copy(deep=False)
+        frame = result._fsproxy_wrapped
+        if isinstance(frame, cudf.DataFrame):
+            return frame._assign_columns(result, kwargs)
+    return _assign(self, **kwargs)
+
+
 DataFrame = make_final_proxy_type(
     "DataFrame",
     cudf.DataFrame,
@@ -316,6 +335,7 @@ DataFrame = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=cudf.from_pandas,
     additional_attributes={
+        "assign": _DataFrame_assign,
         "groupby": _FastSlowAttribute(
             "groupby", fast_rejection=_groupby_fast_rejection
         ),

@@ -82,11 +82,14 @@ class _NestedGetItemDict(dict):
         """Create from zip, specialized factory for nesting."""
         obj = cls()
         for key, value in data:
-            d = obj
-            for k in key[:-1]:
-                d = d.setdefault(k, {})
-            d[key[-1]] = value
+            obj.insert(key, value)
         return obj
+
+    def insert(self, key, value):
+        d = self
+        for k in key[:-1]:
+            d = d.setdefault(k, {})
+        d[key[-1]] = value
 
     def __getitem__(self, key):
         """Recursively apply dict.__getitem__ for nested elements."""
@@ -526,8 +529,12 @@ class ColumnAccessor(MutableMapping):
             new_keys = (*self.names[:loc], name, *self.names[loc:])
             new_values = (*self.columns[:loc], value, *self.columns[loc:])
             self._data = dict(zip(new_keys, new_values, strict=True))
+        # Appending preserves the order of all existing groups.
+        grouped = self.__dict__.get("_grouped_data")
         self._clear_cache(old_ncols, old_ncols + 1)
-        # The type(name) may no longer match the prior label_dtype
+        if loc == old_ncols and isinstance(grouped, _NestedGetItemDict):
+            grouped.insert(name, value)
+            self._grouped_data = grouped
 
     def copy(self, deep: bool = False) -> Self:
         """

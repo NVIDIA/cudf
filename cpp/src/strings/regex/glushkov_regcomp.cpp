@@ -145,6 +145,8 @@ closure_result eps_closure_from(int32_t const start,
   // an instruction may be reached with different anchor flags so visits are tracked per flag
   constexpr int32_t bol_flag = 1;
   constexpr int32_t eol_flag = 2;
+  // number of distinct flags values, so each (instruction, flags) pair has its own key
+  constexpr int64_t flag_states = (bol_flag | eol_flag) + 1;
   std::unordered_set<int64_t> seen;
 
   std::vector<std::pair<int32_t, int32_t>> stack{{start, 0}};
@@ -152,7 +154,7 @@ closure_result eps_closure_from(int32_t const start,
     auto const [inst_id, flags] = stack.back();
     stack.pop_back();
     if (inst_id < 0 || inst_id >= prog.insts_count()) continue;
-    if (!seen.insert(static_cast<int64_t>(inst_id) * 4 + flags).second) continue;
+    if (!seen.insert(static_cast<int64_t>(inst_id) * flag_states + flags).second) continue;
 
     auto const& inst = prog.insts_data()[inst_id];
     switch (inst.type) {

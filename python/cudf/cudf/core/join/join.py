@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import itertools
+from collections.abc import Iterable, Mapping, Set
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -34,6 +35,19 @@ if TYPE_CHECKING:
 
 
 class Merge:
+    @staticmethod
+    def _validate_suffixes(suffixes):
+        # Leave ordered iterators untouched until overlapping columns need them.
+        if (
+            not isinstance(suffixes, Iterable)
+            or isinstance(suffixes, (str, bytes, Mapping, Set))
+            or getattr(suffixes, "ndim", 1) == 0
+        ):
+            raise TypeError(
+                f"Passing 'suffixes' as a {type(suffixes)}, is not supported. "
+                "Provide 'suffixes' as a tuple instead."
+            )
+
     @staticmethod
     def _joiner(
         lhs: list[ColumnBase],

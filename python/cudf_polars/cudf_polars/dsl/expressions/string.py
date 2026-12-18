@@ -12,8 +12,11 @@ from datetime import datetime
 from enum import IntEnum, auto
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from polars import Struct as pl_Struct  # noqa: TC002 (used in runtime cast())
-from polars.exceptions import InvalidOperationError
+from polars import (
+    String as pl_String,
+    Struct as pl_Struct,  # noqa: TC002 (used in runtime cast())
+)
+from polars.exceptions import InvalidOperationError, ShapeError
 
 import pylibcudf as plc
 
@@ -22,7 +25,7 @@ from cudf_polars.containers.column import with_mask_from
 from cudf_polars.dsl.expressions.base import ExecutionContext, Expr
 from cudf_polars.dsl.expressions.literal import Literal, LiteralColumn
 from cudf_polars.dsl.utils.reshape import broadcast
-from cudf_polars.utils.dtypes import make_empty_column
+from cudf_polars.utils.dtypes import make_all_null_column, make_empty_column
 
 if TYPE_CHECKING:
     from typing import Self
@@ -34,6 +37,53 @@ if TYPE_CHECKING:
 __all__ = ["StringFunction"]
 
 JsonDecodeType = list[tuple[str, plc.DataType, "JsonDecodeType"]]
+
+
+def _has_unsupported_extract_all_syntax(pattern: str) -> bool:
+    """Return True if *pattern* uses regex syntax unsupported by libcudf findall."""
+    if "\x00" in pattern:
+        return True
+    in_class = False
+    class_start = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 < n:
+                nxt = pattern[i + 1]
+                # \b/\B can match empty without matching ""; \Z and octal escapes
+                # are rejected by Rust regex; \N/\U/\u/\v/\x are unsupported or
+                # misparsed in libcudf.
+                if nxt in ("b", "B", "Z", "N", "U", "u", "v", "x") or "0" <= nxt <= "7":
+                    return True
+            i += 2
+            class_start = False
+            continue
+        if in_class:
+            if ch == "]" and not class_start:
+                in_class = False
+            elif ch == "[" or (
+                ch in ("&", "-", "~", "|") and i + 1 < n and pattern[i + 1] == ch
+            ):
+                # Rust nested/POSIX character classes and set operators (also
+                # avoids Python re FutureWarning without mutating global filters).
+                return True
+            elif ch == "-" and not class_start and i + 1 < n and pattern[i + 1] == "\\":
+                # libcudf build_cclass does not decode escapes on range RHS.
+                return True
+            else:
+                class_start = False
+        elif ch == "[":
+            in_class = True
+            class_start = True
+            if i + 1 < n and pattern[i + 1] == "^":
+                i += 1
+        elif ch == "$":
+            # libcudf non-multiline '$' also matches before a trailing '\n'.
+            return True
+        i += 1
+    return False
 
 
 def _dtypes_for_json_decode(dtype: DataType) -> JsonDecodeType:
@@ -104,6 +154,10 @@ class StringFunction(Expr):
         ToInteger = auto()
         Uppercase = auto()
         ZFill = auto()
+        # Serialized plans carry these numbers, so new members go at the end
+        # to keep the numbers of existing ones unchanged.
+        FormatWithSpecs = auto()
+        FromCodePoint = auto()
 
         @classmethod
         def from_polars(cls, obj: polars._expr_nodes.StringFunction) -> Self:
@@ -126,6 +180,7 @@ class StringFunction(Expr):
         Name.EndsWith,
         Name.EscapeRegex,
         Name.Extract,
+        Name.ExtractAll,
         Name.ExtractGroups,
         Name.Find,
         Name.Head,
@@ -213,6 +268,15 @@ class StringFunction(Expr):
                         self._invalid_regex = True
                     else:
                         self._regex_program = self._create_regex_program(pattern)
+        elif self.name is StringFunction.Name.ContainsAny:
+            patterns = self.children[1]
+            if patterns.dtype.id() != plc.TypeId.STRING and not (
+                isinstance(patterns, LiteralColumn)
+                and patterns.value.dtype == pl_String
+            ):
+                raise NotImplementedError(
+                    "contains_any requires string patterns or a literal list of strings"
+                )
         elif self.name is StringFunction.Name.EscapeRegex:
             self._regex_program = self._create_regex_program(self._ESCAPE_REGEX_PATTERN)
         elif self.name is StringFunction.Name.Extract:
@@ -226,6 +290,36 @@ class StringFunction(Expr):
                 # (the entire match).
                 pattern = f"({pattern})"
             self._regex_program = self._create_regex_program(pattern)
+        elif self.name is StringFunction.Name.ExtractAll:
+            if (
+                not isinstance(self.children[1], Literal)
+                or self.children[0].dtype.id() != plc.TypeId.STRING
+                or self.children[1].dtype.id() != plc.TypeId.STRING
+            ):
+                raise NotImplementedError(
+                    "extract_all only supports a scalar string pattern on string input"
+                )
+            pattern = self.children[1].value
+            if pattern is not None:
+                if _has_unsupported_extract_all_syntax(pattern):
+                    raise NotImplementedError(
+                        f"Unsupported regex {pattern} for GPU engine."
+                    )
+                try:
+                    compiled = re.compile(pattern)
+                except re.error as e:
+                    raise NotImplementedError(
+                        f"Unsupported regex {pattern} for GPU engine."
+                    ) from e
+                if compiled.groups > 0:
+                    raise NotImplementedError(
+                        "Regex patterns with capture groups are not supported for extract_all"
+                    )
+                if compiled.search("") is not None:
+                    raise NotImplementedError(
+                        "Regex patterns matching empty strings are not supported for extract_all"
+                    )
+                self._regex_program = self._create_regex_program(pattern)
         elif self.name is StringFunction.Name.ExtractGroups:
             (_, pattern) = self.options
             self._regex_program = self._create_regex_program(pattern)
@@ -365,17 +459,19 @@ class StringFunction(Expr):
                 ).astype(self.dtype, stream=df.stream)
                 for child in self.children
             ]
+            check_output_size = len(self.options) == 3 and self.options[2]
+            non_unit_sizes = [c.size for c in columns if c.size != 1]
+            if check_output_size and len(set(non_unit_sizes)) > 1:
+                raise ShapeError("format operands have mismatched lengths")
             if len(columns) == 1:
                 return columns[0]
-
-            non_unit_sizes = [c.size for c in columns if c.size != 1]
             broadcasted = broadcast(
                 *columns,
                 target_length=max(non_unit_sizes) if non_unit_sizes else None,
                 stream=df.stream,
             )
 
-            delimiter, ignore_nulls = self.options
+            delimiter, ignore_nulls = self.options[:2]
 
             return Column(
                 plc.strings.combine.concatenate(
@@ -561,6 +657,21 @@ class StringFunction(Expr):
             return Column(
                 plc.strings.extract.extract_single(
                     plc_column, self._regex_program, group, stream=df.stream
+                ),
+                dtype=self.dtype,
+            )
+        elif self.name is StringFunction.Name.ExtractAll:
+            child, expr = self.children
+            assert isinstance(expr, Literal)
+            column = child.evaluate(df, context=context)
+            if expr.value is None:
+                return Column(
+                    make_all_null_column(self.dtype, column.size, df.stream),
+                    dtype=self.dtype,
+                )
+            return Column(
+                plc.strings.findall.findall(
+                    column.obj, self._regex_program, stream=df.stream
                 ),
                 dtype=self.dtype,
             )

@@ -183,17 +183,14 @@ binary_operands extract_binary_operands(ast::operation const& expr)
 parquet_filter_normalizer::parquet_filter_normalizer(
   std::optional<std::reference_wrapper<ast::expression const>> expr,
   table_metadata const& metadata,
-  bool case_sensitive_names)
-  : _column_name_to_index(make_column_path_map<size_type>(case_sensitive_names))
+  column_path_resolver const& resolver)
 {
   if (!expr.has_value()) { return; }
-  // create map for column name.
-  std::ranges::transform(
-    metadata.schema_info,
-    std::views::iota(std::size_t{0}, metadata.schema_info.size()),
-    std::inserter(_column_name_to_index, _column_name_to_index.end()),
-    [](auto const& sch, auto index) { return std::make_pair(sch.name, index); });
-
+  // Selected column names are the names in the schema
+  for (size_type index = 0; auto const& sch : metadata.schema_info) {
+    _column_name_to_index.try_emplace(sch.name, index++);
+  }
+  _resolver = &resolver;
   expr.value().get().accept(*this);
 }
 
@@ -215,7 +212,7 @@ std::reference_wrapper<ast::expression const> parquet_filter_normalizer::visit(
   ast::column_name_reference const& expr)
 {
   // check if column name is in metadata
-  auto col_index_it = _column_name_to_index.find(expr.get_column_name());
+  auto col_index_it = _column_name_to_index.find(_resolver->resolve(expr.get_column_name()));
   CUDF_EXPECTS(col_index_it != _column_name_to_index.end(),
                "Column name in the filter expression not found in the "
                "metadata of selected columns. Note that only top-level "
@@ -313,17 +310,14 @@ names_from_expression::names_from_expression(
   std::optional<std::reference_wrapper<ast::expression const>> expr,
   std::vector<std::string> const& skip_names,
   cudf::io::parquet_reader_options const& options,
-  std::vector<SchemaElement> const& schema_tree)
-  : _skip_names(make_column_path_set(options.is_enabled_case_sensitive_names()))
+  std::vector<SchemaElement> const& schema_tree,
+  column_path_resolver const& resolver)
+  : _skip_names{skip_names.cbegin(), skip_names.cend()}, _resolver{resolver}
 {
-  _skip_names.insert(skip_names.cbegin(), skip_names.cend());
-
   if (!expr.has_value()) { return; }
 
-  // Map original column names to indices
-  auto constexpr case_sensitive_names = true;
-  _column_indices_to_names =
-    map_column_indices_to_names(options, schema_tree, case_sensitive_names);
+  // Map column indices to their names in the schema
+  _column_indices_to_names = map_column_indices_to_names(options, schema_tree, resolver);
 
   expr.value().get().accept(*this);
 }
@@ -354,7 +348,7 @@ std::reference_wrapper<ast::expression const> names_from_expression::visit(
   ast::column_name_reference const& expr)
 {
   // collect column names
-  auto const col_name = expr.get_column_name();
+  auto const col_name = _resolver.resolve(expr.get_column_name());
   // If the normalized column name is not in the skip_names, add it
   if (_skip_names.count(col_name) == 0) { _column_names.insert(col_name); }
   return expr;
@@ -448,7 +442,7 @@ row_filter_expression_converter::get_converted_expr() &&
 [[nodiscard]] std::unordered_map<cudf::size_type, std::string> map_column_indices_to_names(
   cudf::io::parquet_reader_options const& options,
   std::span<SchemaElement const> schema_tree,
-  bool case_sensitive_names)
+  column_path_resolver const& resolver)
 {
   std::unordered_map<cudf::size_type, std::string> column_indices_to_names;
 
@@ -462,9 +456,8 @@ row_filter_expression_converter::get_converted_expr() &&
                    selected_column_names->end(),
                    cuda::counting_iterator<cudf::size_type>{0},
                    std::inserter(column_indices_to_names, column_indices_to_names.end()),
-                   [case_sensitive_names](auto const& col_name, auto const col_index) {
-                     return std::make_pair(col_index,
-                                           normalize_column_path(col_name, case_sensitive_names));
+                   [&](auto const& col_name, auto const col_index) {
+                     return std::make_pair(col_index, resolver.resolve(col_name));
                    });
   }
   // Map selected top-level column indices to their names from the schema tree
@@ -482,9 +475,7 @@ row_filter_expression_converter::get_converted_expr() &&
           "Encountered an invalid col index in the top-level column selection",
           std::invalid_argument);
         auto const schema_idx = root.children_idx[selected_col_idx];
-        return std::make_pair(
-          mapped_col_idx,
-          normalize_column_path(schema_tree[schema_idx].name, case_sensitive_names));
+        return std::make_pair(mapped_col_idx, schema_tree[schema_idx].name);
       });
   }
   // Map selected field ids to column paths from the schema tree
@@ -503,23 +494,19 @@ row_filter_expression_converter::get_converted_expr() &&
                      "Encountered a non-existent Parquet field ID in selected columns",
                      std::invalid_argument);
         auto const schema_idx = static_cast<int>(std::distance(schema_tree.begin(), schema_iter));
-        return std::make_pair(mapped_col_idx,
-                              normalize_column_path(column_path_from_index(schema_tree, schema_idx),
-                                                    case_sensitive_names));
+        return std::make_pair(mapped_col_idx, column_path_from_index(schema_tree, schema_idx));
       });
   }
   // Map all top-level column indices to their names from the schema tree
   else {
     auto const& root = schema_tree.front();
 
-    std::for_each(
-      cuda::counting_iterator<int32_t>{0},
-      cuda::counting_iterator{static_cast<int32_t>(root.children_idx.size())},
-      [&](auto col_idx) {
-        auto const schema_idx = root.children_idx[col_idx];
-        column_indices_to_names.insert(
-          {col_idx, normalize_column_path(schema_tree[schema_idx].name, case_sensitive_names)});
-      });
+    std::for_each(cuda::counting_iterator<int32_t>{0},
+                  cuda::counting_iterator{static_cast<int32_t>(root.children_idx.size())},
+                  [&](auto col_idx) {
+                    auto const schema_idx = root.children_idx[col_idx];
+                    column_indices_to_names.insert({col_idx, schema_tree[schema_idx].name});
+                  });
   }
 
   return column_indices_to_names;
@@ -701,9 +688,10 @@ simplified_expression_opt parquet_expression_simplifier::simplify_expr_impl(
   std::optional<std::reference_wrapper<ast::expression const>> expr,
   std::vector<std::string> const& skip_names,
   cudf::io::parquet_reader_options const& options,
-  std::vector<SchemaElement> const& schema_tree)
+  std::vector<SchemaElement> const& schema_tree,
+  column_path_resolver const& resolver)
 {
-  return names_from_expression(expr, skip_names, options, schema_tree).to_vector();
+  return names_from_expression(expr, skip_names, options, schema_tree, resolver).to_vector();
 }
 
 std::optional<std::vector<std::vector<size_type>>> collect_filtered_row_group_indices(

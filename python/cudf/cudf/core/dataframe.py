@@ -4942,6 +4942,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         return self._mimic_inplace(outdf, inplace=inplace)
 
     @_performance_tracking
+    @docutils.copy_docstring(IndexedFrame.duplicated)
+    def duplicated(
+        self, subset=None, keep: Literal["first", "last", False] = "first"
+    ) -> Series:
+        if PANDAS_GE_31 and self.empty:
+            return Series._from_column(
+                as_column(False, length=len(self)),
+                index=self.index,
+                attrs=self.attrs,
+            )
+        return super().duplicated(subset=subset, keep=keep)
+
+    @_performance_tracking
     def pop(self, item):
         """Return a column and drop it from the DataFrame."""
         popped = self[item]
@@ -9514,6 +9527,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             )
 
         corr = cupy.corrcoef(values, rowvar=False)
+        if values.shape[0] and values.dtype.kind == "f":
+            # Centering rounded floating-point means can give an exactly
+            # constant column a nonzero variance.
+            constant = cupy.all(values == values[0], axis=0)
+            corr = cupy.where(
+                constant[:, None] | constant[None, :], cupy.nan, corr
+            )
         cols = self._data.to_pandas_index
         df = DataFrame(cupy.asfortranarray(corr), index=cols)
         df._set_columns_like(self._data)

@@ -413,6 +413,31 @@ cudf::test::structs_column_wrapper wrapper{
 auto struct_col {wrapper.release()};
 ```
 
+### Explicit memory resource control
+
+Reusable test utilities that allocate device memory accept a trailing `cudf::memory_resources`. Its output resource allocates device memory owned by the returned object, while its temporary resource allocates device scratch that is released before the utility returns. The argument defaults to a one-resource construction from `cudf::get_current_device_resource_ref()`, so calls that omit the argument and existing calls that pass one resource keep their behavior.
+
+```c++
+auto upstream = cudf::get_current_device_resource_ref();
+auto output_mr = rmm::mr::statistics_resource_adaptor(upstream);
+auto temporary_mr = rmm::mr::statistics_resource_adaptor(upstream);
+auto resources = cudf::memory_resources{output_mr, temporary_mr};
+auto stream = cudf::test::get_default_stream();
+
+cudf::test::fixed_width_column_wrapper<int32_t> expected({1, 2, 3}, stream, resources);
+cudf::test::fixed_width_column_wrapper<int32_t> actual({1, 2, 3}, stream, resources);
+
+CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, actual, stream, resources);
+```
+
+Utilities that adopt existing child columns preserve those children in the resource that allocated
+them. The output resource applies only to allocations the utility itself makes for the returned
+object. Comparison, host-conversion, and debug utilities return no device-owned memory, so they use
+only the temporary resource. Metadata-only utilities that do not touch device memory do not accept
+resources.
+
+A test utility can route resources only through parameters exposed by the production APIs it calls. Hidden temporaries in production operations that do not yet accept a temporary resource continue to use the current device resource. Keep an allocation-failing current-resource guard scoped to the migrated API call rather than test setup, generic comparisons, or diagnostic formatting until those transitive dependencies are migrated.
+
 ### Column Comparison Utilities
 
 A common operation in testing is verifying that two columns are equal, or equivalent, or that they
@@ -524,10 +549,9 @@ the API's stream usage. These tests should be placed in the `cpp/tests/streams` 
 corresponding to the header containing the tested APIs, e.g. `cpp/tests/streams/copying_test.cpp`
 for all APIs declared in `cpp/include/cudf/copying.hpp`. These tests should contain a minimal
 invocation of the tested API with no additional assertions since they are solely designed to check
-stream usage. When adding these tests to `cpp/tests/CMakeLists.txt`, the `ConfigureTest` CMake
-function should be provided the arguments `STREAM_MODE testing`. This change is sufficient for
-CTest to set up the test to automatically load the preload library compiled in `testing` mode when
-running the test.
+stream usage. These tests should be declared in `cpp/tests/stream_tests.json` instead of
+`cpp/tests/tests.json`. This is sufficient for CTest to set up the test to automatically load the
+preload library compiled in `testing` mode when running the test.
 
 The rest of the test suite is configured to run with the preload library in `cudf` mode. As a
 result, all test runs with `ctest` will always include stream validation. Since this configuration

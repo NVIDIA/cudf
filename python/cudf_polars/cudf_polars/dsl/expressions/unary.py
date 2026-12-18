@@ -18,6 +18,7 @@ from cudf_polars.dsl.expressions.base import ExecutionContext, Expr
 from cudf_polars.dsl.expressions.literal import Literal, LiteralColumn
 from cudf_polars.dsl.utils.reshape import broadcast
 from cudf_polars.utils import dtypes, sorting
+from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -262,6 +263,7 @@ class UnaryFunction(Expr):
             "approx_n_unique",
             "argwhere",
             "as_struct",
+            "as_list",
             "arg_max",
             "arg_min",
             "arg_sort",
@@ -347,6 +349,7 @@ class UnaryFunction(Expr):
     _pointwise_fns = frozenset(
         {
             "as_struct",
+            "as_list",
             "clip",
             "fill_null",
             "hash",
@@ -378,6 +381,54 @@ class UnaryFunction(Expr):
             raise NotImplementedError(f"Unary function {name=}")  # pragma: no cover
         if self.name == "index_of" and plc.traits.is_nested(children[0].dtype.plc_type):
             raise NotImplementedError("index_of on nested types is not supported")
+        if self.name == "as_list":
+            inner_dtype = self.dtype.children[0]
+            for child in children:
+                if child.dtype == inner_dtype:
+                    continue
+                source_polars_dtype = child.dtype.polars_type
+                target_polars_dtype = inner_dtype.polars_type
+                source_scale = (
+                    source_polars_dtype.scale
+                    if isinstance(source_polars_dtype, pl.Decimal)
+                    else 0
+                )
+                target_scale = (
+                    target_polars_dtype.scale
+                    if isinstance(target_polars_dtype, pl.Decimal)
+                    else 0
+                )
+                if (
+                    isinstance(source_polars_dtype, pl.Decimal)
+                    or isinstance(target_polars_dtype, pl.Decimal)
+                ) and target_scale > source_scale:
+                    raise NotImplementedError(
+                        "as_list does not support decimal scale increases"
+                    )
+                if isinstance(source_polars_dtype, pl.Duration) and isinstance(
+                    target_polars_dtype, pl.Duration
+                ):
+                    raise NotImplementedError(
+                        "as_list does not support duration coercion"
+                    )
+                if plc.traits.is_nested(child.dtype.plc_type) or plc.traits.is_nested(
+                    inner_dtype.plc_type
+                ):
+                    raise NotImplementedError(
+                        "as_list does not support coercion of nested input dtypes"
+                    )
+                if not dtypes.can_cast(child.dtype.plc_type, inner_dtype.plc_type):
+                    raise NotImplementedError(
+                        f"as_list cannot cast {child.dtype.id().name} "
+                        f"to {inner_dtype.id().name}"
+                    )
+                if (
+                    inner_dtype.id() == plc.TypeId.STRING
+                    and plc.traits.is_floating_point(child.dtype.plc_type)
+                ):
+                    raise NotImplementedError(
+                        "as_list does not support float-to-string coercion"
+                    )
         if (
             self.name in UnaryFunction._OP_MAPPING
             or self.name in UnaryFunction._supported_math_fns
@@ -514,7 +565,8 @@ class UnaryFunction(Expr):
         if isinstance(k_expr, Literal):
             return UnaryFunction._validate_top_k(k_expr.value)
         k_col = k_expr.evaluate(df, context=context)
-        if k_col.size != 1:
+        # Polars 2.2 validates that k is a scalar
+        if POLARS_VERSION_LT_22 and k_col.size != 1:  # pragma: no cover
             raise ComputeError(
                 f"got {k_col.size} values for 'k' in top_k, expected exactly one"
             )
@@ -848,14 +900,15 @@ class UnaryFunction(Expr):
         if self.name == "entropy":
             base, normalize = self.options
             column = self.children[0].evaluate(df, context=context)
-            if (
-                column.size == 0
-                or column.null_count == column.size
-                or (column.size == 1 and normalize)
+            if column.null_count == column.size or (
+                POLARS_VERSION_LT_22 and column.size == 1 and normalize
             ):
+                entropy = math.nan if normalize and not POLARS_VERSION_LT_22 else 0.0
                 return Column(
                     plc.Column.from_scalar(
-                        plc.Scalar.from_py(0.0, self.dtype.plc_type, stream=df.stream),
+                        plc.Scalar.from_py(
+                            entropy, self.dtype.plc_type, stream=df.stream
+                        ),
                         1,
                         stream=df.stream,
                     ),
@@ -902,6 +955,39 @@ class UnaryFunction(Expr):
             terms = plc.transform.compute_column(
                 plc.Table([pk]), expression, stream=df.stream
             )
+            if not POLARS_VERSION_LT_22:
+                # Polars 2.2 defines 0 * log(0) as zero.
+                zero = plc.Scalar.from_py(0.0, self.dtype.plc_type, stream=df.stream)
+                zero_probability = plc.transform.compute_column(
+                    plc.Table([pk]),
+                    plc.expressions.Operation(
+                        plc.expressions.ASTOperator.EQUAL,
+                        col_ref,
+                        plc.expressions.Literal(zero),
+                    ),
+                    stream=df.stream,
+                )
+                terms = plc.copying.copy_if_else(
+                    zero, terms, zero_probability, stream=df.stream
+                )
+                if normalize:
+                    # A negative weight can become positive or underflow to zero
+                    # when divided by the total. Its term must still be NaN.
+                    negative_weight = plc.binaryop.binary_operation(
+                        pk,
+                        zero,
+                        plc.binaryop.BinaryOperator.LESS,
+                        plc.DataType(plc.TypeId.BOOL8),
+                        stream=df.stream,
+                    )
+                    terms = plc.copying.copy_if_else(
+                        plc.Scalar.from_py(
+                            math.nan, self.dtype.plc_type, stream=df.stream
+                        ),
+                        terms,
+                        negative_weight,
+                        stream=df.stream,
+                    )
             return Column(
                 plc.Column.from_scalar(
                     plc.reduce.reduce(
@@ -1681,6 +1767,53 @@ class UnaryFunction(Expr):
                 ).astype(self.dtype, stream=df.stream)
             return Column(
                 plc.replace.replace_nulls(column.obj, replacement, stream=df.stream),
+                dtype=self.dtype,
+            )
+        elif self.name == "as_list":
+            children = [child.evaluate(df, context=context) for child in self.children]
+            inner_dtype = self.dtype.children[0]
+            children = [
+                child.astype(inner_dtype, stream=df.stream)
+                if child.dtype != inner_dtype
+                else child
+                for child in children
+            ]
+            as_list_non_unit_sizes = {
+                child.size for child in children if child.size != 1
+            }
+            if len(as_list_non_unit_sizes) > 1:
+                raise pl.exceptions.ShapeError(
+                    "as_list inputs have incompatible lengths "
+                    f"{[c.size for c in children]}"
+                )
+            broadcasted = broadcast(
+                *children,
+                target_length=next(iter(as_list_non_unit_sizes), None),
+                stream=df.stream,
+            )
+            row_count = broadcasted[0].size
+            element_count = len(broadcasted)
+            offsets = plc.filling.sequence(
+                row_count + 1,
+                plc.Scalar.from_py(0, plc.DataType(plc.TypeId.INT32), stream=df.stream),
+                plc.Scalar.from_py(
+                    element_count, plc.DataType(plc.TypeId.INT32), stream=df.stream
+                ),
+                stream=df.stream,
+            )
+            elements = plc.reshape.interleave_columns(
+                plc.Table([child.obj for child in broadcasted]), stream=df.stream
+            )
+            return Column(
+                plc.Column(
+                    data_type=self.dtype.plc_type,
+                    size=row_count,
+                    data=None,
+                    mask=None,
+                    null_count=0,
+                    offset=0,
+                    children=[offsets, elements],
+                ),
                 dtype=self.dtype,
             )
         elif self.name == "as_struct":

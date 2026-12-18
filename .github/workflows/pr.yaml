@@ -18,7 +18,6 @@ jobs:
       - cmake-tests
       - conda-build
       - cpp-linters
-      - conda-cpp-checks
       - conda-cpp-tests
       - conda-python-import-tests
       - conda-python-cudf-tests
@@ -301,6 +300,7 @@ jobs:
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_python_cudf_polars_runner ||
         fromJSON(needs.changed-files.outputs.changed_file_groups).test_cudf_polars_quent
         }}
+      check-symbols: true
       matrix_type: pull-request
   cmake-tests:
     needs: [checks, changed-files]
@@ -340,18 +340,6 @@ jobs:
     with:
       build_type: pull-request
       script: "ci/cpp_linters.sh"
-  conda-cpp-checks:
-    needs: conda-build
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-      packages: read
-      pull-requests: read
-    uses: rapidsai/shared-workflows/.github/workflows/conda-cpp-post-build-checks.yaml@main
-    with:
-      build_type: pull-request
-      package_name: libcudf
   conda-cpp-tests:
     needs: [conda-build, changed-files]
     permissions:

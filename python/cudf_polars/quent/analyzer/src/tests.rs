@@ -1328,7 +1328,14 @@ fn spill_fixture() -> SpillFixture {
     let transfers = spill_ids
         .into_iter()
         .zip(spills)
-        .map(|(id, data)| (id, channel_id, "device_reservation", data))
+        .map(|(id, data)| {
+            let reason = if id == spill_ids[0] {
+                "unknown"
+            } else {
+                "device_reservation"
+            };
+            (id, channel_id, reason, data)
+        })
         .chain([
             (
                 unattributed_spill_id,
@@ -1528,6 +1535,10 @@ fn attributes_spills_to_query_operators() {
         .find(|item| item.entity.fsm.id == fixture.unattributed_spill_id)
         .unwrap();
     assert_eq!(unattributed.entity.operator_id, None);
+    assert_eq!(
+        unattributed.entity.fsm.instance_name,
+        format!("periodic spill {}", fixture.unattributed_spill_id)
+    );
     assert!(
         unattributed.entity.fsm.transitions[0]
             .derived_attributes
@@ -1549,8 +1560,15 @@ fn attributes_spills_to_query_operators() {
     request.entry.filter.entity_type_name = Some(SPILL_ENTITY_TYPE.to_owned());
     let listed = fixture.analyzer.list_entities(request).unwrap();
     assert_eq!(listed.items.len(), 1);
-    assert_eq!(listed.items[0].entity.fsm.id, fixture.spill_ids[0]);
-    let transferring = &listed.items[0].entity.fsm.transitions[0];
+    let spill = &listed.items[0].entity.fsm;
+    assert_eq!(spill.id, fixture.spill_ids[0]);
+    assert_eq!(spill.instance_name, format!("unknown spill {}", spill.id));
+    let transferring = &spill.transitions[0];
+    assert!(
+        transferring
+            .attributes
+            .contains(&DynamicAttribute::string("reason", "unknown"))
+    );
     assert_eq!(
         transferring.derived_attributes,
         [
@@ -1662,7 +1680,12 @@ fn data_channel_timeline_includes_query_spills_and_unspills() {
         panic!("expected one unspill")
     };
     assert_eq!(unspill.id, fixture.unspill_id);
-    assert!(unspill.instance_name.contains("unspill"));
+    assert_eq!(unspill.instance_name, format!("unspill {}", unspill.id));
+    assert!(
+        unspill.transitions[0]
+            .attributes
+            .contains(&DynamicAttribute::string("reason", "unspill"))
+    );
     assert_eq!(
         unspill.transitions[0].derived_attributes,
         [DynamicAttribute::string("trigger_operator_name", "left")]

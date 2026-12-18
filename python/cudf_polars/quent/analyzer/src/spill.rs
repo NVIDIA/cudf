@@ -177,9 +177,16 @@ impl SpillSpan {
         epoch: TimeUnixNanoSec,
         operator_name_for_actor: impl Fn(Uuid) -> Option<&'a str>,
     ) -> FiniteStateMachine {
+        let kind = self.kind();
+        let show_kind_only = self.unspill && self.reason == "unknown";
+        let reason = if show_kind_only {
+            kind
+        } else {
+            self.reason.as_str()
+        };
         let mut attributes = vec![
             DynamicAttribute::string("worker_id", self.worker_id.to_string()),
-            DynamicAttribute::string("reason", self.reason.clone()),
+            DynamicAttribute::string("reason", reason),
         ];
         let optional = [
             ("trigger_actor_id", self.trigger_id.map(|id| id.to_string())),
@@ -205,7 +212,11 @@ impl SpillSpan {
         FiniteStateMachine {
             id: self.id,
             type_name: SPILL_ENTITY_TYPE.to_owned(),
-            instance_name: format!("{} {} {}", self.reason, self.kind(), self.id),
+            instance_name: if show_kind_only {
+                format!("{kind} {}", self.id)
+            } else {
+                format!("{reason} {kind} {}", self.id)
+            },
             transitions: vec![
                 FsmTransition {
                     name: "transferring".to_owned(),

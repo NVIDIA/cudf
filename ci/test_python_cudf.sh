@@ -21,11 +21,34 @@ fi
 cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")"/../
 
 EXITCODE=0
+OTHER_ENV_PID=""
+OTHER_ENV_LOG=""
+cleanup_other_env() {
+  if [[ -n "${OTHER_ENV_PID}" ]]; then
+    wait "${OTHER_ENV_PID}" 2>/dev/null || true
+  fi
+  if [[ -n "${OTHER_ENV_LOG}" ]]; then
+    rm -f "${OTHER_ENV_LOG}"
+  fi
+}
+trap 'cleanup_other_env' EXIT
 trap "EXITCODE=1" ERR
 
 if [[ "${RUN_PYLIBCUDF_TESTS}" == "true" || "${RUN_CUDF_TESTS}" == "true" || "${RUN_CUDF_BENCHMARK_TESTS}" == "true" ]]; then
   export CONDA_ENV_NAME="test"
   source ./ci/test_python_common.sh test_python_pylibcudf test_python_cudf
+
+  # Overlap creating the separate test-other env with pylibcudf/cudf tests so
+  # its solve/install time is hidden behind GPU test execution.
+  if [[ "${RUN_DASK_CUDF_TESTS}" == "true" || "${RUN_CUDF_STREAMING_TESTS}" == "true" ]]; then
+    OTHER_ENV_LOG=$(mktemp /tmp/conda-env-test-other.XXXXXX.log)
+    (
+      export CONDA_ENV_NAME="test-other"
+      export CONDA_ACTIVATE="false"
+      source ./ci/test_python_common.sh test_python_other
+    ) > "${OTHER_ENV_LOG}" 2>&1 &
+    OTHER_ENV_PID=$!
+  fi
 
   rapids-logger "Check GPU usage"
   nvidia-smi
@@ -91,8 +114,27 @@ fi
 if [[ "${RUN_DASK_CUDF_TESTS}" == "true" || "${RUN_CUDF_STREAMING_TESTS}" == "true" ]]; then
   # Use a separate env so test_python_other (e.g. deltalake/pyarrow) does not
   # conflict with test_python_cudf's oldest-deps pins.
-  export CONDA_ENV_NAME="test-other"
-  source ./ci/test_python_common.sh test_python_other
+  if [[ -n "${OTHER_ENV_PID}" ]]; then
+    rapids-logger "Waiting for background test-other conda env"
+    set -e
+    other_env_status=0
+    wait "${OTHER_ENV_PID}" || other_env_status=$?
+    OTHER_ENV_PID=""
+    printf '::group::Create conda env test-other (exit %s)\n' "${other_env_status}"
+    cat "${OTHER_ENV_LOG}"
+    printf '::endgroup::\n'
+    rm -f "${OTHER_ENV_LOG}"
+    OTHER_ENV_LOG=""
+    if (( other_env_status != 0 )); then
+      exit "${other_env_status}"
+    fi
+    set +u
+    conda activate test-other
+    set -u
+  else
+    export CONDA_ENV_NAME="test-other"
+    source ./ci/test_python_common.sh test_python_other
+  fi
 
   rapids-logger "Check GPU usage"
   nvidia-smi
